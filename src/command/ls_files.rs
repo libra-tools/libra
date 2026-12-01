@@ -1,19 +1,24 @@
 //! Implements `ls-files` to list files in the index with basic filters.
 
-use std::{collections::HashSet, fs, io::Write, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
 
 use clap::Parser;
 use git_internal::internal::{index::Index, object::blob::Blob};
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 
 use crate::{
     command::{load_object, read_worktree_blob_bytes},
     utils::{
         error::{CliError, CliResult, StableErrorCode},
-        ignore,
         output::{OutputConfig, emit_json_data, stdout_write_error},
         path,
-        pathspec::{PathspecError, PathspecSet},
+        pathspec::{PathspecError, PathspecSet, literal_pathspecs},
         util,
     },
 };
@@ -27,6 +32,8 @@ EXAMPLES:
     libra ls-files -m                   Show only modified files (-m = --modified)
     libra ls-files --stage              Include stage information (for conflicts)
     libra ls-files --others             Show untracked files
+    libra ls-files -o --directory       Collapse untracked directories to dir/
+    libra ls-files -o --directory --no-empty-directory  Omit empty untracked directories
     libra ls-files --exclude-standard   Exclude files matching standard ignore sources
     libra ls-files -o -x '*.log'        Show untracked files except ones matching a pattern
     libra ls-files -o -X .gitignore-extra  Read extra exclude patterns from a file
@@ -62,6 +69,15 @@ pub struct LsFilesArgs {
     /// Show untracked files (not in index)
     #[clap(long, short = 'o')]
     pub others: bool,
+
+    /// If a whole directory is classified as "other", show just its name
+    /// (with a trailing slash) and not its whole contents.
+    #[clap(long = "directory")]
+    pub directory: bool,
+
+    /// Do not list empty directories. Has no effect without `--directory`.
+    #[clap(long = "no-empty-directory")]
+    pub no_empty_directory: bool,
 
     /// Show only ignored files (the inverse of the usual listing). Must be combined
     /// with `--others` (ignored untracked files) and/or `--cached` (tracked files
@@ -272,13 +288,13 @@ fn run_ls_files(
     // (`Some(false)`) re-includes the path even if a standard ignore source
     // would exclude it; only when no custom pattern matches (`None`) do the standard
     // `--exclude-standard` rules apply.
-    let is_excluded = |abs: &Path| {
+    let is_excluded = |abs: &Path, is_dir: bool| {
         let custom = custom_excludes
             .as_ref()
-            .and_then(|m| util::exclude_matcher_verdict(m, &workdir, abs, abs.is_dir()));
+            .and_then(|m| util::exclude_matcher_verdict(m, &workdir, abs, is_dir));
         match custom {
             Some(verdict) => verdict,
-            None => _args.exclude_standard && ignore::path_matches_ignore_pattern(abs, &workdir),
+            None => _args.exclude_standard && util::check_gitignore_as_dir(&workdir, abs, is_dir),
         }
     };
 
@@ -345,7 +361,7 @@ fn run_ls_files(
                 // `-i`: among cached entries, list only those matching an exclude
                 // pattern — standard sources under `--exclude-standard` or an
                 // explicit `-x`/`-X` pattern (a tracked file that would be ignored).
-                if _args.ignored && !is_excluded(&worktree_path) {
+                if _args.ignored && !is_excluded(&worktree_path, entry.mode == 0o160000) {
                     continue;
                 }
                 let skip_worktree = entry.flags.skip_worktree;
@@ -399,6 +415,20 @@ fn run_ls_files(
         }
     }
 
+    let dir_matcher = if _args.directory {
+        Some(DirCollapseMatcher::new(
+            &_args.pathspec,
+            &current_dir,
+            &workdir,
+        )?)
+    } else {
+        None
+    };
+    let cwd_relative = current_dir
+        .strip_prefix(&workdir)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+
     if _args.others {
         // Git's `index_name_is_other`: a path that exists in the index — even as
         // an unmerged conflict stage — is never "other". Libra's index exposes
@@ -407,48 +437,80 @@ fn run_ls_files(
             .flat_map(|stage| index.tracked_entries(stage))
             .map(|entry| entry.name.clone())
             .collect();
-        // When only the standard exclude is in play (no explicit `-x`/`-X` and not
-        // `-i`), the standard-filtered listing is enough. Otherwise list every
-        // untracked file and decide per-file below so custom patterns and the
-        // ignored set are honored uniformly.
-        let needs_per_file = _args.ignored || custom_excludes.is_some();
-        let all_files = if !needs_per_file && _args.exclude_standard {
-            util::list_workdir_files()
-        } else {
-            util::list_workdir_files_unfiltered()
-        }
-        .map_err(|source| {
-            CliError::fatal(format!("failed to list working tree files: {source}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-
-        for file in all_files {
-            let display = file.to_string_lossy().replace('\\', "/");
-            if tracked.contains(&display) {
-                continue;
+        if let Some(matcher) = dir_matcher.as_ref() {
+            // LF-03: single-pass directory-folding walk respecting nested-repo
+            // boundaries, partially tracked directories, pathspec collapse rules,
+            // and `--no-empty-directory`.
+            let tracked_dirs = tracked_dir_prefixes(&tracked);
+            let folded = collect_others_directory_entries(
+                &workdir,
+                &cwd_relative,
+                &tracked,
+                &tracked_dirs,
+                matcher,
+                &is_excluded,
+                _args.ignored,
+                _args.no_empty_directory,
+            )
+            .map_err(|source| {
+                CliError::fatal(format!("failed to list working tree files: {source}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            for display in folded {
+                entries.push(FileEntry {
+                    path: display,
+                    hash: None,
+                    mode: None,
+                    stage: None,
+                    status: "other".to_string(),
+                    skip_worktree: false,
+                    stat: None,
+                });
             }
-            let abs = workdir.join(&file);
-            // An untracked file is "excluded" per Git source precedence: explicit
-            // `-x`/`-X` first, then the standard sources under `--exclude-standard`.
-            let excluded = is_excluded(&abs);
-            if _args.ignored {
-                // `-i -o`: list ONLY the excluded (ignored) untracked files.
-                if !excluded {
+        } else {
+            // LF-02 / ADR-LF-02: both `--others` branches (standard-filtered and
+            // unfiltered) go through `list_workdir_files_for_ls_files_others` so
+            // nested Git/Libra repositories emit `<dir>/` boundary records without
+            // recursing inside and directory symlinks are never followed.
+            let needs_per_file = _args.ignored || custom_excludes.is_some();
+            let respect_ignore = !needs_per_file && _args.exclude_standard;
+            let all_files = util::list_workdir_files_for_ls_files_others(&workdir, respect_ignore)
+                .map_err(|source| {
+                    CliError::fatal(format!("failed to list working tree files: {source}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+
+            for file in all_files {
+                let display = file.to_string_lossy().replace('\\', "/");
+                let is_dir_entry = display.ends_with('/');
+                let lookup_key = display.trim_end_matches('/');
+                if tracked.contains(lookup_key) {
                     continue;
                 }
-            } else if excluded {
-                // Normal `-o`: drop excluded untracked files.
-                continue;
+                let abs = workdir.join(lookup_key);
+                // An untracked file or nested repo boundary is "excluded" per Git
+                // source precedence: explicit `-x`/`-X` first, then standard
+                // sources under `--exclude-standard`.
+                let excluded = is_excluded(&abs, is_dir_entry);
+                if _args.ignored {
+                    // `-i -o`: list ONLY the excluded (ignored) untracked entries.
+                    if !excluded {
+                        continue;
+                    }
+                } else if excluded {
+                    // Normal `-o`: drop excluded untracked entries.
+                    continue;
+                }
+                entries.push(FileEntry {
+                    path: display,
+                    hash: None,
+                    mode: None,
+                    stage: None,
+                    status: "other".to_string(),
+                    skip_worktree: false,
+                    stat: None,
+                });
             }
-            entries.push(FileEntry {
-                path: display,
-                hash: None,
-                mode: None,
-                stage: None,
-                status: "other".to_string(),
-                skip_worktree: false,
-                stat: None,
-            });
         }
     }
 
@@ -463,22 +525,17 @@ fn run_ls_files(
     // Git scopes a pathspec-less listing to the current directory (I668-01);
     // explicit pathspecs keep their own cwd-relative resolution and may select
     // entries outside the implicit cwd tree.
-    if pathspecs.is_empty() {
-        let relative = util::cur_dir()
-            .strip_prefix(&workdir)
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        if !relative.as_os_str().is_empty() {
-            entries.retain(|entry| Path::new(&entry.path).starts_with(&relative));
-        }
+    if pathspecs.is_empty() && !cwd_relative.as_os_str().is_empty() {
+        entries
+            .retain(|entry| Path::new(entry.path.trim_end_matches('/')).starts_with(&cwd_relative));
     }
 
-    entries = filter_entries_by_pathspec(entries, &pathspecs);
+    entries = filter_entries_by_pathspec(entries, &pathspecs, dir_matcher.as_ref());
     entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
     // LF-01: keep matched entries so the caller renders them to stdout before
     // returning the exit-1 unmatched-pathspec error, matching `git ls-files`.
     let unmatch_error = if _args.error_unmatch {
-        ensure_error_unmatch(&pathspecs, &entries).err()
+        ensure_error_unmatch(&pathspecs, dir_matcher.as_ref(), &entries).err()
     } else {
         None
     };
@@ -516,21 +573,53 @@ fn collect_ls_files_exclude_patterns(args: &LsFilesArgs) -> CliResult<Vec<String
     Ok(patterns)
 }
 
-fn filter_entries_by_pathspec(entries: Vec<FileEntry>, pathspecs: &PathspecSet) -> Vec<FileEntry> {
+fn filter_entries_by_pathspec(
+    entries: Vec<FileEntry>,
+    pathspecs: &PathspecSet,
+    dir_matcher: Option<&DirCollapseMatcher>,
+) -> Vec<FileEntry> {
     if pathspecs.is_empty() {
         return entries;
     }
 
     entries
         .into_iter()
-        .filter(|entry| pathspecs.matches_path(&entry.path))
+        .filter(|entry| {
+            if let Some(matcher) = dir_matcher
+                && entry.path.ends_with('/')
+            {
+                return matcher.matches_dir(entry.path.trim_end_matches('/'));
+            }
+            pathspecs.matches_path(&entry.path)
+        })
         .collect()
 }
 
-fn ensure_error_unmatch(pathspecs: &PathspecSet, entries: &[FileEntry]) -> CliResult<()> {
-    if let Some(unmatched) =
+fn ensure_error_unmatch(
+    pathspecs: &PathspecSet,
+    dir_matcher: Option<&DirCollapseMatcher>,
+    entries: &[FileEntry],
+) -> CliResult<()> {
+    let unmatched = if let Some(matcher) = dir_matcher {
+        let non_dir_paths: Vec<&Path> = entries
+            .iter()
+            .filter(|entry| !entry.path.ends_with('/'))
+            .map(|entry| Path::new(&entry.path))
+            .collect();
+        let dir_paths: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.path.ends_with('/'))
+            .map(|entry| entry.path.trim_end_matches('/'))
+            .collect();
+        pathspecs
+            .unmatched_positive_specs(non_dir_paths)
+            .into_iter()
+            .find(|raw| !matcher.positive_spec_matches_any_dir(raw, &dir_paths))
+    } else {
         pathspecs.unmatched_positive(entries.iter().map(|entry| Path::new(&entry.path)))
-    {
+    };
+
+    if let Some(unmatched) = unmatched {
         return Err(
             CliError::fatal(format!("pathspec '{unmatched}' did not match any files"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -541,6 +630,643 @@ fn ensure_error_unmatch(pathspecs: &PathspecSet, entries: &[FileEntry]) -> CliRe
     }
 
     Ok(())
+}
+
+fn tracked_dir_prefixes(tracked: &HashSet<String>) -> HashSet<String> {
+    let mut dirs = HashSet::new();
+    for path in tracked {
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if !dirs.insert(parent.to_string()) {
+                break;
+            }
+            cursor = parent;
+        }
+    }
+    dirs
+}
+
+enum DirCollapsePattern {
+    Prefix { pattern: String, icase: bool },
+    Regex { regex: Regex },
+}
+
+impl DirCollapsePattern {
+    fn matches_dir(&self, rel_dir: &str) -> bool {
+        match self {
+            Self::Prefix { pattern, icase } => {
+                if pattern.is_empty() {
+                    return true;
+                }
+                if *icase {
+                    let p = pattern.to_lowercase();
+                    let d = rel_dir.to_lowercase();
+                    d == p
+                        || d.strip_prefix(p.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                } else {
+                    rel_dir == pattern
+                        || rel_dir
+                            .strip_prefix(pattern.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }
+            }
+            Self::Regex { regex } => {
+                let candidate = format!("{rel_dir}/");
+                regex.is_match(&candidate)
+            }
+        }
+    }
+}
+
+struct DirCollapseSpec {
+    raw: String,
+    exclude: bool,
+    matcher: DirCollapsePattern,
+}
+
+struct DirCollapseMatcher {
+    specs: Vec<DirCollapseSpec>,
+    has_positive: bool,
+}
+
+impl DirCollapseMatcher {
+    fn new(raw_specs: &[String], current_dir: &Path, workdir: &Path) -> CliResult<Self> {
+        let mut specs = Vec::with_capacity(raw_specs.len());
+        let force_literal = literal_pathspecs();
+        for raw in raw_specs {
+            let (top, exclude, icase, literal, glob, body) = if force_literal {
+                (false, false, false, true, false, raw.as_str())
+            } else {
+                parse_dir_pathspec_magic(raw)
+            };
+            let trailing_slash = body.ends_with('/');
+            let normalized = normalize_dir_spec_body(body, top, current_dir, workdir)?;
+            let has_wild = normalized.contains(['*', '?', '[']);
+            let matcher = if literal || !has_wild {
+                DirCollapsePattern::Prefix {
+                    pattern: normalized,
+                    icase,
+                }
+            } else {
+                let regex_pat = if trailing_slash && !normalized.is_empty() {
+                    format!("{normalized}/")
+                } else {
+                    normalized
+                };
+                let regex_src = dir_wildcard_to_regex(&regex_pat, glob);
+                let regex = RegexBuilder::new(&regex_src)
+                    .case_insensitive(icase)
+                    .build()
+                    .map_err(|err| {
+                        CliError::fatal(format!("invalid pathspec '{raw}': {err}"))
+                            .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    })?;
+                DirCollapsePattern::Regex { regex }
+            };
+            specs.push(DirCollapseSpec {
+                raw: raw.clone(),
+                exclude,
+                matcher,
+            });
+        }
+        let has_positive = specs.iter().any(|spec| !spec.exclude);
+        Ok(Self {
+            specs,
+            has_positive,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    fn matches_dir(&self, rel_dir: &str) -> bool {
+        if self.specs.is_empty() {
+            return true;
+        }
+        let positive = if self.has_positive {
+            self.specs
+                .iter()
+                .any(|spec| !spec.exclude && spec.matcher.matches_dir(rel_dir))
+        } else {
+            true
+        };
+        positive
+            && !self
+                .specs
+                .iter()
+                .any(|spec| spec.exclude && spec.matcher.matches_dir(rel_dir))
+    }
+
+    fn positive_spec_matches_any_dir(&self, raw: &str, dirs: &[&str]) -> bool {
+        self.specs
+            .iter()
+            .filter(|spec| !spec.exclude && spec.raw == raw)
+            .any(|spec| dirs.iter().any(|dir| spec.matcher.matches_dir(dir)))
+    }
+}
+
+fn parse_dir_pathspec_magic(raw: &str) -> (bool, bool, bool, bool, bool, &str) {
+    let Some(rest) = raw.strip_prefix(':') else {
+        return (false, false, false, false, false, raw);
+    };
+    if let Some(after_top) = rest.strip_prefix('/') {
+        return (true, false, false, false, false, after_top);
+    }
+    if let Some(after_exclude) = rest.strip_prefix('!').or_else(|| rest.strip_prefix('^')) {
+        return (false, true, false, false, false, after_exclude);
+    }
+    let Some(long) = rest.strip_prefix('(') else {
+        return (false, false, false, false, false, raw);
+    };
+    let Some(close) = long.find(')') else {
+        return (false, false, false, false, false, raw);
+    };
+    let (mut top, mut exclude, mut icase, mut literal, mut glob) =
+        (false, false, false, false, false);
+    for word in long[..close].split(',').filter(|w| !w.is_empty()) {
+        match word {
+            "top" => top = true,
+            "exclude" => exclude = true,
+            "icase" => icase = true,
+            "literal" => literal = true,
+            "glob" => glob = true,
+            _ => {}
+        }
+    }
+    (top, exclude, icase, literal, glob, &long[close + 1..])
+}
+
+fn normalize_dir_spec_body(
+    body: &str,
+    top: bool,
+    current_dir: &Path,
+    workdir: &Path,
+) -> CliResult<String> {
+    let base = if top { workdir } else { current_dir };
+    let body_path = Path::new(body);
+    let abs = if body_path.is_absolute() {
+        body_path.to_path_buf()
+    } else {
+        base.join(body_path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new(component.as_os_str())),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let relative = pathdiff::diff_paths(&normalized, workdir).ok_or_else(|| {
+        CliError::fatal(format!("failed to relativize pathspec '{body}'"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    let mut text = relative
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().replace('\\', "/")),
+            Component::ParentDir => Some("..".to_string()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    while let Some(stripped) = text.strip_prefix("./") {
+        text = stripped.to_string();
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if text == "." {
+        text.clear();
+    }
+    Ok(text)
+}
+
+fn dir_wildcard_to_regex(pattern: &str, glob: bool) -> String {
+    let mut out = String::from("^");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if glob {
+                    if chars.get(i + 1) == Some(&'*') {
+                        out.push_str(".*");
+                        i += 2;
+                    } else {
+                        out.push_str("[^/]*");
+                        i += 1;
+                    }
+                } else {
+                    out.push_str(".*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str(if glob { "[^/]" } else { "." });
+                i += 1;
+            }
+            '[' => {
+                if let Some(rel_close) = chars[i + 1..].iter().position(|ch| *ch == ']') {
+                    let close = i + 1 + rel_close;
+                    out.push('[');
+                    for (idx, ch) in chars[i + 1..close].iter().enumerate() {
+                        if idx == 0 && matches!(*ch, '!' | '^') {
+                            out.push('^');
+                        } else if *ch == '\\' {
+                            out.push_str("\\\\");
+                        } else {
+                            out.push(*ch);
+                        }
+                    }
+                    out.push(']');
+                    i = close + 1;
+                } else {
+                    out.push_str(&regex::escape("["));
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push_str(&regex::escape(&ch.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+fn dir_has_any_entry(dir: &util::PinnedWorkdir, dir_path: &Path) -> io::Result<bool> {
+    for entry in dir.entries()? {
+        if entry.name == ".libra" || entry.name == ".git" {
+            continue;
+        }
+        match entry.kind {
+            util::PinnedEntryKind::Symlink | util::PinnedEntryKind::File => return Ok(true),
+            util::PinnedEntryKind::Dir => {
+                let path = dir_path.join(&entry.name);
+                let Some(child) = dir.open_child_dir(&entry)? else {
+                    continue;
+                };
+                if child.is_nested_repository(&path) || dir_has_any_entry(&child, &path)? {
+                    return Ok(true);
+                }
+            }
+            util::PinnedEntryKind::Other => {}
+        }
+    }
+    Ok(false)
+}
+
+fn dir_has_visible_untracked<F>(
+    dir: &util::PinnedWorkdir,
+    dir_path: &Path,
+    rel_prefix: &str,
+    tracked: &HashSet<String>,
+    is_excluded: &F,
+) -> io::Result<bool>
+where
+    F: Fn(&Path, bool) -> bool,
+{
+    for entry in dir.entries()? {
+        if entry.name == ".libra" || entry.name == ".git" {
+            continue;
+        }
+        let name = entry.name.to_string_lossy().replace('\\', "/");
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let entry_path = dir_path.join(&entry.name);
+        match entry.kind {
+            util::PinnedEntryKind::Symlink | util::PinnedEntryKind::File => {
+                if !tracked.contains(&rel) && !is_excluded(&entry_path, false) {
+                    return Ok(true);
+                }
+            }
+            util::PinnedEntryKind::Dir => {
+                if is_excluded(&entry_path, true) {
+                    continue;
+                }
+                let Some(child) = dir.open_child_dir(&entry)? else {
+                    continue;
+                };
+                if child.is_nested_repository(&entry_path) {
+                    if !tracked.contains(&rel) {
+                        return Ok(true);
+                    }
+                } else if dir_has_visible_untracked(
+                    &child,
+                    &entry_path,
+                    &rel,
+                    tracked,
+                    is_excluded,
+                )? {
+                    return Ok(true);
+                }
+            }
+            util::PinnedEntryKind::Other => {}
+        }
+    }
+    Ok(false)
+}
+
+fn scan_dir_ignored_state<F>(
+    dir: &util::PinnedWorkdir,
+    dir_path: &Path,
+    rel_prefix: &str,
+    tracked: &HashSet<String>,
+    is_excluded: &F,
+) -> io::Result<(bool, bool)>
+where
+    F: Fn(&Path, bool) -> bool,
+{
+    let mut has_ignored = false;
+    let mut has_unignored = false;
+    for entry in dir.entries()? {
+        if entry.name == ".libra" || entry.name == ".git" {
+            continue;
+        }
+        let name = entry.name.to_string_lossy().replace('\\', "/");
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let entry_path = dir_path.join(&entry.name);
+        match entry.kind {
+            util::PinnedEntryKind::Symlink | util::PinnedEntryKind::File => {
+                if tracked.contains(&rel) {
+                    continue;
+                }
+                if is_excluded(&entry_path, false) {
+                    has_ignored = true;
+                } else {
+                    has_unignored = true;
+                }
+            }
+            util::PinnedEntryKind::Dir => {
+                if is_excluded(&entry_path, true) {
+                    has_ignored = true;
+                    continue;
+                }
+                let Some(child) = dir.open_child_dir(&entry)? else {
+                    continue;
+                };
+                if child.is_nested_repository(&entry_path) {
+                    if !tracked.contains(&rel) {
+                        has_unignored = true;
+                    }
+                } else {
+                    let (sub_ign, sub_unign) =
+                        scan_dir_ignored_state(&child, &entry_path, &rel, tracked, is_excluded)?;
+                    has_ignored |= sub_ign;
+                    has_unignored |= sub_unign;
+                }
+            }
+            util::PinnedEntryKind::Other => {}
+        }
+        if has_ignored && has_unignored {
+            break;
+        }
+    }
+    Ok((has_ignored, has_unignored))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_others_directory_entries<F>(
+    workdir: &Path,
+    cwd_relative: &Path,
+    tracked: &HashSet<String>,
+    tracked_dirs: &HashSet<String>,
+    dir_matcher: &DirCollapseMatcher,
+    is_excluded: &F,
+    ignored_mode: bool,
+    no_empty_directory: bool,
+) -> io::Result<Vec<String>>
+where
+    F: Fn(&Path, bool) -> bool,
+{
+    let mut out = Vec::new();
+    let root_dir = util::PinnedWorkdir::open_root(workdir)?;
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit<F>(
+        dir: &util::PinnedWorkdir,
+        dir_path: &Path,
+        rel_prefix: &str,
+        cwd_relative: &Path,
+        tracked: &HashSet<String>,
+        tracked_dirs: &HashSet<String>,
+        dir_matcher: &DirCollapseMatcher,
+        is_excluded: &F,
+        ignored_mode: bool,
+        no_empty_directory: bool,
+        out: &mut Vec<String>,
+    ) -> io::Result<()>
+    where
+        F: Fn(&Path, bool) -> bool,
+    {
+        for entry in dir.entries()? {
+            if entry.name == ".libra" || entry.name == ".git" {
+                continue;
+            }
+            let name = entry.name.to_string_lossy().replace('\\', "/");
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let entry_path = dir_path.join(&entry.name);
+            match entry.kind {
+                util::PinnedEntryKind::Symlink | util::PinnedEntryKind::File => {
+                    if tracked.contains(&rel) {
+                        continue;
+                    }
+                    let excluded = is_excluded(&entry_path, false);
+                    if ignored_mode {
+                        if !excluded {
+                            continue;
+                        }
+                    } else if excluded {
+                        continue;
+                    }
+                    out.push(rel);
+                }
+                util::PinnedEntryKind::Dir => {
+                    let rel_slash = format!("{rel}/");
+                    let Some(child) = dir.open_child_dir(&entry)? else {
+                        continue;
+                    };
+                    if child.is_nested_repository(&entry_path) {
+                        if tracked.contains(&rel) {
+                            continue;
+                        }
+                        let excluded = is_excluded(&entry_path, true);
+                        if ignored_mode {
+                            if !excluded {
+                                continue;
+                            }
+                        } else if excluded {
+                            continue;
+                        }
+                        out.push(rel_slash);
+                        continue;
+                    }
+
+                    // When running pathspec-less inside a subdirectory, do not fold
+                    // an ancestor directory above cwd; descend to cwd first.
+                    let is_strict_cwd_ancestor = dir_matcher.is_empty()
+                        && !cwd_relative.as_os_str().is_empty()
+                        && cwd_relative.starts_with(Path::new(&rel))
+                        && cwd_relative != Path::new(&rel);
+                    if is_strict_cwd_ancestor
+                        || tracked.contains(&rel)
+                        || tracked_dirs.contains(&rel)
+                    {
+                        visit(
+                            &child,
+                            &entry_path,
+                            &rel,
+                            cwd_relative,
+                            tracked,
+                            tracked_dirs,
+                            dir_matcher,
+                            is_excluded,
+                            ignored_mode,
+                            no_empty_directory,
+                            out,
+                        )?;
+                        continue;
+                    }
+
+                    let dir_excluded = is_excluded(&entry_path, true);
+                    let can_collapse = dir_matcher.matches_dir(&rel);
+
+                    if !ignored_mode {
+                        if dir_excluded {
+                            continue;
+                        }
+                        if can_collapse {
+                            if !no_empty_directory
+                                || dir_has_visible_untracked(
+                                    &child,
+                                    &entry_path,
+                                    &rel,
+                                    tracked,
+                                    is_excluded,
+                                )?
+                            {
+                                out.push(rel_slash);
+                            }
+                        } else {
+                            visit(
+                                &child,
+                                &entry_path,
+                                &rel,
+                                cwd_relative,
+                                tracked,
+                                tracked_dirs,
+                                dir_matcher,
+                                is_excluded,
+                                ignored_mode,
+                                no_empty_directory,
+                                out,
+                            )?;
+                        }
+                    } else if dir_excluded {
+                        if can_collapse {
+                            if !no_empty_directory || dir_has_any_entry(&child, &entry_path)? {
+                                out.push(rel_slash);
+                            }
+                        } else {
+                            visit(
+                                &child,
+                                &entry_path,
+                                &rel,
+                                cwd_relative,
+                                tracked,
+                                tracked_dirs,
+                                dir_matcher,
+                                is_excluded,
+                                ignored_mode,
+                                no_empty_directory,
+                                out,
+                            )?;
+                        }
+                    } else if can_collapse {
+                        let (has_ignored, has_unignored) = scan_dir_ignored_state(
+                            &child,
+                            &entry_path,
+                            &rel,
+                            tracked,
+                            is_excluded,
+                        )?;
+                        if has_ignored && !has_unignored {
+                            out.push(rel_slash);
+                        } else if has_ignored {
+                            visit(
+                                &child,
+                                &entry_path,
+                                &rel,
+                                cwd_relative,
+                                tracked,
+                                tracked_dirs,
+                                dir_matcher,
+                                is_excluded,
+                                ignored_mode,
+                                no_empty_directory,
+                                out,
+                            )?;
+                        }
+                    } else {
+                        visit(
+                            &child,
+                            &entry_path,
+                            &rel,
+                            cwd_relative,
+                            tracked,
+                            tracked_dirs,
+                            dir_matcher,
+                            is_excluded,
+                            ignored_mode,
+                            no_empty_directory,
+                            out,
+                        )?;
+                    }
+                }
+                util::PinnedEntryKind::Other => {}
+            }
+        }
+        Ok(())
+    }
+
+    visit(
+        &root_dir,
+        workdir,
+        "",
+        cwd_relative,
+        tracked,
+        tracked_dirs,
+        dir_matcher,
+        is_excluded,
+        ignored_mode,
+        no_empty_directory,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 fn pathspec_error_to_cli(error: PathspecError) -> CliError {
@@ -606,8 +1332,19 @@ fn display_path(path: &str, cwd_relative: &Path, full_name: bool) -> String {
     if full_name || cwd_relative.as_os_str().is_empty() {
         return path.to_string();
     }
-    if let Ok(rest) = Path::new(path).strip_prefix(cwd_relative) {
-        return rest.to_string_lossy().into_owned();
+    let has_trailing_slash = path.ends_with('/');
+    let trimmed = path.trim_end_matches('/');
+    if let Ok(rest) = Path::new(trimmed).strip_prefix(cwd_relative) {
+        let rest_str = rest.to_string_lossy();
+        return if has_trailing_slash {
+            if rest_str.is_empty() {
+                "./".to_string()
+            } else {
+                format!("{rest_str}/")
+            }
+        } else {
+            rest_str.into_owned()
+        };
     }
     let depth = cwd_relative.components().count();
     format!("{}{}", "../".repeat(depth), path)

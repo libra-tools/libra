@@ -64,6 +64,8 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | `-p` | `--patch` | | 交互式按 hunk 检出（`checkout -p`）。不给 `<tree-ish>` 时仅从索引恢复所选 hunk 到工作树；给出 `<tree-ish>`（含 `HEAD` 或任意提交）时同步更新索引与工作树。与 `-b`、`-B`、`--orphan` 互斥（`LBR-CLI-002`）。 |
 | | `--auto-advance` | | patch 模式下每次决策后自动前进到下一 hunk/文件（默认行为）。与 `--no-auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时按 Git 语义接受。 |
 | | `--no-auto-advance` | | patch 模式下在 `y`/`n` 后停留在当前 hunk 并启用 `>`/`<` 文件导航。与 `--auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时以 `LBR-CLI-002` 拒绝。 |
+| `-U` | `--unified` | `<n>` | 在 patch 模式下使用 `<n>` 行上下文生成 hunk（默认 3，支持 `-U0`）。未带 `-p`/`--patch` 时以 `LBR-CLI-002` 拒绝。 |
+| | `--inter-hunk-context` | `<n>` | 在 patch 模式下当相邻 hunk 扩展上下文后的间隔不超过 `<n>` 行时将其合并为一个 hunk（复用 `libra diff` 的同一 hunk 合并实现）。未带 `-p`/`--patch` 时以 `LBR-CLI-002` 拒绝。 |
 | | `[<tree-ish>] [--] <pathspec>...` | 位置参数 | 用共享 pathspec magic 恢复路径。没有 `<tree-ish>` 时，从索引恢复工作树。带 `<tree-ish>` 时，从该来源同时恢复索引和工作树。`--` 分隔符可省略；给出 `--` 时强制按路径解释。 |
 
 ### 标志示例

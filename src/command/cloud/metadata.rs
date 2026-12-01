@@ -287,6 +287,139 @@ pub(super) async fn copy_reference_page<C: ConnectionTrait>(
     Ok((copied, last))
 }
 
+fn namespace_ref_config_kind(refname: &str) -> reference::ConfigKind {
+    if refname == "HEAD" {
+        reference::ConfigKind::Head
+    } else if refname.starts_with("refs/tags/") {
+        reference::ConfigKind::Tag
+    } else {
+        reference::ConfigKind::Branch
+    }
+}
+
+const NAMESPACE_PAGE_SIZE: u64 = 256;
+
+/// Copy all Repository-only `namespace_reference` rows into the TEMP projection
+/// table in bounded keyset pages using negative IDs (`-id`, avoiding collision
+/// with positive `main.reference.id` values) and their full
+/// `refs/namespaces/<ns>/...` names.
+pub(super) async fn copy_namespace_references<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<u64, sea_orm::DbErr> {
+    let backend = conn.get_database_backend();
+    let mut copied = 0u64;
+    let mut after_id: Option<i64> = None;
+    loop {
+        let entries = crate::internal::protocol::namespace::list_namespace_refs_page_with_conn(
+            conn,
+            after_id,
+            NAMESPACE_PAGE_SIZE,
+        )
+        .await
+        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+        let Some(last) = entries.last() else {
+            break;
+        };
+        let page_len = entries.len() as u64;
+        after_id = Some(last.id);
+        for entry in entries {
+            let full_name = entry.full_refname();
+            let kind = namespace_ref_config_kind(&entry.refname).to_value();
+            let neg_id = entry.id.checked_neg().ok_or_else(|| {
+                sea_orm::DbErr::Custom(format!(
+                    "namespace_reference id {} cannot be negated for cloud projection",
+                    entry.id
+                ))
+            })?;
+            conn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "INSERT INTO {REFS_COPY_TABLE} ({REFS_COPY_COLUMNS}, has_name, name_key, has_remote, remote_key) \
+                     VALUES (?, ?, ?, ?, NULL, NULL, 1, ?, 0, '')"
+                ),
+                [
+                    neg_id.into(),
+                    full_name.clone().into(),
+                    kind.into(),
+                    entry.target_oid.into(),
+                    full_name.into(),
+                ],
+            ))
+            .await?;
+            copied = copied.saturating_add(1);
+        }
+        if page_len < NAMESPACE_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(copied)
+}
+
+/// Export the full canonical cloud metadata projection bytes (covering both
+/// `reference` and `namespace_reference`) using the same TEMP-table streaming
+/// pipeline used by `cloud sync`.
+pub(super) async fn export_metadata_projection_bytes(
+    conn: &sea_orm::DatabaseConnection,
+) -> CloudResult<Vec<u8>> {
+    let db_err = |error: sea_orm::DbErr| {
+        CloudError::Generic(format!("export cloud metadata projection: {error}"))
+    };
+    prepare_reference_copy(conn).await.map_err(db_err)?;
+    let ref_boundary = conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT MAX(id) AS max_id FROM reference",
+        ))
+        .await
+        .map_err(db_err)?
+        .map(|row| row.try_get::<Option<i64>>("", "max_id"))
+        .transpose()
+        .map_err(db_err)?
+        .flatten();
+    const PAGE_SIZE: usize = 256;
+    if let Some(boundary) = ref_boundary {
+        let mut last_id = i64::MIN;
+        loop {
+            let (copied, last) = copy_reference_page(conn, last_id, boundary, PAGE_SIZE)
+                .await
+                .map_err(db_err)?;
+            match last {
+                Some(last) if copied > 0 => last_id = last,
+                _ => break,
+            }
+            if copied < PAGE_SIZE as u64 {
+                break;
+            }
+        }
+    }
+    copy_namespace_references(conn).await.map_err(db_err)?;
+
+    let mut writer = ReferenceProjectionWriter::new(Vec::new())
+        .map_err(|e| CloudError::Generic(format!("init metadata projection writer: {e}")))?;
+    let mut after: Option<ReferenceProjectionKey> = None;
+    loop {
+        let rows = reference_projection_page(conn, after.as_ref(), PAGE_SIZE)
+            .await
+            .map_err(db_err)?;
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(ReferenceProjectionKey::of(last));
+        for model in &rows {
+            writer
+                .push(model)
+                .map_err(|e| CloudError::Generic(format!("write metadata projection: {e}")))?;
+        }
+        if rows.len() < PAGE_SIZE {
+            break;
+        }
+    }
+    let (bytes, _count) = writer
+        .finish()
+        .map_err(|e| CloudError::Generic(format!("finish metadata projection: {e}")))?;
+    Ok(bytes)
+}
+
 /// The SQL of one projection page from the TEMP copy: with `after`, the
 /// keyset seek past that position.
 fn reference_projection_page_sql(after: bool) -> String {

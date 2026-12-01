@@ -16,7 +16,11 @@ use std::{
 
 use clap::Parser;
 use diffy::ConflictStyle;
-use git_internal::{errors::GitError, hash::HashKind, internal::object::types::ObjectType};
+use git_internal::{
+    errors::GitError,
+    hash::HashKind,
+    internal::{index::Index, object::types::ObjectType},
+};
 use libra_core::internal::scoped_config::{ConfigScope, ScopedConfig};
 use serde::Serialize;
 
@@ -341,8 +345,26 @@ fn read_blob_object(storage: &ClientStorage, oid_str: &str) -> CliResult<Vec<u8>
     })
 }
 
+fn resolve_index_blob_oid(index: &Index, rel_path: &str) -> CliResult<String> {
+    if let Some(object_id) = index.get_hash(rel_path, 0) {
+        return Ok(object_id.to_string());
+    }
+    if (1u8..=3).any(|stage| index.get_hash(rel_path, stage).is_some()) {
+        return Err(CliError::fatal(format!(
+            "path '{rel_path}' is in the index, but not at stage 0"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+    Err(
+        CliError::fatal(format!("path '{rel_path}' is not in the index"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget),
+    )
+}
+
 async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
-    // M554-16 / M554-12: structured output modes (`--json` / `--machine`) are
+    // M554-16 / M554-12 / M554-03: structured output modes (`--json` / `--machine`) are
     // not yet supported with `--object-id` (scheduled for M554-14/15).
     if output.is_json() {
         return Err(CliError::fatal(
@@ -357,22 +379,6 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     let current_spec = parse_object_id_spec(&args.current)?;
     let base_spec = parse_object_id_spec(&args.base)?;
     let other_spec = parse_object_id_spec(&args.other)?;
-
-    // M554-12 supports full SHA-1 blob OIDs only; `:path` index specs land in M554-03.
-    let (current_oid, base_oid, other_oid) = match (current_spec, base_spec, other_spec) {
-        (
-            ObjectIdSpec::FullOid(current_oid),
-            ObjectIdSpec::FullOid(base_oid),
-            ObjectIdSpec::FullOid(other_oid),
-        ) => (current_oid, base_oid, other_oid),
-        _ => {
-            return Err(CliError::fatal(
-                "merge-file --object-id index path ':path' input is not implemented yet",
-            )
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::Unsupported));
-        }
-    };
 
     if util::current_worktree_id().is_some() {
         return Err(CliError::fatal(
@@ -400,8 +406,10 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     }
 
     let expected_hex_len = hash_kind.hex_len();
-    for oid in [&current_oid, &base_oid, &other_oid] {
-        if oid.len() != expected_hex_len {
+    for spec in [&current_spec, &base_spec, &other_spec] {
+        if let ObjectIdSpec::FullOid(oid) = spec
+            && oid.len() != expected_hex_len
+        {
             return Err(CliError::fatal(format!(
                 "object id '{oid}' length ({}) does not match repository hash format ({hash_kind})",
                 oid.len()
@@ -414,15 +422,47 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     // M554-01 config validation still runs before merging.
     let style = resolve_merge_file_conflict_style(true, args.diff3).await?;
 
+    let needs_index = matches!(current_spec, ObjectIdSpec::IndexPath(_))
+        || matches!(base_spec, ObjectIdSpec::IndexPath(_))
+        || matches!(other_spec, ObjectIdSpec::IndexPath(_));
+    let index = if needs_index {
+        let index_file = path::index();
+        Some(
+            Index::load_with_hash_kind(hash_kind, &index_file).map_err(|error| {
+                CliError::fatal(format!("failed to read index: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let resolve_spec = |spec: ObjectIdSpec| -> CliResult<String> {
+        match spec {
+            ObjectIdSpec::FullOid(oid) => Ok(oid),
+            ObjectIdSpec::IndexPath(rel_path) => match index.as_ref() {
+                Some(idx) => resolve_index_blob_oid(idx, &rel_path),
+                None => Err(CliError::fatal("index was not loaded for ':path' spec")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::InternalInvariant)),
+            },
+        }
+    };
+
+    let current_oid = resolve_spec(current_spec)?;
+    let base_oid = resolve_spec(base_spec)?;
+    let other_oid = resolve_spec(other_spec)?;
+
     let storage = ClientStorage::try_init(path::objects())?;
     let current = read_blob_object(&storage, &current_oid)?;
     let base = read_blob_object(&storage, &base_oid)?;
     let other = read_blob_object(&storage, &other_oid)?;
 
     for (label, bytes) in [
-        (&current_oid, &current),
-        (&base_oid, &base),
-        (&other_oid, &other),
+        (&args.current, &current),
+        (&args.base, &base),
+        (&args.other, &other),
     ] {
         if bytes.contains(&0) {
             return Err(
@@ -445,9 +485,12 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         args.labels
             .first()
             .map(String::as_str)
-            .unwrap_or(&current_oid),
-        args.labels.get(1).map(String::as_str).unwrap_or(&base_oid),
-        args.labels.get(2).map(String::as_str).unwrap_or(&other_oid),
+            .unwrap_or(&args.current),
+        args.labels.get(1).map(String::as_str).unwrap_or(&args.base),
+        args.labels
+            .get(2)
+            .map(String::as_str)
+            .unwrap_or(&args.other),
     ];
     let effective_driver = if args.union {
         BuiltinMergeDriver::Union

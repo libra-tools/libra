@@ -7,8 +7,8 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`--add`、`--remove`、`--cacheinfo <mode>,<object>,<path>`（mode ∈ 100644/100755/120000/160000；对象登记时无需已存在，与 Git 一致；后续 `write-tree`/`commit` 会校验 blob/tree 对象存在和类型），`--json`/`--machine`，`--force-remove`（issues/490 SW-02），`--skip-worktree`/`--no-skip-worktree`（issues/490 SW-07），`--refresh`/`--really-refresh`/`-q`/`--ignore-missing`/`--unmerged`、`--chmod=(+|-)x`、`--info-only`、`--verbose`、`--index-info`/`--stdin`/`-z`（issues/479 UI-01/UI-02/UI-03）。
-- 未公开（延后）：`--assume-unchanged`/`--no-assume-unchanged`（DEFER-02）、`--unresolve`/`--again`（DEFER-01）等。
+- 已支持：`--add`、`--remove`、`--cacheinfo <mode>,<object>,<path>` / `<mode> <object> <path>`（对象登记时无需已存在，与 Git 一致；后续 `write-tree`/`commit` 会校验 blob/tree 对象存在和类型），`--json`/`--machine`，`--force-remove`（issues/490 SW-02），`--skip-worktree`/`--no-skip-worktree`（issues/490 SW-07），`--refresh`/`--really-refresh`/`-q`/`--ignore-missing`/`--unmerged`、`--chmod=(+|-)x`、`--info-only`、`--verbose`、`--index-info`/`--stdin`/`-z`（issues/479 UI-01/UI-02/UI-03），`--again`（issues/540 UX-04）。
+- 不支持（延后）：`--assume-unchanged`/`--no-assume-unchanged`（DEFER-UX-01）、`--unresolve`（DEFER-UX-02）、`-g`（DEFER-UX-03）。
 
 ## 设计方案
 
@@ -20,7 +20,8 @@
 - `--index-info` 行格式（git `builtin/update-index.c` 语义）：`<mode> SP <oid> TAB <path>`、`<mode> SP <type> SP <oid> TAB <path>`（type token 忽略）、`<mode> SP <oid> SP <stage> TAB <path>`（stage 0-3）；`mode 0` 删除全部 stage（oid 仍需为合法 hex 长度）；写 stage-0 会移除更高 stage，写 stage-1/2/3 保留 stage-0（与 git 2.56 实跑一致）；`"` 引号路径仅在 LF 模式做 C 风格 unquote；`verify_path` 拒绝的路径软跳过（git 行为）。
 - `--refresh` 家族（ADR-PL-06）：`src/command/refresh.rs` 为 `add --refresh` 与 `update-index --refresh` 共享的单一实现（`filter_refresh_candidates`/`refresh_candidates`），按 git 2.56 实跑语义：stat-only 漂移静默刷新、内容修改/文件缺失 → stdout `<path>: needs update` + exit 1、未合并 → `<path>: needs merge` + exit 1；`-q` 抑制「needs update」行与退出码但不抑制「needs merge」；`--ignore-missing` 跳过缺失文件；`--unmerged` 跳过未合并条目；`--really-refresh` ≡ `--refresh`（无 assume-unchanged 位，文档化等价）；带位置路径时仍刷新整个 index（git 实跑行为）。哈希用 `command::calc_file_blob_hash`（正确 blob 哈希），不复用 `git_internal::Index::refresh` 的裸内容哈希。
 - `--chmod=(+|-)x`（ADR-PL-06/UI-03）：`refresh::chmod_entry` 为 `add` 与 `update-index` 共享的单一 mode 翻转实现；按 argv 位置作用于其后路径直至被覆盖（t2107:93-97 矩阵）；非普通文件/未跟踪且无 `--add` → 128。
-- 重新暂存（位置路径、`--stdin`、`--info-only`）统一经 `update_preserving_file_mode_except_intent` 写入，清除 intent-to-add 位（ADR-UX-07 / UX-03）；`--cacheinfo` 仍继承扩展位（DEFER-UX-04）。3 个 `ux03_*` 门（`ux03_positional_clears_ita`、`ux03_stdin_clears_ita`、`ux03_info_only_clears_ita`）及门集合校验均通过。
+- 重新暂存（位置路径、`--stdin`、`--info-only`、`--again`）统一经 `update_preserving_file_mode_except_intent` 写入，清除 intent-to-add 位（ADR-UX-07 / UX-03）；`--cacheinfo` 仍继承扩展位（DEFER-UX-04）。3 个 `ux03_*` 门（`ux03_positional_clears_ita`、`ux03_stdin_clears_ita`、`ux03_info_only_clears_ita`）及门集合校验均通过。
+- `--again`（UX-04，ADR-UX-06，2026-12-01）：长选项 `--again` 在 `ordered_operations_from` 中消费其后全部令牌为 pathspec 并结束漫游（`--again=<值>` 129 U 型拒绝）；空串 pathspec 128 UF 型拒绝；无 pathspec 且在子目录时以 `["."]` 解析；`HEAD` 提交与树仅通过 `ClientStorage::try_init_local(path::objects())` + `load_commit_with_storage`/`load_tree_with_storage` 本地按候选路径惰性逐级读取并缓存（pathspec 之外子树不读；读取失败 fail-closed 报 `LBR-REPO-002`/128）；冻结与 `HEAD`（mode 或 oid）不同的 stage-0 候选后复用 `process_one_path`（`chmod=None`、`add=true`，且 `--add --remove` 仅把 `NotFound`/`NotADirectory` 当作缺失，其余 `stat` 错误报 `cannot stat` / `LBR-IO-001`）。共享 `OutputConfig::resolve_from_argv` 在 `update-index` 之后跳过 `--cacheinfo` 操作数并在 `--again`/`--again=` 处停止扫描，同时修正裸 `--color` 不消费下一令牌。debug 故障注入点（仅 `debug_assertions` 且 `LIBRA_TEST=1`）：`LIBRA_TEST_UPDATE_INDEX_FAIL_HEAD_RESOLVE`、`LIBRA_TEST_UPDATE_INDEX_EVICT_BLOB`、`LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST`。UX-04 覆盖 149 个 `ux04_*` 集成门 + 10 个 `ux04_unit_*` 单元门。
 - `--info-only`：`stage_working_tree_path(info_only=true)` 走 `calc_file_blob_hash` + `verified_index_entry`，不调用 `blob.try_save()`——暂存路径本身不写对象（操作日志快照可能捕获工作树内容，属既有独立行为，已登记为文档化差异）。
 - `--verbose`：stdout 逐条 `add '<path>'` / `remove '<path>'` / `chmod (+|-)x '<path>'`（human 模式；JSON 与全局 `-q` 保持机器输出）。
 - 安全：`--cacheinfo` path 与 `--add` 路径均拒绝逃出 worktree（path-traversal/绝对路径）；`--cacheinfo` 不写对象（仅注册），与 Git 一致；对象登记时不要求存在，但 `write-tree`/`commit` 的 P0-09 预检会在写 tree/commit 前 fail-closed（`LBR-REPO-002`）。
@@ -56,7 +57,7 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容差异项 | `--assume-unchanged`/`--no-assume-unchanged`（DEFER-02）、`--unresolve`/`--again`（DEFER-01） | 延后；按需补齐并同步矩阵与测试。`--force-remove`（SW-02）、`--skip-worktree`/`--no-skip-worktree`（SW-07）、stat 刷新/`--chmod`/`--index-info`/`--stdin`/`--info-only`/`--verbose`（issues/479 UI-01/02/03）已实现。 |
+| 兼容差异项 | `--assume-unchanged`/`--no-assume-unchanged`（DEFER-UX-01）、`--unresolve`（DEFER-UX-02）、`-g`（DEFER-UX-03） | 显式不支持并延后：`--assume-unchanged` 与 #637 之前的遗留 `CE_VALID` 位冲突且需跨多命令生效；`--unresolve` 依赖 resolve-undo 索引扩展；`-g` 待漫游器支持短选项簇后再考虑。`--again` 已由 issues/540 UX-04 交付。 |
 
 ## 维护要求
 

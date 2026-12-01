@@ -589,6 +589,16 @@ impl Reflog {
         Ok(())
     }
 
+    /// Rename all reflog entries from `old_ref_name` to `new_ref_name` inside
+    /// an existing connection/transaction without appending an extra record.
+    pub async fn rename_ref_with_conn<C: ConnectionTrait>(
+        db: &C,
+        old_ref_name: &str,
+        new_ref_name: &str,
+    ) -> Result<(), ReflogError> {
+        Self::rename_reflog_with_conn(db, old_ref_name, new_ref_name, None).await
+    }
+
     /// lore.md 2.1: scope a HEAD-reflog query to the current worktree (branch
     /// reflogs are shared, unscoped).
     fn scope_head(

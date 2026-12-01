@@ -880,10 +880,10 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         )));
     }
 
-    // `--signature-file` reads the footer text from a file; resolve it into the
-    // same slot `--signature` uses (the two are mutually exclusive). Trailing
-    // newlines are trimmed so the footer is rendered consistently. Skip the read
-    // entirely under `--no-signature`, which suppresses the footer regardless.
+    // `--signature-file` reads the footer text verbatim from a file (matching
+    // Git's `print_signature`, which preserves leading/trailing newlines) and
+    // stores it in the same slot `--signature` uses. Skip the read entirely
+    // under `--no-signature`, which suppresses the footer regardless.
     if !args.no_signature
         && let Some(path) = args.signature_file.clone()
     {
@@ -891,7 +891,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             CliError::failure(format!("failed to read signature file '{path}': {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-        args.signature = Some(content.trim_end_matches('\n').to_string());
+        args.signature = Some(content);
     }
 
     // 2. Resolve revision range
@@ -1744,18 +1744,21 @@ async fn render_notes_block(
 }
 
 /// Append the patch signature footer (`-- \n<sig>\n\n`), mirroring Git's
-/// `print_signature`: `--no-signature` omits it entirely; `--signature <s>`
-/// sets the text; otherwise the libra version is used. If the signature text
-/// already ends with `\n`, no extra newline is added before the trailing blank
-/// line.
+/// `print_signature`: `--no-signature` or an empty signature omits it entirely;
+/// `--signature <s>` / `--signature-file <f>` / `format.signature` sets the
+/// text; otherwise `libra <version>` is used. If the signature text already
+/// ends with `\n`, no extra newline is added before the trailing blank line.
 fn push_signature(out: &mut String, args: &FormatPatchArgs) {
     if args.no_signature {
         return;
     }
     let sig = match &args.signature {
         Some(sig) => sig.as_str(),
-        None => env!("CARGO_PKG_VERSION"),
+        None => concat!("libra ", env!("CARGO_PKG_VERSION")),
     };
+    if sig.is_empty() {
+        return;
+    }
     out.push_str("-- \n");
     out.push_str(sig);
     if !sig.ends_with('\n') {
@@ -3451,6 +3454,17 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             if enabled {
                 args.base = Some("auto".to_string());
             }
+        }
+    }
+    if !args.no_signature
+        && args.signature.is_none()
+        && args.signature_file.is_none()
+        && let Some(value) = read_format_config("format.signature").await?
+    {
+        if value.is_empty() {
+            args.no_signature = true;
+        } else {
+            args.signature = Some(value);
         }
     }
     // `format.attach` supplies the boundary: a non-empty value (including the

@@ -180,6 +180,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | Git 命令 | Libra 状态 | 安全工作流 | 文档 |
 |----------|------------|------------|------|
 | `git send-email` | 没有 `libra send-email`；Libra 不执行 SMTP 投递 | 用 `libra format-patch` 生成，再用 stock Git 或其他 mailer 校验/发送 | [send-email.md](send-email.md) |
+| `git sparse-checkout` | 在 `Commands` 枚举之外按 D10 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128 / fine 8，零写入） | 参阅 D10 策略说明（`sparse-view` 只读视图 / `update-index --skip-worktree`） | [sparse-checkout.md](sparse-checkout.md) |
 
 ### 其它已注册命令
 

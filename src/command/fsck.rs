@@ -2273,13 +2273,23 @@ async fn build_object_name_map() -> std::collections::HashMap<String, String> {
             }
             Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
                 let db_conn = db::get_db_conn_instance().await;
-                let refs = reference::Entity::find()
+                let mut refs: Vec<(String, String)> = reference::Entity::find()
                     .all(&db_conn)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|r| r.commit.map(|c| (c, r.name.unwrap_or_default())))
                     .collect();
+                if let Ok(ns_refs) =
+                    crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(
+                        &db_conn,
+                    )
+                    .await
+                {
+                    for entry in ns_refs {
+                        refs.push((entry.target_oid.clone(), entry.full_refname()));
+                    }
+                }
                 let logs = reflog::Entity::find()
                     .all(&db_conn)
                     .await
@@ -2597,6 +2607,19 @@ async fn collect_reachability_context(storage: &ClientStorage) -> CliResult<Reac
                 if let Some(commit_hash_str) = &ref_entry.commit
                     && let Some(hash) = parse_object_hash(commit_hash_str)
                 {
+                    ctx.refs_reachable.insert(hash);
+                }
+            }
+
+            // I1048-11: include Repository-only `namespace_reference` tips as reachable roots.
+            let ns_refs =
+                crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(&db_conn)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load namespace refs: {}", e))
+                    })?;
+            for entry in ns_refs {
+                if let Some(hash) = parse_object_hash(&entry.target_oid) {
                     ctx.refs_reachable.insert(hash);
                 }
             }
@@ -3620,13 +3643,25 @@ async fn check_refs(storage: &ClientStorage, connectivity_only: bool) -> CliResu
             }
             crate::storage::StorageBackendKind::Sqlite => {
                 let db_conn = db::get_db_conn_instance().await;
-                reference::Entity::find()
+                let mut refs: Vec<(Option<String>, Option<String>)> = reference::Entity::find()
                     .all(&db_conn)
                     .await
                     .map_err(|e| CliError::fatal(format!("failed to load refs: {}", e)))?
                     .into_iter()
                     .map(|r| (r.name, r.commit))
-                    .collect()
+                    .collect();
+                let ns_refs =
+                    crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(
+                        &db_conn,
+                    )
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load namespace refs: {}", e))
+                    })?;
+                for entry in ns_refs {
+                    refs.push((Some(entry.full_refname()), Some(entry.target_oid)));
+                }
+                refs
             }
         };
 

@@ -949,6 +949,8 @@ async fn test_force_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        format: None,
+        omit_empty: false,
     })
     .await;
     let after = read_tag_oid("v1.0").await;
@@ -1083,6 +1085,8 @@ async fn test_delete_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        format: None,
+        omit_empty: false,
     })
     .await;
     assert_tag_absent("to-delete").await;
@@ -1163,6 +1167,8 @@ async fn test_annotation_lines_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        format: None,
+        omit_empty: false,
     })
     .await;
 
@@ -1230,6 +1236,8 @@ async fn test_annotation_lines_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        format: None,
+        omit_empty: false,
     })
     .await;
 
@@ -6628,5 +6636,314 @@ fn tg10_leading_zero_vector() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "v1.001\nv1.01\nv1.010\nv1.09\nv1.0\nv1.0-rc1\nv1.0.0\nv1.0a\nv1.1\nv1.9\nv1.10\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TG-11 (issues/533.md): `--format` and `--omit-empty`
+// ---------------------------------------------------------------------------
+
+tag_refusal_gates!(
+    R tg11_unsupported_atom__code, tg11_unsupported_atom__exit, tg11_unsupported_atom__stdout,
+      tg11_unsupported_atom__state;
+    fixture = tag533_f1,
+    argv = &["tag", "-l", "--format=%(trailers)"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg11_unsupported_atom__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "-l", "--format=%(trailers)"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: unsupported for-each-ref format atom",
+        "stderr={stderr}"
+    );
+}
+
+tag_refusal_gates!(
+    R tg11_bad_format_no_match__code, tg11_bad_format_no_match__exit,
+      tg11_bad_format_no_match__stdout, tg11_bad_format_no_match__state;
+    fixture = tag533_f1,
+    argv = &["tag", "-l", "--format=%(no_such_atom)", "__no_match__"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg11_bad_format_no_match__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--format=%(no_such_atom)", "__no_match__"],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: unsupported for-each-ref format atom",
+        "stderr={stderr}"
+    );
+}
+
+tag_refusal_gates!(
+    R tg11_bad_format_verify_none__code, tg11_bad_format_verify_none__exit,
+      tg11_bad_format_verify_none__stdout, tg11_bad_format_verify_none__state;
+    fixture = tag533_f1,
+    argv = &["tag", "-v", "--format=%(no_such_atom)"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg11_bad_format_verify_none__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "-v", "--format=%(no_such_atom)"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: unsupported for-each-ref format atom",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn tg11_sorted_format() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-l",
+            "--format=%(refname)",
+            "--sort=-refname",
+            "v[12]*",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_sorted_format");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refs/tags/v2.0\nrefs/tags/v1.0\n"
+    );
+}
+
+#[test]
+fn tg11_literal_prefix() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--format=refname : %(refname)", "v1*"],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_literal_prefix");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refname : refs/tags/v1.0\n"
+    );
+}
+
+#[test]
+fn tg11_objecttype_atoms() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-l",
+            "--format=%(refname:short) %(objecttype) %(*objecttype)",
+            "v[12]*",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_objecttype_atoms");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v1.0 commit \nv2.0 tag commit\n"
+    );
+}
+
+#[test]
+fn tg11_empty_lines_kept() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-l",
+            "--format=%(if:equals=refs/tags/v1.0)%(refname)%(then)%(refname)%(end)",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_empty_lines_kept");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\n\nrefs/tags/v1.0\n\n\n\n"
+    );
+}
+
+#[test]
+fn tg11_omit_empty() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-l",
+            "--omit-empty",
+            "--format=%(if:equals=refs/tags/v1.0)%(refname)%(then)%(refname)%(end)",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_omit_empty");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "refs/tags/v1.0\n");
+}
+
+#[test]
+fn tg11_color_global() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "--color=always",
+            "tag",
+            "-l",
+            "--format=%(color:red)%(refname:short)",
+            "v1.0",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_color_global");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\x1b[31mv1.0\x1b[m\n");
+}
+
+#[test]
+fn tg11_color_after_subcommand() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "--color",
+            "--format=%(color:red)%(refname:short)",
+            "--list",
+            "v1.0",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_color_after_subcommand");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\x1b[31mv1.0\x1b[m\n");
+}
+
+#[test]
+fn tg11_format_beats_n() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "-n", "--format=%(refname)", "v1*"],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_format_beats_n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "refs/tags/v1.0\n");
+}
+
+#[test]
+fn tg11_format_columns() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--column", "--format=%(refname)", "v*"],
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&out, "tg11_format_columns");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refs/tags/v1.0  refs/tags/v2.0  refs/tags/v3.0  refs/tags/v4.0\n"
+    );
+}
+
+#[test]
+fn tg11_create_ignores_format() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "--format=%(refname)", "newtagf"], &[]);
+    assert_cli_success(&out, "tg11_create_ignores_format");
+    let tag_oid = tag533_run(repo.path(), &["rev-parse", "newtagf"], &[]);
+    let head_oid = tag533_run(repo.path(), &["rev-parse", "HEAD"], &[]);
+    assert_cli_success(&tag_oid, "rev-parse newtagf");
+    assert_cli_success(&head_oid, "rev-parse HEAD");
+    assert_eq!(tag_oid.stdout, head_oid.stdout);
+}
+
+#[test]
+fn tg11_delete_ignores_format() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "-d", "--format=x", "v4.0"], &[]);
+    assert_cli_success(&out, "tg11_delete_ignores_format");
+    let refs = tag533_run(repo.path(), &["show-ref", "--tags"], &[]);
+    assert_cli_success(&refs, "show-ref --tags");
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains("refs/tags/v4.0"),
+        "v4.0 should be deleted"
+    );
+}
+
+#[test]
+fn tg11_json_ignores_format() {
+    let repo = tag533_f1();
+    let with_fmt = tag533_run(
+        repo.path(),
+        &["--json", "tag", "-l", "--format=%(refname)", "v1*"],
+        &[],
+    );
+    let without_fmt = tag533_run(repo.path(), &["--json", "tag", "-l", "v1*"], &[]);
+    assert_cli_success(&with_fmt, "tg11_json_ignores_format with format");
+    assert_cli_success(&without_fmt, "tg11_json_ignores_format without format");
+    let actual: Value = serde_json::from_slice(&with_fmt.stdout).expect("parse json with format");
+    let expected: Value =
+        serde_json::from_slice(&without_fmt.stdout).expect("parse json without format");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn tg11_verify_format() {
+    let repo = tag533_fsig();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-v", "--format=%(refname:short)", "sg1"],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_verify_format");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "sg1\n");
+}
+
+#[test]
+fn tg11_format_lstrip_rstrip_i64_min_no_panic() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-l",
+            "--format=%(refname:lstrip=-9223372036854775808)|%(refname:rstrip=-9223372036854775808)",
+            "v1.0",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg11_format_lstrip_rstrip_i64_min_no_panic");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refs/tags/v1.0|refs/tags/v1.0\n"
     );
 }

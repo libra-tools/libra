@@ -1471,7 +1471,7 @@ pub(crate) async fn gc_worktree_scoped_rows_strict(
             Ok(())
         }
         WorktreeDb::Sqlite(conn) => {
-            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
             let mut stmts = vec![
                 "DELETE FROM reference WHERE worktree_id = ? AND kind = 'Head'",
                 "DELETE FROM reflog WHERE worktree_id = ?",
@@ -1498,8 +1498,27 @@ pub(crate) async fn gc_worktree_scoped_rows_strict(
             if has_bisect_table {
                 stmts.push("DELETE FROM bisect_state WHERE worktree_id = ?");
             }
+            // SY-13 (issues/556): include worktree-scoped `symbolic_reference`
+            // rows (`worktree_id = ?`, never matching shared `worktree_id IS NULL`
+            // rows or other worktrees). Tolerate pre-SY-01 databases that lack
+            // the table, while propagating real DB errors fail-closed.
+            let has_symbolic_reference_table = conn
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'symbolic_reference'",
+                ))
+                .await
+                .map_err(|e| format!("inspect symbolic_reference table: {e}"))?
+                .is_some();
+            if has_symbolic_reference_table {
+                stmts.push("DELETE FROM symbolic_reference WHERE worktree_id = ?");
+            }
+            let txn = conn
+                .begin()
+                .await
+                .map_err(|e| format!("begin worktree scoped GC transaction: {e}"))?;
             for sql in stmts {
-                conn.execute_raw(Statement::from_sql_and_values(
+                txn.execute_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     sql,
                     [worktree_id.into()],
@@ -1507,6 +1526,9 @@ pub(crate) async fn gc_worktree_scoped_rows_strict(
                 .await
                 .map_err(|e| format!("{sql}: {e}"))?;
             }
+            txn.commit()
+                .await
+                .map_err(|e| format!("commit worktree scoped GC transaction: {e}"))?;
             Ok(())
         }
     }

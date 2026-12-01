@@ -1909,6 +1909,920 @@ pub fn list_workdir_files_unfiltered() -> io::Result<Vec<PathBuf>> {
     list_files(&working_dir())
 }
 
+fn is_git_directory_layout(git_dir: &Path) -> bool {
+    let has_head = fs::metadata(git_dir.join("HEAD")).is_ok_and(|meta| meta.is_file());
+    if !has_head {
+        return false;
+    }
+    let has_objects = fs::metadata(git_dir.join("objects")).is_ok_and(|meta| meta.is_dir());
+    let has_refs = fs::metadata(git_dir.join("refs")).is_ok_and(|meta| meta.is_dir());
+    let has_commondir = fs::metadata(git_dir.join("commondir")).is_ok_and(|meta| meta.is_file());
+    (has_objects && has_refs) || has_commondir
+}
+
+fn is_libra_directory_layout(libra_dir: &Path) -> bool {
+    if fs::metadata(libra_dir.join("libra.db")).is_ok_and(|meta| meta.is_file())
+        || fs::metadata(libra_dir.join("libra.redb")).is_ok_and(|meta| meta.is_file())
+        || fs::metadata(libra_dir.join("redb")).is_ok_and(|meta| meta.is_dir())
+        || fs::metadata(libra_dir.join("storage-format.json")).is_ok_and(|meta| meta.is_file())
+    {
+        return true;
+    }
+    let has_objects = fs::metadata(libra_dir.join("objects")).is_ok_and(|meta| meta.is_dir());
+    let has_head = fs::metadata(libra_dir.join("HEAD")).is_ok_and(|meta| meta.is_file());
+    let has_refs = fs::metadata(libra_dir.join("refs")).is_ok_and(|meta| meta.is_dir());
+    has_objects && (has_head || has_refs)
+}
+
+fn resolve_gitdir_pointer_file(parent_dir: &Path, pointer_file: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let file = fs::File::open(pointer_file).ok()?;
+    let mut buf = Vec::new();
+    file.take(4096).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let first_line = text.lines().next()?;
+    let raw_target = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| first_line.strip_prefix("libradir:"))?
+        .trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw_target);
+    if target.is_absolute() {
+        Some(target.to_path_buf())
+    } else {
+        Some(parent_dir.join(target))
+    }
+}
+
+/// Return `true` when `dir` is a nested Git or Libra repository boundary
+/// (Git `is_git_directory` / `read_gitfile_gently` semantics plus Libra's
+/// `.libra` storage layout). Does not follow symlinks on the marker itself and
+/// treats empty/corrupt `.git`/`.libra` placeholders as ordinary directories.
+pub fn is_nested_repository_dir(dir: &Path) -> bool {
+    let dot_git = dir.join(GIT_DIR);
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.file_type().is_dir() && is_git_directory_layout(&dot_git) {
+            return true;
+        }
+        if meta.file_type().is_file()
+            && let Some(target) = resolve_gitdir_pointer_file(dir, &dot_git)
+            && is_git_directory_layout(&target)
+        {
+            return true;
+        }
+    }
+
+    let dot_libra = dir.join(ROOT_DIR);
+    if let Ok(meta) = fs::symlink_metadata(&dot_libra) {
+        if meta.file_type().is_dir() && is_libra_directory_layout(&dot_libra) {
+            return true;
+        }
+        if meta.file_type().is_file()
+            && let Some(target) = resolve_gitdir_pointer_file(dir, &dot_libra)
+            && (is_libra_directory_layout(&target) || is_git_directory_layout(&target))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(unix)]
+fn unix_errno_location() -> *mut libc::c_int {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "hurd",
+        target_os = "fuchsia",
+        target_os = "redox",
+    ))]
+    {
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        unsafe { libc::__error() }
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        unsafe { libc::___errno() }
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "emscripten",
+            target_os = "hurd",
+            target_os = "fuchsia",
+            target_os = "redox",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "solaris",
+            target_os = "illumos",
+        ))
+    ))]
+    {
+        unsafe extern "C" {
+            fn __errno() -> *mut libc::c_int;
+        }
+        unsafe { __errno() }
+    }
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_errno(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => true,
+        #[cfg(target_os = "freebsd")]
+        Some(libc::EMLINK) => true,
+        #[cfg(target_os = "netbsd")]
+        Some(libc::EFTYPE) => true,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+struct OwnedDir {
+    ptr: *mut libc::DIR,
+}
+
+#[cfg(unix)]
+impl OwnedDir {
+    fn from_file(dir: fs::File) -> io::Result<Self> {
+        use std::os::fd::IntoRawFd;
+        let fd = dir.into_raw_fd();
+        // SAFETY: `fd` is a valid, freshly opened directory descriptor; on
+        // success `fdopendir` takes ownership and `Drop` closes it via
+        // `closedir`.
+        let ptr = unsafe { libc::fdopendir(fd) };
+        if ptr.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so we still own `fd`.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+        Ok(Self { ptr })
+    }
+
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        // SAFETY: `self.ptr` is a live `DIR*` owned by `self`.
+        unsafe { libc::dirfd(self.ptr) }
+    }
+
+    fn next_entry(&mut self) -> Option<io::Result<(std::ffi::CString, u8)>> {
+        loop {
+            // SAFETY: Clearing thread-local errno before `readdir` lets us
+            // distinguish EOF (`NULL` with `errno == 0`) from an I/O error.
+            unsafe {
+                *unix_errno_location() = 0;
+            }
+            // SAFETY: `self.ptr` is a live `DIR*` accessed exclusively through
+            // `&mut self`, and the entry's `d_name` bytes are copied out before
+            // the next call.
+            let entry = unsafe { libc::readdir(self.ptr) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) == 0 {
+                    return None;
+                }
+                return Some(Err(err));
+            }
+            // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+            let c_name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            // SAFETY: `entry` is non-null.
+            let d_type = unsafe { (*entry).d_type };
+            return Some(Ok((c_name.to_owned(), d_type)));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was returned by `fdopendir` and is closed once.
+            unsafe {
+                libc::closedir(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_raw(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir_fd` is a live directory fd, `name` is NUL-terminated, and
+    // `st` points to valid writable storage for `libc::stat`.
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), st.as_mut_ptr(), flags) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(unix)]
+fn fstatat_is_file(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> bool {
+    fstatat_raw(dir_fd, name, 0).is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
+}
+
+#[cfg(unix)]
+fn fstatat_is_dir(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> bool {
+    fstatat_raw(dir_fd, name, 0).is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+}
+
+#[cfg(unix)]
+fn open_child_dir_no_follow(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> io::Result<fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `parent_fd` is a live directory fd and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was freshly returned by `openat` and ownership transfers here.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn resolve_gitdir_pointer_fd(
+    parent_dir: &Path,
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> Option<PathBuf> {
+    use std::{io::Read, os::fd::FromRawFd};
+
+    // SAFETY: `dir_fd` is a live directory fd and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was freshly returned by `openat` and ownership transfers here.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(4096).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let first_line = text.lines().next()?;
+    let raw_target = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| first_line.strip_prefix("libradir:"))?
+        .trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw_target);
+    if target.is_absolute() {
+        Some(target.to_path_buf())
+    } else {
+        Some(parent_dir.join(target))
+    }
+}
+
+#[cfg(unix)]
+fn is_git_directory_layout_fd(git_fd: std::os::fd::RawFd) -> bool {
+    if !fstatat_is_file(git_fd, c"HEAD") {
+        return false;
+    }
+    let has_objects = fstatat_is_dir(git_fd, c"objects");
+    let has_refs = fstatat_is_dir(git_fd, c"refs");
+    let has_commondir = fstatat_is_file(git_fd, c"commondir");
+    (has_objects && has_refs) || has_commondir
+}
+
+#[cfg(unix)]
+fn is_libra_directory_layout_fd(libra_fd: std::os::fd::RawFd) -> bool {
+    if fstatat_is_file(libra_fd, c"libra.db")
+        || fstatat_is_file(libra_fd, c"libra.redb")
+        || fstatat_is_dir(libra_fd, c"redb")
+        || fstatat_is_file(libra_fd, c"storage-format.json")
+    {
+        return true;
+    }
+    let has_objects = fstatat_is_dir(libra_fd, c"objects");
+    let has_head = fstatat_is_file(libra_fd, c"HEAD");
+    let has_refs = fstatat_is_dir(libra_fd, c"refs");
+    has_objects && (has_head || has_refs)
+}
+
+#[cfg(unix)]
+fn is_nested_repository_dir_fd(dir_fd: std::os::fd::RawFd, dir_path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    if let Ok(st) = fstatat_raw(dir_fd, c".git", libc::AT_SYMLINK_NOFOLLOW) {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if let Ok(dot_git) = open_child_dir_no_follow(dir_fd, c".git")
+                    && is_git_directory_layout_fd(dot_git.as_raw_fd())
+                {
+                    return true;
+                }
+            }
+            libc::S_IFREG => {
+                if let Some(target) = resolve_gitdir_pointer_fd(dir_path, dir_fd, c".git")
+                    && is_git_directory_layout(&target)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(st) = fstatat_raw(dir_fd, c".libra", libc::AT_SYMLINK_NOFOLLOW) {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if let Ok(dot_libra) = open_child_dir_no_follow(dir_fd, c".libra")
+                    && is_libra_directory_layout_fd(dot_libra.as_raw_fd())
+                {
+                    return true;
+                }
+            }
+            libc::S_IFREG => {
+                if let Some(target) = resolve_gitdir_pointer_fd(dir_path, dir_fd, c".libra")
+                    && (is_libra_directory_layout(&target) || is_git_directory_layout(&target))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// File type reported by [`PinnedWorkdir::entries`] without following symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedEntryKind {
+    File,
+    Symlink,
+    Dir,
+    Other,
+}
+
+/// One directory entry yielded by [`PinnedWorkdir::entries`].
+pub struct PinnedDirEntry {
+    pub name: std::ffi::OsString,
+    pub kind: PinnedEntryKind,
+    #[cfg(unix)]
+    raw_name: std::ffi::CString,
+}
+
+/// Descriptor-pinned directory handle for race-free worktree traversal.
+///
+/// - On Unix, wraps an open directory descriptor (`O_DIRECTORY | O_CLOEXEC`) and
+///   opens children exclusively via `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+/// - On Windows, wraps a reparse-safe directory handle opened via
+///   [`crate::utils::beneath`] (`open_root` / `open_beneath` / `read_dir_fd`),
+///   which enumerates via `GetFileInformationByHandleEx` and rejects symlinks
+///   and directory junctions without following them.
+/// - On other platforms where handle-pinned traversal is unavailable,
+///   [`PinnedWorkdir::open_root`] fails closed with `io::ErrorKind::Unsupported`.
+pub struct PinnedWorkdir {
+    #[cfg(any(unix, windows))]
+    dir: fs::File,
+}
+
+#[cfg(windows)]
+fn windows_dir_has_git_layout(git_dir: &fs::File) -> bool {
+    let has_head = crate::utils::beneath::lstat_beneath(git_dir, Path::new("HEAD"))
+        .is_ok_and(|st| st.is_file && !st.is_symlink);
+    if !has_head {
+        return false;
+    }
+    let has_objects = crate::utils::beneath::lstat_beneath(git_dir, Path::new("objects"))
+        .is_ok_and(|st| st.is_dir && !st.is_symlink);
+    let has_refs = crate::utils::beneath::lstat_beneath(git_dir, Path::new("refs"))
+        .is_ok_and(|st| st.is_dir && !st.is_symlink);
+    let has_commondir = crate::utils::beneath::lstat_beneath(git_dir, Path::new("commondir"))
+        .is_ok_and(|st| st.is_file && !st.is_symlink);
+    (has_objects && has_refs) || has_commondir
+}
+
+#[cfg(windows)]
+fn windows_dir_has_libra_layout(libra_dir: &fs::File) -> bool {
+    for file_marker in ["libra.db", "libra.redb", "storage-format.json"] {
+        if crate::utils::beneath::lstat_beneath(libra_dir, Path::new(file_marker))
+            .is_ok_and(|st| st.is_file && !st.is_symlink)
+        {
+            return true;
+        }
+    }
+    if crate::utils::beneath::lstat_beneath(libra_dir, Path::new("redb"))
+        .is_ok_and(|st| st.is_dir && !st.is_symlink)
+    {
+        return true;
+    }
+    let has_objects = crate::utils::beneath::lstat_beneath(libra_dir, Path::new("objects"))
+        .is_ok_and(|st| st.is_dir && !st.is_symlink);
+    let has_head = crate::utils::beneath::lstat_beneath(libra_dir, Path::new("HEAD"))
+        .is_ok_and(|st| st.is_file && !st.is_symlink);
+    let has_refs = crate::utils::beneath::lstat_beneath(libra_dir, Path::new("refs"))
+        .is_ok_and(|st| st.is_dir && !st.is_symlink);
+    has_objects && (has_head || has_refs)
+}
+
+#[cfg(windows)]
+fn windows_resolve_gitdir_pointer_beneath(
+    dir_handle: &fs::File,
+    display_path: &Path,
+    marker_name: &str,
+) -> Option<PathBuf> {
+    let bytes =
+        crate::utils::beneath::read_regular_file_beneath(dir_handle, Path::new(marker_name), 4096)
+            .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let first_line = text.lines().next()?;
+    let raw_target = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| first_line.strip_prefix("libradir:"))?
+        .trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw_target);
+    if target.is_absolute() {
+        Some(target.to_path_buf())
+    } else {
+        Some(display_path.join(target))
+    }
+}
+
+#[cfg(windows)]
+fn windows_is_nested_repository_dir(dir_handle: &fs::File, display_path: &Path) -> bool {
+    if let Ok(st) = crate::utils::beneath::lstat_beneath(dir_handle, Path::new(GIT_DIR))
+        && !st.is_symlink
+    {
+        if st.is_dir {
+            if let Ok(dot_git) = crate::utils::beneath::open_beneath(dir_handle, Path::new(GIT_DIR))
+                && windows_dir_has_git_layout(&dot_git)
+            {
+                return true;
+            }
+        } else if st.is_file
+            && let Some(target) =
+                windows_resolve_gitdir_pointer_beneath(dir_handle, display_path, GIT_DIR)
+            && is_git_directory_layout(&target)
+        {
+            return true;
+        }
+    }
+
+    if let Ok(st) = crate::utils::beneath::lstat_beneath(dir_handle, Path::new(ROOT_DIR))
+        && !st.is_symlink
+    {
+        if st.is_dir {
+            if let Ok(dot_libra) =
+                crate::utils::beneath::open_beneath(dir_handle, Path::new(ROOT_DIR))
+                && windows_dir_has_libra_layout(&dot_libra)
+            {
+                return true;
+            }
+        } else if st.is_file
+            && let Some(target) =
+                windows_resolve_gitdir_pointer_beneath(dir_handle, display_path, ROOT_DIR)
+            && (is_libra_directory_layout(&target) || is_git_directory_layout(&target))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+impl PinnedWorkdir {
+    /// Open `root` as a pinned worktree directory handle.
+    pub fn open_root(root: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let dir = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(root)?;
+            Ok(Self { dir })
+        }
+        #[cfg(windows)]
+        {
+            let dir = crate::utils::beneath::open_root(root)?;
+            Ok(Self { dir })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = root;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "pinned directory traversal is unsupported on this platform",
+            ))
+        }
+    }
+
+    /// Read all non-`.`/non-`..` entries of this pinned directory without
+    /// following symlinks or reparse points.
+    pub fn entries(&self) -> io::Result<Vec<PinnedDirEntry>> {
+        #[cfg(unix)]
+        {
+            use std::os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::ffi::OsStrExt,
+            };
+            // Open `.` relative to the pinned directory fd to obtain a fresh
+            // open file description with its own directory stream offset at 0
+            // (unlike `try_clone`/`dup`, which shares the seek offset across
+            // repeated scans of the same `PinnedWorkdir`).
+            // SAFETY: `self.dir` is a live directory fd and `c"."` is NUL-terminated.
+            let fresh_fd = unsafe {
+                libc::openat(
+                    self.dir.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fresh_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fresh_fd` was freshly returned by `openat` and owned here.
+            let fresh_dir = unsafe { fs::File::from_raw_fd(fresh_fd) };
+            let mut owned = OwnedDir::from_file(fresh_dir)?;
+            let dir_fd = owned.as_raw_fd();
+            let mut out = Vec::new();
+            while let Some(res) = owned.next_entry() {
+                let (c_name, d_type) = res?;
+                let kind = match d_type {
+                    libc::DT_LNK => PinnedEntryKind::Symlink,
+                    libc::DT_DIR => PinnedEntryKind::Dir,
+                    libc::DT_REG => PinnedEntryKind::File,
+                    libc::DT_UNKNOWN => {
+                        match fstatat_raw(dir_fd, &c_name, libc::AT_SYMLINK_NOFOLLOW) {
+                            Ok(st) => match st.st_mode & libc::S_IFMT {
+                                libc::S_IFLNK => PinnedEntryKind::Symlink,
+                                libc::S_IFDIR => PinnedEntryKind::Dir,
+                                libc::S_IFREG => PinnedEntryKind::File,
+                                _ => PinnedEntryKind::Other,
+                            },
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    _ => PinnedEntryKind::Other,
+                };
+                let name = OsStr::from_bytes(c_name.as_bytes()).to_os_string();
+                out.push(PinnedDirEntry {
+                    name,
+                    kind,
+                    raw_name: c_name,
+                });
+            }
+            Ok(out)
+        }
+        #[cfg(windows)]
+        {
+            let dup = self.dir.try_clone()?;
+            let mut out = Vec::new();
+            for item in crate::utils::beneath::read_dir_fd(dup)? {
+                let entry = item?;
+                let kind = match entry.d_type {
+                    10 => PinnedEntryKind::Symlink,
+                    4 => PinnedEntryKind::Dir,
+                    8 => PinnedEntryKind::File,
+                    _ => PinnedEntryKind::Other,
+                };
+                out.push(PinnedDirEntry {
+                    name: entry.name,
+                    kind,
+                });
+            }
+            Ok(out)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "pinned directory traversal is unsupported on this platform",
+            ))
+        }
+    }
+
+    /// Open a direct child directory without following symlinks or junctions.
+    ///
+    /// Returns `Ok(None)` if the entry was concurrently replaced by a symlink,
+    /// junction/reparse point, non-directory, or removed.
+    pub fn open_child_dir(&self, entry: &PinnedDirEntry) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            match open_child_dir_no_follow(self.dir.as_raw_fd(), &entry.raw_name) {
+                Ok(dir) => Ok(Some(Self { dir })),
+                Err(err)
+                    if is_nofollow_symlink_errno(&err)
+                        || err.raw_os_error() == Some(libc::ENOTDIR)
+                        || err.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(windows)]
+        {
+            match crate::utils::beneath::open_beneath(&self.dir, Path::new(&entry.name)) {
+                Ok(dir) => Ok(Some(Self { dir })),
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || crate::utils::beneath::is_beneath_reparse_or_escape_error(&err) =>
+                {
+                    // `beneath::open_beneath` rejects reparse points / junctions
+                    // / non-directories via typed errors; genuine I/O failures
+                    // still propagate to the caller.
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = entry;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "pinned directory traversal is unsupported on this platform",
+            ))
+        }
+    }
+
+    /// Return `true` when this pinned directory is a nested Git or Libra
+    /// repository boundary.
+    pub fn is_nested_repository(&self, display_path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            is_nested_repository_dir_fd(self.dir.as_raw_fd(), display_path)
+        }
+        #[cfg(windows)]
+        {
+            windows_is_nested_repository_dir(&self.dir, display_path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = display_path;
+            false
+        }
+    }
+}
+
+/// Walk `root` for `libra ls-files --others` (ADR-LF-02 / LF-02).
+///
+/// Recognizes nested Git/Libra repositories as single `<dir>/` boundary
+/// entries without descending into them, never follows directory symlinks
+/// (traversing through descriptor-pinned `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+/// handles on Unix so a concurrent symlink swap cannot escape the worktree),
+/// skips `.libra`/`.git` metadata directories, and propagates directory read
+/// failures (`io::Error`). When `respect_ignore` is `true`, prunes ignored
+/// directories and files via [`check_gitignore_as_dir`].
+pub fn list_workdir_files_for_ls_files_others(
+    root: &Path,
+    respect_ignore: bool,
+) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let name = root.file_name().unwrap_or_default();
+    if !root.is_dir() || name == OsStr::new(ROOT_DIR) || name == OsStr::new(GIT_DIR) {
+        return Ok(files);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::{
+            fd::AsRawFd,
+            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        };
+
+        #[derive(Clone, Copy)]
+        enum EntryKind {
+            Symlink,
+            Dir,
+            File,
+            Other,
+        }
+
+        fn classify_entry(
+            dir_fd: std::os::fd::RawFd,
+            c_name: &std::ffi::CStr,
+            d_type: u8,
+        ) -> io::Result<Option<EntryKind>> {
+            match d_type {
+                libc::DT_LNK => Ok(Some(EntryKind::Symlink)),
+                libc::DT_DIR => Ok(Some(EntryKind::Dir)),
+                libc::DT_REG => Ok(Some(EntryKind::File)),
+                libc::DT_UNKNOWN => match fstatat_raw(dir_fd, c_name, libc::AT_SYMLINK_NOFOLLOW) {
+                    Ok(st) => Ok(Some(match st.st_mode & libc::S_IFMT {
+                        libc::S_IFLNK => EntryKind::Symlink,
+                        libc::S_IFDIR => EntryKind::Dir,
+                        libc::S_IFREG => EntryKind::File,
+                        _ => EntryKind::Other,
+                    })),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(err),
+                },
+                _ => Ok(Some(EntryKind::Other)),
+            }
+        }
+
+        fn push_rel(root: &Path, entry_path: &Path, files: &mut Vec<PathBuf>) {
+            let rel = entry_path
+                .strip_prefix(root)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| to_workdir_path(entry_path));
+            files.push(rel);
+        }
+
+        fn visit_fd(
+            root: &Path,
+            dir_path: &Path,
+            dir_file: fs::File,
+            respect_ignore: bool,
+            files: &mut Vec<PathBuf>,
+        ) -> io::Result<()> {
+            let mut dir = OwnedDir::from_file(dir_file)?;
+            let dir_fd = dir.as_raw_fd();
+            while let Some(entry) = dir.next_entry() {
+                let (c_name, d_type) = entry?;
+                let file_name = OsStr::from_bytes(c_name.as_bytes());
+                if file_name == OsStr::new(ROOT_DIR) || file_name == OsStr::new(GIT_DIR) {
+                    continue;
+                }
+                let entry_path = dir_path.join(file_name);
+                let Some(kind) = classify_entry(dir_fd, &c_name, d_type)? else {
+                    continue;
+                };
+                match kind {
+                    EntryKind::Symlink => {
+                        if !respect_ignore || !check_gitignore_as_dir(root, &entry_path, false) {
+                            push_rel(root, &entry_path, files);
+                        }
+                    }
+                    EntryKind::Dir => {
+                        if respect_ignore && check_gitignore_as_dir(root, &entry_path, true) {
+                            continue;
+                        }
+                        match open_child_dir_no_follow(dir_fd, &c_name) {
+                            Ok(child_dir) => {
+                                if is_nested_repository_dir_fd(child_dir.as_raw_fd(), &entry_path) {
+                                    let rel = entry_path
+                                        .strip_prefix(root)
+                                        .map(Path::to_path_buf)
+                                        .unwrap_or_else(|_| to_workdir_path(&entry_path));
+                                    let mut text = rel.to_string_lossy().replace('\\', "/");
+                                    if !text.ends_with('/') {
+                                        text.push('/');
+                                    }
+                                    files.push(PathBuf::from(text));
+                                } else {
+                                    visit_fd(root, &entry_path, child_dir, respect_ignore, files)?;
+                                }
+                            }
+                            Err(err)
+                                if is_nofollow_symlink_errno(&err)
+                                    || err.raw_os_error() == Some(libc::ENOTDIR)
+                                    || err.kind() == io::ErrorKind::NotFound =>
+                            {
+                                // Concurrent swap replaced the directory with a
+                                // symlink/non-directory or unlinked it: never
+                                // follow outside the worktree.
+                                let became_symlink = is_nofollow_symlink_errno(&err)
+                                    || fstatat_raw(dir_fd, &c_name, libc::AT_SYMLINK_NOFOLLOW)
+                                        .is_ok_and(|st| {
+                                            (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                                        });
+                                if became_symlink
+                                    && (!respect_ignore
+                                        || !check_gitignore_as_dir(root, &entry_path, false))
+                                {
+                                    push_rel(root, &entry_path, files);
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    EntryKind::File => {
+                        if !respect_ignore || !check_gitignore_as_dir(root, &entry_path, false) {
+                            push_rel(root, &entry_path, files);
+                        }
+                    }
+                    EntryKind::Other => {}
+                }
+            }
+            Ok(())
+        }
+
+        let root_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)?;
+        visit_fd(root, root, root_file, respect_ignore, &mut files)?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fn visit_pinned(
+            root: &Path,
+            dir: &PinnedWorkdir,
+            dir_path: &Path,
+            respect_ignore: bool,
+            files: &mut Vec<PathBuf>,
+        ) -> io::Result<()> {
+            for entry in dir.entries()? {
+                if entry.name == OsStr::new(ROOT_DIR) || entry.name == OsStr::new(GIT_DIR) {
+                    continue;
+                }
+                let entry_path = dir_path.join(&entry.name);
+                match entry.kind {
+                    PinnedEntryKind::Symlink | PinnedEntryKind::File => {
+                        if !respect_ignore || !check_gitignore_as_dir(root, &entry_path, false) {
+                            let rel = entry_path
+                                .strip_prefix(root)
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|_| to_workdir_path(&entry_path));
+                            files.push(rel);
+                        }
+                    }
+                    PinnedEntryKind::Dir => {
+                        if respect_ignore && check_gitignore_as_dir(root, &entry_path, true) {
+                            continue;
+                        }
+                        let Some(child) = dir.open_child_dir(&entry)? else {
+                            continue;
+                        };
+                        if child.is_nested_repository(&entry_path) {
+                            let rel = entry_path
+                                .strip_prefix(root)
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|_| to_workdir_path(&entry_path));
+                            let mut text = rel.to_string_lossy().replace('\\', "/");
+                            if !text.ends_with('/') {
+                                text.push('/');
+                            }
+                            files.push(PathBuf::from(text));
+                        } else {
+                            visit_pinned(root, &child, &entry_path, respect_ignore, files)?;
+                        }
+                    }
+                    PinnedEntryKind::Other => {}
+                }
+            }
+            Ok(())
+        }
+
+        let pinned_root = PinnedWorkdir::open_root(root)?;
+        visit_pinned(root, &pinned_root, root, respect_ignore, &mut files)?;
+    }
+
+    Ok(files)
+}
+
 fn list_files_respecting_libraignore(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let name = path.file_name().unwrap_or_default();
@@ -6555,6 +7469,66 @@ mod test {
     #[test]
     fn cf03_split_spec_empty_path() {
         assert_eq!(split_tree_path_spec("HEAD:"), Some(("HEAD", "")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ls_files_others_pinned_walk_never_traverses_symlinked_directory() {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{OpenOptionsExt, symlink},
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        fs::write(outside.join("deep/more.txt"), b"deep-outside").unwrap();
+
+        let worktree = temp.path().join("worktree");
+        fs::create_dir_all(worktree.join("sub")).unwrap();
+        fs::write(worktree.join("top.txt"), b"top").unwrap();
+        fs::write(worktree.join("sub/inside.txt"), b"inside").unwrap();
+
+        // Symlinked directory pointing outside the worktree.
+        symlink(&outside, worktree.join("escape_link")).unwrap();
+        symlink(&outside, worktree.join("sub/nested_escape")).unwrap();
+
+        // Nested git repository boundary should be reported as `nested_repo/` without descending.
+        let nested_repo = worktree.join("nested_repo");
+        fs::create_dir_all(nested_repo.join(".git/objects")).unwrap();
+        fs::create_dir_all(nested_repo.join(".git/refs")).unwrap();
+        fs::write(nested_repo.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(nested_repo.join("inner.txt"), b"inner").unwrap();
+
+        let mut listed = list_workdir_files_for_ls_files_others(&worktree, false).unwrap();
+        listed.sort();
+
+        assert_eq!(
+            listed,
+            vec![
+                PathBuf::from("escape_link"),
+                PathBuf::from("nested_repo/"),
+                PathBuf::from("sub/inside.txt"),
+                PathBuf::from("sub/nested_escape"),
+                PathBuf::from("top.txt"),
+            ],
+            "pinned walker must report symlinked dirs as entries without traversing outside"
+        );
+
+        // Directly verify the pinned openat helper rejects a symlinked directory
+        // (protecting against concurrent directory->symlink replacement races).
+        let wt_fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&worktree)
+            .unwrap();
+        let err = open_child_dir_no_follow(wt_fd.as_raw_fd(), c"escape_link")
+            .expect_err("open_child_dir_no_follow must refuse a symlinked directory");
+        assert!(
+            is_nofollow_symlink_errno(&err) || err.raw_os_error() == Some(libc::ENOTDIR),
+            "expected ELOOP or ENOTDIR on symlinked dir, got: {err}"
+        );
     }
 }
 

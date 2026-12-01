@@ -4138,3 +4138,306 @@ fn dtr01_output_write_failure_fails_closed_exit_128() {
         "A25 must not leave partial output file"
     );
 }
+
+// =========================================================================
+// DTR-02 (`--no-commit-id` shared-renderer regressions)
+// =========================================================================
+
+fn dtr02_expected_raw_body(repo: &TempDir) -> Vec<u8> {
+    let b1 = rev_parse(repo, "HEAD~1:tracked.txt");
+    let b2 = rev_parse(repo, "HEAD:tracked.txt");
+    format!(":100644 100644 {b1} {b2} M\ttracked.txt\n").into_bytes()
+}
+
+fn dtr02_expected_patch_body(repo: &TempDir) -> Vec<u8> {
+    let b1 = rev_parse(repo, "HEAD~1:tracked.txt");
+    let b2 = rev_parse(repo, "HEAD:tracked.txt");
+    let b1_short = &b1[..7];
+    let b2_short = &b2[..7];
+    format!(
+        "diff --git a/tracked.txt b/tracked.txt\n\
+index {b1_short}..{b2_short} 100644\n\
+--- a/tracked.txt\n\
++++ b/tracked.txt\n\
+@@ -1 +1 @@\n\
+-tracked\n\
++second-content\n"
+    )
+    .into_bytes()
+}
+
+fn dtr02_expected_structured_value(c1: &str, c2: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "command": "diff",
+        "exit_code": 0,
+        "data": {
+            "old_ref": c1,
+            "new_ref": c2,
+            "files": [
+                {
+                    "path": "tracked.txt",
+                    "status": "modified",
+                    "insertions": 1,
+                    "deletions": 1,
+                    "hunks": [
+                        {
+                            "old_start": 1,
+                            "old_lines": 1,
+                            "new_start": 1,
+                            "new_lines": 1,
+                            "lines": ["-tracked", "+second-content"]
+                        }
+                    ]
+                }
+            ],
+            "total_insertions": 1,
+            "total_deletions": 1,
+            "files_changed": 1
+        }
+    })
+}
+
+/// DTR-02 A01 & A02: single-commit raw with `--no-commit-id` omits the commit
+/// id header and matches the exact expected raw body bytes.
+#[test]
+fn dtr02_no_commit_id_raw() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let expected_raw_body_axes = dtr02_expected_raw_body(&repo);
+
+    let out = run_libra_command(&["diff-tree", "--no-commit-id", &c2], repo.path());
+    assert_cli_success(&out, "DTR-02 A01/A02 diff-tree --no-commit-id");
+    assert!(out.stderr.is_empty(), "stderr must be empty");
+
+    // A01: stdout has no commit id header.
+    let stdout_str = out_str(&out);
+    assert!(
+        !stdout_str.starts_with(&c2),
+        "A01 stdout must not start with commit id {c2}: {stdout_str:?}"
+    );
+    // A02: stdout matches expected raw body byte-for-byte.
+    assert_eq!(
+        out.stdout, expected_raw_body_axes,
+        "A02 raw body bytes mismatch"
+    );
+}
+
+/// DTR-02 A03 & A04: single-commit patch with `--no-commit-id` omits the commit
+/// id header and matches the exact expected patch body bytes.
+#[test]
+fn dtr02_no_commit_id_patch() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let expected_patch_body_axes = dtr02_expected_patch_body(&repo);
+
+    let out = run_libra_command(&["diff-tree", "--no-commit-id", "-p", &c2], repo.path());
+    assert_cli_success(&out, "DTR-02 A03/A04 diff-tree --no-commit-id -p");
+    assert!(out.stderr.is_empty(), "stderr must be empty");
+
+    // A03: stdout has no commit id header.
+    let stdout_str = out_str(&out);
+    assert!(
+        !stdout_str.starts_with(&c2),
+        "A03 stdout must not start with commit id {c2}: {stdout_str:?}"
+    );
+    // A04: stdout matches expected patch body byte-for-byte.
+    assert_eq!(
+        out.stdout, expected_patch_body_axes,
+        "A04 patch body bytes mismatch"
+    );
+}
+
+/// DTR-02 A05 & A06: `-s --no-commit-id` emits empty stdout and exits 0.
+#[test]
+fn dtr02_no_commit_id_s_is_empty() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+
+    let out = run_libra_command(&["diff-tree", "-s", "--no-commit-id", &c2], repo.path());
+    // A06: exit code is 0.
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "A06 expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A05: stdout is empty.
+    assert!(
+        out.stdout.is_empty(),
+        "A05 expected empty stdout, got: {:?}",
+        out_str(&out)
+    );
+}
+
+/// DTR-02 A07 & A08: `--quiet --no-commit-id` with differences emits empty
+/// stdout and exits 1.
+#[test]
+fn dtr02_no_commit_id_quiet_empty_exits_one() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+
+    let out = run_libra_command(
+        &["diff-tree", "--quiet", "--no-commit-id", &c2],
+        repo.path(),
+    );
+    // A08: exit code is 1.
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "A08 expected exit 1, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A07: stdout is empty.
+    assert!(
+        out.stdout.is_empty(),
+        "A07 expected empty stdout, got: {:?}",
+        out_str(&out)
+    );
+}
+
+/// DTR-02 A09: two-tree form accepts `--no-commit-id` and produces the exact
+/// expected two-tree raw output.
+#[test]
+fn dtr02_two_tree_output_unchanged() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_two_tree_output = dtr02_expected_raw_body(&repo);
+
+    let out = run_libra_command(&["diff-tree", "--no-commit-id", &c1, &c2], repo.path());
+    assert_cli_success(&out, "DTR-02 A09 two-tree --no-commit-id");
+    assert!(out.stderr.is_empty(), "stderr must be empty");
+    assert_eq!(
+        out.stdout, expected_two_tree_output,
+        "A09 two-tree output mismatch"
+    );
+}
+
+/// DTR-02 A10: `--json diff-tree --no-commit-id` emits the exact Pretty JSON
+/// `"diff"` envelope without any commit id text header.
+#[test]
+fn dtr02_json_output_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_val = dtr02_expected_structured_value(&c1, &c2);
+    let expected_json_output = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&expected_val).expect("pretty json")
+    );
+
+    let out = run_libra_command(&["--json", "diff-tree", "--no-commit-id", &c2], repo.path());
+    assert_cli_success(&out, "DTR-02 A10 --json --no-commit-id");
+    let raw = out_str(&out);
+    assert!(
+        raw.starts_with("{\n") && raw.ends_with('\n'),
+        "A10 must be Pretty JSON + newline: {raw:?}"
+    );
+    assert!(
+        !raw.starts_with(&c2),
+        "A10 must not prepend commit id text header: {raw:?}"
+    );
+    let actual_val: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(actual_val, expected_val, "A10 structured payload mismatch");
+    let actual_normalized = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&actual_val).expect("pretty json")
+    );
+    assert_eq!(
+        actual_normalized, expected_json_output,
+        "A10 normalized pretty JSON snapshot mismatch"
+    );
+}
+
+/// DTR-02 A11: `--machine diff-tree --no-commit-id` emits the exact compact
+/// single-line NDJSON `"diff"` envelope without any commit id text header.
+#[test]
+fn dtr02_machine_output_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_val = dtr02_expected_structured_value(&c1, &c2);
+    let expected_machine_output = format!(
+        "{}\n",
+        serde_json::to_string(&expected_val).expect("compact ndjson")
+    );
+
+    let out = run_libra_command(
+        &["--machine", "diff-tree", "--no-commit-id", &c2],
+        repo.path(),
+    );
+    assert_cli_success(&out, "DTR-02 A11 --machine --no-commit-id");
+    let raw = out_str(&out);
+    assert!(
+        raw.ends_with('\n') && raw.lines().count() == 1,
+        "A11 must be single-line compact NDJSON + newline: {raw:?}"
+    );
+    assert!(
+        !raw.starts_with(&c2),
+        "A11 must not prepend commit id text header: {raw:?}"
+    );
+    let actual_val: serde_json::Value = serde_json::from_str(raw.trim_end()).expect("valid ndjson");
+    assert_eq!(actual_val, expected_val, "A11 structured payload mismatch");
+    let actual_normalized = format!(
+        "{}\n",
+        serde_json::to_string(&actual_val).expect("compact ndjson")
+    );
+    assert_eq!(
+        actual_normalized, expected_machine_output,
+        "A11 normalized NDJSON snapshot mismatch"
+    );
+}
+
+/// DTR-02 A12: `--no-commit-id --output <file>` across both raw and `-p` paths
+/// writes exact headerless diff bytes to `<file>`, leaves stdout empty, and
+/// exits 0.
+#[test]
+fn dtr02_no_commit_id_output_file_exact_bytes() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+    let expected_raw = dtr02_expected_raw_body(&repo);
+    let expected_patch = dtr02_expected_patch_body(&repo);
+
+    let raw_file = p.join("dtr02-raw.out");
+    let out_raw = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--output",
+            raw_file.to_str().expect("utf8 path"),
+            &c2,
+        ],
+        p,
+    );
+    assert_eq!(out_raw.status.code(), Some(0), "A12 raw exit 0");
+    assert!(out_raw.stdout.is_empty(), "A12 raw stdout must be empty");
+    assert!(out_raw.stderr.is_empty(), "A12 raw stderr must be empty");
+    let written_raw = fs::read(&raw_file).expect("read raw output file");
+    assert!(
+        !String::from_utf8_lossy(&written_raw).starts_with(&c2),
+        "A12 raw file must not contain commit id header"
+    );
+    assert_eq!(written_raw, expected_raw, "A12 raw file bytes mismatch");
+
+    let patch_file = p.join("dtr02-patch.out");
+    let out_patch = run_libra_command(
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "-p",
+            "--output",
+            patch_file.to_str().expect("utf8 path"),
+            &c2,
+        ],
+        p,
+    );
+    assert_eq!(out_patch.status.code(), Some(0), "A12 patch exit 0");
+    assert!(
+        out_patch.stdout.is_empty(),
+        "A12 patch stdout must be empty"
+    );
+    assert!(
+        out_patch.stderr.is_empty(),
+        "A12 patch stderr must be empty"
+    );
+    let written_patch = fs::read(&patch_file).expect("read patch output file");
+    assert!(
+        !String::from_utf8_lossy(&written_patch).starts_with(&c2),
+        "A12 patch file must not contain commit id header"
+    );
+    assert_eq!(
+        written_patch, expected_patch,
+        "A12 patch file bytes mismatch"
+    );
+}

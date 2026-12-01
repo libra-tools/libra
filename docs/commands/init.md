@@ -290,6 +290,7 @@ Permissions for files and directories are computed separately aligning with Git'
 - Regular files receive shared bits overlay (`0660` for `group`, `0664` for `all`/`everybody`; numeric modes replace the lower 9 bits). Executable files copy read bits to execute bits (`mode |= (mode & 0444) >> 2`).
 - Directories copy read bits to execute bits for directory traversal and receive the setgid bit (`02000`) whenever group access is present (`group`, `all`, or numeric mode with group read/write).
 - The configured shared mode applies to all post-init writes: new loose objects (`0444`/`0440`) and their fanout directories (`2775`/`2750`), repack output (`.pack` and `.idx` files `0444`), the repository database (`libra.db`) and its SQLite sidecars (`0664`/`0640`), and the index file (`0664`/`0640`).
+- Post-init shared-permission helpers fail closed with path context instead of silently ignoring errors: failures reading `core.sharedRepository` surface `LBR-IO-001` (exit 128), and `chmod` failures on loose objects, packs/indexes, database creation/write transactions, or index writes surface `LBR-IO-002` (exit 128).
 - Private signing keys in `vault.db` and its SQLite sidecars are strictly excluded and remain owner-only.
 - Symlinks within the repository layout are never followed during permission sweeps.
 

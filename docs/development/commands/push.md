@@ -378,4 +378,6 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 
 ext:: runs the command as an argument vector and does not use a shell
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录；完整 TC-2198 还依赖 I1048-05、I1048-06、I1048-08。
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录。`I1048-14`/`I1048-11` 通过 `src/internal/protocol/namespace.rs` 提供统一 namespace 解析与 `namespace_reference` 单引用原子 CAS、本地 `ls-remote` 完整 `refs/namespaces/...` 列举、`maintenance` GC 根、`fsck` 缺失目标报告以及 `cloud` 元数据投影/恢复。完整 TC-2198 还依赖 I1048-06、I1048-08。

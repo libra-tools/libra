@@ -1123,3 +1123,128 @@ fn apply_routes_index_publish() {
         "apply --index must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+// =========================================================================
+// AP-01 (`--directory` normalization and leading `..` escape rejection)
+// =========================================================================
+
+fn ap01_setup_repo_and_patch() -> (tempfile::TempDir, std::path::PathBuf) {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    let target_dir = p.join("some/sub");
+    std::fs::create_dir_all(&target_dir).expect("create some/sub");
+    std::fs::write(target_dir.join("file.txt"), "hello\n").expect("write target file");
+    let patch_path = p.join("ap01.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " hello\n",
+            "+world\n",
+        ),
+    )
+    .expect("write patch");
+    (repo, patch_path)
+}
+
+fn ap01_assert_normalizes_to_some_sub(dir_arg: &str) {
+    let (repo, patch_path) = ap01_setup_repo_and_patch();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory",
+            dir_arg,
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, &format!("apply --directory={dir_arg}"));
+    let content = std::fs::read_to_string(p.join("some/sub/file.txt")).expect("read patched file");
+    assert_eq!(content, "hello\nworld\n", "--directory={dir_arg} target");
+}
+
+/// AP-01 AC1: `some/sub/` normalizes to `some/sub`.
+#[test]
+fn ap01_trailing_slash() {
+    ap01_assert_normalizes_to_some_sub("some/sub/");
+}
+
+/// AP-01 AC2: `./some/sub` normalizes to `some/sub`.
+#[test]
+fn ap01_leading_dot() {
+    ap01_assert_normalizes_to_some_sub("./some/sub");
+}
+
+/// AP-01 AC3: `some//sub` normalizes to `some/sub`.
+#[test]
+fn ap01_double_slash() {
+    ap01_assert_normalizes_to_some_sub("some//sub");
+}
+
+/// AP-01 AC4: `some/./sub` normalizes to `some/sub`.
+#[test]
+fn ap01_internal_dot() {
+    ap01_assert_normalizes_to_some_sub("some/./sub");
+}
+
+/// AP-01 AC5: `some/../some/sub` normalizes to `some/sub`.
+#[test]
+fn ap01_internal_parent() {
+    ap01_assert_normalizes_to_some_sub("some/../some/sub");
+}
+
+/// AP-01 AC6: leading `../` exits non-zero and leaves the worktree untouched.
+#[test]
+fn ap01_leading_parent_rejected() {
+    let (repo, patch_path) = ap01_setup_repo_and_patch();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory=../escape",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert!(
+        !out.status.success(),
+        "AC6 --directory=../escape must exit non-zero"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("some/sub/file.txt")).expect("read file"),
+        "hello\n",
+        "AC6 worktree file must remain untouched"
+    );
+    assert!(
+        !p.parent().expect("parent").join("escape").exists(),
+        "AC6 must not create escaped directory outside worktree"
+    );
+}
+
+/// AP-01 AC7: leading `../` refusal stderr contains `unable to normalize directory`.
+#[test]
+fn ap01_leading_parent_message() {
+    let (repo, patch_path) = ap01_setup_repo_and_patch();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory=../escape",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert!(
+        !out.status.success(),
+        "AC7 --directory=../escape must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unable to normalize directory"),
+        "AC7 expected `unable to normalize directory` in stderr, got: {stderr}"
+    );
+}

@@ -59,6 +59,12 @@ impl StreamingAtomicFile {
         self.temporary.path()
     }
 
+    /// Borrow the open staging file handle (for pre-publication operations such
+    /// as applying shared repository permissions via `fchmod` before rename).
+    pub fn as_file(&self) -> &fs::File {
+        self.temporary.as_file()
+    }
+
     /// Set the final shared-object mode on the open staging file before publication.
     #[cfg(unix)]
     pub fn set_permissions(&self, permissions: fs::Permissions) -> io::Result<()> {

@@ -35,6 +35,7 @@ pub mod mega2_tag; // plan-20260912 MB-10: tag_router list/create/get/delete cli
 pub mod mega2_traces; // plan-20261015 LTR-11: typed TraceRepo transport
 pub mod mega2_traces_git; // plan-20261015 LTR-16/17: archive locator and pack closure
 pub mod mega2_tree; // plan-20260912: bounded mega2 /api/v1/tree listing client
+pub mod namespace; // issues/1048 I1048-14/I1048-11: Git namespace parser & namespace_reference CAS/listing
 pub mod repository_arg; // issues/480 HP-06: shared fetch/pull/push repository-arg parsing
 pub mod ssh_client; // to support SSH transport (ssh:// and git@host:path)
 pub(crate) mod ssh_github_port443; // opt-in `ssh.github.com:443` repair after a cut GitHub SSH connection

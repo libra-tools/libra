@@ -178,6 +178,12 @@ impl InitError {
             Self::Io(error) => match error.kind() {
                 io::ErrorKind::InvalidInput => StableErrorCode::CliInvalidArguments,
                 io::ErrorKind::NotADirectory => StableErrorCode::RepoCorrupt,
+                _ if error
+                    .to_string()
+                    .contains("failed to adjust shared permissions") =>
+                {
+                    StableErrorCode::IoWriteFailed
+                }
                 _ => StableErrorCode::IoReadFailed,
             },
         }
@@ -320,6 +326,13 @@ impl From<InitError> for CliError {
                         "choose a target path whose existing components are directories"
                             .to_string(),
                     ),
+                _ if error
+                    .to_string()
+                    .contains("failed to adjust shared permissions") =>
+                {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                }
                 _ => CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::IoReadFailed),
             },
@@ -1214,13 +1227,29 @@ async fn run_init_internal(
                 .map(crate::utils::path_case::probe_dir_ignore_case)
                 .unwrap_or(false)
         };
+        if let Some(mode) = shared_mode.as_ref() {
+            crate::utils::shared_perm::set_cached_repo_shared_mode(
+                root_dir.clone(),
+                Some(mode.clone()),
+            );
+        }
         let repo_id = match target_backend {
             crate::storage::StorageBackendKind::Redb => {
                 #[cfg(feature = "storage-redb")]
                 {
-                    let _paths = crate::storage::runtime::init_redb_repository_storage(&root_dir)
+                    let paths = crate::storage::runtime::init_redb_repository_storage(&root_dir)
                         .await
                         .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                    if let Some(mode) =
+                        crate::utils::shared_perm::get_shared_mode_for_path(&root_dir)
+                            .map_err(InitError::Io)?
+                    {
+                        crate::utils::shared_perm::adjust_shared_perm_for_db(
+                            &paths.git_db_path,
+                            &mode,
+                        )
+                        .map_err(InitError::Io)?;
+                    }
                     if let Some(source_dir) = canonical_source.as_deref() {
                         run_conversion_gate(
                             init_conversion::ConversionStage::AfterDatabase,

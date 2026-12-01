@@ -747,6 +747,7 @@ pub(crate) async fn run_cloud_restore_with_clients(
                         },
                         deferred_capture_refs,
                     ),
+                    Err(e) if is_namespace_ref_fatal_error(&e) => return Err(e),
                     Err(e) => {
                         emit_warning(format!("failed to restore metadata: {}", e));
                         (
@@ -955,6 +956,7 @@ async fn restore_into_redb_repository(
                 },
                 deferred_capture_refs,
             ),
+            Err(e) if is_namespace_ref_fatal_error(&e) => return Err(e),
             Err(e) => {
                 emit_warning(format!("failed to restore metadata: {}", e));
                 (
@@ -1283,12 +1285,74 @@ fn ref_model_to_redb_key_target(
     }
 }
 
+const REDB_NAMESPACE_REFS_UNSUPPORTED_MARKER: &str = "namespace_reference storage and protocol discovery are currently supported only on SQLite repositories";
+const MALFORMED_NAMESPACE_REF_REMOTE_MARKER: &str =
+    "namespaced reference metadata must not specify a remote";
+const NAMESPACE_REF_RESTORE_FAILED_MARKER: &str = "failed to restore namespace reference";
+const INVALID_NAMESPACE_REF_MARKER: &str = "invalid namespaced reference";
+const MISSING_NAMESPACE_REF_OID_MARKER: &str =
+    "namespaced reference metadata is missing a target oid";
+const NAMESPACE_REF_BACKEND_DETECT_MARKER: &str =
+    "detect repository storage backend before restoring namespace references";
+
+fn redb_namespace_refs_unsupported_error(count: usize) -> CloudError {
+    CloudError::Generic(format!(
+        "cannot restore {count} namespaced reference(s) into a Redb-backed repository: \
+         {REDB_NAMESPACE_REFS_UNSUPPORTED_MARKER}"
+    ))
+}
+
+fn malformed_namespace_ref_remote_error(name: &str, remote: &str) -> CloudError {
+    CloudError::Generic(format!(
+        "invalid namespaced reference '{name}' in cloud metadata: {MALFORMED_NAMESPACE_REF_REMOTE_MARKER} (found remote '{remote}')"
+    ))
+}
+
+#[cfg(all(test, feature = "storage-redb"))]
+fn is_redb_namespace_refs_unsupported_error(error: &CloudError) -> bool {
+    matches!(
+        error,
+        CloudError::Generic(msg) if msg.contains(REDB_NAMESPACE_REFS_UNSUPPORTED_MARKER)
+    )
+}
+
+fn is_namespace_ref_fatal_error(error: &CloudError) -> bool {
+    match error {
+        CloudError::Generic(msg) => {
+            msg.contains(REDB_NAMESPACE_REFS_UNSUPPORTED_MARKER)
+                || msg.contains(MALFORMED_NAMESPACE_REF_REMOTE_MARKER)
+                || msg.contains(NAMESPACE_REF_RESTORE_FAILED_MARKER)
+                || msg.contains(INVALID_NAMESPACE_REF_MARKER)
+                || msg.contains(MISSING_NAMESPACE_REF_OID_MARKER)
+        }
+        CloudError::StorageIo(msg) => msg.contains(NAMESPACE_REF_BACKEND_DETECT_MARKER),
+        _ => false,
+    }
+}
+
 #[cfg(feature = "storage-redb")]
 async fn install_reference_models_redb(
     storage: &std::path::Path,
     references: Vec<reference::Model>,
     defer_capture_refs: bool,
 ) -> CloudResult<Vec<reference::Model>> {
+    let mut namespace_ref_count = 0usize;
+    for ref_model in &references {
+        let Some(name) = ref_model.name.as_deref() else {
+            continue;
+        };
+        if !name.starts_with(crate::internal::protocol::namespace::REFS_NAMESPACES_PREFIX) {
+            continue;
+        }
+        if let Some(remote) = ref_model.remote.as_deref() {
+            return Err(malformed_namespace_ref_remote_error(name, remote));
+        }
+        namespace_ref_count += 1;
+    }
+    if namespace_ref_count > 0 {
+        return Err(redb_namespace_refs_unsupported_error(namespace_ref_count));
+    }
+
     let git_store = crate::storage::runtime::open_git_store_read_write(storage)
         .await
         .map_err(|error| {
@@ -3834,7 +3898,88 @@ pub(crate) async fn restore_metadata_models(
     references: Vec<reference::Model>,
     strict: bool,
 ) -> CloudResult<Vec<reference::Model>> {
-    restore_metadata_models_with_capture_policy(db_conn, references, strict, true).await
+    let mut regular_refs = Vec::with_capacity(references.len());
+    let mut namespace_refs = Vec::new();
+    for ref_model in references {
+        if let Some(full_name) = ref_model.name.as_deref()
+            && full_name.starts_with(crate::internal::protocol::namespace::REFS_NAMESPACES_PREFIX)
+        {
+            if let Some(remote) = ref_model.remote.as_deref() {
+                return Err(malformed_namespace_ref_remote_error(full_name, remote));
+            }
+            let Some((ns, inner_ref)) =
+                crate::internal::protocol::namespace::parse_full_namespaced_refname(full_name)
+                    .map_err(|e| {
+                        CloudError::Generic(format!(
+                            "{INVALID_NAMESPACE_REF_MARKER} '{full_name}' in cloud metadata: {e}"
+                        ))
+                    })?
+            else {
+                return Err(CloudError::Generic(format!(
+                    "{INVALID_NAMESPACE_REF_MARKER} '{full_name}' in cloud metadata"
+                )));
+            };
+            let oid = ref_model.commit.ok_or_else(|| {
+                CloudError::Generic(format!(
+                    "{MISSING_NAMESPACE_REF_OID_MARKER} for '{full_name}'"
+                ))
+            })?;
+            namespace_refs.push((ns, inner_ref, oid));
+            continue;
+        }
+        regular_refs.push(ref_model);
+    }
+
+    if !namespace_refs.is_empty() {
+        let storage = crate::internal::db::connection_storage_root(db_conn)
+            .await
+            .map_err(|error| {
+                CloudError::StorageIo(format!("{NAMESPACE_REF_BACKEND_DETECT_MARKER}: {error}"))
+            })?;
+        match crate::storage::runtime::detect_repo_backend(&storage) {
+            Ok(crate::storage::backend::StorageBackendKind::Redb) => {
+                return Err(redb_namespace_refs_unsupported_error(namespace_refs.len()));
+            }
+            Ok(crate::storage::backend::StorageBackendKind::Sqlite) => {}
+            Err(error) => {
+                return Err(CloudError::StorageIo(format!(
+                    "{NAMESPACE_REF_BACKEND_DETECT_MARKER}: {error}"
+                )));
+            }
+        }
+    }
+
+    let deferred =
+        restore_metadata_models_with_capture_policy(db_conn, regular_refs, strict, true).await?;
+
+    if !namespace_refs.is_empty() {
+        crate::internal::db::write_transaction(db_conn, move |txn| {
+            Box::pin(async move {
+                for (ns, inner_ref, oid) in namespace_refs {
+                    crate::internal::protocol::namespace::upsert_namespace_ref_with_conn(
+                        txn, &ns, &inner_ref, &oid,
+                    )
+                    .await
+                    .map_err(|err| {
+                        CloudError::Generic(format!(
+                            "{NAMESPACE_REF_RESTORE_FAILED_MARKER} '{}': {err}",
+                            ns.qualify_ref(&inner_ref)
+                        ))
+                    })?;
+                }
+                Ok::<(), CloudError>(())
+            })
+        })
+        .await
+        .map_err(|err| match err {
+            sea_orm::TransactionError::Transaction(cloud_err) => cloud_err,
+            sea_orm::TransactionError::Connection(db_err) => CloudError::Generic(format!(
+                "{NAMESPACE_REF_RESTORE_FAILED_MARKER} batch transaction: {db_err}"
+            )),
+        })?;
+    }
+
+    Ok(deferred)
 }
 
 #[cfg(test)]
@@ -4489,5 +4634,239 @@ mod tests {
         let restored_file =
             std::fs::read_to_string(dst_dir.path().join("hello.txt")).expect("read hello.txt");
         assert_eq!(restored_file, "restored from redb cloud snapshot\n");
+    }
+
+    #[tokio::test]
+    async fn restore_metadata_models_rejects_namespace_refs_on_redb_storage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).expect("create .libra");
+        let db_path = storage.join("libra.db");
+        let conn = crate::internal::db::create_database(db_path.to_str().expect("utf8 db path"))
+            .await
+            .expect("create db");
+        let manifest = crate::storage::manifest::StorageFormatManifest::new_redb_finalized(1)
+            .expect("build finalized redb manifest");
+        crate::storage::manifest::publish_storage_manifest(&storage, &manifest)
+            .expect("publish redb manifest");
+
+        let ns_model = reference::Model {
+            id: -1,
+            name: Some("refs/namespaces/team/refs/heads/main".to_string()),
+            kind: reference::ConfigKind::Branch,
+            commit: Some("a".repeat(40)),
+            remote: None,
+            worktree_id: None,
+        };
+        let err = restore_metadata_models(&conn, vec![ns_model], false)
+            .await
+            .expect_err("restoring namespace refs into Redb-backed repo must fail closed");
+        assert!(
+            matches!(err, CloudError::Generic(ref msg) if msg.contains(REDB_NAMESPACE_REFS_UNSUPPORTED_MARKER)),
+            "expected Redb unsupported namespace_reference error, got {err:?}"
+        );
+        let stored = crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(&conn)
+            .await
+            .expect("list namespace refs");
+        assert!(
+            stored.is_empty(),
+            "rejected Redb restore must not persist any namespace_reference rows"
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn install_reference_models_redb_rejects_namespace_refs() {
+        use crate::storage::git_store::{GitStore, RefKey};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).expect("create .libra");
+        let manifest = crate::storage::manifest::StorageFormatManifest::new_redb_finalized(1)
+            .expect("build finalized redb manifest");
+        crate::storage::manifest::publish_storage_manifest(&storage, &manifest)
+            .expect("publish redb manifest");
+        let (git_db_path, _) = manifest
+            .resolve_paths(&storage)
+            .expect("resolve redb paths");
+        if let Some(parent) = git_db_path.parent() {
+            std::fs::create_dir_all(parent).expect("create redb dir");
+        }
+        let _ = crate::storage::git_store::RedbGitStore::create(&git_db_path)
+            .expect("create git redb store");
+
+        let refs = vec![
+            reference::Model {
+                id: 1,
+                name: Some("main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("a".repeat(40)),
+                remote: None,
+                worktree_id: None,
+            },
+            reference::Model {
+                id: -1,
+                name: Some("refs/namespaces/team/refs/heads/main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("a".repeat(40)),
+                remote: None,
+                worktree_id: None,
+            },
+        ];
+
+        let err = install_reference_models_redb(&storage, refs, true)
+            .await
+            .expect_err("Redb metadata restore must reject namespace refs fail-closed");
+        assert!(
+            is_redb_namespace_refs_unsupported_error(&err),
+            "expected Redb unsupported namespace_reference error, got {err:?}"
+        );
+
+        let git_store = crate::storage::git_store::RedbGitStore::open_read_only(&git_db_path)
+            .expect("reopen git redb store");
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("get main ref"),
+            None,
+            "rejected restore must not write partial refs into Redb store"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_metadata_models_rejects_malformed_namespace_ref_with_remote() {
+        use sea_orm::EntityTrait;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("libra.db");
+        let conn = crate::internal::db::create_database(db_path.to_str().expect("utf8 db path"))
+            .await
+            .expect("create db");
+
+        let refs = vec![
+            reference::Model {
+                id: 1,
+                name: Some("main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("a".repeat(40)),
+                remote: None,
+                worktree_id: None,
+            },
+            reference::Model {
+                id: 2,
+                name: Some("refs/namespaces/ns/refs/heads/main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("b".repeat(40)),
+                remote: Some("origin".to_string()),
+                worktree_id: None,
+            },
+        ];
+
+        let err = restore_metadata_models(&conn, refs, false)
+            .await
+            .expect_err("malformed namespaced ref with remote must fail closed on SQLite");
+        assert!(
+            matches!(err, CloudError::Generic(ref msg) if msg.contains(MALFORMED_NAMESPACE_REF_REMOTE_MARKER)),
+            "expected malformed namespace remote error, got {err:?}"
+        );
+        assert!(
+            is_namespace_ref_fatal_error(&err),
+            "malformed namespace remote error must be treated as fatal"
+        );
+        assert!(
+            reference::Entity::find()
+                .all(&conn)
+                .await
+                .expect("list reference rows")
+                .is_empty(),
+            "rejected restore must not fall through into regular reference rows"
+        );
+        assert!(
+            crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(&conn)
+                .await
+                .expect("list namespace_reference rows")
+                .is_empty(),
+            "rejected restore must not persist any namespace_reference rows"
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn install_reference_models_redb_rejects_malformed_namespace_ref_with_remote() {
+        use crate::storage::git_store::{GitStore, RefKey};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join(".libra");
+        std::fs::create_dir_all(&storage).expect("create .libra");
+        let manifest = crate::storage::manifest::StorageFormatManifest::new_redb_finalized(1)
+            .expect("build finalized redb manifest");
+        crate::storage::manifest::publish_storage_manifest(&storage, &manifest)
+            .expect("publish redb manifest");
+        let (git_db_path, _) = manifest
+            .resolve_paths(&storage)
+            .expect("resolve redb paths");
+        if let Some(parent) = git_db_path.parent() {
+            std::fs::create_dir_all(parent).expect("create redb dir");
+        }
+        let _ = crate::storage::git_store::RedbGitStore::create(&git_db_path)
+            .expect("create git redb store");
+
+        let refs = vec![
+            reference::Model {
+                id: 1,
+                name: Some("main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("a".repeat(40)),
+                remote: None,
+                worktree_id: None,
+            },
+            reference::Model {
+                id: 2,
+                name: Some("refs/namespaces/ns/refs/heads/main".to_string()),
+                kind: reference::ConfigKind::Branch,
+                commit: Some("b".repeat(40)),
+                remote: Some("origin".to_string()),
+                worktree_id: None,
+            },
+        ];
+
+        let err = install_reference_models_redb(&storage, refs, true)
+            .await
+            .expect_err("malformed namespaced ref with remote must fail closed on Redb");
+        assert!(
+            matches!(err, CloudError::Generic(ref msg) if msg.contains(MALFORMED_NAMESPACE_REF_REMOTE_MARKER)),
+            "expected malformed namespace remote error, got {err:?}"
+        );
+        assert!(
+            is_namespace_ref_fatal_error(&err),
+            "malformed namespace remote error must be treated as fatal on Redb"
+        );
+
+        let git_store = crate::storage::git_store::RedbGitStore::open_read_only(&git_db_path)
+            .expect("reopen git redb store");
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("get main ref"),
+            None,
+            "rejected restore must not write partial regular refs into Redb store"
+        );
+        assert_eq!(
+            git_store
+                .get_ref(&RefKey::RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: "refs/namespaces/ns/refs/heads/main".to_string(),
+                })
+                .await
+                .expect("get remote ref"),
+            None,
+            "malformed namespaced ref must never be installed as a remote branch in Redb"
+        );
     }
 }

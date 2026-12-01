@@ -674,6 +674,31 @@ fn init_repo_via_cli(repo: &Path) {
     assert_cli_success(&output, "failed to initialize repository");
 }
 
+#[cfg(feature = "storage-sqlite")]
+fn init_sqlite_repo_via_cli(repo: &Path) {
+    fs::create_dir_all(repo).expect("failed to create repository directory");
+    let output =
+        run_libra_command_with_env(&["init"], repo, &[("LIBRA_STORAGE_BACKEND", "sqlite")]);
+    assert_cli_success(&output, "failed to initialize sqlite repository");
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn create_committed_sqlite_repo_via_cli() -> tempfile::TempDir {
+    let repo = tempdir().expect("failed to create repository root");
+    init_sqlite_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+
+    fs::write(repo.path().join("tracked.txt"), "tracked\n").expect("failed to create tracked file");
+
+    let output = run_libra_command(&["add", "tracked.txt"], repo.path());
+    assert_cli_success(&output, "failed to add tracked file");
+
+    let output = run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path());
+    assert_cli_success(&output, "failed to create initial commit");
+
+    repo
+}
+
 fn init_repo_via_cli_with_format(repo: &Path, object_format: &str) {
     fs::create_dir_all(repo).expect("failed to create repository directory");
     let output = run_libra_command(&["init", "--object-format", object_format], repo);

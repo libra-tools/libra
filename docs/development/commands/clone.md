@@ -82,6 +82,7 @@ flowchart TD
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
 - 2026-12-01（#530 CLN-02，ADR-CLN-02）：`-b`/`--branch <NAME>` 新增 `CloneStartPoint`（`Default`/`Branch`/`Tag`），经 `resolve_clone_branch_arg` 先查 `refs/heads/<NAME>` 再查 `refs/tags/<NAME>`（不接受完整 `refs/...` 名称；`--mirror` 维持现状）。tag 起点经 `peel_tag_to_commit_oid` 剥离附注 tag 到目标提交，在 SQLite 与 Redb 双后端的 `setup_repository` 中均将 `HEAD` 写为分离状态（仅写 `HEAD` reflog、不建本地分支、不写 `branch.*` 配置），`--bare`/`--no-checkout` 同理；`SetupResult` 新增 `detached_head: bool` 以在 `branch: null` 时抑制空仓库警告；同步更新 `src/utils/convert.rs` 调用点。测试：`cln02_*` 15 个集成门与 `cln02_gate_set`。
+- 2026-12-01（#530 CLN-04，ADR-CLN-03/04）：`--single-branch -b <tag>` 通过 `clone_fetch_branch` 与 SQLite/Redb 双后端 `setup_repository` 写入 `+refs/tags/<tag>:refs/tags/<tag>`、不建 `refs/remotes/*` 跟踪引用，`--no-tags` 下仍写入起点 tag（附注 tag 同样记录 `+refs/tags/<tag>:refs/tags/<tag>`），并配合 CLN-01 使后续 `libra fetch` 能更新起点 tag（且 `--no-tags` 仅更新起点 tag）。测试：`cln04_*` 8 个集成门与 `gate_set`。
 
 ## pkt-line boundary classification
 

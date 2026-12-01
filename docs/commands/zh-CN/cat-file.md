@@ -227,7 +227,9 @@ Libra 的 AI 代理基础设施将流程产物（intents、plans、tasks、runs�
 
 ### Batch 模式与结构化输出
 
-Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info`/`contents`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` 已支持（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 像 Git 一样被拒绝，且 `--buffer` 需配合 batch 模式）。`--follow-symlinks` 未公开。
+Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info <object>`、`contents <object>` 与 `flush`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` / `--no-buffer`（后者覆盖前者）控制缓冲（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 以 `fatal: flush is only for --buffer mode` 退出 128，且 `--buffer`/`--no-buffer` 需配合 batch 模式）。`--follow-symlinks` 未公开。
+
+在 `--batch-command` 模式下，每行按 Git 命令表（`contents`、`info`、`flush`）解析：`contents`/`info` 的参数为单个空格之后的全部内容，原样传递、不做空白修剪（例如 `info  HEAD` 按 ` HEAD` 解析，`info HEAD extra` 按 `HEAD extra` 解析）。六类非法输入在刷出此前有效行的响应后以 `fatal:`（`LBR-CLI-002`、退出码 `128`）终止：`empty command in input`、`whitespace before command: '<行>'`、`unknown command: '<行>'`、`info requires arguments` / `contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`。Git 的 `mailmap` 与 `remote-object-info` 命令暂不支持，按未知命令拒绝。
 
 ### `-e` 在 `--json` 下如何表现？
 
@@ -257,6 +259,7 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 |----------|-----------------|------|
 | 无效对象 / 修订或无法剥离（`Not a valid object name …`、`libra cat-file <object>: bad file`，T 型） | `LBR-CLI-003` | 129 |
 | `<type> <object>` 非法类型名（`invalid object type "<type>"`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
+| `--batch-command` 输入错误（`empty command in input`、`whitespace before command: '…'`、`unknown command: '…'`、`info requires arguments`、`contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
 | 位置参数个数 / 模式组合错误（`only two arguments allowed in <type> <object> mode, not <n>`、`too many arguments`、`<object> required with '-<c>'`、`batch modes take no arguments`、`<object> is required for Git object modes`，U/C 型） | `LBR-CLI-002` | 129 |
 | 无法读取对象数据 | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 

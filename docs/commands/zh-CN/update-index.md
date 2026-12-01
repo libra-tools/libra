@@ -10,6 +10,7 @@ libra update-index --remove <path>...
 libra update-index --cacheinfo <mode>,<object>,<path>...
 libra update-index --add --cacheinfo <mode> <object> <path>
 libra update-index --skip-worktree <path>...
+libra update-index --again [<pathspec>...]
 libra update-index --refresh
 libra update-index --index-info < <(printf '100644 <oid>\t<path>\n')
 libra update-index --chmod=+x <path>...
@@ -22,6 +23,7 @@ libra update-index --chmod=+x <path>...
 - `--cacheinfo <mode>,<object>,<path>` 或旧式三参数形式 `--cacheinfo <mode> <object> <path>` 直接插入/更新一个条目。按 Git 选择规则：若紧随 `--cacheinfo` 的令牌可解析为新式（可选 ASCII 空白、可选 `+`、不超过 `u32::MAX` 的八进制数字、`,`、恰为仓库 hash 十六进制长度的十六进制数字、`,`、路径），则消费 1 个令牌；否则要求 3 个令牌（`<mode>`、`<object>`、`<path>`）。参数不足、`--cacheinfo=<值>` 或旧式 `<object>`/`<path>` 操作数以 `-` 开头会在选择/加载任何 index 之前以退出码 129（`LBR-CLI-002`）拒绝；令牌或条目校验失败以 `fatal: git update-index: --cacheinfo cannot add <令牌>`（退出码 128、`LBR-CLI-002`）拒绝。与 Git 的有意差异：两式均拒绝含 `-` 的 mode（如 `-0`）；旧式 `<object>` 要求精确长度、不忽略尾随字符；旧式 `<object>`/`<path>` 以 `-` 开头时需改用逗号形式；登记 index 中不存在的路径不强制要求 `--add`。该对象**无需已存在**（与 Git 一致），因此可用 `hash-object` 计算的哈希构造 index。`<mode>` 为八进制文件模式：`100644`（文件）、`100755`（可执行）、`120000`（符号链接）、`160000`（gitlink）。path 是 index 键 —— 空路径、绝对路径、盘符前缀与 `..` 穿越会被拒绝。保存 index 前若 0–3 任意阶段存在全零对象 id，命令会以 `fatal: Unable to write new index file: cache entry has null sha1: <路径>, …`（`LBR-CLI-003`、退出码 128）拒绝，index 字节保持不变（有意差异：由于 Libra 每次调用都会保存 index，即使无操作调用也会拒绝已有全零条目的 index，需在一次 `--force-remove -- <path>...` 调用中移除全部全零条目）。后续 `write-tree` 或 `commit` 会校验非全零对象的存在性/类型；若 blob/tree 条目仍指向缺失或类型不匹配的对象，会以 `LBR-REPO-002` 失败。
 - `--add <path>...` 从工作树（重新）暂存文件，允许尚未跟踪的路径；重新暂存 intent-to-add 条目会清除该位，使其成为普通已暂存新增。不带 `--add` 时，位置路径必须已被跟踪。若路径是符号链接，则暂存 mode `120000`，blob 内容为链接目标字节，并且不会跟随该链接。
 - `--remove <path>...` 从 index 删除指定路径。与 `--add` 同时给出时按磁盘存在性逐路径分流：存在的被暂存、消失的被移除——上游的 setup 步骤正是这样一次调用同时给出两者。`--remove` **单独**给出时一律删除该路径，无论它是否仍然存在。
+- `--again [<pathspec>...]` 重新处理与 `HEAD` 不同的 stage-0 索引条目（未出生 `HEAD` 时处理全部 stage-0 条目）。`--again` 之后的全部参数（含 `--` 与以 `-` 开头的令牌）均作为 pathspec 解析，不给出时默认当前目录（在仓库根目录时匹配整个仓库）。`--again=<值>` 以 129（`LBR-CLI-002`）拒绝；空串 pathspec 以 128（`LBR-CLI-003`）拒绝。配合 `--remove` 时仅删除工作树缺失文件并重新暂存仍存在的文件；非 `ENOENT`/`ENOTDIR` 的 `stat` 错误以 `LBR-IO-001`（退出码 128）拒绝。`--again` 不应用 `--chmod`。`HEAD` 提交与树仅从本地对象库读取（仅加载命中 pathspec 的候选经过的子树），读取失败以 `LBR-REPO-002`（退出码 128）fail-closed。
 - `--skip-worktree <path>...` 为已跟踪路径设置 skip-worktree 位（index v3 扩展标志）：此后 `status`/`diff` 忽略该路径的工作树副本，且任何命令都不会重新暂存它——该路径可以保持缺失或本地分叉而不产生噪音。标记只写入 index，不读取工作树，条目内容不变。索引中不存在的路径报 `Unable to mark file`（退出码 128）。设置该位后 index 以 v3 格式写出；`--no-skip-worktree` 清除该位，当不再有任何条目携带扩展标志时 index 回到 v2。没有标记路径的仓库，index 字节保持 v2 不变。
 
 从工作树暂存时，若 blob 或其耐久云索引 marker 无法写入，命令会返回 `LBR-IO-002`，不会
@@ -46,6 +48,7 @@ payload。
 | `--no-skip-worktree` | 清除 skip-worktree 位；无扩展标志时 index 回到 v2。 | `libra update-index --no-skip-worktree s.txt` |
 | `--add --remove` | 同时给出两项许可：存在的暂存、消失的移除。 | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | 按对象 id 注册条目，支持逗号形式与旧式三参数形式（可重复；`--cacheinfo=<值>` 以 129 拒绝）。 | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
+| `--again [<pathspec>...]` | 重新暂存与 `HEAD` 不同的 stage-0 索引条目（无 `HEAD` 时全部 stage-0）；消费其后全部参数作为 pathspec（无参数时默认当前目录）；`--again=<值>` 退出 129；`--remove` 仅删除缺失文件；不应用 `--chmod`；`HEAD` 仅本地读取并 fail-closed。 | `libra update-index --remove --again` |
 | `--refresh` | 对照工作树重新 stat index：仅 stat 漂移的条目静默刷新；内容已修改或文件缺失的条目输出 `<path>: needs update` 并退出 1；未合并条目输出 `<path>: needs merge`。`-q`（抑制输出与退出码）、`--ignore-missing`、`--unmerged` 必须位于 `--refresh` 之前。 | `libra update-index --refresh` |
 | `--really-refresh` | 与 `--refresh` 相同（Libra 无 assume-unchanged 位）。 | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | 对随后（直至被覆盖）的位置路径与 `--stdin` 路径翻转可执行位；不触碰工作树文件。 | `libra update-index --chmod=+x a.sh` |
@@ -63,9 +66,9 @@ payload。
 | `0` | index 已更新并保存。 |
 | `1` | `--refresh` 发现需更新/需合并的条目；index（含刷新后的 stat 字段）已保存。 |
 | `9` / `LBR-WARN-001` | 本地 index 已保存，但云索引修复仍待处理，且使用了 `--exit-code-on-warning`。 |
-| `128` | 不在仓库内、`--cacheinfo cannot add <令牌>`（非法 mode/oid/path）、0–3 阶段存在全零对象 id（`Unable to write new index file: cache entry has null sha1: …`，`LBR-CLI-003`）、未跟踪路径且无 `--add`、工作树文件缺失，或 `--skip-worktree`/`--no-skip-worktree` 作用于索引中不存在的路径。 |
+| `128` | 不在仓库内、`--cacheinfo cannot add <令牌>`（非法 mode/oid/path）、0–3 阶段存在全零对象 id（`Unable to write new index file: cache entry has null sha1: …`，`LBR-CLI-003`）、未跟踪路径且无 `--add`、工作树文件缺失、`--skip-worktree`/`--no-skip-worktree` 作用于索引中不存在的路径、空串/非法/越界 `--again` pathspec（`LBR-CLI-002`/`LBR-CLI-003`）、本地 `HEAD` 对象不可读（`LBR-REPO-002`）或 `stat` 失败（`LBR-IO-001`）。 |
 | `128` / `LBR-IO-002` | 工作树 blob 或耐久云索引 marker 持久化失败；修复存储权限后重试。失败文案为规范口径：对象负载已安全写入、未暂存任何路径，直接重试复用已存储负载、无需锁文件清理（锁超时另附持有者说明，锁文件永不删除）。 |
-| `129` | CLI 用法错误：`--cacheinfo` 参数不足、`--cacheinfo=<值>`、旧式 `--cacheinfo` 的 `<object>`/`<path>` 操作数以 `-` 开头，或 `--stdin`/`--index-info` 未作为最后一个参数。 |
+| `129` | CLI 用法错误：`--cacheinfo` 参数不足、`--cacheinfo=<值>`、旧式 `--cacheinfo` 的 `<object>`/`<path>` 操作数以 `-` 开头、`--again=<值>`，或 `--stdin`/`--index-info` 未作为最后一个参数。 |
 
 ## 示例
 
@@ -89,6 +92,10 @@ libra update-index --no-skip-worktree s.txt
 libra update-index --add src/new.rs
 libra update-index --add link-to-target   # 符号链接以 mode 120000 暂存
 libra update-index --remove src/old.rs
+
+# 重新暂存与 HEAD 不同的条目（配合 --remove 移除已删除文件）
+libra update-index --again
+libra update-index --remove --again src/
 
 # 对照工作树刷新 index 的 stat 缓存
 libra update-index --refresh
@@ -119,8 +126,12 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 | stdin 批量记录 | `libra update-index --index-info` / `--stdin [-z]` | `git update-index --index-info` / `--stdin [-z]` |
 | 翻转可执行位 | `libra update-index --chmod=(+\|-)-x` | `git update-index --chmod=(+\|-)-x` |
 | 仅登记对象 id 不存对象 | `libra update-index --add --info-only f` | `git update-index --add --info-only f` |
+| 重新暂存与 HEAD 不同的条目 | `libra update-index [--remove] --again [<pathspec>...]` | `git update-index [--remove] --again [<pathspec>...]` |
 
-延后（未公开）：`--assume-unchanged`/`--no-assume-unchanged`、`--unresolve`、`--again` 等 Git 标志。
+不支持 / 未公开：
+- `--assume-unchanged`/`--no-assume-unchanged`：不支持（`DEFER-UX-01`；与 #637 之前的遗留 `CE_VALID` 位冲突且需跨 `status`/`diff`/`add`/`commit`/`grep`/`refresh` 统一生效语义）。
+- `--unresolve`：不支持（`DEFER-UX-02`；Libra 不持久化 Git resolve-undo 索引扩展）。
+- `-g`（`--again` 短名）：不支持（`DEFER-UX-03`；请使用 `--again`）。
 
 与 Git 的已知差异：
 - 通过位置路径、`--stdin` 或 `--info-only` 重新暂存会清除 intent-to-add 位（与 Git 一致）；但 `--cacheinfo` 当前仍继承已有条目的扩展标志（`skip-worktree`、`intent-to-add`）并保留高阶段，而不像 Git 那样清除它们（延后项 `DEFER-UX-04`）。

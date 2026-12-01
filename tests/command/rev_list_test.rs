@@ -2062,7 +2062,9 @@ fn test_rev_list_disk_usage_matrix() {
     let invalid = run_libra_command(&["rev-list", "--disk-usage=bogus", "HEAD"], repo.path());
     assert_eq!(invalid.status.code(), Some(129));
     assert!(
-        String::from_utf8_lossy(&invalid.stderr).contains("invalid --disk-usage format"),
+        String::from_utf8_lossy(&invalid.stderr).contains(
+            "invalid value for '--disk-usage=<format>': 'bogus', the only allowed format is 'human'"
+        ),
         "{invalid:?}"
     );
 }

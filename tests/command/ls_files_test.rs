@@ -2069,3 +2069,745 @@ fn lf01_read_only() {
     assert_eq!(head_before, head_after);
     assert_eq!(before, after);
 }
+
+fn create_minimal_git_dir(git_dir: &std::path::Path) {
+    fs::create_dir_all(git_dir.join("objects")).expect("create .git/objects");
+    fs::create_dir_all(git_dir.join("refs")).expect("create .git/refs");
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("write .git/HEAD");
+}
+
+#[test]
+fn lf02_nested_boundaries() {
+    let repo = tempdir().expect("create lf02 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("tracked.txt"), "tracked\n").expect("write tracked.txt");
+    fs::write(root.join(".gitignore"), "ignored_nested/\n*.ignored\n").expect("write .gitignore");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt", ".gitignore"], root),
+        "add tracked files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    // 1. Valid nested Git repo with files inside.
+    let nested_nonempty = root.join("nested_nonempty");
+    create_minimal_git_dir(&nested_nonempty.join(".git"));
+    fs::write(nested_nonempty.join("inner.txt"), "inner\n").expect("write inner.txt");
+
+    // 2. Empty nested Git repo.
+    let nested_empty = root.join("nested_empty");
+    create_minimal_git_dir(&nested_empty.join(".git"));
+
+    // 3. Nested Git repo inside a subdirectory.
+    let nested_deep = root.join("sub/nested_deep");
+    create_minimal_git_dir(&nested_deep.join(".git"));
+    fs::write(nested_deep.join("deep.txt"), "deep\n").expect("write deep.txt");
+
+    // 4. Nested Git repo using a `.git` gitdir pointer file.
+    let ext_gitdir = tempdir().expect("create external gitdir");
+    create_minimal_git_dir(ext_gitdir.path());
+    let nested_gitfile = root.join("nested_gitfile");
+    fs::create_dir_all(&nested_gitfile).expect("create nested_gitfile");
+    fs::write(
+        nested_gitfile.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.path().display()),
+    )
+    .expect("write .git pointer");
+    fs::write(nested_gitfile.join("gf.txt"), "gf\n").expect("write gf.txt");
+
+    // 5. Nested Libra repo initialized via `libra init`.
+    let nested_libra = root.join("nested_libra");
+    fs::create_dir_all(&nested_libra).expect("create nested_libra");
+    init_repo_via_cli(&nested_libra);
+    fs::write(nested_libra.join("inside.txt"), "inside\n").expect("write inside.txt");
+
+    // 6. Ignored nested Git repo (for `--exclude-standard` branch).
+    let ignored_nested = root.join("ignored_nested");
+    create_minimal_git_dir(&ignored_nested.join(".git"));
+    fs::write(ignored_nested.join("secret.txt"), "secret\n").expect("write secret.txt");
+
+    // 7. Fake `.git` directory (empty) and fake `.git` file (invalid pointer):
+    // Git 2.56.0 does NOT treat these as nested repositories — recurses inside.
+    let fake_gitdir = root.join("fake_gitdir");
+    fs::create_dir_all(fake_gitdir.join(".git")).expect("create fake .git dir");
+    fs::write(fake_gitdir.join("fd.txt"), "fd\n").expect("write fd.txt");
+
+    let fake_gitfile = root.join("fake_gitfile");
+    fs::create_dir_all(&fake_gitfile).expect("create fake_gitfile");
+    fs::write(fake_gitfile.join(".git"), "not a gitdir\n").expect("write fake .git file");
+    fs::write(fake_gitfile.join("ff.txt"), "ff\n").expect("write ff.txt");
+
+    // 8. Regular non-nested untracked directory and file (AC5).
+    fs::create_dir_all(root.join("regular")).expect("create regular dir");
+    fs::write(root.join("regular/a.txt"), "a\n").expect("write regular/a.txt");
+    fs::write(root.join("untracked.txt"), "u\n").expect("write untracked.txt");
+
+    // AC1, AC2, AC5: plain `-o` (unfiltered branch) emits boundary `<dir>/` and no inner files.
+    let plain = run_libra_command(&["ls-files", "-o"], root);
+    assert_cli_success(&plain, "ls-files -o");
+    let plain_lines: Vec<&str> = std::str::from_utf8(&plain.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        plain_lines,
+        vec![
+            "fake_gitdir/fd.txt",
+            "fake_gitfile/ff.txt",
+            "ignored_nested/",
+            "nested_empty/",
+            "nested_gitfile/",
+            "nested_libra/",
+            "nested_nonempty/",
+            "regular/a.txt",
+            "sub/nested_deep/",
+            "untracked.txt",
+        ]
+    );
+
+    // `--exclude-standard` branch (`respect_ignore = true`) also enforces boundaries and excludes ignored nested repo.
+    let std_ign = run_libra_command(&["ls-files", "-o", "--exclude-standard"], root);
+    assert_cli_success(&std_ign, "ls-files -o --exclude-standard");
+    let std_lines: Vec<&str> = std::str::from_utf8(&std_ign.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        std_lines,
+        vec![
+            "fake_gitdir/fd.txt",
+            "fake_gitfile/ff.txt",
+            "nested_empty/",
+            "nested_gitfile/",
+            "nested_libra/",
+            "nested_nonempty/",
+            "regular/a.txt",
+            "sub/nested_deep/",
+            "untracked.txt",
+        ]
+    );
+
+    // Pathspec matching on boundary record (matches `nested_nonempty` and `nested_nonempty/`, NOT inner file).
+    let ps_dir = run_libra_command(&["ls-files", "-o", "nested_nonempty"], root);
+    assert_cli_success(&ps_dir, "ls-files -o nested_nonempty");
+    assert_eq!(
+        String::from_utf8_lossy(&ps_dir.stdout),
+        "nested_nonempty/\n"
+    );
+    let ps_inner = run_libra_command(&["ls-files", "-o", "nested_nonempty/inner.txt"], root);
+    assert_cli_success(&ps_inner, "ls-files -o nested_nonempty/inner.txt");
+    assert!(ps_inner.stdout.is_empty());
+
+    // `-t` status tag on boundary records is `?`.
+    let tagged = run_libra_command(&["ls-files", "-o", "-t", "nested_nonempty"], root);
+    assert_cli_success(&tagged, "ls-files -o -t nested_nonempty");
+    assert_eq!(
+        String::from_utf8_lossy(&tagged.stdout),
+        "? nested_nonempty/\n"
+    );
+
+    // AC6: `-z` emits NUL-delimited boundary records.
+    let nul_out = run_libra_command(
+        &["ls-files", "-o", "-z", "nested_nonempty", "nested_empty"],
+        root,
+    );
+    assert_cli_success(&nul_out, "ls-files -o -z");
+    assert_eq!(nul_out.stdout, b"nested_empty/\0nested_nonempty/\0");
+
+    // AC7: `--json` emits `FileEntry` with `status="other"`.
+    let json_out = run_libra_command(&["--json", "ls-files", "-o", "nested_nonempty"], root);
+    assert_cli_success(&json_out, "--json ls-files -o");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json output");
+    let arr = json_val["data"].as_array().expect("data array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["path"], "nested_nonempty/");
+    assert_eq!(arr[0]["status"], "other");
+    assert!(arr[0]["hash"].is_null());
+
+    // AC8: `--machine` emits single-line JSON `FileEntry` with `status="other"`.
+    let machine_out = run_libra_command(&["--machine", "ls-files", "-o", "nested_nonempty"], root);
+    assert_cli_success(&machine_out, "--machine ls-files -o");
+    let machine_text = String::from_utf8_lossy(&machine_out.stdout);
+    let machine_lines: Vec<&str> = machine_text.lines().collect();
+    assert_eq!(machine_lines.len(), 1);
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_lines[0]).expect("parse --machine output");
+    let marr = machine_val["data"].as_array().expect("machine data array");
+    assert_eq!(marr.len(), 1);
+    assert_eq!(marr[0]["path"], "nested_nonempty/");
+    assert_eq!(marr[0]["status"], "other");
+}
+
+#[cfg(unix)]
+#[test]
+fn lf02_symlink_boundary() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = tempdir().expect("create scratch dir");
+    let outside = scratch.path().join("outside");
+    let home = scratch.path().join("home");
+    let root = scratch.path().join("repo");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&root).expect("create repo");
+    fs::write(outside.join("outside_secret.txt"), "secret\n").expect("write outside_secret.txt");
+
+    let run_in_repo = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", scratch.path().join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", scratch.path().join("system.db"))
+            .output()
+            .expect("run libra")
+    };
+
+    assert_cli_success(&run_in_repo(&["init"]), "init");
+    assert_cli_success(
+        &run_in_repo(&["config", "user.name", "LF Tester"]),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_in_repo(&["config", "user.email", "lf@example.com"]),
+        "user.email",
+    );
+    fs::write(root.join("tracked.txt"), "ok\n").expect("write tracked.txt");
+    assert_cli_success(&run_in_repo(&["add", "tracked.txt"]), "add");
+    assert_cli_success(
+        &run_in_repo(&["commit", "-m", "init", "--no-verify"]),
+        "commit",
+    );
+
+    symlink(&outside, root.join("link_outside_dir")).expect("create dir symlink");
+    symlink(
+        outside.join("outside_secret.txt"),
+        root.join("link_outside_file"),
+    )
+    .expect("create file symlink");
+
+    for args in [
+        vec!["ls-files", "-o"],
+        vec!["ls-files", "-o", "--exclude-standard"],
+        vec!["ls-files", "-o", "--directory"],
+    ] {
+        let out = run_in_repo(&args);
+        assert_cli_success(&out, &format!("{args:?}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["link_outside_dir", "link_outside_file"],
+            "{args:?}: symlink to outside dir must not be followed"
+        );
+        assert!(
+            !text.contains("outside_secret.txt"),
+            "{args:?}: leaked outside file via symlink"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lf02_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("create repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join("tracked.txt"), "ok\n").expect("write tracked.txt");
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], root), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit",
+    );
+
+    let locked = root.join("unreadable_dir");
+    fs::create_dir_all(&locked).expect("create unreadable_dir");
+    fs::write(locked.join("hidden.txt"), "x\n").expect("write hidden.txt");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    // Verify the test environment actually enforces EACCES (GC-LF-07: no silent skip).
+    let probe_err = fs::read_dir(&locked);
+    let out = run_libra_command(&["ls-files", "-o"], root);
+
+    // Always restore permissions before assertions so tempdir cleanup succeeds.
+    let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+    assert!(
+        probe_err.is_err(),
+        "non-privileged environment required to construct EACCES fixture"
+    );
+    assert!(
+        !out.status.success(),
+        "ls-files -o must fail on unreadable directory; stdout={:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let (_, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-001");
+}
+
+#[test]
+fn lf03_directory_contract() {
+    let scratch = tempdir().expect("create lf03 scratch");
+    let home = scratch.path().join("home");
+    let root_buf = scratch.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&root_buf).unwrap();
+    let root = root_buf.as_path();
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", scratch.path().join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", scratch.path().join("system.db"))
+            .output()
+            .expect("run libra")
+    };
+
+    assert_cli_success(&run_in(root, &["init"]), "init");
+    assert_cli_success(
+        &run_in(root, &["config", "user.name", "LF Tester"]),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_in(root, &["config", "user.email", "lf@example.com"]),
+        "user.email",
+    );
+
+    // Layout matching our Git 2.56.0 probes:
+    // - part/tracked.txt (tracked), part/untracked.txt, part/sub_untracked/f.txt, part/sub_empty/
+    // - untracked_dir/a.txt, untracked_dir/deep/b.txt
+    // - empty_dir/
+    // - nested_empty_parent/empty_child/
+    // - only_ignored/x.log (ignored by *.log)
+    // - ignored_dir/z.txt (ignored by ignored_dir/)
+    // - wrap/nested_repo/.git + wrap/nested_repo/inner.txt
+    // - d1/x/u1, d2/y/u2 (for wildcard pathspec matrix)
+    fs::create_dir_all(root.join("part/sub_untracked")).unwrap();
+    fs::create_dir_all(root.join("part/sub_empty")).unwrap();
+    fs::create_dir_all(root.join("untracked_dir/deep")).unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+    fs::create_dir_all(root.join("nested_empty_parent/empty_child")).unwrap();
+    fs::create_dir_all(root.join("only_ignored")).unwrap();
+    fs::create_dir_all(root.join("ignored_dir")).unwrap();
+    fs::create_dir_all(root.join("d1/x")).unwrap();
+    fs::create_dir_all(root.join("d2/y")).unwrap();
+
+    fs::write(root.join("part/tracked.txt"), "t\n").unwrap();
+    fs::write(root.join("part/untracked.txt"), "u1\n").unwrap();
+    fs::write(root.join("part/sub_untracked/f.txt"), "u2\n").unwrap();
+    fs::write(root.join("untracked_dir/a.txt"), "u3\n").unwrap();
+    fs::write(root.join("untracked_dir/deep/b.txt"), "u4\n").unwrap();
+    fs::write(root.join("only_ignored/x.log"), "ign\n").unwrap();
+    fs::write(root.join("ignored_dir/z.txt"), "ign2\n").unwrap();
+    fs::write(root.join("d1/x/u1"), "1\n").unwrap();
+    fs::write(root.join("d2/y/u2"), "2\n").unwrap();
+
+    let nested_repo = root.join("wrap/nested_repo");
+    create_minimal_git_dir(&nested_repo.join(".git"));
+    fs::write(nested_repo.join("inner.txt"), "nr\n").unwrap();
+
+    fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+    assert_cli_success(
+        &run_in(root, &["add", "part/tracked.txt", ".gitignore"]),
+        "add tracked files",
+    );
+    assert_cli_success(
+        &run_in(root, &["commit", "-m", "initial", "--no-verify"]),
+        "commit initial",
+    );
+
+    let run_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_in(root, args);
+        assert_cli_success(&out, &format!("{args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    // AC1 & AC2 & AC5: `-o --directory --exclude-standard` folds untracked dirs, keeps partially tracked expanded, never leaks nested repo internals.
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "--exclude-standard"]),
+        vec![
+            "d1/",
+            "d2/",
+            "empty_dir/",
+            "nested_empty_parent/",
+            "only_ignored/",
+            "part/sub_empty/",
+            "part/sub_untracked/",
+            "part/untracked.txt",
+            "untracked_dir/",
+            "wrap/",
+        ]
+    );
+
+    // AC3: `--no-empty-directory` suppresses empty dirs, nested empty dirs, and only-ignored dirs under `--exclude-standard`.
+    assert_eq!(
+        run_lines(&[
+            "ls-files",
+            "-o",
+            "--directory",
+            "--no-empty-directory",
+            "--exclude-standard"
+        ]),
+        vec![
+            "d1/",
+            "d2/",
+            "part/sub_untracked/",
+            "part/untracked.txt",
+            "untracked_dir/",
+            "wrap/",
+        ]
+    );
+
+    // AC3: `--no-empty-directory` without `--exclude-standard` keeps `only_ignored/` (its x.log is not ignored) while dropping `empty_dir/`, `nested_empty_parent/`, `part/sub_empty/`.
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "--no-empty-directory"]),
+        vec![
+            "d1/",
+            "d2/",
+            "ignored_dir/",
+            "only_ignored/",
+            "part/sub_untracked/",
+            "part/untracked.txt",
+            "untracked_dir/",
+            "wrap/",
+        ]
+    );
+
+    // AC3: `-i -o --directory --no-empty-directory --exclude-standard` collapses ignored dirs.
+    assert_eq!(
+        run_lines(&[
+            "ls-files",
+            "-i",
+            "-o",
+            "--directory",
+            "--no-empty-directory",
+            "--exclude-standard"
+        ]),
+        vec!["ignored_dir/", "only_ignored/"]
+    );
+
+    // AC4 & AC5: wildcard pathspecs match Git 2.56.0 golden output and never leak nested repo internals.
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "untracked*"]),
+        vec!["untracked_dir/"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "untracked_dir/*"]),
+        vec!["untracked_dir/"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "untracked_dir/a*"]),
+        vec!["untracked_dir/a.txt"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "d?"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "d?/"]),
+        vec!["d1/", "d2/"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "*1"]),
+        vec!["d1/x/u1"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "*1/"]),
+        vec!["d1/"]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "part/*"]),
+        vec![
+            "part/sub_empty/",
+            "part/sub_untracked/",
+            "part/untracked.txt"
+        ]
+    );
+    assert_eq!(
+        run_lines(&["ls-files", "-o", "--directory", "wrap/*"]),
+        vec!["wrap/"]
+    );
+    // `*.txt` descends into regular dirs to match `.txt` files, but NEVER leaks `wrap/nested_repo/inner.txt`!
+    assert_eq!(
+        run_lines(&[
+            "ls-files",
+            "-o",
+            "--directory",
+            "--exclude-standard",
+            "*.txt"
+        ]),
+        vec![
+            "part/sub_untracked/f.txt",
+            "part/untracked.txt",
+            "untracked_dir/a.txt",
+            "untracked_dir/deep/b.txt",
+        ]
+    );
+    // `--error-unmatch` accepts wildcard collapse `untracked_dir/*`.
+    assert_eq!(
+        run_lines(&[
+            "ls-files",
+            "-o",
+            "--directory",
+            "--error-unmatch",
+            "untracked_dir/*"
+        ]),
+        vec!["untracked_dir/"]
+    );
+
+    // Subdirectory cwd projection under `--directory` (`./` vs `--full-name`).
+    let sub_out = run_in(
+        &root.join("untracked_dir"),
+        &["ls-files", "-o", "--directory", "--exclude-standard"],
+    );
+    assert_cli_success(&sub_out, "subdir -o --directory");
+    assert_eq!(String::from_utf8_lossy(&sub_out.stdout), "./\n");
+    let sub_full = run_in(
+        &root.join("untracked_dir"),
+        &[
+            "ls-files",
+            "-o",
+            "--directory",
+            "--full-name",
+            "--exclude-standard",
+        ],
+    );
+    assert_cli_success(&sub_full, "subdir -o --directory --full-name");
+    assert_eq!(
+        String::from_utf8_lossy(&sub_full.stdout),
+        "untracked_dir/\n"
+    );
+
+    // AC6: `-z` emits NUL-separated folded directory records.
+    let nul_out = run_in(
+        root,
+        &["ls-files", "-o", "--directory", "-z", "d1", "untracked_dir"],
+    );
+    assert_cli_success(&nul_out, "ls-files -o --directory -z");
+    assert_eq!(nul_out.stdout, b"d1/\0untracked_dir/\0");
+
+    // AC7: `-t` tags folded directory entries `?`, and `--json` emits `FileEntry` with `status="other"`.
+    let tagged = run_in(
+        root,
+        &["ls-files", "-o", "--directory", "-t", "untracked_dir"],
+    );
+    assert_cli_success(&tagged, "ls-files -o --directory -t");
+    assert_eq!(
+        String::from_utf8_lossy(&tagged.stdout),
+        "? untracked_dir/\n"
+    );
+
+    let json_out = run_in(
+        root,
+        &["--json", "ls-files", "-o", "--directory", "untracked_dir"],
+    );
+    assert_cli_success(&json_out, "--json ls-files -o --directory");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json");
+    let arr = json_val["data"].as_array().expect("data array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["path"], "untracked_dir/");
+    assert_eq!(arr[0]["status"], "other");
+    assert!(arr[0]["hash"].is_null());
+
+    // AC8: `--machine` emits single-line JSON `FileEntry` with `status="other"`.
+    let machine_out = run_in(
+        root,
+        &[
+            "--machine",
+            "ls-files",
+            "-o",
+            "--directory",
+            "untracked_dir",
+        ],
+    );
+    assert_cli_success(&machine_out, "--machine ls-files -o --directory");
+    let machine_text = String::from_utf8_lossy(&machine_out.stdout);
+    let machine_lines: Vec<&str> = machine_text.lines().collect();
+    assert_eq!(machine_lines.len(), 1);
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_lines[0]).expect("parse --machine");
+    let marr = machine_val["data"].as_array().expect("machine data array");
+    assert_eq!(marr.len(), 1);
+    assert_eq!(marr[0]["path"], "untracked_dir/");
+    assert_eq!(marr[0]["status"], "other");
+}
+
+#[test]
+fn lf03_read_only() {
+    use std::collections::BTreeMap;
+
+    fn snapshot_tree(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut BTreeMap<String, Vec<u8>>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.ends_with(".lock")
+                    || rel.ends_with("-wal")
+                    || rel.ends_with("-shm")
+                    || rel.ends_with("-journal")
+                    || rel == ".libra/libra.db"
+                    || rel == ".libra/libra.redb"
+                    || rel.starts_with(".libra/redb/")
+                    || rel.starts_with(".libra/object-index-repair-locks")
+                {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    out.insert(rel, bytes);
+                }
+            }
+        }
+        walk(root, root, &mut out);
+        out
+    }
+
+    let repo = setup_ls_files_repo();
+    let root = repo.path();
+    fs::create_dir_all(root.join("untracked_dir")).unwrap();
+    fs::write(root.join("untracked_dir/f.txt"), "hi\n").unwrap();
+    fs::create_dir_all(root.join("empty_dir")).unwrap();
+
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_tree(root);
+
+    assert_cli_success(
+        &run_libra_command(&["ls-files", "-o", "--directory"], root),
+        "-o --directory",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "ls-files",
+                "-o",
+                "--directory",
+                "--no-empty-directory",
+                "--exclude-standard",
+            ],
+            root,
+        ),
+        "-o --directory --no-empty-directory --exclude-standard",
+    );
+    assert_cli_success(
+        &run_libra_command(&["--json", "ls-files", "-o", "--directory"], root),
+        "--json -o --directory",
+    );
+    assert_cli_success(
+        &run_libra_command(&["--machine", "ls-files", "-o", "--directory"], root),
+        "--machine -o --directory",
+    );
+
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_tree(root);
+    assert_eq!(refs_before, refs_after);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn lf03_directory_all_ignored_collapses_without_descending() {
+    let scratch = tempdir().expect("create lf03 ignored-collapse scratch");
+    let home = scratch.path().join("home");
+    let root_buf = scratch.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&root_buf).unwrap();
+    let root = root_buf.as_path();
+    let run_in = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", scratch.path().join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", scratch.path().join("system.db"))
+            .output()
+            .expect("run libra")
+    };
+
+    assert_cli_success(&run_in(&["init"]), "init");
+    assert_cli_success(&run_in(&["config", "user.name", "LF Tester"]), "user.name");
+    assert_cli_success(
+        &run_in(&["config", "user.email", "lf@example.com"]),
+        "user.email",
+    );
+
+    fs::write(root.join(".gitignore"), "*.ign\n").unwrap();
+    assert_cli_success(&run_in(&["add", ".gitignore"]), "add .gitignore");
+    assert_cli_success(
+        &run_in(&["commit", "-m", "init", "--no-verify"]),
+        "commit init",
+    );
+
+    // Directory containing ONLY ignored files (including a nested all-ignored subdir).
+    fs::create_dir_all(root.join("dir/nested")).unwrap();
+    fs::write(root.join("dir/ignored.ign"), "ignored\n").unwrap();
+    fs::write(root.join("dir/nested/deep.ign"), "deep ignored\n").unwrap();
+
+    // Mixed directory with both an ignored file and an unignored file must still descend under `-i`.
+    fs::create_dir_all(root.join("mixed")).unwrap();
+    fs::write(root.join("mixed/ignored.ign"), "mixed ignored\n").unwrap();
+    fs::write(root.join("mixed/keep.txt"), "unignored\n").unwrap();
+
+    let run_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_in(args);
+        assert_cli_success(&out, &format!("{args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    // `-o --directory` (without `--no-empty-directory`) collapses `dir/` and never descends into `dir/ignored.ign`.
+    let others_plain = run_lines(&["ls-files", "-o", "--directory"]);
+    assert_eq!(others_plain, vec!["dir/", "mixed/"]);
+    assert!(
+        !others_plain
+            .iter()
+            .any(|l| l.starts_with("dir/") && l != "dir/"),
+        "-o --directory must not emit children of collapsed dir/: {others_plain:?}"
+    );
+
+    // `-o --directory --exclude-standard` (without `--no-empty-directory`) collapses `dir/` only.
+    let others_std = run_lines(&["ls-files", "-o", "--directory", "--exclude-standard"]);
+    assert_eq!(others_std, vec!["dir/", "mixed/"]);
+
+    // `-i -o --directory --exclude-standard` (without `--no-empty-directory`) collapses `dir/` ONLY
+    // and must NOT also emit `dir/ignored.ign` or `dir/nested/deep.ign`.
+    let ignored_collapsed =
+        run_lines(&["ls-files", "-i", "-o", "--directory", "--exclude-standard"]);
+    assert_eq!(ignored_collapsed, vec!["dir/", "mixed/ignored.ign"]);
+    assert!(
+        !ignored_collapsed
+            .iter()
+            .any(|l| l.starts_with("dir/") && l != "dir/"),
+        "-i -o --directory --exclude-standard must not descend into collapsed dir/: {ignored_collapsed:?}"
+    );
+}

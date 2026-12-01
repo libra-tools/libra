@@ -35,7 +35,9 @@ libra rev-list [OPTIONS] [SPEC]
 | `--boundary` | 额外打印处于前沿的边界提交——被列出提交的、自身未被列出的父提交（被 `^spec`/范围起点排除，或在 `--max-count`/`--skip` 切割之外），每个以 `-` 前缀。通常置于列出提交之后；在 `--reverse` 下整个输出流被反转，因此边界提交会置于最前。边界提交经同一渲染路径输出，因此 `--parents`/`--children`/`--timestamp` 元数据会保留（两个与 Git 一致的合并细节：`--first-parent --parents` 下未被遍历的第二父边界以裸 `-id` 输出；`--children` 下边界提交的子提交从输出集派生）。`--count` 会把边界提交计入总数。 |
 | `--objects` | 在提交行之后，额外列出从打印的提交可达的、去重后的 tree 与 blob 对象，每个为 `<oid> <path>`。每个提交的根 tree 输出为 `<oid> `（尾随空格、空路径）；子 tree 与 blob 带其工作区相对路径。对象按 pre-order 遍历（先 tree 本身，再按 tree 顺序遍历每个条目，遇到子 tree 立即递归），与 `git rev-list --objects` 一致。对象行始终跟在提交/边界流之后，不受 `--reverse` 重排。从**被排除**提交（如 `A..B` 的 `A` 侧、或 `^rev`）可达的对象被视为 uninteresting 并省略，故范围只列出包含侧新增的对象。`-- <pathspec>` 限定会把遍历裁剪到通往 pathspec 路径上的 tree 以及其下全部内容（根 tree 始终保留）。gitlink/子模块（`160000`）条目被跳过。对象存在性以一次有界批量探测完成；`--missing=<action>` 决定对象缺失时的行为：`error`（默认）以 `LBR-REPO-002` 失败，`allow-any` 丢弃这些行，`print` 丢弃后再在所有普通对象行之后追加 `?<oid>` 行，`allow-promisor` 跳过可从任意已配置 promisor 远端（`remote.<name>.promisor=true`）的远端跟踪引用（`refs/remotes/<name>/*`）到达的预期缺失对象，对无法归因于 promisor 的缺失对象以 `LBR-REPO-002` 失败。存在性探测只检查对象是否存在，不读取对象内容，也不会在部分克隆上触发按需拉取（即使 promisor 远端可达）。与 Git 的有意差异：Libra 按 promisor 远端跟踪引用可达性而非 packfile `.promisor` 标记归因，因此 `remote prune` 删除远端跟踪引用后，仅由该引用可达的缺失对象将不再归因于 promisor。缺失的子树同样以 `?<oid>` 标记（遍历在该处停止）。存储层错误按错误上报，不当作缺失。`--count --objects` 把对象计入总数，但不能与 `--left-right`/`--cherry-mark`/`--cherry` 同用（对象无 side）。 |
 | `--objects-edge` | 隐含 `--objects`，并额外以 `-` 前缀打印被排除的边界提交（前沿），供 pack 构建器作为 edge 处理。 |
+| `--object-names` / `--no-object-names` | 控制人读 `--objects` 行是否附带路径名（默认 `--object-names`）。`--no-object-names` 仅输出裸 `<oid>`（无尾随空格）。末者生效；仅影响人读输出，不影响提交行、`--count` 及 JSON `objects[].path`。 |
 | `--objects-edge-aggressive` | 作为 `--objects-edge` 的别名接受。Git 的 aggressive 变体会标记更多 edge 提交以构建更薄的 pack；Libra 输出相同的边界前沿（有意收窄）。 |
+| `--disk-usage[=<human|raw>]` | 输出所选对象的磁盘占用大小而非提交列表；默认 `human`，`raw` 输出字节数，值必须使用 `=`。非 `human`/`raw` 值在任何修订解析与遍历之前即报错：`invalid value for '--disk-usage=<format>': '<v>', the only allowed format is 'human'`（`LBR-CLI-002`，退出 129；Git 为 128）。 |
 | `<SPEC>` | 要从中枚举的修订。默认为 `HEAD`。 |
 
 ## 常用命令
@@ -165,5 +167,6 @@ def5678901234567890abcdef12345678abc1234
 |----------|-----------------|------|
 | 无效目标引用 | `LBR-CLI-003` | 129 |
 | 非整数计数选项（`'<v>': not an integer`；Git 为 128） | `LBR-CLI-002` | 129 |
+| 非法 `--disk-usage=<format>`（`invalid value for '--disk-usage=<format>': '<v>', the only allowed format is 'human'`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/对象损坏 | `LBR-REPO-002` | 128 |

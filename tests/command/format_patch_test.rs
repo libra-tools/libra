@@ -1014,10 +1014,15 @@ fn signature_controls_patch_footer() {
         "no `-- ` footer expected with --no-signature: {s:?}"
     );
 
-    // Default keeps a `-- ` footer (libra version).
+    // Default keeps a `-- ` footer with the `libra <version>` product prefix.
     let out = run_libra_command(&["format-patch", "--stdout", "HEAD~1..HEAD"], repo.path());
+    assert_cli_success(&out, "format-patch default signature");
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("\n-- \n"), "default footer expected: {s:?}");
+    let expected_default = format!("\n-- \nlibra {}\n\n", env!("CARGO_PKG_VERSION"));
+    assert!(
+        s.ends_with(&expected_default),
+        "default footer `{expected_default:?}` expected: {s:?}"
+    );
 }
 
 #[test]
@@ -13415,5 +13420,154 @@ fn signature_block_layout_matches_git() {
             "AC6 cover letter must end with `-- \\nmy sig\\n\\n` (no extra separator blank line)"
         );
         assert_eq!(l_cover_tail, g_cover_tail, "AC6 must match Git");
+    }
+}
+
+/// FPG-06 (AC1–AC7): default signature includes the `libra ` product prefix,
+/// `format.signature` configures or suppresses the footer, and CLI
+/// `--signature` / `--signature-file` (verbatim) / `--no-signature` override it.
+#[test]
+fn format_signature_config_and_prefix() {
+    let repo = repo_with_commits(1);
+    let root = repo.path();
+
+    let tail_from_last_sig = |text: &str| -> String {
+        let idx = text
+            .rfind("\n-- \n")
+            .expect("signature separator `-- ` must exist");
+        text[idx + 1..].to_string()
+    };
+
+    // AC1: default signature is `-- \n<libra version line>\n\n`, matching the
+    // first line of `libra --version` (and the full `libra -V` output).
+    {
+        let ver_out = run_libra_command(&["--version"], root);
+        assert_cli_success(&ver_out, "AC1 libra --version");
+        let ver_stdout = String::from_utf8(ver_out.stdout).expect("utf8 version");
+        let ver_line = ver_stdout
+            .lines()
+            .next()
+            .expect("libra --version must print a version line");
+        let short_ver_out = run_libra_command(&["-V"], root);
+        assert_cli_success(&short_ver_out, "AC1 libra -V");
+        let short_ver = String::from_utf8(short_ver_out.stdout).expect("utf8 -V");
+        assert_eq!(
+            short_ver.trim_end_matches('\n'),
+            ver_line,
+            "AC1 libra -V must match line 1 of libra --version"
+        );
+        assert_eq!(
+            ver_line,
+            format!("libra {}", env!("CARGO_PKG_VERSION")),
+            "AC1 version line must carry the `libra ` product prefix"
+        );
+
+        let out = run_libra_command(&["format-patch", "--stdout", "-1"], root);
+        assert_cli_success(&out, "AC1 default signature");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&text),
+            format!("-- \n{ver_line}\n\n"),
+            "AC1 default signature footer mismatch"
+        );
+    }
+
+    // AC2: without config, `--signature="my sig"` emits `-- \nmy sig\n\n`.
+    {
+        let out = run_libra_command(
+            &["format-patch", "--stdout", "-1", "--signature=my sig"],
+            root,
+        );
+        assert_cli_success(&out, "AC2 --signature");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&text),
+            "-- \nmy sig\n\n",
+            "AC2 custom CLI signature mismatch"
+        );
+    }
+
+    // AC3: `format.signature=Custom Sig` emits `-- \nCustom Sig\n\n`.
+    {
+        assert_cli_success(
+            &run_libra_command(&["config", "format.signature", "Custom Sig"], root),
+            "AC3 set format.signature",
+        );
+        let out = run_libra_command(&["format-patch", "--stdout", "-1"], root);
+        assert_cli_success(&out, "AC3 format.signature");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&text),
+            "-- \nCustom Sig\n\n",
+            "AC3 format.signature mismatch"
+        );
+    }
+
+    // AC4: `format.signature=""` suppresses the signature entirely.
+    {
+        assert_cli_success(
+            &run_libra_command(&["config", "format.signature", ""], root),
+            "AC4 set empty format.signature",
+        );
+        let out = run_libra_command(&["format-patch", "--stdout", "-1"], root);
+        assert_cli_success(&out, "AC4 empty format.signature");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert!(
+            !text.contains("\n-- \n"),
+            "AC4 empty format.signature must omit `-- ` separator: {text:?}"
+        );
+    }
+
+    // AC5–AC7: `format.signature=Cfg` is overridden by CLI options.
+    assert_cli_success(
+        &run_libra_command(&["config", "format.signature", "Cfg"], root),
+        "set format.signature=Cfg",
+    );
+
+    // AC5: `--signature=Cli` overrides `format.signature=Cfg`.
+    {
+        let out = run_libra_command(&["format-patch", "--stdout", "-1", "--signature=Cli"], root);
+        assert_cli_success(&out, "AC5 --signature overrides config");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&text),
+            "-- \nCli\n\n",
+            "AC5 --signature override mismatch"
+        );
+    }
+
+    // AC6: `--signature-file=<file>` overrides `format.signature=Cfg` and preserves
+    // the file verbatim (`\nfile sig\n\n` -> `-- \n\nfile sig\n\n\n`).
+    {
+        let sig_file = root.join("mail-signature");
+        fs::write(&sig_file, "\nfile sig\n\n").expect("write mail-signature");
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                "--stdout",
+                "-1",
+                "--signature-file",
+                sig_file.to_str().expect("utf8 path"),
+            ],
+            root,
+        );
+        assert_cli_success(&out, "AC6 --signature-file overrides config");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&text),
+            "-- \n\nfile sig\n\n\n",
+            "AC6 --signature-file must preserve file contents verbatim"
+        );
+    }
+
+    // AC7: `--no-signature` overrides `format.signature=Cfg`.
+    {
+        let out = run_libra_command(&["format-patch", "--stdout", "-1", "--no-signature"], root);
+        assert_cli_success(&out, "AC7 --no-signature overrides config");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert!(
+            !text.contains("\n-- \n"),
+            "AC7 --no-signature must omit `-- ` separator: {text:?}"
+        );
     }
 }

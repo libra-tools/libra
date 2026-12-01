@@ -524,14 +524,39 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     }
 }
 
+/// Normalize a `--directory` value following Git's `option_parse_directory`
+/// (`apply.c`): reject NUL bytes, absolute paths, and leading `..` escapes,
+/// while collapsing trailing `/`, leading `./`, repeated `//`, internal `/./`,
+/// and resolvable `a/../b` segments.
+fn normalize_directory(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err(format!("unable to normalize directory '{raw}'"));
+    }
+    if raw.starts_with('/') || Path::new(raw).is_absolute() {
+        return Err(format!(
+            "unable to normalize directory '{raw}': path must be relative"
+        ));
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for component in raw.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(format!("unable to normalize directory '{raw}'"));
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    Ok(stack.join("/"))
+}
+
 /// Prefix every patched path with `directory` (Git's `apply --directory`).
 fn rewrite_patch_directory(patch_text: &str, directory: &str) -> Result<String, String> {
-    let directory = directory.trim_end_matches('/');
+    let directory = normalize_directory(directory)?;
     if directory.is_empty() {
         return Ok(patch_text.to_string());
-    }
-    if Path::new(directory).is_absolute() {
-        return Err(format!("--directory '{directory}' must be relative"));
     }
     // Insert the directory AFTER the `a/`/`b/` prefix so `-p` stripping still
     // resolves the intended path; rename/copy paths are bare.

@@ -570,6 +570,12 @@ pub struct BranchArgs {
     /// `--abbrev=0`). Overrides `core.abbrev` and any earlier `--abbrev`.
     #[clap(long = "no-abbrev", overrides_with = "abbrev")]
     pub no_abbrev: bool,
+
+    /// Explicit Git-compatibility opt-in for `branch -m`: allows renaming the
+    /// currently checked-out `main` branch to a new, valid, non-reserved branch
+    /// name while keeping default `main` protection unchanged.
+    #[clap(long = "git-compat")]
+    pub git_compat: bool,
 }
 
 impl BranchArgs {
@@ -1372,6 +1378,9 @@ enum BranchError {
     #[error("too many arguments")]
     CreateTooManyArgs,
 
+    #[error("{0}")]
+    GitCompatUnsupported(String),
+
     #[error(transparent)]
     DelegatedCli(#[from] CliError),
 }
@@ -1601,6 +1610,9 @@ impl From<BranchError> for CliError {
             BranchError::CreateTooManyArgs => CliError::command_usage("too many arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("usage: libra branch <new-branch> [<start-point>]"),
+            BranchError::GitCompatUnsupported(msg) => CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
             BranchError::DelegatedCli(cli_error) => cli_error,
         }
     }
@@ -3071,27 +3083,43 @@ fn attach_rollback_errors(
     }
 }
 
-/// Body of `libra branch -m [old] new`.
+/// Test failpoint (`I1040-03`): when `LIBRA_TEST=1` and
+/// `LIBRA_TEST_BRANCH_RENAME_FAIL=before-commit`, abort a branch rename write
+/// transaction right before commit so atomic rollback can be verified.
+#[cfg(debug_assertions)]
+fn branch_rename_fail_before_commit() -> bool {
+    std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_BRANCH_RENAME_FAIL")
+            .is_ok_and(|value| value == "before-commit")
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_rename_fail_before_commit() -> bool {
+    false
+}
+
+/// Rename a branch (`git branch -m` / `-M`).
 ///
 /// Functional scope:
-/// - One argument: rename the current branch (errors on detached HEAD).
-/// - Two arguments: rename the named source branch.
-/// - When `force == true` (`-M`/`--move-force` or `-m -f`), overwrites an
-///   existing non-locked destination branch, or renames a non-locked source
-///   onto a missing `main` (ADR-BM-02 / #675). Existing `main` and AI-managed
-///   branches remain protected as both source and destination.
-/// - When the rename touches the checked-out branch, HEAD is updated to
-///   point at the new name before deleting the old row.
-///
-/// Boundary conditions:
-/// - Returns [`BranchError::RenameMissingName`] for 0 names, and
-///   [`BranchError::RenameTooManyArgs`] for >2 names.
-/// - Returns [`BranchError::AlreadyExists`] if the destination already
-///   exists and `force == false`.
+/// - With one argument, renames the current branch; with two arguments,
+///   renames `args[0]` to `args[1]`.
+/// - Rejects locked sources (`main`, `intent`, `traces`, `agent-traces`) unless
+///   `git_compat` is enabled for the currently checked-out `main` branch,
+///   rejects AI-managed destinations even with `-M`, and refuses when the
+///   destination already exists and `force == false`.
 /// - Refuses atomically before any write if either source or an overwritten
 ///   destination is checked out in another worktree (or if an overwritten
 ///   destination is currently checked out in this worktree).
-async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, BranchError> {
+async fn rename_branch_impl(
+    args: &[String],
+    force: bool,
+    git_compat: bool,
+) -> Result<BranchOutput, BranchError> {
+    if git_compat && force {
+        return Err(BranchError::GitCompatUnsupported(
+            "--git-compat cannot be combined with force rename (-M / -f)".to_string(),
+        ));
+    }
     let (old_name, new_name) = match args.len() {
         0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
@@ -3105,13 +3133,37 @@ async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput
     if !is_valid_git_branch_name(&new_name) {
         return Err(BranchError::InvalidName(new_name));
     }
-    // Source lock check: neither `main` nor any AI-managed branch can be renamed.
-    if branch::is_locked_branch(&old_name) {
-        return Err(BranchError::Locked(old_name));
-    }
-    // AI-managed branches are never valid rename destinations, even with `-M`.
-    if branch::is_ai_managed_branch(&new_name) {
-        return Err(BranchError::Locked(new_name));
+    if git_compat {
+        if branch::is_ai_managed_branch(&old_name) {
+            return Err(BranchError::Locked(old_name));
+        }
+        if old_name != branch::DEFAULT_BRANCH {
+            return Err(BranchError::GitCompatUnsupported(
+                "--git-compat only allows renaming the currently checked-out 'main' branch"
+                    .to_string(),
+            ));
+        }
+        match Head::current().await {
+            Head::Branch(current) if current == branch::DEFAULT_BRANCH => {}
+            _ => {
+                return Err(BranchError::GitCompatUnsupported(
+                    "--git-compat only allows renaming the currently checked-out 'main' branch"
+                        .to_string(),
+                ));
+            }
+        }
+        if branch::is_locked_branch(&new_name) {
+            return Err(BranchError::Locked(new_name));
+        }
+    } else {
+        // Source lock check: neither `main` nor any AI-managed branch can be renamed.
+        if branch::is_locked_branch(&old_name) {
+            return Err(BranchError::Locked(old_name));
+        }
+        // AI-managed branches are never valid rename destinations, even with `-M`.
+        if branch::is_ai_managed_branch(&new_name) {
+            return Err(BranchError::Locked(new_name));
+        }
     }
 
     let destination_exists = Branch::find_branch_result(&new_name, None)
@@ -3344,6 +3396,40 @@ async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput
                 return Err(attach_rollback_errors(err, &new_name, rb_errs));
             }
 
+            if branch_rename_fail_before_commit() {
+                let mut rb_errs = Vec::new();
+                if let Err(rb_err) = restore_branch_config(
+                    &*config_store,
+                    &old_cfg_prefix,
+                    &new_cfg_prefix,
+                    &old_cfg_snapshot,
+                    &new_cfg_snapshot,
+                )
+                .await
+                {
+                    rb_errs.push(rb_err);
+                }
+                if let Err(rb_err) = restore_branch_metadata(
+                    &*meta,
+                    &old_name,
+                    &new_name,
+                    &old_meta_snapshot,
+                    &new_meta_snapshot,
+                )
+                .await
+                {
+                    rb_errs.push(rb_err);
+                }
+                return Err(attach_rollback_errors(
+                    BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: "injected branch rename failure before commit".to_string(),
+                    },
+                    &new_name,
+                    rb_errs,
+                ));
+            }
+
             let rename_req = RenameBranchRequest {
                 old_name: old_name.clone(),
                 new_name: new_name.clone(),
@@ -3430,6 +3516,31 @@ async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput
                 })?;
 
             let result: Result<(), BranchError> = async {
+                if git_compat {
+                    if force {
+                        return Err(BranchError::GitCompatUnsupported(
+                            "--git-compat cannot be combined with force rename (-M / -f)"
+                                .to_string(),
+                        ));
+                    }
+                    if branch::is_locked_branch(&new_name) {
+                        return Err(BranchError::Locked(new_name.clone()));
+                    }
+                    match Head::current_result_with_conn(&txn)
+                        .await
+                        .map_err(map_branch_store_error)?
+                    {
+                        Head::Branch(current)
+                            if current == branch::DEFAULT_BRANCH
+                                && old_name == branch::DEFAULT_BRANCH => {}
+                        _ => {
+                            return Err(BranchError::GitCompatUnsupported(
+                                "--git-compat only allows renaming the currently checked-out 'main' branch"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
                 let live_old_branch = Branch::find_branch_result_with_conn(&txn, &old_name, None)
                     .await
                     .map_err(map_branch_store_error)?
@@ -3438,6 +3549,27 @@ async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput
                         similar: Vec::new(),
                     })?;
                 let live_commit_hash = live_old_branch.commit.to_string();
+                let pre_old_meta_count = if git_compat {
+                    crate::internal::metadata::MetadataKv::list_with_conn(
+                        &txn,
+                        crate::internal::metadata::MetadataScope::Branch,
+                        &old_name,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| branch_config_read_error("branch metadata", e))?
+                    .len()
+                } else {
+                    0
+                };
+                let pre_old_reflog_count = if git_compat {
+                    crate::internal::reflog::Reflog::find_all(&txn, &old_ref_name)
+                        .await
+                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+                        .len()
+                } else {
+                    0
+                };
                 let live_destination_exists =
                     Branch::find_branch_result_with_conn(&txn, &new_name, None)
                         .await
@@ -3601,6 +3733,86 @@ async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput
                     .await
                     .map_err(map_branch_store_error)?;
 
+                if git_compat {
+                    // Verify post-write, pre-commit invariants inside the same
+                    // write transaction before committing.
+                    let post_head = Head::current_result_with_conn(&txn)
+                        .await
+                        .map_err(map_branch_store_error)?;
+                    if !matches!(post_head, Head::Branch(ref name) if name == &new_name) {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "post-write invariant failed: HEAD does not point to renamed branch"
+                                .to_string(),
+                        });
+                    }
+                    let post_new = Branch::find_branch_result_with_conn(&txn, &new_name, None)
+                        .await
+                        .map_err(map_branch_store_error)?;
+                    if post_new.as_ref().map(|b| b.commit) != Some(live_old_branch.commit) {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "post-write invariant failed: renamed branch OID mismatch"
+                                .to_string(),
+                        });
+                    }
+                    let post_old = Branch::find_branch_result_with_conn(&txn, &old_name, None)
+                        .await
+                        .map_err(map_branch_store_error)?;
+                    if post_old.is_some() {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "post-write invariant failed: old branch ref still exists"
+                                .to_string(),
+                        });
+                    }
+                    let post_old_meta = crate::internal::metadata::MetadataKv::list_with_conn(
+                        &txn,
+                        crate::internal::metadata::MetadataScope::Branch,
+                        &old_name,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| branch_config_read_error("branch metadata", e))?;
+                    let post_new_meta = crate::internal::metadata::MetadataKv::list_with_conn(
+                        &txn,
+                        crate::internal::metadata::MetadataScope::Branch,
+                        &new_name,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| branch_config_read_error("branch metadata", e))?;
+                    if !post_old_meta.is_empty() || post_new_meta.len() < pre_old_meta_count {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "post-write invariant failed: branch metadata not migrated"
+                                .to_string(),
+                        });
+                    }
+                    let post_old_reflog =
+                        crate::internal::reflog::Reflog::find_all(&txn, &old_ref_name)
+                            .await
+                            .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                    let post_new_reflog =
+                        crate::internal::reflog::Reflog::find_all(&txn, &new_ref_name)
+                            .await
+                            .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                    if !post_old_reflog.is_empty() || post_new_reflog.len() < pre_old_reflog_count {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "post-write invariant failed: branch reflog not migrated"
+                                .to_string(),
+                        });
+                    }
+                }
+
+                if branch_rename_fail_before_commit() {
+                    return Err(BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: "injected branch rename failure before commit".to_string(),
+                    });
+                }
+
                 Ok(())
             }
             .await;
@@ -3665,6 +3877,18 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
         && current == new_name
     {
         return Err(BranchError::CopyOntoCurrentBranch(new_name));
+    }
+
+    // BR-36 (#689): reject hierarchical D/F ref-namespace collisions on copy
+    // for both `-c` and `-C` (source branch is retained, so `exclude` is None).
+    if let Some(conflicting) = Branch::find_df_conflict_result(&new_name, None, None)
+        .await
+        .map_err(map_branch_store_error)?
+    {
+        return Err(BranchError::RefNamespaceConflict {
+            target: new_name,
+            conflicting,
+        });
     }
 
     let commit_hash = old_branch.commit.to_string();
@@ -3986,7 +4210,14 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
     require_repo().map_err(|_| BranchError::NotInRepo)?;
 
     // Shared with `branch_is_read_only_query` so census and dispatch agree.
-    match resolve_branch_mode(args).await {
+    let mode = resolve_branch_mode(args).await;
+    if args.git_compat && !matches!(mode, BranchMode::Rename) {
+        return Err(BranchError::GitCompatUnsupported(
+            "--git-compat is only supported with 'branch -m' on the current 'main' branch"
+                .to_string(),
+        ));
+    }
+    match mode {
         BranchMode::Diff | BranchMode::Reset => {
             // Subcommands are handled in `execute_safe` before `run_branch`.
             unreachable!("branch subcommands must not reach run_branch");
@@ -4082,7 +4313,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
         }
         BranchMode::Rename => {
             let rename_args = args.collected_rename_args();
-            rename_branch_impl(&rename_args, args.is_force_rename()).await
+            rename_branch_impl(&rename_args, args.is_force_rename(), args.git_compat).await
         }
         BranchMode::Copy => copy_branch_impl(&args.copy, false).await,
         BranchMode::CopyForce => copy_branch_impl(&args.copy_force, true).await,

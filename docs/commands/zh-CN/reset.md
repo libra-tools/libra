@@ -19,7 +19,7 @@ libra reset --recover <uuid> [--confirm <path>]
 `libra reset` 将 HEAD 引用移动到目标提交，并可选地重置索引和工作树以匹配目标。五种模式控制影响多少状态：
 
 - **`--soft`**：只移动 HEAD。索引和工作树保持不变，因此旧 HEAD 和目标之间的所有差异都会表现为已暂存更改。适合 squash commits。
-- **`--mixed`**（默认）：移动 HEAD 并重置索引。工作树保持不变，因此更改表现为未暂存修改。reset --merge 与 reset --mixed 会使未变路径的 diff-files 为空；真实内容变更仍可见；stat 失败会回滚（非 `NotFound` 错误映射为 `LBR-IO-001` 并以非零码退出，恢复执行前索引与脏工作树）。适合取消暂存文件。
+- **`--mixed`**（默认）：移动 HEAD 并重置索引。工作树保持不变，因此更改表现为未暂存修改。对于未改动条目，reset --mixed 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码；reset --merge 与 reset --mixed 会使未变路径的 diff-files 为空；真实内容变更仍可见；stat 失败会回滚（非 `NotFound` 错误映射为 `LBR-IO-001` 并以非零码退出，恢复执行前索引与脏工作树）。适合取消暂存文件。
 - **`--hard`**：移动 HEAD、重置索引并恢复工作树。所有未提交更改都会被丢弃；工作树恢复后，对于未改动条目，reset --hard 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码，使 `libra diff-files --name-only` 为空；当前索引中存在未合并条目（stage 1–3，例如 modify/delete 冲突）且目标树不含该路径时，工作区中对应文件也会一并删除，不再残留为 untracked（gitlink `160000` 条目仍保持排除）。为防并发写入与崩溃损坏，`--hard` 采用备份优先的平台原子 no-replace 隔离（备份存于 `<gitdir>/info/reset-recovery/<uuid>/backups/`）、逐阶段 fsync 持久化清单（`INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK`）、`ScopeLease` 锁内二次核验，以及 Redb 与 SQLite 双后端单事务原子提交 ref CAS + reflog + `operation_journal` 权威回执；检测到并发原地编辑或删后重建时以 `LBR-CONFLICT-002` fail-closed 并保留双方内容，提交后 ref 被外部移动时不回滚也不覆盖后续 ref，隔离备份在显式确认前绝不自动删除。适合完全回到已知状态。
 - **`--merge`**：重置 HEAD/index，只更新可安全替换的路径并保留 unstaged 变更；若 target/index 变化会覆盖 unstaged 路径，则在写入前拒绝。未合并路径（合并、cherry-pick、rebase 冲突）会被重置为目标：工作树冲突文件被目标内容替换，目标没有的路径被删除；这是 Git 中止合并的标准用法。对于未改动条目，reset --merge 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码。迁移提示：此前依赖旧行为在工作树保留冲突文件的用户，请在运行 `--merge` 前自行保存。
 - **`--keep`**：重置 HEAD/index，但 target 与旧 HEAD 不同的路径只要存在 staged 或 unstaged 本地变更就拒绝；不受影响路径的本地变更会保留。

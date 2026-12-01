@@ -259,10 +259,25 @@ impl OutputConfig {
         let mut exit_code_on_warning = false;
         let mut progress = String::from("auto");
 
-        let mut args = argv.iter().peekable();
-        while let Some(arg) = args.next() {
+        let mut in_update_index = false;
+        let mut saw_subcommand = false;
+
+        let mut args = argv.iter().enumerate().peekable();
+        while let Some((idx, arg)) = args.next() {
+            if idx == 0 && !arg.starts_with('-') {
+                continue;
+            }
             if arg == "--" || arg == "--end-of-options" {
                 break;
+            }
+            if in_update_index {
+                if arg == "--again" || arg.starts_with("--again=") {
+                    break;
+                }
+                if arg == "--cacheinfo" || arg == "--index-file" {
+                    let _ = args.next();
+                    continue;
+                }
             }
             if let Some(value) = arg.strip_prefix("-J=") {
                 json = Some(value.to_string());
@@ -305,17 +320,23 @@ impl OutputConfig {
                 "--no-color" => no_color = true,
                 "--quiet" | "-q" => quiet = true,
                 "--exit-code-on-warning" => exit_code_on_warning = true,
-                "--color" => {
-                    if let Some(value) = args.next() {
-                        color = value.to_string();
-                    }
-                }
+                "--color" => color = String::from("always"),
                 "--progress" => {
-                    if let Some(value) = args.next() {
+                    if let Some((_, value)) = args.next() {
                         progress = value.to_string();
                     }
                 }
-                _ => {}
+                "-C" | "--git-dir" | "--work-tree" | "--max-connections" => {
+                    let _ = args.next();
+                }
+                _ => {
+                    if !saw_subcommand && !arg.starts_with('-') {
+                        saw_subcommand = true;
+                        if arg == "update-index" {
+                            in_update_index = true;
+                        }
+                    }
+                }
             }
         }
 

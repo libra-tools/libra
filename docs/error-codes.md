@@ -118,15 +118,15 @@ structured report is always present.
 | `128` | `LBR-NET-002` | `network` | Protocol, negotiation, or pack failure | detected packet-line framing / empty discovery response, sideband, unpack/ref update protocol errors, unexpected receive-pack status lines / missing status-report flush |
 | `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material, `rebase` replay signing failure (`SA-08j`) |
 | `128` | `LBR-AUTH-002` | `auth` | Remote rejected authentication or authorization; exact cause not established | SSH public-key rejection, forbidden push, insufficient scope |
-| `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index |
-| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker |
+| `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index, failed to read `core.sharedRepository` while adjusting shared permissions (`IN-06`), `update-index --remove --again` `stat` permission error (`UX-04`) |
+| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker, failed to adjust shared permissions on pack/idx, database, or index (`IN-06`) |
 | `128` | `LBR-INTERNAL-001` | `internal` | Unexpected internal invariant failure | invariant break, unclassified internal failure |
 | `128` | `LBR-BISECT-001` | `repo` | `bisect view` / `bisect run` invoked outside an active bisect session | running `bisect view` before `bisect start` |
 | `128` | `LBR-BISECT-002` | `internal` | `bisect run` command exited with code ≥ 128 or was killed by a signal | run script aborted via SIGINT, exit 130 |
 | `128` | `LBR-BISECT-003` | `repo` | `bisect run` cannot advance because no candidate commits remain | bisect already converged when `run` is invoked |
 | `128` | `LBR-ADD-001` | `cli` | `libra add` invoked with no matched paths and nothing already staged | `libra add nonexistent.txt` on an empty index |
 | `128` | `LBR-MERGE-001` | `cli` | Merge shortlog commit scan exceeded the 100,000-commit safety cap; reduce the merge range and retry | `libra merge --log` over a side branch exceeding 100,000 commits |
-| `128` | `LBR-UNSUPPORTED-001` | `internal` | Operation declined because the requested mode is intentionally unsupported in this batch | requesting a Git feature explicitly declined in `docs/development/commands/_compatibility.md`, such as a `merge`/`rebase`/`cherry-pick` that would have to arbitrate a `160000` gitlink (`D24`) |
+| `128` | `LBR-UNSUPPORTED-001` | `internal` | Operation declined because the requested mode is intentionally unsupported in this batch | requesting a Git feature explicitly declined in `docs/development/commands/_compatibility.md`, such as a `merge`/`rebase`/`cherry-pick` that would have to arbitrate a `160000` gitlink (`D24`), or invoking top-level `libra sparse-checkout` (`D10`, default exit `128` / fine exit `8`, `SC-01`) |
 | `128` | `LBR-AGENT-001` | `internal` | AI agent run exceeded a configured budget dimension (tokens, tool calls, wall-clock, source calls, or cost) | a sub-agent ran 500 tool calls when `max_tool_calls = 200` |
 | `128` | `LBR-AGENT-002` | `internal` | External `libra-agent-*` agents are disabled (`agent.external_agents.enabled` defaults to `false`) | `libra agent rpc invoke` before opting in to external discovery |
 | `128` | `LBR-AGENT-003` | `internal` | External agent binary negotiated an incompatible protocol version | a `libra-agent-*` binary answers `info` with an unsupported `protocol_version` |
@@ -196,7 +196,9 @@ structured report is always present.
 > **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
 > `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type
 > CLI usage errors). Currently covered: `invalid object type "<type>"` in `<type> <object>` mode
-> (`CF-01`).
+> (`CF-01`), and the six `--batch-command` input errors (`empty command in input`, `whitespace
+> before command: '<line>'`, `unknown command: '<line>'`, `info requires arguments` / `contents
+> requires arguments`, `flush takes no arguments`, and `flush is only for --buffer mode`, `CF-05`).
 >
 > **update-index exit-code exception** — `update-index` fatal errors and legacy `--cacheinfo`
 > content/validation errors using `LBR-CLI-002` / `LBR-CLI-003` exit **128** (e.g.,
@@ -208,6 +210,10 @@ structured report is always present.
 > `libra update-index --cacheinfo 100644,0000000000000000000000000000000000000000,file` prints
 > `fatal: Unable to write new index file: cache entry has null sha1: file` with a
 > `--force-remove -- <path>...` recovery hint, leaving the index unchanged, `UX-02`).
+> `--again=<value>` exits **129** (`LBR-CLI-002`, ``option `again' takes no value``), whereas
+> `--again` empty pathspec (`LBR-CLI-003`), `--again` pathspec errors (`LBR-CLI-002`/`LBR-CLI-003`),
+> `--remove --again` `stat` failures (`LBR-IO-001`), and unreadable local `HEAD` commit/tree objects
+> (`LBR-REPO-002`) exit **128** with the index byte-identical (`UX-04`).
 
 ## Stable Codes By Category
 
@@ -353,7 +359,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 
 | Stable code | Meaning |
 | --- | --- |
-| `LBR-UNSUPPORTED-001` | Operation declined because the requested mode is intentionally unsupported in this batch (see `docs/development/commands/_compatibility.md`). Includes the ADR-MG-01 gitlink guard: a `merge`/`rebase`/`cherry-pick` whose three-way inputs record different `160000` submodule pointers is refused before any write, naming the path (`D24`) |
+| `LBR-UNSUPPORTED-001` | Operation declined because the requested mode is intentionally unsupported in this batch (see `docs/development/commands/_compatibility.md`). Includes the ADR-MG-01 gitlink guard: a `merge`/`rebase`/`cherry-pick` whose three-way inputs record different `160000` submodule pointers is refused before any write, naming the path (`D24`). Also returned when invoking top-level `libra sparse-checkout` (refused outside the `Commands` enum under `D10` without working-tree materialization or repository writes; default exit `128` / fine exit `8`, `SC-01`) |
 
 Reportable internal failures (`CliError::internal`, explicit
 `InternalInvariant` mappings, and legacy `internal error` / `panic` /

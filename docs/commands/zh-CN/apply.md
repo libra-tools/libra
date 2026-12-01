@@ -26,6 +26,7 @@ libra apply --check [-p<n>] [<patch>...]
 |------|------|------|
 | `--check` | 仅校验、不写入（本版本必需）。 | `libra apply --check fix.patch` |
 | `-p<n>` | 从每个路径剥离 `<n>` 个前导组件（默认 1）。 | `libra apply --check -p0 fix.patch` |
+| `--directory=<dir>` | 在每个补丁路径前追加规范化后的相对目录前缀；自动规范化末尾 `/`、前导 `./`、重复 `//`、内部 `/./` 与可消解的 `a/../b`，并以 `unable to normalize directory` 在任何写入前拒绝绝对路径、NUL 及前导 `../` 逃逸。 | `libra apply --directory=some/sub fix.patch` |
 | `--json` / `--machine` | 结构化输出：`{ applies, files }`。 | `libra --json apply --check fix.patch` |
 
 ## 退出码

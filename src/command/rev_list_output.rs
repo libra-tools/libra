@@ -128,6 +128,10 @@ pub(super) struct RevListOutput {
     /// `--objects-edge`: Git emits the `-<oid>` boundary lines before the
     /// commit lines (unlike plain `--boundary`).
     pub(super) objects_edge: bool,
+    /// `--no-object-names`: human output only — omit `<path>` and the separator
+    /// space on `--objects` rows (JSON `objects[].path` is unaffected).
+    #[serde(skip)]
+    pub(super) no_object_names: bool,
     pub(super) first_parent: bool,
     pub(super) author: Option<String>,
     pub(super) committer: Option<String>,
@@ -199,15 +203,27 @@ impl RevListOutput {
             lines
         };
         // `--objects` lines follow the commit/boundary stream and are unaffected
-        // by `--reverse` (Git emits the object list after the commits). The root
-        // tree has an empty path and renders as `<oid> ` (trailing space).
+        // by `--reverse` (Git emits the object list after the commits). When
+        // object names are enabled, the root tree has an empty path and renders
+        // as `<oid> ` (trailing space); under `--no-object-names` only `<oid>`
+        // is emitted with no trailing space.
+        let show_object_names = !self.no_object_names;
         lines.extend(
             self.objects
                 .iter()
-                .map(|object| format!("{} {}", object.oid, object.path)),
+                .map(|object| format_rev_list_object(object, show_object_names)),
         );
         lines.extend(self.missing.iter().map(|oid| format!("?{oid}")));
         lines
+    }
+}
+
+/// Render one `--objects` row for human output (ADR-RL-04 / RL-02).
+pub(super) fn format_rev_list_object(object: &RevListObject, show_object_names: bool) -> String {
+    if show_object_names {
+        format!("{} {}", object.oid, object.path)
+    } else {
+        object.oid.clone()
     }
 }
 

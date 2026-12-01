@@ -911,29 +911,84 @@ fn read_batch_record(
     Ok(read > 0)
 }
 
-/// Strip surrounding whitespace (including the `\r` of a CRLF line ending) from
-/// one batch input line. UTF-8 lines are trimmed exactly like `str::trim`; any
-/// other line falls back to trimming ASCII whitespace.
-fn trim_batch_line(line: &[u8]) -> &[u8] {
-    match std::str::from_utf8(line) {
-        Ok(text) => text.trim().as_bytes(),
-        Err(_) => line.trim_ascii(),
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum BatchCommand<'a> {
+    Contents(&'a [u8]),
+    Info(&'a [u8]),
+    Flush,
 }
 
-/// Split a trimmed `--batch-command` line into its command word and its
-/// (trimmed) argument, which is empty when the line has no whitespace.
-fn split_batch_command(line: &[u8]) -> (&[u8], &[u8]) {
-    match std::str::from_utf8(line) {
-        Ok(text) => match text.split_once(char::is_whitespace) {
-            Some((command, rest)) => (command.as_bytes(), rest.trim().as_bytes()),
-            None => (line, b"".as_slice()),
-        },
-        Err(_) => match line.iter().position(u8::is_ascii_whitespace) {
-            Some(at) => (&line[..at], line[at..].trim_ascii()),
-            None => (line, b"".as_slice()),
-        },
+fn batch_command_fatal(message: impl Into<String>) -> CliError {
+    CliError::fatal(message)
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+}
+
+fn is_git_whitespace(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0x0b
+}
+
+/// Parse one `--batch-command` input record according to Git's
+/// `batch_objects_command` table (ADR-CF-06):
+/// - empty input -> `empty command in input`
+/// - leading whitespace -> `whitespace before command: '<line>'`
+/// - command matched by exact prefix followed by EOF or a single `' '`
+/// - commands taking args (`contents`, `info`) pass everything after the single
+///   `' '` verbatim without trimming; missing or empty arg -> `<cmd> requires arguments`
+/// - `flush` with anything after it -> `flush takes no arguments`
+/// - anything else -> `unknown command: '<line>'`
+fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
+    if raw.is_empty() {
+        return Err(batch_command_fatal("empty command in input"));
     }
+    if is_git_whitespace(raw[0]) {
+        return Err(batch_command_fatal(format!(
+            "whitespace before command: '{}'",
+            String::from_utf8_lossy(raw)
+        )));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Contents,
+        Info,
+        Flush,
+    }
+
+    const COMMANDS: &[(&[u8], &str, Kind, bool)] = &[
+        (b"contents", "contents", Kind::Contents, true),
+        (b"info", "info", Kind::Info, true),
+        (b"flush", "flush", Kind::Flush, false),
+    ];
+
+    for &(prefix, name, kind, takes_args) in COMMANDS {
+        let Some(rest) = raw.strip_prefix(prefix) else {
+            continue;
+        };
+        if !rest.is_empty() && rest[0] != b' ' {
+            continue;
+        }
+        if takes_args {
+            if rest.len() < 2 {
+                return Err(batch_command_fatal(format!("{name} requires arguments")));
+            }
+            let arg = &rest[1..];
+            return Ok(match kind {
+                Kind::Contents => BatchCommand::Contents(arg),
+                Kind::Info => BatchCommand::Info(arg),
+                Kind::Flush => BatchCommand::Flush,
+            });
+        }
+        if !rest.is_empty() {
+            return Err(batch_command_fatal(format!("{name} takes no arguments")));
+        }
+        return Ok(BatchCommand::Flush);
+    }
+
+    Err(batch_command_fatal(format!(
+        "unknown command: '{}'",
+        String::from_utf8_lossy(raw)
+    )))
 }
 
 /// Shared driver for `--batch-check` (`include_content = false`) and `--batch`
@@ -1174,30 +1229,17 @@ async fn run_batch_command(
     let mut line = Vec::new();
 
     while read_batch_record(&mut input, &mut line, in_delim, MODE)? {
-        let (command, arg) = if in_delim == b'\0' {
-            match line.iter().position(|&b| b == b' ') {
-                Some(at) => (&line[..at], &line[at + 1..]),
-                None => (line.as_slice(), b"".as_slice()),
-            }
+        let raw = if in_delim == b'\0' {
+            line.as_slice()
         } else {
-            let trimmed = trim_batch_line(&line);
-            if trimmed.is_empty() {
-                continue;
-            }
-            split_batch_command(trimmed)
+            line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
-        let include_content = match command {
-            b"contents" => true,
-            b"info" => false,
-            b"flush" => {
+        let (include_content, arg) = match parse_batch_command_line(raw)? {
+            BatchCommand::Contents(arg) => (true, arg),
+            BatchCommand::Info(arg) => (false, arg),
+            BatchCommand::Flush => {
                 if !buffer {
-                    return Err(CliError::fatal("flush is only for --buffer mode")
-                        .with_exit_code(128)
-                        .with_stable_code(StableErrorCode::CliInvalidArguments));
-                }
-                if !arg.is_empty() {
-                    return Err(CliError::command_usage("flush takes no argument")
-                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                    return Err(batch_command_fatal("flush is only for --buffer mode"));
                 }
                 if !run_queued_batch_commands(&mut queued, format, out_delim, &storage, &mut out)
                     .await?
@@ -1207,22 +1249,7 @@ async fn run_batch_command(
                 }
                 continue;
             }
-            other => {
-                return Err(CliError::command_usage(format!(
-                    "unknown command '{}' in --batch-command",
-                    String::from_utf8_lossy(other)
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("supported commands: contents <object>, info <object>"));
-            }
         };
-        if arg.is_empty() {
-            return Err(CliError::command_usage(format!(
-                "missing object argument for '{}'",
-                String::from_utf8_lossy(command)
-            ))
-            .with_stable_code(StableErrorCode::CliInvalidArguments));
-        }
         if buffer {
             queued.push((include_content, arg.to_vec()));
             continue;
@@ -2265,30 +2292,54 @@ mod tests {
     }
 
     #[test]
-    fn test_trim_batch_line_handles_crlf_and_non_utf8() {
-        assert_eq!(trim_batch_line(b"  HEAD\r"), b"HEAD");
-        assert_eq!(trim_batch_line("\u{3000}HEAD\u{3000}".as_bytes()), b"HEAD");
-        assert_eq!(trim_batch_line(b" \xff\xfe \r"), b"\xff\xfe");
-        assert_eq!(trim_batch_line(b" \t\r"), b"");
-    }
-
-    #[test]
-    fn test_split_batch_command_splits_utf8_and_raw_lines() {
+    fn test_parse_batch_command_line_matches_git_rules() {
         assert_eq!(
-            split_batch_command(b"info  HEAD"),
-            (b"info".as_slice(), b"HEAD".as_slice())
+            parse_batch_command_line(b"info  HEAD").unwrap(),
+            BatchCommand::Info(b" HEAD")
         );
         assert_eq!(
-            split_batch_command(b"flush"),
-            (b"flush".as_slice(), b"".as_slice())
+            parse_batch_command_line(b"info HEAD extra").unwrap(),
+            BatchCommand::Info(b"HEAD extra")
         );
         assert_eq!(
-            split_batch_command(b"contents\t\xff\xfe"),
-            (b"contents".as_slice(), b"\xff\xfe".as_slice())
+            parse_batch_command_line(b"contents \xff\xfe").unwrap(),
+            BatchCommand::Contents(b"\xff\xfe")
         );
         assert_eq!(
-            split_batch_command(b"\xff"),
-            (b"\xff".as_slice(), b"".as_slice())
+            parse_batch_command_line(b"flush").unwrap(),
+            BatchCommand::Flush
+        );
+        assert_eq!(
+            parse_batch_command_line(b"").unwrap_err().message(),
+            "empty command in input"
+        );
+        assert_eq!(
+            parse_batch_command_line(b" info HEAD")
+                .unwrap_err()
+                .message(),
+            "whitespace before command: ' info HEAD'"
+        );
+        assert_eq!(
+            parse_batch_command_line(b"info").unwrap_err().message(),
+            "info requires arguments"
+        );
+        assert_eq!(
+            parse_batch_command_line(b"contents ")
+                .unwrap_err()
+                .message(),
+            "contents requires arguments"
+        );
+        assert_eq!(
+            parse_batch_command_line(b"flush arg")
+                .unwrap_err()
+                .message(),
+            "flush takes no arguments"
+        );
+        assert_eq!(
+            parse_batch_command_line(b"unknown_command")
+                .unwrap_err()
+                .message(),
+            "unknown command: 'unknown_command'"
         );
     }
 

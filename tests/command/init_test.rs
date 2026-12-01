@@ -3166,3 +3166,210 @@ fn objectformat_extension_value_validation() {
     );
     assert_cli_success(&run_libra_command(&["status"], &blake), "blake consistent");
 }
+
+/// IN-06 (M-SLATER L7): `create_database` config read failure surfaces `LBR-IO-001`.
+#[test]
+fn test_shared_repo_config_read_failure_is_reported() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l7");
+    let out = super::run_libra_command_with_env(
+        &["init", "--vault", "false", "--shared=group"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "config-read")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on config read failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-001");
+    assert!(
+        report.message.contains("core.sharedRepository"),
+        "expected config-read path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-06 (M-SLATER L8): pack chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_pack_chmod_failure_is_io_error() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l8");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("f.txt"), "pack payload\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+
+    let out = super::run_libra_command_with_env(
+        &["repack", "-a"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "pack-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on pack chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("shared permissions"),
+        "expected path-contextual chmod message, got: {}",
+        report.message
+    );
+
+    // Permission failure must happen BEFORE publishing either `.pack` or `.idx`.
+    let pack_dir = repo.join(".libra/objects/pack");
+    if pack_dir.exists() {
+        let published: Vec<_> = fs::read_dir(&pack_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                matches!(
+                    entry.path().extension().and_then(|ext| ext.to_str()),
+                    Some("pack" | "idx")
+                )
+            })
+            .map(|entry| entry.path())
+            .collect();
+        assert!(
+            published.is_empty(),
+            "pack-chmod failure must not leave any published .pack or .idx files behind, found: {published:?}"
+        );
+    }
+
+    // Without the failpoint, repack succeeds and publishes both files with 0444.
+    use std::os::unix::fs::PermissionsExt;
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], &repo),
+        "repack without failpoint",
+    );
+    let published: Vec<_> = fs::read_dir(&pack_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            matches!(
+                entry.path().extension().and_then(|ext| ext.to_str()),
+                Some("pack" | "idx")
+            )
+        })
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        published.len(),
+        2,
+        "expected .pack and .idx after clean repack, got: {published:?}"
+    );
+    for file in &published {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+            0o444,
+            "published pack artifact {} must have mode 0444",
+            file.display()
+        );
+    }
+}
+
+/// IN-06 (M-SLATER L9): `create_database` chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_create_database_chmod_failure_is_io_error() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l9");
+    let out = super::run_libra_command_with_env(
+        &["init", "--vault", "false", "--shared=group"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "db-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on create_database chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("shared permissions"),
+        "expected database chmod path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-06 (M-SLATER L10): write-transaction database chmod failure rolls back the
+/// transaction and surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_write_txn_chmod_failure_is_io_error() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l10");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("f.txt"), "txn payload\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+
+    if repo.join(".libra/libra.db").is_file() {
+        let reflog_before = run_libra_command(&["reflog", "show", "HEAD"], &repo);
+        assert_cli_success(&reflog_before, "reflog show before failed expire");
+
+        let out = super::run_libra_command_with_env(
+            &["reflog", "expire", "--expire=now", "--all"],
+            &repo,
+            &[("LIBRA_TEST_SHARED_PERM_FAIL", "db-chmod")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 on write-txn db chmod failure, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-IO-002");
+        assert!(
+            report.message.contains("shared permissions"),
+            "expected db chmod context in reflog error, got: {}",
+            report.message
+        );
+
+        // Because shared-permission adjustment runs before commit, the failed
+        // `reflog expire` transaction must have rolled back cleanly.
+        let reflog_after = run_libra_command(&["reflog", "show", "HEAD"], &repo);
+        assert_cli_success(&reflog_after, "reflog show after failed expire");
+        assert_eq!(
+            reflog_after.stdout, reflog_before.stdout,
+            "reflog entries must remain intact when write_transaction rolls back on db-chmod failure"
+        );
+    } else {
+        // Under Redb repository storage, `reflog expire` uses Redb rather than
+        // SQLite `write_transaction`; still verify `db::create_database` /
+        // `adjust_shared_perm_for_db` error propagation directly.
+        let missing_db = temp.path().join("no_such_dir/libra.db");
+        let err = libra::utils::shared_perm::adjust_shared_perm_for_db(
+            &missing_db,
+            &libra::utils::shared_perm::SharedMode::Group,
+        )
+        .expect_err("adjust_shared_perm_for_db must propagate errors with path context");
+        assert!(
+            err.to_string().contains("shared permissions"),
+            "expected contextual error, got: {err}"
+        );
+    }
+}

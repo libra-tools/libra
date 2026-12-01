@@ -51,7 +51,9 @@ skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普�
 | `-v` | 与 `-t` 相同：在每行路径前加状态标签。Git 的 `-v` 会用小写字母标记 assume-unchanged 文件，Libra 不支持该语义，因此 `-v` 输出与 `-t` 相同。  无标志 `ls-files`、`-c`、`-z` 与 `--json` 都遍历全部索引 stage，未合并路径按每个冲突 stage（1/2/3）各输出一行（与 Git `show_files` 一致）；`-v` 对这些行标 `M`。 |
 | `-u`, `--unmerged` | 只列出未合并（冲突）条目——索引 stage 1/2/3——以 stage 样式输出。 |
 | `--full-name` | 改为输出仓库根相对路径（隐式 cwd 作用域不变）。 |
-| `--others`、`-o` | 显示未跟踪的工作区文件。索引中**任一 stage**（含未合并冲突 stage）存在的路径都视为已跟踪、绝不是 "other"（Git 的 `index_name_is_other`），因此冲突路径在合并未解决时也不会列出。 |
+| `--others`、`-o` | 显示未跟踪的工作区文件。索引中**任一 stage**（含未合并冲突 stage）存在的路径都视为已跟踪、绝不是 "other"（Git 的 `index_name_is_other`），因此冲突路径在合并未解决时也不会列出。未跟踪的嵌套 Git/Libra 仓库（有效 `.git`/`.libra` 目录或 `gitdir:` 指针文件，含空仓库）按单个 `<dir>/` 边界记录输出（`--json`/`--machine` 为 `status="other"`、`-t` 为 `?`、`-z` 为 NUL 分隔），不会递归进入其内部；目录符号链接不会被跟随到仓库外。 |
+| `--directory` | 配合 `--others` 使用时，将完全未跟踪的目录折叠为单条 `<dir>/` 记录（部分已跟踪目录保持展开）。通配 pathspec 按带尾斜杠的目录记录匹配（与 Git 一致），嵌套仓库内部路径不泄漏；折叠目录条目在 `--json`/`--machine` 下为 `status="other"`、`-t` 为 `?`、`-z` 以 NUL 分隔。 |
+| `--no-empty-directory` | 配合 `--others --directory` 使用时，省略空未跟踪目录（含仅包含空子目录或在 `--exclude-standard` 下仅包含被忽略文件的目录）；未启用 `--directory` 时无效果。 |
 | `--cached`、`-c` | 显示索引中已暂存的文件。 |
 | `-i`、`--ignored` | 只显示被忽略的集合：`-i -o` 列出被忽略的未跟踪文件（`-o` 的反集），`-i -c` 列出匹配 exclude 模式的已跟踪文件。须配合 `-o`/`-c` 且需要 exclude 源——`--exclude-standard` 或显式 `-x`/`-X` pattern（否则退出码 128），与 git 一致。 |
 | `--exclude-standard` | 与 `--others` 一起使用时，遵循标准 Git/Libra ignore 来源（`.gitignore`、worktree 本地 `info/exclude`——`.libra/info/exclude`，Git 或双布局树还包括 `.git/info/exclude`——`core.excludesFile` 和 `.libraignore`）。 |
@@ -71,6 +73,8 @@ libra ls-files
 libra ls-files --modified
 libra ls-files --deleted
 libra ls-files --others
+libra ls-files --others --directory
+libra ls-files --others --directory --no-empty-directory --exclude-standard
 libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # 未跟踪文件，排除 *.log
 libra ls-files -o -X .extra-excludes      # 从文件读取额外 exclude 模式
@@ -156,7 +160,8 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 已跟踪且已删除文件 | `-d` / `--deleted` | `-d` / `--deleted` | 使用 status 命令 |
 | Stage 样式输出 | `--stage` / `-s` | `--stage` / `-s` | 模型不同 |
 | 缩写对象名 | `--abbrev[=<n>]`（定长） | `--abbrev[=<n>]`（最短唯一） | N/A |
-| 未跟踪文件 | `--others` | `--others` | 使用 status / file 命令 |
+| 未跟踪文件 | `--others`（嵌套仓库输出 `<dir>/`） | `--others` | 使用 status / file 命令 |
+| 目录折叠 | `--directory`、`--no-empty-directory` | 相同 | 模型不同 |
 | 带忽略规则的未跟踪列表 | `--others --exclude-standard` | 相同 | 模型不同 |
 | 显式 exclude pattern | `-x` / `--exclude <pattern>` | `-x` / `--exclude` | 模型不同 |
 | 显式 exclude 文件 | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | 模型不同 |

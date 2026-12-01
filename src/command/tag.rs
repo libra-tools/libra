@@ -38,6 +38,7 @@ EXAMPLES:
     libra tag -d v1.0                     Delete one or more tags (zero names is a no-op)
     libra tag --points-at HEAD            List tags pointing at HEAD's commit
     libra tag -l --column                 List tags laid out in columns
+    libra tag -l --format='%(refname:short) %(objecttype)'  Custom tag output format
     libra tag --json v1.0                 Structured JSON output for agents";
 
 #[derive(Parser, Debug)]
@@ -182,6 +183,16 @@ pub struct TagArgs {
     /// Verify the PGP signature of zero or more named annotated tags.
     #[clap(short = 'v', long = "verify", group = "action")]
     pub verify: bool,
+
+    /// Format tag listing or verification output using `for-each-ref` atoms
+    /// (e.g. `%(refname:short)`, `%(objecttype)`, `%(*objecttype)`, `%(color:...)`).
+    /// Takes precedence over `-n`; ignored when creating, deleting, or emitting `--json`.
+    #[clap(long, value_name = "format")]
+    pub format: Option<String>,
+
+    /// Do not print a newline after formatted refs that expand to an empty string.
+    #[clap(long = "omit-empty")]
+    pub omit_empty: bool,
 }
 
 /// Sentinel value injected into `--sort` by [`rewrite_tag_n_lines_args`]
@@ -279,6 +290,7 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
                         | "--merged"
                         | "--no-merged"
                         | "--sort"
+                        | "--format"
                         | "--progress"
                         | "--max-connections"
                 )
@@ -407,12 +419,27 @@ pub async fn execute(args: TagArgs) {
     }
 }
 
+fn should_retain_raw_tags(args: &TagArgs, output: &OutputConfig) -> bool {
+    args.format.is_some() && !output.is_json() && !output.quiet
+}
+
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting. Lists, creates, or deletes tags depending on the
 /// provided arguments.
 pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()> {
-    match run_tag(&args).await {
-        Ok(result) => render_tag_output(&result, output, args.column.as_deref()),
+    let retain_raw = should_retain_raw_tags(&args, output);
+    match run_tag_with_raw(&args, retain_raw).await {
+        Ok((result, raw_tags)) => {
+            render_tag_output(
+                &result,
+                &raw_tags,
+                output,
+                args.column.as_deref(),
+                args.format.as_deref(),
+                args.omit_empty,
+            )
+            .await
+        }
         Err(TagError::DeleteBatchFailure {
             deleted,
             not_found,
@@ -443,8 +470,31 @@ pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()>
         Err(TagError::VerifyBatchFailure { verified, failed }) => {
             if !output.is_json() {
                 if !output.quiet {
-                    for name in &verified {
-                        println!("Good signature for tag '{name}'");
+                    if let Some(fmt) = args.format.as_deref() {
+                        let mut verified_raw = Vec::with_capacity(verified.len());
+                        for name in &verified {
+                            if let Some(raw) =
+                                load_tag_for_format(name).await.map_err(CliError::from)?
+                            {
+                                verified_raw.push(raw);
+                            }
+                        }
+                        let color_enabled = tag_color_enabled(output);
+                        let lines = crate::command::for_each_ref::render_tag_format_lines(
+                            &verified_raw,
+                            fmt,
+                            color_enabled,
+                        )
+                        .await?;
+                        for line in lines {
+                            if !args.omit_empty || !line.is_empty() {
+                                println!("{line}");
+                            }
+                        }
+                    } else {
+                        for name in &verified {
+                            println!("Good signature for tag '{name}'");
+                        }
                     }
                 }
                 if failed.len() > 1 {
@@ -469,6 +519,11 @@ pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
         if key != NO_SORT_SENTINEL {
             validate_sort_key(key).map_err(CliError::from)?;
         }
+    }
+    if (args.verify || tag_is_list_mode(args))
+        && let Some(format) = args.format.as_deref()
+    {
+        crate::command::for_each_ref::validate_ref_format(format)?;
     }
     // Validate the `--column` mode up front so an invalid mode is rejected for
     // every output mode (including `--json`/`--quiet`, which skip the human
@@ -780,6 +835,9 @@ enum TagError {
 
     #[error("no tag message given, aborting")]
     EmptyEditedMessage,
+
+    #[error(transparent)]
+    Format(#[from] CliError),
 }
 
 fn classify_verify_failure(
@@ -962,9 +1020,9 @@ impl From<TagError> for CliError {
             TagError::VaultSign(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("ensure the vault is initialized and signing is configured"),
-            TagError::VerifyBatchFailure { verified, failed } => {
-                verify_batch_failure_cli_error(&verified, &failed)
-            }
+            TagError::VerifyBatchFailure {
+                verified, failed, ..
+            } => verify_batch_failure_cli_error(&verified, &failed),
             TagError::NoEditor => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("set GIT_EDITOR, core.editor, VISUAL, or EDITOR")
@@ -977,6 +1035,7 @@ impl From<TagError> for CliError {
             TagError::EmptyEditedMessage => CliError::failure(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("write a non-comment message in the editor, or pass -m/--message."),
+            TagError::Format(cli_error) => cli_error,
         }
     }
 }
@@ -1151,7 +1210,10 @@ fn map_create_tag_error(tag_name: &str, error: tag::CreateTagError) -> TagError 
     }
 }
 
-async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
+async fn run_tag_with_raw(
+    args: &TagArgs,
+    retain_raw: bool,
+) -> Result<(TagOutput, Vec<tag::Tag>), TagError> {
     // Create-only and list-only checks first so `tag -a -l` / `tag -e -d` /
     // `tag -d --contains HEAD v1.0` report the mode conflict (129) before any
     // repository read or write.
@@ -1165,10 +1227,15 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             validate_sort_key(key)?;
         }
     }
+    if (args.verify || tag_is_list_mode(args))
+        && let Some(format) = args.format.as_deref()
+    {
+        crate::command::for_each_ref::validate_ref_format(format)?;
+    }
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
     if args.verify {
-        return run_verify_tags(args.names()).await;
+        return run_verify_tags(args.names(), retain_raw).await;
     }
 
     if tag_is_list_mode(args) {
@@ -1204,14 +1271,17 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             .iter()
             .map(|p| compile_tag_glob(p, args.ignore_case))
             .collect();
-        let mut tags = collect_tags(
+        let mut pairs = collect_tags_with_raw(
             args.n_lines.unwrap_or(0),
-            points_at.as_ref(),
-            &patterns,
-            contains.as_ref(),
-            no_contains.as_ref(),
-            merged.as_ref(),
-            no_merged.as_ref(),
+            retain_raw,
+            TagListFilters {
+                points_at: points_at.as_ref(),
+                patterns: &patterns,
+                contains: contains.as_ref(),
+                no_contains: no_contains.as_ref(),
+                merged: merged.as_ref(),
+                no_merged: no_merged.as_ref(),
+            },
         )
         .await?;
         // Assemble the sort key list (ADR-TG-06 / TG-09): configured `tag.sort`
@@ -1232,12 +1302,24 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
                 sort_keys.push(parse_sort_key(raw)?);
             }
         }
-        sort_tags_by_keys(&mut tags, &sort_keys, args.ignore_case);
-        return Ok(TagOutput::List { tags });
+        pairs.sort_by(|(a, _), (b, _)| cmp_tag_entries(a, b, &sort_keys, args.ignore_case));
+        let mut tags = Vec::with_capacity(pairs.len());
+        let mut raw_tags = if retain_raw {
+            Vec::with_capacity(pairs.len())
+        } else {
+            Vec::new()
+        };
+        for (entry, raw) in pairs {
+            tags.push(entry);
+            if let Some(raw) = raw {
+                raw_tags.push(raw);
+            }
+        }
+        return Ok((TagOutput::List { tags }, raw_tags));
     }
 
     if args.delete {
-        return run_delete_tags(args.names()).await;
+        return Ok((run_delete_tags(args.names()).await?, Vec::new()));
     }
 
     let name = args.create_name().unwrap_or_default();
@@ -1260,7 +1342,10 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     } else {
         base_message
     };
-    run_create_tag(name, message, args.force, args.sign, target).await
+    Ok((
+        run_create_tag(name, message, args.force, args.sign, target).await?,
+        Vec::new(),
+    ))
 }
 
 /// Resolve `tag <name> <commit>`'s target the way `git tag` does: any
@@ -1351,10 +1436,22 @@ fn tag_target_read_failpoint() -> bool {
     false
 }
 
-fn render_tag_output(
+fn tag_color_enabled(output: &OutputConfig) -> bool {
+    use std::io::IsTerminal;
+    match output.color {
+        crate::utils::output::ColorChoice::Always => true,
+        crate::utils::output::ColorChoice::Never => false,
+        crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
+    }
+}
+
+async fn render_tag_output(
     result: &TagOutput,
+    raw_tags: &[tag::Tag],
     output: &OutputConfig,
     column: Option<&str>,
+    format: Option<&str>,
+    omit_empty: bool,
 ) -> CliResult<()> {
     if output.is_json() {
         return emit_json_data("tag", result, output);
@@ -1366,7 +1463,36 @@ fn render_tag_output(
 
     match result {
         TagOutput::List { tags } => {
-            if let Some(mode) = column {
+            if let Some(fmt) = format {
+                let color_enabled = tag_color_enabled(output);
+                let mut lines = crate::command::for_each_ref::render_tag_format_lines(
+                    raw_tags,
+                    fmt,
+                    color_enabled,
+                )
+                .await?;
+                if omit_empty {
+                    lines.retain(|line| !line.is_empty());
+                }
+                if let Some(mode) = column {
+                    let spec = parse_column_spec(mode)?;
+                    if spec.enabled {
+                        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                        print!(
+                            "{}",
+                            format_string_columns(&line_refs, column_layout_width(), spec)
+                        );
+                    } else {
+                        for line in &lines {
+                            println!("{line}");
+                        }
+                    }
+                } else {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                }
+            } else if let Some(mode) = column {
                 let spec = parse_column_spec(mode)?;
                 if spec.enabled {
                     print!("{}", format_tag_columns(tags, column_layout_width(), spec));
@@ -1394,9 +1520,24 @@ fn render_tag_output(
             }
         }
         TagOutput::Verify { tags, .. } => {
-            for entry in tags {
-                if entry.good {
-                    println!("Good signature for tag '{}'", entry.name);
+            if let Some(fmt) = format {
+                let color_enabled = tag_color_enabled(output);
+                let lines = crate::command::for_each_ref::render_tag_format_lines(
+                    raw_tags,
+                    fmt,
+                    color_enabled,
+                )
+                .await?;
+                for line in lines {
+                    if !omit_empty || !line.is_empty() {
+                        println!("{line}");
+                    }
+                }
+            } else {
+                for entry in tags {
+                    if entry.good {
+                        println!("Good signature for tag '{}'", entry.name);
+                    }
                 }
             }
         }
@@ -1406,9 +1547,10 @@ fn render_tag_output(
 }
 
 pub async fn render_tags(show_lines: usize) -> Result<String, anyhow::Error> {
-    let tags = collect_tags(show_lines, None, &[], None, None, None, None)
+    let pairs = collect_tags_with_raw(show_lines, false, TagListFilters::default())
         .await
         .map_err(anyhow::Error::from)?;
+    let tags: Vec<TagListEntry> = pairs.into_iter().map(|(entry, _)| entry).collect();
     Ok(format_tag_entries(&tags))
 }
 
@@ -1474,7 +1616,7 @@ async fn delete_tag_safe(tag_name: &str, output: &OutputConfig) -> CliResult<()>
     let result = run_delete_tags(&[tag_name.to_string()])
         .await
         .map_err(CliError::from)?;
-    render_tag_output(&result, output, None)?;
+    render_tag_output(&result, &[], output, None, None, false).await?;
     Ok(())
 }
 
@@ -1500,21 +1642,64 @@ async fn run_create_tag(
     })
 }
 
-async fn run_verify_tags(names: &[String]) -> Result<TagOutput, TagError> {
+async fn load_tag_for_format(name: &str) -> Result<Option<tag::Tag>, TagError> {
+    let reference = tag::find_tag_ref(name)
+        .await
+        .map_err(|source| TagError::LoadFailed {
+            name: name.to_string(),
+            source: source.into(),
+        })?;
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    let Some(target) = reference.target else {
+        return Ok(None);
+    };
+    let oid = crate::internal::object_format::parse_repo_oid(&target).map_err(|source| {
+        TagError::LoadFailed {
+            name: name.to_string(),
+            source: anyhow::anyhow!(source),
+        }
+    })?;
+    let object = tag::load_object_trait(&oid)
+        .await
+        .map_err(|source| TagError::LoadFailed {
+            name: name.to_string(),
+            source: source.into(),
+        })?;
+    Ok(Some(tag::Tag {
+        name: name.to_string(),
+        object,
+    }))
+}
+
+async fn run_verify_tags(
+    names: &[String],
+    load_raw: bool,
+) -> Result<(TagOutput, Vec<tag::Tag>), TagError> {
     if names.is_empty() {
-        return Ok(TagOutput::Verify {
-            name: None,
-            good: None,
-            tags: Vec::new(),
-        });
+        return Ok((
+            TagOutput::Verify {
+                name: None,
+                good: None,
+                tags: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
 
     let mut verified: Vec<String> = Vec::new();
+    let mut verified_raw: Vec<tag::Tag> = Vec::new();
     let mut failed: Vec<VerifyFailureEntry> = Vec::new();
 
     for name in names {
         match tag::verify(name).await {
-            Ok(true) => verified.push(name.clone()),
+            Ok(true) => {
+                verified.push(name.clone());
+                if load_raw && let Some(raw) = load_tag_for_format(name).await? {
+                    verified_raw.push(raw);
+                }
+            }
             Ok(false) => {
                 let (message, stable_code) = classify_verify_failure(name, None);
                 failed.push(VerifyFailureEntry {
@@ -1549,7 +1734,7 @@ async fn run_verify_tags(names: &[String]) -> Result<TagOutput, TagError> {
     } else {
         (None, None)
     };
-    Ok(TagOutput::Verify { name, good, tags })
+    Ok((TagOutput::Verify { name, good, tags }, verified_raw))
 }
 
 async fn run_delete_tags(names: &[String]) -> Result<TagOutput, TagError> {
@@ -1632,15 +1817,29 @@ async fn run_delete_tags(names: &[String]) -> Result<TagOutput, TagError> {
     })
 }
 
-async fn collect_tags(
+#[derive(Default)]
+struct TagListFilters<'a> {
+    points_at: Option<&'a HashSet<ObjectHash>>,
+    patterns: &'a [TagGlobMatcher],
+    contains: Option<&'a ObjectHash>,
+    no_contains: Option<&'a ObjectHash>,
+    merged: Option<&'a ObjectHash>,
+    no_merged: Option<&'a ObjectHash>,
+}
+
+async fn collect_tags_with_raw(
     show_lines: usize,
-    points_at: Option<&HashSet<ObjectHash>>,
-    patterns: &[TagGlobMatcher],
-    contains: Option<&ObjectHash>,
-    no_contains: Option<&ObjectHash>,
-    merged: Option<&ObjectHash>,
-    no_merged: Option<&ObjectHash>,
-) -> Result<Vec<TagListEntry>, TagError> {
+    retain_raw: bool,
+    filters: TagListFilters<'_>,
+) -> Result<Vec<(TagListEntry, Option<tag::Tag>)>, TagError> {
+    let TagListFilters {
+        points_at,
+        patterns,
+        contains,
+        no_contains,
+        merged,
+        no_merged,
+    } = filters;
     let tags = tag::list().await.map_err(TagError::ListFailed)?;
     // Reachability filters compare each tag's fully peeled commit; `--points-at`
     // compares against the unpeeled ref value and every object along the tag's
@@ -1660,7 +1859,8 @@ async fn collect_tags(
             continue;
         }
         if !commit_filters_active {
-            entries.push(tag_to_list_entry(tag, show_lines));
+            let entry = tag_to_list_entry(&tag, show_lines);
+            entries.push((entry, retain_raw.then_some(tag)));
             continue;
         }
         // A tag whose chain ends at a tree or blob matches none of the commit
@@ -1709,7 +1909,8 @@ async fn collect_tags(
                 }
             }
         }
-        entries.push(tag_to_list_entry(tag, show_lines));
+        let entry = tag_to_list_entry(&tag, show_lines);
+        entries.push((entry, retain_raw.then_some(tag)));
     }
     Ok(entries)
 }
@@ -1746,48 +1947,51 @@ fn cmp_tag_refname(a: &str, b: &str, ignore_case: bool, reverse: bool) -> std::c
     ordered.then_with(|| a.cmp(b))
 }
 
-fn sort_tags_by_keys(tags: &mut [TagListEntry], keys: &[ParsedSortKey], ignore_case: bool) {
-    tags.sort_by(|a, b| {
-        for key in keys.iter().rev() {
-            let primary = match key.field {
-                TagSortField::Refname => {
-                    if ignore_case {
-                        cmp_ascii_ignore_case(&a.name, &b.name)
-                    } else {
-                        a.name.cmp(&b.name)
-                    }
+fn cmp_tag_entries(
+    a: &TagListEntry,
+    b: &TagListEntry,
+    keys: &[ParsedSortKey],
+    ignore_case: bool,
+) -> std::cmp::Ordering {
+    for key in keys.iter().rev() {
+        let primary = match key.field {
+            TagSortField::Refname => {
+                if ignore_case {
+                    cmp_ascii_ignore_case(&a.name, &b.name)
+                } else {
+                    a.name.cmp(&b.name)
                 }
-                TagSortField::Objecttype => {
-                    if ignore_case {
-                        cmp_ascii_ignore_case(a.object_type, b.object_type)
-                    } else {
-                        a.object_type.cmp(b.object_type)
-                    }
-                }
-                TagSortField::Creatordate => {
-                    // Tag entries don't carry commit timestamps in the list entry;
-                    // fall back to hash ordering as a stable approximation (DEFER-TG-05).
-                    a.hash.cmp(&b.hash)
-                }
-                TagSortField::VersionRefname => {
-                    crate::utils::versioncmp::git_versioncmp(&a.name, &b.name)
-                }
-                TagSortField::VersionTag => {
-                    crate::utils::versioncmp::git_versioncmp(&a.tag_header, &b.tag_header)
-                }
-            };
-            let ordered = if key.reverse {
-                primary.reverse()
-            } else {
-                primary
-            };
-            if ordered != std::cmp::Ordering::Equal {
-                return ordered;
             }
+            TagSortField::Objecttype => {
+                if ignore_case {
+                    cmp_ascii_ignore_case(a.object_type, b.object_type)
+                } else {
+                    a.object_type.cmp(b.object_type)
+                }
+            }
+            TagSortField::Creatordate => {
+                // Tag entries don't carry commit timestamps in the list entry;
+                // fall back to hash ordering as a stable approximation (DEFER-TG-05).
+                a.hash.cmp(&b.hash)
+            }
+            TagSortField::VersionRefname => {
+                crate::utils::versioncmp::git_versioncmp(&a.name, &b.name)
+            }
+            TagSortField::VersionTag => {
+                crate::utils::versioncmp::git_versioncmp(&a.tag_header, &b.tag_header)
+            }
+        };
+        let ordered = if key.reverse {
+            primary.reverse()
+        } else {
+            primary
+        };
+        if ordered != std::cmp::Ordering::Equal {
+            return ordered;
         }
-        // Tie-break on ascending refname regardless of `-` reverse flags.
-        cmp_tag_refname(&a.name, &b.name, ignore_case, false)
-    });
+    }
+    // Tie-break on ascending refname regardless of `-` reverse flags.
+    cmp_tag_refname(&a.name, &b.name, ignore_case, false)
 }
 
 /// Matcher for a `tag -l <pattern>` shell-glob. Falls back to exact literal
@@ -1989,29 +2193,28 @@ fn tag_chain_read_failpoint(_name: &str) -> bool {
     false
 }
 
-fn tag_to_list_entry(tag: tag::Tag, show_lines: usize) -> TagListEntry {
-    let tag::Tag { name, object } = tag;
-    tag_object_to_list_entry(name, object, show_lines)
+fn tag_to_list_entry(tag: &tag::Tag, show_lines: usize) -> TagListEntry {
+    tag_object_to_list_entry(tag.name.clone(), &tag.object, show_lines)
 }
 
 fn tag_object_to_list_entry(
     tag_name: String,
-    object: tag::TagObject,
+    object: &tag::TagObject,
     show_lines: usize,
 ) -> TagListEntry {
-    let hash = match &object {
+    let hash = match object {
         TagObject::Commit(commit) => commit.id.to_string(),
         TagObject::Tag(tag_object) => tag_object.id.to_string(),
         TagObject::Tree(tree) => tree.id.to_string(),
         TagObject::Blob(blob) => blob.id.to_string(),
     };
-    let object_type = match &object {
+    let object_type = match object {
         TagObject::Commit(_) => "commit",
         TagObject::Tag(_) => "tag",
         TagObject::Tree(_) => "tree",
         TagObject::Blob(_) => "blob",
     };
-    let (tag_type, message, display_message) = match &object {
+    let (tag_type, message, display_message) = match object {
         TagObject::Tag(tag_object) => {
             let message = trim_tag_message(&tag_object.message, show_lines);
             let unsigned = tag::tag_message_without_signature(&tag_object.message);
@@ -2173,13 +2376,17 @@ pub(crate) fn column_layout_width() -> usize {
 /// * Trailing padding on each rendered row is trimmed.
 fn format_tag_columns(tags: &[TagListEntry], width: usize, spec: ColumnSpec) -> String {
     let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+    format_string_columns(&names, width, spec)
+}
+
+fn format_string_columns(names: &[&str], width: usize, spec: ColumnSpec) -> String {
     if names.is_empty() {
         return String::new();
     }
     // `plain` is a single column (one entry per line), matching Git.
     if spec.plain {
         let mut out = String::new();
-        for name in &names {
+        for name in names {
             out.push_str(name);
             out.push('\n');
         }
@@ -2678,5 +2885,25 @@ mod tests {
                 "is_valid_tag_name({name:?})"
             );
         }
+    }
+
+    #[test]
+    fn retain_raw_tags_only_for_human_format_mode() {
+        let plain_list = TagArgs::parse_from(["tag", "-l"]);
+        let formatted_list = TagArgs::parse_from(["tag", "-l", "--format=%(refname)"]);
+        let human = OutputConfig::default();
+        let json = OutputConfig {
+            json_format: Some(crate::utils::output::JsonFormat::Pretty),
+            ..OutputConfig::default()
+        };
+        let quiet = OutputConfig {
+            quiet: true,
+            ..OutputConfig::default()
+        };
+
+        assert!(!should_retain_raw_tags(&plain_list, &human));
+        assert!(should_retain_raw_tags(&formatted_list, &human));
+        assert!(!should_retain_raw_tags(&formatted_list, &json));
+        assert!(!should_retain_raw_tags(&formatted_list, &quiet));
     }
 }

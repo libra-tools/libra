@@ -4375,3 +4375,467 @@ async fn tc2291_worktree_add_git_compat_fuse_does_not_mount() {
         );
     }
 }
+
+// ── SY-13: worktree strict GC cleans up scoped `symbolic_reference` rows ──
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_open_sqlite(repo: &std::path::Path) -> sea_orm::DatabaseConnection {
+    use sea_orm::Database;
+    let db = repo.join(".libra").join("libra.db");
+    assert!(db.is_file(), "expected sqlite db at {}", db.display());
+    Database::connect(format!("sqlite://{}?mode=rw", db.display()))
+        .await
+        .expect("connect sqlite libra.db")
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_insert_symref(
+    conn: &sea_orm::DatabaseConnection,
+    name: &str,
+    target: &str,
+    worktree_id: Option<&str>,
+) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES (?, ?, ?)",
+        [
+            name.into(),
+            target.into(),
+            worktree_id.map(str::to_string).into(),
+        ],
+    ))
+    .await
+    .expect("insert symbolic_reference row");
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_list_symrefs(
+    conn: &sea_orm::DatabaseConnection,
+) -> Vec<(String, String, Option<String>)> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT name, target, worktree_id FROM symbolic_reference ORDER BY name, COALESCE(worktree_id, '')",
+        ))
+        .await
+        .expect("select symbolic_reference rows");
+    rows.into_iter()
+        .map(|row| {
+            let name: String = row.try_get_by_index(0).expect("name");
+            let target: String = row.try_get_by_index(1).expect("target");
+            let worktree_id: Option<String> = row.try_get_by_index(2).expect("worktree_id");
+            (name, target, worktree_id)
+        })
+        .collect()
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn sy13_read_worktree_id(wt_dir: &std::path::Path) -> String {
+    std::fs::read_to_string(wt_dir.join(".libra").join("worktree_id"))
+        .expect("read worktree_id")
+        .trim()
+        .to_string()
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_remove_purges_scoped_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt1");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt1"], main),
+        "add wt1",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing", Some(&wt1_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt1", "--delete-dir"], main),
+        "remove wt1 --delete-dir",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree remove --delete-dir must purge scoped symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_prune_purges_scoped_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-prune");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-prune"], main),
+        "add wt-prune",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing", Some(&wt1_id)).await;
+    conn.close().await.expect("close conn");
+
+    fs::remove_dir_all(&wt1).expect("delete wt-prune directory");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], main),
+        "worktree prune",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree prune must purge scoped symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+
+    // Re-adding at the same path must not resurrect the pruned symref.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-prune"], main),
+        "re-add wt-prune after prune",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "re-adding pruned worktree at same path must not resurrect symbolic_reference"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_readd_same_path_does_not_resurrect_symref() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-readd");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-readd"], main),
+        "initial add wt-readd",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-readd", "--delete-dir"], main),
+        "remove wt-readd",
+    );
+
+    // Plant a residual scoped symbolic_reference row for the deterministic id.
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/stale", Some(&wt1_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    // Re-adding at the same path runs strict GC before registration.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-readd"], main),
+        "re-add wt-readd",
+    );
+    assert_eq!(sy13_read_worktree_id(&wt1), wt1_id);
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree add must sweep stale symbolic_reference rows for deterministic worktree_id"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_preserves_shared_and_other_worktree_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-one");
+    let wt2 = main.join(".libra/worktree/linked/wt-two");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-one"], main),
+        "add wt-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-two"], main),
+        "add wt-two",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let wt2_id = sy13_read_worktree_id(&wt2);
+
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "refs/heads/shared-sym", "refs/heads/main", None).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/one", Some(&wt1_id)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/two", Some(&wt2_id)).await;
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-one", "--delete-dir"], main),
+        "remove wt-one",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(
+        sy13_list_symrefs(&conn).await,
+        vec![
+            (
+                "DANGLING_HEAD".to_string(),
+                "refs/heads/two".to_string(),
+                Some(wt2_id.clone()),
+            ),
+            (
+                "refs/heads/shared-sym".to_string(),
+                "refs/heads/main".to_string(),
+                None,
+            ),
+        ],
+        "GC of wt-one must preserve shared (NULL worktree_id) and wt-two symrefs"
+    );
+    conn.close().await.expect("close conn");
+
+    // Simulate a legacy identity collision where another registered entry shares
+    // wt2's worktree_id: GC must refuse cleanup and leave wt2's symref intact.
+    let registry_path = main.join(".libra/worktrees.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry_path).expect("read worktrees.json"))
+            .expect("parse worktrees.json");
+    let entries = state["entries"].as_array_mut().expect("entries array");
+    let wt2_clone = entries
+        .iter()
+        .find(|e| e["name"] == "wt-two")
+        .expect("wt-two entry")
+        .clone();
+    let mut colliding = wt2_clone;
+    colliding["name"] = serde_json::json!("wt-two-alias");
+    colliding["path"] = serde_json::json!(main.join(".libra/worktree/linked/wt-two-alias"));
+    entries.push(colliding);
+    fs::write(
+        &registry_path,
+        serde_json::to_vec_pretty(&state).expect("serialize worktrees.json"),
+    )
+    .expect("write colliding worktrees.json");
+
+    fs::remove_dir_all(&wt2).expect("remove wt-two dir");
+    let prune = run_libra_command(&["worktree", "prune", "--json"], main);
+    assert!(
+        !prune.status.success(),
+        "prune must refuse ambiguous colliding worktree_id: stdout={} stderr={}",
+        String::from_utf8_lossy(&prune.stdout),
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&prune.stderr);
+    assert!(
+        stderr.contains("share the id") || stderr.contains("LBR-CONFLICT-002"),
+        "expected shared-identity refusal diagnostic, got stderr: {stderr}"
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(
+        sy13_list_symrefs(&conn).await,
+        vec![
+            (
+                "DANGLING_HEAD".to_string(),
+                "refs/heads/two".to_string(),
+                Some(wt2_id),
+            ),
+            (
+                "refs/heads/shared-sym".to_string(),
+                "refs/heads/main".to_string(),
+                None,
+            ),
+        ],
+        "shared worktree_id collision must preserve symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_tolerates_pre_sy01_schema() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-legacy"], main),
+        "add wt-legacy",
+    );
+
+    // Drop `symbolic_reference` while keeping schema_versions intact to simulate
+    // a pre-SY-01 test database lacking the table during GC.
+    let conn = sy13_open_sqlite(main).await;
+    conn.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "DROP TABLE symbolic_reference",
+    ))
+    .await
+    .expect("drop symbolic_reference");
+    conn.close().await.expect("close conn");
+
+    let remove = run_libra_command(&["worktree", "remove", "wt-legacy", "--delete-dir"], main);
+    assert_cli_success(&remove, "remove wt-legacy on pre-SY-01 schema");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_fault_fails_closed() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt_remove = main.join(".libra/worktree/linked/wt-fault-rm");
+    let wt_prune = main.join(".libra/worktree/linked/wt-fault-prune");
+    let wt_add = main.join(".libra/worktree/linked/wt-fault-add");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-rm"], main),
+        "add wt-fault-rm",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-prune"], main),
+        "add wt-fault-prune",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-add"], main),
+        "add wt-fault-add",
+    );
+    let id_rm = sy13_read_worktree_id(&wt_remove);
+    let id_prune = sy13_read_worktree_id(&wt_prune);
+    let id_add = sy13_read_worktree_id(&wt_add);
+    assert_cli_success(
+        &run_libra_command(
+            &["worktree", "remove", "wt-fault-add", "--delete-dir"],
+            main,
+        ),
+        "cleanly remove wt-fault-add before fault injection",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/rm", Some(&id_rm)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/prune", Some(&id_prune)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/add", Some(&id_add)).await;
+    conn.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "CREATE TRIGGER sy13_fail_delete BEFORE DELETE ON symbolic_reference \
+         BEGIN SELECT RAISE(ABORT, 'sy13 injected gc fault'); END;",
+    ))
+    .await
+    .expect("create fault trigger");
+    conn.close().await.expect("close conn");
+
+    // 1. `worktree remove --delete-dir` fails closed into tombstone without deleting the row.
+    let rm_out = run_libra_command(
+        &[
+            "worktree",
+            "remove",
+            "wt-fault-rm",
+            "--delete-dir",
+            "--json",
+        ],
+        main,
+    );
+    assert_cli_success(&rm_out, "remove with gc fault produces tombstone");
+    let rm_json: serde_json::Value =
+        serde_json::from_slice(&rm_out.stdout).expect("parse remove json");
+    assert_eq!(rm_json["data"]["tombstone"], true);
+    assert_eq!(rm_json["data"]["registry_removed"], false);
+
+    // 2. `worktree prune` fails closed into tombstone without pruning the entry.
+    fs::remove_dir_all(&wt_prune).expect("delete wt-fault-prune dir");
+    let prune_out = run_libra_command(&["worktree", "prune", "--json"], main);
+    assert_cli_success(&prune_out, "prune with gc fault produces tombstone");
+    let prune_json: serde_json::Value =
+        serde_json::from_slice(&prune_out.stdout).expect("parse prune json");
+    assert_eq!(prune_json["data"]["pruned_count"], 0);
+    assert_eq!(
+        prune_json["data"]["tombstoned"]
+            .as_array()
+            .expect("tombstoned")
+            .len(),
+        1
+    );
+
+    // 3. `worktree add` fails closed with non-zero exit and does not seed or register wt-fault-add.
+    let add_out = run_libra_command(&["worktree", "add", "wt-fault-add"], main);
+    assert!(
+        !add_out.status.success(),
+        "worktree add must abort fail-closed on symbolic_reference GC DB fault"
+    );
+    assert!(
+        !wt_add.join(".libra").exists(),
+        "failed worktree add must not seed target gitdir"
+    );
+    let reg_state: serde_json::Value = serde_json::from_slice(
+        &fs::read(main.join(".libra/worktrees.json")).expect("read worktrees.json"),
+    )
+    .expect("parse worktrees.json");
+    assert!(
+        reg_state["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["name"] != "wt-fault-add"),
+        "failed worktree add must not register wt-fault-add: {reg_state}"
+    );
+
+    // All three rows must still be present because the trigger aborted every delete.
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 3);
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_dangling_head_worktree_lifecycle_fixture() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt = main.join(".libra/worktree/linked/wt-life");
+
+    // Cycle 1: add -> plant DANGLING_HEAD -> remove --delete-dir -> verify purged -> re-add -> verify absent.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 1 add",
+    );
+    let wt_id = sy13_read_worktree_id(&wt);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing-1", Some(&wt_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-life", "--delete-dir"], main),
+        "cycle 1 remove",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(sy13_list_symrefs(&conn).await.is_empty());
+    conn.close().await.expect("close conn");
+
+    // Cycle 2: re-add same path -> verify no resurrection -> plant DANGLING_HEAD -> delete dir & prune -> re-add -> verify absent.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 2 re-add",
+    );
+    assert_eq!(sy13_read_worktree_id(&wt), wt_id);
+    let conn = sy13_open_sqlite(main).await;
+    assert!(sy13_list_symrefs(&conn).await.is_empty());
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing-2", Some(&wt_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    fs::remove_dir_all(&wt).expect("remove wt-life dir");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], main),
+        "cycle 2 prune",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 3 re-add",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "DANGLING_HEAD must stay purged across remove, prune, and same-path re-add"
+    );
+    conn.close().await.expect("close conn");
+}

@@ -143,9 +143,8 @@ by `-b`). Reduces transfer size for large repositories when only one branch is n
 This mode is enabled explicitly by `--single-branch`, or implicitly by
 `--depth`, `--shallow-since`, and `--shallow-exclude` unless
 `--no-single-branch` is given (matching `git clone`). A mirror does not enable
-single-branch mode; its ref coverage follows the mirror refspec below. A
-single-branch clone writes
-`remote.<name>.fetch=+refs/heads/<branch>:refs/remotes/<name>/<branch>`. Over a
+single-branch mode; its ref coverage follows the mirror refspec below. A single-branch clone writes
+`remote.<name>.fetch=+refs/heads/<branch>:refs/remotes/<name>/<branch>`. When `-b` resolves to a tag, a single-branch clone of a tag records a fetch refspec for that tag (`remote.<name>.fetch=+refs/tags/<tag>:refs/tags/<tag>`), creates no `refs/remotes/*` tracking refs, keeps the starting tag even under `--no-tags`, and lets subsequent `libra fetch` runs update that tag. If you ever need to open such a clone with an older Libra version that predates tag fetch refspecs, clear the tag refspec with `libra config unset --all remote.<name>.fetch`. Over a
 transport (`file://`, `--no-local`, or network remotes), a single-branch clone follows only tags that point into the fetched history; a plain local filesystem path uses local-clone semantics and fetches all tags. Only Git remotes
 support this transport optimization.
 

@@ -441,9 +441,15 @@ pub(crate) async fn run_diff(
     };
     let ignore_blank = !args.check && args.ignore_blank_lines;
     let function_context = !args.check && args.function_context;
+    let inter_hunk_context = if args.check {
+        0
+    } else {
+        args.inter_hunk_context.unwrap_or(0)
+    };
     let rediffs = ws_normalize.is_some()
         || ignore_blank
         || function_context
+        || inter_hunk_context > 0
         || diff_algorithm.needs_backend_rediff();
 
     // `--relative` restricts WHICH files are diffed; apply that restriction now —
@@ -477,6 +483,7 @@ pub(crate) async fn run_diff(
             ws_normalize,
             ignore_blank,
             function_context,
+            inter_hunk_context,
             diff_algorithm,
         )?;
         if rename_skips.inexact_skipped_by_limit {
@@ -560,6 +567,7 @@ pub(crate) async fn run_diff(
                 ws_normalize,
                 ignore_blank,
                 function_context,
+                inter_hunk_context,
                 diff_algorithm,
                 match pickaxe {
                     Some(DiffPickaxe::StringCount(needle)) => Some(needle.as_slice()),
@@ -674,6 +682,7 @@ pub(crate) async fn run_diff(
                     ws_normalize,
                     ignore_blank,
                     function_context,
+                    inter_hunk_context,
                 );
                 // No change survives the rule. Git still reports an added/deleted
                 // filepair or mode change (header, zero counts, no hunk) even when
@@ -1275,6 +1284,7 @@ pub(crate) fn apply_rename_detection(
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     function_context: bool,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> Result<RenameDetectionSkips, DiffError> {
     // NOTE: file-type eligibility (same kind for exact, non-empty regular
@@ -1535,6 +1545,7 @@ pub(crate) fn apply_rename_detection(
             ws_normalize,
             ignore_blank,
             function_context,
+            inter_hunk_context,
             diff_algorithm,
         );
         // Insert at the added entry's position so output order stays stable.

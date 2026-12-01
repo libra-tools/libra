@@ -565,4 +565,6 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 
 ext:: runs the command as an argument vector and does not use a shell
 
-默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`push` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-002` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时，Libra 按 `git-remote-ext` 规则展开命令模板（无 shell），设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX` 并向子进程传递 `GIT_NAMESPACE` 与当前工作目录；完整 TC-2198 端到端链路还依赖 I1048-05、I1048-06、I1048-08。
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`push` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-002` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时，Libra 按 `git-remote-ext` 规则展开命令模板（无 shell），设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX` 并向子进程传递 `GIT_NAMESPACE` 与当前工作目录。存于 `namespace_reference` 的命名空间引用已接入单引用原子 CAS、`maintenance` GC 根、`fsck` 缺失目标检测、cloud 元数据备份/恢复以及 `ls-remote` 的完整 `refs/namespaces/...` 列表输出。完整 TC-2198 端到端链路还依赖 I1048-06、I1048-08。

@@ -583,8 +583,26 @@ where
         .map_err(TransactionError::Connection)?;
     match callback(&txn).await {
         Ok(value) => {
+            let post_commit_sidecars = match prepare_db_shared_permissions_in_txn(&txn).await {
+                Ok(target) => target,
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(TransactionError::Connection(DbErr::Custom(err.to_string())));
+                }
+            };
             txn.commit().await.map_err(TransactionError::Connection)?;
-            adjust_db_shared_permissions_if_shared();
+            if let Some((db_path, shared_mode)) = post_commit_sidecars
+                && let Err(err) = crate::utils::shared_perm::adjust_shared_perm_for_db_sidecars(
+                    &db_path,
+                    &shared_mode,
+                )
+            {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %err,
+                    "failed to adjust permissions on newly materialized database sidecars after commit"
+                );
+            }
             Ok(value)
         }
         Err(err) => {
@@ -1182,20 +1200,113 @@ fn error_chain_text(error: &anyhow::Error) -> String {
 pub async fn create_database(db_path: &str) -> io::Result<DatabaseConnection> {
     let conn = create_database_for_role(db_path, DatabaseRole::Repository).await?;
     let path = Path::new(db_path);
-    if let Ok(Some(shared_mode)) = crate::utils::shared_perm::get_shared_mode_for_path(path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm_for_db(path, &shared_mode);
+    if let Some(shared_mode) =
+        crate::utils::shared_perm::get_shared_mode_for_path(path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to read core.sharedRepository for '{}': {err}",
+                    path.display()
+                ),
+            )
+        })?
+    {
+        crate::utils::shared_perm::adjust_shared_perm_for_db(path, &shared_mode).map_err(
+            |err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to adjust shared permissions on database '{}': {err}",
+                        path.display()
+                    ),
+                )
+            },
+        )?;
     }
     Ok(conn)
 }
 
-fn adjust_db_shared_permissions_if_shared() {
-    if let Ok(storage) = crate::utils::util::try_request_storage_path() {
-        let db_path = storage.join("libra.db");
-        if let Ok(Some(shared_mode)) = crate::utils::shared_perm::get_shared_mode_for_path(&db_path)
-        {
-            let _ = crate::utils::shared_perm::adjust_shared_perm_for_db(&db_path, &shared_mode);
+async fn resolve_shared_mode_for_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    db_path: &Path,
+) -> io::Result<Option<crate::utils::shared_perm::SharedMode>> {
+    crate::utils::shared_perm::check_config_read_failpoint(db_path)?;
+
+    let mut raw_value = None;
+    for key in ["core.sharedRepository", "core.sharedrepository"] {
+        match crate::internal::config::ConfigKv::get_with_conn(txn, key).await {
+            Ok(Some(entry)) => {
+                raw_value = Some(entry.value);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "failed to read {key} from '{}': {err}",
+                    db_path.display()
+                )));
+            }
         }
     }
+    if let Some(raw) = raw_value {
+        let mode = crate::utils::shared_perm::SharedMode::parse(&raw)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        return Ok(Some(mode));
+    }
+
+    // Fallback to the process cache for repositories mid-init whose
+    // `core.sharedRepository` row has not yet been written to `config_kv`.
+    if let Some(storage_root) = crate::utils::shared_perm::find_storage_root(db_path)
+        && let Some(cached) = crate::utils::shared_perm::get_cached_repo_shared_mode(&storage_root)?
+    {
+        return Ok(cached);
+    }
+
+    Ok(None)
+}
+
+async fn prepare_db_shared_permissions_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+) -> io::Result<Option<(PathBuf, crate::utils::shared_perm::SharedMode)>> {
+    let db_path = connection_main_file(txn).await?;
+    if db_path.as_os_str().is_empty()
+        || crate::utils::shared_perm::is_owner_only_path(&db_path)
+        || is_capture_database_file(&db_path)
+    {
+        return Ok(None);
+    }
+
+    let Some(shared_mode) = resolve_shared_mode_for_txn(txn, &db_path)
+        .await
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to read core.sharedRepository for '{}': {err}",
+                    db_path.display()
+                ),
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+
+    if matches!(shared_mode, crate::utils::shared_perm::SharedMode::Umask) {
+        return Ok(None);
+    }
+
+    crate::utils::shared_perm::adjust_shared_perm_for_db(&db_path, &shared_mode).map_err(
+        |err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to adjust shared permissions on database '{}': {err}",
+                    db_path.display()
+                ),
+            )
+        },
+    )?;
+    Ok(Some((db_path, shared_mode)))
 }
 
 #[cfg(test)]
@@ -2017,5 +2128,121 @@ mod tests {
             .execute_unprepared("SELECT 1")
             .await
             .expect_err("the exact-path pool must also be closed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn write_transaction_adjusts_target_db_permissions_outside_cwd_repo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd_repo = temp.path().join("cwd_repo");
+        let cwd_dot_libra = cwd_repo.join(".libra");
+        fs::create_dir_all(&cwd_dot_libra).unwrap();
+        let cwd_db_path = cwd_dot_libra.join("libra.db");
+        let cwd_conn = create_database(cwd_db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        cwd_conn
+            .execute_unprepared(
+                "INSERT INTO config_kv (key, value) VALUES ('core.sharedRepository', 'group')",
+            )
+            .await
+            .unwrap();
+        fs::set_permissions(&cwd_db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let target_repo = temp.path().join("target_repo");
+        let target_dot_libra = target_repo.join(".libra");
+        fs::create_dir_all(&target_dot_libra).unwrap();
+        let target_db_path = target_dot_libra.join("libra.db");
+        let target_conn = create_database(target_db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        target_conn
+            .execute_unprepared(
+                "INSERT INTO config_kv (key, value) VALUES ('core.sharedRepository', '0640')",
+            )
+            .await
+            .unwrap();
+        fs::set_permissions(&target_db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Point cwd at `cwd_repo`, then run `write_transaction` on `target_conn`.
+        let _cwd_guard = crate::utils::test::ChangeDirGuard::new(&cwd_repo);
+        write_transaction(&target_conn, |txn| {
+            Box::pin(async move {
+                txn.execute_unprepared(
+                    "INSERT INTO config_kv (key, value) VALUES ('test.remote_write', 'ok')",
+                )
+                .await
+            })
+        })
+        .await
+        .expect("write_transaction on target DB should succeed");
+
+        // Target DB must be adjusted to its own 0640 mode; cwd DB must stay 0600.
+        assert_eq!(
+            fs::metadata(&target_db_path).unwrap().permissions().mode() & 0o7777,
+            0o640,
+            "target DB must be adjusted to its own configured shared mode"
+        );
+        assert_eq!(
+            fs::metadata(&cwd_db_path).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "caller cwd DB must not be touched by a write_transaction on another DB"
+        );
+
+        let _ = target_conn.close().await;
+        let _ = cwd_conn.close().await;
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&cwd_dot_libra));
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&target_dot_libra));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn write_transaction_rolls_back_when_db_chmod_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let dot_libra = temp.path().join(".libra");
+        fs::create_dir_all(&dot_libra).unwrap();
+        let db_path = dot_libra.join("libra.db");
+        let conn = create_database(db_path.to_str().unwrap()).await.unwrap();
+        conn.execute_unprepared(
+            "INSERT INTO config_kv (key, value) VALUES ('core.sharedRepository', 'group')",
+        )
+        .await
+        .unwrap();
+
+        let _test_flag = crate::utils::test::ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _failpoint =
+            crate::utils::test::ScopedEnvVar::set("LIBRA_TEST_SHARED_PERM_FAIL", "db-chmod");
+
+        let err = write_transaction(&conn, |txn| {
+            Box::pin(async move {
+                txn.execute_unprepared(
+                    "INSERT INTO config_kv (key, value) VALUES ('test.rollback_canary', 'committed')",
+                )
+                .await
+            })
+        })
+        .await
+        .expect_err("write_transaction must fail when db-chmod fails");
+
+        assert!(
+            err.to_string().contains("shared permissions"),
+            "expected shared permissions error, got: {err}"
+        );
+
+        let canary =
+            crate::internal::config::ConfigKv::get_with_conn(&conn, "test.rollback_canary")
+                .await
+                .unwrap();
+        assert!(
+            canary.is_none(),
+            "database write must be rolled back when shared permission adjustment fails"
+        );
+
+        let _ = conn.close().await;
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&dot_libra));
     }
 }

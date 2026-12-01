@@ -2289,3 +2289,49 @@ fn fsck_issue1046_corrupt_midx_omits_offset_line() {
         "stderr must NOT emit object-offsets success line on corrupt MIDX, got:\n{stderr}"
     );
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_missing_target() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let missing_oid = "deadbeef".repeat(5);
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("broken-ns")
+        .expect("parse broken-ns")
+        .expect("non-empty");
+    let outcome = cas_update_namespace_ref_with_conn(
+        &conn,
+        &ns,
+        "refs/heads/missing-tip",
+        None,
+        Some(&missing_oid),
+    )
+    .await
+    .expect("insert broken namespace ref");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "fsck must fail when a namespace_reference points to a missing object:\n{combined}"
+    );
+    assert!(
+        combined.contains(&missing_oid),
+        "fsck must report the missing target OID '{missing_oid}':\n{combined}"
+    );
+}

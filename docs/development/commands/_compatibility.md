@@ -183,6 +183,7 @@ unsupported 子面。
 
 - lore.md 2.2 landed the NON-declined complement: `libra sparse-view`, a strictly READ-ONLY view filter over `ls-files`/`diff` (working-tree) output that NEVER materializes or prunes the working tree, never writes skip-worktree bits, and never filters the to-be-committed set (status stays honest).
 - 进展（2026-11-21，plan-20261117-clone CL-16，D10 局部修订）：`libra clone --sparse` **已交付 cone 模式物化**——克隆后只物化顶层文件，更深的条目留在索引中并置 skip-worktree 位，写入 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`，`status` 不再提示 sparse 不受支持。仍未交付：`info/sparse-checkout` 式 cone 规则持久化与规则管理（DEFER-CL-04）、顶层 `sparse-checkout` 命令，以及在稀疏仓库中运行检出/历史写入类命令（`checkout`/`switch`/`reset`/`restore`/`merge`/`pull`/`rebase`/`cherry-pick`/`stash` 继续以 `LBR-UNSUPPORTED-001` fail-closed，`CL-26`/`CL-27`）。
+- 进展（2026-12-01，issues/551 SC-01）：顶层 `libra sparse-checkout` 在 `src/cli.rs` 的 `Commands` 枚举之外被显式识别为 D10 有意不支持，返回 `LBR-UNSUPPORTED-001`（默认退出 `128`，`LIBRA_FINE_EXIT_CODES=1` 退出 `8`），零写入且不输出误导性的 `sparse-view` 相似命令提示；政策说明页见 `docs/commands/sparse-checkout.md`。
 
 ### D15：跨命令 patch mode
 
@@ -284,7 +285,7 @@ D-empty-message 已由 HF-06 实现
 
 以下四项来自 [`docs/development/plan/issues/479.md`](../plan/issues/479.md) 的「非目标与延后项」表，逐项与 [`update-index`](update-index.md)、[`update-ref`](update-ref.md)、[`symbolic-ref`](symbolic-ref.md)、[`diff-files`](diff-files.md) 的未实现表一致；本节的 `DEFER-*` 编号是 #479 计划内的编号，不与 D 系列共用序列。
 
-- **DEFER-01** `update-index --unresolve` / `--again`：解析层不公开这两个 flag（`LBR-CLI-002`，129，零写入）。原因：需要 merge 源树与 `HEAD` 差异的额外状态读取，使用频率低。重启条件：外部用例移植需要时另立 issue，并按 `_general.md` 同步 `COMPATIBILITY.md`、`update-index` 开发文档与测试证据。
+- **DEFER-01**（部分承接，2026-12-01）`update-index --again` 已由 [`issues/540.md`](../plan/issues/540.md) UX-04 交付（含局部 `HEAD` 树比较、CWD 相对 pathspec 与 fail-closed 诊断）；`update-index --unresolve`（以及 `--again` 短名 `-g`）继续延后，由 #540 的 `DEFER-UX-02` / `DEFER-UX-03` 承接。
 - **DEFER-02** `update-index --assume-unchanged` / `--no-assume-unchanged` 及其在 `status` / `diff` / `add` / `refresh` 中的生效面：index v2 已有 `assume_valid` 位，但生效面横跨多个命令，属独立行为轴。重启条件：用户需求或用例移植，另立计划后再开放。
 - **DEFER-03**（已撤销，2026-11-01 起生效）`update-index --skip-worktree` / `--no-skip-worktree`：原判断为需要 index v3 扩展标志位，实测已生效——`ls-files -v` 输出 `S`、`status --porcelain` 与 `diff-files` 忽略该路径、`--no-skip-worktree` 可清除。保留本条只作历史判断更正，不再是延后项。
 - **DEFER-04** `update-ref` 的 `HEAD` / 非 `refs/heads/*` 命名空间与 `symref-*`，以及 `symbolic-ref` 对非 `HEAD` 符号引用的支持：refs 存于 SQLite，当前范围限定为既有设计（`symbolic-ref -d HEAD` 与删除非符号 ref 均按 Git 文案 fail-closed）。重启条件：ref 存储支持通用符号引用时另立 ADR 并同步两个命令的开发文档与测试。

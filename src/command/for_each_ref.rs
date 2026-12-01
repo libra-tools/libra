@@ -1423,32 +1423,84 @@ fn render_output(
     Ok(())
 }
 
-/// Render `format` (for-each-ref atom syntax) for each `(refname, objectname)`
-/// pair using the full for-each-ref atom engine, returning one rendered line per
-/// ref. Shared with `branch --format` so it inherits the exact atom set, lazy
-/// commit/tag field loading, `%(align)`/`%(if)` blocks, `%(color)` support, and
-/// the trailing-`GIT_COLOR_RESET` behavior. All refs are treated as commit
-/// objects (branch tips); no `--shell`-style quoting is applied.
-pub(crate) async fn render_ref_format_lines(
-    refs: &[(String, String)],
+/// Validate a for-each-ref format string before enumerating refs (GC-TG-01 /
+/// ADR-TG-07), reusing the same atom parser as [`render_fragment`]. Checks
+/// both branches of `%(if)...%(then)...%(else)...%(end)`, `%(align:...)`,
+/// `%(color:...)`, `%(describe:...)`, `%(contents:lines=...)`, and rejects
+/// unknown atoms with `unsupported for-each-ref format atom`.
+pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
+    validate_contents_lines_atoms(format)?;
+    let dummy_entry = direct_ref_entry("refs/tags/dummy".to_string(), "0".repeat(40), "commit");
+    const DUMMY_ATOMS: [(&str, &str); 37] = [
+        ("worktreepath", ""),
+        ("raw:size", ""),
+        ("raw", ""),
+        ("objectsize", ""),
+        ("tree:short", ""),
+        ("tree", ""),
+        ("parent:short", ""),
+        ("parent", ""),
+        ("numparent", ""),
+        ("*objectname:short", ""),
+        ("*objectname", ""),
+        ("*objecttype", ""),
+        ("*objectsize", ""),
+        ("HEAD", ""),
+        ("upstream:short", ""),
+        ("upstream", ""),
+        ("push:short", ""),
+        ("push", ""),
+        ("subject", ""),
+        ("contents:subject", ""),
+        ("contents:body", ""),
+        ("contents", ""),
+        ("body", ""),
+        ("authorname", ""),
+        ("authoremail", ""),
+        ("authordate", ""),
+        ("committername", ""),
+        ("committeremail", ""),
+        ("committerdate", ""),
+        ("taggername", ""),
+        ("taggeremail", ""),
+        ("taggerdate", ""),
+        ("refname:short", ""),
+        ("objectname:short", ""),
+        ("refname", ""),
+        ("objectname", ""),
+        ("objecttype", ""),
+    ];
+    let date_ctx = DateAtomContext::default();
+    let need_color_reset = std::cell::Cell::new(false);
+    let _ = render_fragment_inner(
+        format,
+        &DUMMY_ATOMS,
+        "",
+        &dummy_entry,
+        &date_ctx,
+        false,
+        &need_color_reset,
+        None,
+        true,
+    )?;
+    Ok(())
+}
+
+/// Shared per-entry rendering loop used by both [`render_ref_format_lines`]
+/// (`branch --format`) and [`render_tag_format_lines`] (`tag --format`).
+async fn render_ref_entries_format_lines(
+    entries: &mut [RefEntry],
     format: &str,
     color_enabled: bool,
 ) -> CliResult<Vec<String>> {
-    validate_contents_lines_atoms(format)?;
-    let mut entries: Vec<RefEntry> = refs
-        .iter()
-        .map(|(refname, objectname)| {
-            direct_ref_entry(refname.clone(), objectname.clone(), "commit")
-        })
-        .collect();
     // Precompute `%(describe[:opts])` values (async) before the sync render pass.
-    populate_describe_cache(&mut entries, format).await?;
+    populate_describe_cache(entries, format).await?;
     let head_refname = match Head::current().await {
         Head::Branch(name) => Some(format!("refs/heads/{name}")),
         Head::Detached(_) => None,
     };
-    let upstreams = resolve_upstreams(&entries).await;
-    let pushes = resolve_pushes(&entries).await;
+    let upstreams = resolve_upstreams(entries).await;
+    let pushes = resolve_pushes(entries).await;
     let worktree_paths = if format.contains("%(worktreepath)") {
         worktree_paths_by_ref().await
     } else {
@@ -1456,7 +1508,7 @@ pub(crate) async fn render_ref_format_lines(
     };
 
     let mut lines = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    for entry in entries.iter() {
         let need_color_reset = std::cell::Cell::new(false);
         let mut line = render_format(
             format,
@@ -1475,6 +1527,40 @@ pub(crate) async fn render_ref_format_lines(
         lines.push(line);
     }
     Ok(lines)
+}
+
+/// Render `format` (for-each-ref atom syntax) for each `(refname, objectname)`
+/// pair using the full for-each-ref atom engine, returning one rendered line per
+/// ref. Shared with `branch --format` so it inherits the exact atom set, lazy
+/// commit/tag field loading, `%(align)`/`%(if)` blocks, `%(color)` support, and
+/// the trailing-`GIT_COLOR_RESET` behavior. All refs are treated as commit
+/// objects (branch tips); no `--shell`-style quoting is applied.
+pub(crate) async fn render_ref_format_lines(
+    refs: &[(String, String)],
+    format: &str,
+    color_enabled: bool,
+) -> CliResult<Vec<String>> {
+    validate_contents_lines_atoms(format)?;
+    let mut entries: Vec<RefEntry> = refs
+        .iter()
+        .map(|(refname, objectname)| {
+            direct_ref_entry(refname.clone(), objectname.clone(), "commit")
+        })
+        .collect();
+    render_ref_entries_format_lines(&mut entries, format, color_enabled).await
+}
+
+/// Render `format` (for-each-ref atom syntax) for each [`tag::Tag`] using
+/// [`tag_ref_entry`] (preserving lightweight commit vs annotated tag object
+/// types and dereferenced `%(*object*)` fields) via the shared loop.
+pub(crate) async fn render_tag_format_lines(
+    tags: &[tag::Tag],
+    format: &str,
+    color_enabled: bool,
+) -> CliResult<Vec<String>> {
+    validate_ref_format(format)?;
+    let mut entries: Vec<RefEntry> = tags.iter().map(tag_ref_entry).collect();
+    render_ref_entries_format_lines(&mut entries, format, color_enabled).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1655,6 +1741,7 @@ fn render_format(
     render_fragment(
         format,
         &atoms,
+        fields.contents_unsigned.as_str(),
         entry,
         &date_ctx,
         color_enabled,
@@ -1675,14 +1762,41 @@ enum AlignPosition {
 /// `%(end)` blocks (which pad their rendered contents to a column width). Called
 /// recursively for the contents of each align block (so nested alignment and
 /// inner atoms both work).
+#[allow(clippy::too_many_arguments)]
 fn render_fragment(
     fragment: &str,
     atoms: &[(&str, &str)],
+    contents_for_lines: &str,
     entry: &RefEntry,
     date_ctx: &DateAtomContext,
     color_enabled: bool,
     need_color_reset: &std::cell::Cell<bool>,
     quote: Option<QuoteStyle>,
+) -> CliResult<String> {
+    render_fragment_inner(
+        fragment,
+        atoms,
+        contents_for_lines,
+        entry,
+        date_ctx,
+        color_enabled,
+        need_color_reset,
+        quote,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fragment_inner(
+    fragment: &str,
+    atoms: &[(&str, &str)],
+    contents_for_lines: &str,
+    entry: &RefEntry,
+    date_ctx: &DateAtomContext,
+    color_enabled: bool,
+    need_color_reset: &std::cell::Cell<bool>,
+    quote: Option<QuoteStyle>,
+    validate_only: bool,
 ) -> CliResult<String> {
     let mut out = String::with_capacity(fragment.len());
     let mut rest = fragment;
@@ -1710,14 +1824,16 @@ fn render_fragment(
             // This matches Git, where under `--shell`/`--perl`/`--python`/`--tcl`
             // only the topmost align block is quoted as a single string literal —
             // nested align blocks and block literals do not quote separately.
-            let inner = render_fragment(
+            let inner = render_fragment_inner(
                 &body[..end_start],
                 atoms,
+                contents_for_lines,
                 entry,
                 date_ctx,
                 color_enabled,
                 need_color_reset,
                 None,
+                validate_only,
             )?;
             let padded = pad_aligned(&inner, width, position);
             push_field(&mut out, &padded, quote);
@@ -1750,29 +1866,59 @@ fn render_fragment(
             };
             // The condition renders raw (it is tested, not emitted); the chosen
             // branch renders at the active quote level like any other output.
-            let cond_value = render_fragment(
+            let cond_value = render_fragment_inner(
                 condition,
                 atoms,
+                contents_for_lines,
                 entry,
                 date_ctx,
                 color_enabled,
                 need_color_reset,
                 None,
+                validate_only,
             )?;
-            let chosen = if eval_if_condition(cond_spec, &cond_value)? {
-                then_branch
+            let cond_result = eval_if_condition(cond_spec, &cond_value)?;
+            if validate_only {
+                let _ = render_fragment_inner(
+                    then_branch,
+                    atoms,
+                    contents_for_lines,
+                    entry,
+                    date_ctx,
+                    color_enabled,
+                    need_color_reset,
+                    quote,
+                    true,
+                )?;
+                let _ = render_fragment_inner(
+                    else_branch,
+                    atoms,
+                    contents_for_lines,
+                    entry,
+                    date_ctx,
+                    color_enabled,
+                    need_color_reset,
+                    quote,
+                    true,
+                )?;
             } else {
-                else_branch
-            };
-            out.push_str(&render_fragment(
-                chosen,
-                atoms,
-                entry,
-                date_ctx,
-                color_enabled,
-                need_color_reset,
-                quote,
-            )?);
+                let chosen = if cond_result {
+                    then_branch
+                } else {
+                    else_branch
+                };
+                out.push_str(&render_fragment_inner(
+                    chosen,
+                    atoms,
+                    contents_for_lines,
+                    entry,
+                    date_ctx,
+                    color_enabled,
+                    need_color_reset,
+                    quote,
+                    false,
+                )?);
+            }
             rest = &body[after_end..];
             continue;
         }
@@ -1809,11 +1955,7 @@ fn render_fragment(
             );
         } else if let Some(raw) = token.strip_prefix("contents:lines=") {
             let nlines = parse_contents_lines_arg(raw)?;
-            let contents = atoms
-                .iter()
-                .find_map(|(name, value)| (*name == "contents").then_some(*value))
-                .unwrap_or("");
-            let value = format_contents_lines(contents, nlines);
+            let value = format_contents_lines(contents_for_lines, nlines);
             push_field(&mut out, &value, quote);
         } else if let Some(value) = date_atom_value(token, date_ctx) {
             push_field(&mut out, &value, quote);
@@ -1823,6 +1965,9 @@ fn render_fragment(
             // string. A commit with no reachable tag has an empty cached value,
             // matching Git's empty `%(describe)` output.
             let key = token.strip_prefix("describe:").unwrap_or("");
+            if validate_only {
+                let _ = parse_describe_options(key)?;
+            }
             let value = entry.describe.get(key).map(String::as_str).unwrap_or("");
             push_field(&mut out, value, quote);
         } else if let Some(spec) = token.strip_prefix("color:") {
@@ -2079,7 +2224,9 @@ fn validate_contents_lines_atoms(format: &str) -> CliResult<()> {
 /// matching Git's `%(contents:lines=N)` (`append_lines` in `ref-filter.c`):
 /// - `nlines` is cast to `i32` (Git's `unsigned int` -> `int` boundary), so
 ///   `0` and values `>= 2^31` (such as `u32::MAX`) emit `""`.
-/// - Leading and trailing `\n` characters are stripped from the message.
+/// - Leading `\n` characters are skipped and at most one final line-terminating
+///   `\n` is stripped so internal and trailing blank lines are preserved
+///   byte-for-byte with Git.
 /// - Up to `limit` lines are emitted, with continuation lines indented by four
 ///   spaces (`"    "`), and no trailing newline.
 fn format_contents_lines(contents: &str, nlines: u32) -> String {
@@ -2087,7 +2234,8 @@ fn format_contents_lines(contents: &str, nlines: u32) -> String {
     if limit <= 0 {
         return String::new();
     }
-    let body = contents.trim_start_matches('\n').trim_end_matches('\n');
+    let trimmed = contents.trim_start_matches('\n');
+    let body = trimmed.strip_suffix('\n').unwrap_or(trimmed);
     if body.is_empty() {
         return String::new();
     }
@@ -2113,6 +2261,9 @@ struct CommitFields {
     /// Full message (`%(contents)`): gpgsig-stripped for commits, the raw
     /// message for annotated tags.
     contents: String,
+    /// Unsigned message (`%(contents:lines=N)`): gpgsig-stripped for commits,
+    /// armored-signature-stripped for annotated tags (matching Git).
+    contents_unsigned: String,
     /// Message body (`%(body)`): everything after the first blank line.
     body: String,
     author_name: String,
@@ -2170,6 +2321,7 @@ fn commit_fields_for(entry: &RefEntry) -> CommitFields {
                 CommitFields {
                     subject: first_subject_line(&contents),
                     body: message_body(&contents),
+                    contents_unsigned: contents.clone(),
                     contents,
                     author_name: c.author.name.clone(),
                     author_email: format!("<{}>", c.author.email),
@@ -2193,17 +2345,21 @@ fn commit_fields_for(entry: &RefEntry) -> CommitFields {
         // Annotated tags have a message (subject) and a tagger, but no
         // author/committer.
         "tag" => match load_object::<GitTag>(&hash) {
-            Ok(t) => CommitFields {
-                subject: first_subject_line(&t.message),
-                body: message_body(&t.message),
-                contents: t.message.clone(),
-                tagger_name: t.tagger.name.clone(),
-                tagger_email: format!("<{}>", t.tagger.email),
-                tagger_date: format_timestamp_with(t.tagger.timestamp as i64, ""),
-                tagger_ts: Some(t.tagger.timestamp as i64),
-                creator_ts: Some(t.tagger.timestamp as i64),
-                ..CommitFields::default()
-            },
+            Ok(t) => {
+                let unsigned = crate::internal::tag::tag_message_without_signature(&t.message);
+                CommitFields {
+                    subject: first_subject_line(unsigned),
+                    body: message_body(unsigned),
+                    contents: t.message.clone(),
+                    contents_unsigned: unsigned.to_string(),
+                    tagger_name: t.tagger.name.clone(),
+                    tagger_email: format!("<{}>", t.tagger.email),
+                    tagger_date: format_timestamp_with(t.tagger.timestamp as i64, ""),
+                    tagger_ts: Some(t.tagger.timestamp as i64),
+                    creator_ts: Some(t.tagger.timestamp as i64),
+                    ..CommitFields::default()
+                }
+            }
             Err(_) => CommitFields::default(),
         },
         _ => CommitFields::default(),
@@ -2474,12 +2630,15 @@ fn refname_strip_atom(token: &str, refname: &str) -> Option<String> {
 /// `N < 0` keeps the last `|N|` (lstrip) or first `|N|` (rstrip).
 fn strip_ref_components(refname: &str, from_left: bool, n: i64) -> String {
     let comps: Vec<&str> = refname.split('/').collect();
-    let len = comps.len() as i64;
+    let len = comps.len();
+    let count = usize::try_from(n.unsigned_abs())
+        .unwrap_or(usize::MAX)
+        .min(len);
     let kept: &[&str] = match (from_left, n >= 0) {
-        (true, true) => comps.get(n.min(len) as usize..).unwrap_or(&[]),
-        (true, false) => &comps[(len - (-n).min(len)) as usize..],
-        (false, true) => &comps[..(len - n.min(len)) as usize],
-        (false, false) => comps.get(..(-n).min(len) as usize).unwrap_or(&comps),
+        (true, true) => &comps[count..],
+        (true, false) => &comps[len - count..],
+        (false, true) => &comps[..len - count],
+        (false, false) => &comps[..count],
     };
     kept.join("/")
 }
@@ -2612,6 +2771,17 @@ mod contents_lines_tests {
         assert_eq!(format_contents_lines(msg, u32::MAX), "");
         assert_eq!(format_contents_lines("", 1), "");
         assert_eq!(format_contents_lines("\n\n", 1), "");
+        // Internal and trailing blank lines preserved byte-for-byte with Git.
+        assert_eq!(
+            format_contents_lines("\n\nline1\n\n\nline4\n\n", 6),
+            "line1\n    \n    \n    line4\n    "
+        );
+        assert_eq!(format_contents_lines("line1\n\n\n", 6), "line1\n    \n    ");
+        // No trailing LF preserved.
+        assert_eq!(
+            format_contents_lines("no-lf-1\nno-lf-2", 3),
+            "no-lf-1\n    no-lf-2"
+        );
     }
 
     #[test]
@@ -2620,6 +2790,46 @@ mod contents_lines_tests {
         assert!(
             validate_contents_lines_atoms("%(if)%(then)ok%(else)%(contents:lines=-1)%(end)")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_ref_format_rejects_unknown_atoms() {
+        assert!(
+            super::validate_ref_format("%(refname:short) %(objecttype) %(*objecttype)").is_ok()
+        );
+        assert!(
+            super::validate_ref_format(
+                "%(if:equals=refs/tags/v1.0)%(refname)%(then)%(refname)%(end)"
+            )
+            .is_ok()
+        );
+        let err = super::validate_ref_format("%(trailers)").unwrap_err();
+        assert_eq!(err.exit_code(), 129);
+        assert_eq!(err.message(), "unsupported for-each-ref format atom");
+        let err2 = super::validate_ref_format("%(no_such_atom)").unwrap_err();
+        assert_eq!(err2.exit_code(), 129);
+        assert_eq!(err2.message(), "unsupported for-each-ref format atom");
+    }
+
+    #[test]
+    fn strip_ref_components_handles_i64_extremes() {
+        let r = "refs/heads/feature/topic";
+        assert_eq!(super::strip_ref_components(r, true, i64::MIN), r);
+        assert_eq!(super::strip_ref_components(r, false, i64::MIN), r);
+        assert_eq!(super::strip_ref_components(r, true, i64::MAX), "");
+        assert_eq!(super::strip_ref_components(r, false, i64::MAX), "");
+        assert_eq!(super::strip_ref_components(r, true, 0), r);
+        assert_eq!(super::strip_ref_components(r, false, 0), r);
+        assert_eq!(super::strip_ref_components(r, true, 2), "feature/topic");
+        assert_eq!(super::strip_ref_components(r, true, -2), "feature/topic");
+        assert_eq!(super::strip_ref_components(r, false, 2), "refs/heads");
+        assert_eq!(super::strip_ref_components(r, false, -2), "refs/heads");
+        assert!(
+            super::validate_ref_format(
+                "%(refname:lstrip=-9223372036854775808) %(refname:rstrip=-9223372036854775808) %(symref:lstrip=-9223372036854775808) %(symref:rstrip=-9223372036854775808)"
+            )
+            .is_ok()
         );
     }
 }

@@ -6465,3 +6465,62 @@ fn add_issue1041_unborn_head_zero_oid() {
     assert!(record.stage2.is_some());
     assert!(record.stage3.is_some());
 }
+
+/// IN-06 (M-SLATER L11): index chmod failure in a shared repository surfaces `LBR-IO-002` from `libra add`
+/// without publishing or mutating the live `.libra/index`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_index_chmod_failure_is_io_error() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l11");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+
+    // 1. Fresh repo with no live index yet: chmod failure must not publish `.libra/index`.
+    let out = super::run_libra_command_with_env(
+        &["add", "a.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "index-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on index chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("shared permissions"),
+        "expected index chmod path context, got: {}",
+        report.message
+    );
+    assert!(
+        !repo.join(".libra/index").exists(),
+        "live .libra/index must not be published when index chmod fails"
+    );
+
+    // 2. Existing live index: chmod failure on a subsequent `add` must leave the live index intact.
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a.txt");
+    let index_before = fs::read(repo.join(".libra/index")).unwrap();
+    fs::write(repo.join("b.txt"), "second\n").unwrap();
+    let out2 = super::run_libra_command_with_env(
+        &["add", "b.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "index-chmod")],
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(128),
+        "expected exit 128 on second index chmod failure, stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read(repo.join(".libra/index")).unwrap(),
+        index_before,
+        "existing .libra/index must remain unchanged when index chmod fails"
+    );
+}

@@ -1096,18 +1096,17 @@ fn issue_554_object_spec_rejections() {
         "AC7 --machine object mode",
     );
 
-    // AC8: compliant `:path` index spec gives explicit not-yet-implemented diagnostic.
+    // AC8: compliant object spec combination (without `-p`) gives explicit not-yet-implemented diagnostic.
     assert_rejected(
         &[
             "merge-file",
             "--object-id",
-            "-p",
             ":orig.txt",
             ":base.txt",
             ":other.txt",
         ],
         "LBR-UNSUPPORTED-001",
-        "AC8 compliant index spec not yet implemented",
+        "AC8 compliant index spec without -p not yet implemented",
     );
 }
 
@@ -1258,6 +1257,159 @@ fn issue_554_sha1_oid_clean() {
     let refs_after = run_libra_command(&["show-ref"], root).stdout;
     let head_after = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
     let worktree_after = snapshot_worktree_files(root);
+
+    assert_eq!(objects_before, objects_after, "AC5: object store unchanged");
+    assert_eq!(index_before, index_after, "AC6: index unchanged");
+    assert_eq!(refs_before, refs_after, "AC7: refs unchanged");
+    assert_eq!(head_before, head_after, "AC7: HEAD unchanged");
+    assert_eq!(worktree_before, worktree_after, "AC8: worktree unchanged");
+}
+
+#[test]
+fn issue_554_index_objects() {
+    // Set up two isolated SHA-1 repositories with identical staged path names
+    // (`orig.txt`, `ours.txt`, `theirs.txt`) but different contents (AC4).
+    let repo_a = tempfile::tempdir().expect("tempdir repo_a");
+    let root_a = repo_a.path();
+    assert_cli_success(&run_libra_command(&["init"], root_a), "init repo_a");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root_a),
+        "config user.name repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root_a),
+        "config user.email repo_a",
+    );
+
+    fs::write(root_a.join("orig.txt"), b"line1\nline2\nline3\n").expect("write orig.txt");
+    fs::write(root_a.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write ours.txt");
+    fs::write(root_a.join("theirs.txt"), b"line1\nline2\nline3-theirs\n")
+        .expect("write theirs.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], root_a),
+        "add repo_a files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial a", "--no-verify"], root_a),
+        "commit repo_a",
+    );
+    // Modify worktree copies without re-staging to prove `:path` reads index blobs, not disk.
+    fs::write(root_a.join("orig.txt"), b"WORKTREE-UNSTAGED-BASE\n").expect("dirty orig.txt");
+    fs::write(root_a.join("ours.txt"), b"WORKTREE-UNSTAGED-OURS\n").expect("dirty ours.txt");
+
+    let repo_b = tempfile::tempdir().expect("tempdir repo_b");
+    let root_b = repo_b.path();
+    assert_cli_success(&run_libra_command(&["init"], root_b), "init repo_b");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root_b),
+        "config user.name repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root_b),
+        "config user.email repo_b",
+    );
+
+    fs::write(root_b.join("orig.txt"), b"alpha\nbeta\ngamma\n").expect("write repo_b orig.txt");
+    fs::write(root_b.join("ours.txt"), b"alpha-b\nbeta\ngamma\n").expect("write repo_b ours.txt");
+    fs::write(root_b.join("theirs.txt"), b"alpha\nbeta\ngamma-b\n")
+        .expect("write repo_b theirs.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], root_b),
+        "add repo_b files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial b", "--no-verify"], root_b),
+        "commit repo_b",
+    );
+
+    // Capture all four read-only snapshots for repo_a before running merge-file --object-id.
+    let objects_before = snapshot_dir_files(&root_a.join(".libra/objects"));
+    let index_before = fs::read(root_a.join(".libra/index")).expect("read index before");
+    let refs_before = run_libra_command(&["show-ref"], root_a).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], root_a).stdout;
+    let worktree_before = snapshot_worktree_files(root_a);
+
+    // AC1 & AC2: `:orig.txt` fixture clean merge matches Git stdout and exits 0.
+    let clean_a = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        root_a,
+    );
+    assert_eq!(
+        clean_a.status.code(),
+        Some(0),
+        "AC2: clean index merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&clean_a.stderr)
+    );
+    assert_eq!(
+        clean_a.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC1: stdout must match Git clean :orig.txt fixture"
+    );
+
+    // AC4: second isolated repository with the same staged paths reads its own index.
+    let clean_b = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        root_b,
+    );
+    assert_eq!(
+        clean_b.status.code(),
+        Some(0),
+        "AC4: repo_b clean index merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&clean_b.stderr)
+    );
+    assert_eq!(
+        clean_b.stdout, b"alpha-b\nbeta\ngamma-b\n",
+        "AC4: repo_b must read from repo_b's own index"
+    );
+
+    // AC3: path missing from the index fails before merging with exit 128 and LBR-CLI-003.
+    let missing_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":missing.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        root_a,
+    );
+    assert_eq!(
+        missing_out.status.code(),
+        Some(128),
+        "AC3: missing index path must exit 128"
+    );
+    assert!(
+        missing_out.stdout.is_empty(),
+        "AC3: stdout must be empty on missing index path"
+    );
+    let (_, missing_report) = parse_cli_error_stderr(&missing_out.stderr);
+    assert_eq!(missing_report.error_code, "LBR-CLI-003");
+    assert!(
+        missing_report.message.contains("not in the index"),
+        "AC3: unexpected error message: {}",
+        missing_report.message
+    );
+
+    // AC5-AC8: all four snapshots of repo_a remain unchanged after `-p` index operations.
+    let objects_after = snapshot_dir_files(&root_a.join(".libra/objects"));
+    let index_after = fs::read(root_a.join(".libra/index")).expect("read index after");
+    let refs_after = run_libra_command(&["show-ref"], root_a).stdout;
+    let head_after = run_libra_command(&["rev-parse", "HEAD"], root_a).stdout;
+    let worktree_after = snapshot_worktree_files(root_a);
 
     assert_eq!(objects_before, objects_after, "AC5: object store unchanged");
     assert_eq!(index_before, index_after, "AC6: index unchanged");

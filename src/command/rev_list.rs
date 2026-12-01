@@ -46,6 +46,8 @@ use rev_list_filter::{
     rev_list_committer_filter, rev_list_message_filter, rev_list_time_window,
     sort_rev_list_commits,
 };
+#[cfg(test)]
+use rev_list_output::format_rev_list_object;
 use rev_list_output::{
     REV_LIST_EXAMPLES, RevListEntry, RevListObject, RevListOutput, emit_human_rev_list,
 };
@@ -259,6 +261,24 @@ pub struct RevListArgs {
     #[clap(long)]
     pub objects: bool,
 
+    /// Print object names (paths) after each object ID under `--objects`
+    /// (default; overrides `--no-object-names`, human output only).
+    #[clap(
+        long = "object-names",
+        overrides_with_all = ["object_names", "no_object_names"],
+        action = clap::ArgAction::SetTrue
+    )]
+    pub object_names: bool,
+
+    /// Omit object names (paths) after each object ID under `--objects`
+    /// (overrides `--object-names`, human output only; JSON output keeps paths).
+    #[clap(
+        long = "no-object-names",
+        overrides_with_all = ["object_names", "no_object_names"],
+        action = clap::ArgAction::SetTrue
+    )]
+    pub no_object_names: bool,
+
     /// How to handle `--objects` entries whose object is missing from the
     /// repository: `error` (default) fails, `allow-any` drops them, `print`
     /// drops them and appends `?<oid>` lines, and `allow-promisor` drops
@@ -413,6 +433,20 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Validate `--disk-usage=<format>` before any revision resolution or walk (RL-19 / ADR-RL-03).
+/// Accepts `human` (Git) and `raw` (retained for LG-23); rejects any other value
+/// with Git's U-type diagnostic (`LBR-CLI-002`, exit 129).
+pub(super) fn validate_disk_usage_format(format: &str) -> CliResult<()> {
+    match format {
+        "human" | "raw" => Ok(()),
+        other => Err(CliError::fatal(format!(
+            "invalid value for '--disk-usage=<format>': '{other}', the only allowed format is 'human'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(129)),
+    }
+}
+
 pub async fn execute(args: RevListArgs) -> Result<(), String> {
     execute_safe(args, &OutputConfig::default())
         .await
@@ -423,6 +457,10 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     // GC-RL-02 / RL-01: validate all count arguments before any commit walk or output.
     let counts = resolve_rev_list_counts(&args)?;
+    // GC-RL-02 / RL-19: validate `--disk-usage=<format>` before any revision resolution or walk.
+    if let Some(format) = args.disk_usage.as_deref() {
+        validate_disk_usage_format(format)?;
+    }
     if let Some(order) = args.no_walk.as_deref()
         && !matches!(order, "sorted" | "unsorted")
     {
@@ -454,10 +492,8 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
             "raw" => bytes.to_string(),
             "human" => human_bytes(bytes),
             other => {
-                return Err(CliError::command_usage(format!(
-                    "invalid --disk-usage format '{other}'; use 'human' or 'raw'"
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidArguments));
+                validate_disk_usage_format(other)?;
+                human_bytes(bytes)
             }
         };
         if output.is_json() {
@@ -732,6 +768,7 @@ async fn resolve_rev_list(
         count_fields,
         count_only: args.count,
         objects_edge: args.objects_edge || args.objects_edge_aggressive,
+        no_object_names: args.no_object_names,
         parents: args.parents,
         children: args.children,
         timestamp: args.timestamp,

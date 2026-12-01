@@ -716,6 +716,60 @@ impl LocalClient {
                     for tag in tags {
                         tag_references.extend(tag_refs(tag).await?);
                     }
+                    // I1048-11: include Repository-only `namespace_reference` rows
+                    // using their full `refs/namespaces/<ns>/...` names while
+                    // keeping default branches/tags/HEAD untouched without a
+                    // namespace prefix.
+                    let mut namespace_references = Vec::new();
+                    let storage_dir = if is_libra_storage_dir(&self.repo_path) {
+                        self.repo_path.clone()
+                    } else {
+                        self.repo_path.join(".libra")
+                    };
+                    match crate::storage::runtime::detect_repo_backend(&storage_dir)
+                        .map_err(|error| GitError::CustomError(error.to_string()))?
+                    {
+                        crate::storage::StorageBackendKind::Redb => {
+                            // `namespace_reference` is SQLite-only (I1048-05/I1048-11);
+                            // Redb repositories do not support `namespace_reference`
+                            // storage or discovery, and `cloud restore` fails closed
+                            // when attempting to restore namespaced refs into a Redb
+                            // repository (`src/command/cloud/restore.rs`).
+                        }
+                        crate::storage::StorageBackendKind::Sqlite => {
+                            let db_path = storage_dir.join(DATABASE);
+                            let db_conn = get_db_conn_instance_for_path(&db_path)
+                                .await
+                                .map_err(|error| GitError::CustomError(error.to_string()))?;
+                            let ns_rows =
+                                super::namespace::list_all_namespace_refs_with_conn(&db_conn)
+                                    .await
+                                    .map_err(|error| GitError::CustomError(error.to_string()))?;
+                            for entry in ns_rows {
+                                let full_ref = entry.full_refname();
+                                namespace_references.push(DiscRef {
+                                    _hash: entry.target_oid.clone(),
+                                    _ref: full_ref.clone(),
+                                });
+                                if entry.refname.starts_with("refs/tags/")
+                                    && let Ok(oid) = crate::internal::object_format::parse_repo_oid(
+                                        &entry.target_oid,
+                                    )
+                                    && let Ok(tag::TagObject::Tag(tag_object)) =
+                                        tag::load_object_trait(&oid).await
+                                {
+                                    namespace_references.push(DiscRef {
+                                        _hash: peel_tag_object_hash(
+                                            tag_object.object_hash,
+                                            &full_ref,
+                                        )
+                                        .await?,
+                                        _ref: format!("{full_ref}^{{}}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     // Advertise `symref=HEAD:<target>` and object-format for
                     // non-SHA-1 repos only (sha1 remains the protocol default
                     // and stays unadvertised).
@@ -735,6 +789,7 @@ impl LocalClient {
                             .chain(remote_branches)
                             .map(Into::into)
                             .chain(tag_references)
+                            .chain(namespace_references)
                             .chain(head_commit.map(|x| x.to_string()).map(|hash| DiscRef {
                                 _hash: hash,
                                 _ref: reflog::HEAD.to_string(),

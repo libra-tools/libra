@@ -298,7 +298,8 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 |----------|-----------|------|------|
 | 无效参数（错误分支名、错误格式） | `LBR-CLI-002` | 129 | 因参数而异 |
 | `init.defaultBranch` 为空或无效 | `LBR-CLI-002` | 129 | 修复 local/global 值或使用 `--initial-branch <name>` |
-| local/global 默认配置不可读 | `LBR-IO-001` | 128 | 修复错误中列出的数据库，或使用 `--initial-branch <name>`；`libra config --global` 无法修复仓库的本地数据库 |
+| local/global 默认配置不可读（含后建共享权限读取 `core.sharedRepository` 失败） | `LBR-IO-001` | 128 | 修复错误中列出的数据库，或使用 `--initial-branch <name>`；`libra config --global` 无法修复仓库的本地数据库 |
+| 共享仓库后建文件权限调整（对象、pack/idx、数据库创建/写事务、索引 `chmod`）失败 | `LBR-IO-002` | 128 | 检查对应路径权限或文件系统状态后重试 |
 | 仓库存储根为用户级 Libra home | `LBR-CLI-002` | 129 | 选择独立项目目录，例如 `libra init <project>` |
 | 在普通已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | 使用不同 `--object-format` 重新初始化已有仓库 | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |

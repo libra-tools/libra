@@ -3041,6 +3041,23 @@ where
         }
     }
 
+    // I1048-11: include Repository-only `namespace_reference` rows as GC roots
+    // so objects referenced by namespaced refs are never pruned.
+    let ns_refs = crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(db_conn)
+        .await
+        .map_err(|e| CliError::fatal(format!("failed to load namespace refs: {e}")))?;
+    for entry in ns_refs {
+        let hash = parse_object_hash(&entry.target_oid).ok_or_else(|| {
+            CliError::fatal(format!(
+                "namespace reference '{}' contains invalid object id '{}'",
+                entry.full_refname(),
+                entry.target_oid
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
+
     // Collect from reflogs
     let reflogs = reflog::Entity::find()
         .all(db_conn)

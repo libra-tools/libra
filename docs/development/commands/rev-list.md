@@ -99,3 +99,8 @@ flowchart TD
 - 计数类选项取值文法与诊断（ADR-RL-03）：`max_count`（`-n`/`--max-count`/`-<n>`）、`skip`、`min_parents`、`max_parents` 改为 `allow_hyphen_values` + `ArgAction::Append` 的原始字符串向量，在 `execute_safe` 遍历前经 `rev_list_filter::parse_rev_list_count`（`strtol_i` 规则：前导 C 空白、可选 `+`/`-`、全十进制数字、无尾随字符、`i32` 范围）逐次校验并取末者归一化（负上限不限、负 `--skip`/`--min-parents` 为 `0`，JSON 仍输出归一化数值），非法值报 U 型 `'<v>': not an integer`（`LBR-CLI-002`，退出 129）。
 - 新增 `src/command/rev_list_input.rs::option_value_span`（按 clap 子命令元数据识别分离取值与短选项簇如 `-in -1`）与 `src/cli.rs::rewrite_rev_list_count_args`（仅在 `rev-list` 的 `--` 之前把 `-<digit>...` 改写为 `--max-count=<tail>`，跳过分离选项值与短选项簇值）。
 - 回归：`command_test::command::rev_list_test::rl538::rl01_*`（111 门，含 14 组 U 型 98 拒绝门 + 13 成功门）、`--lib command::rev_list::tests::rl01_*`（4 单元门）、`--lib cli::tests::rl01_*`（3 单元门）。
+
+## 2026-12-01（RL-19 & RL-02 / issues/538）
+
+- RL-19（`--disk-usage=<非法值>` 诊断与前置校验，ADR-RL-03）：在 `src/command/rev_list.rs` 新增 `validate_disk_usage_format`，于 `execute_safe` 进入 `resolve_rev_list` 前校验 `--disk-usage=<format>`；保持 `human`/`raw` 现有行为（计量口径归 LG-23），非法值以 U 型 `invalid value for '--disk-usage=<format>': '<v>', the only allowed format is 'human'`（`LBR-CLI-002`，退出 129）失败。回归：`rl538::rl19_*`（9 门）、`--lib command::rev_list::tests::rl19_validate_disk_usage_value`（1 单元门）、`test_rev_list_disk_usage_matrix`。
+- RL-02（`--object-names`/`--no-object-names`，ADR-RL-04）：在 `RevListArgs` 新增双向 `overrides_with_all` 开关，末者生效；在 `src/command/rev_list_output.rs` 新增 `format_rev_list_object` 控制人读 `--objects` 行的 `<path>` 与分隔空格，`RevListOutput.no_object_names` 标 `#[serde(skip)]` 保持 JSON `objects[].path` 不变；作为纯输出开关不加入日期优先 walker 的 `disallowed` 列表。回归：`rl538::rl02_*`（7 门）、`--lib command::rev_list::tests::rl02_render_object_without_name`（1 单元门）。

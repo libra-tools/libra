@@ -14,6 +14,7 @@ libra update-index --remove <path>...
 libra update-index --cacheinfo <mode>,<object>,<path>...
 libra update-index --add --cacheinfo <mode> <object> <path>
 libra update-index --skip-worktree <path>...
+libra update-index --again [<pathspec>...]
 libra update-index --refresh
 libra update-index --index-info < <(printf '100644 <oid>\t<path>\n')
 libra update-index --chmod=+x <path>...
@@ -70,6 +71,20 @@ missing one is dropped.
   `--add`, presence on disk decides per path: an existing path is staged, a missing
   one is dropped — which is how upstream setup steps use `--add --remove` in one
   call. `--remove` on its own always drops the path, whether or not it still exists.
+- `--again [<pathspec>...]` runs `update-index` again to update entries that
+  differ from `HEAD` (stage-0 entries whose mode or object id differs from
+  `HEAD`, or all stage-0 entries on an unborn `HEAD`). Every token after
+  `--again` (including `--` and flag-shaped tokens) is consumed as a pathspec;
+  when no pathspec is given, it defaults to the current directory (or the whole
+  repository when run from the repository root). `--again=<value>` is refused
+  with exit 129 (`LBR-CLI-002`). Empty-string pathspecs fail with exit 128
+  (`LBR-CLI-003`). With `--remove`, missing working-tree files are removed from
+  the index while present files are re-staged; non-ENOENT/ENOTDIR `stat` errors
+  fail closed with `LBR-IO-001` (exit 128). `--chmod` is not applied by
+  `--again`. `HEAD` commits and trees are read strictly from the local object
+  store (only subtrees traversed by matching candidates are read); missing or
+  corrupt `HEAD` objects fail closed with `LBR-REPO-002` (exit 128) instead of
+  re-staging every entry.
 - `--skip-worktree <path>...` marks tracked paths with the skip-worktree bit
   (index v3 extended flags): `status`/`diff` then ignore the working-tree copy,
   and default `add`/`update-index` path updates skip it, so the path can stay
@@ -112,6 +127,7 @@ agent cleanup fail closed while repair remains pending. With
 | `--no-skip-worktree` | Clear the skip-worktree bit again; the index returns to v2 when no extended flags remain. | `libra update-index --no-skip-worktree s.txt` |
 | `--add --remove` | Both permissions at once: stage what exists, drop what is gone. | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | Register an entry from an object id using either the comma form or legacy 3-argument form (repeatable; `--cacheinfo=<value>` is refused with exit 129). | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
+| `--again [<pathspec>...]` | Re-stage stage-0 index entries to update entries that differ from `HEAD` (or all stage-0 entries when `HEAD` is unborn). Consumes all remaining tokens as pathspecs (defaults to current directory when omitted); `--again=<value>` exits 129; `--remove` drops only missing files; `--chmod` is ignored; `HEAD` reads stay local and fail closed with `LBR-REPO-002`. | `libra update-index --remove --again` |
 | `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; a modified or missing file prints `<path>: needs update` and exits 1. Unmerged entries print `<path>: needs merge`. Options `-q` (suppress output and the exit code), `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
 | `--really-refresh` | Same as `--refresh` (Libra has no assume-unchanged bit). Both clear a leftover assume-unchanged (`CE_VALID`) bit; see [Legacy assume-unchanged bits](#legacy-assume-unchanged-bits). | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | Flip the executable bit on the positional (and `--stdin`) paths that follow it until overridden. The working-tree file is untouched. | `libra update-index --chmod=+x a.sh` |
@@ -129,9 +145,9 @@ agent cleanup fail closed while repair remains pending. With
 | `0` | The index was updated and saved. |
 | `1` | `--refresh` found entries needing update/merge; the index (with refreshed stat fields) was saved. |
 | `9` / `LBR-WARN-001` | The local index was saved, but cloud index repair remains pending and `--exit-code-on-warning` was used. |
-| `128` | Not inside a repository, `--cacheinfo cannot add <token>` (invalid mode/oid/path), null object id in stages 0–3 (`Unable to write new index file: cache entry has null sha1: …`, `LBR-CLI-003`), untracked path without `--add`, malformed `--index-info` line, a missing working-tree file, or `--skip-worktree`/`--no-skip-worktree` on a path that is not in the index. |
+| `128` | Not inside a repository, `--cacheinfo cannot add <token>` (invalid mode/oid/path), null object id in stages 0–3 (`Unable to write new index file: cache entry has null sha1: …`, `LBR-CLI-003`), untracked path without `--add`, malformed `--index-info` line, a missing working-tree file, `--skip-worktree`/`--no-skip-worktree` on a path not in the index, empty/invalid/outside-repo `--again` pathspec (`LBR-CLI-002`/`LBR-CLI-003`), unreadable local `HEAD` commit/tree (`LBR-REPO-002`), or `stat` failure (`LBR-IO-001`). |
 | `128` / `LBR-IO-002` | Working-tree blob or durable cloud index-marker persistence failed; fix storage permissions and retry. |
-| `129` | CLI usage error: `--cacheinfo` with too few tokens, `--cacheinfo=<value>`, a legacy `--cacheinfo` `<object>`/`<path>` operand starting with `-`, or `--stdin`/`--index-info` not given as the last argument. |
+| `129` | CLI usage error: `--cacheinfo` with too few tokens, `--cacheinfo=<value>`, a legacy `--cacheinfo` `<object>`/`<path>` operand starting with `-`, `--again=<value>`, or `--stdin`/`--index-info` not given as the last argument. |
 
 ## Examples
 
@@ -149,6 +165,10 @@ libra write-tree   # fails with LBR-REPO-002
 # Stage and unstage working-tree files
 libra update-index --add src/new.rs
 libra update-index --remove src/old.rs
+
+# Re-stage entries that differ from HEAD (and drop deleted ones with --remove)
+libra update-index --again
+libra update-index --remove --again src/
 
 # Mark a path index-only: status/diff ignore its working-tree copy
 libra update-index --skip-worktree s.txt
@@ -188,9 +208,12 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 | Batch stdin records | `libra update-index --index-info` / `--stdin [-z]` | `git update-index --index-info` / `--stdin [-z]` |
 | Flip executable bit | `libra update-index --chmod=(+\|-)-x` | `git update-index --chmod=(+\|-)-x` |
 | Index entry without storing the object | `libra update-index --add --info-only f` | `git update-index --add --info-only f` |
+| Re-stage entries differing from HEAD | `libra update-index [--remove] --again [<pathspec>...]` | `git update-index [--remove] --again [<pathspec>...]` |
 
-Deferred (not exposed): `--assume-unchanged`/`--no-assume-unchanged`,
-`--unresolve`, `--again`, and other Git flags.
+Unsupported / not exposed:
+- `--assume-unchanged` / `--no-assume-unchanged`: not exposed (`DEFER-UX-01`; honoring Git's `CE_VALID` bit requires cross-command support across `status`/`diff`/`add`/`commit`/`grep`/`refresh` and a migration for legacy `CE_VALID` bits written by pre-#637 releases).
+- `--unresolve`: not exposed (`DEFER-UX-02`; Libra does not persist a Git resolve-undo index extension).
+- `-g` (short alias for `--again`): not exposed (`DEFER-UX-03`; use `--again`).
 
 Known differences from Git:
 - Re-staging via positional paths, `--stdin`, or `--info-only` clears the

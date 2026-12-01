@@ -6,8 +6,8 @@ Create, list, or delete tags.
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
-libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--column[=<mode>]] [<pattern>...]
-libra tag -v [<name>...]
+libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
+libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
 ```
 
@@ -48,6 +48,8 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | | `--no-sort` | | Clear all previously specified `--sort` keys and any configured `tag.sort` (a later `--sort` adds keys again) |
 | | `--column` | `[options]` | Lay out the tag list in columns. Comma/space-separated options: enablement `always`/`auto`/`never` (bare = `always`), fill order `column` (top-to-bottom, default) / `row` (left-to-right) / `plain` (single column), and column widths `dense` (per-column) / `nodense` (uniform, default). Byte-compatible with `git tag --column`. Cannot be combined with `-n`. |
 | | `--no-column` | | Do not lay out the tag list in columns (equivalent to `--column=never`), countermanding an earlier `--column` (last one wins). Tags list one-per-line by default, so on its own this is a no-op. |
+| | `--format` | `<format>` | Format tag listing or `-v` verification output using the shared [`for-each-ref`](for-each-ref.md) atom engine (`%(refname)`, `%(refname:short)`, `%(objecttype)`, `%(*objecttype)`, `%(if)`…`%(end)`, `%(color:...)`, etc.). Validated before enumerating or verifying tags (including when no tags match or `-v` has zero names); unsupported atoms (`%(trailers)`, `%(ahead-behind:…)`, `%(tag)`, etc.) fail with `error: unsupported for-each-ref format atom` (`LBR-CLI-002`, exit 129). Takes precedence over `-n`, composes with `--column`, uses global `--color`, replaces `Good signature for tag '<name>'` in `-v`, does not imply list mode (ignored when creating or deleting), and is ignored under `--json`. |
+| | `--omit-empty` | | Do not print a newline for formatted tags whose `--format` output expands to an empty string. |
 
 ### Flag examples
 
@@ -83,6 +85,10 @@ libra tag -l
 
 # List tags with annotation preview (2 lines)
 libra tag -l -n2
+
+# List tags with a custom format string (omitting empty lines)
+libra tag -l --format='%(refname:short) %(objecttype) %(*objecttype)'
+libra tag -l --omit-empty --format='%(if:equals=refs/tags/v1.0)%(refname)%(then)%(refname)%(end)'
 
 # List only tags pointing at HEAD's commit
 libra tag --points-at HEAD

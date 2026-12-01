@@ -1389,3 +1389,128 @@ fn commit_index_failures_share_one_sleep_budget() {
         .unwrap_or(0);
     assert_eq!(markers_after, 0, "all markers must replay cleanly");
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_metadata_roundtrip() {
+    use libra::{
+        command::cloud::managed_restore::{
+            export_cloud_metadata_projection, restore_cloud_metadata_projection,
+        },
+        internal::{
+            model::reference,
+            protocol::namespace::{
+                NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn,
+                get_namespace_ref_with_conn, parse_namespace,
+            },
+        },
+    };
+    use sea_orm::Database;
+
+    // Source repo with a regular commit plus namespaced branch, tag, and HEAD references.
+    let src_repo = create_committed_sqlite_repo_via_cli();
+    let head = run_libra_command(&["rev-parse", "HEAD"], src_repo.path());
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let src_db = src_repo.path().join(".libra").join("libra.db");
+    let src_conn = Database::connect(format!("sqlite://{}?mode=rw", src_db.display()))
+        .await
+        .expect("open source sqlite db");
+    let ns_simple = parse_namespace("namespace")
+        .expect("parse namespace")
+        .expect("non-empty");
+    let ns_nested = parse_namespace("foo/bar")
+        .expect("parse foo/bar")
+        .expect("non-empty");
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(
+            &src_conn,
+            &ns_simple,
+            "refs/heads/main",
+            None,
+            Some(&head_oid),
+        )
+        .await
+        .expect("insert simple namespace branch ref"),
+        NamespaceRefCasOutcome::Applied
+    );
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(
+            &src_conn,
+            &ns_nested,
+            "refs/tags/v1",
+            None,
+            Some(&head_oid),
+        )
+        .await
+        .expect("insert nested namespace tag ref"),
+        NamespaceRefCasOutcome::Applied
+    );
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(&src_conn, &ns_simple, "HEAD", None, Some(&head_oid))
+            .await
+            .expect("insert simple namespace HEAD ref"),
+        NamespaceRefCasOutcome::Applied
+    );
+
+    let projected = export_cloud_metadata_projection(&src_conn)
+        .await
+        .expect("export cloud metadata projection");
+    src_conn.close().await.expect("close source conn");
+
+    let projected_models: Vec<reference::Model> =
+        serde_json::from_slice(&projected).expect("deserialize projected reference models");
+    let find_kind = |name: &str| {
+        projected_models
+            .iter()
+            .find(|m| m.remote.is_none() && m.name.as_deref() == Some(name))
+            .map(|m| m.kind.clone())
+    };
+    assert_eq!(
+        find_kind("refs/namespaces/namespace/refs/heads/main"),
+        Some(reference::ConfigKind::Branch),
+        "namespaced branch ref must be classified as Branch"
+    );
+    assert_eq!(
+        find_kind("refs/namespaces/foo/refs/namespaces/bar/refs/tags/v1"),
+        Some(reference::ConfigKind::Tag),
+        "namespaced tag ref must be classified as Tag"
+    );
+    assert_eq!(
+        find_kind("refs/namespaces/namespace/HEAD"),
+        Some(reference::ConfigKind::Head),
+        "namespaced HEAD ref must be classified as Head"
+    );
+
+    // Restore into a brand-new empty repository and verify all three namespace refs roundtrip.
+    let dst_repo = tempdir().expect("dst repo");
+    init_sqlite_repo_via_cli(dst_repo.path());
+    let dst_db = dst_repo.path().join(".libra").join("libra.db");
+    let dst_conn = Database::connect(format!("sqlite://{}?mode=rw", dst_db.display()))
+        .await
+        .expect("open dst sqlite db");
+    restore_cloud_metadata_projection(&dst_conn, &projected)
+        .await
+        .expect("restore cloud metadata projection");
+
+    assert_eq!(
+        get_namespace_ref_with_conn(&dst_conn, &ns_simple, "refs/heads/main")
+            .await
+            .expect("read restored simple namespace ref"),
+        Some(head_oid.clone())
+    );
+    assert_eq!(
+        get_namespace_ref_with_conn(&dst_conn, &ns_nested, "refs/tags/v1")
+            .await
+            .expect("read restored nested namespace ref"),
+        Some(head_oid.clone())
+    );
+    assert_eq!(
+        get_namespace_ref_with_conn(&dst_conn, &ns_simple, "HEAD")
+            .await
+            .expect("read restored simple namespace HEAD ref"),
+        Some(head_oid.clone())
+    );
+    dst_conn.close().await.expect("close dst conn");
+}

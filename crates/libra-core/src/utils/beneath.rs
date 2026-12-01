@@ -233,6 +233,27 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Typed error payload carried inside `io::Error::other(...)` when a beneath
+/// open rejects a reparse point / symlink or an escaped path.
+#[derive(Debug)]
+struct BeneathReparseOrEscapeError(&'static str);
+
+impl std::fmt::Display for BeneathReparseOrEscapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for BeneathReparseOrEscapeError {}
+
+/// Return `true` only when `err` is an explicit reparse-point / symlink /
+/// escape rejection synthesized by `beneath` (never matching arbitrary
+/// `io::ErrorKind::Other` I/O failures).
+pub fn is_beneath_reparse_or_escape_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<BeneathReparseOrEscapeError>())
+}
+
 /// Open `rel` beneath `root` without following any symlink component.
 ///
 /// `rel` is worktree-relative. Empty / `.` returns a duplicate of `root`.
@@ -249,7 +270,9 @@ pub fn open_beneath(root: &fs::File, rel: &Path) -> io::Result<fs::File> {
     }
     reject_dotdot(rel)?;
     if test_force_beneath_escape(rel) {
-        return Err(io::Error::other("beneath open escaped the repository root"));
+        return Err(io::Error::other(BeneathReparseOrEscapeError(
+            "beneath open escaped the repository root",
+        )));
     }
     open_beneath_platform(root, rel)
 }
@@ -1975,7 +1998,9 @@ fn open_windows_nofollow(
         return Err(io::Error::last_os_error());
     }
     if !allow_reparse_leaf && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("beneath open hit a reparse point"));
+        return Err(io::Error::other(BeneathReparseOrEscapeError(
+            "beneath open hit a reparse point",
+        )));
     }
     if require_dir && info.dwFileAttributes & 0x10 == 0 {
         return Err(io::Error::new(
@@ -2406,7 +2431,9 @@ fn open_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<fs::File> {
             &final_path_name(file.as_raw_handle() as HANDLE)?,
             &root_path,
         ) {
-            return Err(io::Error::other("beneath open escaped the repository root"));
+            return Err(io::Error::other(BeneathReparseOrEscapeError(
+                "beneath open escaped the repository root",
+            )));
         }
         last = Some(file);
     }
@@ -2482,9 +2509,9 @@ fn assert_final_path_matches(file: &fs::File, expected: &Path) -> io::Result<()>
         &strip_nt_prefix_path(&opened),
         &strip_nt_prefix_path(expected),
     ) {
-        return Err(io::Error::other(
+        return Err(io::Error::other(BeneathReparseOrEscapeError(
             "beneath open resolved to a different path than requested",
-        ));
+        )));
     }
     Ok(())
 }

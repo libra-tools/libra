@@ -971,31 +971,31 @@
 ### Task BR-36: 修复复制时的 D/F ref 冲突检查与错误点名（#689）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 UTC：Wave-L `L1` 在 `src/command/branch.rs::copy_branch_impl` 中于 `-c` 与 `-C` 写入前均以 `exclude = None` 调用 `Branch::find_df_conflict_result`，冲突时返回 `BranchError::RefNamespaceConflict`（退出 128、`LBR-CONFLICT-002`，stderr 点名 `'refs/heads/<conflicting>' exists`）；在 `tests/command/branch_test.rs` 新增 `ref_namespace_df_conflict_copy` 覆盖 AC1–AC8 并同步三份仓内 `branch` 文档。验证：SQLite & Redb 双后端 `ref_namespace_df_conflict_copy` PASS、`libra-core internal::branch::tests::*` PASS，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 自 `BR-34` 拆出（G-09）。本卡只交付复制轴：`-c` 与 `-C` 在目标名构成 D/F 冲突时各自退出非零，并且 stderr 点名被碰撞的 ref。检查和错误文本在本卡一起交付，并独立 `patch + 1`。
 **Out of scope:** 创建冲突（`BR-10`）；重命名冲突与 `m m/m`（`BR-34`）；reflog 与 `branch.*` 配置复制（`BR-11`）；同名原地复制（`BR-12`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| 复制路径尚未检查 D/F 前缀冲突 | `src/command/branch.rs:2274-2280`、`src/command/branch.rs:2344-2350` |
+| 复制路径在 `-c` / `-C` 写入前调用 `Branch::find_df_conflict_result(&new_name, None, None)` | `src/command/branch.rs` (`copy_branch_impl`) |
 **Acceptance criteria:**
-- [ ] 存在分支 `o/p` 时 `libra branch -c src o` 退出 128。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`。
-- [ ] 存在分支 `o` 时 `libra branch -c src o/p` 退出 128。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
-- [ ] 存在分支 `o/p` 时 `libra branch -C src o` 退出 128。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`。
-- [ ] 存在分支 `o` 时 `libra branch -C src o/p` 退出 128。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 存在分支 `o/p` 时 `libra branch -c src o` 退出 128。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`。
+- [x] 存在分支 `o` 时 `libra branch -c src o/p` 退出 128。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
+- [x] 存在分支 `o/p` 时 `libra branch -C src o` 退出 128。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`。
+- [x] 存在分支 `o` 时 `libra branch -C src o/p` 退出 128。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md` 与网站页交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；仓库 A 建 `src`、`o/p`；仓库 B 建 `src`、`o`（pinned Git 对四条命令均实测 exit 128 + 对应片段）。
 - AC1、AC2、AC5、AC6 → `command::branch_test::ref_namespace_df_conflict_copy`：仓库 A 分别运行 `-c` 与 `-C`；退出码类 AC 判据 exit = 128，点名类 AC 判据 stderr 含该片段。
 - AC3、AC4、AC7、AC8 → 同一用例：仓库 B 分别运行 `-c` 与 `-C`；判据同上。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_copy)'`（卡特有用例，new；覆盖 AC1–AC8）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_copy)'`（SQLite & Redb 双后端 PASS；覆盖 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（PASS；共享回归组，不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改共享 helper `src/internal/branch.rs`
 **Dependencies:** BR-34, DEP-BR-08, DEP-BR-11, DEP-BR-12, DEP-BR-14
 **Deliverables:** N/A

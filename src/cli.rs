@@ -517,7 +517,10 @@ async fn expand_git_aliases(
         let Some(name) = argv.get(1).and_then(|arg| arg.to_str()) else {
             break;
         };
-        if name.starts_with('-') || builtins.contains(name) {
+        if name.starts_with('-')
+            || builtins.contains(name)
+            || lookup_declined_top_level_command(name).is_some()
+        {
             break;
         }
         let key = format!("alias.{name}");
@@ -545,6 +548,7 @@ async fn expand_git_aliases(
     if let Some(name) = argv.get(1).and_then(|arg| arg.to_str())
         && !name.starts_with('-')
         && !builtins.contains(name)
+        && lookup_declined_top_level_command(name).is_none()
         && read_cascaded_config_value_strict(
             LocalIdentityTarget::CurrentRepo,
             &format!("alias.{name}"),
@@ -4581,6 +4585,33 @@ fn is_top_level_unknown_command(argv: &[std::ffi::OsString], err: &clap::Error) 
     None
 }
 
+/// A top-level Git command intentionally declined outside the `Commands` enum
+/// (ADR-SC-01 / D10). Exact top-level matches become `LBR-UNSUPPORTED-001`
+/// (default exit 128, `LIBRA_FINE_EXIT_CODES=1` exit 8) without registering a
+/// `Commands` variant or emitting misleading similar-subcommand suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclinedTopLevelCommand {
+    pub command: &'static str,
+    pub message: &'static str,
+    pub hints: &'static [&'static str],
+    pub docs_anchor: &'static str,
+}
+
+/// Centralized exact-match table for intentionally declined top-level commands
+/// (ADR-SC-01).
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[DeclinedTopLevelCommand {
+    command: "sparse-checkout",
+    message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
+    hints: &[],
+    docs_anchor: "D10",
+}];
+
+fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
+    DECLINED_TOP_LEVEL_COMMANDS
+        .iter()
+        .find(|entry| entry.command == name)
+}
+
 /// A declined interactive flag (HF-14 / ADR-HF-14). Unknown clap arguments in
 /// this table become `LBR-UNSUPPORTED-001` instead of a misleading usage error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4812,6 +4843,14 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         return cli_error;
     }
     if let Some(cmd) = is_top_level_unknown_command(argv, err) {
+        if let Some(entry) = lookup_declined_top_level_command(&cmd) {
+            let mut cli_error = CliError::failure(entry.message)
+                .with_stable_code(utils::error::StableErrorCode::Unsupported);
+            for hint in entry.hints {
+                cli_error = cli_error.with_hint(*hint);
+            }
+            return cli_error;
+        }
         let mut hints = top_level_unknown_command_hints(err);
         if cmd == "code" {
             hints.push(

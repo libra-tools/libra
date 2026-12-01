@@ -8526,3 +8526,56 @@ fn reset_stat_merge_size_exact() {
     let (_repo, actual, expected) = run_reset_stat_merge_fixture();
     assert_eq!(actual.size, expected.size);
 }
+
+// ---------------------------------------------------------------------------
+// I660-25 (issues/660.md): `reset --mixed` exact Git index stat encoding
+// ---------------------------------------------------------------------------
+
+fn run_reset_stat_mixed_fixture() -> (tempfile::TempDir, ParsedDebugStat, ParsedDebugStat) {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Replace unchanged `file2` with an identical copy at a new inode so the
+    // pre-reset index stat is stale and `reset --mixed` must actively refresh it.
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", &one], root),
+        "reset --mixed <one>",
+    );
+    let actual = parse_ls_files_debug_stat(root, "file2");
+    let expected = expected_git_index_stat(&root.join("file2"));
+    (repo, actual, expected)
+}
+
+#[test]
+fn reset_stat_mixed_ctime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
+    assert_eq!(actual.ctime, expected.ctime);
+}
+
+#[test]
+fn reset_stat_mixed_mtime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
+    assert_eq!(actual.mtime, expected.mtime);
+}
+
+#[test]
+fn reset_stat_mixed_dev_exact() {
+    let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
+    assert_eq!(actual.dev, expected.dev);
+}
+
+#[test]
+fn reset_stat_mixed_ino_exact() {
+    let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
+    assert_eq!(actual.ino, expected.ino);
+}
+
+#[test]
+fn reset_stat_mixed_size_exact() {
+    let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
+    assert_eq!(actual.size, expected.size);
+}

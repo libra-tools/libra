@@ -682,7 +682,7 @@ PY
 ### Task CSR-27a: 支持 `checkout -p` 的 `-U<n>`/`--unified` 与 `--inter-hunk-context`（#702 部分 3/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted
 **Description:** 解决 Issue #702 中 hunk 形状轴（G-09：自 `CSR-27` 拆出；`REL-CSR-04` 子卡 3/4）：在 `CheckoutArgs` 注册 `-U<n>`/`--unified=<n>` 与 `--inter-hunk-context=<n>`，把上下文行数与 hunk 间合并阈值传入 `checkout -p` 的 hunk 生成；hunk 合并复用 `plan-20261117-diff.md#DIFF-09` 在 `src/command/diff.rs` 落地的同一实现（GC-02，经 `DEP-CSR-12`），不另写第二套；两选项未带 `-p` 时按 Git 拒绝。
 **Out of scope:** `--[no-]auto-advance` 与 D15 解禁（`CSR-27`）；`--overlay`（`CSR-03`）。
 **Current evidence:**
@@ -691,15 +691,15 @@ PY
 | `checkout -p` 所用的 hunk 生成固定 3 行上下文（`reset -p` 同型调用），`compute_unified_hunks` 不接受 inter-hunk 参数 | `src/command/reset.rs:535`、`src/command/diff.rs:4654-4659` |
 | Git：`--unified`/`--inter-hunk-context` 未带 `--patch` 时 die | `git@6de20f6092:builtin/checkout.c:1922-1926` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -p -U2 -- a.txt` 显示 2 个 hunk，各带 2 行上下文。
-- [ ] **AC2** `libra checkout -p -U2 --inter-hunk-context=5 -- a.txt` 把两处修改合并为 1 个 hunk。
-- [ ] **AC3** `libra checkout -p -U2 --inter-hunk-context=4 -- a.txt` 仍显示 2 个 hunk。
-- [ ] **AC4** `libra checkout -p -U0 -- a.txt` 显示 2 个不带上下文行的 hunk。
-- [ ] **AC5** `libra checkout -p -U2 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
-- [ ] **AC6** `libra checkout -U2 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC7** `libra checkout --inter-hunk-context=5 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC8** `libra checkout -p -U0 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -p -U2 -- a.txt` 显示 2 个 hunk，各带 2 行上下文。
+- [x] **AC2** `libra checkout -p -U2 --inter-hunk-context=5 -- a.txt` 把两处修改合并为 1 个 hunk。
+- [x] **AC3** `libra checkout -p -U2 --inter-hunk-context=4 -- a.txt` 仍显示 2 个 hunk。
+- [x] **AC4** `libra checkout -p -U0 -- a.txt` 显示 2 个不带上下文行的 hunk。
+- [x] **AC5** `libra checkout -p -U2 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
+- [x] **AC6** `libra checkout -U2 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC7** `libra checkout --inter-hunk-context=5 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC8** `libra checkout -p -U0 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
+- [ ] ER-06/ER-06a 同卡强制门：仓库文档（EN/zh-CN/dev）已更新；`COMPATIBILITY.md` 与网站页交由协调者收口同步。
 **AC → 断言映射:**（夹具 F27a：已提交 `a.txt` = `1\n`…`30\n`（30 行），工作区第 5 行改为 `X5`、第 15 行改为 `X15`（两处修改之间 9 行未改动；`-U2` 下两 hunk 之间余 5 行未改动）；「hunk 头序列」= 按出现顺序提取 stdout 中所有匹配正则 `@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@` 的子串（不要求位于行首：管道 stdin 下提示行不换行，下一个 hunk 头会紧接在提示之后，`git@6de20f6092:add-patch.c:1678-1687,1745-1761`、`prompt.c:79-82`）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：stdin `n\nn\n`；exit 0；hunk 头序列逐字等于 Git 期望（`@@ -3,5 +3,5 @@`、`@@ -13,5 +13,5 @@`）。
 - AC2 → V1：stdin `n\n`；exit 0；hunk 头序列逐字等于 Git 期望（单个 `@@ -3,15 +3,15 @@`）；对照：AC3 的 Git 期望为 2 个 hunk。
@@ -711,12 +711,12 @@ PY
 - AC8 → V2：stdin `y\nn\n`；exit 0；`a.txt` 字节等于 Git 期望（第 5 行为 `5`、第 15 行为 `X15`；覆盖零上下文 hunk 的应用）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_hunk_context)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_selected_hunk_preserves_other)'`（卡特有 `(new)`；覆盖 AC5、AC8；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_context_requires_patch)'`（卡特有 `(new)`；覆盖 AC6–AC7；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_hunk_context)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_selected_hunk_preserves_other)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_context_requires_patch)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（SQLite 全绿）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（SQLite 全绿）
+- [x] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（SQLite & Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-27, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09, DEP-CSR-12
 **Deliverables:** N/A

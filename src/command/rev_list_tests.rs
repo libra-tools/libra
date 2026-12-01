@@ -8,9 +8,10 @@ use git_internal::{
 };
 
 use super::{
-    ParentCountFilter, RevListArgs, commit_matches_message, commit_matches_parent_count,
-    parent_count_filter, parse_rev_list_count, resolve_rev_list_counts, rev_list_message_filter,
-    sort_rev_list_commits,
+    ParentCountFilter, RevListArgs, RevListObject, commit_matches_message,
+    commit_matches_parent_count, format_rev_list_object, parent_count_filter, parse_rev_list_count,
+    resolve_rev_list_counts, rev_list_message_filter, sort_rev_list_commits,
+    validate_disk_usage_format,
 };
 
 fn test_signature(timestamp: usize) -> Signature {
@@ -307,4 +308,25 @@ fn rl01_parse_count_trailing() {
 #[test]
 fn rl01_parse_count_overflow() {
     assert!(parse_rev_list_count("2147483648").is_err());
+}
+
+#[test]
+fn rl19_validate_disk_usage_value() {
+    let err = validate_disk_usage_format("typo").unwrap_err();
+    assert_eq!(
+        err.message(),
+        "invalid value for '--disk-usage=<format>': 'typo', the only allowed format is 'human'"
+    );
+}
+
+#[test]
+fn rl02_render_object_without_name() {
+    let obj = RevListObject {
+        oid: "94cb0eb5dd7d7427095bdce335effc1f13582448".to_string(),
+        path: String::new(),
+    };
+    assert_eq!(
+        format_rev_list_object(&obj, false),
+        "94cb0eb5dd7d7427095bdce335effc1f13582448"
+    );
 }

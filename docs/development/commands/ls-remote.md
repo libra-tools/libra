@@ -325,4 +325,6 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 
 ext:: runs the command as an argument vector and does not use a shell
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录；完整 TC-2198 还依赖 I1048-05、I1048-06、I1048-08。
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录。`I1048-14`/`I1048-11` 新增 `src/internal/protocol/namespace.rs` 统一实现 `--namespace` / `GIT_NAMESPACE` 规范化（`a//b` -> `a/b` -> `refs/namespaces/a/refs/namespaces/b/`，拒绝 `///`/`.`/`foo.lock`/`a/../b`）与 `namespace_reference` 枚举及单引用原子 CAS；`LocalClient::discovery_reference` 在 SQLite Libra 仓库上按完整 `refs/namespaces/...` 前缀列出命名空间引用并保持默认分支无前缀，同时纳入 `maintenance` GC 根、`fsck` 缺失目标检查与 `cloud` metadata 投影/恢复。完整 TC-2198 还依赖 I1048-06、I1048-08。

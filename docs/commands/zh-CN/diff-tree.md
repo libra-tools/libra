@@ -31,7 +31,7 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 | `-r` | 递归子树；默认非递归。 | `libra diff-tree -r a b` |
 | `-t` | 递归时同时输出 tree 条目（隐含 `-r`）。 | `libra diff-tree -r -t a b` |
 | `--root` | 把初始提交显示为对空 tree 的全量创建 diff。 | `libra diff-tree -r --root <root>` |
-| `--no-commit-id` | 单提交形式下抑制提交 id 行。 | `libra diff-tree --no-commit-id HEAD` |
+| `--no-commit-id` | 单提交形式下抑制提交 id 头部（raw、`-p`、`--output` 均适用）；配合 `-s` 输出为空并退出 0，配合 `--quiet` 输出为空且有差异退出 1；双树形式接受且输出不变；`--json`/`--machine` 保持共享 `"diff"` 信封。 | `libra diff-tree <commit> --no-commit-id` |
 | `--format=<fmt>`, `--pretty=<fmt>` | 单提交形式下渲染提交头；支持 `oneline`、含 `%` 的裸模板与 `format:` 字面量；未知裸预设以 `LBR-CLI-002` 拒绝。 | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | 输出补丁而非 raw 记录。 | `libra diff-tree -p a b` |
 | `--stat` | 输出 diffstat（隐含递归）；与 `-p` 组合时在单次 diff 后依次输出 diffstat、一个空行与补丁。 | `libra diff-tree --no-commit-id --stat -p HEAD` |
@@ -63,6 +63,9 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 ```bash
 # 比较某提交与其父提交
 libra diff-tree HEAD~1 HEAD
+
+# 单提交 diff 且不输出提交 id 头部
+libra diff-tree HEAD --no-commit-id
 
 # 限定到目录
 libra diff-tree main feature -- src/

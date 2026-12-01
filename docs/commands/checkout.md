@@ -71,6 +71,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | `-p` | `--patch` | | Interactively select hunks to check out (`checkout -p`). Without `<tree-ish>`, restores selected hunks from the index to the worktree only; with `<tree-ish>` (including `HEAD` or another commit), updates both index and worktree. Mutually exclusive with `-b`, `-B`, and `--orphan` (`LBR-CLI-002`). |
 | | `--auto-advance` | | Automatically advance to the next hunk/file after each decision in patch mode (the default). Overrides `--no-auto-advance` (last wins). Accepted without `-p` (Git parity). |
 | | `--no-auto-advance` | | Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<` file navigation. Overrides `--auto-advance` (last wins). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
+| `-U` | `--unified` | `<n>` | Generate patch-mode hunks with `<n>` lines of context (default 3; supports `-U0`). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
+| | `--inter-hunk-context` | `<n>` | Show context between patch-mode hunks up to `<n>` unchanged lines, fusing close hunks into one (reusing `libra diff`'s hunk assembly). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | | `[<tree-ish>] [--] <pathspec>...` | positional | Restore paths with shared pathspec magic. Without `<tree-ish>`, restores the worktree from the index. With `<tree-ish>`, restores both index and worktree from that source. The `--` separator is optional; `--` forces path meaning when the token also names a branch. |
 
 ### Flag examples

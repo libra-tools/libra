@@ -1439,7 +1439,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`
 
 **Description:** 默认 signature 输出 `libra <version>`（包含产品前缀），并在 `resolve_format_config` 中支持 `format.signature`（空字符串视为禁用，CLI `--signature`/`--signature-file`/`--no-signature` 覆盖配置）。 签名块尾随空行与 `--stdout` 邮件分隔由自本卡拆出、先于本卡执行的 `FPG-54` 承接；`format.signatureFile` 与空 `--signature` 由自本卡拆出的 `FPG-55` 承接。签名文件内容按 Git 原样使用（不剥离末尾换行，现行 `trim_end_matches('\n')` 须移除）。
 
@@ -1455,14 +1455,14 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：默认签名页脚为 `-- ` 加同一待测二进制 `libra --version` 的输出（#885 第 1 项）。
-- [ ] AC2：无配置时 `--signature="my sig"` 页脚为该值（#885 第 2 项）。
-- [ ] AC3：`format.signature=Custom Sig` 时页脚为该值。
-- [ ] AC4：`format.signature=""` 时不输出签名。
-- [ ] AC5：`format.signature=Cfg` 下 `--signature=Cli` 页脚为 `Cli`。
-- [ ] AC6：`format.signature=Cfg` 下 `--signature-file=<文件>`（文件内容为 `\nfile sig\n\n`，首行与末行为空行）页脚为文件原样内容。
-- [ ] AC7：`format.signature=Cfg` 下 `--no-signature` 不输出签名。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：默认签名页脚为 `-- ` 加同一待测二进制 `libra --version` 的输出（#885 第 1 项；匹配 `libra --version` 首行 / `libra -V` 的 `libra <version>`）。
+- [x] AC2：无配置时 `--signature="my sig"` 页脚为该值（#885 第 2 项）。
+- [x] AC3：`format.signature=Custom Sig` 时页脚为该值。
+- [x] AC4：`format.signature=""` 时不输出签名。
+- [x] AC5：`format.signature=Cfg` 下 `--signature=Cli` 页脚为 `Cli`。
+- [x] AC6：`format.signature=Cfg` 下 `--signature-file=<文件>`（文件内容为 `\nfile sig\n\n`，首行与末行为空行）页脚为文件原样内容。
+- [x] AC7：`format.signature=Cfg` 下 `--no-signature` 不输出签名。
+- [ ] ER-06/ER-06a 同卡强制门：仓库文档（EN/zh-CN/dev）已更新；`COMPATIBILITY.md` 与网站页交由协调者收口同步。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -1479,7 +1479,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_signature_config_and_prefix)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::format_signature_config_and_prefix`；证明 AC1–AC7）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_signature_config_and_prefix)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC；共享回归组 `format_patch_test` / `compat_format_patch_mail_roundtrip` / `compat_format_patch_flag_surface` 全绿）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

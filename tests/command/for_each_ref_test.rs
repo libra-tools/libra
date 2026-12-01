@@ -3515,3 +3515,205 @@ fn issue_553_contents_lines_invalid() {
         );
     }
 }
+
+#[test]
+fn issue_553_contents_lines_whitespace() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    // AC1: With matching refs, trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let out_with_refs = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(contents:lines=1 )",
+            "refs/heads/multi",
+        ],
+        p,
+    );
+    let stderr_with = String::from_utf8_lossy(&out_with_refs.stderr);
+    assert_eq!(
+        out_with_refs.status.code(),
+        Some(128),
+        "with refs, trailing whitespace must exit 128, stderr={stderr_with}"
+    );
+    assert!(
+        out_with_refs.stdout.is_empty(),
+        "with refs, trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_with_refs.stdout)
+    );
+    assert!(
+        stderr_with.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "with refs, unexpected first stderr line: {stderr_with}"
+    );
+    assert!(
+        stderr_with.contains("Error-Code: LBR-CLI-002"),
+        "with refs, expected LBR-CLI-002: {stderr_with}"
+    );
+
+    // AC2: With zero matching refs, trailing whitespace `lines=1 ` is still rejected before output (exit 128).
+    let out_zero_refs = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(contents:lines=1 )",
+            "refs/heads/does-not-exist",
+        ],
+        p,
+    );
+    let stderr_zero = String::from_utf8_lossy(&out_zero_refs.stderr);
+    assert_eq!(
+        out_zero_refs.status.code(),
+        Some(128),
+        "zero refs, trailing whitespace must exit 128, stderr={stderr_zero}"
+    );
+    assert!(
+        out_zero_refs.stdout.is_empty(),
+        "zero refs, trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_zero_refs.stdout)
+    );
+    assert!(
+        stderr_zero.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "zero refs, unexpected first stderr line: {stderr_zero}"
+    );
+    assert!(
+        stderr_zero.contains("Error-Code: LBR-CLI-002"),
+        "zero refs, expected LBR-CLI-002: {stderr_zero}"
+    );
+}
+
+#[test]
+fn issue_553_contents_edges() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    // Retrieve tree OID from HEAD so we can craft exact raw commit & tag objects
+    // with hash-object (bypassing commit message cleanup).
+    let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], p);
+    assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    let make_raw_commit = |branch: &str, msg: &str| -> String {
+        let raw = format!(
+            "tree {tree}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n{msg}"
+        );
+        let ho = run_libra_command_with_stdin(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            p,
+            &raw,
+        );
+        assert_cli_success(&ho, &format!("hash-object commit for {branch}"));
+        let oid = String::from_utf8_lossy(&ho.stdout).trim().to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, &oid], p),
+            &format!("create branch {branch}"),
+        );
+        oid
+    };
+
+    // 1. Message with leading, consecutive internal, and trailing blank lines.
+    make_raw_commit("blanks", "\n\nline1\n\n\nline4\n\n");
+    // 2. Message with NO trailing LF.
+    let nolf_oid = make_raw_commit("nolf", "no-lf-1\nno-lf-2");
+
+    // 3. Annotated tag containing an armored PGP signature block.
+    let raw_signed_tag = format!(
+        "object {nolf_oid}\ntype commit\ntag sigtag\ntagger Test <test@example.com> 1700000000 +0000\n\nsig-subj\n\nsig-body\n-----BEGIN PGP SIGNATURE-----\niQEzBAABCAAdFiEEtest\n-----END PGP SIGNATURE-----\n"
+    );
+    let tag_ho = run_libra_command_with_stdin(
+        &["hash-object", "-t", "tag", "-w", "--stdin"],
+        p,
+        &raw_signed_tag,
+    );
+    assert_cli_success(&tag_ho, "hash-object signed tag");
+    let sig_tag_oid = String::from_utf8_lossy(&tag_ho.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "sigtag", &sig_tag_oid], p),
+        "create ref refs/tags/sigtag",
+    );
+
+    let run_fmt = |extra: &[&str], fmt: &str, pattern: &str| -> String {
+        let mut argv = vec!["for-each-ref"];
+        argv.extend_from_slice(extra);
+        let fmt_arg = format!("--format={fmt}");
+        argv.push(&fmt_arg);
+        argv.push(pattern);
+        let out = run_libra_command(&argv, p);
+        assert_cli_success(&out, &format!("for-each-ref {extra:?} {fmt} {pattern}"));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // AC1: Different N values (`lines=1` and `lines=2`) in the same format each slice independently.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]",
+            "refs/heads/multi"
+        ),
+        "1:[line1]|2:[line1\n    line2]\n"
+    );
+
+    // AC2: Blank lines inside & trailing the message match Git byte-for-byte.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]|6:[%(contents:lines=6)]",
+            "refs/heads/blanks"
+        ),
+        "1:[line1]|2:[line1\n    ]|3:[line1\n    \n    ]|6:[line1\n    \n    \n    line4\n    ]\n"
+    );
+
+    // AC3: Message without trailing LF matches Git byte-for-byte.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]",
+            "refs/heads/nolf"
+        ),
+        "1:[no-lf-1]|2:[no-lf-1\n    no-lf-2]|3:[no-lf-1\n    no-lf-2]\n"
+    );
+
+    // AC4: Signed annotated tag strips signature block for `%(contents:lines=N)` while keeping raw `%(contents)`.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]|10:[%(contents:lines=10)]",
+            "refs/tags/sigtag"
+        ),
+        "1:[sig-subj]|2:[sig-subj\n    ]|3:[sig-subj\n    \n    sig-body]|10:[sig-subj\n    \n    sig-body]\n"
+    );
+
+    // AC5: Existing quoting modes (`--shell`) quote `%(contents:lines=N)` identically to Git.
+    assert_eq!(
+        run_fmt(&["--shell"], "x=%(contents:lines=3)", "refs/heads/multi"),
+        "x='line1\n    line2\n    '\n"
+    );
+
+    // AC6: Valid nested format (`%(if)...%(then)%(align:...)%(contents:lines=N)%(end)%(end)`) matches Git.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "%(if)%(contents:lines=1)%(then)%(align:10)%(contents:lines=1)%(end)%(end)",
+            "refs/heads/multi"
+        ),
+        "line1     \n"
+    );
+}
+
+#[test]
+fn f553_lstrip_rstrip_i64_min_no_panic() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    let out = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=-9223372036854775808)|%(refname:rstrip=-9223372036854775808)|%(refname:lstrip=9223372036854775807)|%(refname:rstrip=9223372036854775807)",
+            "refs/heads/dir/a",
+        ],
+        p,
+    );
+    assert_cli_success(&out, "for-each-ref lstrip/rstrip i64 extremes");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refs/heads/dir/a|refs/heads/dir/a||\n"
+    );
+}

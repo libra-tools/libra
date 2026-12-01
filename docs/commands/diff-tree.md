@@ -47,7 +47,7 @@ recursion).
 | `-r` | Recurse into subtrees; the default is non-recursive. | `libra diff-tree -r a b` |
 | `-t` | Include tree entries while recursing (implies `-r`). | `libra diff-tree -r -t a b` |
 | `--root` | Show an initial commit as a creation diff against the empty tree. | `libra diff-tree -r --root <root>` |
-| `--no-commit-id` | Suppress the commit id line in the single-commit form. | `libra diff-tree --no-commit-id HEAD` |
+| `--no-commit-id` | Suppress the commit id header in the single-commit form (raw, `-p`, `--output`). With `-s` outputs nothing and exits 0; with `--quiet` outputs nothing and exits 1 on differences; accepted in two-tree form without changing output; `--json`/`--machine` keep the shared `"diff"` envelope. | `libra diff-tree <commit> --no-commit-id` |
 | `--format=<fmt>`, `--pretty=<fmt>` | Render a commit header in the single-commit form. `oneline`, bare `%` templates, and `format:` literals are supported; unknown bare presets fail with `LBR-CLI-002`. | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | Emit a patch instead of raw records. | `libra diff-tree -p a b` |
 | `--stat` | Generate a diffstat (implies recursion). Combined with `-p`, emits diffstat, a blank line, and then the patch from a single diff pass. | `libra diff-tree --no-commit-id --stat -p HEAD` |
@@ -79,6 +79,9 @@ Intentionally unsupported (DEFER-DTR-01, owner: coordinator; revisit when full m
 ```bash
 # Raw records between a commit and its parent
 libra diff-tree HEAD~1 HEAD
+
+# Single-commit raw diff without the commit id header
+libra diff-tree HEAD --no-commit-id
 
 # Patch form
 libra diff-tree -p HEAD~1 HEAD

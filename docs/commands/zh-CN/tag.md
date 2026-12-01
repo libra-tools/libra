@@ -6,8 +6,8 @@
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
-libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--column[=<mode>]] [<pattern>...]
-libra tag -v [<name>...]
+libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
+libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
 ```
 
@@ -45,6 +45,8 @@ libra tag -d [<name>...]
 | | `--no-merged` | `<commit>` | 只列出不可从 `<commit>` 到达的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
 | | `--sort` | `<key>` | 按键排序列表（`refname`、`-refname`、`creatordate`、`-creatordate`、`objecttype`、`-objecttype`、`version:refname`、`-version:refname`、`v:refname`、`-v:refname`、`version:tag`、`-version:tag`、`v:tag`、`-v:tag`——`creatordate` 以对象哈希序近似；附注标签的 `objecttype` 为 `tag`，轻量标签为其目标对象类型如 `commit`；`version:refname`/`v:refname` 与 `version:tag`/`v:tag` 使用 Git `versioncmp` 状态机比较标签名或附注标签的 `tag` 头——轻量标签为空串，不支持 `versionsort.suffix`/`versionsort.prereleaseSuffix` 配置）。可重复给出：最后一个键为主键，前面的键按序破平，全部相等时按 `refname` 升序兜底（不受 `-` 影响；`-i` 作用于字符串键与兜底，不作用于版本键）。配置的 `tag.sort`（严格 local → global → system 级联；重复配置值取胜出 scope 最后一个）排在命令行 `--sort` 键之前，除非被 `--no-sort` 清空；无效配置值以 `LBR-CLI-002`（`error: bad config value '<v>' for 'tag.sort'`）、不可读配置库以 `LBR-IO-001` 在任何列表输出前 fail-closed（schema 更新的全局库跳过并发一次警告，见 `LBR-CONFIG-001`）。有意差异：配置 `tag.sort` 只在列表模式读取与校验，不影响创建或删除 |
 | | `--no-sort` | | 清空此前命令行给出的全部 `--sort` 键与已配置的 `tag.sort`（其后再给 `--sort` 会重新追加） |
+| | `--format` | `<format>` | 复用 [`for-each-ref`](for-each-ref.md) 格式引擎渲染列表或 `-v` 验证输出（支持 `%(refname)`、`%(refname:short)`、`%(objecttype)`、`%(*objecttype)`、`%(if)`…`%(end)`、`%(color:...)` 等 atom；尚未支持 `%(trailers)`、`%(ahead-behind:…)`、`%(tag)` 等 atom，会以 `error: unsupported for-each-ref format atom`、`LBR-CLI-002`、退出码 129 拒绝）。在枚举或验证标签前校验格式（无匹配或 `-v` 无名字时同样报错）；优先于 `-n`，可与 `--column` 组合，颜色由全局 `--color` 控制；验证模式中替代 `Good signature for tag '<name>'`；不改变模式（创建与删除时忽略），`--json` 忽略 `--format`。 |
+| | `--omit-empty` | | 跳过经 `--format` 渲染为空字符串的标签行（不输出空行）。 |
 | `-s` | `--sign` | | 用 vault PGP 密钥为附注标签签名（需要 `-m`；不与 Git GPG 互操作）。 |
 | | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效）。标签默认不签名，故单独使用时为 no-op。 |
 | `-v` | `--verify` | `[<name>...]` | 验证零个或多个具名附注标签的 vault PGP 签名（零个名字时成功且无输出；按命令行顺序逐个验证，良好签名输出 `Good signature for tag '<name>'`，失败按 `error:` 行报告并在任一失败时退出 1）。 |

@@ -21,20 +21,29 @@ use std::{
 };
 
 use clap::Parser;
-use git_internal::internal::{
-    index::{Index, IndexEntry},
-    object::blob::Blob,
+use git_internal::{
+    hash::ObjectHash,
+    internal::{
+        index::{Index, IndexEntry},
+        object::{
+            blob::Blob,
+            tree::{Tree, TreeItemMode},
+        },
+    },
 };
 use serde::Serialize;
 
 use crate::{
     command::{refresh, symlink_target_blob_bytes},
+    internal::head::Head,
     utils::{
+        client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
         lfs,
-        object_ext::BlobExt,
+        object_ext::{BlobExt, load_commit_with_storage, load_tree_with_storage},
         output::{OutputConfig, emit_json_data},
         path,
+        pathspec::{PathspecError, PathspecSet},
         text::decode_c_quoted,
         util,
     },
@@ -52,6 +61,7 @@ EXAMPLES:
                                                  Register an entry directly from an object id
     libra update-index --add --cacheinfo 100644 <oid> dir/f.txt
                                                  Legacy 3-argument --cacheinfo form
+    libra update-index --again                  Re-stage entries that differ from HEAD
     libra update-index --refresh                Re-stat the index; exit 1 when a file needs update
     libra update-index --chmod=+x run.sh        Flip the executable bit in the index
     printf '100644,<oid>,f.txt' | libra update-index --index-info
@@ -173,6 +183,17 @@ pub struct UpdateIndexArgs {
     /// newline-terminated.
     #[clap(short = 'z', long = "null")]
     pub nul_terminated: bool,
+
+    /// Re-stage stage-0 entries that differ from HEAD (or all stage-0 entries
+    /// on an unborn HEAD). Consumes all remaining tokens as pathspecs
+    /// (defaulting to the current directory when omitted).
+    #[clap(
+        long = "again",
+        value_name = "PATHSPEC",
+        num_args = 0..,
+        allow_hyphen_values = true
+    )]
+    pub again: Option<Vec<String>>,
 
     /// Paths to (re)stage from the working tree, or to remove with `--remove`.
     #[clap(value_name = "PATH")]
@@ -298,6 +319,12 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
                 updated += added;
                 removed += dropped;
             }
+            Op::Again { pathspecs, ctx } => {
+                let (added, dropped) =
+                    apply_again(&mut index, &pathspecs, ctx, &workdir, file_mode, output).await?;
+                updated += added;
+                removed += dropped;
+            }
         }
     }
 
@@ -362,10 +389,23 @@ struct CacheinfoOp {
 #[derive(Debug, PartialEq, Eq)]
 enum Op {
     Cacheinfo(CacheinfoOp),
-    Path { path: String, ctx: PathContext },
-    Refresh { switches: RefreshSwitches },
-    IndexInfo { nul: bool },
-    Stdin { nul: bool },
+    Path {
+        path: String,
+        ctx: PathContext,
+    },
+    Refresh {
+        switches: RefreshSwitches,
+    },
+    IndexInfo {
+        nul: bool,
+    },
+    Stdin {
+        nul: bool,
+    },
+    Again {
+        pathspecs: Vec<String>,
+        ctx: PathContext,
+    },
 }
 
 /// Reconstruct the ordered update-index operations from the raw argv.
@@ -522,6 +562,14 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
                 must_be_last(tokens, index, "--stdin", &usage_128)?;
                 ops.push(Op::Stdin { nul });
             }
+            "--again" => {
+                let pathspecs = tokens[index + 1..].to_vec();
+                ops.push(Op::Again { pathspecs, ctx });
+                break;
+            }
+            _ if token.starts_with("--again=") => {
+                return Err(CliError::command_usage("option `again' takes no value"));
+            }
             _ => ops.push(Op::Path {
                 path: token.clone(),
                 ctx,
@@ -653,7 +701,27 @@ fn process_one_path(
         // `join` with an absolute argument replaces the base, which matches
         // what `resolve_within_worktree` does below, so the two agree on
         // which file is being talked about.
-        let present = workdir.join(path_str).symlink_metadata().is_ok();
+        // ADR-UX-06: only NotFound / NotADirectory means "missing from the
+        // working tree"; other lstat failures (permission denied, I/O, etc.)
+        // fail closed instead of dropping the index entry.
+        let present = match workdir.join(path_str).symlink_metadata() {
+            Ok(_) => true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(error) => {
+                return Err(
+                    CliError::fatal(format!("cannot stat '{path_str}': {error}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                );
+            }
+        };
         if !ctx.add || !present {
             if index.remove(path_str, 0).is_some() {
                 removed += 1;
@@ -895,6 +963,61 @@ fn resolve_within_worktree(path_str: &str, workdir: &Path) -> Result<PathBuf, St
     Ok(absolute)
 }
 
+#[cfg(debug_assertions)]
+fn update_index_test_flag_enabled(var: &str) -> bool {
+    std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && std::env::var(var).ok().as_deref() == Some("1")
+}
+
+#[cfg(not(debug_assertions))]
+fn update_index_test_flag_enabled(_var: &str) -> bool {
+    false
+}
+
+fn persist_staged_blob(path_str: &str, blob: &Blob) -> CliResult<()> {
+    if update_index_test_flag_enabled("LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST") {
+        return Err(CliError::fatal(format!(
+            "failed to store object for '{path_str}': LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST failpoint"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+
+    let evict_probe = update_index_test_flag_enabled("LIBRA_TEST_UPDATE_INDEX_EVICT_BLOB");
+    if evict_probe {
+        let hex = blob.id.to_string();
+        if hex.len() > 2 {
+            let loose = path::objects().join(&hex[..2]).join(&hex[2..]);
+            let _ = fs::remove_file(&loose);
+        }
+    }
+
+    blob.try_save().map_err(|error| {
+        CliError::fatal(format!("failed to store object for '{path_str}': {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    if evict_probe {
+        let present = util::objects_storage()
+            .ok()
+            .and_then(|storage| storage.exist_checked(&blob.id).ok())
+            .unwrap_or(false);
+        if present {
+            eprintln!("update-index test: persisted {}", blob.id);
+        } else {
+            return Err(CliError::fatal(format!(
+                "failed to store object for '{path_str}': LIBRA_TEST_UPDATE_INDEX_EVICT_BLOB found {} missing after save",
+                blob.id
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    Ok(())
+}
+
 /// Stage a single working-tree path into an [`IndexEntry`], panic-free.
 ///
 /// Directories and other non-regular, non-symlink entries are rejected with
@@ -925,11 +1048,7 @@ fn stage_working_tree_path(
             .map_err(|error| fatal(format!("cannot stage symlink '{path_str}': {error}")))?;
         let blob = Blob::from_content_bytes(symlink_target_blob_bytes(&target));
         if !info_only {
-            blob.try_save().map_err(|error| {
-                CliError::fatal(format!("failed to store object for '{path_str}': {error}"))
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-            })?;
+            persist_staged_blob(path_str, &blob)?;
         }
         let mut entry = IndexEntry::new_from_blob(path_str.to_string(), blob.id, 0);
         entry.mode = 0o120000;
@@ -965,11 +1084,7 @@ fn stage_working_tree_path(
         } else {
             Blob::from_file(absolute)
         };
-        blob.try_save().map_err(|error| {
-            CliError::fatal(format!("failed to store object for '{path_str}': {error}"))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+        persist_staged_blob(path_str, &blob)?;
         crate::command::verified_index_entry(
             Path::new(path_str),
             blob.id,
@@ -983,6 +1098,268 @@ fn stage_working_tree_path(
         })?
     };
     Ok(entry)
+}
+
+const HEAD_OBJECT_HINT: &str =
+    "the HEAD objects must be in the local object store; run 'libra fsck' to inspect it";
+
+fn map_again_pathspec_error(err: PathspecError) -> CliError {
+    match &err {
+        PathspecError::UnsupportedMagic { .. } | PathspecError::InvalidPattern { .. } => {
+            CliError::fatal(err.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("use supported magic: top, exclude, icase, literal, glob")
+        }
+        PathspecError::OutsideRepository { .. } => CliError::fatal(err.to_string())
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_hint("all pathspecs must stay within the repository working tree"),
+    }
+}
+
+fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> u32 {
+    match mode {
+        TreeItemMode::Blob => 0o100644,
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Tree => 0o040000,
+        TreeItemMode::Commit => 0o160000,
+        TreeItemMode::Link => 0o120000,
+    }
+}
+
+/// O(depth) cursor over `HEAD`'s tree graph for `update-index --again`.
+/// Retains only the root tree and the active directory ancestor chain along the
+/// last queried path, evicting sibling subtrees immediately as traversal moves
+/// across directories in index order.
+struct HeadTreeCursor {
+    root_tree: Tree,
+    stack: Vec<(String, Tree)>,
+}
+
+impl HeadTreeCursor {
+    fn new(root_tree: Tree) -> Self {
+        Self {
+            root_tree,
+            stack: Vec::new(),
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        storage: &ClientStorage,
+        commit_id: &ObjectHash,
+        path_str: &str,
+    ) -> CliResult<Option<(u32, ObjectHash)>> {
+        self.lookup_with(path_str, |tree_id| {
+            load_tree_with_storage(storage, tree_id).map_err(|error| {
+                tracing::debug!(
+                    commit = %commit_id,
+                    tree = %tree_id,
+                    error = %error,
+                    "failed to read HEAD subtree for update-index --again"
+                );
+                CliError::fatal(format!(
+                    "unable to read the tree of HEAD commit {commit_id}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(HEAD_OBJECT_HINT)
+            })
+        })
+    }
+
+    fn lookup_with<F>(
+        &mut self,
+        path_str: &str,
+        mut load_tree: F,
+    ) -> CliResult<Option<(u32, ObjectHash)>>
+    where
+        F: FnMut(&ObjectHash) -> CliResult<Tree>,
+    {
+        let components: Vec<&str> = path_str.split('/').collect();
+        let Some((&leaf, dirs)) = components.split_last() else {
+            return Ok(None);
+        };
+
+        let shared = self
+            .stack
+            .iter()
+            .zip(dirs.iter())
+            .take_while(|((name, _), dir)| name == *dir)
+            .count();
+        self.stack.truncate(shared);
+
+        for &dir in &dirs[shared..] {
+            let parent = self
+                .stack
+                .last()
+                .map(|(_, tree)| tree)
+                .unwrap_or(&self.root_tree);
+            let Some(item) = parent.tree_items.iter().find(|it| it.name == dir) else {
+                return Ok(None);
+            };
+            if item.mode != TreeItemMode::Tree {
+                return Ok(None);
+            }
+            let subtree = load_tree(&item.id)?;
+            self.stack.push((dir.to_string(), subtree));
+        }
+
+        let parent = self
+            .stack
+            .last()
+            .map(|(_, tree)| tree)
+            .unwrap_or(&self.root_tree);
+        let Some(item) = parent.tree_items.iter().find(|it| it.name == leaf) else {
+            return Ok(None);
+        };
+        if item.mode == TreeItemMode::Tree {
+            return Ok(None);
+        }
+        Ok(Some((tree_item_mode_to_index_mode(item.mode), item.id)))
+    }
+}
+
+/// Apply `update-index --again` per ADR-UX-06: select stage-0 index entries
+/// matching the optional pathspecs (defaulting to the current directory when
+/// invoked from a subdirectory) that differ from `HEAD` (mode or oid; or all
+/// stage-0 entries when `HEAD` is unborn), then process each candidate through
+/// [`process_one_path`] with `chmod = None` and `add = true`.
+async fn apply_again(
+    index: &mut Index,
+    pathspecs: &[String],
+    ctx: PathContext,
+    workdir: &Path,
+    file_mode: bool,
+    output: &OutputConfig,
+) -> CliResult<(usize, usize)> {
+    if pathspecs.iter().any(|spec| spec.is_empty()) {
+        return Err(CliError::fatal(
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    let current_dir = util::cur_dir();
+    let pathspec_set = if pathspecs.is_empty() {
+        let same_as_root = match (fs::canonicalize(&current_dir), fs::canonicalize(workdir)) {
+            (Ok(cur), Ok(root)) => cur == root,
+            _ => current_dir == workdir,
+        };
+        if same_as_root {
+            None
+        } else {
+            Some(
+                PathspecSet::from_workdir(&[".".to_string()], &current_dir, workdir)
+                    .map_err(map_again_pathspec_error)?,
+            )
+        }
+    } else {
+        Some(
+            PathspecSet::from_workdir(pathspecs, &current_dir, workdir)
+                .map_err(map_again_pathspec_error)?,
+        )
+    };
+
+    if update_index_test_flag_enabled("LIBRA_TEST_UPDATE_INDEX_FAIL_HEAD_RESOLVE") {
+        return Err(CliError::fatal(
+            "failed to resolve HEAD: LIBRA_TEST_UPDATE_INDEX_FAIL_HEAD_RESOLVE failpoint",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+
+    let head_commit = Head::current_commit_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to resolve HEAD: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+
+    let mut head_lookup = if let Some(commit_id) = head_commit {
+        let local_storage = ClientStorage::try_init_local(path::objects()).map_err(|error| {
+            tracing::debug!(
+                commit = %commit_id,
+                error = %error,
+                "failed to open local object store for update-index --again"
+            );
+            CliError::fatal(format!("unable to read HEAD commit {commit_id}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(HEAD_OBJECT_HINT)
+        })?;
+        let commit = load_commit_with_storage(&local_storage, &commit_id).map_err(|error| {
+            tracing::debug!(
+                commit = %commit_id,
+                error = %error,
+                "failed to read HEAD commit for update-index --again"
+            );
+            CliError::fatal(format!("unable to read HEAD commit {commit_id}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(HEAD_OBJECT_HINT)
+        })?;
+        let root_tree =
+            load_tree_with_storage(&local_storage, &commit.tree_id).map_err(|error| {
+                tracing::debug!(
+                    commit = %commit_id,
+                    tree = %commit.tree_id,
+                    error = %error,
+                    "failed to read HEAD root tree for update-index --again"
+                );
+                CliError::fatal(format!(
+                    "unable to read the tree of HEAD commit {commit_id}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(HEAD_OBJECT_HINT)
+            })?;
+        Some((local_storage, HeadTreeCursor::new(root_tree), commit_id))
+    } else {
+        None
+    };
+
+    // Freeze the candidate list in index order before modifying the index.
+    let mut candidates = Vec::new();
+    let stage0_entries: Vec<(String, u32, ObjectHash)> = index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry.mode, entry.hash))
+        .collect();
+
+    for (name, mode, hash) in stage0_entries {
+        if let Some(ref ps) = pathspec_set
+            && !ps.matches_path(Path::new(&name))
+        {
+            continue;
+        }
+        let differs = match head_lookup.as_mut() {
+            None => true,
+            Some((storage, cursor, commit_id)) => {
+                let head_entry = cursor.lookup(storage, commit_id, &name)?;
+                head_entry != Some((mode, hash))
+            }
+        };
+        if differs {
+            candidates.push(name);
+        }
+    }
+
+    let mut again_ctx = ctx;
+    again_ctx.chmod = None;
+    again_ctx.add = true;
+
+    let mut updated = 0usize;
+    let mut removed = 0usize;
+    for candidate in candidates {
+        let (added, dropped) =
+            process_one_path(index, &candidate, &again_ctx, workdir, file_mode, output)?;
+        updated += added;
+        removed += dropped;
+    }
+
+    Ok((updated, removed))
 }
 
 /// Every path a `--refresh` pass must consider, in index order: the stage-0
@@ -1601,6 +1978,236 @@ mod tests {
         ])
         .expect("legacy cacheinfo followed by --add parses");
         assert!(args.add);
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #540 UX-04: 10 unit gates (`ux04_unit_*`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ux04_unit_clap_again_takes_rest() {
+        let args = UpdateIndexArgs::try_parse_from(["update-index", "--again", "--verbose", "x"])
+            .expect("--again takes remaining tokens");
+        assert_eq!(args.again, Some(vec!["--verbose".into(), "x".into()]));
+    }
+
+    #[test]
+    fn ux04_unit_clap_again_leaves_verbose() {
+        let args = UpdateIndexArgs::try_parse_from(["update-index", "--again", "--verbose", "x"])
+            .expect("--again parses");
+        assert!(!args.verbose);
+    }
+
+    #[test]
+    fn ux04_unit_again_equals_refused() {
+        let tokens: Vec<String> = vec!["--again=file2".into()];
+        let err =
+            super::ordered_operations_from(&tokens).expect_err("--again=value must be refused");
+        assert_eq!(err.exit_code(), 129);
+    }
+
+    #[test]
+    fn ux04_unit_walker_again_ends_walk() {
+        let tokens: Vec<String> = vec![
+            "--add".into(),
+            "a".into(),
+            "--again".into(),
+            "--remove".into(),
+            "--".into(),
+            "b".into(),
+        ];
+        let ops = super::ordered_operations_from(&tokens).expect("walker parses");
+        let add_ctx = super::PathContext {
+            add: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ops,
+            vec![
+                super::Op::Path {
+                    path: "a".into(),
+                    ctx: add_ctx,
+                },
+                super::Op::Again {
+                    pathspecs: vec!["--remove".into(), "--".into(), "b".into()],
+                    ctx: add_ctx,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ux04_unit_output_stops_at_again() {
+        let argv: Vec<String> = ["libra", "update-index", "--again", "--machine"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg = crate::utils::output::OutputConfig::resolve_from_argv(&argv);
+        assert_eq!(cfg.json_format, None);
+    }
+
+    #[test]
+    fn ux04_unit_output_global_before_again() {
+        let argv: Vec<String> = ["libra", "--machine", "update-index", "--again", "x"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg = crate::utils::output::OutputConfig::resolve_from_argv(&argv);
+        assert_eq!(
+            cfg.json_format,
+            Some(crate::utils::output::JsonFormat::Ndjson)
+        );
+    }
+
+    #[test]
+    fn ux04_unit_output_skips_cacheinfo_operand() {
+        let oid = "a".repeat(40);
+        let argv: Vec<String> = vec![
+            "libra".into(),
+            "update-index".into(),
+            "--cacheinfo".into(),
+            "--again".into(),
+            oid,
+            "f".into(),
+            "--machine".into(),
+        ];
+        let cfg = crate::utils::output::OutputConfig::resolve_from_argv(&argv);
+        assert_eq!(
+            cfg.json_format,
+            Some(crate::utils::output::JsonFormat::Ndjson)
+        );
+    }
+
+    #[test]
+    fn ux04_unit_output_bare_color_keeps_next() {
+        let argv: Vec<String> = ["libra", "--color", "update-index", "--again", "--machine"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg = crate::utils::output::OutputConfig::resolve_from_argv(&argv);
+        assert_eq!(cfg.json_format, None);
+    }
+
+    #[test]
+    fn ux04_unit_walker_bare_color() {
+        let tokens: Vec<String> = vec!["--color".into(), "--again".into(), "x".into()];
+        let ops = super::ordered_operations_from(&tokens).expect("walker parses");
+        assert_eq!(
+            ops,
+            vec![super::Op::Again {
+                pathspecs: vec!["x".into()],
+                ctx: super::PathContext::default(),
+            }]
+        );
+    }
+
+    #[test]
+    fn ux04_unit_walker_bare_json() {
+        let tokens: Vec<String> = vec!["--json".into(), "--again".into(), "x".into()];
+        let ops = super::ordered_operations_from(&tokens).expect("walker parses");
+        assert_eq!(
+            ops,
+            vec![super::Op::Again {
+                pathspecs: vec!["x".into()],
+                ctx: super::PathContext::default(),
+            }]
+        );
+    }
+
+    #[test]
+    fn ux04_unit_head_tree_cursor_nested_siblings_and_eviction() {
+        use std::collections::HashMap;
+
+        use git_internal::internal::object::{
+            blob::Blob,
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+
+        let b_root = Blob::from_content("root\n").id;
+        let b_ab1 = Blob::from_content("ab1\n").id;
+        let b_ab2 = Blob::from_content("ab2\n").id;
+        let b_ac1 = Blob::from_content("ac1\n").id;
+        let b_def1 = Blob::from_content("def1\n").id;
+
+        let t_ab = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, b_ab1, "f1".into()),
+            TreeItem::new(TreeItemMode::BlobExecutable, b_ab2, "f2".into()),
+        ])
+        .expect("t_ab");
+        let t_ac =
+            Tree::from_tree_items(vec![TreeItem::new(TreeItemMode::Blob, b_ac1, "f3".into())])
+                .expect("t_ac");
+        let t_a = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_ab.id, "b".into()),
+            TreeItem::new(TreeItemMode::Tree, t_ac.id, "c".into()),
+        ])
+        .expect("t_a");
+        let t_def =
+            Tree::from_tree_items(vec![TreeItem::new(TreeItemMode::Blob, b_def1, "f4".into())])
+                .expect("t_def");
+        let t_de = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_def.id,
+            "f".into(),
+        )])
+        .expect("t_de");
+        let t_d =
+            Tree::from_tree_items(vec![TreeItem::new(TreeItemMode::Tree, t_de.id, "e".into())])
+                .expect("t_d");
+        let root = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_a.id, "a".into()),
+            TreeItem::new(TreeItemMode::Tree, t_d.id, "d".into()),
+            TreeItem::new(TreeItemMode::Blob, b_root, "root.txt".into()),
+        ])
+        .expect("root");
+
+        let mut store = HashMap::new();
+        for t in [&t_ab, &t_ac, &t_a, &t_def, &t_de, &t_d] {
+            store.insert(t.id, t.clone());
+        }
+        let mut load_counts: HashMap<git_internal::hash::ObjectHash, usize> = HashMap::new();
+        let mut cursor = super::HeadTreeCursor::new(root);
+
+        let mut lookup = |cursor: &mut super::HeadTreeCursor, path: &str| {
+            cursor
+                .lookup_with(path, |id| {
+                    *load_counts.entry(*id).or_default() += 1;
+                    Ok(store.get(id).expect("tree in mock store").clone())
+                })
+                .expect("lookup succeeds")
+        };
+
+        assert_eq!(lookup(&mut cursor, "a/b/f1"), Some((0o100644, b_ab1)));
+        assert_eq!(cursor.stack.len(), 2);
+        assert_eq!(lookup(&mut cursor, "a/b/f2"), Some((0o100755, b_ab2)));
+        assert_eq!(cursor.stack.len(), 2);
+        // Advancing to sibling `a/c` evicts `b` while keeping `a`.
+        assert_eq!(lookup(&mut cursor, "a/c/f3"), Some((0o100644, b_ac1)));
+        assert_eq!(cursor.stack.len(), 2);
+        assert_eq!(cursor.stack[0].0, "a");
+        assert_eq!(cursor.stack[1].0, "c");
+        // Missing sibling under `a` keeps `a` cached and drops `c`.
+        assert_eq!(lookup(&mut cursor, "a/missing/x"), None);
+        assert_eq!(cursor.stack.len(), 1);
+        assert_eq!(cursor.stack[0].0, "a");
+        // Advancing to `d/e/f/f4` evicts `a` entirely; stack depth is 3.
+        assert_eq!(lookup(&mut cursor, "d/e/f/f4"), Some((0o100644, b_def1)));
+        assert_eq!(cursor.stack.len(), 3);
+        assert_eq!(cursor.stack[0].0, "d");
+        // Non-tree intermediate and tree leaf both return None.
+        assert_eq!(lookup(&mut cursor, "root.txt"), Some((0o100644, b_root)));
+        assert_eq!(cursor.stack.len(), 0);
+        assert_eq!(lookup(&mut cursor, "root.txt/child"), None);
+        assert_eq!(lookup(&mut cursor, "d"), None);
+
+        // Every visited subtree was loaded at most once during sorted traversal.
+        for (&tree_id, &count) in &load_counts {
+            assert_eq!(
+                count, 1,
+                "expected subtree {tree_id} to be loaded once, got {count}"
+            );
+        }
+        assert_eq!(load_counts.len(), 6);
     }
 }
 

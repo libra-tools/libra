@@ -9467,6 +9467,28 @@ pub async fn execute_managed_restore(
     Ok(())
 }
 
+/// Export canonical cloud metadata projection bytes (including both `reference`
+/// and `namespace_reference` rows) for a repository SQLite connection.
+pub async fn export_cloud_metadata_projection(
+    db_conn: &sea_orm::DatabaseConnection,
+) -> Result<Vec<u8>, String> {
+    super::metadata::export_metadata_projection_bytes(db_conn)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Restore canonical cloud metadata projection bytes (including both `reference`
+/// and `namespace_reference` rows) into a repository SQLite connection.
+pub async fn restore_cloud_metadata_projection(
+    db_conn: &sea_orm::DatabaseConnection,
+    data: &[u8],
+) -> Result<(), String> {
+    super::restore::restore_metadata_from_bytes(db_conn, data)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -126,6 +126,16 @@ pub struct CheckoutArgs {
     )]
     no_auto_advance: bool,
 
+    /// Generate patch-mode hunks with `<n>` lines of context (default 3).
+    /// Requires `-p`/`--patch`.
+    #[clap(short = 'U', long = "unified", value_name = "N")]
+    unified: Option<usize>,
+
+    /// Show context between patch-mode hunks up to `<n>` lines, merging close
+    /// hunks. Requires `-p`/`--patch`.
+    #[clap(long = "inter-hunk-context", value_name = "N")]
+    inter_hunk_context: Option<usize>,
+
     /// Paths written WITHOUT the `--` separator (`checkout <rev> <path>`),
     /// which Git also accepts. These follow the revision-first grammar, so a
     /// lone token that names a revision keeps its branch meaning; see
@@ -360,6 +370,20 @@ async fn run_checkout(
     if args.no_auto_advance && !args.patch {
         return Err(CheckoutError::DelegatedCli(
             CliError::fatal("the option '--no-auto-advance' requires '--patch'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
+    if args.unified.is_some() && !args.patch {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal("the option '--unified' requires '--patch'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
+    if args.inter_hunk_context.is_some() && !args.patch {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal("the option '--inter-hunk-context' requires '--patch'")
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         ));
@@ -814,9 +838,15 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
     if args.patch {
         let previous_branch = current_branch_result().await?;
         let previous_commit = current_commit_string().await?;
-        run_checkout_patch(args.branch, args.pathspec, !args.no_auto_advance)
-            .await
-            .map_err(CheckoutError::DelegatedCli)?;
+        run_checkout_patch(
+            args.branch,
+            args.pathspec,
+            !args.no_auto_advance,
+            args.unified.unwrap_or(3),
+            args.inter_hunk_context.unwrap_or(0),
+        )
+        .await
+        .map_err(CheckoutError::DelegatedCli)?;
         let was_detached = previous_branch.is_none();
         return Ok(CheckoutOutput {
             action: "restore-paths".to_string(),
@@ -961,9 +991,11 @@ fn build_checkout_patch_candidate(
     diff_new_hash: Option<ObjectHash>,
     added: bool,
     deleted: bool,
+    context: usize,
+    inter_hunk_context: usize,
 ) -> CliResult<Option<CheckoutPatchCandidate>> {
     use crate::{
-        command::diff::{DiffAlgorithm, compute_unified_hunks},
+        command::diff::{DiffAlgorithm, compute_unified_hunks_with_inter_hunk_context},
         internal::patch_mode::{FileDiff, parse_unified_diff},
     };
 
@@ -1026,7 +1058,13 @@ fn build_checkout_patch_candidate(
     let hunk_body = if old_text == new_text {
         String::new()
     } else {
-        compute_unified_hunks(&old_text, &new_text, 3, &DiffAlgorithm::Myers)
+        compute_unified_hunks_with_inter_hunk_context(
+            &old_text,
+            &new_text,
+            context,
+            inter_hunk_context,
+            &DiffAlgorithm::Myers,
+        )
     };
     if hunk_body.is_empty()
         && !added
@@ -1058,6 +1096,8 @@ async fn run_checkout_patch(
     source: Option<String>,
     pathspec: Vec<String>,
     auto_advance: bool,
+    context: usize,
+    inter_hunk_context: usize,
 ) -> CliResult<()> {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -1224,6 +1264,8 @@ async fn run_checkout_patch(
                 wt_hash,
                 false,
                 !wt_exists,
+                context,
+                inter_hunk_context,
             )?
         } else {
             build_checkout_patch_candidate(
@@ -1238,6 +1280,8 @@ async fn run_checkout_patch(
                 Some(target_hash),
                 !wt_exists,
                 false,
+                context,
+                inter_hunk_context,
             )?
         };
         if let Some(candidate) = candidate {

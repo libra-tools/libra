@@ -1684,3 +1684,257 @@ fn ls_remote_issue1048_fetch_denied_json() {
     );
     assert_eq!(i1048_last_json_error_code(&out.stderr), "LBR-CLI-003");
 }
+
+// ── I1048-11: namespace_reference listing & atomic single-ref CAS ──
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_projection_lists_full_names() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("namespace")
+        .expect("parse namespace")
+        .expect("non-empty");
+    let outcome =
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/heads/main", None, Some(&head_oid))
+            .await
+            .expect("insert namespaced branch");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    let outcome =
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/tags/v1", None, Some(&head_oid))
+            .await
+            .expect("insert namespaced tag");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    let caller = tempdir().expect("caller dir");
+    let out = run_libra_command(
+        &["ls-remote", repo.path().to_str().expect("repo path")],
+        caller.path(),
+    );
+    assert_cli_success(&out, "ls-remote local repo with namespace refs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "{head_oid}\trefs/namespaces/namespace/refs/heads/main"
+        )),
+        "expected full namespaced branch ref in ls-remote output:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "{head_oid}\trefs/namespaces/namespace/refs/tags/v1"
+        )),
+        "expected full namespaced tag ref in ls-remote output:\n{stdout}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_projection_isolated() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("team-a")
+        .expect("parse namespace")
+        .expect("non-empty");
+    let outcome =
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/heads/main", None, Some(&head_oid))
+            .await
+            .expect("insert namespaced branch");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    let caller = tempdir().expect("caller dir");
+    let out = run_libra_command(
+        &["ls-remote", repo.path().to_str().expect("repo path")],
+        caller.path(),
+    );
+    assert_cli_success(&out, "ls-remote local repo");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let default_branch_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.ends_with("\trefs/heads/main"))
+        .collect();
+    assert_eq!(
+        default_branch_lines,
+        vec![format!("{head_oid}\trefs/heads/main")],
+        "default branch must stay unprefixed and isolated from namespace refs:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == format!("{head_oid}\trefs/namespaces/team-a/refs/heads/main")),
+        "namespaced ref must appear separately under refs/namespaces/team-a/:\n{stdout}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_projection_matches_git_namespace_rules() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let ns_direct = parse_namespace("foo/bar")
+        .expect("parse foo/bar")
+        .expect("non-empty");
+    let ns_collapsed = parse_namespace("foo//bar")
+        .expect("parse foo//bar")
+        .expect("non-empty");
+    assert_eq!(ns_direct, ns_collapsed);
+    assert_eq!(ns_direct.canonical_key(), "foo/bar");
+    assert_eq!(
+        ns_direct.ref_prefix(),
+        "refs/namespaces/foo/refs/namespaces/bar/"
+    );
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let outcome = cas_update_namespace_ref_with_conn(
+        &conn,
+        &ns_collapsed,
+        "refs/heads/main",
+        None,
+        Some(&head_oid),
+    )
+    .await
+    .expect("insert nested namespace ref");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    let caller = tempdir().expect("caller dir");
+    let out = run_libra_command(
+        &["ls-remote", repo.path().to_str().expect("repo path")],
+        caller.path(),
+    );
+    assert_cli_success(&out, "ls-remote nested namespace");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line == format!("{head_oid}\trefs/namespaces/foo/refs/namespaces/bar/refs/heads/main")
+        }),
+        "expected Git-normalized nested namespace ref in ls-remote output:\n{stdout}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_cas_atomic() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, get_namespace_ref_with_conn,
+        parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let oid_1 = "1".repeat(40);
+    let oid_2 = "2".repeat(40);
+    let oid_stale = "9".repeat(40);
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("cas-ns")
+        .expect("parse cas-ns")
+        .expect("non-empty");
+
+    // Create with None expected_old succeeds.
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/heads/main", None, Some(&oid_1))
+            .await
+            .expect("create"),
+        NamespaceRefCasOutcome::Applied
+    );
+
+    // Update with stale expected_old conflicts and preserves the original OID.
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(
+            &conn,
+            &ns,
+            "refs/heads/main",
+            Some(&oid_stale),
+            Some(&oid_2),
+        )
+        .await
+        .expect("stale update"),
+        NamespaceRefCasOutcome::Conflict {
+            current_oid: Some(oid_1.clone()),
+        }
+    );
+    assert_eq!(
+        get_namespace_ref_with_conn(&conn, &ns, "refs/heads/main")
+            .await
+            .expect("get after stale update"),
+        Some(oid_1.clone()),
+        "stale CAS update must preserve the original OID"
+    );
+
+    // Delete with stale expected_old also conflicts and preserves the original OID.
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/heads/main", Some(&oid_stale), None)
+            .await
+            .expect("stale delete"),
+        NamespaceRefCasOutcome::Conflict {
+            current_oid: Some(oid_1.clone()),
+        }
+    );
+    assert_eq!(
+        get_namespace_ref_with_conn(&conn, &ns, "refs/heads/main")
+            .await
+            .expect("get after stale delete"),
+        Some(oid_1.clone())
+    );
+
+    // Update with matching old OID succeeds.
+    assert_eq!(
+        cas_update_namespace_ref_with_conn(
+            &conn,
+            &ns,
+            "refs/heads/main",
+            Some(&oid_1),
+            Some(&oid_2),
+        )
+        .await
+        .expect("matching update"),
+        NamespaceRefCasOutcome::Applied
+    );
+    assert_eq!(
+        get_namespace_ref_with_conn(&conn, &ns, "refs/heads/main")
+            .await
+            .expect("get after matching update"),
+        Some(oid_2)
+    );
+    conn.close().await.expect("close conn");
+}

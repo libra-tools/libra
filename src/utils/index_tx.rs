@@ -324,6 +324,22 @@ fn read_bounded_journal_backup(jp: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn write_index_atomic(index_path: &Path, index_bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    let parent = index_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)?;
+    staged.write_all(index_bytes)?;
+    // Apply shared-repository permissions on the staging fd BEFORE atomic
+    // rename so a chmod failure never leaves a published index behind, never
+    // follows a symlink at `index_path`, and never temporarily widens access.
+    crate::utils::shared_perm::adjust_shared_perm_for_index_file(staged.as_file(), index_path)?;
+    staged.persist(index_path)
+}
+
 fn publish_bytes_locked(
     _lock: &IndexTxLock,
     index_bytes: &[u8],
@@ -374,9 +390,9 @@ fn publish_bytes_locked(
     crate::utils::atomic_write::write_atomic(&jp, &journal_bytes, false)
         .map_err(GitError::IOError)?;
 
-    if let Err(err) = crate::utils::atomic_write::write_atomic(index_path, index_bytes, false) {
+    if let Err(err) = write_index_atomic(index_path, index_bytes) {
         // Index was not replaced; best-effort restore the previous journal so a
-        // pre-replace I/O failure leaves previous undo state intact.
+        // pre-replace I/O or permission failure leaves previous undo state intact.
         if let Some(prev_bytes) = prev_journal_bytes {
             let _ = crate::utils::atomic_write::write_atomic(&jp, &prev_bytes, false);
         } else {
@@ -384,7 +400,6 @@ fn publish_bytes_locked(
         }
         return Err(GitError::IOError(err));
     }
-    let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(index_path);
 
     let (index_len, index_mtime_secs, index_mtime_nanos) =
         index_stat_signature(index_path).map_err(GitError::IOError)?;

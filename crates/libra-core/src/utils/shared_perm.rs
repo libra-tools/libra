@@ -1,16 +1,29 @@
 //! Shared repository permissions helper aligning with Git's `path.c:calc_shared_perm`.
 
-#[cfg(unix)]
-use std::fs;
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{LazyLock, RwLock},
 };
 
 static REPO_SHARED_CACHE: LazyLock<RwLock<HashMap<PathBuf, Option<SharedMode>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+#[cfg(debug_assertions)]
+fn shared_perm_failpoint_active(target: &str) -> bool {
+    std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && std::env::var("LIBRA_TEST_SHARED_PERM_FAIL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some(target)
+}
+
+#[cfg(not(debug_assertions))]
+fn shared_perm_failpoint_active(_target: &str) -> bool {
+    false
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SharedModeError {
@@ -111,15 +124,34 @@ pub fn find_storage_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Enforce the `config-read` test failpoint if active.
+pub(crate) fn check_config_read_failpoint(path: &Path) -> io::Result<()> {
+    if shared_perm_failpoint_active("config-read") {
+        return Err(io::Error::other(format!(
+            "failed to read core.sharedRepository for '{}': LIBRA_TEST_SHARED_PERM_FAIL=config-read failpoint",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Look up a cached repository shared mode without opening a database connection.
+///
+/// Returns `Ok(Some(mode))` on a cache hit and `Ok(None)` on a cache miss.
+pub(crate) fn get_cached_repo_shared_mode(
+    storage_root: &Path,
+) -> io::Result<Option<Option<SharedMode>>> {
+    let cache = REPO_SHARED_CACHE
+        .read()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(cache.get(storage_root).cloned())
+}
+
 /// Retrieve the cached repository shared mode, or query and cache it once.
 pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode>> {
-    {
-        let cache = REPO_SHARED_CACHE
-            .read()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        if let Some(mode) = cache.get(storage_root) {
-            return Ok(mode.clone());
-        }
+    check_config_read_failpoint(storage_root)?;
+    if let Some(mode) = get_cached_repo_shared_mode(storage_root)? {
+        return Ok(mode);
     }
 
     let mode = read_repo_shared_mode_uncached(storage_root)?;
@@ -147,14 +179,27 @@ fn read_shared_mode_sqlite(db_path: PathBuf) -> io::Result<Option<String>> {
             // connection and read only the one key, tried in both spellings.
             let conn = crate::internal::db::open_database_without_migrations(&db_path)
                 .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "failed to open '{}' while reading core.sharedRepository: {e}",
+                        db_path.display()
+                    ))
+                })?;
             let mut value = None;
             for key in ["core.sharedRepository", "core.sharedrepository"] {
-                if let Ok(Some(entry)) =
-                    crate::internal::config::ConfigKv::get_with_conn(&conn, key).await
-                {
-                    value = Some(entry.value);
-                    break;
+                match crate::internal::config::ConfigKv::get_with_conn(&conn, key).await {
+                    Ok(Some(entry)) => {
+                        value = Some(entry.value);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = conn.close().await;
+                        return Err(io::Error::other(format!(
+                            "failed to read {key} from '{}': {e}",
+                            db_path.display()
+                        )));
+                    }
                 }
             }
             let _ = conn.close().await;
@@ -183,14 +228,26 @@ fn read_shared_mode_redb(git_db_path: PathBuf) -> io::Result<Option<String>> {
                 &git_db_path,
                 crate::internal::db::schema::DatabaseRole::Repository,
             )
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "failed to open '{}' while reading core.sharedRepository: {e}",
+                    git_db_path.display()
+                ))
+            })?;
             let mut value = None;
             for key in ["core.sharedRepository", "core.sharedrepository"] {
-                if let Ok(Some(entry)) =
-                    crate::internal::config::ConfigKv::get_with_store(&store, key).await
-                {
-                    value = Some(entry.value);
-                    break;
+                match crate::internal::config::ConfigKv::get_with_store(&store, key).await {
+                    Ok(Some(entry)) => {
+                        value = Some(entry.value);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(io::Error::other(format!(
+                            "failed to read {key} from '{}': {e}",
+                            git_db_path.display()
+                        )));
+                    }
                 }
             }
             Ok::<Option<String>, io::Error>(value)
@@ -345,14 +402,241 @@ pub fn is_owner_only_path(path: &Path) -> bool {
         || name.starts_with("auth")
 }
 
+#[cfg(unix)]
+fn is_nofollow_symlink_error(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => true,
+        #[cfg(target_os = "freebsd")]
+        Some(libc::EMLINK) => true,
+        #[cfg(target_os = "netbsd")]
+        Some(libc::EFTYPE) => true,
+        _ => false,
+    }
+}
+
+/// Open `path` through descriptor-pinned parent traversal without following
+/// symlinks on any component or the final entry.
+///
+/// Returns `Ok(None)` when the final path component is a symlink (`O_NOFOLLOW`
+/// reports `ELOOP` or platform equivalent) so callers can skip symlinks without
+/// ever issuing a path-based `chmod`. `O_NONBLOCK` ensures opening a FIFO never
+/// stalls.
+#[cfg(unix)]
+/// Descriptor-pinned `chmod` that never follows symlinks and can still repair
+/// owned files whose current mode denies read permission (e.g. `0o000`).
+///
+/// - When `skip_symlinks` is `true`, a final symlink component returns `Ok(())`
+///   without touching its target.
+/// - When `skip_symlinks` is `false`, a final symlink component returns an error
+///   (`InvalidInput`), and non-regular files can be rejected by `compute_target`.
+#[cfg(unix)]
+fn chmod_entry_no_follow<F>(path: &Path, skip_symlinks: bool, compute_target: F) -> io::Result<()>
+where
+    F: FnOnce(u32, bool, bool) -> io::Result<Option<u32>>,
+{
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::{ffi::OsStrExt, fs::PermissionsExt},
+        },
+    };
+
+    let Some(file_name) = path.file_name() else {
+        let dir = crate::utils::object::open_directory_tree_no_follow(path)?;
+        let metadata = dir.metadata()?;
+        let current_mode = metadata.permissions().mode();
+        if let Some(target_mode) = compute_target(
+            current_mode,
+            metadata.file_type().is_file(),
+            metadata.file_type().is_dir(),
+        )? && (current_mode & 0o7777) != (target_mode & 0o7777)
+        {
+            dir.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+        return Ok(());
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = crate::utils::object::open_directory_tree_no_follow(parent)?;
+    let name = CString::new(file_name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component contains interior NUL",
+        )
+    })?;
+
+    // Fast path: open with O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK and fchmod.
+    // SAFETY: `parent_dir` is a live directory descriptor and `name` is a
+    // NUL-terminated single path component.
+    let fd = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: `fd` was freshly returned by `openat` and ownership transfers here.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        let file_type = metadata.file_type();
+        let current_mode = metadata.permissions().mode();
+        if let Some(target_mode) =
+            compute_target(current_mode, file_type.is_file(), file_type.is_dir())?
+            && (current_mode & 0o7777) != (target_mode & 0o7777)
+        {
+            file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        }
+        return Ok(());
+    }
+
+    let open_err = io::Error::last_os_error();
+    if is_nofollow_symlink_error(&open_err) {
+        if skip_symlinks {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow symlink",
+        ));
+    }
+    if open_err.kind() != io::ErrorKind::PermissionDenied {
+        return Err(open_err);
+    }
+
+    // Fallback for owned files/directories whose current mode lacks read access
+    // (e.g. `0o000`): pin without following symlinks and chmod without requiring
+    // `O_RDONLY` permission.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `parent_dir` is a live directory descriptor and `name` is a
+        // NUL-terminated single path component. `O_PATH | O_NOFOLLOW` pins the
+        // target inode without requiring read/write permission and never follows
+        // symlinks (`O_PATH` + `O_NOFOLLOW` opens the symlink itself, which we
+        // immediately detect via `fstat` `S_IFLNK`).
+        let path_fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if path_fd < 0 {
+            let err = io::Error::last_os_error();
+            if is_nofollow_symlink_error(&err) {
+                if skip_symlinks {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to follow symlink",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `path_fd` was freshly returned by `openat` and owned here.
+        let owned = unsafe { OwnedFd::from_raw_fd(path_fd) };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `owned` is a valid `O_PATH` descriptor and `st` is writable.
+        if unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            if skip_symlinks {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+        let is_file = kind == libc::S_IFREG;
+        let is_dir = kind == libc::S_IFDIR;
+        let current_mode = st.st_mode;
+        if let Some(target_mode) = compute_target(current_mode, is_file, is_dir)?
+            && (current_mode & 0o7777) != (target_mode & 0o7777)
+        {
+            let proc_fd =
+                CString::new(format!("/proc/self/fd/{}", owned.as_raw_fd())).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid /proc/self/fd path")
+                })?;
+            // SAFETY: `owned` is pinned to the verified non-symlink inode for the
+            // duration of the `chmod` call; `/proc/self/fd/<fd>` resolves directly
+            // to that pinned inode without re-traversing the directory entry.
+            if unsafe { libc::chmod(proc_fd.as_ptr(), target_mode as libc::mode_t) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = OwnedFd::from_raw_fd; // keep import clean across Unix targets
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `parent_dir` is a live directory descriptor, `name` is
+        // NUL-terminated, and `st` is valid writable storage.
+        if unsafe {
+            libc::fstatat(
+                parent_dir.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            if skip_symlinks {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+        let is_file = kind == libc::S_IFREG;
+        let is_dir = kind == libc::S_IFDIR;
+        let current_mode = u32::from(st.st_mode);
+        if let Some(target_mode) = compute_target(current_mode, is_file, is_dir)?
+            && (current_mode & 0o7777) != (target_mode & 0o7777)
+        {
+            // SAFETY: `parent_dir` is a live directory descriptor and `name` is
+            // NUL-terminated; `AT_SYMLINK_NOFOLLOW` prevents following a symlink.
+            if unsafe {
+                libc::fchmodat(
+                    parent_dir.as_raw_fd(),
+                    name.as_ptr(),
+                    target_mode as libc::mode_t,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Adjust filesystem permissions of `path` based on `shared`.
 ///
-/// On Windows, this is an explicit no-op. On Unix, this applies `calc_shared_perm`
-/// without following symlinks.
+/// On Windows, this is an explicit no-op. On Unix, this pins the target without
+/// following symlinks (including `O_PATH`/no-follow fallback for owned files
+/// without read permission) and applies `calc_shared_perm`.
 #[cfg(unix)]
 pub fn adjust_shared_perm(path: &Path, shared: &SharedMode) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     if matches!(shared, SharedMode::Umask) {
         return Ok(());
     }
@@ -361,22 +645,23 @@ pub fn adjust_shared_perm(path: &Path, shared: &SharedMode) -> io::Result<()> {
         return Ok(());
     }
 
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
+    let contextual = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "failed to adjust shared permissions on '{}': {err}",
+                path.display()
+            ),
+        )
+    };
 
-    let is_dir = metadata.is_dir();
-    let current_mode = metadata.permissions().mode();
-    let target_mode = calc_shared_perm(current_mode, is_dir, shared);
-
-    if (current_mode & 0o7777) != (target_mode & 0o7777) {
-        let mut perms = metadata.permissions();
-        perms.set_mode(target_mode);
-        fs::set_permissions(path, perms)?;
-    }
-
-    Ok(())
+    chmod_entry_no_follow(path, true, |current_mode, is_file, is_dir| {
+        if !is_file && !is_dir {
+            return Ok(None);
+        }
+        Ok(Some(calc_shared_perm(current_mode, is_dir, shared)))
+    })
+    .map_err(contextual)
 }
 
 #[cfg(not(unix))]
@@ -431,16 +716,84 @@ pub fn adjust_shared_perm_for_object(path: &Path, shared: &SharedMode) -> io::Re
     }
     #[cfg(unix)]
     {
+        let obj_mode = calc_shared_object_perm(shared);
+        let contextual = |err: io::Error| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to adjust shared permissions on object '{}': {err}",
+                    path.display()
+                ),
+            )
+        };
+        match chmod_entry_no_follow(path, true, |_current, is_file, _is_dir| {
+            Ok(is_file.then_some(obj_mode))
+        }) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(contextual(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Apply final shared-repository permissions to `pack_dir` and the open,
+/// staged `.pack` and `.idx` file descriptors before either file is
+/// hard-linked to its final public path.
+pub fn adjust_shared_perm_for_staged_pack(
+    pack_dir: &Path,
+    pack_path: &Path,
+    staged_pack: &fs::File,
+    staged_index: &fs::File,
+    shared: &SharedMode,
+) -> io::Result<()> {
+    if matches!(shared, SharedMode::Umask) {
+        return Ok(());
+    }
+    if shared_perm_failpoint_active("pack-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on pack '{}': LIBRA_TEST_SHARED_PERM_FAIL=pack-chmod failpoint",
+                pack_path.display()
+            ),
+        ));
+    }
+    adjust_shared_perm(pack_dir, shared)?;
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         let obj_mode = calc_shared_object_perm(shared);
-        if let Ok(metadata) = fs::symlink_metadata(path)
-            && !metadata.file_type().is_symlink()
-            && (metadata.permissions().mode() & 0o7777) != obj_mode
-        {
-            let mut perms = metadata.permissions();
-            perms.set_mode(obj_mode);
-            fs::set_permissions(path, perms)?;
+        let idx_path = pack_path.with_extension("idx");
+        for (file, display_path) in [(staged_pack, pack_path), (staged_index, &idx_path)] {
+            let contextual = |err: io::Error| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to adjust shared permissions on pack file '{}': {err}",
+                        display_path.display()
+                    ),
+                )
+            };
+            let metadata = file.metadata().map_err(contextual)?;
+            if !metadata.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "failed to adjust shared permissions on pack file '{}': staged handle is not a regular file",
+                        display_path.display()
+                    ),
+                ));
+            }
+            if (metadata.permissions().mode() & 0o7777) != obj_mode {
+                file.set_permissions(fs::Permissions::from_mode(obj_mode))
+                    .map_err(contextual)?;
+            }
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (staged_pack, staged_index);
     }
     Ok(())
 }
@@ -450,22 +803,38 @@ pub fn adjust_shared_perm_for_pack(pack_path: &Path, shared: &SharedMode) -> io:
     if matches!(shared, SharedMode::Umask) {
         return Ok(());
     }
+    if shared_perm_failpoint_active("pack-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on pack '{}': LIBRA_TEST_SHARED_PERM_FAIL=pack-chmod failpoint",
+                pack_path.display()
+            ),
+        ));
+    }
     if let Some(parent) = pack_path.parent() {
         adjust_shared_perm(parent, shared)?;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let obj_mode = calc_shared_object_perm(shared);
         let idx_path = pack_path.with_extension("idx");
         for p in [pack_path, &idx_path] {
-            if let Ok(metadata) = fs::symlink_metadata(p)
-                && !metadata.file_type().is_symlink()
-                && (metadata.permissions().mode() & 0o7777) != obj_mode
-            {
-                let mut perms = metadata.permissions();
-                perms.set_mode(obj_mode);
-                let _ = fs::set_permissions(p, perms);
+            let contextual = |err: io::Error| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to adjust shared permissions on pack file '{}': {err}",
+                        p.display()
+                    ),
+                )
+            };
+            match chmod_entry_no_follow(p, true, |_current, is_file, _is_dir| {
+                Ok(is_file.then_some(obj_mode))
+            }) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(contextual(err)),
             }
         }
     }
@@ -474,10 +843,27 @@ pub fn adjust_shared_perm_for_pack(pack_path: &Path, shared: &SharedMode) -> io:
 
 /// Adjust permissions for the SQLite database and its sidecars (`-wal`, `-shm`, `-journal`).
 pub fn adjust_shared_perm_for_db(db_path: &Path, shared: &SharedMode) -> io::Result<()> {
-    if matches!(shared, SharedMode::Umask) {
+    if matches!(shared, SharedMode::Umask) || is_owner_only_path(db_path) {
         return Ok(());
     }
+    if shared_perm_failpoint_active("db-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on database '{}': LIBRA_TEST_SHARED_PERM_FAIL=db-chmod failpoint",
+                db_path.display()
+            ),
+        ));
+    }
     adjust_shared_perm(db_path, shared)?;
+    adjust_shared_perm_for_db_sidecars(db_path, shared)
+}
+
+/// Adjust permissions for existing SQLite sidecars (`-wal`, `-shm`, `-journal`) of `db_path`.
+pub fn adjust_shared_perm_for_db_sidecars(db_path: &Path, shared: &SharedMode) -> io::Result<()> {
+    if matches!(shared, SharedMode::Umask) || is_owner_only_path(db_path) {
+        return Ok(());
+    }
     let db_str = db_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -494,27 +880,141 @@ pub fn adjust_shared_perm_for_db(db_path: &Path, shared: &SharedMode) -> io::Res
 }
 
 /// Restore Git's 0644 baseline for a metadata file created by an atomic
-/// write, then apply the repository's shared mode. Git creates
-/// `COMMIT_EDITMSG`, the operation pointer and similar files with the normal
-/// umask baseline, so a group-shared repository sees 0664 rather than 0660.
+/// write, then apply the repository's shared mode in a single descriptor-pinned
+/// `fchmod` without following symlinks. Git creates `COMMIT_EDITMSG`, the
+/// operation pointer and similar files with the normal umask baseline, so a
+/// group-shared repository sees 0664 rather than 0660.
 pub fn reset_metadata_file_perm(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
-        if let Some(shared) = get_shared_mode_for_path(path)? {
-            adjust_shared_perm(path, &shared)?;
+        if is_owner_only_path(path) {
+            return Ok(());
         }
+        let target_mode = match get_shared_mode_for_path(path)? {
+            Some(shared) => calc_shared_perm(0o644, false, &shared),
+            None => 0o644,
+        };
+        chmod_entry_no_follow(path, true, |_current, is_file, _is_dir| {
+            Ok(is_file.then_some(target_mode))
+        })?;
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
 }
 
+/// Compute the exact final Unix mode for a repository index file (`.libra/index`)
+/// from Git's `0644` baseline and `shared`, without any intermediate widening step.
+///
+/// Examples:
+/// - `SharedMode::Group` / `SharedMode::All` → `0664`
+/// - `SharedMode::Numeric { bits: 0o640, .. }` → `0640`
+/// - `SharedMode::Umask` → `0644`
+pub fn compute_shared_index_mode(shared: &SharedMode) -> u32 {
+    calc_shared_perm(0o644, false, shared)
+}
+
+fn apply_shared_index_perm_to_file(
+    file: &fs::File,
+    target_index_path: &Path,
+    shared_mode: &SharedMode,
+) -> io::Result<()> {
+    if shared_perm_failpoint_active("index-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on index '{}': LIBRA_TEST_SHARED_PERM_FAIL=index-chmod failpoint",
+                target_index_path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let final_mode = compute_shared_index_mode(shared_mode);
+        file.set_permissions(fs::Permissions::from_mode(final_mode))
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to adjust shared permissions on index '{}': {err}",
+                        target_index_path.display()
+                    ),
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, shared_mode);
+    }
+    Ok(())
+}
+
+/// Apply the repository's final shared index mode directly on an open file
+/// descriptor (e.g. a staging temp file before atomic rename).
+///
+/// This performs a single `fchmod` to [`compute_shared_index_mode`] without
+/// following symlinks or temporarily widening permissions.
+pub fn adjust_shared_perm_for_index_file(
+    file: &fs::File,
+    target_index_path: &Path,
+) -> io::Result<()> {
+    if is_owner_only_path(target_index_path) {
+        return Ok(());
+    }
+    if let Some(shared_mode) = get_shared_mode_for_path(target_index_path)?
+        && !matches!(shared_mode, SharedMode::Umask)
+    {
+        apply_shared_index_perm_to_file(file, target_index_path, &shared_mode)?;
+    }
+    Ok(())
+}
+
 /// Adjust permissions for the repository index file (`.libra/index`).
+///
+/// Opens the index via descriptor-pinned `O_NOFOLLOW | O_NONBLOCK` traversal
+/// (rejecting symlinks and non-regular files) and applies the single final mode
+/// from [`compute_shared_index_mode`] via `fchmod` with zero intermediate
+/// permission widening.
 pub fn adjust_shared_perm_for_index(index_path: &Path) -> io::Result<()> {
-    if let Some(shared_mode) = get_shared_mode_for_path(index_path)? {
-        adjust_shared_perm(index_path, &shared_mode)?;
+    if is_owner_only_path(index_path) {
+        return Ok(());
+    }
+    if let Some(shared_mode) = get_shared_mode_for_path(index_path)?
+        && !matches!(shared_mode, SharedMode::Umask)
+    {
+        if shared_perm_failpoint_active("index-chmod") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "failed to adjust shared permissions on index '{}': LIBRA_TEST_SHARED_PERM_FAIL=index-chmod failpoint",
+                    index_path.display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let contextual = |err: io::Error| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to adjust shared permissions on index '{}': {err}",
+                        index_path.display()
+                    ),
+                )
+            };
+            let target_mode = compute_shared_index_mode(&shared_mode);
+            chmod_entry_no_follow(index_path, false, |_current, is_file, _is_dir| {
+                if !is_file {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "index path is not a regular file",
+                    ));
+                }
+                Ok(Some(target_mode))
+            })
+            .map_err(contextual)?;
+        }
     }
     Ok(())
 }
@@ -647,5 +1147,266 @@ mod tests {
             adjust_shared_perm(Path::new("/nonexistent"), &SharedMode::Umask),
             Ok(())
         ));
+    }
+
+    #[test]
+    fn test_compute_shared_index_mode() {
+        assert_eq!(compute_shared_index_mode(&SharedMode::Umask), 0o644);
+        assert_eq!(compute_shared_index_mode(&SharedMode::Group), 0o664);
+        assert_eq!(compute_shared_index_mode(&SharedMode::All), 0o664);
+        assert_eq!(
+            compute_shared_index_mode(&SharedMode::parse("0640").unwrap()),
+            0o640
+        );
+        assert_eq!(
+            compute_shared_index_mode(&SharedMode::parse("0660").unwrap()),
+            0o660
+        );
+        assert_eq!(
+            compute_shared_index_mode(&SharedMode::parse("0600").unwrap()),
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adjust_shared_perm_for_index_rejects_symlink_and_sets_exact_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dot_libra = temp.path().join(".libra");
+        fs::create_dir(&dot_libra).unwrap();
+        // Register a numeric 0640 shared mode for this repo root.
+        let mode_0640 = SharedMode::parse("0640").unwrap();
+        set_cached_repo_shared_mode(dot_libra.clone(), Some(mode_0640));
+
+        // 1. Symlink at `.libra/index` must be rejected and target must NOT be chmodded.
+        let outside_target = temp.path().join("outside_secret");
+        fs::write(&outside_target, b"secret").unwrap();
+        fs::set_permissions(&outside_target, fs::Permissions::from_mode(0o600)).unwrap();
+        let symlink_index = dot_libra.join("index");
+        symlink(&outside_target, &symlink_index).unwrap();
+
+        let err = adjust_shared_perm_for_index(&symlink_index)
+            .expect_err("adjust_shared_perm_for_index must reject a symlink");
+        assert!(
+            err.to_string().contains("shared permissions"),
+            "expected contextual error, got: {err}"
+        );
+        assert_eq!(
+            fs::metadata(&outside_target).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "symlink target permissions must not be modified"
+        );
+        fs::remove_file(&symlink_index).unwrap();
+
+        // 2. Regular index file receives exact mode 0640 in one step.
+        fs::write(&symlink_index, b"index-bytes").unwrap();
+        fs::set_permissions(&symlink_index, fs::Permissions::from_mode(0o600)).unwrap();
+        adjust_shared_perm_for_index(&symlink_index).unwrap();
+        assert_eq!(
+            fs::metadata(&symlink_index).unwrap().permissions().mode() & 0o7777,
+            0o640,
+            "index must have exact mode 0640"
+        );
+
+        // 3. FD-based helper sets exact mode 0640 directly on the open staging file.
+        let staged_path = dot_libra.join("staged_index");
+        let staged = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&staged_path)
+            .unwrap();
+        staged
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        adjust_shared_perm_for_index_file(&staged, &symlink_index).unwrap();
+        assert_eq!(
+            staged.metadata().unwrap().permissions().mode() & 0o7777,
+            0o640,
+            "staged index fd must have exact mode 0640"
+        );
+
+        // 4. Group mode sets 0664 directly via fd.
+        set_cached_repo_shared_mode(dot_libra.clone(), Some(SharedMode::Group));
+        staged
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        adjust_shared_perm_for_index_file(&staged, &symlink_index).unwrap();
+        assert_eq!(
+            staged.metadata().unwrap().permissions().mode() & 0o7777,
+            0o664,
+            "staged index fd must have exact mode 0664 in group repo"
+        );
+
+        clear_cached_repo_shared_mode(Some(&dot_libra));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adjust_shared_perm_never_follows_symlinks_or_chmods_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside_file = temp.path().join("outside_secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let outside_dir = temp.path().join("outside_dir");
+        fs::create_dir(&outside_dir).unwrap();
+        fs::set_permissions(&outside_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let repo_dir = temp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Symlink to an outside regular file is skipped cleanly and never chmodded.
+        let file_link = repo_dir.join("file_link");
+        symlink(&outside_file, &file_link).unwrap();
+        adjust_shared_perm(&file_link, &SharedMode::All).unwrap();
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().permissions().mode() & 0o7777,
+            0o600,
+            "symlink target file must never be chmodded"
+        );
+
+        // 2. Symlink to an outside directory is skipped cleanly and never chmodded.
+        let dir_link = repo_dir.join("dir_link");
+        symlink(&outside_dir, &dir_link).unwrap();
+        adjust_shared_perm(&dir_link, &SharedMode::All).unwrap();
+        assert_eq!(
+            fs::metadata(&outside_dir).unwrap().permissions().mode() & 0o7777,
+            0o700,
+            "symlink target directory must never be chmodded"
+        );
+
+        // 3. Dangling symlink is skipped cleanly without error.
+        let dangling_link = repo_dir.join("dangling_link");
+        symlink(temp.path().join("does_not_exist"), &dangling_link).unwrap();
+        adjust_shared_perm(&dangling_link, &SharedMode::Group).unwrap();
+
+        // 4. Path traversing through a symlinked parent directory is rejected.
+        let nested_in_outside = outside_dir.join("nested.txt");
+        fs::write(&nested_in_outside, b"nested").unwrap();
+        fs::set_permissions(&nested_in_outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let traversed = dir_link.join("nested.txt");
+        assert!(
+            adjust_shared_perm(&traversed, &SharedMode::All).is_err(),
+            "adjust_shared_perm must reject paths with symlinked parent components"
+        );
+        assert_eq!(
+            fs::metadata(&nested_in_outside)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600,
+            "file behind symlinked parent must never be chmodded"
+        );
+
+        // 5. Real regular files and real directories are adjusted via pinned fd.
+        let real_file = repo_dir.join("real.txt");
+        fs::write(&real_file, b"ok").unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        adjust_shared_perm(&real_file, &SharedMode::Group).unwrap();
+        assert_eq!(
+            fs::metadata(&real_file).unwrap().permissions().mode() & 0o7777,
+            0o660
+        );
+
+        adjust_shared_perm(&repo_dir, &SharedMode::Group).unwrap();
+        assert_eq!(
+            fs::metadata(&repo_dir).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
+
+        // 6. Object and metadata helpers also refuse to chmod symlink targets.
+        let obj_link = repo_dir.join("obj_link");
+        symlink(&outside_file, &obj_link).unwrap();
+        adjust_shared_perm_for_object(&obj_link, &SharedMode::All).unwrap();
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        reset_metadata_file_perm(&obj_link).unwrap();
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adjust_shared_perm_for_staged_pack_sets_exact_object_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let pack_dir = temp.path().join("pack");
+        fs::create_dir(&pack_dir).unwrap();
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let staged_pack_path = temp.path().join("staged.pack");
+        let staged_idx_path = temp.path().join("staged.idx");
+        let staged_pack = fs::File::create(&staged_pack_path).unwrap();
+        let staged_idx = fs::File::create(&staged_idx_path).unwrap();
+        staged_pack
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        staged_idx
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        let final_pack = pack_dir.join("pack-test.pack");
+        let mode_0640 = SharedMode::parse("0640").unwrap();
+        adjust_shared_perm_for_staged_pack(
+            &pack_dir,
+            &final_pack,
+            &staged_pack,
+            &staged_idx,
+            &mode_0640,
+        )
+        .unwrap();
+
+        assert_eq!(
+            staged_pack.metadata().unwrap().permissions().mode() & 0o7777,
+            0o440
+        );
+        assert_eq!(
+            staged_idx.metadata().unwrap().permissions().mode() & 0o7777,
+            0o440
+        );
+        assert_eq!(
+            fs::metadata(&pack_dir).unwrap().permissions().mode() & 0o7777,
+            0o2750
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adjust_shared_perm_repairs_unreadable_owned_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("mode_0000_owned.bin");
+        fs::write(&file, b"owned payload").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        adjust_shared_perm_for_object(&file, &SharedMode::Group).unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o444,
+            "shared object repair must succeed even when owned file starts at mode 0000"
+        );
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let mode_0640 = SharedMode::parse("0640").unwrap();
+        adjust_shared_perm(&file, &mode_0640).unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o640,
+            "numeric shared repair must succeed even when owned file starts at mode 0000"
+        );
     }
 }

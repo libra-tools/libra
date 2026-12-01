@@ -6662,6 +6662,355 @@ fn ref_namespace_df_conflict_rename() {
     );
 }
 
+#[test]
+fn ref_namespace_df_conflict_copy() {
+    // Repo A: `src` and `o/p` exist -> both `-c src o` and `-C src o` exit 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "src"], root_a),
+        "create branch src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+
+    let out_a_c = run_libra_command(&["branch", "-c", "src", "o"], root_a);
+    let stderr_a_c = String::from_utf8_lossy(&out_a_c.stderr);
+    assert_eq!(out_a_c.status.code(), Some(128), "AC1 stderr: {stderr_a_c}");
+    assert!(
+        stderr_a_c.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a_c}"
+    );
+
+    let out_a_cf = run_libra_command(&["branch", "-C", "src", "o"], root_a);
+    let stderr_a_cf = String::from_utf8_lossy(&out_a_cf.stderr);
+    assert_eq!(
+        out_a_cf.status.code(),
+        Some(128),
+        "AC5 stderr: {stderr_a_cf}"
+    );
+    assert!(
+        stderr_a_cf.contains("'refs/heads/o/p' exists"),
+        "AC6 stderr missing conflicting ref name: {stderr_a_cf}"
+    );
+
+    // Repo B: `src` and `o` exist -> both `-c src o/p` and `-C src o/p` exit 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "src"], root_b),
+        "create branch src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+
+    let out_b_c = run_libra_command(&["branch", "-c", "src", "o/p"], root_b);
+    let stderr_b_c = String::from_utf8_lossy(&out_b_c.stderr);
+    assert_eq!(out_b_c.status.code(), Some(128), "AC3 stderr: {stderr_b_c}");
+    assert!(
+        stderr_b_c.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b_c}"
+    );
+
+    let out_b_cf = run_libra_command(&["branch", "-C", "src", "o/p"], root_b);
+    let stderr_b_cf = String::from_utf8_lossy(&out_b_cf.stderr);
+    assert_eq!(
+        out_b_cf.status.code(),
+        Some(128),
+        "AC7 stderr: {stderr_b_cf}"
+    );
+    assert!(
+        stderr_b_cf.contains("'refs/heads/o' exists"),
+        "AC8 stderr missing conflicting ref name: {stderr_b_cf}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I1040-03 (issues/1040.md): `branch --git-compat -m` explicit main rename
+// ---------------------------------------------------------------------------
+
+fn setup_issue1040_main_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "second on main",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "second commit on main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "main", "owner", "alice"],
+            root,
+        ),
+        "metadata set owner",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "main", "tier", "core"],
+            root,
+        ),
+        "metadata set tier",
+    );
+    repo
+}
+
+fn issue1040_canonical_snapshot_sha256(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut payload = Vec::new();
+
+    // 1. HEAD (symbolic-ref + OID)
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], root);
+    let oid = run_libra_command(&["rev-parse", "HEAD"], root);
+    payload.extend_from_slice(b"HEAD_SYM:");
+    payload.extend_from_slice(&sym.stdout);
+    payload.extend_from_slice(b"\nHEAD_OID:");
+    payload.extend_from_slice(&oid.stdout);
+
+    // 2. for-each-ref sorted by refname
+    let refs = run_libra_command(&["for-each-ref", "--sort=refname"], root);
+    payload.extend_from_slice(b"\nREFS:\n");
+    payload.extend_from_slice(&refs.stdout);
+
+    // 3. branch metadata (sorted by key) for `main` and `A`
+    payload.extend_from_slice(b"\nMETADATA:\n");
+    for br in ["main", "A"] {
+        let out = run_libra_command(&["--json", "metadata", "list", "--branch", br], root);
+        payload.extend_from_slice(format!("branch={br} rc={:?}\n", out.status.code()).as_bytes());
+        payload.extend_from_slice(&out.stdout);
+    }
+
+    // 4. reflog for HEAD, refs/heads/main, refs/heads/A
+    payload.extend_from_slice(b"\nREFLOG:\n");
+    for rf in ["HEAD", "refs/heads/main", "refs/heads/A"] {
+        let out = run_libra_command(&["--json", "reflog", "show", rf], root);
+        payload.extend_from_slice(format!("ref={rf} rc={:?}\n", out.status.code()).as_bytes());
+        payload.extend_from_slice(&out.stdout);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    format!("{:x}", hasher.finalize())
+}
+
+#[test]
+fn branch_issue1040_main_default_exit() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
+    assert!(
+        !out.status.success(),
+        "default `branch -m main A` must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_main_default_refs() {
+    let repo = setup_issue1040_main_repo();
+    let _ = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_cli_success(&cur, "branch --show-current after refused rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "main\n");
+}
+
+#[test]
+fn branch_issue1040_compat_oid() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let before = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&before, "rev-parse main before rename");
+    let before_oid = String::from_utf8_lossy(&before.stdout).trim().to_string();
+
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "feature"], root);
+    assert_cli_success(&out, "branch --git-compat -m main feature");
+
+    let after = run_libra_command(&["rev-parse", "feature"], root);
+    assert_cli_success(&after, "rev-parse feature after rename");
+    assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), before_oid);
+}
+
+#[test]
+fn branch_issue1040_compat_head() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "feature"], root);
+    assert_cli_success(&out, "branch --git-compat -m main feature");
+
+    let cur = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&cur, "branch --show-current after compat rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "feature\n");
+}
+
+#[test]
+fn branch_issue1040_compat_metadata() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m main A");
+
+    let meta_a = run_libra_command(&["--json", "metadata", "list", "--branch", "A"], root);
+    assert_cli_success(&meta_a, "metadata list --branch A");
+    let json_a: serde_json::Value =
+        serde_json::from_slice(&meta_a.stdout).expect("parse metadata A json");
+    let entries_a = json_a["data"]["entries"]
+        .as_array()
+        .expect("entries array for A");
+    let map_a: std::collections::BTreeMap<String, String> = entries_a
+        .iter()
+        .map(|e| {
+            (
+                e["key"].as_str().unwrap_or("").to_string(),
+                e["value"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(map_a.get("owner").map(String::as_str), Some("alice"));
+    assert_eq!(map_a.get("tier").map(String::as_str), Some("core"));
+
+    // Verify `main` no longer exists and recreating a branch named `main`
+    // observes zero leftover metadata rows on `main`.
+    let meta_missing = run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root);
+    assert!(
+        !meta_missing.status.success(),
+        "branch 'main' must no longer exist after compat rename"
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "tmp-probe"], root),
+        "create tmp-probe branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "tmp-probe", "main"], root),
+        "recreate missing main via -M to check leftover metadata",
+    );
+    let meta_main = run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root);
+    assert_cli_success(&meta_main, "metadata list --branch main");
+    let json_main: serde_json::Value =
+        serde_json::from_slice(&meta_main.stdout).expect("parse metadata main json");
+    let entries_main = json_main["data"]["entries"]
+        .as_array()
+        .expect("entries array for main");
+    assert!(
+        entries_main.is_empty(),
+        "main metadata must be empty after rename, got: {entries_main:?}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_reflog() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+
+    let pre = run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root);
+    assert_cli_success(&pre, "pre reflog show refs/heads/main");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("pre entries")
+        .clone();
+    assert!(
+        !pre_entries.is_empty(),
+        "precondition: refs/heads/main must have reflog entries"
+    );
+
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m main A");
+
+    let post_a = run_libra_command(&["--json", "reflog", "show", "refs/heads/A"], root);
+    assert_cli_success(&post_a, "post reflog show refs/heads/A");
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&post_a.stdout).expect("parse post reflog json");
+    let post_entries = post_json["data"]["entries"]
+        .as_array()
+        .expect("post entries");
+    // Newest entry is the rename record; the remaining entries must preserve
+    // every pre-rename entry's (old_oid, new_oid, summary) from refs/heads/main.
+    let pre_tuples: Vec<(&str, &str, &str)> = pre_entries
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or(""),
+                e["new_oid"].as_str().unwrap_or(""),
+                e["summary"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let post_tuples: Vec<(&str, &str, &str)> = post_entries
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or(""),
+                e["new_oid"].as_str().unwrap_or(""),
+                e["summary"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(
+        post_tuples.len() >= pre_tuples.len()
+            && post_tuples[post_tuples.len() - pre_tuples.len()..] == pre_tuples[..],
+        "refs/heads/A reflog must retain all original refs/heads/main entries; pre={pre_tuples:?}, post={post_tuples:?}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_txn_uncommitted() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "injected before-commit failure must exit non-zero"
+    );
+    assert!(
+        stderr.contains("injected branch rename failure before commit"),
+        "expected injected failure message in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_txn_snapshot() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let before_sha = issue1040_canonical_snapshot_sha256(root);
+
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "injected before-commit failure must exit non-zero"
+    );
+
+    let after_sha = issue1040_canonical_snapshot_sha256(root);
+    assert_eq!(
+        before_sha, after_sha,
+        "canonical snapshot SHA-256 must match before and after aborted rename"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // F553-07 & F553-08 (issues/553.md): `branch --format %(contents:lines=N)`
 // ---------------------------------------------------------------------------
@@ -6788,4 +7137,156 @@ fn issue_553_contents_lines_empty_branch_invalid() {
             );
         }
     }
+}
+
+#[test]
+fn issue_553_contents_lines_whitespace_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\nline2\nline3",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit multi-line message",
+    );
+
+    // AC3: `branch --format` accepts leading whitespace `lines= 1` (exit 0) and matches Git.
+    let out_lead = run_libra_command(&["branch", "--format=[%(contents:lines= 1)]"], root);
+    assert_cli_success(&out_lead, "AC3 branch --format=[%(contents:lines= 1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_lead.stdout),
+        "[line1]\n",
+        "AC3 leading whitespace output mismatch"
+    );
+
+    // AC4: With branches, trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let out_trail = run_libra_command(
+        &["branch", "--format=%(refname) %(contents:lines=1 )"],
+        root,
+    );
+    let stderr_trail = String::from_utf8_lossy(&out_trail.stderr);
+    assert_eq!(
+        out_trail.status.code(),
+        Some(128),
+        "AC4 trailing whitespace must exit 128, stderr={stderr_trail}"
+    );
+    assert!(
+        out_trail.stdout.is_empty(),
+        "AC4 trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_trail.stdout)
+    );
+    assert!(
+        stderr_trail.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "AC4 unexpected first stderr line: {stderr_trail}"
+    );
+    assert!(
+        stderr_trail.contains("Error-Code: LBR-CLI-002"),
+        "AC4 expected LBR-CLI-002: {stderr_trail}"
+    );
+
+    // AC5: With zero branches (unborn repo AND empty `--list` match), trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+    for (label, args, cwd) in [
+        (
+            "unborn",
+            vec!["branch", "--format=%(refname) %(contents:lines=1 )"],
+            empty_repo.path(),
+        ),
+        (
+            "empty-pattern",
+            vec![
+                "branch",
+                "--list",
+                "__no_such_branch__",
+                "--format=%(refname) %(contents:lines=1 )",
+            ],
+            root,
+        ),
+    ] {
+        let out = run_libra_command(&args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AC5 {label} trailing whitespace must exit 128, stderr={stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "AC5 {label} trailing whitespace must emit zero stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+            "AC5 {label} unexpected first stderr line: {stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC5 {label} expected LBR-CLI-002: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_553_contents_edges_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
+    assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    // Commit with blank line on `main`
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\n\nline3\n",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit on main with blank line",
+    );
+
+    // Branch `nolf` with no trailing LF
+    let raw_nolf = format!(
+        "tree {tree}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\nno-lf-1\nno-lf-2"
+    );
+    let ho = run_libra_command_with_stdin(
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        root,
+        &raw_nolf,
+    );
+    assert_cli_success(&ho, "hash-object nolf commit");
+    let nolf_oid = String::from_utf8_lossy(&ho.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "nolf", &nolf_oid], root),
+        "create branch nolf",
+    );
+
+    // AC7: `branch --format` with multiple N values in the same format (and blank/no-LF edges).
+    let out = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname:short)|%(contents:lines=1)|%(contents:lines=2)|%(contents:lines=3)",
+        ],
+        root,
+    );
+    assert_cli_success(&out, "AC7 branch --format multi-N");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "main|line1|line1\n    |line1\n    \n    line3\nnolf|no-lf-1|no-lf-1\n    no-lf-2|no-lf-1\n    no-lf-2\n"
+    );
 }

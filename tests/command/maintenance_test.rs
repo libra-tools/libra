@@ -1660,3 +1660,102 @@ async fn maintenance_parse_object_hash_blake3() {
         "width-based SHA-1 inference must stay closed under Blake3"
     );
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_is_gc_root() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+
+    // Write two loose blobs that are not referenced by any regular branch/tag/HEAD.
+    let ns_blob = run_libra_command_with_stdin(
+        &["hash-object", "-w", "--stdin"],
+        repo.path(),
+        "protected by namespace_reference\n",
+    );
+    assert_cli_success(&ns_blob, "hash-object protected blob");
+    let ns_oid = String::from_utf8_lossy(&ns_blob.stdout).trim().to_string();
+
+    let orphan_blob = run_libra_command_with_stdin(
+        &["hash-object", "-w", "--stdin"],
+        repo.path(),
+        "truly unreachable orphan blob\n",
+    );
+    assert_cli_success(&orphan_blob, "hash-object orphan blob");
+    let orphan_oid = String::from_utf8_lossy(&orphan_blob.stdout)
+        .trim()
+        .to_string();
+
+    // Backdate BOTH loose objects past the loose-object grace window so GC
+    // considers both for pruning; only the namespace_reference root saves `ns_oid`.
+    for oid in [&ns_oid, &orphan_oid] {
+        let obj_file = loose_object_file(repo.path(), oid);
+        assert!(obj_file.exists(), "loose object {oid} must exist on disk");
+        let touch = std::process::Command::new("touch")
+            .args(["-t", "200001010000"])
+            .arg(&obj_file)
+            .status()
+            .expect("spawn touch");
+        assert!(touch.success(), "backdate loose object {oid}");
+    }
+
+    // Point a namespace_reference row at `ns_oid` so only namespace_reference keeps it alive.
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("gc-root")
+        .expect("parse gc-root")
+        .expect("non-empty");
+    let outcome =
+        cas_update_namespace_ref_with_conn(&conn, &ns, "refs/tags/pinned", None, Some(&ns_oid))
+            .await
+            .expect("insert namespace ref");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    // Phase 1 GC: record unreachable candidates.
+    let first = run_libra_command(&["maintenance", "run", "--task", "gc"], repo.path());
+    assert_cli_success(&first, "gc phase 1");
+
+    let ledger_path = repo.path().join(".libra").join("gc-prune-candidates.json");
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ledger_path).expect("read prune ledger"))
+            .expect("parse prune ledger");
+    let map = ledger.as_object().expect("ledger object");
+    assert!(
+        map.contains_key(&orphan_oid),
+        "control orphan blob must be quarantined by gc: {ledger}"
+    );
+    assert!(
+        !map.contains_key(&ns_oid),
+        "object pointed to by namespace_reference must NOT be quarantined as unreachable: {ledger}"
+    );
+
+    // Age quarantine timestamps and run Phase 2 GC to actually prune unreachable objects.
+    let aged: serde_json::Map<String, serde_json::Value> = map
+        .keys()
+        .map(|oid| (oid.clone(), serde_json::json!(0)))
+        .collect();
+    fs::write(
+        &ledger_path,
+        serde_json::to_vec(&aged).expect("serialize aged ledger"),
+    )
+    .expect("write aged ledger");
+
+    let second = run_libra_command(&["maintenance", "run", "--task", "gc"], repo.path());
+    assert_cli_success(&second, "gc phase 2");
+
+    // The unreferenced orphan is gone, while the namespace_reference target survives.
+    let check_orphan = run_libra_command(&["cat-file", "-e", &orphan_oid], repo.path());
+    assert!(
+        !check_orphan.status.success(),
+        "control orphan blob must have been pruned by gc"
+    );
+    let check_ns = run_libra_command(&["cat-file", "-e", &ns_oid], repo.path());
+    assert_cli_success(&check_ns, "namespace_reference target must survive gc");
+}

@@ -53,7 +53,7 @@ Patches larger than 64 MiB are rejected.
 
 | `--include=<pat>` | Only apply sections whose target matches the pattern. | `libra apply --include='src/*' fix.patch` |
 | `--exclude=<pat>` | Skip sections whose target matches the pattern. | `libra apply --exclude='docs/*' fix.patch` |
-| `--directory=<dir>` | Prepend a directory to every patched path (it must exist). | `libra apply --directory=build fix.patch` |
+| `--directory=<dir>` | Prepend a normalized relative directory to every patched path. Trailing `/`, leading `./`, repeated `//`, internal `/./`, and resolvable `a/../b` segments are collapsed; absolute paths, NUL bytes, and leading `../` escapes are rejected with `unable to normalize directory` before writing. | `libra apply --directory=build fix.patch` |
 | `-p<n>` | Strip `<n>` leading path components (default 1). | `libra apply -p0 fix.patch` |
 | `--json` / `--machine` | Structured output: `{ applies, files, applied }`. | `libra --json apply --check fix.patch` |
 

@@ -7223,3 +7223,189 @@ fn cln03_unfollowed_tag_objects_not_fetched() {
         fx.oid_c
     );
 }
+
+fn cln04_apply_fx_t_prime(fx: &Cln02FxT) -> String {
+    fs::write(fx.src.join("file"), "six\n").expect("write six");
+    cln02_git(&fx.src, &fx.home, &["commit", "-qam", "six"]);
+    cln02_git(&fx.src, &fx.home, &["tag", "-f", "two"]);
+    cln02_git(&fx.src, &fx.home, &["tag", "t6"]);
+    let new_oid_two = cln02_git(&fx.src, &fx.home, &["rev-parse", "refs/tags/two"]);
+    cln02_git(&fx.src, &fx.home, &["checkout", "-q", "--orphan", "orph"]);
+    cln02_git(&fx.src, &fx.home, &["rm", "-qrf", "."]);
+    fs::write(fx.src.join("x"), "x\n").expect("write x");
+    cln02_git(&fx.src, &fx.home, &["add", "x"]);
+    cln02_git(&fx.src, &fx.home, &["commit", "-qm", "orph"]);
+    cln02_git(&fx.src, &fx.home, &["tag", "torph"]);
+    cln02_git(&fx.src, &fx.home, &["checkout", "-q", "main"]);
+    new_oid_two
+}
+
+#[test]
+fn cln04_tag_single_branch_refspec() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "two", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b two file://.../src d");
+    let cfg = super::run_libra_command(
+        &["config", "get", "--all", "remote.origin.fetch"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&cfg, "config get --all remote.origin.fetch");
+    let stdout = String::from_utf8_lossy(&cfg.stdout);
+    let actual: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(actual, vec!["+refs/tags/two:refs/tags/two"]);
+}
+
+#[test]
+fn cln04_tag_single_branch_no_tracking_refs() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "two", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b two file://.../src d");
+    let remotes = super::run_libra_command(&["for-each-ref", "refs/remotes"], &fx.work.join("d"));
+    super::assert_cli_success(&remotes, "for-each-ref refs/remotes");
+    assert!(
+        String::from_utf8_lossy(&remotes.stdout).trim().is_empty(),
+        "expected no refs/remotes/* tracking refs, got: {}",
+        String::from_utf8_lossy(&remotes.stdout)
+    );
+}
+
+#[test]
+fn cln04_tag_single_branch_tag_set() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "two", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b two file://.../src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/atag", "refs/tags/two"])
+    );
+}
+
+#[test]
+fn cln04_tag_single_branch_head() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "two", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b two file://.../src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln04_tag_single_branch_no_tags_keeps_start_tag() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--single-branch",
+            "--no-tags",
+            "-b",
+            "two",
+            &url,
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &out,
+        "clone --single-branch --no-tags -b two file://.../src d",
+    );
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/two"])
+    );
+}
+
+#[test]
+fn cln04_annotated_tag_refspec() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "atag", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b atag file://.../src d");
+    let cfg = super::run_libra_command(
+        &["config", "get", "--all", "remote.origin.fetch"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&cfg, "config get --all remote.origin.fetch");
+    let stdout = String::from_utf8_lossy(&cfg.stdout);
+    let actual: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(actual, vec!["+refs/tags/atag:refs/tags/atag"]);
+}
+
+#[test]
+fn cln04_fetch_updates_start_tag() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "two", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b two file://.../src d");
+    let new_oid_two = cln04_apply_fx_t_prime(&fx);
+    let fetch_out = super::run_libra_command(&["fetch"], &fx.work.join("d"));
+    super::assert_cli_success(&fetch_out, "fetch after FX-T'");
+    let rev = super::run_libra_command(&["rev-parse", "refs/tags/two"], &fx.work.join("d"));
+    super::assert_cli_success(&rev, "rev-parse refs/tags/two");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), new_oid_two);
+}
+
+#[test]
+fn cln04_fetch_no_tags_updates_only_start_tag() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--single-branch",
+            "--no-tags",
+            "-b",
+            "two",
+            &url,
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &out,
+        "clone --single-branch --no-tags -b two file://.../src d",
+    );
+    let new_oid_two = cln04_apply_fx_t_prime(&fx);
+    let fetch_out = super::run_libra_command(&["fetch"], &fx.work.join("d"));
+    super::assert_cli_success(&fetch_out, "fetch after FX-T' under --no-tags");
+    let show_ref = super::run_libra_command(&["show-ref", "--tags"], &fx.work.join("d"));
+    super::assert_cli_success(&show_ref, "show-ref --tags");
+    let stdout = String::from_utf8_lossy(&show_ref.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines, vec![format!("{new_oid_two} refs/tags/two")]);
+}

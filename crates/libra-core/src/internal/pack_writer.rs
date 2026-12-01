@@ -640,15 +640,31 @@ fn publish_pack_bytes_with_options(
         )));
     }
 
+    // IN-06: Resolve shared repository mode BEFORE publishing either `.pack`
+    // or `.idx` so config-read failures never leave published artifacts behind.
+    let shared_mode =
+        crate::utils::shared_perm::get_shared_mode_for_path(&pack_path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to read core.sharedRepository for '{}': {err}",
+                    pack_path.display()
+                ),
+            )
+        })?;
+
     // Stage both complete files in a private directory on the same filesystem.
     // create_new/File::create retain the repository's umask-derived file mode,
-    // and hard_link publishes each name without replacing another writer's
-    // already visible file. A failed second publication leaves a complete
-    // orphan pack for explicit repair; it is never unlinked under readers.
+    // shared permissions are applied to the pinned staged descriptors before
+    // publication, and hard_link publishes each name without replacing another
+    // writer's already visible file. A failed second publication leaves a
+    // complete orphan pack for explicit repair; it is never unlinked under
+    // readers.
     {
         let staging = tempfile::tempdir_in(pack_dir)?;
         let staged_pack = staging.path().join(format!("{name}.pack"));
         let staged_index = staging.path().join(format!("{name}.idx"));
+        let mut staged_pack_file = None;
         let source_pack = if pack_exists {
             &pack_path
         } else {
@@ -658,6 +674,7 @@ fn publish_pack_bytes_with_options(
                 .open(&staged_pack)?;
             file.write_all(pack_bytes)?;
             file.sync_all()?;
+            staged_pack_file = Some(file);
             &staged_pack
         };
         let pack_str = source_pack
@@ -699,8 +716,53 @@ fn publish_pack_bytes_with_options(
                     index_path.display()
                 )));
             }
+            if let Some(shared_mode) = shared_mode.as_ref() {
+                crate::utils::shared_perm::adjust_shared_perm_for_pack(&pack_path, shared_mode)
+                    .map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!(
+                                "failed to adjust shared permissions on pack '{}': {err}",
+                                pack_path.display()
+                            ),
+                        )
+                    })?;
+            }
         } else {
-            fsync_path(&staged_index)?;
+            let staged_pack_file = staged_pack_file.take().ok_or_else(|| {
+                io::Error::other(format!(
+                    "missing staged pack file handle before publishing '{}'",
+                    pack_path.display()
+                ))
+            })?;
+            let staged_index_file = open_staged_regular_file(staging.path(), &staged_index)?;
+            staged_index_file.sync_all()?;
+
+            // IN-06: Adjust `pack_dir` and the pinned staged `.pack`/`.idx` file
+            // descriptors BEFORE hard-linking either name into `pack_dir`. If
+            // permission adjustment fails, neither file is published; once
+            // published, both files carry their final shared mode immediately.
+            if let Some(shared_mode) = shared_mode.as_ref() {
+                crate::utils::shared_perm::adjust_shared_perm_for_staged_pack(
+                    pack_dir,
+                    &pack_path,
+                    &staged_pack_file,
+                    &staged_index_file,
+                    shared_mode,
+                )
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to adjust shared permissions on pack '{}': {err}",
+                            pack_path.display()
+                        ),
+                    )
+                })?;
+            }
+            drop(staged_pack_file);
+            drop(staged_index_file);
+
             fs::hard_link(&staged_pack, &pack_path).map_err(|error| {
                 io::Error::new(
                     error.kind(),
@@ -734,10 +796,6 @@ fn publish_pack_bytes_with_options(
     fsync_path(&pack_path)?;
     fsync_path(&index_path)?;
 
-    // IN-06: Adjust pack file, index, and parent pack directory permissions in shared repositories
-    if let Ok(Some(shared_mode)) = crate::utils::shared_perm::get_shared_mode_for_path(&pack_path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm_for_pack(&pack_path, &shared_mode);
-    }
     // A directory sync that cannot be PROVEN is reported, not swallowed. The
     // file data is durable either way, so creating a pack stays allowed; what
     // is not allowed is treating an unproven directory entry as licence to
@@ -759,6 +817,26 @@ fn publish_pack_bytes_with_options(
         path: pack_path,
         durable,
     })
+}
+
+#[cfg(unix)]
+fn open_staged_regular_file(
+    staging_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> io::Result<fs::File> {
+    let dir = crate::utils::object::open_directory_tree_no_follow(staging_dir)?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "staged file has no file name")
+    })?;
+    crate::utils::object::open_regular_file_at_no_follow(&dir, name)
+}
+
+#[cfg(not(unix))]
+fn open_staged_regular_file(
+    _staging_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 /// `fsync` one file by path.
@@ -1287,5 +1365,48 @@ mod tests {
                 "producer must observe closed channel after consumer drop"
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_repo_pack_publication_applies_final_modes_before_publish() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bytes = valid_pack_bytes();
+        let temp = tempfile::tempdir().expect("temp repo");
+        let dot_libra = temp.path().join(".libra");
+        let pack_dir = dot_libra.join("objects/pack");
+        std::fs::create_dir_all(&pack_dir).expect("create pack dir");
+        std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict pack dir");
+
+        let mode_0640 = crate::utils::shared_perm::SharedMode::parse("0640").unwrap();
+        crate::utils::shared_perm::set_cached_repo_shared_mode(dot_libra.clone(), Some(mode_0640));
+
+        let published = publish_pack_bytes(&bytes, &pack_dir, HashKind::Sha1)
+            .expect("publish pack in 0640 shared repo");
+        let index_path = published.path.with_extension("idx");
+
+        assert_eq!(
+            std::fs::metadata(&published.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o440,
+            "published .pack must have exact shared object mode 0440"
+        );
+        assert_eq!(
+            std::fs::metadata(&index_path).unwrap().permissions().mode() & 0o7777,
+            0o440,
+            "published .idx must have exact shared object mode 0440"
+        );
+        assert_eq!(
+            std::fs::metadata(&pack_dir).unwrap().permissions().mode() & 0o7777,
+            0o2750,
+            "pack directory must have exact shared directory mode 02750"
+        );
+
+        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&dot_libra));
     }
 }

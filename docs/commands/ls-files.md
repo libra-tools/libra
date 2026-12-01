@@ -62,7 +62,9 @@ without printing panic/backtrace or `Broken pipe` diagnostics.
 | `-v` | Like `-t`: prefix each path with a status tag. Git's `-v` spells assume-unchanged files in lowercase, which Libra does not support, so `-v` output equals `-t` output.  Plain `ls-files`, `-c`, `-z` and `--json` walk every index stage, so an unmerged path prints one row per conflict stage (stage 1/2/3) exactly like Git's `show_files`; `-v` tags those rows `M`. |
 | `-u`, `--unmerged` | Show only unmerged (conflict) entries — index stages 1/2/3 — in stage-style output. |
 | `--full-name` | Print repo-root-relative paths instead of cwd-relative ones (the implicit cwd scope is unchanged). |
-| `--others`, `-o` | Show untracked working-tree files. A path present in the index at **any stage** — including an unmerged conflict stage — is tracked, never "other" (Git's `index_name_is_other`), so conflict paths (`f`, `g.log` above) are excluded even while the merge is unresolved. |
+| `--others`, `-o` | Show untracked working-tree files. A path present in the index at **any stage** — including an unmerged conflict stage — is tracked, never "other" (Git's `index_name_is_other`), so conflict paths (`f`, `g.log` above) are excluded even while the merge is unresolved. Untracked nested Git/Libra repositories (valid `.git`/`.libra` directories or `gitdir:` pointer files, including empty nested repos) are emitted as single `<dir>/` boundary records (`status="other"` in `--json`/`--machine`, `?` under `-t`, NUL-delimited under `-z`) without descending into them; directory symlinks are never followed outside the repository. |
+| `--directory` | With `--others`, collapse completely untracked directories to a single `<dir>/` record (partially tracked directories remain expanded). Wildcard pathspecs match directory records with trailing slashes (matching Git's `dir.c` rules), nested repositories never leak inner paths, and folded directory rows use `status="other"` in `--json`/`--machine`, `?` under `-t`, and NUL separation under `-z`. |
+| `--no-empty-directory` | With `--others --directory`, omit empty untracked directories (including directories containing only empty subdirectories or only ignored files under `--exclude-standard`). Has no effect without `--directory`. |
 | `--cached`, `-c` | Show files staged in the index. |
 | `-i`, `--ignored` | Show only the ignored set: `-i -o` lists ignored untracked files (the inverse of `-o`), `-i -c` lists tracked files matching an exclude pattern. Must be combined with `-o`/`-c` and needs an exclude source — `--exclude-standard` or an explicit `-x`/`-X` pattern (exit 128 otherwise), matching Git. |
 | `--exclude-standard` | With `--others`, honor standard Git/Libra ignore sources (`.gitignore`, the worktree-local `info/exclude` — `.libra/info/exclude`, plus `.git/info/exclude` in Git- or dual-layout trees — `core.excludesFile`, and `.libraignore`). |
@@ -83,6 +85,8 @@ libra ls-files
 libra ls-files --modified
 libra ls-files --deleted
 libra ls-files --others
+libra ls-files --others --directory
+libra ls-files --others --directory --no-empty-directory --exclude-standard
 libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # untracked files except *.log
 libra ls-files -o -X .extra-excludes      # read extra exclude patterns from a file
@@ -169,7 +173,8 @@ entries use `null` for fields that do not apply:
 | Deleted tracked files | `-d` / `--deleted` | `-d` / `--deleted` | Use status commands |
 | Stage-style output | `--stage` / `-s` | `--stage` / `-s` | Different model |
 | Abbreviate object name | `--abbrev[=<n>]` (fixed-length) | `--abbrev[=<n>]` (shortest unique) | N/A |
-| Untracked files | `--others` | `--others` | Use status/file commands |
+| Untracked files | `--others` (nested repos as `<dir>/`) | `--others` | Use status/file commands |
+| Directory folding | `--directory`, `--no-empty-directory` | Same | Different model |
 | Ignore-aware untracked | `--others --exclude-standard` | Same | Different model |
 | Ignored files only | `-i -o --exclude-standard` | Same (`-i -c` for tracked) | Different model |
 | Explicit exclude pattern | `-x` / `--exclude <pattern>` | `-x` / `--exclude` | Different model |

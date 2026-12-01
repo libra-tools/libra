@@ -2380,6 +2380,317 @@ fn checkout_auto_advance_requires_patch() {
     assert_eq!(head_after_switch, "refs/heads/other");
 }
 
+// =========================================================================
+// CSR-27a (`libra checkout -p` with `-U<n>`/`--unified` and `--inter-hunk-context`)
+// =========================================================================
+
+fn csr27a_lines(overrides: &[(usize, &str)]) -> String {
+    let mut lines: Vec<String> = (1..=30).map(|i| format!("{i}\n")).collect();
+    for &(line_no, text) in overrides {
+        lines[line_no - 1] = format!("{text}\n");
+    }
+    lines.concat()
+}
+
+fn csr27a_run_git(
+    root: &std::path::Path,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> std::process::Output {
+    use std::io::Write as _;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    if stdin_data.is_some() {
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn git");
+        if let Some(input) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .expect("git stdin")
+                .write_all(input.as_bytes())
+                .expect("write git stdin");
+        }
+        child.wait_with_output().expect("wait git")
+    } else {
+        cmd.output().expect("git")
+    }
+}
+
+fn csr27a_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String) {
+    let base = csr27a_lines(&[]);
+    let dirty = csr27a_lines(&[(5, "X5"), (15, "X15")]);
+
+    let libra_repo = tempdir().expect("libra tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("a.txt"), &base).expect("write libra base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "libra commit",
+    );
+    fs::write(lp.join("a.txt"), &dirty).expect("write libra dirty");
+
+    let git_repo = tempdir().expect("git tempdir");
+    let gp = git_repo.path();
+    for args in [
+        &["init", "-q", "-b", "main", "."][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        let out = csr27a_run_git(gp, args, None);
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    fs::write(gp.join("a.txt"), &base).expect("write git base");
+    assert!(csr27a_run_git(gp, &["add", "a.txt"], None).status.success());
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "base"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), &dirty).expect("write git dirty");
+
+    (libra_repo, git_repo, base, dirty)
+}
+
+fn csr27a_extract_hunk_headers(stdout: &[u8]) -> Vec<String> {
+    let re = regex::Regex::new(r"@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@")
+        .expect("valid hunk header regex");
+    let text = String::from_utf8_lossy(stdout);
+    re.find_iter(&text)
+        .map(|m| m.as_str().to_string())
+        .collect()
+}
+
+/// CSR-27a (V1 / AC1–AC4): `checkout -p` honors `-U<n>`/`--unified` and
+/// `--inter-hunk-context=<n>` with hunk header sequences matching Git verbatim.
+#[test]
+fn checkout_patch_hunk_context() {
+    let (libra_repo, git_repo, _base, _dirty) = csr27a_setup_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1: `-U2` produces 2 hunks with 2 context lines each.
+    let g_ac1 = csr27a_run_git(
+        gp,
+        &["checkout", "-p", "-U2", "--", "a.txt"],
+        Some("n\nn\n"),
+    );
+    assert!(g_ac1.status.success(), "git AC1 failed");
+    let l_ac1 =
+        run_libra_command_with_stdin(&["checkout", "-p", "-U2", "--", "a.txt"], lp, "n\nn\n");
+    assert_cli_success(&l_ac1, "AC1 libra checkout -p -U2");
+    let expected_ac1 = vec![
+        "@@ -3,5 +3,5 @@".to_string(),
+        "@@ -13,5 +13,5 @@".to_string(),
+    ];
+    assert_eq!(csr27a_extract_hunk_headers(&g_ac1.stdout), expected_ac1);
+    assert_eq!(
+        csr27a_extract_hunk_headers(&l_ac1.stdout),
+        csr27a_extract_hunk_headers(&g_ac1.stdout),
+        "AC1 hunk headers must match Git"
+    );
+
+    // AC2: `-U2 --inter-hunk-context=5` merges both edits into 1 hunk.
+    let g_ac2 = csr27a_run_git(
+        gp,
+        &[
+            "checkout",
+            "-p",
+            "-U2",
+            "--inter-hunk-context=5",
+            "--",
+            "a.txt",
+        ],
+        Some("n\n"),
+    );
+    assert!(g_ac2.status.success(), "git AC2 failed");
+    let l_ac2 = run_libra_command_with_stdin(
+        &[
+            "checkout",
+            "-p",
+            "-U2",
+            "--inter-hunk-context=5",
+            "--",
+            "a.txt",
+        ],
+        lp,
+        "n\n",
+    );
+    assert_cli_success(&l_ac2, "AC2 libra checkout -p -U2 --inter-hunk-context=5");
+    assert_eq!(
+        csr27a_extract_hunk_headers(&g_ac2.stdout),
+        vec!["@@ -3,15 +3,15 @@".to_string()]
+    );
+    assert_eq!(
+        csr27a_extract_hunk_headers(&l_ac2.stdout),
+        csr27a_extract_hunk_headers(&g_ac2.stdout),
+        "AC2 hunk headers must match Git"
+    );
+
+    // AC3: `-U2 --inter-hunk-context=4` keeps 2 separate hunks (control vs AC2).
+    let g_ac3 = csr27a_run_git(
+        gp,
+        &[
+            "checkout",
+            "-p",
+            "-U2",
+            "--inter-hunk-context=4",
+            "--",
+            "a.txt",
+        ],
+        Some("n\nn\n"),
+    );
+    assert!(g_ac3.status.success(), "git AC3 failed");
+    let l_ac3 = run_libra_command_with_stdin(
+        &[
+            "checkout",
+            "-p",
+            "-U2",
+            "--inter-hunk-context=4",
+            "--",
+            "a.txt",
+        ],
+        lp,
+        "n\nn\n",
+    );
+    assert_cli_success(&l_ac3, "AC3 libra checkout -p -U2 --inter-hunk-context=4");
+    assert_ne!(
+        csr27a_extract_hunk_headers(&g_ac2.stdout),
+        csr27a_extract_hunk_headers(&g_ac3.stdout),
+        "AC2/AC3 control: threshold 5 vs 4 must differ"
+    );
+    assert_eq!(
+        csr27a_extract_hunk_headers(&l_ac3.stdout),
+        csr27a_extract_hunk_headers(&g_ac3.stdout),
+        "AC3 hunk headers must match Git"
+    );
+
+    // AC4: `-U0` produces 2 zero-context hunks (`@@ -5 +5 @@`, `@@ -15 +15 @@`).
+    let g_ac4 = csr27a_run_git(
+        gp,
+        &["checkout", "-p", "-U0", "--", "a.txt"],
+        Some("n\nn\n"),
+    );
+    assert!(g_ac4.status.success(), "git AC4 failed");
+    let l_ac4 =
+        run_libra_command_with_stdin(&["checkout", "-p", "-U0", "--", "a.txt"], lp, "n\nn\n");
+    assert_cli_success(&l_ac4, "AC4 libra checkout -p -U0");
+    assert_eq!(
+        csr27a_extract_hunk_headers(&g_ac4.stdout),
+        vec!["@@ -5 +5 @@".to_string(), "@@ -15 +15 @@".to_string()]
+    );
+    assert_eq!(
+        csr27a_extract_hunk_headers(&l_ac4.stdout),
+        csr27a_extract_hunk_headers(&g_ac4.stdout),
+        "AC4 hunk headers must match Git"
+    );
+}
+
+/// CSR-27a (V2 / AC5, AC8): answering `y` on the first hunk and `n` on the
+/// second restores line 5 and preserves line 15 under both `-U2` and `-U0`.
+#[test]
+fn checkout_patch_selected_hunk_preserves_other() {
+    let expected = csr27a_lines(&[(15, "X15")]);
+
+    // AC5: `-U2` selective apply.
+    {
+        let (libra_repo, git_repo, _base, _dirty) = csr27a_setup_pair();
+        let g = csr27a_run_git(
+            git_repo.path(),
+            &["checkout", "-p", "-U2", "--", "a.txt"],
+            Some("y\nn\n"),
+        );
+        assert!(g.status.success(), "git AC5 failed");
+        let l = run_libra_command_with_stdin(
+            &["checkout", "-p", "-U2", "--", "a.txt"],
+            libra_repo.path(),
+            "y\nn\n",
+        );
+        assert_cli_success(&l, "AC5 libra checkout -p -U2 y/n");
+        let g_bytes = fs::read_to_string(git_repo.path().join("a.txt")).expect("read git a.txt");
+        let l_bytes =
+            fs::read_to_string(libra_repo.path().join("a.txt")).expect("read libra a.txt");
+        assert_eq!(g_bytes, expected, "AC5 git expectation");
+        assert_eq!(l_bytes, g_bytes, "AC5 libra result must match Git");
+    }
+
+    // AC8: `-U0` selective apply (zero-context hunk restores line 5 and keeps line 15).
+    {
+        let (libra_repo, _git_repo, _base, _dirty) = csr27a_setup_pair();
+        let l = run_libra_command_with_stdin(
+            &["checkout", "-p", "-U0", "--", "a.txt"],
+            libra_repo.path(),
+            "y\nn\n",
+        );
+        assert_cli_success(&l, "AC8 libra checkout -p -U0 y/n");
+        let l_bytes =
+            fs::read_to_string(libra_repo.path().join("a.txt")).expect("read libra a.txt");
+        assert_eq!(
+            l_bytes, expected,
+            "AC8 libra -U0 selective apply must restore line 5 and keep line 15"
+        );
+    }
+}
+
+/// CSR-27a (V3 / AC6–AC7): `-U<n>` and `--inter-hunk-context=<n>` without `-p`
+/// fail with `LBR-CLI-002` and leave repository state unchanged.
+#[test]
+fn checkout_patch_context_requires_patch() {
+    let (libra_repo, _git_repo, _base, dirty) = csr27a_setup_pair();
+    let root = libra_repo.path();
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    let idx_before = csr02_stage_blob_oid(root, "a.txt");
+
+    // AC6: `-U2` without `-p`.
+    let out_u = run_libra_command(&["checkout", "-U2", "--", "a.txt"], root);
+    assert!(
+        !out_u.status.success(),
+        "AC6 checkout -U2 without -p must fail"
+    );
+    let stderr_u = String::from_utf8_lossy(&out_u.stderr);
+    assert!(
+        stderr_u.contains("Error-Code: LBR-CLI-002"),
+        "AC6 expected LBR-CLI-002, got stderr: {stderr_u}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), dirty);
+    assert_eq!(csr02_stage_blob_oid(root, "a.txt"), idx_before);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before
+    );
+
+    // AC7: `--inter-hunk-context=5` without `-p`.
+    let out_ihc = run_libra_command(&["checkout", "--inter-hunk-context=5", "--", "a.txt"], root);
+    assert!(
+        !out_ihc.status.success(),
+        "AC7 checkout --inter-hunk-context=5 without -p must fail"
+    );
+    let stderr_ihc = String::from_utf8_lossy(&out_ihc.stderr);
+    assert!(
+        stderr_ihc.contains("Error-Code: LBR-CLI-002"),
+        "AC7 expected LBR-CLI-002, got stderr: {stderr_ihc}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), dirty);
+    assert_eq!(csr02_stage_blob_oid(root, "a.txt"), idx_before);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Issue #676 (I676-01): unborn orphan -> existing attached branch checkout
 // ---------------------------------------------------------------------------

@@ -106,7 +106,7 @@ In a bare repository (`core.bare=true`), only `--soft` is permitted:
 
 ### `--refresh` and `--no-refresh`
 
-Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; reset --merge refreshes ctime, mtime, dev, ino, and size to the Git index encoding; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
+Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; reset --merge refreshes ctime, mtime, dev, ino, and size to the Git index encoding; reset --mixed refreshes ctime, mtime, dev, ino, and size to the Git index encoding; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
 
 ### `--end-of-options`
 

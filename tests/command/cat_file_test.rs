@@ -1559,13 +1559,13 @@ fn test_cat_file_batch_accepts_non_utf8_input() {
         );
     }
 
-    // A non-UTF-8 command word is an ordinary unknown-command usage error.
+    // A non-UTF-8 command word is an ordinary unknown-command D-type error (exit 128).
     let unknown =
         run_libra_with_stdin_bytes(temp_path, &["cat-file", "--batch-command"], b"\xff HEAD\n");
     assert_eq!(
         unknown.status.code(),
-        Some(129),
-        "non-UTF-8 command must be a usage error: {}",
+        Some(128),
+        "non-UTF-8 command must fail with exit 128: {}",
         String::from_utf8_lossy(&unknown.stderr)
     );
     assert!(
@@ -3413,5 +3413,195 @@ fn cf04_whole_line_is_name() {
     assert_eq!(
         out.stdout,
         format!("{oid} blob {}\n", payload.len()).into_bytes()
+    );
+}
+
+// ── CF-05: --batch-command input validation & verbatim args (52 integration gates) ──
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_empty_command__msg,
+    code_fn = cf05_empty_command__code,
+    exit_fn = cf05_empty_command__exit,
+    stdout_fn = cf05_empty_command__stdout,
+    json_fn = cf05_empty_command__json,
+    machine_lines_fn = cf05_empty_command__machine_lines,
+    machine_json_fn = cf05_empty_command__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "empty command in input".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_whitespace_before__msg,
+    code_fn = cf05_whitespace_before__code,
+    exit_fn = cf05_whitespace_before__exit,
+    stdout_fn = cf05_whitespace_before__stdout,
+    json_fn = cf05_whitespace_before__json,
+    machine_lines_fn = cf05_whitespace_before__machine_lines,
+    machine_json_fn = cf05_whitespace_before__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b" info HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "whitespace before command: ' info HEAD'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_unknown_command__msg,
+    code_fn = cf05_unknown_command__code,
+    exit_fn = cf05_unknown_command__exit,
+    stdout_fn = cf05_unknown_command__stdout,
+    json_fn = cf05_unknown_command__json,
+    machine_lines_fn = cf05_unknown_command__machine_lines,
+    machine_json_fn = cf05_unknown_command__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"unknown_command\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "unknown command: 'unknown_command'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_info_requires_args__msg,
+    code_fn = cf05_info_requires_args__code,
+    exit_fn = cf05_info_requires_args__exit,
+    stdout_fn = cf05_info_requires_args__stdout,
+    json_fn = cf05_info_requires_args__json,
+    machine_lines_fn = cf05_info_requires_args__machine_lines,
+    machine_json_fn = cf05_info_requires_args__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"info\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "info requires arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_contents_requires_args__msg,
+    code_fn = cf05_contents_requires_args__code,
+    exit_fn = cf05_contents_requires_args__exit,
+    stdout_fn = cf05_contents_requires_args__stdout,
+    json_fn = cf05_contents_requires_args__json,
+    machine_lines_fn = cf05_contents_requires_args__machine_lines,
+    machine_json_fn = cf05_contents_requires_args__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"contents\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "contents requires arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_flush_takes_no_args__msg,
+    code_fn = cf05_flush_takes_no_args__code,
+    exit_fn = cf05_flush_takes_no_args__exit,
+    stdout_fn = cf05_flush_takes_no_args__stdout,
+    json_fn = cf05_flush_takes_no_args__json,
+    machine_lines_fn = cf05_flush_takes_no_args__machine_lines,
+    machine_json_fn = cf05_flush_takes_no_args__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"flush arg\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into(), "--buffer".into()],
+        "flush takes no arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf05_flush_unbuffered__msg,
+    code_fn = cf05_flush_unbuffered__code,
+    exit_fn = cf05_flush_unbuffered__exit,
+    stdout_fn = cf05_flush_unbuffered__stdout,
+    json_fn = cf05_flush_unbuffered__json,
+    machine_lines_fn = cf05_flush_unbuffered__machine_lines,
+    machine_json_fn = cf05_flush_unbuffered__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"flush\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into()],
+        "flush is only for --buffer mode".into(),
+    )
+);
+
+#[test]
+fn cf05_arg_keeps_spaces() {
+    let f1 = cf_f1_repo();
+    let out =
+        run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-command"], b"info  HEAD\n");
+    assert_cli_success(&out, "cf05_arg_keeps_spaces");
+    assert_eq!(out.stdout, b" HEAD missing\n");
+}
+
+#[test]
+fn cf05_arg_is_remainder() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-command"],
+        b"info HEAD extra\n",
+    );
+    assert_cli_success(&out, "cf05_arg_is_remainder");
+    assert_eq!(out.stdout, b"HEAD extra missing\n");
+}
+
+#[test]
+fn cf05_prior_lines_flushed() {
+    let f1 = cf_f1_repo();
+    let head = run_libra_command(&["rev-parse", "HEAD"], &f1.path);
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let size_out = run_libra_command(&["cat-file", "-s", "HEAD"], &f1.path);
+    assert_cli_success(&size_out, "cat-file -s HEAD");
+    let size = String::from_utf8_lossy(&size_out.stdout).trim().to_string();
+
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-command"],
+        b"info HEAD\nbogus\n",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on bogus command, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout,
+        format!("{head_oid} commit {size}\n").into_bytes()
     );
 }

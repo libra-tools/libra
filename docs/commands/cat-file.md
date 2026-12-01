@@ -294,18 +294,31 @@ during debugging of agent workflows.
 
 Git's batch modes read object IDs (or commands) from stdin for bulk inspection.
 Libra exposes `--batch-check`, `--batch`, and `--batch-command` (the latter
-dispatching `info`/`contents` per line), all sharing the same per-object
+dispatching `info <object>`, `contents <object>`, and `flush` per line), all sharing the same per-object
 formatter with optional `=<format>` atom expansion. `--batch-all-objects` (with
 `--batch`/`--batch-check`) enumerates every object in the store — loose plus
 packed — in id order, instead of reading stdin. For agents, `--json` remains
 the recommended interface — it returns typed fields in one call. Batch input is
 streamed: each line is answered (and, without `--buffer`, flushed) before the
 next is read, and non-UTF-8 lines are reported as `missing` rather than
-failing the batch. `--buffer` is supported (block-buffer output instead of
-flushing per object; with `--batch-command`, queue commands until an explicit
-`flush` command or end of input — it is what makes `flush` valid; without
-`--buffer` the `flush` command is rejected exactly as Git does, and `--buffer` requires
-a batch mode). `--follow-symlinks` is not exposed.
+failing the batch. `--buffer` / `--no-buffer` (last flag wins) control buffering
+(block-buffer output instead of flushing per object; with `--batch-command`,
+queue commands until an explicit `flush` command or end of input — it is what
+makes `flush` valid; without `--buffer` the `flush` command is rejected with
+`fatal: flush is only for --buffer mode`, exit 128, and `--buffer`/`--no-buffer`
+require a batch mode). `--follow-symlinks` is not exposed.
+
+In `--batch-command` mode, each input line is validated against Git's command
+table (`contents`, `info`, `flush`): the argument for `contents` and `info` is
+everything after the single separating ASCII space verbatim without trimming
+(so `info  HEAD` looks up ` HEAD` and `info HEAD extra` looks up `HEAD extra`).
+Six invalid input forms fail with `fatal:` (`LBR-CLI-002`, exit `128`) after
+flushing responses for any earlier valid lines: `empty command in input`,
+`whitespace before command: '<line>'`, `unknown command: '<line>'`,
+`info requires arguments` / `contents requires arguments`,
+`flush takes no arguments`, and `flush is only for --buffer mode`. Git's
+`mailmap` and `remote-object-info` batch commands are not supported and are
+rejected as unknown commands.
 
 ### How does `-e` behave with `--json`?
 
@@ -342,6 +355,7 @@ hard error (`LBR-CLI-003`, exit 129) that emits no envelope.
 |----------|-----------------|------|
 | Invalid object / revision or impossible peel (`Not a valid object name …`, `libra cat-file <object>: bad file`) | `LBR-CLI-003` | 129 |
 | Invalid object type in `<type> <object>` (`invalid object type "<type>"`, D-type Git `die()`) | `LBR-CLI-002` | 128 |
+| `--batch-command` input errors (`empty command in input`, `whitespace before command: '…'`, `unknown command: '…'`, `info requires arguments`, `contents requires arguments`, `flush takes no arguments`, `flush is only for --buffer mode`, D-type Git `die()`) | `LBR-CLI-002` | 128 |
 | Positional count / mode usage error (`only two arguments allowed in <type> <object> mode, not <n>`, `too many arguments`, `<object> required with '-<c>'`, `batch modes take no arguments`, `<object> is required for Git object modes`) | `LBR-CLI-002` | 129 |
 | Failed to read object data | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 

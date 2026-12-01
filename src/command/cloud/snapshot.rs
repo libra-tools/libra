@@ -30,8 +30,9 @@ use serde::Deserialize;
 
 use super::{
     metadata::{
-        DigestWriter, ReferenceProjectionKey, ReferenceProjectionWriter, copy_reference_page,
-        metadata_hash_of_file, prepare_reference_copy, reference_projection_page,
+        DigestWriter, ReferenceProjectionKey, ReferenceProjectionWriter, copy_namespace_references,
+        copy_reference_page, metadata_hash_of_file, prepare_reference_copy,
+        reference_projection_page,
     },
     *,
 };
@@ -1492,6 +1493,12 @@ impl SnapshotSpool {
                     break;
                 }
             }
+        }
+        if let Err(error) = copy_namespace_references(conn).await {
+            replaced_connection(conn, attempt, error)
+                .await
+                .map_err(read_failure)?;
+            return Ok(false);
         }
         let mut after_ref: Option<ReferenceProjectionKey> = None;
         loop {

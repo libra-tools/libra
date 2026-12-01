@@ -316,7 +316,9 @@ pub struct DiffArgs {
     #[clap(long = "stat-name-width", value_name = "N", hide = true)]
     pub stat_name_width: Option<usize>,
 
-    #[clap(long = "inter-hunk-context", value_name = "N", hide = true)]
+    /// Show the context between diff hunks, up to the specified number of lines,
+    /// thereby fusing hunks that are close to each other (`--inter-hunk-context=<n>`).
+    #[clap(long = "inter-hunk-context", value_name = "N")]
     pub inter_hunk_context: Option<usize>,
 
     #[clap(
@@ -872,10 +874,6 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
             "the diffstat name column has a fixed-width layout; per-file name widths are not implemented",
         ),
         (
-            "--inter-hunk-context",
-            "hunk coalescing distance is fixed at the -U context; --inter-hunk-context is not implemented",
-        ),
-        (
             "--ignore-matching-lines/-I",
             "hunk suppression by changed-line pattern is not implemented",
         ),
@@ -890,7 +888,6 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     ] {
         let requested = match flag {
             "--stat-name-width" => args.stat_name_width.is_some(),
-            "--inter-hunk-context" => args.inter_hunk_context.is_some(),
             "--ignore-matching-lines/-I" => args.ignore_matching_lines.is_some(),
             "--cc" => args.combined_diff,
             _ => args.break_rewrites.is_some(),
@@ -1005,6 +1002,11 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
     };
     let ignore_blank = !args.check && args.ignore_blank_lines;
     let function_context = !args.check && args.function_context;
+    let inter_hunk_context = if args.check {
+        0
+    } else {
+        args.inter_hunk_context.unwrap_or(0)
+    };
     let left = PathBuf::from(&paths[0]);
     let right = PathBuf::from(&paths[1]);
 
@@ -1070,6 +1072,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
                 ws_normalize,
                 ignore_blank,
                 function_context,
+                inter_hunk_context,
             );
             if hunks.trim().is_empty() && status == "modified" {
                 continue;
@@ -3533,6 +3536,7 @@ fn build_rename_entry(
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     function_context: bool,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> DiffFileStat {
     let mut raw = format!(
@@ -3555,6 +3559,7 @@ fn build_rename_entry(
             ws_normalize,
             ignore_blank,
             function_context,
+            inter_hunk_context,
         );
         // A rename that differs only in ignored whitespace/blank lines has an
         // empty body: emit just the rename headers (no `index`/`---`/`+++`).
@@ -3682,6 +3687,7 @@ fn apply_textconv(
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     function_context: bool,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     pickaxe_needle: Option<&[u8]>,
 ) -> Result<TextconvOutcome, DiffError> {
@@ -3719,6 +3725,7 @@ fn apply_textconv(
             ws_normalize,
             ignore_blank,
             function_context,
+            inter_hunk_context,
         )
     };
 
@@ -4871,6 +4878,19 @@ pub(crate) fn compute_unified_hunks(
     context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
+    compute_unified_hunks_with_inter_hunk_context(old_text, new_text, context, 0, diff_algorithm)
+}
+
+/// Compute unified-diff hunks with explicit `-U<context>` and
+/// `--inter-hunk-context=<inter_hunk_context>` hunk merging (shared by
+/// `libra diff` and `libra checkout -p`).
+pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
+    old_text: &str,
+    new_text: &str,
+    context: usize,
+    inter_hunk_context: usize,
+    diff_algorithm: &DiffAlgorithm,
+) -> String {
     match diff_algorithm {
         DiffAlgorithm::Anchored(anchors) => {
             let old_records = raw_anchor_records(old_text);
@@ -4880,7 +4900,12 @@ pub(crate) fn compute_unified_hunks(
             let changes =
                 materialize_indexed_changes_with_eol(&indexed, &old_records, &new_records);
             append_function_context(
-                assemble_unified_hunks(&changes, context, old_text.len() + new_text.len()),
+                assemble_unified_hunks(
+                    &changes,
+                    context,
+                    inter_hunk_context,
+                    old_text.len() + new_text.len(),
+                ),
                 old_text,
             )
         }
@@ -4900,7 +4925,12 @@ pub(crate) fn compute_unified_hunks(
                 })
                 .collect();
             append_function_context(
-                assemble_unified_hunks(&changes, context, old_text.len() + new_text.len()),
+                assemble_unified_hunks(
+                    &changes,
+                    context,
+                    inter_hunk_context,
+                    old_text.len() + new_text.len(),
+                ),
                 old_text,
             )
         }
@@ -5015,6 +5045,7 @@ fn compute_unified_hunks_normalized(
     old_text: &str,
     new_text: &str,
     context: usize,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     normalize: fn(&str) -> String,
 ) -> String {
@@ -5059,7 +5090,12 @@ fn compute_unified_hunks_normalized(
         .into_iter()
         .map(|(tag, text)| (tag, text, true))
         .collect();
-    assemble_unified_hunks(&changes_with_eol, context, old_text.len() + new_text.len())
+    assemble_unified_hunks(
+        &changes_with_eol,
+        context,
+        inter_hunk_context,
+        old_text.len() + new_text.len(),
+    )
 }
 
 /// A contiguous change group of a diff: `chg1` old lines starting at 0-based old
@@ -5074,6 +5110,7 @@ struct DiffChangeGroup {
     ignore: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_unified_hunks_with_options(
     old_text: &str,
     new_text: &str,
@@ -5082,38 +5119,56 @@ pub(crate) fn compute_unified_hunks_with_options(
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     function_context: bool,
+    inter_hunk_context: usize,
 ) -> String {
     if function_context {
         compute_unified_hunks_function_context_inner(
             old_text,
             new_text,
             context,
+            inter_hunk_context,
             diff_algorithm,
             ws_normalize,
             ignore_blank,
         )
     } else if ignore_blank {
-        match ws_normalize {
-            Some(normalize) => compute_unified_hunks_ignore_blank_normalized(
-                old_text,
-                new_text,
-                context,
-                diff_algorithm,
-                normalize,
-            ),
-            None => compute_unified_hunks_ignore_blank(old_text, new_text, context, diff_algorithm),
-        }
+        compute_unified_hunks_ignore_blank_inner(
+            old_text,
+            new_text,
+            context,
+            inter_hunk_context,
+            diff_algorithm,
+            ws_normalize,
+        )
     } else if let Some(normalize) = ws_normalize {
-        compute_unified_hunks_normalized(old_text, new_text, context, diff_algorithm, normalize)
+        compute_unified_hunks_normalized(
+            old_text,
+            new_text,
+            context,
+            inter_hunk_context,
+            diff_algorithm,
+            normalize,
+        )
     } else {
-        compute_unified_hunks(old_text, new_text, context, diff_algorithm)
+        compute_unified_hunks_with_inter_hunk_context(
+            old_text,
+            new_text,
+            context,
+            inter_hunk_context,
+            diff_algorithm,
+        )
     }
 }
 
 /// Mirror Git's `xdl_get_hunk` merge loop starting at `start`, returning the
 /// index of the last change group included in the hunk.
-fn extend_hunk_group(groups: &[DiffChangeGroup], start: usize, context: usize) -> usize {
-    let max_common = context.saturating_mul(2);
+fn extend_hunk_group(
+    groups: &[DiffChangeGroup],
+    start: usize,
+    context: usize,
+    inter_hunk_context: usize,
+) -> usize {
+    let max_common = context.saturating_mul(2).saturating_add(inter_hunk_context);
     let max_ignorable = context;
     let mut lxch = start;
     let mut ignored = 0usize;
@@ -5153,6 +5208,7 @@ fn compute_unified_hunks_function_context_inner(
     old_text: &str,
     new_text: &str,
     context: usize,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
@@ -5302,7 +5358,7 @@ fn compute_unified_hunks_function_context_inner(
             }
         }
 
-        let mut lxch = extend_hunk_group(&groups, start, context);
+        let mut lxch = extend_hunk_group(&groups, start, context, inter_hunk_context);
 
         let first = &groups[start];
         let last = &groups[lxch];
@@ -5351,7 +5407,7 @@ fn compute_unified_hunks_function_context_inner(
                     && next_g.i1 <= fe1
                     && !(next_g.i1 == fe1 && next_g.chg1 > 0 && is_func_line(fe1))
                 {
-                    lxch = extend_hunk_group(&groups, lxch + 1, context);
+                    lxch = extend_hunk_group(&groups, lxch + 1, context, inter_hunk_context);
                     let new_last = &groups[lxch];
                     let tail1 = nrec1 - (new_last.i1 + new_last.chg1);
                     let tail2 = nrec2 - (new_last.i2 + new_last.chg2);
@@ -5380,7 +5436,7 @@ fn compute_unified_hunks_function_context_inner(
                 if let Some(next_g) = groups.get(lxch + 1)
                     && next_g.i1 <= nrec1
                 {
-                    lxch = extend_hunk_group(&groups, lxch + 1, context);
+                    lxch = extend_hunk_group(&groups, lxch + 1, context, inter_hunk_context);
                     let new_last = &groups[lxch];
                     let tail1 = nrec1 - (new_last.i1 + new_last.chg1);
                     let tail2 = nrec2 - (new_last.i2 + new_last.chg2);
@@ -5481,17 +5537,19 @@ fn compute_unified_hunks_function_context_inner(
 /// line. For files whose final line lacks a trailing newline this may diverge from
 /// Git — exactly as `libra diff` / `-w` / `-U<n>` already do. The flag is faithful
 /// for all newline-terminated files (the domain Libra models).
+#[cfg(test)]
 fn compute_unified_hunks_ignore_blank(
     old_text: &str,
     new_text: &str,
     context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
-    compute_unified_hunks_ignore_blank_inner(old_text, new_text, context, diff_algorithm, None)
+    compute_unified_hunks_ignore_blank_inner(old_text, new_text, context, 0, diff_algorithm, None)
 }
 
 /// `--ignore-blank-lines` composed with a whitespace normalizer (see
 /// [`compute_unified_hunks_ignore_blank`]).
+#[cfg(test)]
 fn compute_unified_hunks_ignore_blank_normalized(
     old_text: &str,
     new_text: &str,
@@ -5503,6 +5561,7 @@ fn compute_unified_hunks_ignore_blank_normalized(
         old_text,
         new_text,
         context,
+        0,
         diff_algorithm,
         Some(normalize),
     )
@@ -5512,6 +5571,7 @@ fn compute_unified_hunks_ignore_blank_inner(
     old_text: &str,
     new_text: &str,
     context: usize,
+    inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     normalize: Option<fn(&str) -> String>,
 ) -> String {
@@ -5640,7 +5700,6 @@ fn compute_unified_hunks_ignore_blank_inner(
         g.ignore = old_blank && new_blank;
     }
 
-    let max_common = context.saturating_mul(2);
     let max_ignorable = context;
     let mut out = String::with_capacity(((old_text.len() + new_text.len()) / 16).max(256));
 
@@ -5670,33 +5729,7 @@ fn compute_unified_hunks_ignore_blank_inner(
         }
 
         // `xdl_get_hunk`: find `lxch` (last group in this hunk).
-        let mut lxch = start;
-        let mut ignored = 0usize;
-        let mut prev = start;
-        let mut idx = start + 1;
-        while idx < groups.len() {
-            let distance = groups[idx].i1 - (groups[prev].i1 + groups[prev].chg1);
-            if distance > max_common {
-                break;
-            }
-            if distance < max_ignorable && (!groups[idx].ignore || lxch == prev) {
-                lxch = idx;
-                ignored = 0;
-            } else if distance < max_ignorable && groups[idx].ignore {
-                ignored += groups[idx].chg2;
-            } else if lxch != prev
-                && groups[idx].i1 + ignored > groups[lxch].i1 + groups[lxch].chg1 + max_common
-            {
-                break;
-            } else if !groups[idx].ignore {
-                lxch = idx;
-                ignored = 0;
-            } else {
-                ignored += groups[idx].chg2;
-            }
-            prev = idx;
-            idx += 1;
-        }
+        let lxch = extend_hunk_group(&groups, start, context, inter_hunk_context);
 
         // Context calculation (non-funccontext path of `xdl_emit_diff`).
         let first = &groups[start];
@@ -5747,7 +5780,7 @@ fn compute_unified_hunks_ignore_blank_inner(
         start = lxch + 1;
     }
 
-    out
+    append_function_context(out, old_text)
 }
 
 /// Count added (`+`) and removed (`-`) lines in a unified-diff hunk BODY (no file
@@ -5777,6 +5810,7 @@ fn count_body_changes(body: &str) -> (usize, usize) {
 fn assemble_unified_hunks(
     changes: &[(ChangeTag, &str, bool)],
     context: usize,
+    inter_hunk_context: usize,
     size_hint: usize,
 ) -> String {
     let mut out = String::with_capacity((size_hint / 16).max(256));
@@ -5788,8 +5822,14 @@ fn assemble_unified_hunks(
     let mut in_hunk = false;
     let mut last_old_seen = 0usize;
     let mut last_new_seen = 0usize;
+    let mut hunk_anchor_old = 0usize;
+    let mut hunk_anchor_new = 0usize;
     let mut old_line_no = 1usize;
     let mut new_line_no = 1usize;
+    // Maximum number of unchanged lines between two changes that still fuse
+    // into a single hunk: `2 * context` (adjacent context windows) plus up to
+    // `inter_hunk_context` intervening lines.
+    let max_common = context.saturating_mul(2).saturating_add(inter_hunk_context);
 
     for &(tag, line, has_newline) in changes {
         match tag {
@@ -5802,15 +5842,15 @@ fn assemble_unified_hunks(
                 );
                 if in_hunk {
                     eq_run.push(entry);
-                    // Flush once trailing equal lines exceed 2*context (saturating
-                    // so a huge caller-supplied `context` cannot overflow).
-                    if eq_run.len() > context.saturating_mul(2) {
+                    if eq_run.len() > max_common {
                         flush_unified_hunk(
                             &mut out,
                             &mut cur_hunk,
                             &mut eq_run,
                             &mut prefix_ctx,
                             context,
+                            hunk_anchor_old,
+                            hunk_anchor_new,
                             &mut last_old_seen,
                             &mut last_new_seen,
                         );
@@ -5828,11 +5868,9 @@ fn assemble_unified_hunks(
                 }
                 // Record this equal line as the last consumed position on both
                 // sides, AFTER any flush above. A flush therefore anchors the
-                // just-closed hunk at the pre-line state, while the next zero-count
-                // hunk side (a pure insert/delete) anchors just after this line.
-                // This is essential at -U0, where the equal line separating two
-                // pure hunks is dropped rather than emitted as context — without
-                // it the second hunk would fall back to a stale anchor.
+                // just-closed hunk at `hunk_anchor_*` (the pre-hunk position),
+                // while the next zero-count hunk side (a pure insert/delete)
+                // anchors just after this line.
                 last_old_seen = old_line_no;
                 last_new_seen = new_line_no;
                 old_line_no += 1;
@@ -5842,6 +5880,8 @@ fn assemble_unified_hunks(
                 let entry = UnifiedEditLine::Delete(old_line_no, line, has_newline);
                 old_line_no += 1;
                 if !in_hunk {
+                    hunk_anchor_old = last_old_seen;
+                    hunk_anchor_new = last_new_seen;
                     cur_hunk.extend(prefix_ctx.iter().copied());
                     prefix_ctx.clear();
                     in_hunk = true;
@@ -5855,6 +5895,8 @@ fn assemble_unified_hunks(
                 let entry = UnifiedEditLine::Insert(new_line_no, line, has_newline);
                 new_line_no += 1;
                 if !in_hunk {
+                    hunk_anchor_old = last_old_seen;
+                    hunk_anchor_new = last_new_seen;
                     cur_hunk.extend(prefix_ctx.iter().copied());
                     prefix_ctx.clear();
                     in_hunk = true;
@@ -5874,6 +5916,8 @@ fn assemble_unified_hunks(
             &mut eq_run,
             &mut prefix_ctx,
             context,
+            hunk_anchor_old,
+            hunk_anchor_new,
             &mut last_old_seen,
             &mut last_new_seen,
         );
@@ -5884,12 +5928,15 @@ fn assemble_unified_hunks(
 
 /// Flush the current hunk to `out`, taking up to `context` trailing equal lines
 /// and preserving up to `context` of them as the prefix of the next hunk.
+#[allow(clippy::too_many_arguments)]
 fn flush_unified_hunk<'a>(
     out: &mut String,
     cur_hunk: &mut Vec<UnifiedEditLine<'a>>,
     eq_run: &mut Vec<UnifiedEditLine<'a>>,
     prefix_ctx: &mut VecDeque<UnifiedEditLine<'a>>,
     context: usize,
+    hunk_anchor_old: usize,
+    hunk_anchor_new: usize,
     last_old_seen: &mut usize,
     last_new_seen: &mut usize,
 ) {
@@ -5933,12 +5980,10 @@ fn flush_unified_hunk<'a>(
 
     // For a zero-count side (pure insert → no old lines, pure delete → no new
     // lines, including whole new/deleted files) anchor at the last consumed line
-    // on that side, matching Git: `@@ -k,0 …` after old line k, `… +k,0 @@` after
-    // new line k, and `-0,0` / `+0,0` at the start of file. `last_*_seen` is
-    // advanced both by emitted hunk lines and by equal lines scanned outside a
-    // hunk, so the anchor is correct even at -U0 (where no context enters a hunk).
-    let old_start = old_first.unwrap_or(*last_old_seen);
-    let new_start = new_first.unwrap_or(*last_new_seen);
+    // on that side before this hunk began, matching Git: `@@ -k,0 …` after old
+    // line k, `… +k,0 @@` after new line k, and `-0,0` / `+0,0` at start of file.
+    let old_start = old_first.unwrap_or(hunk_anchor_old);
+    let new_start = new_first.unwrap_or(hunk_anchor_new);
     let _ = writeln!(
         out,
         "{}",

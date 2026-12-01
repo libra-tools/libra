@@ -3640,7 +3640,6 @@ fn diff_unimplemented_options_are_classified() {
     let root = repo.path();
     for args in [
         vec!["diff", "--stat-name-width=20"],
-        vec!["diff", "--inter-hunk-context=3"],
         vec!["diff", "-I", "needle"],
         vec!["diff", "-B"],
         vec!["diff", "--cc", "--raw"],
@@ -5075,4 +5074,251 @@ fn function_context_with_ignore_blank_lines() {
         String::from_utf8_lossy(&g_w3.stdout),
         "AC8 --ignore-blank-lines -W must match Git verbatim"
     );
+}
+
+fn diff09_init_pair(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempfile::tempdir().expect("libra tempdir");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    let git_repo = tempfile::tempdir().expect("git tempdir");
+
+    for (name, content) in files {
+        fs::write(libra_repo.path().join(name), content).expect("write libra fixture");
+        fs::write(git_repo.path().join(name), content).expect("write git fixture");
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["add", "."], libra_repo.path()),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "initial", "--no-verify"],
+            libra_repo.path(),
+        ),
+        "libra commit",
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = diff08_git(git_repo.path(), args);
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main", "."]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    (libra_repo, git_repo)
+}
+
+/// DIFF-09 (V1 / AC1–AC4): `--inter-hunk-context=<n>` merges close hunks when
+/// the gap between context-expanded hunks is `<= N` and keeps them separate at
+/// `N + 1`, under both default `-U3` and `-U0`.
+#[test]
+fn inter_hunk_context_merges_close_hunks() {
+    let base_a: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    let (libra_repo, git_repo) = diff09_init_pair(&[("a.txt", &base_a)]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let count_hunks = |stdout: &[u8]| -> usize {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|l| l.starts_with("@@ "))
+            .count()
+    };
+
+    let make_a = |line1: usize, line2: usize| -> String {
+        (1..=20)
+            .map(|i| {
+                if i == line1 || i == line2 {
+                    format!("X{i}\n")
+                } else {
+                    format!("{i}\n")
+                }
+            })
+            .collect()
+    };
+
+    // AC1 (subcase A): `-U3` with edits at lines 3 & 11 (expanded gap = 1 <= 2) merges to 1 hunk.
+    {
+        let content = make_a(3, 11);
+        fs::write(lp.join("a.txt"), &content).expect("write libra A");
+        fs::write(gp.join("a.txt"), &content).expect("write git A");
+
+        let g_ctrl = diff08_git(gp, &["diff"]);
+        let g_out = diff08_git(gp, &["diff", "--inter-hunk-context=2"]);
+        let l_out = run_libra_command(&["diff", "--inter-hunk-context=2"], lp);
+        assert_cli_success(&l_out, "AC1 libra --inter-hunk-context=2");
+        assert!(l_out.stderr.is_empty(), "AC1 stderr must be empty");
+        assert_ne!(
+            g_out.stdout, g_ctrl.stdout,
+            "AC1 fixture control: --inter-hunk-context=2 must differ from default"
+        );
+        assert_eq!(count_hunks(&l_out.stdout), 1, "AC1 must merge into 1 hunk");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC1 must match Git verbatim"
+        );
+    }
+
+    // AC2 (subcase B): `-U0` with edits at lines 3 & 6 (gap = 2 <= 2) merges to 1 hunk.
+    {
+        let content = make_a(3, 6);
+        fs::write(lp.join("a.txt"), &content).expect("write libra B");
+        fs::write(gp.join("a.txt"), &content).expect("write git B");
+
+        let g_ctrl = diff08_git(gp, &["diff", "-U0"]);
+        let g_out = diff08_git(gp, &["diff", "-U0", "--inter-hunk-context=2"]);
+        let l_out = run_libra_command(&["diff", "-U0", "--inter-hunk-context=2"], lp);
+        assert_cli_success(&l_out, "AC2 libra -U0 --inter-hunk-context=2");
+        assert!(l_out.stderr.is_empty(), "AC2 stderr must be empty");
+        assert_ne!(
+            g_out.stdout, g_ctrl.stdout,
+            "AC2 fixture control: -U0 --inter-hunk-context=2 must differ from -U0"
+        );
+        assert_eq!(count_hunks(&l_out.stdout), 1, "AC2 must merge into 1 hunk");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC2 must match Git verbatim"
+        );
+    }
+
+    // AC3 (subcase C): `-U3` with edits at lines 3 & 13 (expanded gap = 3 = N+1) stays 2 hunks.
+    {
+        let content = make_a(3, 13);
+        fs::write(lp.join("a.txt"), &content).expect("write libra C");
+        fs::write(gp.join("a.txt"), &content).expect("write git C");
+
+        let g_out = diff08_git(gp, &["diff", "--inter-hunk-context=2"]);
+        let l_out = run_libra_command(&["diff", "--inter-hunk-context=2"], lp);
+        assert_cli_success(&l_out, "AC3 libra --inter-hunk-context=2");
+        assert!(l_out.stderr.is_empty(), "AC3 stderr must be empty");
+        assert_eq!(count_hunks(&l_out.stdout), 2, "AC3 must stay 2 hunks");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC3 must match Git verbatim"
+        );
+    }
+
+    // AC4 (subcase D): `-U0` with edits at lines 3 & 7 (gap = 3 = N+1) stays 2 hunks.
+    {
+        let content = make_a(3, 7);
+        fs::write(lp.join("a.txt"), &content).expect("write libra D");
+        fs::write(gp.join("a.txt"), &content).expect("write git D");
+
+        let g_out = diff08_git(gp, &["diff", "-U0", "--inter-hunk-context=2"]);
+        let l_out = run_libra_command(&["diff", "-U0", "--inter-hunk-context=2"], lp);
+        assert_cli_success(&l_out, "AC4 libra -U0 --inter-hunk-context=2");
+        assert!(l_out.stderr.is_empty(), "AC4 stderr must be empty");
+        assert_eq!(count_hunks(&l_out.stdout), 2, "AC4 must stay 2 hunks");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC4 must match Git verbatim"
+        );
+    }
+}
+
+/// DIFF-09 (V2 / AC5–AC6): `--inter-hunk-context` composes with
+/// `--ignore-blank-lines` (t4015:311 and subcase E) verbatim with Git.
+#[test]
+fn inter_hunk_context_with_ignore_blank_lines() {
+    // AC5: replicate Git's `t4015-diff-whitespace.sh:311` (`--inter-hunk-context=100
+    // --ignore-blank-lines` with leading/trailing blank-only edits and real edits).
+    {
+        let old_x = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
+        let new_x =
+            "1\n\n2\n3\n4\n5\nX6\n7\n8\n9\n10\n\n11\n12\n13\nX14\n15\n16\n17\n18\n19\n\n20\n";
+        let (libra_repo, git_repo) = diff09_init_pair(&[("x", old_x)]);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        fs::write(lp.join("x"), new_x).expect("write libra x");
+        fs::write(gp.join("x"), new_x).expect("write git x");
+
+        let g_out = diff08_git(
+            gp,
+            &["diff", "--inter-hunk-context=100", "--ignore-blank-lines"],
+        );
+        let l_out = run_libra_command(
+            &["diff", "--inter-hunk-context=100", "--ignore-blank-lines"],
+            lp,
+        );
+        assert_cli_success(
+            &l_out,
+            "AC5 libra --inter-hunk-context=100 --ignore-blank-lines",
+        );
+        assert!(l_out.stderr.is_empty(), "AC5 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC5 must match Git verbatim"
+        );
+    }
+
+    // AC6 (subcase E): `b.txt` = 1..30, lines 3 -> `three`, 13 -> `thirteen`,
+    // blank line inserted after line 27.
+    {
+        let base_b: String = (1..=30).map(|i| format!("{i}\n")).collect();
+        let (libra_repo, git_repo) = diff09_init_pair(&[("b.txt", &base_b)]);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let mut lines: Vec<String> = (1..=30).map(|i| format!("{i}\n")).collect();
+        lines[2] = "three\n".to_string();
+        lines[12] = "thirteen\n".to_string();
+        lines.insert(27, "\n".to_string());
+        let mod_b: String = lines.concat();
+        fs::write(lp.join("b.txt"), &mod_b).expect("write libra b.txt");
+        fs::write(gp.join("b.txt"), &mod_b).expect("write git b.txt");
+
+        let g_ctrl_blank = diff08_git(gp, &["diff", "--ignore-blank-lines", "--", "b.txt"]);
+        let g_ctrl_inter = diff08_git(gp, &["diff", "--inter-hunk-context=3", "--", "b.txt"]);
+        let g_out = diff08_git(
+            gp,
+            &[
+                "diff",
+                "--inter-hunk-context=3",
+                "--ignore-blank-lines",
+                "--",
+                "b.txt",
+            ],
+        );
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--inter-hunk-context=3",
+                "--ignore-blank-lines",
+                "--",
+                "b.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(
+            &l_out,
+            "AC6 libra --inter-hunk-context=3 --ignore-blank-lines",
+        );
+        assert!(l_out.stderr.is_empty(), "AC6 stderr must be empty");
+        assert_ne!(
+            g_out.stdout, g_ctrl_blank.stdout,
+            "AC6 fixture control: must differ from --ignore-blank-lines alone"
+        );
+        assert_ne!(
+            g_out.stdout, g_ctrl_inter.stdout,
+            "AC6 fixture control: must differ from --inter-hunk-context=3 alone"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC6 must match Git verbatim"
+        );
+    }
 }

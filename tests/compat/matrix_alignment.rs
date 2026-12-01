@@ -424,3 +424,547 @@ fn compatibility_governance_roadmap_marks_current_surfaces_without_batch_status(
 }
 // A successful Cargo process can select zero tests. Exercise the workflow's
 // actual shell step with a private stub rather than accepting its exit alone.
+
+mod sc01_support {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::{Command, Output},
+    };
+
+    use sha2::{Digest, Sha256};
+
+    pub const SC01_ARGVS: &[&[&str]] = &[
+        &["sparse-checkout", "init", "--no-cone"],
+        &["sparse-checkout", "set", "a"],
+        &["sparse-checkout", "--help"],
+    ];
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum EntryKind {
+        Dir,
+        File(String),
+        Symlink(PathBuf),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SnapshotEntry {
+        pub kind: EntryKind,
+        pub mode: Option<u32>,
+    }
+
+    pub fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
+        let mut out = BTreeMap::new();
+        if !root.exists() {
+            return out;
+        }
+        collect_snapshot(root, root, &mut out);
+        out
+    }
+
+    fn collect_snapshot(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, SnapshotEntry>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.permissions().mode() & 0o7777)
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+
+            let kind = if meta.file_type().is_symlink() {
+                EntryKind::Symlink(fs::read_link(&path).expect("read_link"))
+            } else if meta.is_dir() {
+                collect_snapshot(root, &path, out);
+                EntryKind::Dir
+            } else {
+                let bytes = fs::read(&path).expect("read file for snapshot");
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                EntryKind::File(digest)
+            };
+            out.insert(rel, SnapshotEntry { kind, mode });
+        }
+    }
+
+    pub struct ScFixture {
+        _work_guard: tempfile::TempDir,
+        _home_guard: tempfile::TempDir,
+        pub work_dir: PathBuf,
+        pub home_dir: PathBuf,
+    }
+
+    impl ScFixture {
+        pub fn non_repo() -> Self {
+            let work_guard = tempfile::tempdir().expect("create non-repo tempdir");
+            let home_guard = tempfile::tempdir().expect("create isolated home tempdir");
+            let work_dir = work_guard.path().to_path_buf();
+            let home_dir = home_guard.path().to_path_buf();
+            fs::write(work_dir.join("note.txt"), b"untouched\n").expect("seed non-repo file");
+            Self {
+                _work_guard: work_guard,
+                _home_guard: home_guard,
+                work_dir,
+                home_dir,
+            }
+        }
+
+        pub fn repo() -> Self {
+            let work_guard = tempfile::tempdir().expect("create repo tempdir");
+            let home_guard = tempfile::tempdir().expect("create isolated home tempdir");
+            let work_dir = work_guard.path().to_path_buf();
+            let home_dir = home_guard.path().to_path_buf();
+            let fixture = Self {
+                _work_guard: work_guard,
+                _home_guard: home_guard,
+                work_dir,
+                home_dir,
+            };
+
+            let init = fixture.run(&["init"], false);
+            assert!(
+                init.status.success(),
+                "init failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+            let cfg_name = fixture.run(&["config", "user.name", "SC Test"], false);
+            assert!(cfg_name.status.success());
+            let cfg_email = fixture.run(&["config", "user.email", "sc@example.test"], false);
+            assert!(cfg_email.status.success());
+            fs::write(fixture.work_dir.join("tracked.txt"), b"hello\n").expect("write tracked.txt");
+            let add = fixture.run(&["add", "tracked.txt"], false);
+            assert!(add.status.success());
+            let commit = fixture.run(&["commit", "-m", "initial", "--no-verify"], false);
+            assert!(
+                commit.status.success(),
+                "commit failed: {}",
+                String::from_utf8_lossy(&commit.stderr)
+            );
+            fixture
+        }
+
+        pub fn run(&self, args: &[&str], fine_exit_codes: bool) -> Output {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+            cmd.args(args)
+                .current_dir(&self.work_dir)
+                .env_remove("LIBRA_FINE_EXIT_CODES")
+                .env_remove("LIBRA_OUTPUT")
+                .env_remove("NO_COLOR")
+                .env_remove("CLICOLOR")
+                .env_remove("CLICOLOR_FORCE")
+                .env("HOME", &self.home_dir)
+                .env("XDG_CONFIG_HOME", self.home_dir.join(".config"))
+                .env("LIBRA_HOME", self.home_dir.join(".libra-home"))
+                .env(
+                    "LIBRA_CONFIG_GLOBAL_DB",
+                    self.home_dir.join("global-config.db"),
+                )
+                .env(
+                    "LIBRA_CONFIG_SYSTEM_DB",
+                    self.home_dir.join("system-config.db"),
+                );
+            if fine_exit_codes {
+                cmd.env("LIBRA_FINE_EXIT_CODES", "1");
+            }
+            cmd.output().expect("execute libra binary")
+        }
+    }
+
+    pub fn prepend<'a>(prefix: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(rest.len() + 1);
+        out.push(prefix);
+        out.extend_from_slice(rest);
+        out
+    }
+
+    pub fn parse_json_stderr(output: &Output) -> serde_json::Value {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        serde_json::from_str(stderr.trim())
+            .unwrap_or_else(|err| panic!("expected JSON stderr, got error {err}: {stderr}"))
+    }
+
+    pub fn assert_declined_hit(output: &Output, label: &str) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(128),
+            "{label}: expected exit 128, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("LBR-UNSUPPORTED-001"),
+            "{label}: expected LBR-UNSUPPORTED-001, stderr={stderr}"
+        );
+    }
+}
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use sc01_support::{
+    SC01_ARGVS, ScFixture, SnapshotEntry, assert_declined_hit, parse_json_stderr, prepend,
+    snapshot_tree,
+};
+
+#[test]
+fn sc01_a01() {
+    let fixture = ScFixture::repo();
+    let output = fixture.run(&["sparse-checkout", "init", "--no-cone"], false);
+    assert_declined_hit(&output, "A01 in-repo init --no-cone");
+}
+
+#[test]
+fn sc01_a02() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["sparse-checkout", "init", "--no-cone"], false);
+    assert_declined_hit(&output, "A02 non-repo init --no-cone");
+}
+
+#[test]
+fn sc01_a03() {
+    let fixture = ScFixture::repo();
+    let output = fixture.run(&["sparse-checkout", "set", "a"], false);
+    assert_declined_hit(&output, "A03 in-repo set a");
+}
+
+#[test]
+fn sc01_a04() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["sparse-checkout", "set", "a"], false);
+    assert_declined_hit(&output, "A04 non-repo set a");
+}
+
+#[test]
+fn sc01_a05() {
+    let fixture = ScFixture::repo();
+    let output = fixture.run(&["sparse-checkout", "--help"], false);
+    assert_declined_hit(&output, "A05 in-repo --help");
+}
+
+#[test]
+fn sc01_a06() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["sparse-checkout", "--help"], false);
+    assert_declined_hit(&output, "A06 non-repo --help");
+}
+
+#[test]
+fn sc01_a07() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            assert_eq!(
+                output.status.code(),
+                Some(128),
+                "A07 default exit for {argv:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a08() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, true);
+            assert_eq!(
+                output.status.code(),
+                Some(8),
+                "A08 fine exit for {argv:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a09() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("LBR-UNSUPPORTED-001"),
+                "A09 stderr missing LBR-UNSUPPORTED-001 for {argv:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a10() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default();
+            assert!(
+                first_line.contains("D10"),
+                "A10 main message must reference D10 for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a11() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default().to_lowercase();
+            assert!(
+                first_line.contains("does not materialize"),
+                "A11 main message must state non-materialization for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a12() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default();
+            assert!(
+                !first_line.contains("is not a libra command"),
+                "A12 main message must not use unknown-command wording for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a13() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("similar subcommand") && !stderr.contains("sparse-view"),
+                "A13 must not emit misleading sparse-view similarity hint for {argv:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a14() {
+    let fixture = ScFixture::non_repo();
+    let before_work = snapshot_tree(&fixture.work_dir);
+    let before_home = snapshot_tree(&fixture.home_dir);
+    for argv in SC01_ARGVS {
+        for fine in [false, true] {
+            let _ = fixture.run(argv, fine);
+            let _ = fixture.run(&prepend("--json", argv), fine);
+            let _ = fixture.run(&prepend("--machine", argv), fine);
+        }
+    }
+    assert_eq!(snapshot_tree(&fixture.work_dir), before_work);
+    assert_eq!(snapshot_tree(&fixture.home_dir), before_home);
+}
+
+#[test]
+fn sc01_a15() {
+    let fixture = ScFixture::repo();
+    let filter_wt_index_objects = |snap: BTreeMap<PathBuf, SnapshotEntry>| {
+        snap.into_iter()
+            .filter(|(rel, _)| {
+                !rel.starts_with(Path::new(".libra"))
+                    || rel == Path::new(".libra/index")
+                    || rel.starts_with(Path::new(".libra/objects"))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
+    for argv in SC01_ARGVS {
+        let _ = fixture.run(argv, false);
+        let _ = fixture.run(&prepend("--json", argv), false);
+        let _ = fixture.run(&prepend("--machine", argv), false);
+    }
+    let after = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn sc01_a16() {
+    let fixture = ScFixture::repo();
+    let before_work = snapshot_tree(&fixture.work_dir);
+    let before_home = snapshot_tree(&fixture.home_dir);
+    for argv in SC01_ARGVS {
+        let _ = fixture.run(argv, false);
+        let _ = fixture.run(&prepend("--json", argv), false);
+        let _ = fixture.run(&prepend("--machine", argv), false);
+    }
+    assert_eq!(
+        snapshot_tree(&fixture.work_dir),
+        before_work,
+        "repo SQLite/WAL/SHM and config must remain byte-identical"
+    );
+    assert_eq!(
+        snapshot_tree(&fixture.home_dir),
+        before_home,
+        "isolated global config DB must remain byte-identical"
+    );
+}
+
+#[test]
+fn sc01_a17() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let _ = fixture.run(argv, false);
+            let _ = fixture.run(&prepend("--json", argv), false);
+            let _ = fixture.run(&prepend("--machine", argv), false);
+        }
+        for forbidden in [
+            ".libra/info/sparse-checkout",
+            ".libra/sparse-checkout",
+            ".git/info/sparse-checkout",
+            "sparse-checkout",
+        ] {
+            assert!(
+                !fixture.work_dir.join(forbidden).exists(),
+                "A17 forbidden sparse state file created: {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc01_a18() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let json = parse_json_stderr(&output);
+            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+        }
+    }
+}
+
+#[test]
+fn sc01_a19() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            for (fine, expected) in [(false, 128), (true, 8)] {
+                let output = fixture.run(&prepend("--json", argv), fine);
+                let json = parse_json_stderr(&output);
+                assert_eq!(output.status.code(), Some(expected));
+                assert_eq!(json["exit_code"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sc01_a20() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--machine", argv), false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
+            let json = parse_json_stderr(&output);
+            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+        }
+    }
+}
+
+#[test]
+fn sc01_a21() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            for (fine, expected) in [(false, 128), (true, 8)] {
+                let output = fixture.run(&prepend("--machine", argv), fine);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
+                let json = parse_json_stderr(&output);
+                assert_eq!(output.status.code(), Some(expected));
+                assert_eq!(json["exit_code"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sc01_a22() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["name-rev"], false);
+    assert_eq!(output.status.code(), Some(129));
+}
+
+#[test]
+fn sc01_a23() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["name-rev"], true);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn sc01_a24() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["name-rev"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-001"),
+        "A24 expected LBR-CLI-001, got: {stderr}"
+    );
+}
+
+#[test]
+fn sc01_a25() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["code"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra code` was removed"),
+        "A25 missing code removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sc01_a26() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["usage"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra usage` was removed"),
+        "A26 missing usage removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sc01_a27() {
+    let fixture = ScFixture::non_repo();
+    let output = fixture.run(&["publish"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra publish` was removed"),
+        "A27 missing publish removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sc01_a28() {
+    let fixture = ScFixture::repo();
+    for argv in [
+        &["status", "sparse-checkout"][..],
+        &["log", "--grep=sparse-checkout"][..],
+        &["rev-parse", "sparse-checkout"][..],
+    ] {
+        let output = fixture.run(argv, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("LBR-UNSUPPORTED-001"),
+            "A28 non-top-level token {argv:?} must not trigger declined branch: {stderr}"
+        );
+    }
+}

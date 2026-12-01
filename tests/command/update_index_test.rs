@@ -3079,3 +3079,1964 @@ fn ux02_phantom_oid_accepted() {
     let ls = run_libra_command(&["ls-files", "-s", "--", "ph"], fx.repo.path());
     assert_eq!(stdout_trimmed(&ls), format!("100644 {phantom} 0\tph"));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #540 UX-04: `--again` (149 integration gates: 36 success + 113 refusal)
+// ---------------------------------------------------------------------------
+
+fn ux_hash_object(repo: &std::path::Path, path: &str) -> String {
+    let out = run_libra_command(&["hash-object", path], repo);
+    assert!(
+        out.status.success(),
+        "hash-object {path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout_trimmed(&out)
+}
+
+fn ux_rev_parse(repo: &std::path::Path, rev: &str) -> String {
+    let out = run_libra_command(&["rev-parse", rev], repo);
+    assert!(
+        out.status.success(),
+        "rev-parse {rev} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout_trimmed(&out)
+}
+
+fn ux_loose_object_path(repo: &std::path::Path, oid: &str) -> std::path::PathBuf {
+    repo.join(".libra/objects").join(&oid[..2]).join(&oid[2..])
+}
+
+fn ux_fixture_a0() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), "hello world\n").unwrap();
+    fs::write(repo.path().join("file2"), "goodbye people\n").unwrap();
+    let out = run_libra_command(&["update-index", "--add", "file1", "file2"], repo.path());
+    assert!(
+        out.status.success(),
+        "F-A0 stage failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    repo
+}
+
+fn ux_fixture_a1() -> tempfile::TempDir {
+    let repo = ux_fixture_a0();
+    super::configure_identity_via_cli(repo.path());
+    let commit = run_libra_command(&["commit", "-m", "initial", "--no-verify"], repo.path());
+    assert!(
+        commit.status.success(),
+        "F-A1 commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    fs::write(repo.path().join("file2"), "staged\n").unwrap();
+    let stage = run_libra_command(&["update-index", "file2"], repo.path());
+    assert!(
+        stage.status.success(),
+        "F-A1 stage file2 failed: {}",
+        String::from_utf8_lossy(&stage.stderr)
+    );
+    fs::write(repo.path().join("file2"), "latest\n").unwrap();
+    fs::write(repo.path().join("file1"), "wt-only\n").unwrap();
+    repo
+}
+
+fn ux_fixture_a1_dir() -> tempfile::TempDir {
+    let repo = ux_fixture_a1();
+    fs::create_dir_all(repo.path().join("dir1")).unwrap();
+    fs::write(repo.path().join("dir1/file3"), "d1\n").unwrap();
+    let stage = run_libra_command(&["update-index", "--add", "dir1/file3"], repo.path());
+    assert!(
+        stage.status.success(),
+        "F-A1-DIR stage failed: {}",
+        String::from_utf8_lossy(&stage.stderr)
+    );
+    fs::write(repo.path().join("dir1/file3"), "d2\n").unwrap();
+    repo
+}
+
+fn ux_fixture_a1_sub() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), "hello world\n").unwrap();
+    fs::write(repo.path().join("file2"), "goodbye people\n").unwrap();
+    fs::create_dir_all(repo.path().join("dir1")).unwrap();
+    fs::write(repo.path().join("dir1/file3"), "d1\n").unwrap();
+    let stage = run_libra_command(
+        &["update-index", "--add", "file1", "file2", "dir1/file3"],
+        repo.path(),
+    );
+    assert!(stage.status.success());
+    super::configure_identity_via_cli(repo.path());
+    let commit = run_libra_command(&["commit", "-m", "initial", "--no-verify"], repo.path());
+    assert!(commit.status.success());
+    fs::write(repo.path().join("file2"), "staged\n").unwrap();
+    fs::write(repo.path().join("dir1/file3"), "d2\n").unwrap();
+    let restage = run_libra_command(&["update-index", "file2", "dir1/file3"], repo.path());
+    assert!(restage.status.success());
+    fs::write(repo.path().join("file2"), "latest\n").unwrap();
+    fs::write(repo.path().join("file1"), "wt-only\n").unwrap();
+    fs::write(repo.path().join("dir1/file3"), "d3\n").unwrap();
+    repo
+}
+
+fn ux_fixture_a1_det() -> tempfile::TempDir {
+    let repo = ux_fixture_a0();
+    super::configure_identity_via_cli(repo.path());
+    let commit = run_libra_command(&["commit", "-m", "initial", "--no-verify"], repo.path());
+    assert!(commit.status.success());
+    let detach = run_libra_command(&["switch", "--detach", "HEAD"], repo.path());
+    assert!(
+        detach.status.success(),
+        "F-A1-DET detach failed: {}",
+        String::from_utf8_lossy(&detach.stderr)
+    );
+    fs::write(repo.path().join("file2"), "staged\n").unwrap();
+    let stage = run_libra_command(&["update-index", "file2"], repo.path());
+    assert!(stage.status.success());
+    fs::write(repo.path().join("file2"), "latest\n").unwrap();
+    fs::write(repo.path().join("file1"), "wt-only\n").unwrap();
+    repo
+}
+
+struct UxCountingServer {
+    endpoint: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UxCountingServer {
+    fn start() -> Self {
+        use std::{
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting listener");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_clone = Arc::clone(&hits);
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        hits_clone.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            endpoint: format!("http://{addr}"),
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn env_pairs(&self) -> Vec<(&str, &str)> {
+        vec![
+            ("LIBRA_STORAGE_TYPE", "r2"),
+            ("LIBRA_STORAGE_ENDPOINT", self.endpoint.as_str()),
+            ("LIBRA_STORAGE_ALLOW_HTTP", "true"),
+            ("LIBRA_STORAGE_BUCKET", "b"),
+            ("LIBRA_STORAGE_REGION", "auto"),
+            ("LIBRA_STORAGE_ACCESS_KEY", "k"),
+            ("LIBRA_STORAGE_SECRET_KEY", "s"),
+        ]
+    }
+}
+
+impl Drop for UxCountingServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct Ux04Case {
+    _repo: tempfile::TempDir,
+    repo_root: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    expected_msg: String,
+    expected_hints: Vec<String>,
+    #[cfg(unix)]
+    restore_chmod: Option<std::path::PathBuf>,
+    skip: bool,
+}
+
+impl Drop for Ux04Case {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref dir) = self.restore_chmod {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+impl Ux04Case {
+    fn run(&self, prefix: &[&str]) -> std::process::Output {
+        let mut full: Vec<&str> = Vec::with_capacity(prefix.len() + self.argv.len());
+        full.extend_from_slice(prefix);
+        full.extend(self.argv.iter().map(String::as_str));
+        let env_refs: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        super::run_libra_command_with_env(&full, &self.cwd, &env_refs)
+    }
+}
+
+fn ux_expected_json_uf(code: &str, msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": code,
+        "category": "cli",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": msg,
+    })
+}
+
+macro_rules! ux04_refusal_gates {
+    // U-type (8 gates: exit 129, LBR-CLI-002, severity error)
+    (U, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], $setup:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_msg(&out.stderr, &format!("error: {}", case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_code(&out.stderr, "LBR-CLI-002");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let case: Ux04Case = $setup();
+            let idx = case.repo_root.join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = case.run(&[]);
+            assert_eq!(
+                before,
+                ux_file_snapshot(&idx),
+                "index must remain unchanged"
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--json"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
+            assert_eq!(actual, ux_expected_json_u(&case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
+            assert_eq!(actual, ux_expected_json_u(&case.expected_msg));
+        }
+    };
+    // UF-type (8 gates: exit 128, fatal, no hints)
+    (UF, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, $setup:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let case: Ux04Case = $setup();
+            let idx = case.repo_root.join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = case.run(&[]);
+            assert_eq!(
+                before,
+                ux_file_snapshot(&idx),
+                "index must remain unchanged"
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--json"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
+            assert_eq!(actual, ux_expected_json_uf($code, &case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
+            assert_eq!(actual, ux_expected_json_uf($code, &case.expected_msg));
+        }
+    };
+    // H-type (9 gates: exit 128, fatal, with hints)
+    (H, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, cat = $cat:expr, $setup:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let case: Ux04Case = $setup();
+            let idx = case.repo_root.join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = case.run(&[]);
+            assert_eq!(
+                before,
+                ux_file_snapshot(&idx),
+                "index must remain unchanged"
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_hint() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_hints(&out.stderr, &case.expected_hints);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--json"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON on stderr");
+            assert_eq!(
+                actual,
+                ux_expected_json_h($code, $cat, &case.expected_msg, &case.expected_hints)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(text.lines().count(), 1, "expected 1 line, got:\n{text}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&["--machine"]);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid machine JSON");
+            assert_eq!(
+                actual,
+                ux_expected_json_h($code, $cat, &case.expected_msg, &case.expected_hints)
+            );
+        }
+    };
+    // S-type prefix match (5 gates: N class)
+    (SPrefix, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident], code = $code:expr, $setup:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let case: Ux04Case = $setup();
+            if case.skip {
+                eprintln!("skipped (root)");
+                return;
+            }
+            let out = case.run(&[]);
+            let text = String::from_utf8_lossy(&out.stderr);
+            let first = text.lines().next().unwrap_or("");
+            assert!(
+                first.starts_with(&case.expected_msg),
+                "expected prefix {:?}, got {:?}\nfull stderr:\n{text}",
+                case.expected_msg,
+                first
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let case: Ux04Case = $setup();
+            if case.skip {
+                eprintln!("skipped (root)");
+                return;
+            }
+            let out = case.run(&[]);
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let case: Ux04Case = $setup();
+            if case.skip {
+                eprintln!("skipped (root)");
+                return;
+            }
+            let out = case.run(&[]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let case: Ux04Case = $setup();
+            if case.skip {
+                eprintln!("skipped (root)");
+                return;
+            }
+            let out = case.run(&[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let case: Ux04Case = $setup();
+            if case.skip {
+                eprintln!("skipped (root)");
+                return;
+            }
+            let idx = case.repo_root.join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = case.run(&[]);
+            assert_eq!(
+                before,
+                ux_file_snapshot(&idx),
+                "index must remain unchanged"
+            );
+        }
+    };
+    // S-type exact match (5 gates: F class)
+    (SExact, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident], code = $code:expr, $setup:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {}", case.expected_msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let case: Ux04Case = $setup();
+            let out = case.run(&[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let case: Ux04Case = $setup();
+            let idx = case.repo_root.join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = case.run(&[]);
+            assert_eq!(
+                before,
+                ux_file_snapshot(&idx),
+                "index must remain unchanged"
+            );
+        }
+    };
+}
+
+fn ux04_case_again_equals() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    fs::write(root.join("--again=file2"), "x\n").unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec![
+            "update-index".into(),
+            "--add".into(),
+            "--again=file2".into(),
+        ],
+        env: vec![],
+        expected_msg: "option `again' takes no value".into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_empty_pathspec_root() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into(), String::new()],
+        env: vec![],
+        expected_msg:
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths"
+                .into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_empty_pathspec_subdir() -> Ux04Case {
+    let repo = ux_fixture_a1_dir();
+    let root = repo.path().to_path_buf();
+    let cwd = root.join("dir1");
+    Ux04Case {
+        _repo: repo,
+        repo_root: root,
+        cwd,
+        argv: vec![
+            "update-index".into(),
+            "--force-remove".into(),
+            "--again".into(),
+            String::new(),
+        ],
+        env: vec![],
+        expected_msg:
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths"
+                .into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_missing_without_remove() -> Ux04Case {
+    let repo = ux_fixture_a0();
+    let root = repo.path().to_path_buf();
+    fs::remove_file(root.join("file1")).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![],
+        expected_msg: "fatal: cannot stage 'file1': ".into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_remove_again_stat_error() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let zdir = root.join("zdir");
+        fs::create_dir_all(&zdir).unwrap();
+        fs::write(zdir.join("f"), "z1\n").unwrap();
+        let stage = run_libra_command(&["update-index", "--add", "zdir/f"], &root);
+        assert!(stage.status.success());
+        fs::write(zdir.join("f"), "z2\n").unwrap();
+        if !is_root {
+            fs::set_permissions(&zdir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        Ux04Case {
+            _repo: repo,
+            repo_root: root.clone(),
+            cwd: root,
+            argv: vec!["update-index".into(), "--remove".into(), "--again".into()],
+            env: vec![],
+            expected_msg: "fatal: cannot stat 'zdir/f': ".into(),
+            expected_hints: vec![],
+            restore_chmod: if is_root { None } else { Some(zdir) },
+            skip: is_root,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ux04Case {
+            _repo: repo,
+            repo_root: root.clone(),
+            cwd: root,
+            argv: vec!["update-index".into(), "--remove".into(), "--again".into()],
+            env: vec![],
+            expected_msg: "fatal: cannot stat 'zdir/f': ".into(),
+            expected_hints: vec![],
+            skip: true,
+        }
+    }
+}
+
+fn ux04_case_partial_failure_atomic() -> Ux04Case {
+    let repo = ux_fixture_a0();
+    let root = repo.path().to_path_buf();
+    fs::write(root.join("file1"), "a\n").unwrap();
+    fs::remove_file(root.join("file2")).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![],
+        expected_msg: "fatal: cannot stage 'file2': ".into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_prior_op_then_failure() -> Ux04Case {
+    let repo = ux_fixture_a0();
+    let root = repo.path().to_path_buf();
+    fs::write(root.join("extra"), "extra\n").unwrap();
+    fs::remove_file(root.join("file2")).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec![
+            "update-index".into(),
+            "--add".into(),
+            "extra".into(),
+            "--again".into(),
+        ],
+        env: vec![],
+        expected_msg: "fatal: cannot stage 'file2': ".into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_head_resolve_failpoint() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![(
+            "LIBRA_TEST_UPDATE_INDEX_FAIL_HEAD_RESOLVE".into(),
+            "1".into(),
+        )],
+        expected_msg: "failed to resolve HEAD: LIBRA_TEST_UPDATE_INDEX_FAIL_HEAD_RESOLVE failpoint"
+            .into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_persist_failure_keeps_index() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![("LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST".into(), "1".into())],
+        expected_msg:
+            "failed to store object for 'file2': LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST failpoint"
+                .into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_positional_persist_failure_keeps_index() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "file2".into()],
+        env: vec![("LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST".into(), "1".into())],
+        expected_msg:
+            "failed to store object for 'file2': LIBRA_TEST_UPDATE_INDEX_FAIL_PERSIST failpoint"
+                .into(),
+        expected_hints: vec![],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_pathspec_bad_magic() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into(), ":(foo)x".into()],
+        env: vec![],
+        expected_msg: "unsupported pathspec magic 'foo' in ':(foo)x'".into(),
+        expected_hints: vec!["use supported magic: top, exclude, icase, literal, glob".into()],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_pathspec_outside() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    let toplevel = stdout_trimmed(&run_libra_command(&["rev-parse", "--show-toplevel"], &root));
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into(), "../x".into()],
+        env: vec![],
+        expected_msg: format!("pathspec '../x' is outside repository at '{toplevel}'"),
+        expected_hints: vec!["all pathspecs must stay within the repository working tree".into()],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_pathspec_invalid_pattern() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into(), ":(glob".into()],
+        env: vec![],
+        expected_msg: "invalid pathspec pattern ':(glob': missing ')' after pathspec magic".into(),
+        expected_hints: vec!["use supported magic: top, exclude, icase, literal, glob".into()],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_head_commit_unreadable() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    let head = ux_rev_parse(&root, "HEAD");
+    fs::remove_file(ux_loose_object_path(&root, &head)).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![],
+        expected_msg: format!("unable to read HEAD commit {head}"),
+        expected_hints: vec![
+            "the HEAD objects must be in the local object store; run 'libra fsck' to inspect it"
+                .into(),
+        ],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_head_tree_unreadable() -> Ux04Case {
+    let repo = ux_fixture_a1();
+    let root = repo.path().to_path_buf();
+    let head = ux_rev_parse(&root, "HEAD");
+    let tree = ux_rev_parse(&root, "HEAD^{tree}");
+    fs::remove_file(ux_loose_object_path(&root, &tree)).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![],
+        expected_msg: format!("unable to read the tree of HEAD commit {head}"),
+        expected_hints: vec![
+            "the HEAD objects must be in the local object store; run 'libra fsck' to inspect it"
+                .into(),
+        ],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+fn ux04_case_head_subtree_unreadable() -> Ux04Case {
+    let repo = ux_fixture_a1_sub();
+    let root = repo.path().to_path_buf();
+    let head = ux_rev_parse(&root, "HEAD");
+    let subtree = ux_rev_parse(&root, "HEAD:dir1");
+    fs::remove_file(ux_loose_object_path(&root, &subtree)).unwrap();
+    Ux04Case {
+        _repo: repo,
+        repo_root: root.clone(),
+        cwd: root,
+        argv: vec!["update-index".into(), "--again".into()],
+        env: vec![],
+        expected_msg: format!("unable to read the tree of HEAD commit {head}"),
+        expected_hints: vec![
+            "the HEAD objects must be in the local object store; run 'libra fsck' to inspect it"
+                .into(),
+        ],
+        #[cfg(unix)]
+        restore_chmod: None,
+        skip: false,
+    }
+}
+
+// 3 U/UF families (24 gates)
+ux04_refusal_gates!(
+    U,
+    [
+        ux04_again_equals__msg,
+        ux04_again_equals__code,
+        ux04_again_equals__exit,
+        ux04_again_equals__stdout,
+        ux04_again_equals__index,
+        ux04_again_equals__json,
+        ux04_again_equals__machine_lines,
+        ux04_again_equals__machine_json
+    ],
+    ux04_case_again_equals
+);
+ux04_refusal_gates!(
+    UF,
+    [
+        ux04_empty_pathspec_root__msg,
+        ux04_empty_pathspec_root__code,
+        ux04_empty_pathspec_root__exit,
+        ux04_empty_pathspec_root__stdout,
+        ux04_empty_pathspec_root__index,
+        ux04_empty_pathspec_root__json,
+        ux04_empty_pathspec_root__machine_lines,
+        ux04_empty_pathspec_root__machine_json
+    ],
+    code = "LBR-CLI-003",
+    ux04_case_empty_pathspec_root
+);
+ux04_refusal_gates!(
+    UF,
+    [
+        ux04_empty_pathspec_subdir__msg,
+        ux04_empty_pathspec_subdir__code,
+        ux04_empty_pathspec_subdir__exit,
+        ux04_empty_pathspec_subdir__stdout,
+        ux04_empty_pathspec_subdir__index,
+        ux04_empty_pathspec_subdir__json,
+        ux04_empty_pathspec_subdir__machine_lines,
+        ux04_empty_pathspec_subdir__machine_json
+    ],
+    code = "LBR-CLI-003",
+    ux04_case_empty_pathspec_subdir
+);
+
+// 7 S families (35 gates)
+ux04_refusal_gates!(
+    SPrefix,
+    [
+        ux04_missing_without_remove__msg,
+        ux04_missing_without_remove__code,
+        ux04_missing_without_remove__exit,
+        ux04_missing_without_remove__stdout,
+        ux04_missing_without_remove__index
+    ],
+    code = "LBR-CLI-003",
+    ux04_case_missing_without_remove
+);
+ux04_refusal_gates!(
+    SPrefix,
+    [
+        ux04_remove_again_stat_error__msg,
+        ux04_remove_again_stat_error__code,
+        ux04_remove_again_stat_error__exit,
+        ux04_remove_again_stat_error__stdout,
+        ux04_remove_again_stat_error__index
+    ],
+    code = "LBR-IO-001",
+    ux04_case_remove_again_stat_error
+);
+ux04_refusal_gates!(
+    SPrefix,
+    [
+        ux04_partial_failure_atomic__msg,
+        ux04_partial_failure_atomic__code,
+        ux04_partial_failure_atomic__exit,
+        ux04_partial_failure_atomic__stdout,
+        ux04_partial_failure_atomic__index
+    ],
+    code = "LBR-CLI-003",
+    ux04_case_partial_failure_atomic
+);
+ux04_refusal_gates!(
+    SPrefix,
+    [
+        ux04_prior_op_then_failure__msg,
+        ux04_prior_op_then_failure__code,
+        ux04_prior_op_then_failure__exit,
+        ux04_prior_op_then_failure__stdout,
+        ux04_prior_op_then_failure__index
+    ],
+    code = "LBR-CLI-003",
+    ux04_case_prior_op_then_failure
+);
+ux04_refusal_gates!(
+    SExact,
+    [
+        ux04_head_resolve_failpoint__msg,
+        ux04_head_resolve_failpoint__code,
+        ux04_head_resolve_failpoint__exit,
+        ux04_head_resolve_failpoint__stdout,
+        ux04_head_resolve_failpoint__index
+    ],
+    code = "LBR-REPO-002",
+    ux04_case_head_resolve_failpoint
+);
+ux04_refusal_gates!(
+    SExact,
+    [
+        ux04_persist_failure_keeps_index__msg,
+        ux04_persist_failure_keeps_index__code,
+        ux04_persist_failure_keeps_index__exit,
+        ux04_persist_failure_keeps_index__stdout,
+        ux04_persist_failure_keeps_index__index
+    ],
+    code = "LBR-IO-002",
+    ux04_case_persist_failure_keeps_index
+);
+ux04_refusal_gates!(
+    SExact,
+    [
+        ux04_positional_persist_failure_keeps_index__msg,
+        ux04_positional_persist_failure_keeps_index__code,
+        ux04_positional_persist_failure_keeps_index__exit,
+        ux04_positional_persist_failure_keeps_index__stdout,
+        ux04_positional_persist_failure_keeps_index__index
+    ],
+    code = "LBR-IO-002",
+    ux04_case_positional_persist_failure_keeps_index
+);
+
+// 6 H families (54 gates)
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_pathspec_bad_magic__msg,
+        ux04_pathspec_bad_magic__code,
+        ux04_pathspec_bad_magic__exit,
+        ux04_pathspec_bad_magic__stdout,
+        ux04_pathspec_bad_magic__index,
+        ux04_pathspec_bad_magic__hint,
+        ux04_pathspec_bad_magic__json,
+        ux04_pathspec_bad_magic__machine_lines,
+        ux04_pathspec_bad_magic__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    ux04_case_pathspec_bad_magic
+);
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_pathspec_outside__msg,
+        ux04_pathspec_outside__code,
+        ux04_pathspec_outside__exit,
+        ux04_pathspec_outside__stdout,
+        ux04_pathspec_outside__index,
+        ux04_pathspec_outside__hint,
+        ux04_pathspec_outside__json,
+        ux04_pathspec_outside__machine_lines,
+        ux04_pathspec_outside__machine_json
+    ],
+    code = "LBR-CLI-003",
+    cat = "cli",
+    ux04_case_pathspec_outside
+);
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_pathspec_invalid_pattern__msg,
+        ux04_pathspec_invalid_pattern__code,
+        ux04_pathspec_invalid_pattern__exit,
+        ux04_pathspec_invalid_pattern__stdout,
+        ux04_pathspec_invalid_pattern__index,
+        ux04_pathspec_invalid_pattern__hint,
+        ux04_pathspec_invalid_pattern__json,
+        ux04_pathspec_invalid_pattern__machine_lines,
+        ux04_pathspec_invalid_pattern__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    ux04_case_pathspec_invalid_pattern
+);
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_head_commit_unreadable__msg,
+        ux04_head_commit_unreadable__code,
+        ux04_head_commit_unreadable__exit,
+        ux04_head_commit_unreadable__stdout,
+        ux04_head_commit_unreadable__index,
+        ux04_head_commit_unreadable__hint,
+        ux04_head_commit_unreadable__json,
+        ux04_head_commit_unreadable__machine_lines,
+        ux04_head_commit_unreadable__machine_json
+    ],
+    code = "LBR-REPO-002",
+    cat = "repo",
+    ux04_case_head_commit_unreadable
+);
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_head_tree_unreadable__msg,
+        ux04_head_tree_unreadable__code,
+        ux04_head_tree_unreadable__exit,
+        ux04_head_tree_unreadable__stdout,
+        ux04_head_tree_unreadable__index,
+        ux04_head_tree_unreadable__hint,
+        ux04_head_tree_unreadable__json,
+        ux04_head_tree_unreadable__machine_lines,
+        ux04_head_tree_unreadable__machine_json
+    ],
+    code = "LBR-REPO-002",
+    cat = "repo",
+    ux04_case_head_tree_unreadable
+);
+ux04_refusal_gates!(
+    H,
+    [
+        ux04_head_subtree_unreadable__msg,
+        ux04_head_subtree_unreadable__code,
+        ux04_head_subtree_unreadable__exit,
+        ux04_head_subtree_unreadable__stdout,
+        ux04_head_subtree_unreadable__index,
+        ux04_head_subtree_unreadable__hint,
+        ux04_head_subtree_unreadable__json,
+        ux04_head_subtree_unreadable__machine_lines,
+        ux04_head_subtree_unreadable__machine_json
+    ],
+    code = "LBR-REPO-002",
+    cat = "repo",
+    ux04_case_head_subtree_unreadable
+);
+
+// 36 UX-04 success gates
+#[test]
+fn ux04_no_head_updates_all() {
+    let repo = ux_fixture_a0();
+    fs::write(repo.path().join("file1"), "a\n").unwrap();
+    fs::write(repo.path().join("file2"), "b\n").unwrap();
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b1 = ux_hash_object(repo.path(), "file1");
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {b1} 0\tfile1\n100644 {b2} 0\tfile2")
+    );
+}
+
+#[test]
+fn ux04_verbose_lines() {
+    let repo = ux_fixture_a0();
+    fs::write(repo.path().join("file1"), "a\n").unwrap();
+    fs::write(repo.path().join("file2"), "b\n").unwrap();
+    let out = run_libra_command(&["update-index", "--verbose", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "add 'file1'\nadd 'file2'\n"
+    );
+}
+
+#[test]
+fn ux04_remove_again_restages_present() {
+    let repo = ux_fixture_a0();
+    fs::remove_file(repo.path().join("file1")).unwrap();
+    fs::write(repo.path().join("file2"), "hello everybody\n").unwrap();
+    let out = run_libra_command(&["update-index", "--remove", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_only_entries_differing_from_head() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {h1} 0\tfile1\n100644 {b2} 0\tfile2")
+    );
+}
+
+#[test]
+fn ux04_trailing_tokens_are_pathspecs() {
+    let repo = ux_fixture_a1();
+    let before = stdout_trimmed(&run_libra_command(&["ls-files", "-s"], repo.path()));
+    let out = run_libra_command(&["update-index", "--again", "--verbose"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = stdout_trimmed(&run_libra_command(&["ls-files", "-s"], repo.path()));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn ux04_double_dash_is_pathspec() {
+    let repo = ux_fixture_a1();
+    fs::write(repo.path().join("--"), "x\n").unwrap();
+    assert!(
+        run_libra_command(&["update-index", "--add", "--", "--"], repo.path())
+            .status
+            .success()
+    );
+    fs::write(repo.path().join("--"), "y\n").unwrap();
+    let out = run_libra_command(&["update-index", "--again", "--", "file2"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b_dash = ux_hash_object(repo.path(), "./--");
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {b_dash} 0\t--\n100644 {h1} 0\tfile1\n100644 {b2} 0\tfile2")
+    );
+}
+
+#[test]
+fn ux04_scoped_skips_unrelated_subtree() {
+    let repo = ux_fixture_a1_sub();
+    let subtree = ux_rev_parse(repo.path(), "HEAD:dir1");
+    fs::remove_file(ux_loose_object_path(repo.path(), &subtree)).unwrap();
+    let out = run_libra_command(&["update-index", "--again", "file2"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_scoped_missing_subtree_still_absent() {
+    let repo = ux_fixture_a1_sub();
+    let subtree = ux_rev_parse(repo.path(), "HEAD:dir1");
+    let loose = ux_loose_object_path(repo.path(), &subtree);
+    fs::remove_file(&loose).unwrap();
+    let out = run_libra_command(&["update-index", "--again", "file2"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !loose.exists(),
+        "HEAD:dir1 loose object must remain absent after scoped --again"
+    );
+}
+
+#[test]
+fn ux04_remote_control_contacts_endpoint() {
+    let repo = ux_fixture_a1();
+    let tree = ux_rev_parse(repo.path(), "HEAD^{tree}");
+    fs::remove_file(ux_loose_object_path(repo.path(), &tree)).unwrap();
+    let server = UxCountingServer::start();
+    let _ =
+        super::run_libra_command_with_env(&["ls-tree", "HEAD"], repo.path(), &server.env_pairs());
+    assert!(
+        server.hits() > 0,
+        "positive control: ls-tree HEAD must contact tiered remote endpoint"
+    );
+}
+
+#[test]
+fn ux04_again_skips_remote_endpoint() {
+    let repo = ux_fixture_a1();
+    let tree = ux_rev_parse(repo.path(), "HEAD^{tree}");
+    fs::remove_file(ux_loose_object_path(repo.path(), &tree)).unwrap();
+    let server = UxCountingServer::start();
+    let out = super::run_libra_command_with_env(
+        &["update-index", "--again"],
+        repo.path(),
+        &server.env_pairs(),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(
+        server.hits(),
+        0,
+        "update-index --again must never query remote endpoint for HEAD objects"
+    );
+}
+
+#[test]
+fn ux04_trailing_machine_is_literal() {
+    let repo = ux_fixture_a1();
+    let toplevel = stdout_trimmed(&run_libra_command(
+        &["rev-parse", "--show-toplevel"],
+        repo.path(),
+    ));
+    let out = run_libra_command(
+        &["update-index", "--again", "--machine", "../x"],
+        repo.path(),
+    );
+    ux_assert_refusal_msg(
+        &out.stderr,
+        &format!("fatal: pathspec '../x' is outside repository at '{toplevel}'"),
+    );
+}
+
+#[test]
+fn ux04_trailing_json_is_literal() {
+    let repo = ux_fixture_a1();
+    let toplevel = stdout_trimmed(&run_libra_command(
+        &["rev-parse", "--show-toplevel"],
+        repo.path(),
+    ));
+    let out = run_libra_command(&["update-index", "--again", "--json", "../x"], repo.path());
+    ux_assert_refusal_msg(
+        &out.stderr,
+        &format!("fatal: pathspec '../x' is outside repository at '{toplevel}'"),
+    );
+}
+
+#[test]
+fn ux04_outside_repo_trailing_machine_human() {
+    let dir = tempdir().expect("tempdir");
+    let out = run_libra_command(&["update-index", "--again", "--machine"], dir.path());
+    ux_assert_refusal_msg(
+        &out.stderr,
+        "fatal: not a libra repository (or any of the parent directories): .libra",
+    );
+}
+
+#[test]
+fn ux04_outside_repo_global_machine_control() {
+    let dir = tempdir().expect("tempdir");
+    let out = run_libra_command(&["--machine", "update-index", "--again"], dir.path());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "global --machine must render 1 line:\n{text}"
+    );
+}
+
+#[test]
+fn ux04_trailing_machine_success_stdout_empty() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--again", "--machine"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn ux04_again_local_head_no_remote() {
+    let repo = ux_fixture_a1();
+    assert!(
+        run_libra_command(&["commit", "-m", "second", "--no-verify"], repo.path())
+            .status
+            .success()
+    );
+    let server = UxCountingServer::start();
+    let out = super::run_libra_command_with_env(
+        &["update-index", "--again"],
+        repo.path(),
+        &server.env_pairs(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(server.hits(), 0, "local HEAD check must not contact remote");
+}
+
+#[test]
+fn ux04_again_stages_under_tiered_config() {
+    let repo = ux_fixture_a1();
+    let server = UxCountingServer::start();
+    let out = super::run_libra_command_with_env(
+        &["update-index", "--again"],
+        repo.path(),
+        &server.env_pairs(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_positional_stages_under_tiered_config() {
+    let repo = ux_fixture_a1();
+    let server = UxCountingServer::start();
+    let out = super::run_libra_command_with_env(
+        &["update-index", "file2"],
+        repo.path(),
+        &server.env_pairs(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_again_persists_evicted_blob() {
+    let repo = ux_fixture_a1();
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let out = super::run_libra_command_with_env(
+        &["update-index", "--again"],
+        repo.path(),
+        &[("LIBRA_TEST_UPDATE_INDEX_EVICT_BLOB", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!("update-index test: persisted {b2}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr.lines().filter(|line| *line == expected).count();
+    assert_eq!(
+        matches, 1,
+        "expected exact line {expected:?} in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn ux04_positional_persists_evicted_blob() {
+    let repo = ux_fixture_a1();
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let out = super::run_libra_command_with_env(
+        &["update-index", "file2"],
+        repo.path(),
+        &[("LIBRA_TEST_UPDATE_INDEX_EVICT_BLOB", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!("update-index test: persisted {b2}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr.lines().filter(|line| *line == expected).count();
+    assert_eq!(
+        matches, 1,
+        "expected exact line {expected:?} in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn ux04_bare_color_again_restages() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--color", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_bare_color_outside_repo_human() {
+    let dir = tempdir().expect("tempdir");
+    let out = run_libra_command(
+        &["--color", "update-index", "--again", "--machine"],
+        dir.path(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "Error-Code: LBR-REPO-001"),
+        "expected human rendering with Error-Code: LBR-REPO-001, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn ux04_bare_json_before_again() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--json", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON on stdout");
+    assert_eq!(json["data"]["updated"], 1);
+}
+
+#[test]
+fn ux04_cacheinfo_operand_again_machine() {
+    let repo = ux_fixture_a1();
+    let oid = ux_hash_object(repo.path(), "file1");
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--cacheinfo",
+            "--again",
+            &oid,
+            "file",
+            "--machine",
+        ],
+        repo.path(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "expected 1-line machine rendering:\n{stderr}"
+    );
+}
+
+#[test]
+fn ux04_subdir_defaults_to_cwd() {
+    let repo = ux_fixture_a1_dir();
+    let staged_f2 = stdout_trimmed(&run_libra_command(
+        &["ls-files", "-s", "--", "file2"],
+        repo.path(),
+    ));
+    let out = run_libra_command(&["update-index", "--again"], &repo.path().join("dir1"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b3 = ux_hash_object(repo.path(), "dir1/file3");
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {b3} 0\tdir1/file3\n100644 {h1} 0\tfile1\n{staged_f2}")
+    );
+}
+
+#[test]
+fn ux04_subdir_relative_pathspec() {
+    let repo = ux_fixture_a1_dir();
+    let staged_f2 = stdout_trimmed(&run_libra_command(
+        &["ls-files", "-s", "--", "file2"],
+        repo.path(),
+    ));
+    let out = run_libra_command(
+        &["update-index", "--again", "file3"],
+        &repo.path().join("dir1"),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b3 = ux_hash_object(repo.path(), "dir1/file3");
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {b3} 0\tdir1/file3\n100644 {h1} 0\tfile1\n{staged_f2}")
+    );
+}
+
+#[test]
+fn ux04_pathspec_directory() {
+    let repo = ux_fixture_a1_dir();
+    let staged_f2 = stdout_trimmed(&run_libra_command(
+        &["ls-files", "-s", "--", "file2"],
+        repo.path(),
+    ));
+    let out = run_libra_command(&["update-index", "--again", "dir1/"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b3 = ux_hash_object(repo.path(), "dir1/file3");
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {b3} 0\tdir1/file3\n100644 {h1} 0\tfile1\n{staged_f2}")
+    );
+}
+
+#[test]
+fn ux04_chmod_not_applied() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--chmod=+x", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {b2} 0\tfile2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ux04_mode_only_change_restaged() {
+    let repo = ux_fixture_a1();
+    fs::write(repo.path().join("file2"), "goodbye people\n").unwrap();
+    assert!(
+        run_libra_command(&["update-index", "file2"], repo.path())
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["update-index", "--chmod=+x", "file2"], repo.path())
+            .status
+            .success()
+    );
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h2 = ux_rev_parse(repo.path(), "HEAD:file2");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file2"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {h2} 0\tfile2"));
+}
+
+#[test]
+fn ux04_unmerged_entries_skipped() {
+    let repo = ux_fixture_a1();
+    let b1 = ux_hash_object(repo.path(), "file1");
+    let stdin = format!("100644 {b1} 1\tconf\n100644 {b1} 2\tconf\n");
+    assert!(
+        run_libra_command_with_stdin(&["update-index", "--index-info"], repo.path(), &stdin)
+            .status
+            .success()
+    );
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!(
+            "100644 {b1} 1\tconf\n100644 {b1} 2\tconf\n100644 {h1} 0\tfile1\n100644 {b2} 0\tfile2"
+        )
+    );
+}
+
+#[test]
+fn ux04_mixed_stage_entry_restaged() {
+    let repo = ux_fixture_a1();
+    fs::write(repo.path().join("mix"), "m1\n").unwrap();
+    let m1 = ux_hash_object(repo.path(), "mix");
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let stdin = format!("100644 {m1} 0\tmix\n100644 {h1} 2\tmix\n");
+    assert!(
+        run_libra_command_with_stdin(&["update-index", "--index-info"], repo.path(), &stdin)
+            .status
+            .success()
+    );
+    fs::write(repo.path().join("mix"), "m2\n").unwrap();
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let m2 = ux_hash_object(repo.path(), "mix");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mix"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {m2} 0\tmix\n100644 {h1} 2\tmix")
+    );
+}
+
+#[test]
+fn ux04_skip_worktree_entry_kept() {
+    let repo = ux_fixture_a1();
+    assert!(
+        run_libra_command(&["update-index", "--skip-worktree", "file2"], repo.path())
+            .status
+            .success()
+    );
+    let before = stdout_trimmed(&run_libra_command(
+        &["ls-files", "-s", "--", "file2"],
+        repo.path(),
+    ));
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = stdout_trimmed(&run_libra_command(
+        &["ls-files", "-s", "--", "file2"],
+        repo.path(),
+    ));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn ux04_intent_to_add_restaged() {
+    let repo = ux_fixture_a1();
+    fs::write(repo.path().join("new"), "n\n").unwrap();
+    assert!(
+        run_libra_command(&["add", "-N", "new"], repo.path())
+            .status
+            .success()
+    );
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(ux03_status_line(&repo, "new"), "A  new");
+}
+
+#[test]
+fn ux04_json_counts() {
+    let repo = ux_fixture_a0();
+    fs::write(repo.path().join("file1"), "a\n").unwrap();
+    fs::write(repo.path().join("file2"), "b\n").unwrap();
+    let out = run_libra_command(&["--json", "update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON on stdout");
+    assert_eq!(json["data"]["updated"], 2);
+}
+
+#[test]
+fn ux04_detached_head() {
+    let repo = ux_fixture_a1_det();
+    let out = run_libra_command(&["update-index", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let b2 = ux_hash_object(repo.path(), "file2");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {h1} 0\tfile1\n100644 {b2} 0\tfile2")
+    );
+}
+
+#[test]
+fn ux04_force_remove_again() {
+    let repo = ux_fixture_a1();
+    let out = run_libra_command(&["update-index", "--force-remove", "--again"], repo.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h1 = ux_rev_parse(repo.path(), "HEAD:file1");
+    let ls = run_libra_command(&["ls-files", "-s"], repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {h1} 0\tfile1"));
+}
+
+#[test]
+fn ux04_again_nested_sibling_directories() {
+    let repo = ux_fixture_a0();
+    let p = repo.path();
+    assert!(
+        run_libra_command(&["config", "user.name", "UX Tester"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "ux@example.com"], p)
+            .status
+            .success()
+    );
+    fs::create_dir_all(p.join("a/b")).unwrap();
+    fs::create_dir_all(p.join("a/c")).unwrap();
+    fs::create_dir_all(p.join("d/e")).unwrap();
+    fs::write(p.join("a/b/f1"), "v1\n").unwrap();
+    fs::write(p.join("a/b/f2"), "v1\n").unwrap();
+    fs::write(p.join("a/c/f3"), "v1\n").unwrap();
+    fs::write(p.join("d/e/f4"), "v1\n").unwrap();
+    let add_out = run_libra_command(&["add", "a/b/f1", "a/b/f2", "a/c/f3", "d/e/f4"], p);
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let commit_out = run_libra_command(&["commit", "-m", "nested", "--no-verify"], p);
+    assert!(
+        commit_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+
+    // Stage changes in two sibling subtrees (`a/b/f2` and `d/e/f4`), leave
+    // `a/b/f1` and `a/c/f3` matching HEAD in the index, then modify all four in
+    // the working tree. `--again` must re-stage ONLY the two entries that
+    // differed from HEAD in the index.
+    fs::write(p.join("a/b/f2"), "v2\n").unwrap();
+    fs::write(p.join("d/e/f4"), "v2\n").unwrap();
+    let stage_out = run_libra_command(&["add", "a/b/f2", "d/e/f4"], p);
+    assert!(
+        stage_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stage_out.stderr)
+    );
+    fs::write(p.join("a/b/f1"), "wt-only\n").unwrap();
+    fs::write(p.join("a/b/f2"), "v3\n").unwrap();
+    fs::write(p.join("a/c/f3"), "wt-only\n").unwrap();
+    fs::write(p.join("d/e/f4"), "v3\n").unwrap();
+
+    let out = run_libra_command(&["update-index", "--again"], p);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let h_ab1 = ux_rev_parse(p, "HEAD:a/b/f1");
+    let h_ac3 = ux_rev_parse(p, "HEAD:a/c/f3");
+    let b_ab2 = ux_hash_object(p, "a/b/f2");
+    let b_de4 = ux_hash_object(p, "d/e/f4");
+    let ls = run_libra_command(&["ls-files", "-s", "--", "a", "d"], p);
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!(
+            "100644 {h_ab1} 0\ta/b/f1\n100644 {b_ab2} 0\ta/b/f2\n100644 {h_ac3} 0\ta/c/f3\n100644 {b_de4} 0\td/e/f4"
+        )
+    );
+}

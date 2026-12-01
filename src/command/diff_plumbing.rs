@@ -24,6 +24,7 @@ use crate::{
 pub const DIFF_TREE_EXAMPLES: &str = "\
 EXAMPLES:
     libra diff-tree <tree-a> <tree-b>        Diff between two trees/commits
+    libra diff-tree <commit> --no-commit-id  Diff a commit without printing its commit id header
     libra diff-tree <a> <b> -- src/          Limit the diff to a path";
 
 pub const DIFF_INDEX_EXAMPLES: &str = "\
