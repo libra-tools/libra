@@ -69,6 +69,7 @@ pub(crate) fn repair_invocation_refused_without_confirmation(command: &WorktreeS
     match command {
         WorktreeSubcommand::Repair {
             migrate_layout,
+            index_paths,
             dry_run,
             confirm,
             resolve_identity,
@@ -78,8 +79,8 @@ pub(crate) fn repair_invocation_refused_without_confirmation(command: &WorktreeS
             if *resolve_identity {
                 // `--yes` is this action's dedicated confirmation.
                 !*yes
-            } else if *migrate_layout && *dry_run {
-                // The read-only preview is confirmation-free by design.
+            } else if (*migrate_layout || *index_paths) && *dry_run {
+                // Read-only previews are confirmation-free by design.
                 false
             } else {
                 !*confirm
@@ -93,10 +94,11 @@ pub(crate) fn repair_readonly_layout_preview(command: &WorktreeSubcommand) -> bo
     matches!(
         command,
         WorktreeSubcommand::Repair {
-            migrate_layout: true,
+            migrate_layout,
+            index_paths,
             dry_run: true,
             ..
-        }
+        } if *migrate_layout || *index_paths
     )
 }
 

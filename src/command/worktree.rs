@@ -23,11 +23,14 @@ use crate::{
 
 #[path = "worktree/doctor.rs"]
 mod doctor;
+#[path = "worktree/index_repair.rs"]
+mod index_repair;
 #[path = "worktree/lock.rs"]
 mod lock;
 #[path = "worktree/operations.rs"]
 mod operations;
 pub(crate) use doctor::*;
+pub(crate) use index_repair::{render_index_path_repair, repair_index_paths};
 pub(crate) use libra_core::internal::worktree_registry as registry;
 pub(crate) use lock::acquire_registry_lock_async;
 pub(crate) use operations::*;
@@ -76,6 +79,7 @@ pub const WORKTREE_EXAMPLES: &str = "\
                                                     symlink worktree to the isolated layout
      libra worktree repair --migrate-layout --dry-run
                                                     Report what would be migrated (read-only)
+     libra worktree repair --index-paths --dry-run  Preview legacy Windows index path repair
      libra worktree doctor                          Read-only diagnostics of per-worktree
                                                     scopes and Agent workspaces (paginated)
      libra --json worktree doctor --limit 20        One machine-readable page
@@ -316,8 +320,13 @@ pub enum WorktreeSubcommand {
         /// path every legacy-symlink entry is migrated.
         #[arg(long)]
         migrate_layout: bool,
-        /// With --migrate-layout: report what would be migrated, write
-        /// nothing.
+        /// Rewrite legacy Windows backslash index keys to canonical slash keys.
+        /// This changes only the index representation: it never changes the
+        /// worktree, the HEAD tree, or any object.
+        #[arg(long, conflicts_with_all = ["migrate_layout", "resolve_identity"])]
+        index_paths: bool,
+        /// With --migrate-layout or --index-paths: report what would change,
+        /// write nothing.
         #[arg(long)]
         dry_run: bool,
         /// Confirm a MUTATING repair action (W0 §C.11, Codex R16/R17).
@@ -983,13 +992,22 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             name,
             path,
             migrate_layout,
+            index_paths,
             dry_run,
             confirm,
             resolve_identity,
             yes,
         } => {
+            if index_paths
+                && (name.is_some() || path.is_some() || migrate_layout || resolve_identity)
+            {
+                return Err(CliError::command_usage(
+                    "--index-paths repairs the current worktree index and cannot be combined with a worktree selector, --migrate-layout, or --resolve-identity",
+                ));
+            }
             let selected = name.is_some() || path.is_some();
-            let readonly_preview = migrate_layout && dry_run && !resolve_identity;
+            let readonly_preview =
+                (migrate_layout && dry_run || index_paths && dry_run) && !resolve_identity;
             if selected && !readonly_preview {
                 if resolve_identity {
                     if !yes {
@@ -1058,6 +1076,22 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             // once confirmed, runs inside one operation-log audit boundary —
             // exactly one row per executed action, closed with the action's
             // outcome. `--dry-run` writes nothing and stays confirmation-free.
+            if index_paths {
+                if dry_run {
+                    let result = repair_index_paths(true)
+                        .await
+                        .map_err(WorktreeError::into_cli_error)?;
+                    return render_index_path_repair(&result, output);
+                }
+                require_repair_confirmation(confirm, "worktree repair --index-paths")?;
+                let boundary =
+                    begin_repair_operation("worktree repair --index-paths", None).await?;
+                let result = repair_index_paths(false)
+                    .await
+                    .map_err(WorktreeError::into_cli_error);
+                let result = finish_repair_operation(boundary, result).await?;
+                return render_index_path_repair(&result, output);
+            }
             if migrate_layout {
                 if dry_run {
                     let result = migrate_layout_run(path, dry_run)

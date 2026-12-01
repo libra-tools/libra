@@ -466,10 +466,11 @@ fn repair_invocation_refused_without_confirmation(command: &WorktreeSubcommand) 
     match command {
         WorktreeSubcommand::Repair {
             migrate_layout,
+            index_paths,
             dry_run,
             confirm,
             ..
-        } => !(*confirm || *migrate_layout && *dry_run),
+        } => !(*confirm || (*migrate_layout || *index_paths) && *dry_run),
         _ => false,
     }
 }
@@ -531,10 +532,11 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
     let readonly_layout_preview = matches!(
         &command,
         WorktreeSubcommand::Repair {
-            migrate_layout: true,
+            migrate_layout,
+            index_paths,
             dry_run: true,
             ..
-        }
+        } if *migrate_layout || *index_paths
     );
     if !matches!(
         &command,
@@ -814,12 +816,15 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             name,
             path,
             migrate_layout,
+            index_paths,
             dry_run,
             confirm,
+            ..
         } => {
             // Core registry first: a corrupt/zero-byte core registry must
             // fail the command BEFORE any fuse metadata is mutated.
-            let run_fuse_repair = name.is_none() && path.is_none() && !migrate_layout;
+            let run_fuse_repair =
+                name.is_none() && path.is_none() && !migrate_layout && !index_paths;
             if run_fuse_repair {
                 // W0 §C.11: ONE audit boundary covering BOTH repairs — the
                 // core registry repair and the FUSE state repair. Delegating
@@ -860,6 +865,7 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
                         name,
                         path,
                         migrate_layout,
+                        index_paths,
                         dry_run,
                         confirm,
                         // Not exposed on the FUSE surface; the identity-repair
