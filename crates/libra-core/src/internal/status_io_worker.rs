@@ -56,6 +56,15 @@ fn worktree_io() -> &'static WorktreeIo {
     WORKTREE_IO.get_or_init(crate::internal::worktree_io::default_worktree_io)
 }
 
+/// Retire idle status I/O helpers before a destructive filesystem operation.
+/// A helper caches its pinned root between requests; on Windows that handle
+/// otherwise keeps the directory busy after the parent has finished reading.
+pub fn shutdown_idle_helpers() {
+    if let Some(worktree_io) = WORKTREE_IO.get() {
+        worktree_io.shutdown_idle_helpers();
+    }
+}
+
 /// Compatibility entry point retained for `main`; the implementation lives
 /// with the reusable worktree I/O handler.
 pub fn run_worker() -> i32 {

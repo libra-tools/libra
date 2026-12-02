@@ -2120,11 +2120,11 @@ pub(crate) async fn move_worktree_locked(
         let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
         match res {
             Ok(()) => {
-                let marker = dest_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER);
+                let marker = dest_path.join(util::ROOT_DIR).join(DETACHED_MARKER);
                 match fs::remove_file(&marker) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(WorktreeError::Io(format!(
+                    Err(err) => Err(io::Error::other(format!(
                         "worktree renamed to '{}', but failed to clear detached marker '{}': {err}",
                         dest_path.display(),
                         marker.display()
@@ -2150,7 +2150,7 @@ pub(crate) async fn move_worktree_locked(
         // only while the pinned source still has its original identity.
         if source_unchanged {
             #[cfg(windows)]
-            let _ = fs::remove_file(src_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER));
+            let _ = fs::remove_file(src_path.join(util::ROOT_DIR).join(DETACHED_MARKER));
             state.entries[index].path = old_path;
             write_state(&state)?;
             let _ = journal_resolve(&db, journal_id).await;
@@ -2845,8 +2845,13 @@ fn clear_pinned_worktree(
     verify_root(guard)?;
     if remove_root {
         // Windows directory pins deny DELETE sharing. Release this last child
-        // handle before the parent-relative identity-checked unlink.
+        // handle and the thread-local cached root before the parent-relative
+        // identity-checked unlink; status preflight may have populated the
+        // cache with another pin to this same directory.
         drop(guard.directory.take());
+        beneath::clear_cached_root();
+        #[cfg(windows)]
+        crate::command::status_io_worker::shutdown_idle_helpers();
         remove_entry(&parent, name, guard.identity)
     } else {
         Ok(())
@@ -3235,6 +3240,8 @@ async fn remove_worktree_delete_dir(
         // scope admission and inside `ScopeLease::acquire`.
         directory_guard.write_detached_marker()?;
         drop(target_scope_lease);
+        crate::utils::beneath::clear_cached_root();
+        crate::command::status_io_worker::shutdown_idle_helpers();
     }
     if let Err(e) = delete_pinned_worktree(&mut directory_guard) {
         #[cfg(not(windows))]

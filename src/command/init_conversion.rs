@@ -838,11 +838,11 @@ fn remove_dir_beneath_preserving_marker(
     let mut first_error: Option<std::io::Error> = None;
     for entry in libra_core::utils::beneath::read_dir_fd(dir_handle)? {
         match entry {
-            Ok(name) => {
-                if marker_name.is_some_and(|m| m == name.as_os_str()) {
+            Ok(entry) => {
+                if marker_name.is_some_and(|m| m == entry.name.as_os_str()) {
                     continue;
                 }
-                child_names.push(name);
+                child_names.push(entry.name);
             }
             Err(error) => {
                 if first_error.is_none() {

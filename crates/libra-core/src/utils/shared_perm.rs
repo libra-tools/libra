@@ -722,7 +722,7 @@ pub fn adjust_shared_directory(path: &Path, shared: &SharedMode) -> io::Result<(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn adjust_shared_directory(_path: &Path, _shared: &SharedMode) -> io::Result<()> {
+pub fn adjust_shared_directory(_path: &Path, _shared: &SharedMode) -> io::Result<()> {
     Ok(())
 }
 

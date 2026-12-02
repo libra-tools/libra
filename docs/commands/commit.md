@@ -716,7 +716,9 @@ Root commit:
  1 file changed (new: 1, modified: 0, deleted: 0)
 ```
 
-`--quiet` suppresses all `stdout` output.
+The file counts are computed from the committed tree against its first parent
+(or an empty tree for a root commit), so they always describe the commit range
+rather than a separate status snapshot. `--quiet` suppresses all `stdout` output.
 
 ## Structured Output
 

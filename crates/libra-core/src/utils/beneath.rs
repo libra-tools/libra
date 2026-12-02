@@ -41,6 +41,19 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Release the thread-local root pin.
+///
+/// Destructive callers must invoke this after dropping their own root handle
+/// and immediately before unlinking the root: on Windows an open_root pin
+/// intentionally omits FILE_SHARE_DELETE, so the cached handle otherwise
+/// turns a valid worktree removal into os error 32.
+#[doc(hidden)]
+pub fn clear_cached_root() {
+    CACHED_ROOT.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
 /// Open the repository working tree as a directory fd/handle.
 ///
 /// The beneath boundary is the root directory itself, so `root`'s own final
@@ -2611,7 +2624,7 @@ fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Resu
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let set_ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
@@ -2853,7 +2866,7 @@ fn remove_empty_dir_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let set_ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
@@ -3709,6 +3722,21 @@ mod tests {
         assert!(!inside_managed_fuse_workspace(Path::new(
             "/repo/.libra/worktree/linked/topic"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_cached_root_releases_directory_delete_pin() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("cached-root");
+        fs::create_dir(&root).expect("create root");
+        fs::write(root.join("file.txt"), b"contents").expect("write file");
+
+        drop(open_root(&root).expect("pin root"));
+        fs::remove_dir_all(&root).expect_err("cache must deny deleting the pinned root");
+
+        clear_cached_root();
+        fs::remove_dir_all(&root).expect("cleared cache must allow deleting the root");
     }
 
     #[cfg(unix)]

@@ -237,6 +237,86 @@ fn json_amend_field() {
     assert_eq!(v["data"]["subject"], "amended msg");
 }
 
+#[test]
+fn json_commit_summary_matches_committed_tree_delta() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    configure_identity(&repo);
+
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(repo.join(name), format!("{name} initial")).unwrap();
+    }
+    let add = run_libra(&["add", "a.txt", "b.txt", "c.txt"], &repo);
+    assert!(add.status.success());
+    let initial = run_libra(&["commit", "-m", "initial", "--no-verify"], &repo);
+    assert!(initial.status.success());
+
+    fs::write(repo.join("a.txt"), "a updated").unwrap();
+    fs::write(repo.join("c.txt"), "c updated").unwrap();
+    let add = run_libra(&["add", "a.txt", "c.txt"], &repo);
+    assert!(add.status.success());
+
+    let output = run_libra(
+        &["--json", "commit", "-m", "two files", "--no-verify"],
+        &repo,
+    );
+    assert!(output.status.success());
+    let value = parse_json_stdout(&output);
+    assert_eq!(value["data"]["files_changed"]["total"], 2);
+    assert_eq!(value["data"]["files_changed"]["new"], 0);
+    assert_eq!(value["data"]["files_changed"]["modified"], 2);
+    assert_eq!(value["data"]["files_changed"]["deleted"], 0);
+
+    let diff = run_libra(&["diff", "--name-only", "HEAD~1", "HEAD"], &repo);
+    assert!(diff.status.success());
+    let names: Vec<_> = String::from_utf8_lossy(&diff.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(names, ["a.txt", "c.txt"]);
+}
+
+#[test]
+fn json_amend_without_staged_changes_uses_committed_tree_delta() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    configure_identity(&repo);
+
+    fs::write(repo.join("f.txt"), "one").unwrap();
+    assert!(run_libra(&["add", "f.txt"], &repo).status.success());
+    assert!(
+        run_libra(&["commit", "-m", "initial", "--no-verify"], &repo)
+            .status
+            .success()
+    );
+
+    fs::write(repo.join("f.txt"), "two").unwrap();
+    assert!(run_libra(&["add", "f.txt"], &repo).status.success());
+    assert!(
+        run_libra(&["commit", "-m", "second", "--no-verify"], &repo)
+            .status
+            .success()
+    );
+
+    let output = run_libra(
+        &["--json", "commit", "--amend", "--no-edit", "--no-verify"],
+        &repo,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = parse_json_stdout(&output);
+    assert_eq!(value["data"]["files_changed"]["total"], 1);
+    assert_eq!(value["data"]["files_changed"]["new"], 0);
+    assert_eq!(value["data"]["files_changed"]["modified"], 1);
+    assert_eq!(value["data"]["files_changed"]["deleted"], 0);
+}
+
 // ---------------------------------------------------------------------------
 // Machine format
 // ---------------------------------------------------------------------------

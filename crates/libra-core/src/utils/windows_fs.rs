@@ -63,7 +63,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-pub(crate) fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+pub fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut result: Vec<_> = value.encode_wide().collect();
     if result.contains(&0) {
         return Err(invalid("Windows path contains NUL"));
@@ -72,7 +72,7 @@ pub(crate) fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(result)
 }
 
-pub(crate) fn validate_component(name: &OsStr) -> io::Result<()> {
+pub fn validate_component(name: &OsStr) -> io::Result<()> {
     let units: Vec<_> = name.encode_wide().collect();
     let normal = matches!(
         Path::new(name).components().next(),
@@ -107,7 +107,7 @@ pub(crate) fn validate_component(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: the output is initialized by the successful call, and the handle is live.
     unsafe {
         let mut info = std::mem::zeroed();
@@ -118,7 +118,7 @@ pub(crate) fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION>
     }
 }
 
-pub(crate) fn identity(file: &File) -> io::Result<(u64, u64)> {
+pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     let info = information(file)?;
     Ok((
         info.dwVolumeSerialNumber as u64,
@@ -126,7 +126,7 @@ pub(crate) fn identity(file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
-pub(crate) fn handle_path(file: &File) -> io::Result<PathBuf> {
+pub fn handle_path(file: &File) -> io::Result<PathBuf> {
     let mut buffer = vec![0u16; 512];
     loop {
         // SAFETY: the output buffer has the declared capacity and the file is live.
@@ -211,7 +211,7 @@ fn open_with_share(
 
 /// Retain the entire ancestry until a child has been opened. Denying write and
 /// delete sharing prevents junction conversion and rename/swap during traversal.
-pub(crate) fn pin_tree(path: &Path) -> io::Result<Vec<File>> {
+pub fn pin_tree(path: &Path) -> io::Result<Vec<File>> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -247,7 +247,7 @@ pub(crate) fn pin_tree(path: &Path) -> io::Result<Vec<File>> {
     Ok(handles)
 }
 
-pub(crate) fn open_tree(path: &Path) -> io::Result<File> {
+pub fn open_tree(path: &Path) -> io::Result<File> {
     pin_tree(path)?
         .pop()
         .ok_or_else(|| invalid("capture directory is empty"))
@@ -256,7 +256,7 @@ pub(crate) fn open_tree(path: &Path) -> io::Result<File> {
 /// Open a directory for handle-relative workspace mutations. The strict pin
 /// proves the final identity before the mutable handle permits child writes;
 /// deletion sharing remains denied so the directory itself cannot be renamed.
-pub(crate) fn open_mutable_tree(path: &Path) -> io::Result<File> {
+pub fn open_mutable_tree(path: &Path) -> io::Result<File> {
     let pinned = open_tree(path)?;
     let resolved = handle_path(&pinned)?;
     let mutable = open_with_share(
@@ -275,13 +275,13 @@ pub(crate) fn open_mutable_tree(path: &Path) -> io::Result<File> {
     Ok(mutable)
 }
 
-pub(crate) struct PinnedParent {
+pub struct PinnedParent {
     _ancestry: Vec<File>,
     path: PathBuf,
 }
 
 impl PinnedParent {
-    pub(crate) fn new(parent: &File) -> io::Result<Self> {
+    pub fn new(parent: &File) -> io::Result<Self> {
         let path = handle_path(parent)?;
         let ancestry = pin_tree(&path)?;
         let reopened = ancestry
@@ -298,13 +298,13 @@ impl PinnedParent {
         })
     }
 
-    pub(crate) fn child(&self, name: &OsStr) -> io::Result<PathBuf> {
+    pub fn child(&self, name: &OsStr) -> io::Result<PathBuf> {
         validate_component(name)?;
         Ok(self.path.join(name))
     }
 }
 
-pub(crate) fn open_at(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+pub fn open_at(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
     open_relative(
         parent,
         name,
@@ -316,7 +316,7 @@ pub(crate) fn open_at(parent: &File, name: &OsStr, directory: bool) -> io::Resul
     )
 }
 
-pub(crate) fn open_mutable_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn open_mutable_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_relative(
         parent,
         name,
@@ -440,7 +440,7 @@ fn nt_error(status: i32) -> io::Error {
     io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
-pub(crate) fn open_private_directory(path: &Path) -> io::Result<File> {
+pub fn open_private_directory(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("private directory has no parent"))?;
@@ -463,7 +463,7 @@ pub(crate) fn open_private_directory(path: &Path) -> io::Result<File> {
 
 /// Atomically rename the held file beneath the held target directory, without
 /// replacing a pre-existing key and without resolving any ancestor pathname.
-pub(crate) fn publish_private_file(file: &File, target: &File, name: &OsStr) -> io::Result<()> {
+pub fn publish_private_file(file: &File, target: &File, name: &OsStr) -> io::Result<()> {
     validate_component(name)?;
     let name: Vec<_> = name.encode_wide().collect();
     let length = std::mem::size_of::<FILE_RENAME_INFORMATION>() + name.len() * 2;
@@ -490,7 +490,7 @@ pub(crate) fn publish_private_file(file: &File, target: &File, name: &OsStr) -> 
     file.sync_all()
 }
 
-pub(crate) fn remove_private_file_at(parent: &File, name: &OsStr) -> io::Result<()> {
+pub fn remove_private_file_at(parent: &File, name: &OsStr) -> io::Result<()> {
     let file = open_relative(
         parent,
         name,
@@ -525,7 +525,7 @@ pub(crate) fn remove_private_file_at(parent: &File, name: &OsStr) -> io::Result<
 /// Live transcript writers can retain and rotate their own file handles. The
 /// reader authorizes this opened file once and consumes only its held handle.
 /// Keys, locks and trusted executables continue to use the stricter opener.
-pub(crate) fn open_live_source_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn open_live_source_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_relative(
         parent,
         name,
@@ -537,7 +537,7 @@ pub(crate) fn open_live_source_at(parent: &File, name: &OsStr) -> io::Result<Fil
     )
 }
 
-pub(crate) fn create_directory_at(parent: &File, name: &OsStr, private: bool) -> io::Result<File> {
+pub fn create_directory_at(parent: &File, name: &OsStr, private: bool) -> io::Result<File> {
     if private {
         let descriptor = private_descriptor()?;
         let open_directory = |disposition| {
@@ -576,10 +576,7 @@ pub(crate) fn create_directory_at(parent: &File, name: &OsStr, private: bool) ->
 /// Reserve a new owned workspace directory; an existing entry is always an
 /// error. Child writes are allowed, while renaming or deleting the held
 /// directory remains denied.
-pub(crate) fn exclusive_create_mutable_directory_at(
-    parent: &File,
-    name: &OsStr,
-) -> io::Result<File> {
+pub fn exclusive_create_mutable_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
     let descriptor = private_descriptor()?;
     let directory = open_relative(
         parent,
@@ -596,7 +593,7 @@ pub(crate) fn exclusive_create_mutable_directory_at(
 
 /// Create or open a shared managed container without reconstructing its path.
 /// Existing files and reparse points are rejected, including on network shares.
-pub(crate) fn ensure_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn ensure_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
     let open_directory = |disposition| {
         open_relative(
             parent,
@@ -618,13 +615,13 @@ pub(crate) fn ensure_directory_at(parent: &File, name: &OsStr) -> io::Result<Fil
 /// Identity of the directory entry itself, including a junction or symlink.
 /// Reparse entries may be unlinked, but must never be traversed as directories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct EntryIdentity {
-    pub(crate) identity: (u64, u64),
-    pub(crate) directory: bool,
-    pub(crate) reparse_point: bool,
+pub struct EntryIdentity {
+    pub identity: (u64, u64),
+    pub directory: bool,
+    pub reparse_point: bool,
 }
 
-pub(crate) fn inspect_entry_at(parent: &File, name: &OsStr) -> io::Result<EntryIdentity> {
+pub fn inspect_entry_at(parent: &File, name: &OsStr) -> io::Result<EntryIdentity> {
     let file = open_relative_handle(
         parent,
         name,
@@ -645,7 +642,7 @@ pub(crate) fn inspect_entry_at(parent: &File, name: &OsStr) -> io::Result<EntryI
 
 /// Move the authorized directory between held parents without replacement.
 /// Callers must release earlier source pins before requesting DELETE access.
-pub(crate) fn rename_entry_at(
+pub fn rename_entry_at(
     source_parent: &File,
     source_name: &OsStr,
     expected_identity: (u64, u64),
@@ -664,7 +661,7 @@ pub(crate) fn rename_entry_at(
 
 /// Publish a complete private proof file under a new name without replacing
 /// any existing record. The caller closes its staging write handle first.
-pub(crate) fn rename_file_at(
+pub fn rename_file_at(
     source_parent: &File,
     source_name: &OsStr,
     expected_identity: (u64, u64),
@@ -743,7 +740,7 @@ fn rename_entry_kind_at(
 /// The parent is a capability and the final component is opened without reparse
 /// processing, so removing a junction never visits or deletes its target.
 /// Drop any earlier child pin before calling: pins deliberately deny deletion.
-pub(crate) fn remove_entry_at(
+pub fn remove_entry_at(
     parent: &File,
     name: &OsStr,
     expected_identity: (u64, u64),
@@ -798,11 +795,11 @@ pub(crate) fn remove_entry_at(
 /// Enumerate through the held directory handle. The caller must serialize scans
 /// of this handle and recheck each child's identity before acting on a result.
 #[cfg(test)]
-pub(crate) fn read_directory_names(directory: &File) -> io::Result<Vec<OsString>> {
+pub fn read_directory_names(directory: &File) -> io::Result<Vec<OsString>> {
     read_directory_names_bounded(directory, 1_000_000)
 }
 
-pub(crate) fn read_directory_names_bounded(
+pub fn read_directory_names_bounded(
     directory: &File,
     max_entries: usize,
 ) -> io::Result<Vec<OsString>> {
@@ -953,7 +950,7 @@ fn current_user() -> io::Result<Vec<usize>> {
 }
 
 /// The current process token's user SID as a string (`S-1-5-21-...`).
-pub(crate) fn current_user_sid_string() -> io::Result<String> {
+pub fn current_user_sid_string() -> io::Result<String> {
     let user = current_user()?;
     // SAFETY: user is an aligned TOKEN_USER buffer, SID and converted strings remain live.
     unsafe {
@@ -1003,7 +1000,7 @@ fn security_attributes(descriptor: &LocalAllocation) -> SECURITY_ATTRIBUTES {
     }
 }
 
-pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+pub fn create_private_directory(path: &Path) -> io::Result<()> {
     let descriptor = private_descriptor()?;
     let attrs = security_attributes(&descriptor);
     let path = wide(path.as_os_str())?;
@@ -1014,11 +1011,11 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn create_private_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn create_private_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
     create_private_file_at_with_access(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE)
 }
 
-pub(crate) fn open_private_lock_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn open_private_lock_at(parent: &File, name: &OsStr) -> io::Result<File> {
     match create_private_file_at_with_access(parent, name, GENERIC_READ) {
         Ok(file) => Ok(file),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1032,7 +1029,7 @@ pub(crate) fn open_private_lock_at(parent: &File, name: &OsStr) -> io::Result<Fi
 
 /// Open an owner-protected regular file for bounded in-place journal IO.
 /// Existing bytes and permissions are never repaired or truncated on open.
-pub(crate) fn open_private_rw_at(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn open_private_rw_at(parent: &File, name: &OsStr) -> io::Result<File> {
     match create_private_file_at(parent, name) {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1136,7 +1133,7 @@ unsafe fn for_each_allowed_ace(
 
 /// Refuse unprotected, foreign-owned or broadly readable key material. SYSTEM
 /// is the sole additional principal allowed by our creation descriptor.
-pub(crate) fn validate_private(file: &File) -> io::Result<()> {
+pub fn validate_private(file: &File) -> io::Result<()> {
     let user = current_user()?;
     // SAFETY: the security API returns one owned descriptor; all SID/ACL pointers
     // remain within it until validation completes. GetAce checks each ACE index.
@@ -1191,7 +1188,7 @@ pub(crate) fn validate_private(file: &File) -> io::Result<()> {
 }
 
 /// LockFileEx locks are released by handle close and process teardown.
-pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+pub fn try_lock(file: &File) -> io::Result<bool> {
     // SAFETY: OVERLAPPED is zeroed for byte zero; synchronous disk handle stays live.
     let result = unsafe {
         let mut offset: OVERLAPPED = std::mem::zeroed();
@@ -1214,7 +1211,7 @@ pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
     Err(error)
 }
 
-pub(crate) fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<()> {
+pub fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Security::WinBuiltinAdministratorsSid;
     let file = open_tree(path)?;
     let user = current_user()?;
@@ -1267,7 +1264,7 @@ pub(crate) fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<
 /// no allowed ACE that applies to the directory itself gives write rights to
 /// any other principal. A security lookup that fails is an error, so callers
 /// fail closed.
-pub(crate) fn directory_entries_private(directory: &File) -> io::Result<bool> {
+pub fn directory_entries_private(directory: &File) -> io::Result<bool> {
     use windows_sys::Win32::Security::WinBuiltinAdministratorsSid;
     let user = current_user()?;
     // SAFETY: the owner SID and ACL pointers belong to the held descriptor's
