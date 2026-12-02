@@ -41,6 +41,19 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Release the thread-local root pin.
+///
+/// Destructive callers must invoke this after dropping their own root handle
+/// and immediately before unlinking the root: on Windows an open_root pin
+/// intentionally omits FILE_SHARE_DELETE, so the cached handle otherwise
+/// turns a valid worktree removal into os error 32.
+#[doc(hidden)]
+pub fn clear_cached_root() {
+    CACHED_ROOT.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
 /// Open the repository working tree as a directory fd/handle.
 ///
 /// The beneath boundary is the root directory itself, so `root`'s own final
@@ -2696,6 +2709,21 @@ mod tests {
         assert!(!inside_managed_fuse_workspace(Path::new(
             "/repo/.libra/worktree/linked/topic"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_cached_root_releases_directory_delete_pin() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("cached-root");
+        fs::create_dir(&root).expect("create root");
+        fs::write(root.join("file.txt"), b"contents").expect("write file");
+
+        drop(open_root(&root).expect("pin root"));
+        fs::remove_dir_all(&root).expect_err("cache must deny deleting the pinned root");
+
+        clear_cached_root();
+        fs::remove_dir_all(&root).expect("cleared cache must allow deleting the root");
     }
 
     #[cfg(unix)]
