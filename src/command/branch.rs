@@ -359,8 +359,6 @@ pub struct BranchArgs {
         "unset_upstream",
         "edit_description",
         "show_current",
-        "copy",
-        "copy_force",
     ])]
     pub new_branch: Option<String>,
 
@@ -477,14 +475,28 @@ pub struct BranchArgs {
     )]
     pub rename_force: Vec<String>,
 
-    /// Copy a branch (and its upstream config) to a new name, keeping the
-    /// original. With one argument, copies the current branch. Fails if the
-    /// destination already exists (use -C to overwrite).
-    #[clap(short = 'c', long = "copy", group = "action", value_names = ["OLD_BRANCH", "NEW_BRANCH"], num_args = 1..=2)]
+    /// Copy a branch (and its upstream config and reflog) to a new name, keeping
+    /// the original. With one argument, copies the current branch. Combine with
+    /// `-f`/`--force` (or use `-C`) to overwrite an existing destination.
+    #[clap(
+        short = 'c',
+        long = "copy",
+        group = "action",
+        value_names = ["OLD_BRANCH", "NEW_BRANCH"],
+        num_args = 0..=2,
+        default_missing_value = RENAME_FLAG_SENTINEL
+    )]
     pub copy: Vec<String>,
 
-    /// Like -c, but overwrite the destination branch if it already exists.
-    #[clap(short = 'C', long = "copy-force", group = "action", value_names = ["OLD_BRANCH", "NEW_BRANCH"], num_args = 1..=2)]
+    /// Like `-c`, but overwrite the destination branch if it already exists.
+    #[clap(
+        short = 'C',
+        long = "copy-force",
+        group = "action",
+        value_names = ["OLD_BRANCH", "NEW_BRANCH"],
+        num_args = 0..=2,
+        default_missing_value = RENAME_FLAG_SENTINEL
+    )]
     pub copy_force: Vec<String>,
 
     /// show remote branches
@@ -607,6 +619,35 @@ impl BranchArgs {
     fn collected_rename_args(&self) -> Vec<String> {
         let mut out = Vec::new();
         for raw in self.rename.iter().chain(self.rename_force.iter()) {
+            if raw != RENAME_FLAG_SENTINEL {
+                out.push(raw.clone());
+            }
+        }
+        if let Some(first) = &self.new_branch {
+            out.push(first.clone());
+        }
+        if let Some(second) = &self.commit_hash {
+            out.push(second.clone());
+        }
+        out.extend(self.list_patterns.iter().cloned());
+        out
+    }
+
+    /// True when `-c`/`--copy` or `-C`/`--copy-force` was requested.
+    fn is_copy_mode(&self) -> bool {
+        !self.copy.is_empty() || !self.copy_force.is_empty()
+    }
+
+    /// True when copy should force-overwrite (`-C`/`--copy-force` or `-c -f`).
+    fn is_force_copy(&self) -> bool {
+        !self.copy_force.is_empty() || self.force
+    }
+
+    /// Collect the `[<old>] <new>` arguments for `-c`/`-C`, merging inline flag
+    /// values with trailing positionals (as in `branch -c -f old new`).
+    fn collected_copy_args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.copy.iter().chain(self.copy_force.iter()) {
             if raw != RENAME_FLAG_SENTINEL {
                 out.push(raw.clone());
             }
@@ -1167,6 +1208,7 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         && !args.remotes
         && !args.all
         && !args.is_rename_mode()
+        && !args.is_copy_mode()
         && let Some(verb @ ("diff" | "reset")) = args.new_branch.as_deref()
     {
         return Err(CliError::command_usage(format!(
@@ -1177,19 +1219,6 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         .with_hint(format!(
             "to create a branch literally named `{verb}`: `libra switch -c {verb}`"
         )));
-    }
-    if args.force
-        && args.new_branch.is_none()
-        && !args.is_rename_mode()
-        && args.copy.is_empty()
-        && args.copy_force.is_empty()
-        && args.delete.is_none()
-        && args.delete_safe.is_none()
-    {
-        return Err(CliError::command_usage(
-            "option '--force' requires a branch name or action ('-m', '-c', '-d')",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     if (args.remotes || args.all) && !args.implies_list_mode() && args.new_branch.is_some() {
         return Err(CliError::fatal(
@@ -1820,6 +1849,12 @@ async fn remote_tracking_exists(remote: &str, branch: &str) -> Result<bool, Bran
 /// `refs/heads/<upstream>`, otherwise missing. A fully-qualified
 /// `refs/heads/<branch>` spec always resolves as a local branch (BR-04 / #681).
 async fn resolve_upstream_spec(upstream: &str) -> Result<ResolvedUpstream, BranchError> {
+    let expanded_push = match crate::utils::util::resolve_push_spec(upstream).await {
+        Ok(Some(full_ref)) => Some(full_ref),
+        Ok(None) => None,
+        Err(error) => return Err(map_branch_name_interpret_error(upstream, error)),
+    };
+    let upstream = expanded_push.as_deref().unwrap_or(upstream);
     if let Some(local) = upstream.strip_prefix("refs/heads/") {
         if local_branch_exists(local).await? {
             return Ok(ResolvedUpstream::Local {
@@ -2003,6 +2038,13 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
     if args.is_rename_mode() {
         return BranchMode::Rename;
     }
+    if args.is_copy_mode() {
+        return if args.is_force_copy() {
+            BranchMode::CopyForce
+        } else {
+            BranchMode::Copy
+        };
+    }
     if args.implies_list_mode() || args.remotes || args.all {
         return BranchMode::List;
     }
@@ -2023,12 +2065,6 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
     }
     if args.edit_description.is_some() {
         return BranchMode::EditDescription;
-    }
-    if !args.copy.is_empty() {
-        return BranchMode::Copy;
-    }
-    if !args.copy_force.is_empty() {
-        return BranchMode::CopyForce;
     }
     BranchMode::List
 }
@@ -2817,6 +2853,15 @@ fn map_branch_name_interpret_error(
 }
 
 async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
+    if let Some(full_ref) = crate::utils::util::resolve_push_spec(raw)
+        .await
+        .map_err(|error| map_branch_name_interpret_error(raw, error))?
+    {
+        return full_ref
+            .strip_prefix("refs/heads/")
+            .map(str::to_string)
+            .ok_or_else(|| BranchError::InvalidName(raw.to_string()));
+    }
     match crate::utils::util::resolve_upstream_spec(raw).await {
         Ok(Some(crate::utils::util::UpstreamRef::Local(local_name))) => Ok(local_name),
         Ok(Some(crate::utils::util::UpstreamRef::Remote { .. })) => {
@@ -4074,6 +4119,7 @@ async fn rename_branch_impl(
 /// (the source remains intact).
 async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, BranchError> {
     let (old_name, new_name) = match args.len() {
+        0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
             Head::Branch(name) => (name, args[0].clone()),
             Head::Detached(_) => return Err(detached_head_branch_error()),
@@ -5340,8 +5386,8 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             let rename_args = args.collected_rename_args();
             rename_branch_impl(&rename_args, args.is_force_rename(), args.git_compat).await
         }
-        BranchMode::Copy => copy_branch_impl(&args.copy, false).await,
-        BranchMode::CopyForce => copy_branch_impl(&args.copy_force, true).await,
+        BranchMode::Copy => copy_branch_impl(&args.collected_copy_args(), false).await,
+        BranchMode::CopyForce => copy_branch_impl(&args.collected_copy_args(), true).await,
         BranchMode::List => collect_branch_output(args).await,
     }
 }

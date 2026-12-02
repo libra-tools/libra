@@ -23,7 +23,13 @@ libra rev-list [OPTIONS] [<revision>...] [[--] <path>...]
 | `-<N>`, `-n <N>`, `--max-count <N>` | 遍历（或全量路径上过滤）后最多输出 `N` 个提交。接受有符号 32 位整数（允许前导空白与 `+`/`-`），负值表示不限；可重复指定，按 argv 顺序逐次校验并取末者生效；非整数取值报 `'<v>': not an integer`（`LBR-CLI-002`，退出 129，Git 为 128）。合格的单一 tip 调用会在产出 `skip + N` 笔后停止载入。 |
 | `--skip <N>` | 输出或计数前跳过前 `N` 个提交。接受有符号 32 位整数，负值视为 `0`；可重复指定并逐次校验，末者生效。 |
 | `--reverse` | 反转所选提交的输出顺序。先应用提交限制（`--max-count`/`--skip`），再反转结果。 |
-| `--all` | 以所有 ref（分支、远程跟踪分支和标签）和当前 HEAD 为遍历起点，叠加于任何显式 `<SPEC>`。 |
+| `--all` | 按 argv 顺序在当前位置纳入所有 ref（分支、远程跟踪分支与标签）及当前 `HEAD`。可重复指定；受前置 `--not` 极性与 `--exclude`（按完整 ref 名匹配，`HEAD` 按 `HEAD` 匹配）影响，并在使用后清空待用排除。 |
+| `--not` | 按 argv 顺序翻转其后所有修订参数（含 `^rev`、`A..B` 与 `A...B` 的端点/合并基）及 ref 集合伪选项（`--all`/`--branches`/`--tags`/`--remotes`/`--glob`）的包含/排除极性，直到下一次 `--not`。 |
+| `--branches[=<PATTERN>]` | 按 argv 顺序纳入匹配可选 glob `<PATTERN>` 的本地分支（`refs/heads/*`；按去掉 `refs/heads/` 的短名匹配，不含通配符 `*`/`?`/`[`/`\` 时隐含补 `/*`）。受前置 `--not` 与 `--exclude`（按短分支名匹配）影响，用后清空待用排除。 |
+| `--tags[=<PATTERN>]` | 按 argv 顺序纳入匹配可选 glob `<PATTERN>` 的标签（`refs/tags/*`；按去掉 `refs/tags/` 的短名匹配，不含通配符时隐含补 `/*`）。受前置 `--not` 与 `--exclude`（按短标签名匹配）影响，用后清空待用排除。 |
+| `--remotes[=<PATTERN>]` | 按 argv 顺序纳入匹配可选 glob `<PATTERN>` 的远程跟踪分支（`refs/remotes/*`；按 `origin/main` 等短名匹配，不含通配符时隐含补 `/*`）。受前置 `--not` 与 `--exclude`（按短名匹配）影响，用后清空待用排除。 |
+| `--glob=<GLOB_PATTERN>` | 按 argv 顺序纳入 `refs/` 下匹配 `<GLOB_PATTERN>` 的所有引用（不以 `refs/` 开头时自动补 `refs/` 前缀，不含通配符时隐含补 `/*`；不含 `HEAD`）。受前置 `--not` 与 `--exclude`（按完整 `refs/...` 名匹配）影响，用后清空待用排除。 |
+| `--exclude=<GLOB_PATTERN>` | 排除匹配 `<GLOB_PATTERN>`（Git `wildmatch`，`*` 可跨 `/`）的引用，仅作用于其后的下一个 `--all`/`--branches`/`--tags`/`--remotes`/`--glob` 伪选项。可多次累积并在下一个伪选项消费后清空；其后无伪选项则忽略。`--all`/`--glob` 按完整 ref 名（含 `HEAD`）匹配，`--branches`/`--tags`/`--remotes` 按去掉前缀的短名匹配。 |
 | `--date-order` | 按提交者日期优先顺序（最新优先）显示提交。作为默认单一 tip walker 的 parity no-op。与 Git 不同，Libra 不额外施加 topo「父提交不先于其子提交」约束（仅在提交者日期发生偏斜时可观察到差异）。 |
 | `--count` | 只打印过滤后的提交数量。 |
 | `--merges` | 只打印至少有两个父提交的 merge commit。 |
@@ -52,6 +58,9 @@ libra rev-list -3 HEAD
 libra rev-list -n 5 HEAD
 libra rev-list --reverse HEAD
 libra rev-list --all
+libra rev-list main --not feat
+libra rev-list --exclude='refs/remotes/*' --all
+libra rev-list --branches=sub/*
 libra rev-list --date-order HEAD
 libra rev-list --boundary main..feature
 libra rev-list --skip 5 --max-count 10 HEAD

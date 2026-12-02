@@ -107,3 +107,7 @@ same-name unborn orphan without -f clears the index.
 ## 冲突选边 `--ours` / `--theirs`（CSR-04 / #703）
 
 `CheckoutArgs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`）（clap 互斥），并在 `index_matches_path` 中纳入冲突阶段 `1..=3`；`restore_checkout_paths` 将 `ours`/`theirs` 与 `overlay = !args.no_overlay` 转发给 `restore::execute_to_output` 复用 `restore_conflict_stage`，支持 `--theirs --no-overlay` 删除无 stage 3 的修改/删除冲突工作区文件且保持索引未合并。与 `<tree-ish>`、`-b`、`-B`、`--orphan`、`--detach`、`-p` 或分支切换联用时均以 `LBR-CLI-002` 拒绝且不修改仓库状态。回归：`checkout_test::checkout_ours_theirs_write_stage`、`checkout_test::checkout_ours_theirs_rejections`（AC1–AC7）。
+
+## `--no-overlay <tag>` 源树解析（CSR-05 / #704）
+
+`restore::resolve_source_commit` 与 `resolve_target_blobs` 在分支名与对象前缀搜索未命中时回退至 `util::get_commit_base_typed`（并在需要时经 `peel_object_to_type_typed` / `util::resolve_tree_ish_typed` 剥离附注 tag），使 `checkout --no-overlay <tag> [--] <pathspec>`（轻量 tag 与附注 tag、带或不带 `--`）都能把 tag 剥离到目标提交/源树并按 no-overlay 语义恢复匹配路径、同时从工作树与索引移除源树缺失的已跟踪路径；未知 tag 仍以 `LBR-CLI-003` 拒绝且不修改仓库状态。回归：`checkout_test::no_overlay_tag_source`、`checkout_test::no_overlay_invalid_tag_rejected`（AC1–AC5）。

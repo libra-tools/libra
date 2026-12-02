@@ -8216,6 +8216,74 @@ fn reset_stat_error_hard_cli_restores_dirty_worktree() {
     assert_eq!(head_after, two, "AC7 HEAD must remain at pre-reset commit");
 }
 
+// ---------------------------------------------------------------------------
+// I660-18: `reset --hard`/`--merge` stat refresh failure preserves pre-command HEAD
+// ---------------------------------------------------------------------------
+
+fn assert_reset_stat_refresh_failure_keeps_head(mode_flag: &str, fail_mode: &str) {
+    let (repo, one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    let out = run_libra_command_with_env(
+        &["reset", mode_flag, &one],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", fail_mode)],
+    );
+    assert!(
+        !out.status.success(),
+        "reset {mode_flag} must fail when stat refresh injects '{fail_mode}' error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "expected LBR-IO-001 on reset {mode_flag} ({fail_mode}), got stderr:\n{stderr}"
+    );
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        head_after, two,
+        "HEAD must remain at pre-command commit {two} when reset {mode_flag} ({fail_mode}) fails"
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_before,
+        "index must remain unchanged when reset {mode_flag} ({fail_mode}) fails before ref update"
+    );
+}
+
+#[test]
+fn reset_stat_error_hard_stat_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--hard", "stat");
+}
+
+#[test]
+fn reset_stat_error_hard_content_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--hard", "content");
+}
+
+#[test]
+fn reset_stat_error_hard_racy_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--hard", "racy");
+}
+
+#[test]
+fn reset_stat_error_merge_stat_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--merge", "stat");
+}
+
+#[test]
+fn reset_stat_error_merge_content_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--merge", "content");
+}
+
+#[test]
+fn reset_stat_error_merge_racy_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--merge", "racy");
+}
+
 #[test]
 fn reset_invalid_core_filemode_fails() {
     let (repo, one, two) = setup_rs01_linear_repo();

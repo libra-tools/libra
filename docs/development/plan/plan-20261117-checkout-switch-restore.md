@@ -838,7 +838,7 @@ PY
 ### Task CSR-05: 修复 `checkout --no-overlay <tag>` 解析 tag 为源树（#704）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC，Wave O `O2`：`src/command/restore.rs::resolve_source_commit` / `resolve_source_commit_io` / `resolve_target_blobs` 在分支与对象前缀搜索未命中时回退到 `util::get_commit_base_typed`（并在对象为 Tag 时剥离至目标提交/树，同时支持 tree-ish），`src/command/checkout.rs::restore_checkout_paths` 将 `--no-overlay <tag>` 源树透传至 `restore`，使轻量 tag 与附注 tag（带或不带 `--`）均解析为目标提交树，glob `*file3` 命中 `sub/file3` 恢复并从工作树与索引删除源树缺失的已跟踪 `sub/extra-file3`，无效 tag `nosuch` 以 `LBR-CLI-003` 拒绝且仓库快照不变。`tests/command/checkout_test.rs` 新增 `no_overlay_tag_source`（AC1–AC4，含附注 tag OID != C1 对照与 Git 逐项比对）与 `no_overlay_invalid_tag_rejected`（AC5）。验证：SQLite `checkout_test` 112/112、`restore_test` 95/95、Redb `checkout_test` 112/112、`restore_test` 94/94、`--lib` 68/68 全绿；EN/zh-CN/开发文档已更新（含 `--no-overlay <tag>`）；nightly `rustfmt --check` 与 `--all-features` clippy 零告警。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #704：修复 `checkout --no-overlay <tag> -- <pathspec>`（轻量与附注 tag）未把 tag 剥离到提交/树作为源树的问题，使 glob pathspec 命中子目录文件并按 no-overlay 删除源树缺失的已跟踪路径。
 **Out of scope:** `--overlay` 默认与诊断（`CSR-03` 已交付）。
 **Current evidence:**

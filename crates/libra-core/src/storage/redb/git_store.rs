@@ -2256,18 +2256,60 @@ impl GitStore for RedbGitStore {
         keys: &[RefKey],
         fail_after_first_for_test: bool,
     ) -> StorageResult<()> {
-        if keys.is_empty() {
+        let items: Vec<(RefKey, Option<String>)> =
+            keys.iter().cloned().map(|key| (key, None)).collect();
+        let failpoint = fail_after_first_for_test.then_some("LIBRA_TEST_TAG_FAIL_DELETE failpoint");
+        self.delete_refs_with_reflogs_batch_atomic(&items, failpoint)
+            .await
+    }
+
+    async fn delete_refs_with_reflogs_batch_atomic(
+        &self,
+        keys_and_reflog_names: &[(RefKey, Option<String>)],
+        failpoint_after_first_for_test: Option<&str>,
+    ) -> StorageResult<()> {
+        if keys_and_reflog_names.is_empty() {
             return Ok(());
         }
-        for key in keys {
+        for (key, reflog_name) in keys_and_reflog_names {
             validate_ref_key(key)?;
+            if let Some(name) = reflog_name {
+                if name.is_empty() || name.contains('\0') {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: "reflog ref_name must be non-empty".to_string(),
+                    });
+                }
+                if name == REFLOG_HEAD_REF_NAME && !key.is_worktree_local() {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: "HEAD reflog deletion requires a LocalHead ref key".to_string(),
+                    });
+                }
+            }
         }
-        let keys_owned = keys.to_vec();
+        let items_owned = keys_and_reflog_names.to_vec();
+        let failpoint_owned = failpoint_after_first_for_test.map(str::to_string);
         self.run_write_conditional(move |wtx| {
             let mut ref_table = wtx
                 .open_table(REFERENCE_TABLE)
                 .map_err(|err| map_redb_table_err(err, "open reference table for batch delete"))?;
-            for (idx, key) in keys_owned.iter().enumerate() {
+            let has_any_reflogs = items_owned.iter().any(|(_, name)| name.is_some());
+            let mut idx_table = if has_any_reflogs {
+                Some(wtx.open_table(REFLOG_BY_REF_INDEX).map_err(|err| {
+                    map_redb_table_err(err, "open reflog_by_ref index for batch delete")
+                })?)
+            } else {
+                None
+            };
+            let mut reflog_table =
+                if has_any_reflogs {
+                    Some(wtx.open_table(REFLOG_TABLE).map_err(|err| {
+                        map_redb_table_err(err, "open reflog table for batch delete")
+                    })?)
+                } else {
+                    None
+                };
+
+            for (idx, (key, reflog_name)) in items_owned.iter().enumerate() {
                 let encoded_key = encode_ref_key(key);
                 let removed = ref_table
                     .remove(encoded_key)
@@ -2277,14 +2319,67 @@ impl GitStore for RedbGitStore {
                         detail: format!("reference '{key:?}' not found"),
                     });
                 }
-                if fail_after_first_for_test && idx == 0 {
+                if let Some(name) = reflog_name {
+                    let wt_scope = if name == REFLOG_HEAD_REF_NAME {
+                        key.worktree_id().unwrap_or_default()
+                    } else {
+                        ""
+                    };
+                    if let (Some(idx_tbl), Some(rl_tbl)) =
+                        (idx_table.as_mut(), reflog_table.as_mut())
+                    {
+                        let doomed_ids: Vec<u64> = {
+                            let mut ids = Vec::new();
+                            let range = idx_tbl
+                                .range(
+                                    (name.as_str(), wt_scope, 0u64)
+                                        ..=(name.as_str(), wt_scope, u64::MAX),
+                                )
+                                .map_err(|err| {
+                                    map_redb_storage_err(
+                                        err,
+                                        "scan reflog_by_ref index for batch delete",
+                                    )
+                                })?;
+                            for entry in range {
+                                let (k, _) = entry.map_err(|err| {
+                                    map_redb_storage_err(
+                                        err,
+                                        "read reflog_by_ref index key for batch delete",
+                                    )
+                                })?;
+                                ids.push(k.value().2);
+                            }
+                            ids
+                        };
+                        for id in doomed_ids {
+                            let _ =
+                                idx_tbl
+                                    .remove((name.as_str(), wt_scope, id))
+                                    .map_err(|err| {
+                                        map_redb_storage_err(
+                                            err,
+                                            "delete reflog_by_ref index in batch",
+                                        )
+                                    })?;
+                            let _ = rl_tbl.remove(id).map_err(|err| {
+                                map_redb_storage_err(err, "delete reflog primary row in batch")
+                            })?;
+                        }
+                    }
+                }
+                if idx == 0
+                    && let Some(detail) = &failpoint_owned
+                {
                     return Err(StorageBackendError::BackendInternal {
-                        detail: "LIBRA_TEST_TAG_FAIL_DELETE failpoint".to_string(),
+                        detail: detail.clone(),
                     });
                 }
             }
             drop(ref_table);
-            for key in &keys_owned {
+            drop(idx_table);
+            drop(reflog_table);
+            for (key, _) in &items_owned {
                 bump_ref_gen_in_wtx(wtx, key)?;
             }
             Ok((true, ()))

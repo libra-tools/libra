@@ -4425,3 +4425,345 @@ fn cf10_no_allow_unknown_type_noop() {
     assert_cli_success(&out, "cf10_no_allow_unknown_type_noop");
     assert_eq!(out.stdout, b"commit\n");
 }
+
+// ── CF-08: batch format atoms (56 command_test gates) ───────────────────────
+
+const CF08_UNSUPPORTED_HINT: &str =
+    "see the cat-file row of COMPATIBILITY.md for the supported option set";
+
+/// Extend `cf_f1_repo()` with a committed symlink `samelink -> hello` for
+/// `cf08_mode_symlink` (CF-08 spec).
+fn cf08_f1_with_symlink() -> CfF1Repo {
+    let f1 = cf_f1_repo();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("hello", f1.path.join("samelink")).expect("create samelink");
+    assert_cli_success(
+        &run_libra_command(&["add", "samelink"], &f1.path),
+        "add samelink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add samelink", "--no-verify"], &f1.path),
+        "commit samelink",
+    );
+    f1
+}
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf08_unknown_atom__msg,
+    code_fn = cf08_unknown_atom__code,
+    exit_fn = cf08_unknown_atom__exit,
+    stdout_fn = cf08_unknown_atom__stdout,
+    json_fn = cf08_unknown_atom__json,
+    machine_lines_fn = cf08_unknown_atom__machine_lines,
+    machine_json_fn = cf08_unknown_atom__machine_json,
+    open_stdin_fn = cf08_unknown_atom__open_stdin,
+    eof_stdin_fn = cf08_unknown_atom__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-check=%(foo)".into()],
+        "bad cat-file format: %(foo)".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf08_unterminated__msg,
+    code_fn = cf08_unterminated__code,
+    exit_fn = cf08_unterminated__exit,
+    stdout_fn = cf08_unterminated__stdout,
+    json_fn = cf08_unterminated__json,
+    machine_lines_fn = cf08_unterminated__machine_lines,
+    machine_json_fn = cf08_unterminated__machine_json,
+    open_stdin_fn = cf08_unterminated__open_stdin,
+    eof_stdin_fn = cf08_unterminated__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-check=%(objectname".into()],
+        "bad cat-file format: element '(objectname' does not end in ')'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    xb
+    msg_fn = cf08_deltabase__msg,
+    code_fn = cf08_deltabase__code,
+    exit_fn = cf08_deltabase__exit,
+    stdout_fn = cf08_deltabase__stdout,
+    json_fn = cf08_deltabase__json,
+    machine_lines_fn = cf08_deltabase__machine_lines,
+    machine_json_fn = cf08_deltabase__machine_json,
+    hint_fn = cf08_deltabase__hint,
+    open_stdin_fn = cf08_deltabase__open_stdin,
+    eof_stdin_fn = cf08_deltabase__eof_stdin;
+    hint = CF08_UNSUPPORTED_HINT,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-check=%(deltabase)".into()],
+        "format atom '%(deltabase)' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    xb
+    msg_fn = cf08_objectsize_disk__msg,
+    code_fn = cf08_objectsize_disk__code,
+    exit_fn = cf08_objectsize_disk__exit,
+    stdout_fn = cf08_objectsize_disk__stdout,
+    json_fn = cf08_objectsize_disk__json,
+    machine_lines_fn = cf08_objectsize_disk__machine_lines,
+    machine_json_fn = cf08_objectsize_disk__machine_json,
+    hint_fn = cf08_objectsize_disk__hint,
+    open_stdin_fn = cf08_objectsize_disk__open_stdin,
+    eof_stdin_fn = cf08_objectsize_disk__eof_stdin;
+    hint = CF08_UNSUPPORTED_HINT,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-check=%(objectsize:disk)".into()],
+        "format atom '%(objectsize:disk)' is not supported by libra cat-file".into(),
+    )
+);
+
+#[test]
+fn cf08_mode_tree_path() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        b"HEAD:hello\n",
+    );
+    assert_cli_success(&out, "cf08_mode_tree_path");
+    assert_eq!(out.stdout, b"100644\n");
+}
+
+#[test]
+fn cf08_mode_executable() {
+    let f1 = cf_f1_repo();
+    let tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], &f1.path).stdout)
+            .trim()
+            .to_string();
+    let input = format!("{tree}:path with spaces\n");
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        input.as_bytes(),
+    );
+    assert_cli_success(&out, "cf08_mode_executable");
+    assert_eq!(out.stdout, b"100755\n");
+}
+
+#[test]
+fn cf08_mode_directory() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        b"HEAD:sub\n",
+    );
+    assert_cli_success(&out, "cf08_mode_directory");
+    assert_eq!(out.stdout, b"040000\n");
+}
+
+#[test]
+fn cf08_mode_symlink() {
+    let f1 = cf08_f1_with_symlink();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        b"HEAD:samelink\n",
+    );
+    assert_cli_success(&out, "cf08_mode_symlink");
+    assert_eq!(out.stdout, b"120000\n");
+}
+
+#[test]
+fn cf08_mode_index_path() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        b":hello\n",
+    );
+    assert_cli_success(&out, "cf08_mode_index_path");
+    assert_eq!(out.stdout, b"100644\n");
+}
+
+#[test]
+fn cf08_mode_plain_name() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(objectmode)"],
+        b"HEAD\n",
+    );
+    assert_cli_success(&out, "cf08_mode_plain_name");
+    assert_eq!(out.stdout, b"\n");
+}
+
+#[test]
+fn cf08_percent_escape() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%%(objectname)"],
+        b"HEAD\n",
+    );
+    assert_cli_success(&out, "cf08_percent_escape");
+    assert_eq!(out.stdout, b"%(objectname)\n");
+}
+
+#[test]
+fn cf08_unknown_letter_literal() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%x %(objecttype)"],
+        b"HEAD\n",
+    );
+    assert_cli_success(&out, "cf08_unknown_letter_literal");
+    assert_eq!(out.stdout, b"%x commit\n");
+}
+
+#[test]
+fn cf08_rest_split() {
+    let f1 = cf_f1_repo();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=[%(objectname)/%(rest)]"],
+        b"HEAD   extra stuff\n",
+    );
+    assert_cli_success(&out, "cf08_rest_split");
+    assert_eq!(out.stdout, format!("[{head}/extra stuff]\n").into_bytes());
+}
+
+#[test]
+fn cf08_rest_trailing_space() {
+    let f1 = cf_f1_repo();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=[%(objectname)/%(rest)]"],
+        b"HEAD \n",
+    );
+    assert_cli_success(&out, "cf08_rest_trailing_space");
+    assert_eq!(out.stdout, format!("[{head}/]\n").into_bytes());
+}
+
+#[test]
+fn cf08_rest_leading_space() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=[%(objectname)/%(rest)]"],
+        b"  HEAD\n",
+    );
+    assert_cli_success(&out, "cf08_rest_leading_space");
+    assert_eq!(out.stdout, b" missing\n");
+}
+
+#[test]
+fn cf08_rest_mixed_space_tab() {
+    let f1 = cf_f1_repo();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=[%(objectname)/%(rest)]"],
+        b"HEAD \t\t extra\n",
+    );
+    assert_cli_success(&out, "cf08_rest_mixed_space_tab");
+    assert_eq!(out.stdout, format!("[{head}/extra]\n").into_bytes());
+}
+
+#[test]
+fn cf08_rest_keeps_vertical_tab() {
+    let f1 = cf_f1_repo();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=[%(objectname)/%(rest)]"],
+        b"HEAD \x0brest\n",
+    );
+    assert_cli_success(&out, "cf08_rest_keeps_vertical_tab");
+    assert_eq!(out.stdout, format!("[{head}/\x0brest]\n").into_bytes());
+}
+
+#[test]
+fn cf08_rest_non_utf8_bytes() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(rest)"],
+        b"HEAD \xff\n",
+    );
+    assert_cli_success(&out, "cf08_rest_non_utf8_bytes");
+    assert_eq!(out.stdout, b"\xff\n");
+}
+
+#[test]
+fn cf08_rest_non_utf8_nul() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%(rest)", "-Z"],
+        b"HEAD \xff\0",
+    );
+    assert_cli_success(&out, "cf08_rest_non_utf8_nul");
+    assert_eq!(out.stdout, b"\xff\0");
+}
+
+#[test]
+fn cf08_rest_non_utf8_batch_content() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch=%(objecttype) %(rest)"],
+        b"HEAD:hello \xff\n",
+    );
+    assert_cli_success(&out, "cf08_rest_non_utf8_batch_content");
+    assert_eq!(out.stdout, b"blob \xff\nHello World\n");
+}
+
+#[test]
+fn cf08_rest_escaped_no_split() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-check=%%(rest)"],
+        b"HEAD extra\n",
+    );
+    assert_cli_success(&out, "cf08_rest_escaped_no_split");
+    assert_eq!(out.stdout, b"HEAD extra missing\n");
+}
+
+#[test]
+fn cf08_rest_empty_in_batch_command() {
+    let f1 = cf_f1_repo();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--batch-command=[%(objectname)/%(rest)]"],
+        b"info HEAD\n",
+    );
+    assert_cli_success(&out, "cf08_rest_empty_in_batch_command");
+    assert_eq!(out.stdout, format!("[{head}/]\n").into_bytes());
+}

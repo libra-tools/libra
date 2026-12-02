@@ -61,6 +61,7 @@ git format-patch -1 --stdout | libra apply --check
 只输出报告，配合 `--apply` 时先报告再应用。`--index` 要求受影响路径的工作树与索引一致
 （否则 `<path>: does not match index` 且零写入），成功后同时更新索引与工作树；`--cached`
 只更新索引。`--include`/`--exclude` 按命令行顺序首个匹配决定是否使用该路径。`-R` 反向应用。
+支持 SVN 风格空文件删除元数据（`@@ +1 0,0 @@` 且无正文行）的安全删除投影（兼容应用、`--check`、`--stat` 与 `--numstat`）；若 `@@ +1 0,0 @@` 后夹带非空正文、缺少删除头或目标文件非空，均退出非零且零写入。
 仍未实现：`--unidiff-zero`、部分 `--whitespace`/`--reject` 细节。
 
 apply --numstat matches t4012 binary and text output.

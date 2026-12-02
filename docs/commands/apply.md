@@ -42,7 +42,11 @@ writing.
 
 Extended git sections are supported: `GIT binary patch` (literal and delta),
 `rename from`/`to`, `copy from`/`to`, mode-only changes, and
-`new file mode`/`deleted file mode` annotations.
+`new file mode`/`deleted file mode` annotations. SVN-style empty deletion
+patches carrying `@@ +1 0,0 @@` with an empty hunk body are projected directly
+to safe empty-file deletion (supporting apply, `--check`, `--stat`, and
+`--numstat`); non-empty body lines after `@@ +1 0,0 @@` or non-empty targets
+are rejected without writing.
 
 Patches larger than 64 MiB are rejected.
 

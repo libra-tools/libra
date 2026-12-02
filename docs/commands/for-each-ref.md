@@ -43,8 +43,8 @@ Supported atoms:
 | `%(HEAD)` | `*` if the ref is the currently checked-out branch, otherwise a space |
 | `%(upstream)` | The branch's upstream tracking ref (e.g. `refs/remotes/origin/main`); empty when none |
 | `%(upstream:short)` | The upstream ref with the `refs/remotes/` prefix stripped (e.g. `origin/main`) |
-| `%(push)` | The branch's push tracking ref. The push remote follows `branch.<name>.pushRemote`, then `remote.pushDefault`, then `branch.<name>.remote`; empty when none |
-| `%(push:short)` | The push ref with the `refs/remotes/` prefix stripped |
+| `%(push)` | The branch's push tracking ref, computed by the shared Git `branch_get_push_1` resolver (`branch.<name>.pushRemote` → `remote.pushDefault` → `branch.<name>.remote` → unique remote → `origin`, applying `remote.<r>.push` refspecs, `remote.<r>.mirror=true`, `remote.<r>.fetch` tracking mapping, and `push.default` including `simple` triangular empty output); empty when no push destination exists. Invalid `push.default` values fail with exit 128 rather than silently rendering empty. |
+| `%(push:short)` | The push ref with `refs/remotes/` (or `refs/heads/`) prefix stripped |
 | `%(symref)` | For a symbolic ref (e.g. `refs/remotes/<remote>/HEAD`), the full ref name it points to; empty for ordinary refs |
 | `%(symref:short)` | The symbolic-ref target with its namespace prefix stripped (e.g. `origin/main`); empty for ordinary refs |
 | `%(symref:lstrip=N)` / `%(symref:rstrip=N)` | The symbolic-ref target with `N` leading / trailing path components removed (`N<0` keeps the last / first `\|N\|`); empty for ordinary refs |

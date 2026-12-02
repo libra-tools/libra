@@ -57,6 +57,130 @@ use crate::{
     },
 };
 
+/// Multi-revision combined tree diff (`DIFF-12`/`DIFF-13`): `args.combined_revisions[0]`
+/// is the result tree and `args.combined_revisions[1..]` are the parent trees in CLI order
+/// (matching Git's `builtin/diff.c` `diff_tree_combined`). A path is emitted if and only if
+/// it differs from EVERY parent tree (presence, mode, or object id).
+async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
+    let pathspecs =
+        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
+            .map_err(pathspec_error_to_diff)?;
+
+    let mut sides: Vec<HashMap<String, (u32, ObjectHash)>> =
+        Vec::with_capacity(args.combined_revisions.len());
+    let mut all_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for rev in &args.combined_revisions {
+        let (blobs, modes) = get_treeish_entries(rev).await?;
+        let mut map: HashMap<String, (u32, ObjectHash)> = HashMap::with_capacity(blobs.len());
+        for (path, oid) in blobs {
+            let mode = modes.get(&path).copied().unwrap_or(0o100644);
+            let path_str = path.to_string_lossy().replace('\\', "/");
+            all_paths.insert(path_str.clone());
+            map.insert(path_str, (mode, oid));
+        }
+        sides.push(map);
+    }
+
+    let Some((result_side, parent_sides)) = sides.split_first() else {
+        return Ok(DiffOutput {
+            old_ref: String::new(),
+            new_ref: String::new(),
+            files: Vec::new(),
+            total_insertions: 0,
+            total_deletions: 0,
+            files_changed: 0,
+            files_omitted: 0,
+            external_diff_applied: false,
+            binary_patch: false,
+        });
+    };
+
+    let mut files = Vec::new();
+    for path_str in all_paths {
+        if !pathspecs.matches_path(Path::new(&path_str)) {
+            continue;
+        }
+        let result_entry = result_side.get(&path_str).copied();
+        let mut parent_meta: Vec<CombinedParentMeta> = Vec::with_capacity(parent_sides.len());
+        let mut differs_from_all = true;
+
+        for parent in parent_sides {
+            let parent_entry = parent.get(&path_str).copied();
+            if parent_entry == result_entry {
+                differs_from_all = false;
+                break;
+            }
+            let status_char = match (parent_entry, result_entry) {
+                (None, Some(_)) => 'A',
+                (Some(_), None) => 'D',
+                (Some((pm, _)), Some((rm, _))) if (pm & 0o170000) != (rm & 0o170000) => 'T',
+                (Some(_), Some(_)) => 'M',
+                (None, None) => {
+                    differs_from_all = false;
+                    break;
+                }
+            };
+            parent_meta.push(CombinedParentMeta {
+                mode: parent_entry.map(|(m, _)| m),
+                id: parent_entry.map(|(_, h)| h),
+                status: status_char,
+            });
+        }
+
+        if !differs_from_all {
+            continue;
+        }
+
+        let status = if result_entry.is_none() {
+            "deleted"
+        } else if parent_meta.iter().all(|parent| parent.mode.is_none()) {
+            "added"
+        } else {
+            "modified"
+        };
+        let (first_pmode, first_pid) = parent_meta
+            .first()
+            .map(|parent| (parent.mode, parent.id))
+            .unwrap_or((None, None));
+
+        files.push(DiffFileStat {
+            path: path_str,
+            status: status.to_string(),
+            insertions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            raw_diff: String::new(),
+            rename_from: None,
+            similarity: None,
+            binary: None,
+            check_trailing_blank_start: None,
+            old_id: first_pid,
+            new_id: result_entry.map(|(_, h)| h),
+            old_mode: first_pmode,
+            new_mode: result_entry.map(|(m, _)| m),
+            patch_omitted: false,
+            omitted_reason: None,
+            combined_parents: Some(parent_meta),
+        });
+    }
+
+    let files_changed = files.len();
+    let new_ref = args.combined_revisions.first().cloned().unwrap_or_default();
+    let old_ref = args.combined_revisions.get(1).cloned().unwrap_or_default();
+    Ok(DiffOutput {
+        old_ref,
+        new_ref,
+        files,
+        total_insertions: 0,
+        total_deletions: 0,
+        files_changed,
+        files_omitted: 0,
+        external_diff_applied: false,
+        binary_patch: false,
+    })
+}
+
 pub(crate) async fn run_diff(
     args: &DiffArgs,
     output: &OutputConfig,
@@ -66,6 +190,9 @@ pub(crate) async fn run_diff(
 ) -> Result<DiffOutput, DiffError> {
     util::require_repo().map_err(|_| DiffError::NotInRepo)?;
     tracing::debug!("diff args: {:?}", args);
+    if args.combined_revisions.len() >= 3 {
+        return run_combined_diff(args).await;
+    }
     let index = Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?;
     // ADR-FM-05: whether working-tree mode differences count is controlled by
     // core.fileMode (invalid values fail diff closed before any output).
@@ -1888,6 +2015,7 @@ fn make_omitted_file_stat(
         new_mode,
         patch_omitted: true,
         omitted_reason: Some(reason),
+        combined_parents: None,
     }
 }
 
@@ -2167,6 +2295,7 @@ pub(crate) async fn run_diff_bounded(
                                 new_mode,
                                 patch_omitted: false,
                                 omitted_reason: None,
+                                combined_parents: None,
                             }
                         } else {
                             let total_lines = count_diff_lines(&old_bytes)
@@ -2259,6 +2388,7 @@ pub(crate) async fn run_diff_bounded(
                                     new_mode,
                                     patch_omitted: false,
                                     omitted_reason: None,
+                                    combined_parents: None,
                                 }
                             }
                         }
@@ -2648,6 +2778,7 @@ pub(crate) async fn run_diff_bounded(
                                 new_mode,
                                 patch_omitted: false,
                                 omitted_reason: None,
+                                combined_parents: None,
                             }
                         } else {
                             // Step 5: line count bound (10 000 combined lines) BEFORE running diff.
@@ -2752,6 +2883,7 @@ pub(crate) async fn run_diff_bounded(
                                     new_mode,
                                     patch_omitted: false,
                                     omitted_reason: None,
+                                    combined_parents: None,
                                 }
                             }
                         }

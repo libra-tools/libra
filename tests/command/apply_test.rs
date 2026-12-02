@@ -1702,3 +1702,290 @@ fn ap03_quoted_prefix_malformed_rejected() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// AP-04 (issues/546.md): SVN `@@ +1 0,0 @@` empty-delete metadata projection
+// ---------------------------------------------------------------------------
+
+/// AP-04 AC1: SVN-style empty deletion patches carrying `@@ +1 0,0 @@` apply
+/// cleanly and remove the empty target file (both `diff --git` and traditional
+/// SVN forms).
+#[test]
+fn ap04_svn_empty_delete_apply() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // 1. `svn diff --git` form with `deleted file mode` and `@@ +1 0,0 @@`.
+    std::fs::write(p.join("empty-git"), b"").expect("write empty-git");
+    let git_patch = p.join("svn-git.patch");
+    std::fs::write(
+        &git_patch,
+        concat!(
+            "diff --git a/empty-git b/empty-git\n",
+            "deleted file mode 100644\n",
+            "--- a/empty-git\n",
+            "+++ /dev/null\n",
+            "@@ +1 0,0 @@\n",
+        ),
+    )
+    .expect("write svn-git.patch");
+    let out = run_libra_command(&["apply", git_patch.to_str().expect("utf8 path")], p);
+    assert!(
+        out.status.success(),
+        "AP-04 AC1 svn diff --git empty delete failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !p.join("empty-git").exists(),
+        "AP-04 AC1 empty-git must be deleted"
+    );
+
+    // 2. Traditional SVN form (`--- a/empty-trad` / `+++ /dev/null` / `@@ +1 0,0 @@`).
+    std::fs::write(p.join("empty-trad"), b"").expect("write empty-trad");
+    let trad_patch = p.join("svn-trad.patch");
+    std::fs::write(
+        &trad_patch,
+        concat!("--- a/empty-trad\n", "+++ /dev/null\n", "@@ +1 0,0 @@\n",),
+    )
+    .expect("write svn-trad.patch");
+    let out2 = run_libra_command(&["apply", trad_patch.to_str().expect("utf8 path")], p);
+    assert!(
+        out2.status.success(),
+        "AP-04 AC1 traditional SVN empty delete failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(
+        !p.join("empty-trad").exists(),
+        "AP-04 AC1 empty-trad must be deleted"
+    );
+
+    // 3. `Index:` + `(revision 1)` / `(nonexistent)` SVN form with `-p0`.
+    std::fs::write(p.join("empty-idx"), b"").expect("write empty-idx");
+    let idx_patch = p.join("svn-idx.patch");
+    std::fs::write(
+        &idx_patch,
+        concat!(
+            "Index: empty-idx\n",
+            "===================================================================\n",
+            "--- empty-idx\t(revision 1)\n",
+            "+++ empty-idx\t(nonexistent)\n",
+            "@@ +1 0,0 @@\n",
+        ),
+    )
+    .expect("write svn-idx.patch");
+    let out3 = run_libra_command(&["apply", "-p0", idx_patch.to_str().expect("utf8 path")], p);
+    assert!(
+        out3.status.success(),
+        "AP-04 AC1 Index/nonexistent SVN empty delete failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(
+        !p.join("empty-idx").exists(),
+        "AP-04 AC1 empty-idx must be deleted"
+    );
+}
+
+/// AP-04 AC2: `--check` validates SVN empty deletion patches cleanly without
+/// removing or modifying the working tree file.
+#[test]
+fn ap04_svn_empty_delete_check() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("empty"), b"").expect("write empty");
+
+    let patch_path = p.join("svn-check.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "diff --git a/empty b/empty\n",
+            "deleted file mode 100644\n",
+            "--- a/empty\n",
+            "+++ /dev/null\n",
+            "@@ +1 0,0 @@\n",
+        ),
+    )
+    .expect("write svn-check.patch");
+
+    let out = run_libra_command(
+        &["apply", "--check", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert!(
+        out.status.success(),
+        "AP-04 AC2 --check must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        p.join("empty").exists(),
+        "AP-04 AC2 --check must not delete the working tree file"
+    );
+    assert_eq!(
+        std::fs::read(p.join("empty")).expect("read empty"),
+        b"",
+        "AP-04 AC2 --check must leave file contents untouched"
+    );
+}
+
+/// AP-04 AC3: `--stat` and `--numstat` report SVN empty deletion sections
+/// cleanly with zero insertions/deletions and without mutating the worktree.
+#[test]
+fn ap04_svn_empty_delete_stat() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("empty"), b"").expect("write empty");
+
+    let patch_path = p.join("svn-stat.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "diff --git a/empty b/empty\n",
+            "deleted file mode 100644\n",
+            "--- a/empty\n",
+            "+++ /dev/null\n",
+            "@@ +1 0,0 @@\n",
+        ),
+    )
+    .expect("write svn-stat.patch");
+
+    let stat_out = run_libra_command(
+        &["apply", "--stat", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert!(
+        stat_out.status.success(),
+        "AP-04 AC3 --stat failed: {}",
+        String::from_utf8_lossy(&stat_out.stderr)
+    );
+    let stat_text = String::from_utf8_lossy(&stat_out.stdout);
+    assert!(
+        stat_text.contains("empty") && stat_text.contains("|") && stat_text.contains("0"),
+        "AP-04 AC3 expected empty | 0 in --stat output, got:\n{stat_text}"
+    );
+    assert!(
+        stat_text.contains("1 file changed"),
+        "AP-04 AC3 expected '1 file changed' in --stat output, got:\n{stat_text}"
+    );
+
+    let numstat_out = run_libra_command(
+        &[
+            "apply",
+            "--numstat",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert!(
+        numstat_out.status.success(),
+        "AP-04 AC3 --numstat failed: {}",
+        String::from_utf8_lossy(&numstat_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&numstat_out.stdout),
+        "0\t0\tempty\n",
+        "AP-04 AC3 expected 0\\t0\\tempty in --numstat output"
+    );
+    assert!(
+        p.join("empty").exists(),
+        "AP-04 AC3 --stat/--numstat must not delete the file"
+    );
+}
+
+/// AP-04 AC4: `@@ +1 0,0 @@` carrying non-empty body lines, lacking deletion
+/// headers, or targeting a non-empty file fails non-zero with zero writes.
+#[test]
+fn ap04_svn_malformed_body_rejected() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("empty"), b"").expect("write empty");
+    std::fs::write(p.join("nonempty"), b"keep me\n").expect("write nonempty");
+
+    let bad_patches: &[(&str, &str)] = &[
+        (
+            "bad-minus-body.patch",
+            concat!(
+                "diff --git a/empty b/empty\n",
+                "deleted file mode 100644\n",
+                "--- a/empty\n",
+                "+++ /dev/null\n",
+                "@@ +1 0,0 @@\n",
+                "-unexpected removal\n",
+            ),
+        ),
+        (
+            "bad-plus-body.patch",
+            concat!(
+                "--- a/empty\n",
+                "+++ /dev/null\n",
+                "@@ +1 0,0 @@\n",
+                "+unexpected addition\n",
+            ),
+        ),
+        (
+            "bad-context-body.patch",
+            concat!(
+                "diff --git a/empty b/empty\n",
+                "deleted file mode 100644\n",
+                "--- a/empty\n",
+                "+++ /dev/null\n",
+                "@@ +1 0,0 @@\n",
+                " unexpected context\n",
+            ),
+        ),
+        (
+            "bad-no-delete-header.patch",
+            concat!("--- a/empty\n", "+++ b/empty\n", "@@ +1 0,0 @@\n",),
+        ),
+        (
+            "bad-nonempty-target.patch",
+            concat!(
+                "diff --git a/nonempty b/nonempty\n",
+                "deleted file mode 100644\n",
+                "--- a/nonempty\n",
+                "+++ /dev/null\n",
+                "@@ +1 0,0 @@\n",
+            ),
+        ),
+    ];
+
+    for (name, body) in bad_patches {
+        let patch_path = p.join(name);
+        std::fs::write(&patch_path, body).expect("write malformed patch");
+        for flags in [&["apply"][..], &["apply", "--check"][..]] {
+            let mut cmd = flags.to_vec();
+            cmd.push(patch_path.to_str().expect("utf8 path"));
+            let out = run_libra_command(&cmd, p);
+            assert!(
+                !out.status.success(),
+                "AP-04 AC4 {name} ({flags:?}) must exit non-zero"
+            );
+        }
+        assert!(
+            p.join("empty").exists(),
+            "AP-04 AC4 {name} must not delete 'empty'"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("nonempty")).expect("read nonempty"),
+            "keep me\n",
+            "AP-04 AC4 {name} must not modify or delete 'nonempty'"
+        );
+    }
+
+    // Also verify `--stat` rejects malformed body (non-zero, no misleading stat).
+    let bad_stat_patch = p.join("bad-minus-body.patch");
+    let stat_out = run_libra_command(
+        &[
+            "apply",
+            "--stat",
+            bad_stat_patch.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert!(
+        !stat_out.status.success(),
+        "AP-04 AC4 --stat must reject malformed SVN body"
+    );
+    assert!(
+        stat_out.stdout.is_empty(),
+        "AP-04 AC4 --stat must not print misleading stats on malformed SVN body"
+    );
+}

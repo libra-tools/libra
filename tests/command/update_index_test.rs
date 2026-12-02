@@ -5327,3 +5327,156 @@ fn ux04_again_nested_sibling_directories() {
         )
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #540 UX-07: `--verbose` reports `--cacheinfo` entries (6 gates)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ux07_verbose_legacy() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--verbose",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "elif",
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_legacy failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "add 'elif'\n");
+}
+
+#[test]
+fn ux07_verbose_comma() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},elif2", fx.oid);
+    let out = run_libra_command(
+        &["update-index", "--add", "--verbose", "--cacheinfo", &spec],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_comma failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "add 'elif2'\n");
+}
+
+#[test]
+fn ux07_verbose_after_flag_only() {
+    let fx = ux_fixture_base();
+    let spec1 = format!("100644,{},q1", fx.oid);
+    let spec2 = format!("100644,{},q2", fx.oid);
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &spec1,
+            "--verbose",
+            "--cacheinfo",
+            &spec2,
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_after_flag_only failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "add 'q2'\n");
+}
+
+#[test]
+fn ux07_verbose_json_stdout() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},j1", fx.oid);
+    let out = run_libra_command(
+        &[
+            "--json",
+            "update-index",
+            "--add",
+            "--verbose",
+            "--cacheinfo",
+            &spec,
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_json_stdout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "stdout must parse as a single JSON value ({err}): {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(parsed["ok"], true);
+}
+
+#[test]
+fn ux07_verbose_machine_stdout() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},j2", fx.oid);
+    let out = run_libra_command(
+        &[
+            "--machine",
+            "update-index",
+            "--add",
+            "--verbose",
+            "--cacheinfo",
+            &spec,
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_machine_stdout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "stdout must parse as a single JSON value ({err}): {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(parsed["ok"], true);
+}
+
+#[test]
+fn ux07_verbose_quiet_stdout() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},j3", fx.oid);
+    let out = run_libra_command(
+        &[
+            "-q",
+            "update-index",
+            "--add",
+            "--verbose",
+            "--cacheinfo",
+            &spec,
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "ux07_verbose_quiet_stdout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout under -q must be 0 bytes, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

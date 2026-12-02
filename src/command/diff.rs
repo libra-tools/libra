@@ -332,7 +332,10 @@ pub struct DiffArgs {
     #[clap(short = 'B', long = "break-rewrites", value_name = "N[/M]", num_args = 0..=1, default_missing_value = "", hide = true)]
     pub break_rewrites: Option<String>,
 
-    #[clap(long = "cc", hide = true)]
+    /// Emit combined raw output for multi-revision comparisons (3+ revisions with
+    /// `--raw`). Dense combined patches and single-revision/worktree `--cc` remain
+    /// unsupported (`LBR-UNSUPPORTED-001`).
+    #[clap(long = "cc")]
     pub combined_diff: bool,
 
     /// Show whole function as context lines for changes (`-W`, `--function-context`).
@@ -572,6 +575,11 @@ pub struct DiffArgs {
     /// `--no-ext-diff` is given. Has no effect when `diff.external` is unset.
     #[clap(long = "ext-diff", overrides_with = "no_ext_diff")]
     pub ext_diff: bool,
+
+    /// Populated by `resolve_positional_revisions` when 3+ positional revisions
+    /// are given (`<result> <parent1> <parent2>...`).
+    #[clap(skip)]
+    pub(crate) combined_revisions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -581,6 +589,13 @@ pub struct DiffHunk {
     pub new_start: usize,
     pub new_lines: usize,
     pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CombinedParentMeta {
+    pub(crate) mode: Option<u32>,
+    pub(crate) id: Option<ObjectHash>,
+    pub(crate) status: char,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -624,6 +639,10 @@ pub struct DiffFileStat {
     /// Machine-readable reason why `patch_omitted` was set (e.g. `"too_large"`).
     #[serde(skip)]
     pub omitted_reason: Option<&'static str>,
+    /// Multi-parent metadata for 3+ revision combined diff (`DIFF-12`/`DIFF-13`)
+    /// in CLI parent order.
+    #[serde(skip)]
+    pub(crate) combined_parents: Option<Vec<CombinedParentMeta>>,
 }
 
 impl DiffArgs {
@@ -886,15 +905,10 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
             "--break-rewrites/-B",
             "diffcore-break (rewrite detection) is not implemented",
         ),
-        (
-            "--cc",
-            "combined (merge) diff output is not implemented; use '--raw' or a per-parent diff",
-        ),
     ] {
         let requested = match flag {
             "--stat-name-width" => args.stat_name_width.is_some(),
             "--ignore-matching-lines/-I" => args.ignore_matching_lines.is_some(),
-            "--cc" => args.combined_diff,
             _ => args.break_rewrites.is_some(),
         };
         if requested {
@@ -907,6 +921,13 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     }
 
     if args.no_index {
+        if args.combined_diff {
+            return Err(CliError::fatal(
+                "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint("drop the option, or run 'git diff' for this comparison"));
+        }
         return execute_no_index_safe(&args, output).await;
     }
     if util::require_repo().is_err() {
@@ -934,6 +955,7 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
+    validate_combined_diff_args(&args)?;
     let diff_algorithm = resolve_diff_algorithm(&args).map_err(CliError::from)?;
     parse_diff_filter(args.diff_filter.as_deref()).map_err(CliError::from)?;
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
@@ -948,7 +970,11 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     // and `A..B` (rev-vs-rev) are NEVER filtered, so diff never hides what a
     // commit will record. Applied on repo-root-relative paths BEFORE the
     // `--relative` prefix strip.
-    if !result.external_diff_applied && !args.staged && args.new.is_none() {
+    if !result.external_diff_applied
+        && !args.staged
+        && args.new.is_none()
+        && args.combined_revisions.is_empty()
+    {
         apply_sparse_view_filter(&mut result).await;
     }
     if !result.external_diff_applied
@@ -1126,6 +1152,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
             new_mode: None,
             patch_omitted: false,
             omitted_reason: None,
+            combined_parents: None,
         });
     }
 
@@ -1269,7 +1296,11 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
     }
     // Same read-only sparse-view scoping as the CLI: only the pure-browsing
     // working-tree diff is filtered, never `--staged` or rev-vs-rev.
-    if !result.external_diff_applied && !args.staged && args.new.is_none() {
+    if !result.external_diff_applied
+        && !args.staged
+        && args.new.is_none()
+        && args.combined_revisions.is_empty()
+    {
         apply_sparse_view_filter(&mut result).await;
     }
     Ok(result)
@@ -1313,7 +1344,7 @@ pub async fn run_diff_for_service_bounded(
     let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
     apply_relative_filter(&args, &mut result);
     apply_diff_prefixes(&mut result, &config.prefixes);
-    if !args.staged && args.new.is_none() {
+    if !args.staged && args.new.is_none() && args.combined_revisions.is_empty() {
         apply_sparse_view_filter(&mut result).await;
     }
     Ok(result)
@@ -2147,6 +2178,66 @@ fn has_pathspec_syntax(tok: &str) -> bool {
 /// given, positionals stay pathspecs and no ambiguity walk runs. Note an
 /// ambiguous object-name PREFIX folds into the unknown-revision error rather
 /// than Git's distinct `ambiguous object name` message (documented).
+/// Validate `--cc` and 3+ positional revision output modes (`DIFF-12`/`DIFF-13`,
+/// `ADR-DIFF-01`, `DEFER-DIFF-02`).
+///
+/// - `--cc` is accepted ONLY for 3+ revisions with `--raw` (no patch/stat/etc.).
+/// - 3+ revisions without `--cc` are accepted ONLY for `--name-only` or `--raw`.
+/// - All other `--cc` or 3+ revision combinations fail closed with
+///   `LBR-UNSUPPORTED-001`.
+fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
+    let has_multi_revs = args.combined_revisions.len() >= 3;
+    let raw_only = args.raw
+        && !args.patch_with_raw
+        && !args.plumbing_raw_with_patch
+        && !args.stat
+        && !args.compact_summary
+        && !args.patch_with_stat
+        && !args.plumbing_stat_with_patch
+        && !args.numstat
+        && !args.shortstat
+        && !args.summary
+        && !args.name_only
+        && !args.name_status
+        && args.dirstat.is_none()
+        && !args.check;
+    let name_only = args.name_only
+        && !args.raw
+        && !args.patch_with_raw
+        && !args.plumbing_raw_with_patch
+        && !args.stat
+        && !args.compact_summary
+        && !args.patch_with_stat
+        && !args.plumbing_stat_with_patch
+        && !args.numstat
+        && !args.shortstat
+        && !args.summary
+        && !args.name_status
+        && args.dirstat.is_none()
+        && !args.check;
+
+    if args.combined_diff {
+        if has_multi_revs && raw_only {
+            return Ok(());
+        }
+        return Err(CliError::fatal(
+            "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
+        )
+        .with_stable_code(StableErrorCode::Unsupported)
+        .with_hint("pass '--cc --raw <result> <parent1> <parent2>...' or drop '--cc'"));
+    }
+
+    if has_multi_revs && !(raw_only || name_only) {
+        return Err(CliError::fatal(
+            "combined diff with 3+ revisions is not implemented for this output format: only '--name-only' and '--raw' are supported",
+        )
+        .with_stable_code(StableErrorCode::Unsupported)
+        .with_hint("pass '--name-only', '--raw', or '--cc --raw' for multi-revision combined diff"));
+    }
+
+    Ok(())
+}
+
 async fn resolve_positional_revisions(args: &mut DiffArgs) -> Result<(), DiffError> {
     let dashdash = !args.after_dashdash.is_empty() || bare_dashdash_in_diff_argv();
     // Post-`--` tokens are pathspecs verbatim (no existence check, matching
@@ -2158,8 +2249,7 @@ async fn resolve_positional_revisions(args: &mut DiffArgs) -> Result<(), DiffErr
         return Ok(());
     }
 
-    let mut revisions = 0usize;
-    let max_revisions = if args.staged { 1 } else { 2 };
+    let mut range_consumed = false;
 
     // Glued range (`A..B` / `A...B`) as the first positional. `...` first —
     // it contains `..`.
@@ -2216,15 +2306,16 @@ async fn resolve_positional_revisions(args: &mut DiffArgs) -> Result<(), DiffErr
                     return Err(DiffError::StagedRevisionRange(first));
                 }
                 args.pathspec.remove(0);
-                revisions = 2; // a consumed range uses up both revision slots
+                range_consumed = true;
             }
             None => {}
         }
     }
 
     // Walk the remaining leading positionals as bare revisions.
+    let mut rev_list: Vec<String> = Vec::new();
     let mut remaining: Vec<String> = Vec::with_capacity(args.pathspec.len());
-    let mut revs_done = revisions >= max_revisions && revisions > 0;
+    let mut revs_done = range_consumed;
     let mut paths_started = false;
     for tok in std::mem::take(&mut args.pathspec) {
         if paths_started {
@@ -2243,18 +2334,13 @@ async fn resolve_positional_revisions(args: &mut DiffArgs) -> Result<(), DiffErr
         // present (that is the separator's whole purpose: pre-`--` tokens are
         // revisions even when a file of the same name exists).
         if resolves && (dashdash || !is_path) {
-            if args.staged && revisions >= 1 {
+            if args.staged && !rev_list.is_empty() {
                 return Err(DiffError::StagedRevisionRange(tok));
             }
-            if revisions >= max_revisions || revs_done {
+            if revs_done {
                 return Err(DiffError::TooManyRevisions(tok));
             }
-            if revisions == 0 {
-                args.old = Some(tok);
-            } else {
-                args.new = Some(tok);
-            }
-            revisions += 1;
+            rev_list.push(tok);
             continue;
         }
         // Not a revision (or shadowed by an existing file): pathspec territory.
@@ -2270,6 +2356,22 @@ async fn resolve_positional_revisions(args: &mut DiffArgs) -> Result<(), DiffErr
         paths_started = true;
         revs_done = true;
         remaining.push(tok);
+    }
+    if !range_consumed {
+        match rev_list.len() {
+            0 => {}
+            1 => {
+                args.old = rev_list.into_iter().next();
+            }
+            2 => {
+                let mut iter = rev_list.into_iter();
+                args.old = iter.next();
+                args.new = iter.next();
+            }
+            _ => {
+                args.combined_revisions = rev_list;
+            }
+        }
     }
     args.pathspec = remaining;
     args.pathspec.extend(trailing_paths);
@@ -2893,6 +2995,7 @@ fn append_mode_only_changes(
             new_mode: Some(*new_mode),
             patch_omitted: false,
             omitted_reason: None,
+            combined_parents: None,
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -3328,6 +3431,7 @@ fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffE
         new_mode: None,
         patch_omitted: false,
         omitted_reason: None,
+        combined_parents: None,
     })
 }
 
@@ -3624,6 +3728,7 @@ fn build_rename_entry(
         new_mode: None,
         patch_omitted: false,
         omitted_reason: None,
+        combined_parents: None,
     }
 }
 
@@ -6545,6 +6650,7 @@ async fn diff_text(
         no_textconv: false,
         ext_diff: false,
         plumbing_stat_only: false,
+        combined_revisions: Vec::new(),
     };
     let config = resolve_diff_config(&args).await?;
     let mut result = run_diff(
@@ -6686,6 +6792,7 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
         new_mode: None,
         patch_omitted: false,
         omitted_reason: None,
+        combined_parents: None,
     }
 }
 
@@ -7129,6 +7236,7 @@ mod test {
             new_mode: None,
             patch_omitted: false,
             omitted_reason: None,
+            combined_parents: None,
         }
     }
 
@@ -7341,6 +7449,7 @@ mod test {
                 new_mode: None,
                 patch_omitted: false,
                 omitted_reason: None,
+                combined_parents: None,
             }],
             total_insertions: 1,
             total_deletions: 1,

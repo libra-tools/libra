@@ -53,7 +53,7 @@ payload。
 | `--really-refresh` | 与 `--refresh` 相同（Libra 无 assume-unchanged 位）。 | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | 对随后（直至被覆盖）的位置路径与 `--stdin` 路径翻转可执行位；不触碰工作树文件。 | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | 记录对象 id，但暂存路径不写入 blob。 | `libra update-index --add --info-only new.txt` |
-| `--verbose` | 在 stdout 逐条报告动作：`add '<path>'`、`remove '<path>'`、`chmod +x '<path>'` / `chmod -x '<path>'`。 | `libra update-index --add --verbose a.txt` |
+| `--verbose` | 在 stdout 逐条报告动作：`add '<path>'`（含 `--cacheinfo` 条目，按命令行顺序仅作用于其后的操作）、`remove '<path>'`、`chmod +x '<path>'` / `chmod -x '<path>'`（`--json`、`--machine` 与 `-q` 下静默）。 | `libra update-index --add --verbose a.txt` |
 | `--index-info` | 从 stdin 读取 index 记录（`-z` 为 NUL 分隔），必须是最后一个参数。接受 `<mode> SP <oid> TAB <path>`、`<mode> SP <type> SP <oid> TAB <path>` 或 `<mode> SP <oid> SP <stage> TAB <path>`；`mode 0` 删除全部 stage。非法行或全零对象 id 退出 128 且 index 不变。 | `printf '100644 <oid> 3\tfoo\n' \| libra update-index --index-info` |
 | `--stdin` | 从 stdin 逐行读取路径（`-z` 为 NUL 分隔），必须是最后一个参数，按当前位置路径的相同规则处理。 | `printf 'a.txt\n' \| libra update-index --add --stdin` |
 | `-z` / `--null` | 配合 `--index-info`/`--stdin` 使用 NUL 分隔记录。 | `libra update-index -z --add --stdin` |

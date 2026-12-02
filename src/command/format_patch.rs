@@ -1515,13 +1515,21 @@ async fn format_patch_body(
     // ---- MIME headers ----
     // Git puts only the `Content-Type` at the multipart envelope level; the
     // `Content-Transfer-Encoding` lives on each MIME part (emitted below). For a
-    // plain (non-attach) patch the transfer-encoding stays at the top level.
-    out.push_str("MIME-Version: 1.0\n");
+    // plain (non-attach) patch, Git emits MIME headers on demand: only when the
+    // commit message (subject or body), an in-body `From:` header, or the
+    // `Signed-off-by:` trailer contains non-ASCII bytes (matching Git's
+    // `pretty.c` `has_non_ascii` scan; author-only non-ASCII is RFC 2047
+    // encoded in `From:`, and diff / notes bytes do not trigger MIME headers).
+    let needs_plain_mime = !raw_msg.is_ascii()
+        || (in_body_from && (!author_name.is_ascii() || !author_email.is_ascii()))
+        || signoff_identity.is_some_and(|(name, email)| !name.is_ascii() || !email.is_ascii());
     if attach_disposition.is_some() {
+        out.push_str("MIME-Version: 1.0\n");
         out.push_str(&format!(
             "Content-Type: multipart/mixed; boundary=\"{boundary}\"\n"
         ));
-    } else {
+    } else if needs_plain_mime {
+        out.push_str("MIME-Version: 1.0\n");
         out.push_str("Content-Type: text/plain; charset=UTF-8\n");
         out.push_str("Content-Transfer-Encoding: 8bit\n");
     }

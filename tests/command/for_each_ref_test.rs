@@ -646,7 +646,25 @@ async fn test_for_each_ref_push_atom() {
     // With no remote config, %(push) is empty.
     assert_eq!(push_line(), "main||", "no remote config → empty push");
 
-    // With only branch.main.remote, the push ref equals the upstream ref.
+    // Configure default fetch refspecs (`+refs/heads/*:refs/remotes/<r>/*`) for
+    // each remote so `tracking_for_push_dest` can map push targets per Git
+    // `remote.c` (BR-28).
+    for remote in ["origin", "pdef", "fork", "lower", "camel2"] {
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    &format!("remote.{remote}.fetch"),
+                    &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+                ],
+                p,
+            ),
+            &format!("remote.{remote}.fetch"),
+        );
+    }
+
+    // With only branch.main.remote + default `simple` push mode, the push ref
+    // matches the upstream ref (`refs/remotes/origin/main`).
     assert_cli_success(
         &run_libra_command(&["config", "branch.main.remote", "origin"], p),
         "branch.main.remote",
@@ -658,11 +676,12 @@ async fn test_for_each_ref_push_atom() {
     assert_eq!(
         push_line(),
         "main|refs/remotes/origin/main|origin/main",
-        "push falls back to branch remote"
+        "push falls back to branch remote under default simple"
     );
 
-    // With BOTH remote.pushDefault and branch.main.pushRemote set, pushRemote wins
-    // (pins the full pushRemote > pushDefault > remote order).
+    // Under default `push.default=simple`, triangular pushRemote != upstream
+    // remote cannot resolve to a single destination -> empty `%(push)` (Git
+    // `ref-filter.c`).
     assert_cli_success(
         &run_libra_command(&["config", "remote.pushDefault", "pdef"], p),
         "remote.pushDefault",
@@ -670,6 +689,18 @@ async fn test_for_each_ref_push_atom() {
     assert_cli_success(
         &run_libra_command(&["config", "branch.main.pushRemote", "fork"], p),
         "branch.main.pushRemote",
+    );
+    assert_eq!(
+        push_line(),
+        "main||",
+        "triangular push under default simple renders empty %(push)"
+    );
+
+    // Switch to `push.default=current` so remote selection precedence and
+    // case-insensitive config keys produce distinct `refs/remotes/<r>/main`.
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "current"], p),
+        "push.default=current",
     );
     assert_eq!(
         push_line(),
@@ -712,6 +743,169 @@ async fn test_for_each_ref_push_atom() {
         "main|refs/remotes/camel2/main|camel2/main",
         "most recently inserted case variant wins"
     );
+}
+
+/// BR-28 (plan-20261117-branch.md / #684 9/9): `for-each-ref --format='%(push)'`
+/// reuses `util.rs` shared push resolver: custom push refspec (AC1), simple
+/// triangular failure renders empty (AC2), and malformed `push.default`
+/// propagates a non-zero error mentioning `push.default` (AC3).
+#[test]
+fn push_atom_custom_refspec_and_errors() {
+    let build_fp = || -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+        let origin = tempdir().expect("origin");
+        let op = origin.path();
+        init_repo_via_cli(op);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], op),
+            "origin name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], op),
+            "origin email",
+        );
+        fs::write(op.join("a.txt"), "origin main\n").expect("write origin");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "origin main", "--no-verify"], op),
+            "origin commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "published"], op),
+            "origin published",
+        );
+        fs::write(op.join("a.txt"), "origin published\n").expect("write published");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add pub");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "published", "--no-verify"], op),
+            "origin commit pub",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], op), "origin main");
+
+        let other = tempdir().expect("other");
+        let otp = other.path();
+        init_repo_via_cli(otp);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], otp),
+            "other name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], otp),
+            "other email",
+        );
+        fs::write(otp.join("b.txt"), "other main\n").expect("write other");
+        assert_cli_success(&run_libra_command(&["add", "b.txt"], otp), "other add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "other main", "--no-verify"], otp),
+            "other commit",
+        );
+
+        let local = tempdir().expect("local");
+        let lp = local.path();
+        init_repo_via_cli(lp);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], lp),
+            "local name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], lp),
+            "local email",
+        );
+        fs::write(lp.join("l.txt"), "local\n").expect("write local");
+        assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "local", "--no-verify"], lp),
+            "local commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
+            "add origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", "other", &otp.to_string_lossy()], lp),
+            "add other",
+        );
+        assert_cli_success(&run_libra_command(&["fetch", "origin"], lp), "fetch origin");
+        assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.remote", "origin"], lp),
+            "branch.main.remote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], lp),
+            "branch.main.merge=refs/heads/main",
+        );
+        (local, origin, other)
+    };
+
+    // AC1: custom `remote.origin.push=refs/heads/main:refs/heads/published`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.push",
+                    "refs/heads/main:refs/heads/published",
+                ],
+                lp,
+            ),
+            "AC1 set remote.origin.push",
+        );
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(push)",
+                "refs/heads/main",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC1 for-each-ref");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "main refs/remotes/origin/published\n"
+        );
+    }
+
+    // AC2: `branch.main.pushRemote=other` with unset `push.default` (simple triangular failure) -> empty `%(push)`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.pushRemote", "other"], lp),
+            "AC2 set branch.main.pushRemote=other",
+        );
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(push)",
+                "refs/heads/main",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC2 for-each-ref");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "main \n");
+    }
+
+    // AC3: `push.default=bogus` propagates a non-zero error mentioning `push.default`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "bogus"], lp),
+            "AC3 set push.default=bogus",
+        );
+        let out = run_libra_command(&["for-each-ref", "--format=%(push)", "refs/heads/main"], lp);
+        assert!(
+            !out.status.success(),
+            "AC3 malformed push.default must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("push.default"),
+            "AC3 stderr must mention push.default, got:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test]

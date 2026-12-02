@@ -1096,17 +1096,21 @@ fn issue_554_object_spec_rejections() {
         "AC7 --machine object mode",
     );
 
-    // AC8: compliant object spec combination (without `-p`) gives explicit not-yet-implemented diagnostic.
+    // AC8: compliant object spec combination without `-p` on a conflict still gives
+    // an explicit not-yet-implemented diagnostic (clean persistence landed in M554-09;
+    // conflict persistence is scheduled for M554-10/M554-11).
+    let ours_conflict_oid = hash_object_stdin(root, "ours-conflict\n");
+    let theirs_conflict_oid = hash_object_stdin(root, "theirs-conflict\n");
     assert_rejected(
         &[
             "merge-file",
             "--object-id",
-            ":orig.txt",
-            ":base.txt",
-            ":other.txt",
+            &ours_conflict_oid,
+            &valid_oid,
+            &theirs_conflict_oid,
         ],
         "LBR-UNSUPPORTED-001",
-        "AC8 compliant index spec without -p not yet implemented",
+        "AC8 compliant conflict object spec without -p not yet implemented",
     );
 }
 
@@ -1223,19 +1227,19 @@ fn issue_554_sha1_oid_clean() {
         );
     }
 
-    // M554-12 boundary: non-`-p` persistence is still rejected without writes.
-    let no_p = run_libra_command(
+    // M554-09 boundary: non-`-p` persistence on conflicts is still rejected without writes.
+    let no_p_conflict = run_libra_command(
         &[
             "merge-file",
             "--object-id",
-            &ours_oid,
+            &conflict_ours_oid,
             &base_oid,
-            &theirs_oid,
+            &conflict_theirs_oid,
         ],
         root,
     );
-    assert_eq!(no_p.status.code(), Some(128));
-    assert!(no_p.stdout.is_empty());
+    assert_eq!(no_p_conflict.status.code(), Some(128));
+    assert!(no_p_conflict.stdout.is_empty());
 
     // M554-08: `-p` conflict writes conflict markers to stdout and exits 1 without mutations.
     let conflict_out = run_libra_command(
@@ -2653,4 +2657,537 @@ int h(int x, int y, int z)
         stdout_str(&default_out),
         "a\n<<<<<<< ours.txt\nOURS\n=======\nTHEIRS\n>>>>>>> theirs.txt\nc\n"
     );
+}
+
+// ===========================================================================
+// Issue #554 M554-17: SHA-1 linked worktree object read (`--object-id -p`)
+// ===========================================================================
+
+#[test]
+fn issue_554_linked_objects() {
+    let base_dir = tempfile::tempdir().expect("tempdir sha1 linked worktree");
+    let main_root = base_dir.path().join("main");
+    let linked_root = base_dir.path().join("wt1");
+    fs::create_dir_all(&main_root).expect("create main_root");
+
+    assert_cli_success(&run_libra_command(&["init"], &main_root), "init sha1 main");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], &main_root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], &main_root),
+        "config user.email",
+    );
+
+    // Stage and commit MAIN-specific contents so any accidental fallback to main's
+    // index produces blatantly different output from the linked worktree's index.
+    fs::write(main_root.join("orig.txt"), b"main-1\nmain-2\nmain-3\n").expect("write main orig");
+    fs::write(main_root.join("ours.txt"), b"main-1-ours\nmain-2\nmain-3\n")
+        .expect("write main ours");
+    fs::write(
+        main_root.join("theirs.txt"),
+        b"main-1\nmain-2\nmain-3-theirs\n",
+    )
+    .expect("write main theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], &main_root),
+        "add main files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main initial", "--no-verify"], &main_root),
+        "commit main",
+    );
+
+    // Create linked worktree `wt1`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt1",
+                "--path",
+                linked_root.to_str().expect("linked_root utf-8"),
+            ],
+            &main_root,
+        ),
+        "worktree add wt1",
+    );
+
+    // Stage DIFFERENT contents in the linked worktree's own index, then dirty the
+    // linked worktree's files on disk so `:path` must read the linked index.
+    fs::write(linked_root.join("orig.txt"), b"line1\nline2\nline3\n").expect("write wt orig");
+    fs::write(linked_root.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write wt ours");
+    fs::write(
+        linked_root.join("theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write wt theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], &linked_root),
+        "stage wt1 files",
+    );
+    fs::write(linked_root.join("orig.txt"), b"DIRTY-WT-ORIG\n").expect("dirty wt orig");
+    fs::write(linked_root.join("ours.txt"), b"DIRTY-WT-OURS\n").expect("dirty wt ours");
+
+    // Create three SHA-1 blobs in the shared object store for the OID clean check.
+    let base_oid = hash_object_stdin(&linked_root, "wt-a\nwt-b\nwt-c\n");
+    let ours_oid = hash_object_stdin(&linked_root, "wt-a-ours\nwt-b\nwt-c\n");
+    let theirs_oid = hash_object_stdin(&linked_root, "wt-a\nwt-b\nwt-c-theirs\n");
+    assert_eq!(base_oid.len(), 40);
+    assert_eq!(ours_oid.len(), 40);
+    assert_eq!(theirs_oid.len(), 40);
+
+    // Snapshot all four surfaces BEFORE running `merge-file --object-id -p` in `wt1`.
+    let linked_index_path = linked_root.join(".libra/index");
+    assert!(
+        linked_index_path.is_file(),
+        "expected per-worktree index at {}",
+        linked_index_path.display()
+    );
+    let main_index_before = fs::read(main_root.join(".libra/index")).expect("read main index");
+    let objects_before = snapshot_dir_files(&main_root.join(".libra/objects"));
+    let linked_index_before = fs::read(&linked_index_path).expect("read wt1 index before");
+    assert_ne!(
+        linked_index_before, main_index_before,
+        "linked worktree index must differ from main worktree index"
+    );
+    let refs_before = run_libra_command(&["show-ref"], &linked_root).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], &linked_root).stdout;
+    let worktree_before = snapshot_worktree_files(&linked_root);
+
+    // AC1 & AC2: `:path` in SHA-1 linked worktree reads wt1's own index (not main's) and exits 0.
+    let idx_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        &linked_root,
+    );
+    assert_eq!(
+        idx_out.status.code(),
+        Some(0),
+        "AC2: SHA-1 linked worktree :path clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    assert_eq!(
+        idx_out.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC1: SHA-1 linked worktree :path must read wt1's index, not main's"
+    );
+
+    // AC3 & AC4: raw SHA-1 blob OIDs in linked worktree read shared object store and exit 0.
+    let oid_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &ours_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        &linked_root,
+    );
+    assert_eq!(
+        oid_out.status.code(),
+        Some(0),
+        "AC4: SHA-1 linked worktree OID clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&oid_out.stderr)
+    );
+    assert_eq!(
+        oid_out.stdout, b"wt-a-ours\nwt-b\nwt-c-theirs\n",
+        "AC3: SHA-1 linked worktree OID stdout must match Git"
+    );
+
+    // AC5-AC8: all four snapshots remain completely unchanged after `-p` runs.
+    assert_eq!(
+        objects_before,
+        snapshot_dir_files(&main_root.join(".libra/objects")),
+        "AC5: shared object store unchanged"
+    );
+    assert_eq!(
+        linked_index_before,
+        fs::read(&linked_index_path).expect("read wt1 index after"),
+        "AC6: linked worktree index unchanged"
+    );
+    assert_eq!(
+        refs_before,
+        run_libra_command(&["show-ref"], &linked_root).stdout,
+        "AC7: refs unchanged"
+    );
+    assert_eq!(
+        head_before,
+        run_libra_command(&["rev-parse", "HEAD"], &linked_root).stdout,
+        "AC7: HEAD unchanged"
+    );
+    assert_eq!(
+        worktree_before,
+        snapshot_worktree_files(&linked_root),
+        "AC8: linked worktree files unchanged"
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-19: SHA-256 linked worktree object read (`--object-id -p`)
+// ===========================================================================
+
+#[test]
+fn issue_554_linked_objects_sha256() {
+    let base_dir = tempfile::tempdir().expect("tempdir sha256 linked worktree");
+    let main_root = base_dir.path().join("main");
+    let linked_root = base_dir.path().join("wt256");
+    fs::create_dir_all(&main_root).expect("create main_root");
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256"], &main_root),
+        "init sha256 main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], &main_root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], &main_root),
+        "config user.email",
+    );
+
+    // Stage and commit MAIN-specific SHA-256 contents to verify isolation from wt256's index.
+    fs::write(
+        main_root.join("orig.txt"),
+        b"main256-1\nmain256-2\nmain256-3\n",
+    )
+    .expect("write main orig");
+    fs::write(
+        main_root.join("ours.txt"),
+        b"main256-1-ours\nmain256-2\nmain256-3\n",
+    )
+    .expect("write main ours");
+    fs::write(
+        main_root.join("theirs.txt"),
+        b"main256-1\nmain256-2\nmain256-3-theirs\n",
+    )
+    .expect("write main theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], &main_root),
+        "add sha256 main files",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "main sha256 initial", "--no-verify"],
+            &main_root,
+        ),
+        "commit sha256 main",
+    );
+
+    // Create linked worktree `wt256`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt256",
+                "--path",
+                linked_root.to_str().expect("linked_root utf-8"),
+            ],
+            &main_root,
+        ),
+        "worktree add wt256",
+    );
+
+    // Stage DIFFERENT contents in wt256's own SHA-256 index and dirty working tree files.
+    fs::write(linked_root.join("orig.txt"), b"line1\nline2\nline3\n").expect("write wt orig");
+    fs::write(linked_root.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write wt ours");
+    fs::write(
+        linked_root.join("theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write wt theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], &linked_root),
+        "stage wt256 files",
+    );
+    fs::write(linked_root.join("orig.txt"), b"DIRTY-WT256-ORIG\n").expect("dirty wt256 orig");
+    fs::write(linked_root.join("ours.txt"), b"DIRTY-WT256-OURS\n").expect("dirty wt256 ours");
+
+    let base_oid = hash_object_stdin(&linked_root, "s256-a\ns256-b\ns256-c\n");
+    let ours_oid = hash_object_stdin(&linked_root, "s256-a-ours\ns256-b\ns256-c\n");
+    let theirs_oid = hash_object_stdin(&linked_root, "s256-a\ns256-b\ns256-c-theirs\n");
+    assert_eq!(base_oid.len(), 64, "expected 64-hex SHA-256 oid");
+    assert_eq!(ours_oid.len(), 64, "expected 64-hex SHA-256 oid");
+    assert_eq!(theirs_oid.len(), 64, "expected 64-hex SHA-256 oid");
+
+    // Snapshot all four surfaces BEFORE running `merge-file --object-id -p` in `wt256`.
+    let linked_index_path = linked_root.join(".libra/index");
+    assert!(
+        linked_index_path.is_file(),
+        "expected per-worktree SHA-256 index at {}",
+        linked_index_path.display()
+    );
+    let main_index_before = fs::read(main_root.join(".libra/index")).expect("read main index");
+    let objects_before = snapshot_dir_files(&main_root.join(".libra/objects"));
+    let linked_index_before = fs::read(&linked_index_path).expect("read wt256 index before");
+    assert_ne!(
+        linked_index_before, main_index_before,
+        "SHA-256 linked worktree index must differ from main worktree index"
+    );
+    let refs_before = run_libra_command(&["show-ref"], &linked_root).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], &linked_root).stdout;
+    let worktree_before = snapshot_worktree_files(&linked_root);
+
+    // AC1 & AC2: SHA-256 linked worktree `:path` reads wt256's own index and exits 0.
+    let idx_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        &linked_root,
+    );
+    assert_eq!(
+        idx_out.status.code(),
+        Some(0),
+        "AC2: SHA-256 linked worktree :path clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    assert_eq!(
+        idx_out.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC1: SHA-256 linked worktree :path must read wt256's index, not main's"
+    );
+
+    // AC3 & AC4: SHA-256 linked worktree 64-hex OID clean merge matches Git and exits 0.
+    let oid_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &ours_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        &linked_root,
+    );
+    assert_eq!(
+        oid_out.status.code(),
+        Some(0),
+        "AC4: SHA-256 linked worktree OID clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&oid_out.stderr)
+    );
+    assert_eq!(
+        oid_out.stdout, b"s256-a-ours\ns256-b\ns256-c-theirs\n",
+        "AC3: SHA-256 linked worktree OID stdout must match Git"
+    );
+
+    // AC5-AC8: all four snapshots remain completely unchanged after `-p` runs.
+    assert_eq!(
+        objects_before,
+        snapshot_dir_files(&main_root.join(".libra/objects")),
+        "AC5: shared SHA-256 object store unchanged"
+    );
+    assert_eq!(
+        linked_index_before,
+        fs::read(&linked_index_path).expect("read wt256 index after"),
+        "AC6: SHA-256 linked worktree index unchanged"
+    );
+    assert_eq!(
+        refs_before,
+        run_libra_command(&["show-ref"], &linked_root).stdout,
+        "AC7: refs unchanged"
+    );
+    assert_eq!(
+        head_before,
+        run_libra_command(&["rev-parse", "HEAD"], &linked_root).stdout,
+        "AC7: HEAD unchanged"
+    );
+    assert_eq!(
+        worktree_before,
+        snapshot_worktree_files(&linked_root),
+        "AC8: SHA-256 linked worktree files unchanged"
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-09: `--object-id` clean blob persistence (without `-p`)
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_clean() {
+    // Two isolated repositories to verify blobs are persisted ONLY into the selected repo (AC4).
+    let repo_a = tempfile::tempdir().expect("tempdir repo_a");
+    let root_a = repo_a.path();
+    assert_cli_success(&run_libra_command(&["init"], root_a), "init repo_a");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root_a),
+        "config user.name a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root_a),
+        "config user.email a",
+    );
+    fs::write(root_a.join("orig.txt"), b"line1\nline2\nline3\n").expect("write orig.txt");
+    fs::write(root_a.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write ours.txt");
+    fs::write(root_a.join("theirs.txt"), b"line1\nline2\nline3-theirs\n")
+        .expect("write theirs.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], root_a),
+        "add repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial a", "--no-verify"], root_a),
+        "commit repo_a",
+    );
+    let head_commit_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root_a).stdout)
+            .trim()
+            .to_string();
+
+    let repo_b = tempfile::tempdir().expect("tempdir repo_b");
+    let root_b = repo_b.path();
+    assert_cli_success(&run_libra_command(&["init"], root_b), "init repo_b");
+
+    // Capture snapshots BEFORE running invalid-input probes and clean persistence.
+    let repo_a_objects_before_invalid = snapshot_dir_files(&root_a.join(".libra/objects"));
+    let repo_a_index_before = fs::read(root_a.join(".libra/index")).expect("read repo_a index");
+    let repo_a_refs_before = run_libra_command(&["show-ref"], root_a).stdout;
+    let repo_a_head_before = run_libra_command(&["rev-parse", "HEAD"], root_a).stdout;
+    let repo_a_worktree_before = snapshot_worktree_files(root_a);
+    let repo_b_objects_before = snapshot_dir_files(&root_b.join(".libra/objects"));
+
+    // AC8: validation failures without `-p` (missing path, non-blob oid, invalid spec)
+    // must fail before writing any result blob.
+    for bad_args in [
+        vec![
+            "merge-file",
+            "--object-id",
+            ":missing.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        vec![
+            "merge-file",
+            "--object-id",
+            head_commit_oid.as_str(),
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        vec![
+            "merge-file",
+            "--object-id",
+            ":../escape.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+    ] {
+        let out = run_libra_command(&bad_args, root_a);
+        assert_eq!(out.status.code(), Some(128), "AC8 bad args {bad_args:?}");
+        assert!(out.stdout.is_empty(), "AC8 stdout empty for {bad_args:?}");
+    }
+    assert_eq!(
+        repo_a_objects_before_invalid,
+        snapshot_dir_files(&root_a.join(".libra/objects")),
+        "AC8: failed input validations must not write any blob into repo_a"
+    );
+
+    // AC1, AC2, AC3: clean merge without `-p` persists the result blob, outputs `<oid>\n`, exits 0.
+    let write_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        root_a,
+    );
+    assert_eq!(
+        write_out.status.code(),
+        Some(0),
+        "AC3: clean persistence must exit 0, stderr={}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    assert!(
+        write_out.stderr.is_empty(),
+        "AC3: clean persistence must keep stderr empty, got: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    let stdout_text = stdout_str(&write_out);
+    assert!(
+        stdout_text.ends_with('\n'),
+        "AC1: stdout must be `<oid>\\n`, got: {stdout_text:?}"
+    );
+    let result_oid = stdout_text.trim_end_matches('\n');
+    // Matches Git's SHA-1 blob OID for `line1-ours\nline2\nline3-theirs\n`.
+    assert_eq!(
+        result_oid, "30df378a1263d357885769529df4c3b503b3bb5d",
+        "AC1: clean persisted blob OID must match Git"
+    );
+
+    // AC2: reading back the persisted OID yields the exact merged bytes.
+    let readback = run_libra_command(&["cat-file", "-p", result_oid], root_a);
+    assert_cli_success(&readback, "cat-file -p persisted clean blob");
+    assert_eq!(
+        readback.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC2: read-back blob bytes must match Git clean merge output"
+    );
+
+    // AC4: blob exists in repo_a, and isolated repo_b's object store is completely untouched.
+    let exists_b = run_libra_command(&["cat-file", "-e", result_oid], root_b);
+    assert_ne!(
+        exists_b.status.code(),
+        Some(0),
+        "AC4: persisted blob must not appear in isolated repo_b"
+    );
+    assert_eq!(
+        repo_b_objects_before,
+        snapshot_dir_files(&root_b.join(".libra/objects")),
+        "AC4: isolated repo_b object store must be completely unchanged"
+    );
+
+    // AC5, AC6, AC7: index, refs, HEAD, and worktree in repo_a remain unchanged.
+    assert_eq!(
+        repo_a_index_before,
+        fs::read(root_a.join(".libra/index")).expect("read repo_a index after"),
+        "AC5: index unchanged after clean blob persistence"
+    );
+    assert_eq!(
+        repo_a_refs_before,
+        run_libra_command(&["show-ref"], root_a).stdout,
+        "AC6: refs unchanged after clean blob persistence"
+    );
+    assert_eq!(
+        repo_a_head_before,
+        run_libra_command(&["rev-parse", "HEAD"], root_a).stdout,
+        "AC6: HEAD unchanged after clean blob persistence"
+    );
+    assert_eq!(
+        repo_a_worktree_before,
+        snapshot_worktree_files(root_a),
+        "AC7: worktree unchanged after clean blob persistence"
+    );
+
+    // Also verify SHA-256 clean persistence writes a 64-hex blob and reads back cleanly.
+    let repo_256 = tempfile::tempdir().expect("tempdir sha256 write clean");
+    let root_256 = repo_256.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256"], root_256),
+        "init sha256 repo",
+    );
+    let b256 = hash_object_stdin(root_256, "line1\nline2\nline3\n");
+    let o256 = hash_object_stdin(root_256, "line1-ours\nline2\nline3\n");
+    let t256 = hash_object_stdin(root_256, "line1\nline2\nline3-theirs\n");
+    let w256 = run_libra_command(
+        &["merge-file", "--object-id", &o256, &b256, &t256],
+        root_256,
+    );
+    assert_eq!(w256.status.code(), Some(0));
+    let oid256 = stdout_str(&w256).trim().to_string();
+    assert_eq!(oid256.len(), 64, "expected 64-hex SHA-256 persisted oid");
+    let rb256 = run_libra_command(&["cat-file", "-p", &oid256], root_256);
+    assert_cli_success(&rb256, "cat-file -p sha256 persisted clean blob");
+    assert_eq!(rb256.stdout, b"line1-ours\nline2\nline3-theirs\n");
 }

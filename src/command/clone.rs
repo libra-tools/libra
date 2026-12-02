@@ -2531,15 +2531,14 @@ async fn clone_into_destination(
         let _ = ConfigKv::add(key, value, false).await;
     }
 
-    // `--bundle-uri=<uri>` (CLN-05 / ADR-CLN-05): apply a local/file:// bundle
-    // after init and before fetching from the remote; all failures degrade to
-    // redacted warnings.
+    // `--bundle-uri=<uri>` (CLN-05 / CLN-06 / ADR-CLN-05 / ADR-CLN-06): apply
+    // a local/file:// bundle or bundle list after init and before fetching from
+    // the remote; all failures degrade to redacted warnings.
     let mut bundle_warnings = Vec::new();
     let bundle_uri_output = match args.bundle_uri.as_deref() {
         Some(raw_uri) if !raw_uri.is_empty() => {
             let applied =
-                crate::command::bundle::bundle_uri::apply_single_bundle_uri(raw_uri, original_dir)
-                    .await;
+                crate::command::bundle::bundle_uri::apply_bundle_uri(raw_uri, original_dir).await;
             bundle_warnings.extend(applied.warnings);
             Some(CloneBundleUriOutput {
                 uri: applied.uri,

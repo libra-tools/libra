@@ -1222,22 +1222,41 @@ async fn resolve_target_blobs(
                 .collect())
         }
         Some(src) => {
-            let commit = if src == HEAD {
-                Head::current_commit_result()
+            let tree_id = if src == HEAD {
+                let commit = Head::current_commit_result()
                     .await
                     .map_err(map_restore_branch_store_error)?
-                    .ok_or(RestoreError::ResolveSource)?
+                    .ok_or(RestoreError::ResolveSource)?;
+                load_object::<Commit>(&commit)
+                    .map_err(|_| RestoreError::ReadObject)?
+                    .tree_id
             } else if src.contains('~') || src.contains('^') || src.contains("...") {
-                util::get_commit_base_typed(src)
-                    .await
-                    .map_err(|_| RestoreError::ResolveSource)?
+                match util::get_commit_base_typed(src).await {
+                    Ok(commit) => {
+                        load_object::<Commit>(&commit)
+                            .map_err(|_| RestoreError::ReadObject)?
+                            .tree_id
+                    }
+                    Err(_) => util::resolve_tree_ish_typed(src)
+                        .await
+                        .map_err(map_commit_base_error_to_restore)?,
+                }
             } else {
-                resolve_source_commit(src, storage).await?
+                match resolve_source_commit(src, storage).await {
+                    Ok(commit) => {
+                        load_object::<Commit>(&commit)
+                            .map_err(|_| RestoreError::ReadObject)?
+                            .tree_id
+                    }
+                    Err(RestoreError::ReferenceNotCommit) => {
+                        match util::resolve_tree_ish_typed(src).await {
+                            Ok(tree_id) => tree_id,
+                            Err(_) => return Err(RestoreError::ReferenceNotCommit),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             };
-
-            let tree_id = load_object::<Commit>(&commit)
-                .map_err(|_| RestoreError::ReadObject)?
-                .tree_id;
             Ok(load_object::<Tree>(&tree_id)
                 .map_err(|_| RestoreError::ReadObject)?
                 .get_plain_items_with_mode()?
@@ -1864,6 +1883,16 @@ fn clear_empty_restore_parents(path: &Path, destination_root: Option<&Path>) {
     }
 }
 
+fn map_commit_base_error_to_restore(error: util::CommitBaseError) -> RestoreError {
+    match error {
+        util::CommitBaseError::ReadFailure(_) => RestoreError::ReadObject,
+        util::CommitBaseError::InvalidReference(ref msg) if msg.contains("is not a commit") => {
+            RestoreError::ReferenceNotCommit
+        }
+        _ => RestoreError::ResolveSource,
+    }
+}
+
 async fn resolve_source_commit(
     src: &str,
     storage: &ClientStorage,
@@ -1886,15 +1915,29 @@ async fn resolve_source_commit(
         .search_result(src)
         .await
         .map_err(|_| RestoreError::ReadObject)?;
-    if objs.len() != 1 {
+    if objs.len() == 1 {
+        return match storage.is_object_type_checked(&objs[0], ObjectType::Commit) {
+            Ok(true) => Ok(objs[0]),
+            Ok(false) => match storage.is_object_type_checked(&objs[0], ObjectType::Tag) {
+                Ok(true) => util::get_commit_base_typed(&objs[0].to_string())
+                    .await
+                    .map_err(map_commit_base_error_to_restore),
+                Ok(false) => Err(RestoreError::ReferenceNotCommit),
+                Err(_) => Err(RestoreError::ReadObject),
+            },
+            Err(_) => Err(RestoreError::ReadObject),
+        };
+    }
+    if objs.len() > 1 {
         return Err(RestoreError::ResolveSource);
     }
-    match storage.is_object_type_checked(&objs[0], ObjectType::Commit) {
-        Ok(true) => {}
-        Ok(false) => return Err(RestoreError::ReferenceNotCommit),
-        Err(_) => return Err(RestoreError::ReadObject),
-    }
-    Ok(objs[0])
+
+    // Fall back to full revision resolution so lightweight tags, annotated tags
+    // (peeled to their target commit), `refs/tags/*`, and remote-tracking refs
+    // resolve as restore / `checkout --no-overlay <tag>` sources (CSR-05).
+    util::get_commit_base_typed(src)
+        .await
+        .map_err(map_commit_base_error_to_restore)
 }
 
 async fn resolve_source_commit_io(
@@ -1919,15 +1962,26 @@ async fn resolve_source_commit_io(
         .search_result(src)
         .await
         .map_err(|e| e.to_string())?;
-    if objs.len() != 1 {
+    if objs.len() == 1 {
+        return match storage.is_object_type_checked(&objs[0], ObjectType::Commit) {
+            Ok(true) => Ok(objs[0]),
+            Ok(false) => match storage.is_object_type_checked(&objs[0], ObjectType::Tag) {
+                Ok(true) => util::get_commit_base_typed(&objs[0].to_string())
+                    .await
+                    .map_err(|e| e.to_string()),
+                Ok(false) => Err(format!("reference is not a commit: {src}")),
+                Err(error) => Err(error.to_string()),
+            },
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    if objs.len() > 1 {
         return Err(format!("could not resolve {src}"));
     }
-    match storage.is_object_type_checked(&objs[0], ObjectType::Commit) {
-        Ok(true) => {}
-        Ok(false) => return Err(format!("reference is not a commit: {src}")),
-        Err(error) => return Err(error.to_string()),
-    }
-    Ok(objs[0])
+
+    util::get_commit_base_typed(src)
+        .await
+        .map_err(|_| format!("could not resolve {src}"))
 }
 
 fn map_restore_branch_store_error(error: BranchStoreError) -> RestoreError {
@@ -2346,7 +2400,7 @@ async fn restore_conflict_merge(
         return Ok(restored);
     }
 
-    let mut all_matched = matched_unmerged;
+    let mut all_matched = matched_unmerged.clone();
     let mut consumed_undo_keys: HashSet<String> = HashSet::new();
     for path in &matched_undo {
         let path_str = path_to_utf8_typed(path)?;
@@ -2358,8 +2412,28 @@ async fn restore_conflict_merge(
     let workdir_root =
         crate::utils::beneath::open_root(&workdir).map_err(|_| RestoreError::ReadWorktree)?;
 
-    // Preflight worktree targets before any index or worktree mutation.
+    // Preflight worktree targets (non-empty directories, symlinked/non-directory
+    // ancestors) before any index or worktree mutation.
     preflight_conflict_merge_worktree(&workdir_root, &all_matched)?;
+
+    // Preflight active unmerged stages (reject gitlinks and unreadable stage
+    // blobs) before any index or worktree mutation.
+    for path in &matched_unmerged {
+        let path_str = path_to_utf8_typed(path)?;
+        for stage_num in [1u8, 2u8, 3u8] {
+            if let Some(entry) = index.get(path_str, stage_num) {
+                if entry.mode == 0o160000 {
+                    return Err(RestoreError::InvalidPathspec(format!(
+                        "cannot rebuild conflict markers for gitlink '{path_str}'"
+                    )));
+                }
+                if stage_num == 2 || stage_num == 3 || (diff3 && stage_num == 1) {
+                    let _ =
+                        load_object::<Blob>(&entry.hash).map_err(|_| RestoreError::ReadObject)?;
+                }
+            }
+        }
+    }
 
     if !consumed_undo_keys.is_empty() {
         let Some(journal) = valid_journal.as_ref() else {
@@ -2377,6 +2451,11 @@ async fn restore_conflict_merge(
             let Some(record) = journal.records.get(path_str) else {
                 return Err(RestoreError::ReadIndex);
             };
+            if record.stage0_mode == 0o160000 {
+                return Err(RestoreError::InvalidPathspec(format!(
+                    "cannot rebuild conflict markers for gitlink '{path_str}'"
+                )));
+            }
             let mut stages = Vec::new();
             for (stage_num, maybe_stage) in [
                 (1u8, &record.stage1),
@@ -2445,6 +2524,32 @@ async fn restore_conflict_merge(
             &remaining_undo,
         )
         .map_err(|_| RestoreError::WriteWorktree)?;
+
+        // When no unconsumed records remain, unlink the empty journal file.
+        // An unlink failure warns on stderr without rolling back the completed
+        // index publish or failing the command (I1041-11).
+        if remaining_undo.is_empty() {
+            let journal_file = crate::utils::index_tx::journal_path(&index_path);
+            let unlink_result = if cfg!(debug_assertions)
+                && std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+                && std::env::var("LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL").is_ok_and(|v| v == "1")
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL failpoint",
+                ))
+            } else {
+                fs::remove_file(&journal_file)
+            };
+            if let Err(err) = unlink_result
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "warning: resolve-undo journal was not removed ({}): {err}",
+                    journal_file.display()
+                );
+            }
+        }
     }
     drop(lock);
 

@@ -61,6 +61,7 @@ skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普�
 | `-X`、`--exclude-from <file>` | 从 `<file>` 读取额外 exclude 模式（每行一个；忽略 `#` 注释和空行）并按 `-x` 应用。可重复。 |
 | `--exclude-per-directory <file>` | 在 `--others` 遍历的每个目录中读取名为 `<file>` 的额外 exclude 规则文件（沿祖先目录链叠加生效、遵循父目录支配，支持 CRLF 换行与 `!` 取反）。来源优先级为 `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`；可与 `-i -o`、`-i -c` 及 `--directory`/`--no-empty-directory` 组合（保持目录折叠边界）。`<file>` 必须是单个正规路径组件（`Component::Normal`，否则以 `LBR-CLI-002` 拒绝）；规则文件经描述符锚定无跟随句柄（`O_NOFOLLOW`/`O_NONBLOCK`、16 MiB 上限）读取：缺失文件（`NotFound`）、真实目录及含未闭合 `[` 的规则行按 Git 语义跳过，而不可读（`EACCES`）、符号链接、非正规文件（如 FIFO）、超限或其它非白名单 IO 错误均 fail-closed 返回 `LBR-IO-001`。 |
 | `--deduplicate` | 仅输出文件名时抑制重复路径记录（如合并冲突的多 stage 或组合 `-c`/`-d`/`-m` 等多状态筛选产生的重复项），并保证 `--json`/`--machine` 的 `data` 与文本去重集合一致；启用 `-t`、`-s`/`--stage` 或 `-u`/`--unmerged` 时无效果（与 Git 一致）。 |
+| `--format <format>` | 使用自定义格式字符串渲染每条记录。当前支持的占位符包括 `%(path)`（遵循 cwd 相对路径与 `--full-name`）、`%(objectmode)`、`%(objectname)`（支持 `--abbrev`）、`%(stage)`、`%xNN` 十六进制字节转义（如 `%x09`）与 `%%`。可与 `-z` 组合以 NUL 结尾每条记录；未知 atom（如 `%(unknown)`）、未闭合 atom（如 `%(path`）或非法 `%` 转义会在渲染前以退出码 128 拒绝且 stdout 为空。 |
 | `--error-unmatch` | 先将已匹配的记录输出到 stdout（覆盖 cached 与 `--others`，且在 `--json`/`--machine` 下保留既有 `data` 信封），若任一显式正向 pathspec 无匹配，再以退出码 1 和 `LBR-CLI-003` 报错。 |
 | `--eol` | 为每个 cached 条目加前缀行尾信息 `i/<eol> w/<eol> attr/<attr>`：`<eol>` 为 index blob（`i/`）与工作树文件（`w/`）的 `lf`/`crlf`/`mixed`/`none`/`-text`（二进制）。与 `git ls-files --eol` 字节一致；line-ending attribute 报告尚未实现，因此 `attr/` 当前为空。 |
 | `-z` | 输出 NUL 分隔的文本记录而不是换行分隔；仅限文本模式，不能与 `--json` / `--machine` 组合。 |
@@ -92,6 +93,7 @@ libra ls-files --stage
 libra ls-files -t
 libra ls-files -t --others --exclude-standard
 libra ls-files -u
+libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'
 libra --json ls-files --modified
 ```
 
@@ -172,6 +174,7 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 显式 exclude 文件 | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | 模型不同 |
 | 按目录 exclude 文件 | `--exclude-per-directory <file>`（支持 `-i -o`/`--directory` 与 fail-closed IO/包含边界） | `--exclude-per-directory=<file>` | 模型不同 |
 | 路径去重 | `--deduplicate`（`-t`/`-s`/`--stage`/`-u` 下无效果） | `--deduplicate` | 模型不同 |
+| 自定义格式 | `--format <format>`（`%(path)`、`%(objectmode)`、`%(objectname)`、`%(stage)`、`%xNN`、`%%`） | `--format=<format>`（全量 atom） | 模板（`-T`） |
 | Pathspec 过滤 | `<pathspec>...` | 支持 | 模型不同 |
 | 未命中 pathspec 报错 | `--error-unmatch` | `--error-unmatch` | 模型不同 |
 | 行尾信息 | `--eol`（`attr/` 恒空） | `--eol` | N/A |

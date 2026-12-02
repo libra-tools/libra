@@ -731,7 +731,7 @@ not, because its operation-log model fetches all refs by design.
 | No checkout | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | Sparse checkout | `--sparse` | N/A | N/A |
 | Filter (partial clone) | `--filter=<spec>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
-| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`) / `--no-bundle-uri` |
+| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`, single bundle or bundle list) / `--no-bundle-uri` |
 | Vault signing bootstrap | N/A | N/A | Always enabled (matches init) |
 | SSH key detection | N/A | N/A | Automatic detection + hint |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
@@ -772,12 +772,14 @@ Wire kind is capability-first: discovery reads `object-format` (default `sha1`) 
 
 ### `--bundle-uri=<uri>` and `--no-bundle-uri`
 
-`--bundle-uri=<uri>` reads a bundle from a local path or a file:// URI before fetching from the remote (repeatable, last value wins; cancelled by a later `--no-bundle-uri`). An empty value (`--bundle-uri=`) is accepted as a no-op, while combining `--bundle-uri` (including an empty value) with `--depth`, `--shallow-since`, or `--shallow-exclude` is refused before remote discovery or directory creation (`LBR-CLI-002`, exit `129`; Git exits `128`).
+`--bundle-uri=<uri>` reads a bundle from a local path or a file:// URI before fetching from the remote (repeatable, last value wins; cancelled by a later `--no-bundle-uri`). Additionally, a bundle list is read when the URI does not point to a bundle file. An empty value (`--bundle-uri=`) is accepted as a no-op, while combining `--bundle-uri` (including an empty value) with `--depth`, `--shallow-since`, or `--shallow-exclude` is refused before remote discovery or directory creation (`LBR-CLI-002`, exit `129`; Git exits `128`).
 
 Key behaviors and differences from Git:
 
 - Only regular local files and `file://` URIs are opened (non-blocking `O_NONBLOCK` + `fstat` regular-file check on Unix so FIFOs/pipes never block; bounded by `MAX_BUNDLE_BYTES`). Unsupported URL schemes (e.g. `https://`) emit a scheme warning and degrade to normal cloning.
-- All bundle failures (missing/non-regular file, non-bundle content, corrupt header/pack, incomplete object closure) degrade to redacted warnings (credentials stripped via `redact_url_credentials`) emitted in the clone summary warnings list, and cloning continues from the remote. Bundles whose prerequisites are not yet present in the repository are silently skipped.
+- Bundle list format: strict git-config subset accepting `[bundle]` (`version = 1` default, `mode = all` default or `any`, optional `heuristic = creationToken`) and `[bundle "<id>"]` (`uri` required, optional `creationToken`). Relative entry URIs are resolved against the bundle list's directory, deduplicated by resolved absolute path (first entry wins), and read header-first so only one full bundle is held in memory at a time. Under `mode = all`, Libra iteratively checks live repository prerequisites so interior commits from earlier bundles satisfy later bundles; under `heuristic = creationToken`, bundles are tried newest-first and newer pending bundles are retried after each install until the newest bundle is applied or no further progress is possible.
+- Bundle list differences and limits vs Git: `mode = any` tries entries in list order (Git's order is unspecified) and skips unapplicable entries whose prerequisites are unmet (Git stops at the first downloaded entry); Libra does not persist `fetch.bundleURI` or `fetch.bundleCreationToken`; nested bundle lists are rejected as non-bundles; thin bundles requiring external delta bases fail to unbundle with a warning and are skipped. Lists are bounded to 1 MiB and 1024 deduplicated entries, per-entry headers to 1 MiB, and aggregate bytes read across one `--bundle-uri` run to 4 GiB (emitting `bundle URI processing stopped: read budget exhausted` when reached).
+- All bundle failures (missing/non-regular file, non-bundle content, invalid list, corrupt header/pack, incomplete object closure) degrade to redacted warnings (credentials stripped via `redact_url_credentials`) emitted in the clone summary warnings list, and cloning continues from the remote. Bundles whose prerequisites are not yet present in the repository are silently skipped.
 - Every installed bundle pack is verified under `PackInstallLock` to ensure all objects in the pack parse cleanly and their direct references exist with expected Git types; incomplete packs are removed before releasing the lock so `libra fsck` remains clean.
 - Libra does not persist `refs/bundles/*`; instead, `--json` / `--machine` includes an optional `data.bundle_uri` object (`{"uri": "<redacted>", "applied": [{"name": "...", "oid": "..."}]}`), omitted when `--bundle-uri` is absent, cancelled, or empty.
 

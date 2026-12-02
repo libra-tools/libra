@@ -1829,3 +1829,1262 @@ fn rl05_global_option_after_path() {
         serde_json::from_slice(&leading.stdout).expect("parse leading --json stdout");
     assert_eq!(trailing_json["data"], leading_json["data"]);
 }
+
+// ===========================================================================
+// RL-06 & RL-07 fixture `rl_f6()` (GC-RL-04) and gates
+// ===========================================================================
+
+/// GC-RL-04 fixture `rl_f6()`:
+/// - Source repo commits `m1` -> `r1`, cloned into target (`origin/main` = `r1`).
+/// - Target resets `main` hard to `m1`, then commits `m2` (`r1` reachable only via remote-tracking ref).
+/// - Branches `feat` (`f1`) and `sub/x` (`x1`) branch off `m1`.
+/// - Temporary branch off `m1` commits `tg`, tagged with lightweight tag `t1`, then deleted (`tg` reachable only via tag).
+/// - `HEAD` is on `main` (`m2`); timestamps strictly increase.
+fn rl_f6() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f6 tempdir");
+    let src_dir = root.path().join("src");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let home = home_dir.to_string_lossy().to_string();
+    let xdg = xdg_dir.to_string_lossy().to_string();
+    let global_s = global_db.to_string_lossy().to_string();
+    let system_s = system_db.to_string_lossy().to_string();
+    let base_env: [(&str, &str); 4] = [
+        ("HOME", &home),
+        ("XDG_CONFIG_HOME", &xdg),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+
+    let run_src_commit = |file: &str, body: &str, msg: &str, ts: u64| {
+        fs::write(src_dir.join(file), body).expect("write src file");
+        assert_cli_success(
+            &run_libra_command_with_env(&["add", file], &src_dir, &base_env),
+            "src add",
+        );
+        let date = format!("{ts} +0000");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &src_dir,
+                &[
+                    ("HOME", &home),
+                    ("XDG_CONFIG_HOME", &xdg),
+                    ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+                    ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+                    ("GIT_AUTHOR_DATE", &date),
+                    ("GIT_COMMITTER_DATE", &date),
+                    ("GIT_AUTHOR_NAME", "RL Tester"),
+                    ("GIT_AUTHOR_EMAIL", "rl@example.com"),
+                    ("GIT_COMMITTER_NAME", "RL Tester"),
+                    ("GIT_COMMITTER_EMAIL", "rl@example.com"),
+                ],
+            ),
+            msg,
+        );
+    };
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch=main"], &src_dir, &base_env),
+        "init src",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "RL Tester"], &src_dir, &base_env),
+        "src config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "rl@example.com"],
+            &src_dir,
+            &base_env,
+        ),
+        "src config user.email",
+    );
+    run_src_commit("base.txt", "m1\n", "m1", 1_700_000_100);
+    run_src_commit("remote.txt", "r1\n", "r1", 1_700_000_200);
+
+    let src_url = format!("file://{}", src_dir.display());
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "clone",
+                &src_url,
+                repo_dir.to_str().expect("repo_dir utf-8"),
+            ],
+            root.path(),
+            &base_env,
+        ),
+        "clone src into repo",
+    );
+
+    let fixture = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(
+        &fixture.run(&["config", "user.name", "RL Tester"]),
+        "dst config user.name",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.email", "rl@example.com"]),
+        "dst config user.email",
+    );
+
+    // Reset main back to m1 so r1 is reachable ONLY via refs/remotes/origin/main.
+    assert_cli_success(&fixture.run(&["reset", "--hard", "HEAD~1"]), "reset to m1");
+    let m1 = fixture.rev_parse("HEAD");
+
+    // Commit m2 on main.
+    fs::write(fixture.repo_dir.join("main.txt"), "m2\n").expect("write main.txt");
+    assert_cli_success(&fixture.run(&["add", "main.txt"]), "add main.txt");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "m2", "--no-verify"], 1_700_000_300),
+        "commit m2",
+    );
+
+    // Branch feat from m1 -> commit f1.
+    assert_cli_success(
+        &fixture.run(&["switch", "-c", "feat", &m1]),
+        "create branch feat",
+    );
+    fs::write(fixture.repo_dir.join("feat.txt"), "f1\n").expect("write feat.txt");
+    assert_cli_success(&fixture.run(&["add", "feat.txt"]), "add feat.txt");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "f1", "--no-verify"], 1_700_000_400),
+        "commit f1",
+    );
+
+    // Branch sub/x from m1 -> commit x1.
+    assert_cli_success(
+        &fixture.run(&["switch", "-c", "sub/x", &m1]),
+        "create branch sub/x",
+    );
+    fs::write(fixture.repo_dir.join("subx.txt"), "x1\n").expect("write subx.txt");
+    assert_cli_success(&fixture.run(&["add", "subx.txt"]), "add subx.txt");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "x1", "--no-verify"], 1_700_000_500),
+        "commit x1",
+    );
+
+    // Temporary branch from m1 -> commit tg -> lightweight tag t1 -> delete temp branch.
+    assert_cli_success(
+        &fixture.run(&["switch", "-c", "tmp-tag", &m1]),
+        "create tmp-tag",
+    );
+    fs::write(fixture.repo_dir.join("tag.txt"), "tg\n").expect("write tag.txt");
+    assert_cli_success(&fixture.run(&["add", "tag.txt"]), "add tag.txt");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "tg", "--no-verify"], 1_700_000_600),
+        "commit tg",
+    );
+    assert_cli_success(&fixture.run(&["tag", "t1"]), "create lightweight tag t1");
+    assert_cli_success(&fixture.run(&["switch", "main"]), "switch back to main");
+    assert_cli_success(
+        &fixture.run(&["branch", "-D", "tmp-tag"]),
+        "delete tmp-tag branch",
+    );
+
+    fixture
+}
+
+// --- RL-06: 10 integration gates ---
+
+#[test]
+fn rl06_not_basic() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "main", "--not", "feat"]);
+    assert_cli_success(&got, "rev-list main --not feat");
+    let expected = fx.run(&["rev-list", "main", "^feat"]);
+    assert_cli_success(&expected, "rev-list main ^feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_not_twice() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "main", "--not", "--not", "feat"]);
+    assert_cli_success(&got, "rev-list main --not --not feat");
+    let expected = fx.run(&["rev-list", "main", "feat"]);
+    assert_cli_success(&expected, "rev-list main feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_not_leading() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "main", "feat"]);
+    assert_cli_success(&got, "rev-list --not main feat");
+    assert!(got.stdout.is_empty());
+}
+
+#[test]
+fn rl06_not_caret() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "^main", "feat"]);
+    assert_cli_success(&got, "rev-list --not ^main feat");
+    let expected = fx.run(&["rev-list", "main", "^feat"]);
+    assert_cli_success(&expected, "rev-list main ^feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_all_not_all() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--all", "--not", "--all"]);
+    assert_cli_success(&got, "rev-list --all --not --all");
+    assert!(got.stdout.is_empty());
+}
+
+#[test]
+fn rl06_all_not_feat() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--all", "--not", "feat"]);
+    assert_cli_success(&got, "rev-list --all --not feat");
+    let expected = fx.run(&["rev-list", "--all", "^feat"]);
+    assert_cli_success(&expected, "rev-list --all ^feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_not_two_dot() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "main..feat"]);
+    assert_cli_success(&got, "rev-list --not main..feat");
+    let expected = fx.run(&["rev-list", "main", "^feat"]);
+    assert_cli_success(&expected, "rev-list main ^feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_not_three_dot() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "main...feat"]);
+    assert_cli_success(&got, "rev-list --not main...feat");
+    assert!(got.stdout.is_empty());
+}
+
+#[test]
+fn rl06_not_open_left() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "..feat"]);
+    assert_cli_success(&got, "rev-list --not ..feat");
+    let expected = fx.run(&["rev-list", "HEAD", "^feat"]);
+    assert_cli_success(&expected, "rev-list HEAD ^feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl06_not_open_right() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--not", "feat.."]);
+    assert_cli_success(&got, "rev-list --not feat..");
+    let expected = fx.run(&["rev-list", "feat", "^HEAD"]);
+    assert_cli_success(&expected, "rev-list feat ^HEAD");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+// --- RL-07: 16 integration gates ---
+
+#[test]
+fn rl07_branches() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--branches"]);
+    assert_cli_success(&got, "rev-list --branches");
+    let expected = fx.run(&["rev-list", "main", "feat", "sub/x"]);
+    assert_cli_success(&expected, "rev-list main feat sub/x");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_branches_glob() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--branches=sub/*"]);
+    assert_cli_success(&got, "rev-list --branches=sub/*");
+    let expected = fx.run(&["rev-list", "sub/x"]);
+    assert_cli_success(&expected, "rev-list sub/x");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_branches_prefix() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--branches=sub"]);
+    assert_cli_success(&got, "rev-list --branches=sub");
+    let expected = fx.run(&["rev-list", "sub/x"]);
+    assert_cli_success(&expected, "rev-list sub/x");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_all_includes_remote_only() {
+    let fx = rl_f6();
+    let r1 = fx.rev_parse("origin/main");
+    let got = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&got, "rev-list --all");
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    assert!(
+        stdout.lines().any(|line| line == r1),
+        "expected --all to contain remote-only commit {r1}, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn rl07_all_includes_tag_only() {
+    let fx = rl_f6();
+    let tg = fx.rev_parse("t1");
+    let got = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&got, "rev-list --all");
+    let stdout = String::from_utf8_lossy(&got.stdout);
+    assert!(
+        stdout.lines().any(|line| line == tg),
+        "expected --all to contain tag-only commit {tg}, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn rl07_tags() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--tags"]);
+    assert_cli_success(&got, "rev-list --tags");
+    let expected = fx.run(&["rev-list", "t1"]);
+    assert_cli_success(&expected, "rev-list t1");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_remotes() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--remotes"]);
+    assert_cli_success(&got, "rev-list --remotes");
+    let expected = fx.run(&["rev-list", "origin/main"]);
+    assert_cli_success(&expected, "rev-list origin/main");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_glob_short() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--glob=heads/f*"]);
+    assert_cli_success(&got, "rev-list --glob=heads/f*");
+    let expected = fx.run(&["rev-list", "feat"]);
+    assert_cli_success(&expected, "rev-list feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_star_all() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--exclude=*", "--all"]);
+    assert_cli_success(&got, "rev-list --exclude=* --all");
+    assert!(got.stdout.is_empty());
+}
+
+#[test]
+fn rl07_exclude_remotes_all() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--exclude=refs/remotes/*", "--all"]);
+    assert_cli_success(&got, "rev-list --exclude=refs/remotes/* --all");
+    let expected = fx.run(&["rev-list", "--branches", "--tags"]);
+    assert_cli_success(&expected, "rev-list --branches --tags");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_short_branches() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--exclude=sub/*", "--branches"]);
+    assert_cli_success(&got, "rev-list --exclude=sub/* --branches");
+    let expected = fx.run(&["rev-list", "main", "feat"]);
+    assert_cli_success(&expected, "rev-list main feat");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_full_glob() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--exclude=refs/heads/f*", "--glob=refs/heads/*"]);
+    assert_cli_success(&got, "rev-list --exclude=refs/heads/f* --glob=refs/heads/*");
+    let expected = fx.run(&["rev-list", "main", "sub/x"]);
+    assert_cli_success(&expected, "rev-list main sub/x");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_after_ignored() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--all", "--exclude=refs/heads/*"]);
+    assert_cli_success(&got, "rev-list --all --exclude=refs/heads/*");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_accumulate() {
+    let fx = rl_f6();
+    let got = fx.run(&[
+        "rev-list",
+        "--exclude=refs/remotes/*",
+        "--exclude=refs/tags/*",
+        "--all",
+    ]);
+    assert_cli_success(
+        &got,
+        "rev-list --exclude=refs/remotes/* --exclude=refs/tags/* --all",
+    );
+    let expected = fx.run(&["rev-list", "--branches"]);
+    assert_cli_success(&expected, "rev-list --branches");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_keeps_head() {
+    let fx = rl_f6();
+    let got = fx.run(&["rev-list", "--exclude=r*", "--all"]);
+    assert_cli_success(&got, "rev-list --exclude=r* --all");
+    let expected = fx.run(&["rev-list", "HEAD"]);
+    assert_cli_success(&expected, "rev-list HEAD");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+#[test]
+fn rl07_exclude_cleared_by_use() {
+    let fx = rl_f6();
+    let got = fx.run(&[
+        "rev-list",
+        "--exclude=feat",
+        "--branches",
+        "--exclude=main",
+        "--branches",
+    ]);
+    assert_cli_success(
+        &got,
+        "rev-list --exclude=feat --branches --exclude=main --branches",
+    );
+    let expected = fx.run(&["rev-list", "--branches"]);
+    assert_cli_success(&expected, "rev-list --branches");
+    assert_eq!(got.stdout, expected.stdout);
+}
+
+fn assert_glob_extra_namespaces(backend: &str) {
+    let root = TempDir::new().expect("create tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+
+    let home = home_dir.to_string_lossy().to_string();
+    let xdg = xdg_dir.to_string_lossy().to_string();
+    let global_db_s = global_db.to_string_lossy().to_string();
+    let system_db_s = system_db.to_string_lossy().to_string();
+    let env = [
+        ("HOME", home.as_str()),
+        ("XDG_CONFIG_HOME", xdg.as_str()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db_s.as_str()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db_s.as_str()),
+        ("LIBRA_STORAGE_BACKEND", backend),
+    ];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &repo_dir, &env),
+        "init repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "RL Tester"], &repo_dir, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "rl@example.com"], &repo_dir, &env),
+        "config user.email",
+    );
+
+    // Commit m1 on main.
+    fs::write(repo_dir.join("base.txt"), "m1\n").expect("write base.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &repo_dir, &env),
+        "add base.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m1", "--no-verify"], &repo_dir, &env),
+        "commit m1",
+    );
+    let m1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Commit m2 on main.
+    fs::write(repo_dir.join("base.txt"), "m2\n").expect("write base.txt v2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &repo_dir, &env),
+        "add base.txt v2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m2", "--no-verify"], &repo_dir, &env),
+        "commit m2",
+    );
+    let m2 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Create two commits unreachable from main/tags/remotes: `repl_c` and `notes_c`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "tmp-repl", &m1], &repo_dir, &env),
+        "switch -c tmp-repl",
+    );
+    fs::write(repo_dir.join("repl.txt"), "repl\n").expect("write repl.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "repl.txt"], &repo_dir, &env),
+        "add repl.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "repl", "--no-verify"], &repo_dir, &env),
+        "commit repl",
+    );
+    let repl_c = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "tmp-notes", &m1], &repo_dir, &env),
+        "switch -c tmp-notes",
+    );
+    fs::write(repo_dir.join("notes.txt"), "notes\n").expect("write notes.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "notes.txt"], &repo_dir, &env),
+        "add notes.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "notes", "--no-verify"], &repo_dir, &env),
+        "commit notes",
+    );
+    let notes_c = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], &repo_dir, &env),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "-D", "tmp-repl"], &repo_dir, &env),
+        "delete tmp-repl",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "-D", "tmp-notes"], &repo_dir, &env),
+        "delete tmp-notes",
+    );
+
+    // Wire refs/replace/<m2> -> repl_c via `libra replace`, plus a blob replacement
+    // to ensure non-commit replace refs do not break commit walks.
+    assert_cli_success(
+        &run_libra_command_with_env(&["replace", &m2, &repl_c], &repo_dir, &env),
+        "libra replace commit",
+    );
+    let blob1_out = run_libra_command_with_stdin_and_env(
+        &["hash-object", "-w", "--stdin"],
+        &repo_dir,
+        "blob-one\n",
+        &env,
+    );
+    assert_cli_success(&blob1_out, "hash-object blob1");
+    let blob1 = String::from_utf8_lossy(&blob1_out.stdout)
+        .trim()
+        .to_string();
+    let blob2_out = run_libra_command_with_stdin_and_env(
+        &["hash-object", "-w", "--stdin"],
+        &repo_dir,
+        "blob-two\n",
+        &env,
+    );
+    assert_cli_success(&blob2_out, "hash-object blob2");
+    let blob2 = String::from_utf8_lossy(&blob2_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["replace", &blob1, &blob2], &repo_dir, &env),
+        "libra replace blob",
+    );
+
+    // Create loose refs under refs/notes/* and refs/custom/*.
+    let notes_dir = repo_dir.join(".libra/refs/notes");
+    fs::create_dir_all(&notes_dir).expect("mkdir refs/notes");
+    fs::write(notes_dir.join("commits"), format!("{notes_c}\n")).expect("write refs/notes/commits");
+
+    let custom_dir = repo_dir.join(".libra/refs/custom");
+    fs::create_dir_all(&custom_dir).expect("mkdir refs/custom");
+    fs::write(custom_dir.join("topic"), format!("{notes_c}\n")).expect("write refs/custom/topic");
+
+    // --glob=refs/replace/* and short --glob=replace/* must walk repl_c.
+    let glob_replace =
+        run_libra_command_with_env(&["rev-list", "--glob=refs/replace/*"], &repo_dir, &env);
+    assert_cli_success(&glob_replace, "rev-list --glob=refs/replace/*");
+    let glob_replace_stdout = String::from_utf8_lossy(&glob_replace.stdout);
+    assert!(
+        glob_replace_stdout.contains(&repl_c),
+        "expected --glob=refs/replace/* to include {repl_c}, got:\n{glob_replace_stdout}"
+    );
+    assert!(
+        !glob_replace_stdout.contains(&notes_c),
+        "expected --glob=refs/replace/* not to include {notes_c}, got:\n{glob_replace_stdout}"
+    );
+
+    let glob_replace_short =
+        run_libra_command_with_env(&["rev-list", "--glob=replace/*"], &repo_dir, &env);
+    assert_cli_success(&glob_replace_short, "rev-list --glob=replace/*");
+    assert_eq!(glob_replace.stdout, glob_replace_short.stdout);
+
+    // --glob=refs/notes/* and --glob=refs/custom/* must walk notes_c.
+    let glob_notes =
+        run_libra_command_with_env(&["rev-list", "--glob=refs/notes/*"], &repo_dir, &env);
+    assert_cli_success(&glob_notes, "rev-list --glob=refs/notes/*");
+    let glob_notes_stdout = String::from_utf8_lossy(&glob_notes.stdout);
+    assert!(
+        glob_notes_stdout.contains(&notes_c),
+        "expected --glob=refs/notes/* to include {notes_c}, got:\n{glob_notes_stdout}"
+    );
+
+    let glob_custom =
+        run_libra_command_with_env(&["rev-list", "--glob=refs/custom/*"], &repo_dir, &env);
+    assert_cli_success(&glob_custom, "rev-list --glob=refs/custom/*");
+    assert_eq!(glob_notes.stdout, glob_custom.stdout);
+
+    // --branches stays strictly scoped to refs/heads/*.
+    let branches_only = run_libra_command_with_env(&["rev-list", "--branches"], &repo_dir, &env);
+    assert_cli_success(&branches_only, "rev-list --branches");
+    let branches_stdout = String::from_utf8_lossy(&branches_only.stdout);
+    assert!(
+        !branches_stdout.contains(&notes_c),
+        "--branches must not include refs/notes/* or refs/custom/*: {branches_stdout}"
+    );
+
+    // --all covers all refs under refs/ (including extra namespaces) and skips blob replacements cleanly.
+    let all_out = run_libra_command_with_env(&["rev-list", "--all"], &repo_dir, &env);
+    assert_cli_success(&all_out, "rev-list --all");
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(
+        all_stdout.contains(&repl_c) && all_stdout.contains(&notes_c),
+        "expected --all to include repl_c and notes_c, got:\n{all_stdout}"
+    );
+}
+
+#[test]
+fn rl07_glob_extra_namespaces_sqlite() {
+    assert_glob_extra_namespaces("sqlite");
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn rl07_glob_extra_namespaces_redb() {
+    assert_glob_extra_namespaces("redb");
+}
+
+#[cfg(unix)]
+#[test]
+fn rl07_loose_refs_skip_symlinks_unix() {
+    use std::os::unix::fs::symlink;
+
+    let fx = rl_f1();
+    let m1 = fx.rev_parse("HEAD~4");
+
+    // Create two unreachable commits: `valid_c` (inside refs/custom/valid) and
+    // `ext_c` (placed outside .libra/refs/ and referenced only via symlinks).
+    assert_cli_success(
+        &fx.run(&["switch", "-c", "tmp-valid", &m1]),
+        "switch -c tmp-valid",
+    );
+    fs::write(fx.repo_dir.join("valid.txt"), "valid\n").expect("write valid.txt");
+    assert_cli_success(&fx.run(&["add", "valid.txt"]), "add valid.txt");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "valid", "--no-verify"], 1_700_000_700),
+        "commit valid",
+    );
+    let valid_c = fx.rev_parse("HEAD");
+
+    assert_cli_success(
+        &fx.run(&["switch", "-c", "tmp-ext", &m1]),
+        "switch -c tmp-ext",
+    );
+    fs::write(fx.repo_dir.join("ext.txt"), "ext\n").expect("write ext.txt");
+    assert_cli_success(&fx.run(&["add", "ext.txt"]), "add ext.txt");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "ext", "--no-verify"], 1_700_000_800),
+        "commit ext",
+    );
+    let ext_c = fx.rev_parse("HEAD");
+
+    assert_cli_success(&fx.run(&["switch", "main"]), "switch main");
+    assert_cli_success(&fx.run(&["branch", "-D", "tmp-valid"]), "delete tmp-valid");
+    assert_cli_success(&fx.run(&["branch", "-D", "tmp-ext"]), "delete tmp-ext");
+
+    let refs_dir = fx.repo_dir.join(".libra/refs");
+    let custom_dir = refs_dir.join("custom");
+    fs::create_dir_all(&custom_dir).expect("mkdir refs/custom");
+    fs::write(custom_dir.join("valid"), format!("{valid_c}\n")).expect("write refs/custom/valid");
+
+    let external_dir = fx._root.path().join("outside_refs");
+    fs::create_dir_all(&external_dir).expect("mkdir outside_refs");
+    let external_file = external_dir.join("secret");
+    fs::write(&external_file, format!("{ext_c}\n")).expect("write outside_refs/secret");
+
+    // Plant a self-looping symlink, a parent-looping symlink, an external directory
+    // symlink, and a symlinked loose ref file under .libra/refs/.
+    symlink(".", refs_dir.join("loop")).expect("symlink self loop");
+    symlink("..", custom_dir.join("parent_loop")).expect("symlink parent loop");
+    symlink(&external_dir, refs_dir.join("escape")).expect("symlink external dir");
+    symlink(&external_file, custom_dir.join("linked_ref")).expect("symlink external file");
+
+    let glob_out = fx.run(&["rev-list", "--glob=refs/*"]);
+    assert_cli_success(&glob_out, "rev-list --glob=refs/* with symlinks");
+    let glob_stdout = String::from_utf8_lossy(&glob_out.stdout);
+    assert!(
+        glob_stdout.contains(&valid_c),
+        "expected --glob=refs/* to include valid loose ref {valid_c}, got:\n{glob_stdout}"
+    );
+    assert!(
+        !glob_stdout.contains(&ext_c),
+        "expected --glob=refs/* to skip symlinked target {ext_c}, got:\n{glob_stdout}"
+    );
+
+    let all_out = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&all_out, "rev-list --all with symlinks");
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(
+        all_stdout.contains(&valid_c),
+        "expected --all to include valid loose ref {valid_c}, got:\n{all_stdout}"
+    );
+    assert!(
+        !all_stdout.contains(&ext_c),
+        "expected --all to skip symlinked target {ext_c}, got:\n{all_stdout}"
+    );
+}
+
+fn assert_remotes_include_unconfigured_and_loose(backend: &str) {
+    let root = TempDir::new().expect("create tempdir");
+    let src_dir = root.path().join("src");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+
+    let home = home_dir.to_string_lossy().to_string();
+    let xdg = xdg_dir.to_string_lossy().to_string();
+    let global_db_s = global_db.to_string_lossy().to_string();
+    let system_db_s = system_db.to_string_lossy().to_string();
+    let env = [
+        ("HOME", home.as_str()),
+        ("XDG_CONFIG_HOME", xdg.as_str()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db_s.as_str()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db_s.as_str()),
+        ("LIBRA_STORAGE_BACKEND", backend),
+    ];
+
+    // Create source repo with branch `feat` -> unique commit `orphan_c`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch=main"], &src_dir, &env),
+        "init src",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "RL Tester"], &src_dir, &env),
+        "src config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "rl@example.com"], &src_dir, &env),
+        "src config user.email",
+    );
+    fs::write(src_dir.join("base.txt"), "base\n").expect("write src base.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &src_dir, &env),
+        "src add base.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "src base", "--no-verify"], &src_dir, &env),
+        "src commit base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "feat"], &src_dir, &env),
+        "src switch -c feat",
+    );
+    fs::write(src_dir.join("feat.txt"), "orphan\n").expect("write src feat.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "feat.txt"], &src_dir, &env),
+        "src add feat.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "orphan feat", "--no-verify"],
+            &src_dir,
+            &env,
+        ),
+        "src commit orphan feat",
+    );
+    let orphan_c = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Initialize target repo, fetch from `orphan`, then remove all `remote.orphan.*` config
+    // so `refs/remotes/orphan/feat` remains in storage with no matching remote config.
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch=main"], &repo_dir, &env),
+        "init target repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "RL Tester"], &repo_dir, &env),
+        "repo config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "rl@example.com"], &repo_dir, &env),
+        "repo config user.email",
+    );
+    fs::write(repo_dir.join("local.txt"), "local\n").expect("write local.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "local.txt"], &repo_dir, &env),
+        "add local.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "local init", "--no-verify"],
+            &repo_dir,
+            &env,
+        ),
+        "commit local init",
+    );
+    let local_init = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    let src_str = src_dir.to_string_lossy().to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["remote", "add", "orphan", &src_str], &repo_dir, &env),
+        "remote add orphan",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["fetch", "orphan"], &repo_dir, &env),
+        "fetch orphan",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--unset-all", "remote.orphan.url"],
+            &repo_dir,
+            &env,
+        ),
+        "unset remote.orphan.url",
+    );
+    let _ = run_libra_command_with_env(
+        &["config", "--unset-all", "remote.orphan.fetch"],
+        &repo_dir,
+        &env,
+    );
+
+    // Also add an unreachable commit referenced only by a loose `refs/remotes/loose_orphan/topic`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "tmp-loose", &local_init], &repo_dir, &env),
+        "switch -c tmp-loose",
+    );
+    fs::write(repo_dir.join("loose.txt"), "loose\n").expect("write loose.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "loose.txt"], &repo_dir, &env),
+        "add loose.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "loose remote", "--no-verify"],
+            &repo_dir,
+            &env,
+        ),
+        "commit loose remote",
+    );
+    let loose_c = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], &repo_dir, &env),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "-D", "tmp-loose"], &repo_dir, &env),
+        "delete tmp-loose",
+    );
+    let loose_remote_dir = repo_dir.join(".libra/refs/remotes/loose_orphan");
+    fs::create_dir_all(&loose_remote_dir).expect("mkdir refs/remotes/loose_orphan");
+    fs::write(loose_remote_dir.join("topic"), format!("{loose_c}\n"))
+        .expect("write refs/remotes/loose_orphan/topic");
+
+    // Verify `orphan` is no longer configured.
+    let remote_list = run_libra_command_with_env(&["remote"], &repo_dir, &env);
+    assert_cli_success(&remote_list, "libra remote");
+    assert!(
+        !String::from_utf8_lossy(&remote_list.stdout).contains("orphan"),
+        "expected remote `orphan` to be unconfigured, got: {}",
+        String::from_utf8_lossy(&remote_list.stdout)
+    );
+
+    // `--remotes` must include both stored unconfigured `orphan/feat` and loose `loose_orphan/topic`.
+    let remotes_out = run_libra_command_with_env(&["rev-list", "--remotes"], &repo_dir, &env);
+    assert_cli_success(&remotes_out, "rev-list --remotes");
+    let remotes_stdout = String::from_utf8_lossy(&remotes_out.stdout);
+    assert!(
+        remotes_stdout.contains(&orphan_c),
+        "expected --remotes ({backend}) to include retained orphan/feat {orphan_c}, got:\n{remotes_stdout}"
+    );
+    assert!(
+        remotes_stdout.contains(&loose_c),
+        "expected --remotes ({backend}) to include loose loose_orphan/topic {loose_c}, got:\n{remotes_stdout}"
+    );
+
+    // `--remotes=orphan/*` must match the retained unconfigured remote ref and exclude loose_orphan.
+    let orphan_out =
+        run_libra_command_with_env(&["rev-list", "--remotes=orphan/*"], &repo_dir, &env);
+    assert_cli_success(&orphan_out, "rev-list --remotes=orphan/*");
+    let orphan_stdout = String::from_utf8_lossy(&orphan_out.stdout);
+    assert!(
+        orphan_stdout.contains(&orphan_c),
+        "expected --remotes=orphan/* ({backend}) to include {orphan_c}, got:\n{orphan_stdout}"
+    );
+    assert!(
+        !orphan_stdout.contains(&loose_c),
+        "expected --remotes=orphan/* ({backend}) not to include {loose_c}, got:\n{orphan_stdout}"
+    );
+
+    // `--remotes=loose_orphan/*` must match the loose remote ref.
+    let loose_out =
+        run_libra_command_with_env(&["rev-list", "--remotes=loose_orphan/*"], &repo_dir, &env);
+    assert_cli_success(&loose_out, "rev-list --remotes=loose_orphan/*");
+    let loose_stdout = String::from_utf8_lossy(&loose_out.stdout);
+    assert!(
+        loose_stdout.contains(&loose_c),
+        "expected --remotes=loose_orphan/* ({backend}) to include {loose_c}, got:\n{loose_stdout}"
+    );
+}
+
+#[test]
+fn rl07_remotes_include_unconfigured_and_loose_sqlite() {
+    assert_remotes_include_unconfigured_and_loose("sqlite");
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn rl07_remotes_include_unconfigured_and_loose_redb() {
+    assert_remotes_include_unconfigured_and_loose("redb");
+}
+
+fn assert_branch_named_refs_prefix(backend: &str) {
+    let root = TempDir::new().expect("create tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+
+    let home = home_dir.to_string_lossy().to_string();
+    let xdg = xdg_dir.to_string_lossy().to_string();
+    let global_db_s = global_db.to_string_lossy().to_string();
+    let system_db_s = system_db.to_string_lossy().to_string();
+    let env = [
+        ("HOME", home.as_str()),
+        ("XDG_CONFIG_HOME", xdg.as_str()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db_s.as_str()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db_s.as_str()),
+        ("LIBRA_STORAGE_BACKEND", backend),
+    ];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch=main"], &repo_dir, &env),
+        "init repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "RL Tester"], &repo_dir, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "rl@example.com"], &repo_dir, &env),
+        "config user.email",
+    );
+
+    fs::write(repo_dir.join("base.txt"), "base\n").expect("write base.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &repo_dir, &env),
+        "add base.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "base", "--no-verify"], &repo_dir, &env),
+        "commit base",
+    );
+
+    // Create a local branch literally named `refs/notes/review` pointing to a unique commit.
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "-c", "refs/notes/review"], &repo_dir, &env),
+        "switch -c refs/notes/review",
+    );
+    fs::write(repo_dir.join("review.txt"), "review\n").expect("write review.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "review.txt"], &repo_dir, &env),
+        "add review.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "review", "--no-verify"], &repo_dir, &env),
+        "commit review",
+    );
+    let review_c = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &repo_dir, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], &repo_dir, &env),
+        "switch main",
+    );
+
+    // `--branches` and `--branches=refs/notes/*` must include `refs/notes/review`.
+    let branches_out = run_libra_command_with_env(&["rev-list", "--branches"], &repo_dir, &env);
+    assert_cli_success(&branches_out, "rev-list --branches");
+    let branches_stdout = String::from_utf8_lossy(&branches_out.stdout);
+    assert!(
+        branches_stdout.contains(&review_c),
+        "expected --branches ({backend}) to include local branch `refs/notes/review` ({review_c}), got:\n{branches_stdout}"
+    );
+
+    let branches_pat_out =
+        run_libra_command_with_env(&["rev-list", "--branches=refs/notes/*"], &repo_dir, &env);
+    assert_cli_success(&branches_pat_out, "rev-list --branches=refs/notes/*");
+    let branches_pat_stdout = String::from_utf8_lossy(&branches_pat_out.stdout);
+    assert!(
+        branches_pat_stdout.contains(&review_c),
+        "expected --branches=refs/notes/* ({backend}) to include {review_c}, got:\n{branches_pat_stdout}"
+    );
+
+    // Full ref name must be `refs/heads/refs/notes/review`, NOT `refs/notes/review`.
+    let glob_heads =
+        run_libra_command_with_env(&["rev-list", "--glob=refs/heads/*"], &repo_dir, &env);
+    assert_cli_success(&glob_heads, "rev-list --glob=refs/heads/*");
+    let glob_heads_stdout = String::from_utf8_lossy(&glob_heads.stdout);
+    assert!(
+        glob_heads_stdout.contains(&review_c),
+        "expected --glob=refs/heads/* ({backend}) to include {review_c}, got:\n{glob_heads_stdout}"
+    );
+
+    let glob_exact = run_libra_command_with_env(
+        &["rev-list", "--glob=refs/heads/refs/notes/*"],
+        &repo_dir,
+        &env,
+    );
+    assert_cli_success(&glob_exact, "rev-list --glob=refs/heads/refs/notes/*");
+    let glob_exact_stdout = String::from_utf8_lossy(&glob_exact.stdout);
+    assert!(
+        glob_exact_stdout.contains(&review_c),
+        "expected --glob=refs/heads/refs/notes/* ({backend}) to include {review_c}, got:\n{glob_exact_stdout}"
+    );
+
+    let glob_notes =
+        run_libra_command_with_env(&["rev-list", "--glob=refs/notes/*"], &repo_dir, &env);
+    assert_cli_success(&glob_notes, "rev-list --glob=refs/notes/*");
+    let glob_notes_stdout = String::from_utf8_lossy(&glob_notes.stdout);
+    assert!(
+        !glob_notes_stdout.contains(&review_c),
+        "expected --glob=refs/notes/* ({backend}) NOT to misclassify local branch `refs/notes/review`, got:\n{glob_notes_stdout}"
+    );
+}
+
+#[test]
+fn rl07_branch_named_refs_prefix_sqlite() {
+    assert_branch_named_refs_prefix("sqlite");
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn rl07_branch_named_refs_prefix_redb() {
+    assert_branch_named_refs_prefix("redb");
+}
+
+#[test]
+fn rl07_deep_nested_tag_chain_and_non_commit_replace() {
+    let fx = rl_f1();
+    let m1 = fx.rev_parse("HEAD~4");
+
+    // Create an unreachable commit `deep_c`.
+    assert_cli_success(
+        &fx.run(&["switch", "-c", "tmp-deep", &m1]),
+        "switch -c tmp-deep",
+    );
+    fs::write(fx.repo_dir.join("deep.txt"), "deep\n").expect("write deep.txt");
+    assert_cli_success(&fx.run(&["add", "deep.txt"]), "add deep.txt");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "deep", "--no-verify"], 1_700_000_900),
+        "commit deep",
+    );
+    let deep_c = fx.rev_parse("HEAD");
+    assert_cli_success(&fx.run(&["switch", "main"]), "switch main");
+    assert_cli_success(&fx.run(&["branch", "-D", "tmp-deep"]), "delete tmp-deep");
+
+    // Construct a valid 20-deep chain of annotated tag objects (> old 16 limit).
+    let mut target_oid = deep_c.clone();
+    let mut target_type = "commit";
+    for depth in 1..=20u32 {
+        let payload = format!(
+            "object {target_oid}\ntype {target_type}\ntag deep-{depth}\ntagger RL Tester <rl@example.com> 1700000900 +0000\n\nnested tag {depth}\n"
+        );
+        let out = fx.run_with_stdin(&["hash-object", "-t", "tag", "-w", "--stdin"], &payload);
+        assert_cli_success(&out, &format!("hash-object tag {depth}"));
+        target_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        target_type = "tag";
+    }
+
+    let custom_dir = fx.repo_dir.join(".libra/refs/custom");
+    fs::create_dir_all(&custom_dir).expect("mkdir refs/custom");
+    fs::write(custom_dir.join("deep"), format!("{target_oid}\n")).expect("write refs/custom/deep");
+
+    // Also add a valid blob replacement under `refs/replace/*` to confirm non-commit
+    // refs are still skipped cleanly.
+    let blob1_out = fx.run_with_stdin(&["hash-object", "-w", "--stdin"], "blob-a\n");
+    assert_cli_success(&blob1_out, "hash-object blob1");
+    let blob1 = String::from_utf8_lossy(&blob1_out.stdout)
+        .trim()
+        .to_string();
+    let blob2_out = fx.run_with_stdin(&["hash-object", "-w", "--stdin"], "blob-b\n");
+    assert_cli_success(&blob2_out, "hash-object blob2");
+    let blob2 = String::from_utf8_lossy(&blob2_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &fx.run(&["replace", &blob1, &blob2]),
+        "libra replace blob1 blob2",
+    );
+
+    let glob_custom = fx.run(&["rev-list", "--glob=refs/custom/*"]);
+    assert_cli_success(&glob_custom, "rev-list --glob=refs/custom/*");
+    let glob_custom_stdout = String::from_utf8_lossy(&glob_custom.stdout);
+    assert!(
+        glob_custom_stdout.contains(&deep_c),
+        "expected 20-deep tag chain under refs/custom/deep to include {deep_c}, got:\n{glob_custom_stdout}"
+    );
+
+    let all_out = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&all_out, "rev-list --all with 20-deep tag and blob replace");
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(
+        all_stdout.contains(&deep_c),
+        "expected --all to include {deep_c}, got:\n{all_stdout}"
+    );
+
+    // Corrupt/dangling tag target under refs/custom/broken must fail closed with LBR-REPO-002 / exit 128.
+    let missing_oid = "1".repeat(deep_c.len());
+    let broken_tag_payload = format!(
+        "object {missing_oid}\ntype commit\ntag broken-target\ntagger RL Tester <rl@example.com> 1700000901 +0000\n\nbroken tag\n"
+    );
+    let broken_tag_out = fx.run_with_stdin(
+        &["hash-object", "-t", "tag", "-w", "--stdin"],
+        &broken_tag_payload,
+    );
+    assert_cli_success(&broken_tag_out, "hash-object broken tag");
+    let broken_tag_oid = String::from_utf8_lossy(&broken_tag_out.stdout)
+        .trim()
+        .to_string();
+    fs::write(custom_dir.join("broken"), format!("{broken_tag_oid}\n"))
+        .expect("write refs/custom/broken");
+
+    let broken_out = fx.run(&["rev-list", "--glob=refs/custom/*"]);
+    assert_eq!(
+        broken_out.status.code(),
+        Some(128),
+        "expected exit 128 on broken tag chain, stderr:\n{}",
+        String::from_utf8_lossy(&broken_out.stderr)
+    );
+    let broken_stderr = String::from_utf8_lossy(&broken_out.stderr);
+    assert!(
+        broken_stderr.contains("LBR-REPO-002"),
+        "expected LBR-REPO-002 on broken tag chain, got:\n{broken_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rl07_unreadable_loose_ref_fails_closed_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses DAC 0o000 read permissions; skip if running as root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let fx = rl_f1();
+    let head = fx.rev_parse("HEAD");
+    let custom_dir = fx.repo_dir.join(".libra/refs/custom");
+    fs::create_dir_all(&custom_dir).expect("mkdir refs/custom");
+    let secret_ref = custom_dir.join("secret");
+    fs::write(&secret_ref, format!("{head}\n")).expect("write refs/custom/secret");
+    fs::set_permissions(&secret_ref, fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 refs/custom/secret");
+
+    struct RestorePerm(std::path::PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+    let _guard = RestorePerm(secret_ref.clone());
+
+    // `--branches` only walks `refs/heads` and MUST NOT touch unrelated `refs/custom/`.
+    let branches_out = fx.run(&["rev-list", "--branches"]);
+    assert_cli_success(
+        &branches_out,
+        "rev-list --branches ignores unreadable refs/custom",
+    );
+
+    // `--glob=refs/custom/*` and `--all` MUST fail closed on the unreadable loose ref
+    // with exit 128 + `LBR-IO-001` instead of silently returning incomplete results.
+    for args in [
+        &["rev-list", "--glob=refs/custom/*"][..],
+        &["rev-list", "--all"][..],
+    ] {
+        let out = fx.run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for {args:?} on unreadable loose ref, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-IO-001"),
+            "expected LBR-IO-001 for {args:?}, got:\n{stderr}"
+        );
+    }
+}

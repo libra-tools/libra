@@ -761,7 +761,8 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             return Err(CliError::fatal("batch modes take no arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-        return run_batch_all_objects(include_content, fmt, buffered, out_delim).await;
+        let parsed_format = parse_batch_format(fmt)?;
+        return run_batch_all_objects(include_content, &parsed_format, buffered, out_delim).await;
     }
 
     if is_batch_mode && !args.objects.is_empty() {
@@ -770,15 +771,41 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
     }
 
     if let Some(fmt) = &args.batch_check {
-        return run_batch(false, fmt, buffered, in_delim, out_delim, follow_symlinks).await;
+        let parsed_format = parse_batch_format(fmt)?;
+        return run_batch(
+            false,
+            &parsed_format,
+            buffered,
+            in_delim,
+            out_delim,
+            follow_symlinks,
+        )
+        .await;
     }
 
     if let Some(fmt) = &args.batch {
-        return run_batch(true, fmt, buffered, in_delim, out_delim, follow_symlinks).await;
+        let parsed_format = parse_batch_format(fmt)?;
+        return run_batch(
+            true,
+            &parsed_format,
+            buffered,
+            in_delim,
+            out_delim,
+            follow_symlinks,
+        )
+        .await;
     }
 
     if let Some(fmt) = &args.batch_command {
-        return run_batch_command(fmt, buffered, in_delim, out_delim, follow_symlinks).await;
+        let parsed_format = parse_batch_format(fmt)?;
+        return run_batch_command(
+            &parsed_format,
+            buffered,
+            in_delim,
+            out_delim,
+            follow_symlinks,
+        )
+        .await;
     }
 
     // ── AI modes (single optional positional ignored; >=2 conflicts with `<type> <object>`) ──
@@ -1156,7 +1183,7 @@ fn parse_batch_command_line(raw: &[u8]) -> CliResult<BatchCommand<'_>> {
 /// written before the next line is read, and flushed unless `buffer` is set.
 async fn run_batch(
     include_content: bool,
-    format: &str,
+    format: &ParsedBatchFormat,
     buffer: bool,
     in_delim: u8,
     out_delim: u8,
@@ -1173,15 +1200,24 @@ async fn run_batch(
     let mut line = Vec::new();
 
     while read_batch_record(&mut input, &mut line, in_delim, mode)? {
-        let spec = if in_delim == b'\0' {
+        let raw = if in_delim == b'\0' {
             line.as_slice()
         } else {
             // ADR-CF-05: strip only the `\r` preceding `\n`; do not trim other
             // whitespace and do not skip empty lines (`\n` -> ` missing\n`).
             line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
+        // ADR-CF-05/07: split on the first ASCII space or tab ONLY when the
+        // parsed format contains an active `%(rest)` atom; split happens on raw
+        // bytes before UTF-8 validation of the object name.
+        let (spec, rest) = if format.has_rest {
+            split_batch_rest(raw)
+        } else {
+            (raw, &b""[..])
+        };
         let buf = build_batch_object(
             spec,
+            rest,
             include_content,
             format,
             out_delim,
@@ -1233,12 +1269,22 @@ fn split_next_path_component(remaining: &[u8]) -> (&[u8], bool, &[u8]) {
 }
 
 enum SymlinkFollowOutcome {
-    Found(ObjectHash),
+    Found(ObjectHash, Option<u32>),
     Missing,
     Dangling,
     Loop,
     NotDir,
     SymlinkOutside(Vec<u8>),
+}
+
+fn tree_item_mode_to_u32(mode: TreeItemMode) -> u32 {
+    match mode {
+        TreeItemMode::Blob => 0o100644,
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Tree => 0o040000,
+        TreeItemMode::Commit => 0o160000,
+        TreeItemMode::Link => 0o120000,
+    }
 }
 
 fn read_storage_bytes_with_lazy_fetch(
@@ -1319,7 +1365,10 @@ async fn resolve_tree_entry_follow_symlinks(
             .with_stable_code(StableErrorCode::InternalInvariant)
         })?;
         if remaining.is_empty() {
-            return Ok(SymlinkFollowOutcome::Found(current_tree_hash));
+            return Ok(SymlinkFollowOutcome::Found(
+                current_tree_hash,
+                Some(0o040000),
+            ));
         }
 
         let (comp, has_sep, rest) = split_next_path_component(&remaining);
@@ -1410,7 +1459,10 @@ async fn resolve_tree_entry_follow_symlinks(
                 if has_sep {
                     return Ok(SymlinkFollowOutcome::NotDir);
                 }
-                return Ok(SymlinkFollowOutcome::Found(item.id));
+                return Ok(SymlinkFollowOutcome::Found(
+                    item.id,
+                    Some(tree_item_mode_to_u32(item.mode)),
+                ));
             }
         }
     }
@@ -1424,8 +1476,9 @@ async fn resolve_tree_entry_follow_symlinks(
 /// and the `--batch-command` `contents`/`info` commands.
 async fn build_batch_object(
     spec: &[u8],
+    rest: &[u8],
     include_content: bool,
-    format: &str,
+    format: &ParsedBatchFormat,
     out_delim: u8,
     follow_symlinks: bool,
     storage: &ClientStorage,
@@ -1436,12 +1489,14 @@ async fn build_batch_object(
         return Ok(batch_missing_line(spec, out_delim));
     };
 
-    let resolved_hash = if follow_symlinks
+    let resolved = if follow_symlinks
         && let Some((rev, path_part)) = util::split_tree_path_spec(spec)
         && !rev.is_empty()
     {
         match resolve_tree_entry_follow_symlinks(spec, rev, path_part, storage).await? {
-            SymlinkFollowOutcome::Found(hash) => Ok(hash),
+            SymlinkFollowOutcome::Found(hash, mode) => {
+                Ok(util::ObjectSpecResolution { id: hash, mode })
+            }
             SymlinkFollowOutcome::Missing => {
                 return Ok(batch_missing_line(spec.as_bytes(), out_delim));
             }
@@ -1459,41 +1514,46 @@ async fn build_batch_object(
             }
         }
     } else {
-        resolve_object_safe(spec, storage).await
+        resolve_object_context_safe(spec, storage).await
     };
 
     let mut buf: Vec<u8> = Vec::new();
-    match resolved_hash {
-        Ok(hash) => match (storage.get_object_type(&hash), storage.get(&hash)) {
-            (Ok(obj_type), Ok(data)) => {
-                let header = if format.is_empty() {
-                    format!("{hash} {obj_type} {}", data.len())
-                } else {
-                    format_batch_line(format, &hash, &obj_type.to_string(), data.len())
-                };
-                buf.extend_from_slice(header.as_bytes());
-                buf.push(out_delim);
-                if include_content {
-                    buf.extend_from_slice(&data);
+    match resolved {
+        Ok(util::ObjectSpecResolution { id: hash, mode }) => {
+            match (storage.get_object_type(&hash), storage.get(&hash)) {
+                (Ok(obj_type), Ok(data)) => {
+                    let header = format_batch_line_bytes(
+                        format,
+                        &hash,
+                        &obj_type.to_string(),
+                        data.len(),
+                        mode,
+                        rest,
+                    );
+                    buf.extend_from_slice(&header);
                     buf.push(out_delim);
+                    if include_content {
+                        buf.extend_from_slice(&data);
+                        buf.push(out_delim);
+                    }
+                }
+                (Err(GitError::ObjectNotFound(_)), _) | (_, Err(GitError::ObjectNotFound(_))) => {
+                    buf = batch_missing_line(spec.as_bytes(), out_delim);
+                }
+                (Err(error), _) => {
+                    return Err(CliError::fatal(format!(
+                        "could not resolve object type for '{spec}' in cat-file batch mode: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                (_, Err(error)) => {
+                    return Err(CliError::fatal(format!(
+                        "could not read object '{spec}' ({hash}) in cat-file batch mode: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
                 }
             }
-            (Err(GitError::ObjectNotFound(_)), _) | (_, Err(GitError::ObjectNotFound(_))) => {
-                buf = batch_missing_line(spec.as_bytes(), out_delim);
-            }
-            (Err(error), _) => {
-                return Err(CliError::fatal(format!(
-                    "could not resolve object type for '{spec}' in cat-file batch mode: {error}"
-                ))
-                .with_stable_code(StableErrorCode::RepoCorrupt));
-            }
-            (_, Err(error)) => {
-                return Err(CliError::fatal(format!(
-                    "could not read object '{spec}' ({hash}) in cat-file batch mode: {error}"
-                ))
-                .with_stable_code(StableErrorCode::IoReadFailed));
-            }
-        },
+        }
         Err(error)
             if matches!(
                 error.stable_code(),
@@ -1513,7 +1573,7 @@ async fn build_batch_object(
 /// produced unless `buffer` is set.
 async fn run_batch_all_objects(
     include_content: bool,
-    format: &str,
+    format: &ParsedBatchFormat,
     buffer: bool,
     out_delim: u8,
 ) -> CliResult<()> {
@@ -1525,6 +1585,7 @@ async fn run_batch_all_objects(
         let spec = id.to_string();
         let buf = build_batch_object(
             spec.as_bytes(),
+            b"",
             include_content,
             format,
             out_delim,
@@ -1620,7 +1681,7 @@ fn collect_all_object_ids(storage: &ClientStorage) -> CliResult<Vec<ObjectHash>>
 /// `flush` command (or at end of input), so memory grows with the queued
 /// command lines rather than with the object contents they will print.
 async fn run_batch_command(
-    format: &str,
+    format: &ParsedBatchFormat,
     buffer: bool,
     in_delim: u8,
     out_delim: u8,
@@ -1669,6 +1730,7 @@ async fn run_batch_command(
         }
         let buf = build_batch_object(
             arg,
+            b"",
             include_content,
             format,
             out_delim,
@@ -1700,7 +1762,7 @@ async fn run_batch_command(
 /// draining the queue. Returns `Ok(false)` once stdout has been closed.
 async fn run_queued_batch_commands<W: Write>(
     queued: &mut Vec<(bool, Vec<u8>)>,
-    format: &str,
+    format: &ParsedBatchFormat,
     out_delim: u8,
     follow_symlinks: bool,
     storage: &ClientStorage,
@@ -1709,6 +1771,7 @@ async fn run_queued_batch_commands<W: Write>(
     for (include_content, arg) in queued.drain(..) {
         let buf = build_batch_object(
             &arg,
+            b"",
             include_content,
             format,
             out_delim,
@@ -1723,20 +1786,174 @@ async fn run_queued_batch_commands<W: Write>(
     Ok(true)
 }
 
-/// Expand a `--batch-check`/`--batch` format string into a single output header
-/// (without trailing delimiter; the caller appends `\n` or `\0`).
-///
-/// Supported atoms: `%(objectname)`, `%(objecttype)`, `%(objectsize)`.
-/// Unknown atoms are left as-is.
-fn format_batch_line(format: &str, hash: &ObjectHash, obj_type: &str, size: usize) -> String {
-    let mut result = format.to_string();
-    result = result.replace("%(objectname)", &hash.to_string());
-    result = result.replace("%(objecttype)", obj_type);
-    result = result.replace("%(objectsize)", &size.to_string());
-    result
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchFormatSegment {
+    Literal(String),
+    ObjectName,
+    ObjectType,
+    ObjectSize,
+    ObjectMode,
+    Rest,
 }
 
-async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliResult<ObjectHash> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedBatchFormat {
+    segments: Vec<BatchFormatSegment>,
+    has_rest: bool,
+}
+
+/// Parse a `--batch` / `--batch-check` / `--batch-command` format string once
+/// before reading stdin (ADR-CF-07 / CF-08).
+///
+/// Supported atoms: `%(objectname)`, `%(objecttype)`, `%(objectsize)`,
+/// `%(objectmode)`, `%(rest)`, plus `%%` literal `%` escape.
+/// `%(deltabase)` and `%(objectsize:disk)` are explicitly rejected as
+/// unsupported (`LBR-UNSUPPORTED-001`, exit 128); unknown or unterminated
+/// atoms fail with Git's `bad cat-file format: ...` diagnostic (exit 128).
+fn parse_batch_format(format: &str) -> CliResult<ParsedBatchFormat> {
+    if format.is_empty() {
+        return Ok(ParsedBatchFormat {
+            segments: vec![
+                BatchFormatSegment::ObjectName,
+                BatchFormatSegment::Literal(" ".to_string()),
+                BatchFormatSegment::ObjectType,
+                BatchFormatSegment::Literal(" ".to_string()),
+                BatchFormatSegment::ObjectSize,
+            ],
+            has_rest: false,
+        });
+    }
+
+    let bytes = format.as_bytes();
+    let mut segments = Vec::new();
+    let mut literal = String::new();
+    let mut has_rest = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            match bytes.get(i + 1) {
+                Some(b'%') => {
+                    literal.push('%');
+                    i += 2;
+                    continue;
+                }
+                Some(b'(') => {
+                    let after_open = &format[i + 2..];
+                    let Some(close_rel) = after_open.find(')') else {
+                        return Err(CliError::fatal(format!(
+                            "bad cat-file format: element '{}' does not end in ')'",
+                            &format[i + 1..]
+                        ))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_exit_code(128));
+                    };
+                    let atom = &after_open[..close_rel];
+                    let seg = match atom {
+                        "objectname" => BatchFormatSegment::ObjectName,
+                        "objecttype" => BatchFormatSegment::ObjectType,
+                        "objectsize" => BatchFormatSegment::ObjectSize,
+                        "objectmode" => BatchFormatSegment::ObjectMode,
+                        "rest" => {
+                            has_rest = true;
+                            BatchFormatSegment::Rest
+                        }
+                        "deltabase" | "objectsize:disk" => {
+                            return Err(CliError::failure(format!(
+                                "format atom '%({atom})' is not supported by libra cat-file"
+                            ))
+                            .with_stable_code(StableErrorCode::Unsupported)
+                            .with_exit_code(128)
+                            .with_hint(
+                                "see the cat-file row of COMPATIBILITY.md for the supported option set",
+                            ));
+                        }
+                        other => {
+                            return Err(CliError::fatal(format!(
+                                "bad cat-file format: %({other})"
+                            ))
+                            .with_stable_code(StableErrorCode::CliInvalidArguments)
+                            .with_exit_code(128));
+                        }
+                    };
+                    if !literal.is_empty() {
+                        segments.push(BatchFormatSegment::Literal(std::mem::take(&mut literal)));
+                    }
+                    segments.push(seg);
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+                _ => {
+                    literal.push('%');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = format[i..].chars().next() else {
+            break;
+        };
+        literal.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !literal.is_empty() {
+        segments.push(BatchFormatSegment::Literal(literal));
+    }
+
+    Ok(ParsedBatchFormat { segments, has_rest })
+}
+
+/// Split a raw batch input record into `(object_name, rest)` at the first ASCII
+/// space (`0x20`) or horizontal tab (`0x09`), skipping any immediately
+/// following run of spaces and tabs (ADR-CF-05 / Git `builtin/cat-file.c`).
+/// Other whitespace (such as `\v`) is NOT a separator.
+fn split_batch_rest(line: &[u8]) -> (&[u8], &[u8]) {
+    let Some(pos) = line.iter().position(|&b| b == b' ' || b == b'\t') else {
+        return (line, &b""[..]);
+    };
+    let name = &line[..pos];
+    let mut rest_start = pos;
+    while rest_start < line.len() && (line[rest_start] == b' ' || line[rest_start] == b'\t') {
+        rest_start += 1;
+    }
+    (name, &line[rest_start..])
+}
+
+/// Render a parsed batch format into raw output header bytes (without trailing
+/// delimiter; `rest` bytes are appended verbatim without UTF-8 re-encoding).
+fn format_batch_line_bytes(
+    format: &ParsedBatchFormat,
+    hash: &ObjectHash,
+    obj_type: &str,
+    size: usize,
+    mode: Option<u32>,
+    rest: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + rest.len());
+    for seg in &format.segments {
+        match seg {
+            BatchFormatSegment::Literal(lit) => out.extend_from_slice(lit.as_bytes()),
+            BatchFormatSegment::ObjectName => out.extend_from_slice(hash.to_string().as_bytes()),
+            BatchFormatSegment::ObjectType => out.extend_from_slice(obj_type.as_bytes()),
+            BatchFormatSegment::ObjectSize => {
+                let _ = write!(&mut out, "{size}");
+            }
+            BatchFormatSegment::ObjectMode => {
+                if let Some(m) = mode {
+                    let _ = write!(&mut out, "{m:06o}");
+                }
+            }
+            BatchFormatSegment::Rest => out.extend_from_slice(rest),
+        }
+    }
+    out
+}
+
+async fn resolve_object_context_safe(
+    object_ref: &str,
+    storage: &ClientStorage,
+) -> CliResult<util::ObjectSpecResolution> {
     // A promisor clone resolves a missing object by fetching it on demand; the
     // id is already exact, so this needs no name resolution.
     if let Ok(oid) = crate::internal::object_format::parse_repo_oid(object_ref.trim())
@@ -1744,7 +1961,7 @@ async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliRe
     {
         let _ = crate::command::try_lazy_fetch_object(&oid);
     }
-    util::resolve_object_spec_with_options_typed(
+    util::resolve_object_spec_with_options_context_typed(
         object_ref,
         util::ObjectSpecOptions {
             auto_merge: true,
@@ -1768,6 +1985,12 @@ async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliRe
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         }
     })
+}
+
+async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliResult<ObjectHash> {
+    resolve_object_context_safe(object_ref, storage)
+        .await
+        .map(|resolved| resolved.id)
 }
 
 fn emit_pretty_print_json(
@@ -2906,6 +3129,73 @@ mod tests {
     fn cf07_args_capital_z_wins() {
         let args = CatFileArgs::try_parse_from(["cat-file", "--batch-check", "-z", "-Z"]).unwrap();
         assert_eq!(args.batch_delimiters(), (b'\0', b'\0'));
+    }
+
+    #[test]
+    fn cf08_parse_known_atoms() {
+        let parsed =
+            parse_batch_format("a%(objectname)b%(objecttype)%(objectsize)%(objectmode)%(rest)")
+                .expect("parse known atoms");
+        assert_eq!(
+            parsed.segments,
+            vec![
+                BatchFormatSegment::Literal("a".to_string()),
+                BatchFormatSegment::ObjectName,
+                BatchFormatSegment::Literal("b".to_string()),
+                BatchFormatSegment::ObjectType,
+                BatchFormatSegment::ObjectSize,
+                BatchFormatSegment::ObjectMode,
+                BatchFormatSegment::Rest,
+            ]
+        );
+    }
+
+    #[test]
+    fn cf08_parse_percent_escape_literal() {
+        let parsed = parse_batch_format("%%(rest)%x").expect("parse escaped literal");
+        assert_eq!(
+            parsed.segments,
+            vec![BatchFormatSegment::Literal("%(rest)%x".to_string())]
+        );
+    }
+
+    #[test]
+    fn cf08_parse_escaped_rest_inactive() {
+        let parsed = parse_batch_format("%%(rest)").expect("parse escaped rest");
+        assert!(!parsed.has_rest);
+    }
+
+    #[test]
+    fn cf08_parse_unknown_atom() {
+        let err = parse_batch_format("%(foo)").expect_err("unknown atom must fail");
+        assert_eq!(err.message(), "bad cat-file format: %(foo)");
+    }
+
+    #[test]
+    fn cf08_parse_unterminated() {
+        let err = parse_batch_format("%(objectname").expect_err("unterminated atom must fail");
+        assert_eq!(
+            err.message(),
+            "bad cat-file format: element '(objectname' does not end in ')'"
+        );
+    }
+
+    #[test]
+    fn cf08_split_space_tab() {
+        assert_eq!(split_batch_rest(b"HEAD \t x"), (&b"HEAD"[..], &b"x"[..]));
+    }
+
+    #[test]
+    fn cf08_split_vertical_tab_not_separator() {
+        assert_eq!(
+            split_batch_rest(b"HEAD\x0bx"),
+            (&b"HEAD\x0bx"[..], &b""[..])
+        );
+    }
+
+    #[test]
+    fn cf08_split_leading_space() {
+        assert_eq!(split_batch_rest(b"  HEAD"), (&b""[..], &b"HEAD"[..]));
     }
 
     #[test]

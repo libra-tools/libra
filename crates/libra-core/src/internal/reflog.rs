@@ -110,6 +110,7 @@ impl Display for ReflogContext {
             ReflogAction::Clone { from } => write!(f, "from {from}"),
             ReflogAction::Branch { message } => write!(f, "{message}"),
             ReflogAction::UpdateRef { message } => write!(f, "{message}"),
+            ReflogAction::Tag { message } => write!(f, "{message}"),
         }
     }
 }
@@ -157,6 +158,10 @@ pub enum ReflogAction {
     UpdateRef {
         message: String,
     },
+    /// A tag creation or forced tag update (`tag: tagging <abbrev> (...)`).
+    Tag {
+        message: String,
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -176,6 +181,7 @@ pub enum ReflogActionKind {
     Clone,
     Branch,
     UpdateRef,
+    Tag,
 }
 
 impl Display for ReflogActionKind {
@@ -194,6 +200,7 @@ impl Display for ReflogActionKind {
             Self::Clone => write!(f, "clone"),
             Self::Branch => write!(f, "branch"),
             Self::UpdateRef => write!(f, "update-ref"),
+            Self::Tag => write!(f, "tag"),
         }
     }
 }
@@ -214,6 +221,7 @@ impl ReflogAction {
             Self::Fetch => ReflogActionKind::Fetch,
             Self::Push => ReflogActionKind::Push,
             Self::UpdateRef { .. } => ReflogActionKind::UpdateRef,
+            Self::Tag { .. } => ReflogActionKind::Tag,
         }
     }
 }
@@ -1147,22 +1155,26 @@ where
 
 /// Expire a single ref's reflog inside the caller's connection/transaction.
 ///
-/// `load_parents` resolves a commit OID to its parent OIDs (for reachability)
-/// and `is_commit` reports whether an OID loads as a commit (for `--stale-fix`);
-/// both are injected so this layer stays free of the object store and is
-/// unit-testable with synthetic graphs. Honors `dry_run` (computes the plan but
-/// performs no writes).
-pub async fn expire_reflog_with_conn<C, LP, LC>(
+/// `load_parents` resolves a commit OID to its parent OIDs (for reachability),
+/// `is_commit` reports whether an OID resolves to a commit (for `--stale-fix`),
+/// and `resolve_commit_oid` peels tag OIDs to their underlying commit OID (for
+/// reachability start points and membership checks, leaving stored OIDs
+/// unchanged); all three are injected so this layer stays free of the object
+/// store and is unit-testable with synthetic graphs. Honors `dry_run` (computes
+/// the plan but performs no writes).
+pub async fn expire_reflog_with_conn<C, LP, LC, RC>(
     conn: &C,
     ref_name: &str,
     options: &ExpireOptions,
     mut load_parents: LP,
     is_commit: LC,
+    resolve_commit_oid: RC,
 ) -> Result<ExpireResult, ReflogError>
 where
     C: ConnectionTrait,
     LP: FnMut(&str) -> Option<Vec<String>>,
     LC: Fn(&str) -> bool,
+    RC: Fn(&str) -> Option<String>,
 {
     // Entries are returned newest-first (timestamp DESC).
     let entries = Reflog::find_all(conn, ref_name).await?;
@@ -1172,11 +1184,13 @@ where
         return Ok(result);
     }
 
-    // Reachability is computed from the ref's current tip (newest new_oid).
+    // Reachability is computed from the ref's current tip (newest new_oid),
+    // peeling annotated/nested tag OIDs to their commit target first (ADR-TG-10).
     let reachable = if matches!(options.expire_unreachable, ExpireCutoff::Never) {
         HashSet::new()
     } else {
-        let tip = entries[0].new_oid.clone();
+        let tip =
+            resolve_commit_oid(&entries[0].new_oid).unwrap_or_else(|| entries[0].new_oid.clone());
         collect_reachable(&[tip], &mut load_parents)
     };
 
@@ -1188,7 +1202,8 @@ where
         } else if is_expired(options.expire, entry.timestamp) {
             Some(PruneReason::Expired)
         } else if is_expired(options.expire_unreachable, entry.timestamp)
-            && !reachable.contains(&entry.new_oid)
+            && !resolve_commit_oid(&entry.new_oid)
+                .is_some_and(|commit_oid| reachable.contains(&commit_oid))
         {
             Some(PruneReason::Unreachable)
         } else {
@@ -1272,17 +1287,19 @@ where
 /// Transaction-opening wrapper around [`expire_reflog_with_conn`]: the whole
 /// per-ref prune/rewrite/updateref runs in one transaction and rolls back on
 /// any failure.
-pub async fn expire_reflog<C, LP, LC>(
+pub async fn expire_reflog<C, LP, LC, RC>(
     db: &C,
     ref_name: &str,
     options: &ExpireOptions,
     load_parents: LP,
     is_commit: LC,
+    resolve_commit_oid: RC,
 ) -> Result<ExpireResult, ReflogError>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
     LP: FnMut(&str) -> Option<Vec<String>> + Send + 'static,
     LC: Fn(&str) -> bool + Send + 'static,
+    RC: Fn(&str) -> Option<String> + Send + 'static,
 {
     let ref_name = ref_name.to_string();
     let options = options.clone();
@@ -1290,9 +1307,16 @@ where
     // write lock up front (`db::begin_write_transaction`).
     let result = crate::internal::db::write_transaction(db, move |txn| {
         Box::pin(async move {
-            expire_reflog_with_conn(txn, &ref_name, &options, load_parents, is_commit)
-                .await
-                .map_err(|e| DbErr::Custom(e.to_string()))
+            expire_reflog_with_conn(
+                txn,
+                &ref_name,
+                &options,
+                load_parents,
+                is_commit,
+                resolve_commit_oid,
+            )
+            .await
+            .map_err(|e| DbErr::Custom(e.to_string()))
         })
     })
     .await?;

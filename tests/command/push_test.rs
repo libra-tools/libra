@@ -16,7 +16,8 @@ use tempfile::TempDir;
 use tokio::{process::Command as TokioCommand, time::timeout};
 
 use super::{
-    assert_cli_success, create_committed_repo_via_cli, parse_cli_error_stderr, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, create_committed_sqlite_repo_via_cli,
+    init_repo_via_cli, init_sqlite_repo_via_cli, parse_cli_error_stderr, run_libra_command,
 };
 
 fn libra_command(cwd: &std::path::Path) -> Command {
@@ -8126,5 +8127,486 @@ fn push_issue1048_push_denied_json() {
     assert_eq!(
         err_obj["error_code"], "LBR-CLI-002",
         "expected LBR-CLI-002 in push --json envelope, got: {err_obj}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1048 I1048-16 / I1048-18 / I1048-19: receive-pack capability
+// negotiation, independent batch ref updates, and read-only EOF after
+// advertisement
+// ---------------------------------------------------------------------------
+
+fn i1048_run_receive_pack(
+    cwd: &std::path::Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> std::process::Output {
+    use std::io::Write;
+    let home = cwd.join(".libra-i1048-rp-home");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global-config.db"))
+        .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system-config.db"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn libra receive-pack");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(stdin_bytes)
+            .expect("write receive-pack stdin");
+    }
+    child.wait_with_output().expect("wait for receive-pack")
+}
+
+fn i1048_decode_pkt_sections(raw: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    let mut buf = bytes::Bytes::copy_from_slice(raw);
+    let mut sections = Vec::new();
+    let mut current = Vec::new();
+    while !buf.is_empty() {
+        let (len, payload) =
+            libra::git_protocol::read_pkt_line(&mut buf).expect("valid pkt-line framing");
+        if len == 0 {
+            sections.push(std::mem::take(&mut current));
+        } else {
+            current.push(payload.to_vec());
+        }
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+    sections
+}
+
+fn i1048_build_receive_pack_request(
+    commands: &[(&str, &str, &str)],
+    caps: &str,
+    pack: &[u8],
+) -> Vec<u8> {
+    let mut req = bytes::BytesMut::new();
+    for (idx, (old, new, refname)) in commands.iter().enumerate() {
+        if idx == 0 {
+            libra::git_protocol::add_pkt_line_string(
+                &mut req,
+                format!("{old} {new} {refname}\0{caps}\n"),
+            );
+        } else {
+            libra::git_protocol::add_pkt_line_string(&mut req, format!("{old} {new} {refname}\n"));
+        }
+    }
+    req.extend_from_slice(b"0000");
+    req.extend_from_slice(pack);
+    req.to_vec()
+}
+
+fn i1048_build_pack_for_commits(source_repo: &std::path::Path, oids: &[&str]) -> Vec<u8> {
+    let rev_list = run_libra_command(&["rev-list", "--objects", oids[0]], source_repo);
+    assert_cli_success(&rev_list, "rev-list --objects");
+    let mut object_input = String::from_utf8_lossy(&rev_list.stdout).into_owned();
+    for oid in oids {
+        if !object_input.contains(oid) {
+            object_input.push_str(oid);
+            object_input.push('\n');
+        }
+    }
+    let packed = i1048_run_receive_pack(
+        source_repo,
+        &["pack-objects", "--stdout"],
+        object_input.as_bytes(),
+    );
+    assert_cli_success(&packed, "pack-objects --stdout");
+    packed.stdout
+}
+
+fn i1048_make_second_commit(repo: &std::path::Path, filename: &str, content: &str) -> String {
+    std::fs::write(repo.join(filename), content).expect("write commit payload");
+    assert_cli_success(&run_libra_command(&["add", filename], repo), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", filename], repo),
+        "commit file",
+    );
+    String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo).stdout)
+        .trim()
+        .to_string()
+}
+
+fn i1048_extract_advertised_caps(adv_section: &[Vec<u8>]) -> Vec<String> {
+    let first = adv_section
+        .first()
+        .expect("advertisement must contain at least one pkt-line");
+    let nul = first
+        .iter()
+        .position(|&b| b == 0)
+        .expect("first advertisement pkt-line must carry NUL-delimited capabilities");
+    let cap_str =
+        std::str::from_utf8(&first[nul + 1..]).expect("advertised capabilities must be UTF-8");
+    cap_str
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[test]
+fn receive_pack_advertisement_omits_atomic() {
+    // 1. Empty repository (exercises default storage backend: SQLite or Redb).
+    let empty_target = tempfile::tempdir().expect("create empty target");
+    init_repo_via_cli(empty_target.path());
+    let out_empty = i1048_run_receive_pack(
+        empty_target.path(),
+        &["receive-pack", empty_target.path().to_str().unwrap()],
+        b"",
+    );
+    assert_cli_success(&out_empty, "receive-pack advertisement on empty repo");
+    let sections_empty = i1048_decode_pkt_sections(&out_empty.stdout);
+    assert!(
+        !sections_empty.is_empty(),
+        "expected advertisement pkt-line section"
+    );
+    let caps_empty = i1048_extract_advertised_caps(&sections_empty[0]);
+    assert!(
+        caps_empty.iter().any(|c| c == "report-status"),
+        "expected report-status in capabilities: {caps_empty:?}"
+    );
+    assert!(
+        !caps_empty.iter().any(|c| c == "atomic"),
+        "receive-pack must NOT advertise 'atomic': {caps_empty:?}"
+    );
+
+    // 2. Populated repository (default namespace).
+    let populated = create_committed_repo_via_cli();
+    let out_pop = i1048_run_receive_pack(
+        populated.path(),
+        &["receive-pack", populated.path().to_str().unwrap()],
+        b"",
+    );
+    assert_cli_success(&out_pop, "receive-pack advertisement on populated repo");
+    let sections_pop = i1048_decode_pkt_sections(&out_pop.stdout);
+    let caps_pop = i1048_extract_advertised_caps(&sections_pop[0]);
+    assert!(
+        !caps_pop.iter().any(|c| c == "atomic"),
+        "populated receive-pack must NOT advertise 'atomic': {caps_pop:?}"
+    );
+
+    // 3. Namespaced SQLite repository.
+    let ns_target = create_committed_sqlite_repo_via_cli();
+    let out_ns = i1048_run_receive_pack(
+        ns_target.path(),
+        &[
+            "--namespace=team/app",
+            "receive-pack",
+            ns_target.path().to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_cli_success(&out_ns, "receive-pack advertisement with --namespace");
+    let sections_ns = i1048_decode_pkt_sections(&out_ns.stdout);
+    let caps_ns = i1048_extract_advertised_caps(&sections_ns[0]);
+    assert!(
+        !caps_ns.iter().any(|c| c == "atomic"),
+        "namespaced receive-pack must NOT advertise 'atomic': {caps_ns:?}"
+    );
+}
+
+#[test]
+fn receive_pack_rejects_unadvertised_capability() {
+    let src = create_committed_repo_via_cli();
+    let oid1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], src.path()).stdout)
+            .trim()
+            .to_string();
+    let oid2 = i1048_make_second_commit(src.path(), "cap-test.txt", "capability payload\n");
+    let pack1 = i1048_build_pack_for_commits(src.path(), &[&oid1]);
+    let pack2 = i1048_build_pack_for_commits(src.path(), &[&oid2, &oid1]);
+    let zero = "0".repeat(40);
+
+    // Target repo seeded with refs/heads/topic = oid1.
+    let target = tempfile::tempdir().expect("create target");
+    init_repo_via_cli(target.path());
+    let seed_req = i1048_build_receive_pack_request(
+        &[(&zero, &oid1, "refs/heads/topic")],
+        "report-status",
+        &pack1,
+    );
+    let seed_out = i1048_run_receive_pack(
+        target.path(),
+        &["receive-pack", target.path().to_str().unwrap()],
+        &seed_req,
+    );
+    assert_cli_success(&seed_out, "seed target ref");
+    let refs_before = run_libra_command(&["show-ref"], target.path());
+    assert_cli_success(&refs_before, "show-ref before unadvertised cap");
+
+    // Client requests unadvertised `atomic` alongside `report-status`.
+    for unadvertised in ["report-status atomic", "report-status push-options"] {
+        let req = i1048_build_receive_pack_request(
+            &[
+                (&oid1, &oid2, "refs/heads/topic"),
+                (&zero, &oid2, "refs/heads/created"),
+            ],
+            unadvertised,
+            &pack2,
+        );
+        let out = i1048_run_receive_pack(
+            target.path(),
+            &["receive-pack", target.path().to_str().unwrap()],
+            &req,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for unadvertised capabilities '{unadvertised}', stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unadvertised capability"),
+            "expected unadvertised capability error for '{unadvertised}', got stderr: {stderr}"
+        );
+
+        let refs_after = run_libra_command(&["show-ref"], target.path());
+        assert_cli_success(&refs_after, "show-ref after rejected cap");
+        assert_eq!(
+            refs_after.stdout, refs_before.stdout,
+            "rejecting unadvertised capability '{unadvertised}' must leave every ref unchanged"
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_pack_independent_ref_updates() {
+    // 1. Default namespace on active backend (SQLite or Redb):
+    //    first ref has stale old OID, second & third refs have valid old OIDs.
+    let src = create_committed_repo_via_cli();
+    let oid1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], src.path()).stdout)
+            .trim()
+            .to_string();
+    let oid2 = i1048_make_second_commit(src.path(), "indep.txt", "independent batch payload\n");
+    let pack1 = i1048_build_pack_for_commits(src.path(), &[&oid1]);
+    let pack2 = i1048_build_pack_for_commits(src.path(), &[&oid2, &oid1]);
+    let zero = "0".repeat(40);
+    let bogus_old = "a".repeat(40);
+
+    let target = tempfile::tempdir().expect("create target");
+    init_repo_via_cli(target.path());
+    let seed_req = i1048_build_receive_pack_request(
+        &[
+            (&zero, &oid1, "refs/heads/stale"),
+            (&zero, &oid1, "refs/heads/fresh"),
+        ],
+        "report-status",
+        &pack1,
+    );
+    let seed_out = i1048_run_receive_pack(
+        target.path(),
+        &["receive-pack", target.path().to_str().unwrap()],
+        &seed_req,
+    );
+    assert_cli_success(&seed_out, "seed stale and fresh refs");
+
+    let batch_req = i1048_build_receive_pack_request(
+        &[
+            (&bogus_old, &oid2, "refs/heads/stale"),
+            (&oid1, &oid2, "refs/heads/fresh"),
+            (&zero, &oid2, "refs/heads/created"),
+        ],
+        "report-status",
+        &pack2,
+    );
+    let batch_out = i1048_run_receive_pack(
+        target.path(),
+        &["receive-pack", target.path().to_str().unwrap()],
+        &batch_req,
+    );
+    assert_cli_success(&batch_out, "receive-pack mixed batch");
+
+    let sections = i1048_decode_pkt_sections(&batch_out.stdout);
+    assert!(
+        sections.len() >= 2,
+        "expected advertisement and report-status sections, got {}",
+        sections.len()
+    );
+    let status_lines: Vec<String> = sections[1]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).trim_end().to_string())
+        .collect();
+    assert_eq!(status_lines[0], "unpack ok");
+    assert!(
+        status_lines
+            .iter()
+            .any(|l| l.starts_with("ng refs/heads/stale ")),
+        "expected ng for stale ref: {status_lines:?}"
+    );
+    assert!(
+        status_lines.iter().any(|l| l == "ok refs/heads/fresh"),
+        "expected ok for fresh ref: {status_lines:?}"
+    );
+    assert!(
+        status_lines.iter().any(|l| l == "ok refs/heads/created"),
+        "expected ok for created ref: {status_lines:?}"
+    );
+
+    let show_ref = run_libra_command(&["show-ref"], target.path());
+    assert_cli_success(&show_ref, "show-ref after mixed batch");
+    let show_text = String::from_utf8_lossy(&show_ref.stdout);
+    assert!(
+        show_text.contains(&format!("{oid1} refs/heads/stale")),
+        "stale ref must keep old OID {oid1}, got:\n{show_text}"
+    );
+    assert!(
+        show_text.contains(&format!("{oid2} refs/heads/fresh")),
+        "fresh ref must advance to {oid2}, got:\n{show_text}"
+    );
+    assert!(
+        show_text.contains(&format!("{oid2} refs/heads/created")),
+        "created ref must be written at {oid2}, got:\n{show_text}"
+    );
+
+    // 2. Namespaced SQLite repository (reverse order: valid ref first, stale ref second).
+    let ns_target = tempfile::tempdir().expect("create namespaced sqlite target");
+    init_sqlite_repo_via_cli(ns_target.path());
+    let ns_seed = i1048_build_receive_pack_request(
+        &[
+            (&zero, &oid1, "refs/heads/fresh"),
+            (&zero, &oid1, "refs/heads/stale"),
+        ],
+        "report-status",
+        &pack1,
+    );
+    let ns_seed_out = i1048_run_receive_pack(
+        ns_target.path(),
+        &[
+            "--namespace=batch",
+            "receive-pack",
+            ns_target.path().to_str().unwrap(),
+        ],
+        &ns_seed,
+    );
+    assert_cli_success(&ns_seed_out, "seed namespaced refs");
+
+    let ns_batch = i1048_build_receive_pack_request(
+        &[
+            (&oid1, &oid2, "refs/heads/fresh"),
+            (&bogus_old, &oid2, "refs/heads/stale"),
+        ],
+        "report-status",
+        &pack2,
+    );
+    let ns_batch_out = i1048_run_receive_pack(
+        ns_target.path(),
+        &[
+            "--namespace=batch",
+            "receive-pack",
+            ns_target.path().to_str().unwrap(),
+        ],
+        &ns_batch,
+    );
+    assert_cli_success(&ns_batch_out, "namespaced receive-pack mixed batch");
+
+    let conn = libra::internal::db::get_db_conn_instance_for_path(
+        &ns_target.path().join(".libra/libra.db"),
+    )
+    .await
+    .expect("open namespaced sqlite db");
+    let ns = libra::internal::protocol::namespace::parse_namespace("batch")
+        .expect("parse namespace")
+        .expect("non-empty namespace");
+    let fresh_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
+        &conn,
+        &ns,
+        "refs/heads/fresh",
+    )
+    .await
+    .expect("read namespaced fresh ref");
+    let stale_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
+        &conn,
+        &ns,
+        "refs/heads/stale",
+    )
+    .await
+    .expect("read namespaced stale ref");
+    assert_eq!(fresh_val.as_deref(), Some(oid2.as_str()));
+    assert_eq!(stale_val.as_deref(), Some(oid1.as_str()));
+}
+
+#[tokio::test]
+async fn receive_pack_advertisement_eof_is_read_only() {
+    // 1. Populated default-namespace repo (active backend: SQLite or Redb).
+    let repo = create_committed_repo_via_cli();
+    let refs_before = run_libra_command(&["show-ref"], repo.path());
+    assert_cli_success(&refs_before, "show-ref before EOF");
+
+    let out = i1048_run_receive_pack(
+        repo.path(),
+        &["receive-pack", repo.path().to_str().unwrap()],
+        b"",
+    );
+    assert_cli_success(&out, "receive-pack immediate EOF after advertisement");
+    let sections = i1048_decode_pkt_sections(&out.stdout);
+    assert_eq!(
+        sections.len(),
+        1,
+        "EOF after advertisement must emit only the advertisement section"
+    );
+
+    let refs_after = run_libra_command(&["show-ref"], repo.path());
+    assert_cli_success(&refs_after, "show-ref after EOF");
+    assert_eq!(
+        refs_after.stdout, refs_before.stdout,
+        "EOF after advertisement must write zero refs"
+    );
+
+    // 2. Empty repo: EOF after advertisement creates zero refs.
+    let empty = tempfile::tempdir().expect("create empty repo");
+    init_repo_via_cli(empty.path());
+    let out_empty = i1048_run_receive_pack(
+        empty.path(),
+        &["receive-pack", empty.path().to_str().unwrap()],
+        b"",
+    );
+    assert_cli_success(&out_empty, "receive-pack EOF on empty repo");
+    let show_empty = run_libra_command(&["show-ref"], empty.path());
+    assert!(
+        show_empty.stdout.is_empty(),
+        "empty repo must remain with zero refs after EOF, got: {}",
+        String::from_utf8_lossy(&show_empty.stdout)
+    );
+
+    // 3. Namespaced SQLite repo: EOF after advertisement writes zero namespace refs.
+    let ns_repo = tempfile::tempdir().expect("create ns sqlite repo");
+    init_sqlite_repo_via_cli(ns_repo.path());
+    let out_ns = i1048_run_receive_pack(
+        ns_repo.path(),
+        &[
+            "--namespace=ro",
+            "receive-pack",
+            ns_repo.path().to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_cli_success(&out_ns, "namespaced receive-pack EOF");
+    let conn =
+        libra::internal::db::get_db_conn_instance_for_path(&ns_repo.path().join(".libra/libra.db"))
+            .await
+            .expect("open ns sqlite db");
+    let ns = libra::internal::protocol::namespace::parse_namespace("ro")
+        .expect("parse namespace")
+        .expect("non-empty namespace");
+    let ns_refs =
+        libra::internal::protocol::namespace::list_namespace_refs_for_with_conn(&conn, &ns)
+            .await
+            .expect("list namespace refs");
+    assert!(
+        ns_refs.is_empty(),
+        "namespaced EOF after advertisement must write zero refs: {ns_refs:?}"
     );
 }

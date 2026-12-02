@@ -928,6 +928,9 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
 
     let previous_branch = current_branch_result().await?;
     let previous_commit = current_commit_string().await?;
+    // Pass the tree-ish source through to `restore`, which resolves branches,
+    // commits, lightweight tags, and annotated tags (peeled to their target
+    // commit/tree) for both overlay and `--no-overlay` path checkouts (CSR-05).
     let source = args.branch;
     let overlay = !args.no_overlay;
     let restore_args = RestoreArgs {

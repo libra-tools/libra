@@ -941,6 +941,8 @@ async fn test_force_tag() {
         trailer: Vec::new(),
         format: None,
         omit_empty: false,
+        create_reflog: false,
+        no_create_reflog: false,
     })
     .await;
     let after = read_tag_oid("v1.0").await;
@@ -1079,6 +1081,8 @@ async fn test_delete_tag() {
         trailer: Vec::new(),
         format: None,
         omit_empty: false,
+        create_reflog: false,
+        no_create_reflog: false,
     })
     .await;
     assert_tag_absent("to-delete").await;
@@ -1163,6 +1167,8 @@ async fn test_annotation_lines_tag() {
         trailer: Vec::new(),
         format: None,
         omit_empty: false,
+        create_reflog: false,
+        no_create_reflog: false,
     })
     .await;
 
@@ -1234,6 +1240,8 @@ async fn test_annotation_lines_tag() {
         trailer: Vec::new(),
         format: None,
         omit_empty: false,
+        create_reflog: false,
+        no_create_reflog: false,
     })
     .await;
 
@@ -7808,4 +7816,1951 @@ fn tg14_json_shape() {
     assert_cli_success(&out, "tg14_json_shape");
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse tag --json");
     assert_eq!(parsed["data"]["action"], "create");
+}
+
+// ============================================================================
+// TG-15: tag reflog (`--create-reflog`/`--no-create-reflog`,
+// `core.logAllRefUpdates=always`, reader peeling & expire reachability)
+// ============================================================================
+
+const TG15_REFLOG_FAILPOINT_ENV: &[(&str, &str)] = &[
+    ("LIBRA_TEST", "1"),
+    ("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE", "1"),
+];
+
+fn tg15_f1_bad_config() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.logAllRefUpdates", "bogus"], repo.path()),
+        "set core.logAllRefUpdates=bogus",
+    );
+    repo
+}
+
+/// Extract a commit's UTC `YYYY-MM-DD` committer date from `libra cat-file -p <rev>`.
+fn tg15_commit_utc_date(repo: &Path, rev: &str) -> String {
+    let raw = libra_stdout(&["cat-file", "-p", rev], repo);
+    let committer_line = raw
+        .lines()
+        .find(|line| line.starts_with("committer "))
+        .unwrap_or_else(|| panic!("commit '{rev}' missing committer line:\n{raw}"));
+    let mut parts = committer_line.split_whitespace().rev();
+    let _tz = parts.next().expect("committer tz");
+    let ts_str = parts.next().expect("committer timestamp");
+    let ts: i64 = ts_str
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid timestamp '{ts_str}' in '{committer_line}': {e}"));
+    chrono::DateTime::from_timestamp(ts, 0)
+        .expect("timestamp in chrono range")
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn tg15_reflog_json(repo: &Path, ref_name: &str) -> Value {
+    let out = tag533_run(repo, &["--json", "reflog", "show", ref_name], &[]);
+    assert_cli_success(&out, &format!("reflog show {ref_name}"));
+    serde_json::from_slice(&out.stdout).expect("parse reflog show --json")
+}
+
+fn tg15_reflog_tuples(repo: &Path, ref_name: &str) -> Vec<(String, String, String)> {
+    let parsed = tg15_reflog_json(repo, ref_name);
+    parsed["data"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or("").to_string(),
+                e["new_oid"].as_str().unwrap_or("").to_string(),
+                e["summary"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn tg15_reflog_tuples_with_ts(repo: &Path, ref_name: &str) -> Vec<(String, String, String, i64)> {
+    let parsed = tg15_reflog_json(repo, ref_name);
+    parsed["data"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or("").to_string(),
+                e["new_oid"].as_str().unwrap_or("").to_string(),
+                e["summary"].as_str().unwrap_or("").to_string(),
+                e["timestamp"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__msg() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "fatal: bad boolean config value 'bogus' for 'core.logallrefupdates'",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__code() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().nth(1).unwrap_or(""),
+        "Error-Code: LBR-CLI-002",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__exit() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__stdout() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__state() {
+    let repo = tg15_f1_bad_config();
+    let before = tag533_state(repo.path(), &["r8"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    let after = tag533_state(repo.path(), &["r8"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.editmsg, after.editmsg);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__state_sentinel() {
+    let repo = tg15_f1_bad_config();
+    fs::write(repo.path().join(".libra/TAG_EDITMSG"), "sentinel\n")
+        .expect("write TAG_EDITMSG sentinel");
+    let before = tag533_state(repo.path(), &["r8"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(repo.path(), &["tag", "r8"], &[]);
+    let after = tag533_state(repo.path(), &["r8"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.editmsg, after.editmsg);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__json() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["--json", "tag", "r8"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let actual: Value = serde_json::from_str(&stderr).expect("parse --json stderr");
+    let expected = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-002",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "fatal",
+        "message": "bad boolean config value 'bogus' for 'core.logallrefupdates'",
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__machine_lines() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["--machine", "tag", "r8"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 line, got: {stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_bad_config__machine_json() {
+    let repo = tg15_f1_bad_config();
+    let out = tag533_run(repo.path(), &["--machine", "tag", "r8"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let actual: Value = serde_json::from_str(stderr.trim()).expect("parse --machine stderr");
+    let expected = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-002",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "fatal",
+        "message": "bad boolean config value 'bogus' for 'core.logallrefupdates'",
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_exists_no_reflog__code() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "--create-reflog", "v1.0"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-CONFLICT-002")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_exists_no_reflog__exit() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "--create-reflog", "v1.0"], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_exists_no_reflog__stdout() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "--create-reflog", "v1.0"], &[]);
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_exists_no_reflog__state() {
+    let repo = tag533_f1();
+    let before = tag533_state(repo.path(), &["v1.0"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(repo.path(), &["tag", "--create-reflog", "v1.0"], &[]);
+    let after = tag533_state(repo.path(), &["v1.0"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.editmsg, after.editmsg);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+// Failpoint group 1: create (`tag --create-reflog r9`)
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--create-reflog", "r9"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint__code() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--create-reflog", "r9"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-002")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint__exit() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--create-reflog", "r9"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint__no_ref() {
+    let repo = tag533_f1();
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "--create-reflog", "r9"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let refs = libra_stdout(&["show-ref", "--tags"], repo.path());
+    assert!(!refs.contains("refs/tags/r9"), "refs={refs}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint__no_reflog() {
+    let repo = tag533_f1();
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "--create-reflog", "r9"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let exists = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r9"], &[]);
+    assert!(!exists.status.success(), "r9 reflog must not exist");
+}
+
+// Failpoint group 2: force-update (`tag -f r1 HEAD~1`)
+fn tg15_setup_r1_with_reflog() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "--create-reflog", "r1"], &[]),
+        "create r1 with reflog",
+    );
+    repo
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_force__msg() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "r1", "HEAD~1"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_force__code() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "r1", "HEAD~1"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-002")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_force__exit() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "r1", "HEAD~1"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_force__ref_unchanged() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = libra_stdout(&["rev-parse", "r1"], repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-f", "r1", "HEAD~1"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let after = libra_stdout(&["rev-parse", "r1"], repo.path());
+    assert_eq!(after, before);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_force__reflog_unchanged() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = tg15_reflog_tuples(repo.path(), "refs/tags/r1");
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-f", "r1", "HEAD~1"],
+        TG15_REFLOG_FAILPOINT_ENV,
+    );
+    let after = tg15_reflog_tuples(repo.path(), "refs/tags/r1");
+    assert_eq!(after, before);
+}
+
+// Failpoint group 3: delete (`tag -d r1`)
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_delete__msg() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(repo.path(), &["tag", "-d", "r1"], TG15_REFLOG_FAILPOINT_ENV);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_delete__code() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(repo.path(), &["tag", "-d", "r1"], TG15_REFLOG_FAILPOINT_ENV);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-002")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_delete__exit() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(repo.path(), &["tag", "-d", "r1"], TG15_REFLOG_FAILPOINT_ENV);
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_delete__ref_unchanged() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = libra_stdout(&["rev-parse", "r1"], repo.path());
+    let _ = tag533_run(repo.path(), &["tag", "-d", "r1"], TG15_REFLOG_FAILPOINT_ENV);
+    let after = libra_stdout(&["rev-parse", "r1"], repo.path());
+    assert_eq!(after, before);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg15_failpoint_delete__reflog_unchanged() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = tg15_reflog_tuples(repo.path(), "refs/tags/r1");
+    let _ = tag533_run(repo.path(), &["tag", "-d", "r1"], TG15_REFLOG_FAILPOINT_ENV);
+    let after = tg15_reflog_tuples(repo.path(), "refs/tags/r1");
+    assert_eq!(after, before);
+}
+
+// 35 TG-15 success gates
+#[test]
+fn tg15_create_reflog_exists() {
+    let repo = tg15_setup_r1_with_reflog();
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r1"], &[]);
+    assert_cli_success(&out, "reflog exists refs/tags/r1");
+}
+
+#[test]
+fn tg15_lightweight_summary() {
+    let repo = tg15_setup_r1_with_reflog();
+    let c4 = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let date = tg15_commit_utc_date(repo.path(), "HEAD");
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r1");
+    assert_eq!(
+        json["data"]["entries"][0]["summary"].as_str(),
+        Some(format!("tag: tagging {} (c4, {date})", &c4[..7]).as_str())
+    );
+}
+
+#[test]
+fn tg15_annotated_summary() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "ann", "--create-reflog", "r2"],
+            &[],
+        ),
+        "tag -m ann --create-reflog r2",
+    );
+    let c4 = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let date = tg15_commit_utc_date(repo.path(), "HEAD");
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r2");
+    assert_eq!(
+        json["data"]["entries"][0]["summary"].as_str(),
+        Some(format!("tag: tagging {} (c4, {date})", &c4[..7]).as_str())
+    );
+}
+
+#[test]
+fn tg15_annotated_new_oid() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "ann", "--create-reflog", "r2"],
+            &[],
+        ),
+        "tag -m ann --create-reflog r2",
+    );
+    let r2 = libra_stdout(&["rev-parse", "r2"], repo.path())
+        .trim()
+        .to_string();
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r2");
+    assert_eq!(
+        json["data"]["entries"][0]["new_oid"].as_str(),
+        Some(r2.as_str())
+    );
+}
+
+#[test]
+fn tg15_config_always() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "always"],
+            &[],
+        ),
+        "config always",
+    );
+    assert_cli_success(&tag533_run(repo.path(), &["tag", "r3"], &[]), "tag r3");
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r3"], &[]);
+    assert_cli_success(&out, "reflog exists r3");
+}
+
+#[test]
+fn tg15_default_no_reflog() {
+    let repo = tag533_f1();
+    assert_cli_success(&tag533_run(repo.path(), &["tag", "r4"], &[]), "tag r4");
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r4"], &[]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn tg15_no_create_cancels() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "--create-reflog", "--no-create-reflog", "r5"],
+            &[],
+        ),
+        "tag --create-reflog --no-create-reflog r5",
+    );
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r5"], &[]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn tg15_config_beats_no_create() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "always"],
+            &[],
+        ),
+        "config always",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "--no-create-reflog", "r6"], &[]),
+        "tag --no-create-reflog r6",
+    );
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r6"], &[]);
+    assert_cli_success(&out, "reflog exists r6");
+}
+
+#[test]
+fn tg15_config_true_no_reflog() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "true"],
+            &[],
+        ),
+        "config true",
+    );
+    assert_cli_success(&tag533_run(repo.path(), &["tag", "r7"], &[]), "tag r7");
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r7"], &[]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn tg15_force_appends() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-f", "--create-reflog", "r1", "HEAD~1"],
+            &[],
+        ),
+        "force update r1",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r1");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_force_summary() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-f", "--create-reflog", "r1", "HEAD~1"],
+            &[],
+        ),
+        "force update r1",
+    );
+    let c3 = libra_stdout(&["rev-parse", "HEAD~1"], repo.path())
+        .trim()
+        .to_string();
+    let date = tg15_commit_utc_date(repo.path(), "HEAD~1");
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r1");
+    assert_eq!(
+        json["data"]["entries"][0]["summary"].as_str(),
+        Some(format!("tag: tagging {} (c3, {date})", &c3[..7]).as_str())
+    );
+}
+
+#[test]
+fn tg15_delete_removes() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-d", "r1"], &[]),
+        "tag -d r1",
+    );
+    let out = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r1"], &[]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn tg15_reader_human() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "ann", "--create-reflog", "r2"],
+            &[],
+        ),
+        "tag r2",
+    );
+    let c4 = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let date = tg15_commit_utc_date(repo.path(), "HEAD");
+    let out = tag533_run(repo.path(), &["reflog", "show", "refs/tags/r2"], &[]);
+    assert_cli_success(&out, "reflog show refs/tags/r2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    let suffix = format!(": tag: tagging {} (c4, {date})", &c4[..7]);
+    assert!(
+        first.ends_with(&suffix),
+        "first={first:?}, expected suffix={suffix:?}"
+    );
+}
+
+#[test]
+fn tg15_reader_nested_new_oid() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "x", "--create-reflog", "nn", "v2.0"],
+            &[],
+        ),
+        "tag nn -> v2.0",
+    );
+    let nn = libra_stdout(&["rev-parse", "nn"], repo.path())
+        .trim()
+        .to_string();
+    let json = tg15_reflog_json(repo.path(), "refs/tags/nn");
+    assert_eq!(
+        json["data"]["entries"][0]["new_oid"].as_str(),
+        Some(nn.as_str())
+    );
+}
+
+#[test]
+fn tg15_reader_human_nested() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "x", "--create-reflog", "nn", "v2.0"],
+            &[],
+        ),
+        "tag nn -> v2.0",
+    );
+    let v2 = libra_stdout(&["rev-parse", "v2.0"], repo.path())
+        .trim()
+        .to_string();
+    let out = tag533_run(repo.path(), &["reflog", "show", "refs/tags/nn"], &[]);
+    assert_cli_success(&out, "reflog show refs/tags/nn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    let suffix = format!(": tag: tagging {} (other tag object)", &v2[..7]);
+    assert!(
+        first.ends_with(&suffix),
+        "first={first:?}, expected suffix={suffix:?}"
+    );
+}
+
+#[test]
+fn tg15_reader_patch() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "ann", "--create-reflog", "r2"],
+            &[],
+        ),
+        "tag r2",
+    );
+    let out = tag533_run(repo.path(), &["reflog", "show", "-p", "refs/tags/r2"], &[]);
+    assert_cli_success(&out, "reflog show -p refs/tags/r2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l == "diff --git a/f b/f"),
+        "stdout={stdout}"
+    );
+}
+
+#[test]
+fn tg15_stale_fix_keeps_annotated() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "ann", "--create-reflog", "r2"],
+            &[],
+        ),
+        "tag r2",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--stale-fix",
+                "--expire=never",
+                "--expire-unreachable=never",
+                "refs/tags/r2",
+            ],
+            &[],
+        ),
+        "reflog expire --stale-fix r2",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r2");
+    assert_eq!(json["data"]["count"].as_u64(), Some(1));
+}
+
+#[test]
+fn tg15_stale_fix_keeps_nested() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "x", "--create-reflog", "nn", "v2.0"],
+            &[],
+        ),
+        "tag nn",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--stale-fix",
+                "--expire=never",
+                "--expire-unreachable=never",
+                "refs/tags/nn",
+            ],
+            &[],
+        ),
+        "reflog expire --stale-fix nn",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/nn");
+    assert_eq!(json["data"]["count"].as_u64(), Some(1));
+}
+
+#[test]
+fn tg15_unreachable_keeps_ancestor() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "a1", "--create-reflog", "r2", "HEAD~1"],
+            &[],
+        ),
+        "tag r2 HEAD~1",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "-m", "a2", "r2", "HEAD"], &[]),
+        "tag -f r2 HEAD",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=never",
+                "--expire-unreachable=all",
+                "refs/tags/r2",
+            ],
+            &[],
+        ),
+        "reflog expire unreachable r2",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r2");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_unreachable_keeps_reannotated() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "a", "--create-reflog", "r3"],
+            &[],
+        ),
+        "tag r3 a",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "-m", "b", "r3"], &[]),
+        "tag -f r3 b",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=never",
+                "--expire-unreachable=all",
+                "refs/tags/r3",
+            ],
+            &[],
+        ),
+        "reflog expire unreachable r3",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r3");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_unreachable_keeps_nested() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "x", "--create-reflog", "nn2", "v2.0"],
+            &[],
+        ),
+        "tag nn2 v2.0",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "-m", "y", "nn2", "v3.0"], &[]),
+        "tag -f nn2 v3.0",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=never",
+                "--expire-unreachable=all",
+                "refs/tags/nn2",
+            ],
+            &[],
+        ),
+        "reflog expire unreachable nn2",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/nn2");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_unreachable_prunes_divergent() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "c", "--create-reflog", "r4"],
+            &[],
+        ),
+        "tag r4 c",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "-m", "d", "r4", "HEAD~2"], &[]),
+        "tag -f r4 HEAD~2",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=never",
+                "--expire-unreachable=all",
+                "refs/tags/r4",
+            ],
+            &[],
+        ),
+        "reflog expire unreachable r4",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r4");
+    assert_eq!(json["data"]["count"].as_u64(), Some(1));
+}
+
+#[test]
+fn tg15_unreachable_dry_run() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "c", "--create-reflog", "r4"],
+            &[],
+        ),
+        "tag r4 c",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "-m", "d", "r4", "HEAD~2"], &[]),
+        "tag -f r4 HEAD~2",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--dry-run",
+                "--expire=never",
+                "--expire-unreachable=all",
+                "refs/tags/r4",
+            ],
+            &[],
+        ),
+        "reflog expire --dry-run r4",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r4");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_same_value_no_append() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r1", "HEAD"], &[]),
+        "same value overwrite",
+    );
+    let after = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg15_same_value_flag_no_append() {
+    let repo = tg15_setup_r1_with_reflog();
+    let before = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-f", "--create-reflog", "r1", "HEAD"],
+            &[],
+        ),
+        "same value overwrite with --create-reflog",
+    );
+    let after = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg15_same_value_always_no_append() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "always"],
+            &[],
+        ),
+        "config always",
+    );
+    assert_cli_success(&tag533_run(repo.path(), &["tag", "r1"], &[]), "tag r1");
+    let before = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r1", "HEAD"], &[]),
+        "same value overwrite under always",
+    );
+    let after = tg15_reflog_tuples_with_ts(repo.path(), "refs/tags/r1");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg15_expired_log_stops_logging() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=all",
+                "--expire-unreachable=all",
+                "refs/tags/r1",
+            ],
+            &[],
+        ),
+        "expire all r1",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r1", "HEAD~1"], &[]),
+        "force update after expire",
+    );
+    let exists = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r1"], &[]);
+    assert!(!exists.status.success());
+}
+
+#[test]
+fn tg15_downgrade_prep_mixed_history() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "a", "--create-reflog", "r6"],
+            &[],
+        ),
+        "tag r6 annotated",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r6", "HEAD~1"], &[]),
+        "tag -f r6 lightweight",
+    );
+    let before = libra_stdout(&["rev-parse", "r6"], repo.path());
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=all",
+                "--expire-unreachable=all",
+                "refs/tags/r6",
+            ],
+            &[],
+        ),
+        "expire all r6",
+    );
+    let after = libra_stdout(&["rev-parse", "r6"], repo.path());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg15_downgrade_prep_mixed_cleared() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "a", "--create-reflog", "r6"],
+            &[],
+        ),
+        "tag r6 annotated",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r6", "HEAD~1"], &[]),
+        "tag -f r6 lightweight",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=all",
+                "--expire-unreachable=all",
+                "refs/tags/r6",
+            ],
+            &[],
+        ),
+        "expire all r6",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r6");
+    assert_eq!(json["data"]["count"].as_u64(), Some(0));
+}
+
+#[test]
+fn tg15_downgrade_prep_keeps_ref() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "always"],
+            &[],
+        ),
+        "config always",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-m", "p", "r5"], &[]),
+        "tag -m p r5",
+    );
+    let before = libra_stdout(&["rev-parse", "r5"], repo.path());
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=all",
+                "--expire-unreachable=all",
+                "refs/tags/r5",
+            ],
+            &[],
+        ),
+        "expire all r5",
+    );
+    let after = libra_stdout(&["rev-parse", "r5"], repo.path());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg15_downgrade_prep_clears_reflog() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["config", "core.logAllRefUpdates", "always"],
+            &[],
+        ),
+        "config always",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-m", "p", "r5"], &[]),
+        "tag -m p r5",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &[
+                "reflog",
+                "expire",
+                "--expire=all",
+                "--expire-unreachable=all",
+                "refs/tags/r5",
+            ],
+            &[],
+        ),
+        "expire all r5",
+    );
+    let exists = tag533_run(repo.path(), &["reflog", "exists", "refs/tags/r5"], &[]);
+    assert!(!exists.status.success());
+}
+
+#[test]
+fn tg15_existing_log_appends() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r1", "HEAD~1"], &[]),
+        "force update without flag",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r1");
+    assert_eq!(json["data"]["count"].as_u64(), Some(2));
+}
+
+#[test]
+fn tg15_existing_log_beats_no_create() {
+    let repo = tg15_setup_r1_with_reflog();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-f", "r1", "HEAD~1"], &[]),
+        "force update 1",
+    );
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-f", "--no-create-reflog", "r1", "HEAD~2"],
+            &[],
+        ),
+        "force update 2 with --no-create-reflog",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/r1");
+    assert_eq!(json["data"]["count"].as_u64(), Some(3));
+}
+
+#[test]
+fn tg15_nested_target_summary() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "-m", "x", "--create-reflog", "nn", "v2.0"],
+            &[],
+        ),
+        "tag nn -> v2.0",
+    );
+    let v2 = libra_stdout(&["rev-parse", "v2.0"], repo.path())
+        .trim()
+        .to_string();
+    let json = tg15_reflog_json(repo.path(), "refs/tags/nn");
+    assert_eq!(
+        json["data"]["entries"][0]["summary"].as_str(),
+        Some(format!("tag: tagging {} (other tag object)", &v2[..7]).as_str())
+    );
+}
+
+#[test]
+fn tg15_utc_date() {
+    let repo = tag533_f1();
+    let tree = libra_stdout(&["rev-parse", "HEAD^{tree}"], repo.path())
+        .trim()
+        .to_string();
+    let commit_payload = format!(
+        "tree {tree}\nauthor T <t@e> 1578285000 -0500\ncommitter T <t@e> 1578285000 -0500\n\nlate\n"
+    );
+    let mut child = base_libra_command(
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "--literally",
+            "-w",
+            "--stdin",
+        ],
+        repo.path(),
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn hash-object");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(commit_payload.as_bytes())
+            .expect("write commit payload");
+    }
+    let ho = child.wait_with_output().expect("wait hash-object");
+    assert_cli_success(&ho, "hash-object synthetic UTC commit");
+    let late_oid = String::from_utf8_lossy(&ho.stdout).trim().to_string();
+    assert_cli_success(
+        &tag533_run(
+            repo.path(),
+            &["tag", "--create-reflog", "rz", &late_oid],
+            &[],
+        ),
+        "tag --create-reflog rz <L>",
+    );
+    let json = tg15_reflog_json(repo.path(), "refs/tags/rz");
+    assert_eq!(
+        json["data"]["entries"][0]["summary"].as_str(),
+        Some(format!("tag: tagging {} (late, 2020-01-06)", &late_oid[..7]).as_str())
+    );
+}
+
+// ============================================================================
+// TG-16: `column.tag` / `column.ui` configuration
+// ============================================================================
+
+fn tag533_fcol() -> tempfile::TempDir {
+    let repo = tempdir().expect("create Fcol tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], root),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], root),
+        "set user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "false"], root),
+        "disable vault signing",
+    );
+
+    fs::write(root.join("f"), "1\n").expect("write c1 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1.0"], root), "tag v1.0");
+
+    fs::write(root.join("f"), "2\n").expect("write c2 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", "m2", "v2.0"], root),
+        "tag v2.0",
+    );
+
+    fs::write(root.join("f"), "3\n").expect("write c3 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+
+    fs::write(root.join("f"), "4\n").expect("write c4 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c4");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c4", "--no-verify"], root),
+        "commit c4",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", "m3", "v3.0"], root),
+        "tag v3.0",
+    );
+    for name in ["v4.0", "a1", "aa1", "cba", "t210", "t211"] {
+        assert_cli_success(&run_libra_command(&["tag", name], root), name);
+    }
+    repo
+}
+
+fn tg16_fcol_bad_tag() -> tempfile::TempDir {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &run_libra_command(&["config", "column.tag", "bogus"], repo.path()),
+        "set column.tag=bogus",
+    );
+    repo
+}
+
+fn tg16_fcol_bad_ui() -> tempfile::TempDir {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &run_libra_command(&["config", "column.ui", "bogus"], repo.path()),
+        "set column.ui=bogus",
+    );
+    repo
+}
+
+tag_refusal_gates!(
+    U tg16_bad_tag_config__msg, tg16_bad_tag_config__code, tg16_bad_tag_config__exit,
+      tg16_bad_tag_config__stdout, tg16_bad_tag_config__state,
+      tg16_bad_tag_config__state_sentinel, tg16_bad_tag_config__json,
+      tg16_bad_tag_config__machine_lines, tg16_bad_tag_config__machine_json;
+    fixture = tg16_fcol_bad_tag,
+    argv = &["tag", "-l"],
+    extra_tags = &[],
+    msg = "invalid column.tag mode 'bogus'"
+);
+
+tag_refusal_gates!(
+    U tg16_bad_ui_config__msg, tg16_bad_ui_config__code, tg16_bad_ui_config__exit,
+      tg16_bad_ui_config__stdout, tg16_bad_ui_config__state,
+      tg16_bad_ui_config__state_sentinel, tg16_bad_ui_config__json,
+      tg16_bad_ui_config__machine_lines, tg16_bad_ui_config__machine_json;
+    fixture = tg16_fcol_bad_ui,
+    argv = &["tag", "-l"],
+    extra_tags = &[],
+    msg = "invalid column.ui mode 'bogus'"
+);
+
+tag_refusal_gates!(
+    U tg16_bad_tag_config_with_n__msg, tg16_bad_tag_config_with_n__code,
+      tg16_bad_tag_config_with_n__exit, tg16_bad_tag_config_with_n__stdout,
+      tg16_bad_tag_config_with_n__state, tg16_bad_tag_config_with_n__state_sentinel,
+      tg16_bad_tag_config_with_n__json, tg16_bad_tag_config_with_n__machine_lines,
+      tg16_bad_tag_config_with_n__machine_json;
+    fixture = tg16_fcol_bad_tag,
+    argv = &["tag", "-l", "-n"],
+    extra_tags = &[],
+    msg = "invalid column.tag mode 'bogus'"
+);
+
+tag_refusal_gates!(
+    U tg16_bad_ui_config_with_n__msg, tg16_bad_ui_config_with_n__code,
+      tg16_bad_ui_config_with_n__exit, tg16_bad_ui_config_with_n__stdout,
+      tg16_bad_ui_config_with_n__state, tg16_bad_ui_config_with_n__state_sentinel,
+      tg16_bad_ui_config_with_n__json, tg16_bad_ui_config_with_n__machine_lines,
+      tg16_bad_ui_config_with_n__machine_json;
+    fixture = tg16_fcol_bad_ui,
+    argv = &["tag", "-l", "-n"],
+    extra_tags = &[],
+    msg = "invalid column.ui mode 'bogus'"
+);
+
+#[test]
+fn tg16_tag_row_ui_dense() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.tag", "row"], &[]),
+        "config column.tag=row",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "dense"], &[]),
+        "config column.ui=dense",
+    );
+    let out = tag533_run(repo.path(), &["tag", "-l"], &[("COLUMNS", "40")]);
+    assert_cli_success(&out, "tg16_tag_row_ui_dense");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1    aa1   cba   t210  t211  v1.0\nv2.0  v3.0  v4.0\n"
+    );
+}
+
+#[test]
+fn tg16_ui_always_row() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "always row"], &[]),
+        "config column.ui='always row'",
+    );
+    let out = tag533_run(repo.path(), &["tag", "-l"], &[("COLUMNS", "40")]);
+    assert_cli_success(&out, "tg16_ui_always_row");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1    aa1   cba   t210  t211  v1.0\nv2.0  v3.0  v4.0\n"
+    );
+}
+
+#[test]
+fn tg16_ui_dense_only() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "dense"], &[]),
+        "config column.ui=dense",
+    );
+    let out = tag533_run(repo.path(), &["tag", "-l"], &[("COLUMNS", "40")]);
+    assert_cli_success(&out, "tg16_ui_dense_only");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1\naa1\ncba\nt210\nt211\nv1.0\nv2.0\nv3.0\nv4.0\n"
+    );
+}
+
+#[test]
+fn tg16_no_column_overrides() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.tag", "row"], &[]),
+        "config column.tag=row",
+    );
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--no-column"],
+        &[("COLUMNS", "40")],
+    );
+    assert_cli_success(&out, "tg16_no_column_overrides");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1\naa1\ncba\nt210\nt211\nv1.0\nv2.0\nv3.0\nv4.0\n"
+    );
+}
+
+#[test]
+fn tg16_n_ignores_config() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "row dense"], &[]),
+        "config column.ui='row dense'",
+    );
+    let out = tag533_run(repo.path(), &["tag", "-l", "-n"], &[("COLUMNS", "40")]);
+    assert_cli_success(&out, "tg16_n_ignores_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1              c4\naa1             c4\ncba             c4\nt210            c4\nt211            c4\nv1.0            c1\nv2.0            m2\nv3.0            m3\nv4.0            c4\n"
+    );
+}
+
+#[test]
+fn tg16_json_ignores_config() {
+    let repo = tag533_fcol();
+    let baseline = tag533_run(repo.path(), &["--json", "tag", "-l"], &[("COLUMNS", "40")]);
+    assert_cli_success(&baseline, "baseline --json tag -l");
+    let expected: Value = serde_json::from_slice(&baseline.stdout).expect("parse baseline json");
+
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.tag", "row"], &[]),
+        "config column.tag=row",
+    );
+    let out = tag533_run(repo.path(), &["--json", "tag", "-l"], &[("COLUMNS", "40")]);
+    assert_cli_success(&out, "tg16_json_ignores_config");
+    let actual: Value = serde_json::from_slice(&out.stdout).expect("parse actual json");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn tg16_cli_always_keeps_layout() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.tag", "row"], &[]),
+        "config column.tag=row",
+    );
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--column=always"],
+        &[("COLUMNS", "40")],
+    );
+    assert_cli_success(&out, "tg16_cli_always_keeps_layout");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1    aa1   cba   t210  t211  v1.0\nv2.0  v3.0  v4.0\n"
+    );
+}
+
+#[test]
+fn tg16_cli_layout_overrides() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.tag", "row"], &[]),
+        "config column.tag=row",
+    );
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--column=column"],
+        &[("COLUMNS", "40")],
+    );
+    assert_cli_success(&out, "tg16_cli_layout_overrides");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1    cba   t211  v2.0  v4.0\naa1   t210  v1.0  v3.0\n"
+    );
+}
+
+#[test]
+fn tg16_config_dense_with_cli() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "dense"], &[]),
+        "config column.ui=dense",
+    );
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--column"],
+        &[("COLUMNS", "40")],
+    );
+    assert_cli_success(&out, "tg16_config_dense_with_cli");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1   cba   t211  v2.0  v4.0\naa1  t210  v1.0  v3.0\n"
+    );
+}
+
+#[test]
+fn tg16_cli_layout_enables() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "never"], &[]),
+        "config column.ui=never",
+    );
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-l", "--column=row"],
+        &[("COLUMNS", "40")],
+    );
+    assert_cli_success(&out, "tg16_cli_layout_enables");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a1    aa1   cba   t210  t211  v1.0\nv2.0  v3.0  v4.0\n"
+    );
+}
+
+#[test]
+fn tg16_create_unaffected() {
+    let repo = tag533_fcol();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["config", "column.ui", "row"], &[]),
+        "config column.ui=row",
+    );
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "newc"], &[("COLUMNS", "40")]),
+        "tag newc",
+    );
+    let expected = libra_stdout(&["rev-parse", "HEAD"], repo.path());
+    let actual = libra_stdout(&["rev-parse", "newc"], repo.path());
+    assert_eq!(actual, expected);
+}
+
+async fn assert_concurrent_tag_force_updates_reflog_chain(extra_env: &[(&str, &str)]) {
+    let repo = tempdir().expect("create concurrent tag repo tempdir");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, extra_env),
+        "init repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "T"], root, extra_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "t@e"], root, extra_env),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "vault.signing", "false"], root, extra_env),
+        "disable vault signing",
+    );
+
+    let mut commits = Vec::new();
+    for i in 1..=4 {
+        fs::write(root.join("f.txt"), format!("v{i}\n")).expect("write f.txt");
+        assert_cli_success(
+            &run_libra_command_with_env(&["add", "f.txt"], root, extra_env),
+            "add f.txt",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", &format!("c{i}"), "--no-verify"],
+                root,
+                extra_env,
+            ),
+            "commit",
+        );
+        let rev = run_libra_command_with_env(&["rev-parse", "HEAD"], root, extra_env);
+        assert_cli_success(&rev, "rev-parse HEAD");
+        commits.push(String::from_utf8_lossy(&rev.stdout).trim().to_string());
+    }
+
+    // Seed tag v-race with reflog enabled at commits[0].
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "--create-reflog", "v-race", &commits[0]],
+            root,
+            extra_env,
+        ),
+        "seed v-race",
+    );
+
+    // Run concurrent in-process `tag::create_with_target_and_reflog` force
+    // updates directly against the storage layer so we exercise real DB /
+    // Redb CAS contention without being serialized by the CLI operation lease.
+    {
+        let _cwd = ChangeDirGuard::new(root);
+        let make_target = |oid: &str| internal_tag::TagTarget {
+            id: oid.parse().expect("parse commit hash"),
+            kind: git_internal::internal::object::types::ObjectType::Commit,
+        };
+        let t0 = make_target(&commits[0]);
+        let t1 = make_target(&commits[1]);
+        let t2 = make_target(&commits[2]);
+        let t3 = make_target(&commits[3]);
+
+        let mut set = tokio::task::JoinSet::new();
+        for target in [t1, t2, t3, t0, t2, t3] {
+            set.spawn(async move {
+                internal_tag::create_with_target_and_reflog(
+                    "v-race",
+                    None,
+                    true,
+                    false,
+                    Some(target),
+                    true,
+                )
+                .await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.expect("join concurrent force tag task")
+                .expect("concurrent force tag update should succeed");
+        }
+
+        // Concurrent non-force creation of a brand-new tag: exactly one wins,
+        // every other concurrent caller sees `AlreadyExists`.
+        let mut create_set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            create_set.spawn(async move {
+                internal_tag::create_with_target_and_reflog(
+                    "v-once",
+                    None,
+                    false,
+                    false,
+                    Some(t0),
+                    true,
+                )
+                .await
+            });
+        }
+        let mut ok_count = 0usize;
+        let mut exists_count = 0usize;
+        let mut unexpected = Vec::new();
+        while let Some(res) = create_set.join_next().await {
+            match res.expect("join concurrent non-force tag task") {
+                Ok(_) => ok_count += 1,
+                Err(internal_tag::CreateTagError::AlreadyExists(_)) => exists_count += 1,
+                Err(other) => unexpected.push(other.to_string()),
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly one non-force creator should succeed");
+        assert_eq!(
+            exists_count, 3,
+            "all losing concurrent non-force creators should return AlreadyExists (unexpected: {unexpected:?})"
+        );
+    }
+
+    let final_rev = run_libra_command_with_env(&["rev-parse", "v-race"], root, extra_env);
+    assert_cli_success(&final_rev, "rev-parse v-race");
+    let final_oid = String::from_utf8_lossy(&final_rev.stdout)
+        .trim()
+        .to_string();
+
+    let log_out = run_libra_command_with_env(
+        &["--json", "reflog", "show", "refs/tags/v-race"],
+        root,
+        extra_env,
+    );
+    assert_cli_success(&log_out, "reflog show refs/tags/v-race");
+    let parsed: Value = serde_json::from_slice(&log_out.stdout).expect("parse reflog json");
+    let entries = parsed["data"]["entries"].as_array().expect("entries array");
+    assert!(
+        entries.len() >= 2,
+        "expected at least initial + updated reflog entries, got: {entries:?}"
+    );
+    assert_eq!(
+        entries[0]["new_oid"].as_str(),
+        Some(final_oid.as_str()),
+        "newest reflog entry must match live tag target"
+    );
+    for (idx, entry) in entries.iter().enumerate() {
+        let old_oid = entry["old_oid"].as_str().expect("old_oid");
+        let new_oid = entry["new_oid"].as_str().expect("new_oid");
+        assert_ne!(
+            old_oid, new_oid,
+            "same-target no-op must never produce a reflog entry at index {idx}"
+        );
+        if let Some(prev) = entries.get(idx + 1) {
+            let prev_new = prev["new_oid"].as_str().expect("prev new_oid");
+            assert_eq!(
+                old_oid,
+                prev_new,
+                "reflog chain broken between entries[{idx}] and entries[{}]: {entries:?}",
+                idx + 1
+            );
+        } else {
+            assert!(
+                old_oid.chars().all(|c| c == '0'),
+                "oldest reflog entry must start from zero OID, got {old_oid}"
+            );
+        }
+    }
+
+    // Same-target force overwrite against live target must be a zero-reflog no-op.
+    let count_before = entries.len();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-f", "--create-reflog", "v-race", &final_oid],
+            root,
+            extra_env,
+        ),
+        "same-target force update",
+    );
+    let log_after = run_libra_command_with_env(
+        &["--json", "reflog", "show", "refs/tags/v-race"],
+        root,
+        extra_env,
+    );
+    assert_cli_success(&log_after, "reflog show after same-target");
+    let parsed_after: Value =
+        serde_json::from_slice(&log_after.stdout).expect("parse reflog json after");
+    assert_eq!(
+        parsed_after["data"]["entries"]
+            .as_array()
+            .expect("entries after")
+            .len(),
+        count_before,
+        "same-target force update must not append a reflog entry"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn tg15_concurrent_force_updates_preserve_reflog_chain_sqlite() {
+    assert_concurrent_tag_force_updates_reflog_chain(&[("LIBRA_STORAGE_BACKEND", "sqlite")]).await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn tg15_concurrent_force_updates_preserve_reflog_chain_redb() {
+    assert_concurrent_tag_force_updates_reflog_chain(&[("LIBRA_STORAGE_BACKEND", "redb")]).await;
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn tg15_redb_multi_tag_delete_removes_refs_and_reflogs_atomically() {
+    let repo = tempdir().expect("create redb multi-tag delete tempdir");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "T"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "t@e"], root, &redb_env),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "vault.signing", "false"], root, &redb_env),
+        "disable vault signing",
+    );
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], root, &redb_env),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "--create-reflog", "t1"], root, &redb_env),
+        "create t1 with reflog",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "--create-reflog", "t2"], root, &redb_env),
+        "create t2 with reflog",
+    );
+
+    for tag_ref in ["refs/tags/t1", "refs/tags/t2"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["reflog", "exists", tag_ref], root, &redb_env),
+            &format!("reflog exists {tag_ref} before delete"),
+        );
+    }
+
+    // Mid-batch delete failpoint must roll back BOTH ref and reflog deletions.
+    let fail_del = run_libra_command_with_env(
+        &["tag", "-d", "t1", "t2"],
+        root,
+        &[
+            ("LIBRA_STORAGE_BACKEND", "redb"),
+            ("LIBRA_TEST_TAG_FAIL_DELETE", "1"),
+        ],
+    );
+    assert!(
+        !fail_del.status.success(),
+        "LIBRA_TEST_TAG_FAIL_DELETE must abort multi-tag deletion"
+    );
+    for (tag_name, tag_ref) in [("t1", "refs/tags/t1"), ("t2", "refs/tags/t2")] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["rev-parse", tag_name], root, &redb_env),
+            &format!("{tag_name} ref must survive rolled-back delete"),
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["reflog", "exists", tag_ref], root, &redb_env),
+            &format!("{tag_ref} reflog must survive rolled-back delete"),
+        );
+    }
+
+    // Reflog-write failpoint must also roll back BOTH ref and reflog deletions.
+    let fail_rl = run_libra_command_with_env(
+        &["tag", "-d", "t1", "t2"],
+        root,
+        &[
+            ("LIBRA_STORAGE_BACKEND", "redb"),
+            ("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE", "1"),
+        ],
+    );
+    assert!(
+        !fail_rl.status.success(),
+        "LIBRA_TEST_TAG_FAIL_REFLOG_WRITE must abort multi-tag deletion"
+    );
+    for (tag_name, tag_ref) in [("t1", "refs/tags/t1"), ("t2", "refs/tags/t2")] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["rev-parse", tag_name], root, &redb_env),
+            &format!("{tag_name} ref must survive reflog failpoint"),
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["reflog", "exists", tag_ref], root, &redb_env),
+            &format!("{tag_ref} reflog must survive reflog failpoint"),
+        );
+    }
+
+    // Normal multi-tag deletion removes both refs and both reflogs atomically.
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "-d", "t1", "t2"], root, &redb_env),
+        "tag -d t1 t2",
+    );
+    for (tag_name, tag_ref) in [("t1", "refs/tags/t1"), ("t2", "refs/tags/t2")] {
+        let rev = run_libra_command_with_env(&["rev-parse", tag_name], root, &redb_env);
+        assert!(
+            !rev.status.success(),
+            "{tag_name} ref must be deleted after tag -d t1 t2"
+        );
+        let exists = run_libra_command_with_env(&["reflog", "exists", tag_ref], root, &redb_env);
+        assert_eq!(
+            exists.status.code(),
+            Some(1),
+            "{tag_ref} reflog must be deleted atomically with tag"
+        );
+    }
 }

@@ -409,17 +409,10 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     let base_spec = parse_object_id_spec(&args.base)?;
     let other_spec = parse_object_id_spec(&args.other)?;
 
-    if util::current_worktree_id().is_some() {
-        return Err(CliError::fatal(
-            "merge-file --object-id in a linked worktree is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
-    // M554-06 / M554-18: honor the repository's active hash kind (SHA-1 or
-    // SHA-256) selected by `CommandPreflight::repo_hash_kind_without_schema_guard`
-    // and refuse OID length/format mismatches before reading objects or merging.
+    // M554-06 / M554-18 / M554-17 / M554-19: honor the repository's active hash
+    // kind (SHA-1 or SHA-256) selected by `CommandPreflight::repo_hash_kind_without_schema_guard`
+    // in both main and linked worktrees, and refuse OID length/format mismatches
+    // before reading objects or merging.
     let hash_kind = git_internal::hash::get_hash_kind();
     let expected_hex_len = hash_kind.hex_len();
     for spec in [&current_spec, &base_spec, &other_spec] {
@@ -435,14 +428,6 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         }
     }
 
-    if !args.stdout {
-        return Err(CliError::fatal(
-            "merge-file --object-id without -p/--stdout is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
     // M554-01 config validation still runs before merging.
     let style = resolve_merge_file_conflict_style(true, args.diff3).await?;
 
@@ -450,6 +435,9 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         || matches!(base_spec, ObjectIdSpec::IndexPath(_))
         || matches!(other_spec, ObjectIdSpec::IndexPath(_));
     let index = if needs_index {
+        // M554-17 / M554-19: `path::index()` resolves the pinned per-worktree
+        // index (linked worktree gitdir when inside a linked worktree, main
+        // `.libra/index` otherwise) so linked worktrees never borrow main's index.
         let index_file = path::index();
         Some(
             Index::load_with_hash_kind(hash_kind, &index_file).map_err(|error| {
@@ -557,16 +545,50 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         BuiltinMergeOutcome::Conflict(bytes) => (bytes, true),
     };
 
-    io::stdout().write_all(&merged).map_err(|error| {
-        CliError::fatal(format!("failed to write merged output: {error}"))
+    if args.stdout {
+        io::stdout().write_all(&merged).map_err(|error| {
+            CliError::fatal(format!("failed to write merged output: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        if conflict {
+            // M554-08: `--object-id -p` conflict output writes markers to stdout
+            // and exits 1 silently, matching file mode and Git.
+            return Err(CliError::silent_exit(1));
+        }
+        return Ok(());
+    }
+
+    // M554-09: non-`-p` persistence currently covers clean merges only;
+    // conflict persistence lands in M554-10/M554-11. Reject before writing any
+    // object when conflicts occur.
+    if conflict {
+        return Err(CliError::fatal(
+            "merge-file --object-id without -p/--stdout on conflicts is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    // M554-09: persist the content-addressed clean merge blob into the selected
+    // repository's object store (immutable, forward-only: never modifies index,
+    // refs, or worktree, and never deletes an already-persisted blob on stdout error).
+    let result_hash = git_internal::hash::ObjectHash::from_type_and_data(ObjectType::Blob, &merged);
+    storage
+        .put(&result_hash, &merged, ObjectType::Blob)
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to write merged blob {result_hash}: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    let line = format!("{result_hash}\n");
+    io::stdout().write_all(line.as_bytes()).map_err(|error| {
+        CliError::fatal(format!("failed to write merged object id: {error}"))
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
-    if conflict {
-        // M554-08: `--object-id -p` conflict output writes markers to stdout
-        // and exits 1 silently, matching file mode and Git.
-        return Err(CliError::silent_exit(1));
-    }
     Ok(())
 }
 

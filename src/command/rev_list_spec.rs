@@ -7,7 +7,7 @@ use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
 use serde::Serialize;
 
 use crate::{
-    command::{load_object, log},
+    command::{load_object, log, rev_list_input::RevListInputItem},
     internal::shallow::ShallowSet,
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -18,13 +18,6 @@ use crate::{
 const HINT_SEPARATE_PATHS: &str = "use '--' to separate paths from revisions, like this: 'libra rev-list [<revision>...] -- [<file>...]'";
 const HINT_MISSING_PATH: &str =
     "use 'libra rev-list -- <path>...' to specify paths that do not exist locally";
-
-/// Ordered argv token observed before `--` for `rev-list` disambiguation (RL-05 / ADR-RL-05).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum RevListArgvItem {
-    Positional(String),
-    Option { raw: String, is_global: bool },
-}
 
 /// Outcome of probing whether a positional token parses as a revision expression.
 #[derive(Debug)]
@@ -146,9 +139,10 @@ async fn probe_revision_spec(input: String) -> RevProbeResult {
     }
 }
 
-/// Single-source-of-truth revision/path classifier for `rev-list` (RL-05 / ADR-RL-05).
+/// Single-source-of-truth revision/path classifier for `rev-list` (RL-05 / ADR-RL-05 / ADR-RL-06).
 ///
-/// Splits the ordered pre-`--` argv tokens into `(revisions, implicit_paths)`:
+/// Splits the ordered pre-`--` [`RevListInputItem`] stream into
+/// `(ordered_revision_items, implicit_paths)`:
 /// - When `saw_dash_dash` is true, every positional before `--` must resolve as
 ///   a revision (`bad revision '<arg>'` on missing name).
 /// - When `saw_dash_dash` is false:
@@ -161,94 +155,104 @@ async fn probe_revision_spec(input: String) -> RevProbeResult {
 ///     tree (`<arg>: no such path in the working tree.`), and any subsequent
 ///     non-global option fails with `option '<raw>' must come before non-option arguments`.
 pub(super) async fn classify_rev_list_items<FRev, FutRev, FExists>(
-    items: &[RevListArgvItem],
+    items: &[RevListInputItem],
     saw_dash_dash: bool,
     mut probe_rev: FRev,
     mut check_exists: FExists,
-) -> CliResult<(Vec<String>, Vec<String>)>
+) -> CliResult<(Vec<RevListInputItem>, Vec<String>)>
 where
     FRev: FnMut(String) -> FutRev,
     FutRev: Future<Output = RevProbeResult>,
     FExists: FnMut(&str) -> CliResult<bool>,
 {
-    let mut revisions = Vec::new();
+    let mut revision_items = Vec::new();
     let mut implicit_paths = Vec::new();
     let mut in_implicit_paths = false;
 
     for item in items {
-        match item {
-            RevListArgvItem::Option { raw, is_global } => {
-                if in_implicit_paths && !*is_global {
+        if matches!(item, RevListInputItem::DashDash) {
+            break;
+        }
+        if let Some((raw, is_global)) = item.option_info() {
+            if in_implicit_paths {
+                if !is_global {
                     return Err(option_after_path_error(raw));
                 }
+            } else {
+                revision_items.push(item.clone());
             }
-            RevListArgvItem::Positional(arg) => {
-                if saw_dash_dash {
-                    match probe_rev(arg.clone()).await {
-                        RevProbeResult::Valid => revisions.push(arg.clone()),
-                        RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
-                        RevProbeResult::Fatal(err) => return Err(err),
+            continue;
+        }
+        if let RevListInputItem::Spec(arg) = item {
+            if saw_dash_dash {
+                match probe_rev(arg.clone()).await {
+                    RevProbeResult::Valid => {
+                        revision_items.push(RevListInputItem::Spec(arg.clone()))
                     }
+                    RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
+                    RevProbeResult::Fatal(err) => return Err(err),
+                }
+                continue;
+            }
+
+            if in_implicit_paths {
+                if check_exists(arg)? {
+                    implicit_paths.push(arg.clone());
+                } else {
+                    return Err(no_such_path_error(arg));
+                }
+                continue;
+            }
+
+            if arg == ".." {
+                if check_exists(arg)? {
+                    in_implicit_paths = true;
+                    implicit_paths.push(arg.clone());
                     continue;
                 }
+                return Err(unknown_rev_or_path_error(arg));
+            }
 
-                if in_implicit_paths {
+            if arg.starts_with('^') && arg.len() > 1 {
+                match probe_rev(arg.clone()).await {
+                    RevProbeResult::Valid => {
+                        revision_items.push(RevListInputItem::Spec(arg.clone()))
+                    }
+                    RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
+                    RevProbeResult::Fatal(err) => return Err(err),
+                }
+                continue;
+            }
+
+            match probe_rev(arg.clone()).await {
+                RevProbeResult::Valid => {
                     if check_exists(arg)? {
-                        implicit_paths.push(arg.clone());
-                    } else {
-                        return Err(no_such_path_error(arg));
+                        return Err(both_rev_and_filename_error(arg));
                     }
-                    continue;
+                    revision_items.push(RevListInputItem::Spec(arg.clone()));
                 }
-
-                if arg == ".." {
+                RevProbeResult::NotFound => {
                     if check_exists(arg)? {
                         in_implicit_paths = true;
                         implicit_paths.push(arg.clone());
-                        continue;
+                    } else {
+                        return Err(unknown_rev_or_path_error(arg));
                     }
-                    return Err(unknown_rev_or_path_error(arg));
                 }
-
-                if arg.starts_with('^') && arg.len() > 1 {
-                    match probe_rev(arg.clone()).await {
-                        RevProbeResult::Valid => revisions.push(arg.clone()),
-                        RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
-                        RevProbeResult::Fatal(err) => return Err(err),
-                    }
-                    continue;
-                }
-
-                match probe_rev(arg.clone()).await {
-                    RevProbeResult::Valid => {
-                        if check_exists(arg)? {
-                            return Err(both_rev_and_filename_error(arg));
-                        }
-                        revisions.push(arg.clone());
-                    }
-                    RevProbeResult::NotFound => {
-                        if check_exists(arg)? {
-                            in_implicit_paths = true;
-                            implicit_paths.push(arg.clone());
-                        } else {
-                            return Err(unknown_rev_or_path_error(arg));
-                        }
-                    }
-                    RevProbeResult::Fatal(err) => return Err(err),
-                }
+                RevProbeResult::Fatal(err) => return Err(err),
             }
         }
     }
 
-    Ok((revisions, implicit_paths))
+    Ok((revision_items, implicit_paths))
 }
 
-/// Classify `rev-list` pre-`--` argv items against the live repository and
-/// working tree.
+/// Classify `rev-list` pre-`--` scanned input items against the live repository
+/// and working tree.
 pub(super) async fn classify_positional_specs(
-    items: &[RevListArgvItem],
+    items: &[RevListInputItem],
     saw_dash_dash: bool,
-) -> CliResult<(Vec<String>, Vec<String>)> {
+) -> CliResult<(Vec<RevListInputItem>, Vec<String>)> {
     classify_rev_list_items(
         items,
         saw_dash_dash,
@@ -264,11 +268,17 @@ pub(super) struct RevListSelection {
     pub(super) commits: Vec<Commit>,
     pub(super) sides: HashMap<String, RevListSide>,
     /// The full reachability closure of the EXPLICITLY excluded tips (`^spec`,
-    /// the start of `A..B`, and the merge base of `A...B`) — i.e. the
-    /// "uninteresting" commits. Used by `--objects` to mark the objects reachable
-    /// from the excluded side so they are not re-emitted. Distinct from commits
-    /// merely omitted by `--max-count`/`--skip`/`--grep`/etc., which are NOT here.
+    /// the start of `A..B`, `--not` negated tips, and the merge base of `A...B`)
+    /// — i.e. the "uninteresting" commits. Used by `--objects` to mark the
+    /// objects reachable from the excluded side so they are not re-emitted.
+    /// Distinct from commits merely omitted by `--max-count`/`--skip`/`--grep`/
+    /// etc., which are NOT here.
     pub(super) excluded: HashSet<String>,
+    /// Explicit negative endpoints and symmetric-difference merge bases
+    /// (Git's `BOTTOM` commits, used by RL-15 `--full-history` and RL-16
+    /// `--ancestry-path`).
+    #[allow(dead_code)]
+    pub(super) bottoms: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -278,11 +288,26 @@ pub(super) enum RevListSide {
     Right,
 }
 
-enum RevisionTerm<'a> {
+pub(super) enum RevisionTerm<'a> {
     Include(&'a str),
     Exclude(&'a str),
     Range { start: &'a str, end: &'a str },
     Symmetric { left: &'a str, right: &'a str },
+}
+
+/// Polarity-resolved revision input produced by ordered evaluation of
+/// [`RevListInputItem`]s (ADR-RL-06 / RL-06 / RL-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EvaluatedRevInput {
+    Single {
+        spec: String,
+        negated: bool,
+    },
+    Symmetric {
+        left: String,
+        right: String,
+        negated: bool,
+    },
 }
 
 /// Returns the single positive tip when `specs` is exactly one include term
@@ -321,47 +346,51 @@ pub(super) async fn collect_date_priority_selection(
         commits,
         sides: HashMap::new(),
         excluded: HashSet::new(),
+        bottoms: HashSet::new(),
     })
 }
 
 pub(super) async fn resolve_revision_selection(
-    specs: &[String],
+    evaluated: &[EvaluatedRevInput],
+    display_inputs: Vec<String>,
     first_parent: bool,
-    default_to_head: bool,
     no_walk: bool,
 ) -> CliResult<RevListSelection> {
-    let input_terms = normalized_inputs(specs, default_to_head);
     let mut included = Vec::<Commit>::new();
     let mut included_ids = HashSet::<String>::new();
     let mut excluded = HashSet::<String>::new();
+    let mut bottoms = HashSet::<String>::new();
     let mut sides = HashMap::<String, RevListSide>::new();
 
-    for input in &input_terms {
-        match parse_revision_term(input) {
-            RevisionTerm::Include(spec) => {
+    for input in evaluated {
+        match input {
+            EvaluatedRevInput::Single {
+                spec,
+                negated: false,
+            } => {
                 if no_walk {
                     include_tip(spec, &mut included, &mut included_ids).await?
                 } else {
                     include_reachable(spec, first_parent, &mut included, &mut included_ids).await?
                 }
             }
-            RevisionTerm::Exclude(spec) => {
+            EvaluatedRevInput::Single {
+                spec,
+                negated: true,
+            } => {
+                let commit_id = resolve_commit(spec).await?;
+                bottoms.insert(commit_id.to_string());
                 if no_walk {
-                    exclude_tip(spec, &mut excluded).await?
+                    excluded.insert(commit_id.to_string());
                 } else {
-                    exclude_reachable(spec, first_parent, &mut excluded).await?
+                    exclude_reachable_from_hash(commit_id, first_parent, &mut excluded).await?;
                 }
             }
-            RevisionTerm::Range { start, end } => {
-                if no_walk {
-                    include_tip(end, &mut included, &mut included_ids).await?;
-                    exclude_tip(start, &mut excluded).await?;
-                } else {
-                    include_reachable(end, first_parent, &mut included, &mut included_ids).await?;
-                    exclude_reachable(start, first_parent, &mut excluded).await?;
-                }
-            }
-            RevisionTerm::Symmetric { left, right } => {
+            EvaluatedRevInput::Symmetric {
+                left,
+                right,
+                negated: false,
+            } => {
                 let left_commits = reachable_commits(left, first_parent).await?;
                 let right_commits = reachable_commits(right, first_parent).await?;
                 let left_ids = commit_id_set(&left_commits);
@@ -371,6 +400,7 @@ pub(super) async fn resolve_revision_selection(
                     .cloned()
                     .collect::<HashSet<_>>();
                 excluded.extend(common_ids.iter().cloned());
+                record_symmetric_bottoms(&left_commits, &right_commits, &common_ids, &mut bottoms);
                 insert_commits_with_side(
                     left_commits,
                     RevListSide::Left,
@@ -388,6 +418,37 @@ pub(super) async fn resolve_revision_selection(
                     &mut sides,
                 );
             }
+            EvaluatedRevInput::Symmetric {
+                left,
+                right,
+                negated: true,
+            } => {
+                let left_id = resolve_commit(left).await?;
+                let right_id = resolve_commit(right).await?;
+                bottoms.insert(left_id.to_string());
+                bottoms.insert(right_id.to_string());
+                let left_commits = reachable_commits_from_hash(left_id, first_parent).await?;
+                let right_commits = reachable_commits_from_hash(right_id, first_parent).await?;
+                let left_ids = commit_id_set(&left_commits);
+                let right_ids = commit_id_set(&right_commits);
+                let common_ids = left_ids
+                    .intersection(&right_ids)
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                if no_walk {
+                    excluded.insert(left_id.to_string());
+                    excluded.insert(right_id.to_string());
+                } else {
+                    excluded.extend(left_ids.iter().cloned());
+                    excluded.extend(right_ids.iter().cloned());
+                }
+                for commit in left_commits {
+                    let id = commit.id.to_string();
+                    if common_ids.contains(&id) && included_ids.insert(id) {
+                        included.push(commit);
+                    }
+                }
+            }
         }
     }
 
@@ -395,15 +456,47 @@ pub(super) async fn resolve_revision_selection(
         .into_iter()
         .filter(|commit| !excluded.contains(&commit.id.to_string()))
         .collect::<Vec<_>>();
-    let input = input_terms.join(" ");
+    let input = display_inputs.join(" ");
 
     Ok(RevListSelection {
         input,
-        inputs: input_terms,
+        inputs: display_inputs,
         commits,
         sides,
         excluded,
+        bottoms,
     })
+}
+
+fn record_symmetric_bottoms(
+    left_commits: &[Commit],
+    right_commits: &[Commit],
+    common_ids: &HashSet<String>,
+    bottoms: &mut HashSet<String>,
+) {
+    if let Some(first) = left_commits.first() {
+        let id = first.id.to_string();
+        if common_ids.contains(&id) {
+            bottoms.insert(id);
+        }
+    }
+    if let Some(first) = right_commits.first() {
+        let id = first.id.to_string();
+        if common_ids.contains(&id) {
+            bottoms.insert(id);
+        }
+    }
+    for commit in left_commits.iter().chain(right_commits.iter()) {
+        if !common_ids.contains(&commit.id.to_string()) {
+            for parent in &commit.parent_commit_ids {
+                // SHALLOW-DISPLAY: boundary check against already-walked common_ids
+                let pid = parent.to_string();
+                if common_ids.contains(&pid) {
+                    bottoms.insert(pid);
+                }
+            }
+        }
+    }
 }
 
 fn normalized_inputs(specs: &[String], default_to_head: bool) -> Vec<String> {
@@ -416,7 +509,7 @@ fn normalized_inputs(specs: &[String], default_to_head: bool) -> Vec<String> {
     }
 }
 
-fn parse_revision_term(input: &str) -> RevisionTerm<'_> {
+pub(super) fn parse_revision_term(input: &str) -> RevisionTerm<'_> {
     if let Some(spec) = input.strip_prefix('^')
         && !spec.is_empty()
     {
@@ -464,12 +557,6 @@ async fn include_tip(
     Ok(())
 }
 
-/// `--no-walk`: exclude only the named tip, not its ancestry.
-async fn exclude_tip(spec: &str, excluded: &mut HashSet<String>) -> CliResult<()> {
-    excluded.insert(resolve_commit(spec).await?.to_string());
-    Ok(())
-}
-
 async fn include_reachable(
     spec: &str,
     first_parent: bool,
@@ -484,13 +571,13 @@ async fn include_reachable(
     Ok(())
 }
 
-async fn exclude_reachable(
-    spec: &str,
+async fn exclude_reachable_from_hash(
+    commit: ObjectHash,
     first_parent: bool,
     excluded: &mut HashSet<String>,
 ) -> CliResult<()> {
     excluded.extend(
-        reachable_commits(spec, first_parent)
+        reachable_commits_from_hash(commit, first_parent)
             .await?
             .into_iter()
             .map(|commit| commit.id.to_string()),
@@ -500,6 +587,13 @@ async fn exclude_reachable(
 
 async fn reachable_commits(spec: &str, first_parent: bool) -> CliResult<Vec<Commit>> {
     let commit = resolve_commit(spec).await?;
+    reachable_commits_from_hash(commit, first_parent).await
+}
+
+async fn reachable_commits_from_hash(
+    commit: ObjectHash,
+    first_parent: bool,
+) -> CliResult<Vec<Commit>> {
     if first_parent {
         first_parent_reachable_commits(commit)
     } else {

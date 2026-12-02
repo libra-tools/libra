@@ -3730,3 +3730,307 @@ fn lf05_machine_consistency() {
         "--machine output must be a single compact JSON line"
     );
 }
+
+// ---------------------------------------------------------------------------
+// LF-06 & LF-06D (issues/542.md): `--format` bounded atom set, syntax errors,
+// and object/stage metadata atoms
+// ---------------------------------------------------------------------------
+
+fn setup_lf06_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("alpha.txt"), "hello\n").unwrap();
+    fs::write(root.join("sub/beta.txt"), "world\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(root.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(root.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "alpha.txt", "sub/beta.txt", "run.sh"], root),
+        "add lf06 files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "lf06 base"], root),
+        "commit lf06 base",
+    );
+    repo
+}
+
+/// LF-06 AC1, AC2, AC3 (issues/542.md): `%(path)` matches Git byte-for-byte
+/// (root, subdir, `--full-name`), `%x09` emits byte `0x09`, `%%` emits literal
+/// `%`, and `-z` terminates each formatted record with NUL.
+#[test]
+fn lf06_core_contract() {
+    let repo = setup_lf06_repo();
+    let root = repo.path();
+
+    // AC1: `%(path)` matches plain `ls-files` byte-for-byte from repo root.
+    let plain = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&plain, "plain ls-files");
+    let fmt_path = run_libra_command(&["ls-files", "--format=%(path)"], root);
+    assert_cli_success(&fmt_path, "ls-files --format=%(path)");
+    assert_eq!(
+        fmt_path.stdout, plain.stdout,
+        "%(path) must match default ls-files output byte-for-byte"
+    );
+
+    // AC1: `%(path)` respects cwd-relative display in subdirectory and `--full-name`.
+    let sub_dir = root.join("sub");
+    let fmt_sub = run_libra_command(&["ls-files", "--format=%(path)"], &sub_dir);
+    assert_cli_success(&fmt_sub, "subdir --format=%(path)");
+    assert_eq!(fmt_sub.stdout, b"beta.txt\n");
+
+    let fmt_sub_full =
+        run_libra_command(&["ls-files", "--full-name", "--format=%(path)"], &sub_dir);
+    assert_cli_success(&fmt_sub_full, "subdir --full-name --format=%(path)");
+    assert_eq!(fmt_sub_full.stdout, b"sub/beta.txt\n");
+
+    // AC2: `%x09` emits raw byte 0x09 (TAB), `%x41` emits 'A', `%%` emits '%'.
+    let fmt_tab = run_libra_command(
+        &["ls-files", "--format=100%%%x09%x41%x09%(path)", "alpha.txt"],
+        root,
+    );
+    assert_cli_success(&fmt_tab, "--format with %x09 and %%");
+    assert_eq!(fmt_tab.stdout, b"100%\tA\talpha.txt\n");
+
+    // AC3: `-z` terminates each formatted record with NUL (`0x00`).
+    let fmt_z = run_libra_command(
+        &[
+            "ls-files",
+            "-z",
+            "--format=%(path)",
+            "alpha.txt",
+            "sub/beta.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_z, "-z --format=%(path)");
+    assert_eq!(fmt_z.stdout, b"alpha.txt\0sub/beta.txt\0");
+}
+
+/// LF-06 AC4 & AC5 (issues/542.md): unknown atoms (e.g. `%(unknown)`, `%()`)
+/// and malformed `%` escapes fail before rendering with exit 128 and empty stdout.
+#[test]
+fn lf06_unknown_atom_stdout() {
+    let repo = setup_lf06_repo();
+    let root = repo.path();
+
+    for bad_fmt in [
+        "%(unknown)",
+        "%()",
+        "%(path) %(nope)",
+        "%xZZ%(path)",
+        "%x0",
+        "%a%(path)",
+        "%(path)%",
+    ] {
+        let arg = format!("--format={bad_fmt}");
+        let out = run_libra_command(&["ls-files", &arg], root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for {arg}, got status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty on rejected {arg}, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// LF-06 AC6 & AC7 (issues/542.md): unclosed atoms (e.g. `%(path`) fail before
+/// rendering with exit 128 and empty stdout.
+#[test]
+fn lf06_unclosed_atom_stdout() {
+    let repo = setup_lf06_repo();
+    let root = repo.path();
+
+    for bad_fmt in ["%(path", "prefix-%(objectname", "%("] {
+        let arg = format!("--format={bad_fmt}");
+        let out = run_libra_command(&["ls-files", &arg], root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for unclosed {arg}, got status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty on unclosed {arg}, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// LF-06 read-only invariant: valid and invalid `--format` runs never mutate
+/// `.libra` (index, objects, refs) or the working tree.
+#[test]
+fn lf06_read_only() {
+    use std::collections::BTreeMap;
+
+    fn snapshot_tree(base: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let rel = p
+                    .strip_prefix(base)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.starts_with(".libra-test-home")
+                    || rel.ends_with(".lock")
+                    || rel.ends_with("-wal")
+                    || rel.ends_with("-shm")
+                    || rel.ends_with("-journal")
+                    || rel == ".libra/libra.db"
+                    || rel == ".libra/libra.redb"
+                    || rel.starts_with(".libra/redb/")
+                    || rel.starts_with(".libra/object-index-repair-locks")
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    walk(base, &p, out);
+                } else if meta.is_file()
+                    && let Ok(bytes) = fs::read(&p)
+                {
+                    out.insert(rel, bytes);
+                }
+            }
+        }
+        walk(base, base, &mut out);
+        out
+    }
+
+    let repo = setup_lf06_repo();
+    let root = repo.path();
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_tree(root);
+
+    let ok_out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=%(objectmode) %(objectname) %(stage)%x09%(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&ok_out, "valid --format");
+
+    let bad_out = run_libra_command(&["ls-files", "--format=%(unknown)"], root);
+    assert_eq!(bad_out.status.code(), Some(128));
+
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_tree(root);
+    assert_eq!(
+        refs_after, refs_before,
+        "ls-files --format must not mutate refs"
+    );
+    assert_eq!(
+        after, before,
+        "ls-files --format must remain strictly read-only"
+    );
+}
+
+/// LF-06D AC1, AC2, AC3 (issues/542.md): `%(objectmode)`, `%(objectname)`, and
+/// `%(stage)` match Git / `--stage` output byte-for-byte across regular files,
+/// executable modes, conflict stages 1/2/3, and `--abbrev`.
+#[test]
+fn lf06d_object_stage_atoms() {
+    // Part 1: regular & executable files — exact TC-3393 parity between `--stage`
+    // and `--format=%(objectmode) %(objectname) %(stage)%x09%(path)`.
+    let repo = setup_lf06_repo();
+    let root = repo.path();
+
+    let stage_out = run_libra_command(&["ls-files", "--stage"], root);
+    assert_cli_success(&stage_out, "ls-files --stage");
+
+    let fmt_out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=%(objectmode) %(objectname) %(stage)%x09%(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_out, "ls-files --format stage parity");
+    assert_eq!(
+        fmt_out.stdout, stage_out.stdout,
+        "--format='%(objectmode) %(objectname) %(stage)%x09%(path)' must match --stage byte-for-byte"
+    );
+
+    // Individual atom checks + `--abbrev=8` on `%(objectname)`.
+    let mode_out = run_libra_command(&["ls-files", "--format=%(objectmode)", "alpha.txt"], root);
+    assert_cli_success(&mode_out, "%(objectmode) alpha.txt");
+    assert_eq!(mode_out.stdout, b"100644\n");
+
+    #[cfg(unix)]
+    {
+        let exec_mode = run_libra_command(&["ls-files", "--format=%(objectmode)", "run.sh"], root);
+        assert_cli_success(&exec_mode, "%(objectmode) run.sh");
+        assert_eq!(exec_mode.stdout, b"100755\n");
+    }
+
+    let full_oid = run_libra_command(&["ls-files", "--format=%(objectname)", "alpha.txt"], root);
+    assert_cli_success(&full_oid, "%(objectname) alpha.txt");
+    let full_oid_str = String::from_utf8_lossy(&full_oid.stdout).trim().to_string();
+    assert!(
+        full_oid_str.len() == 40 || full_oid_str.len() == 64,
+        "expected full object hash, got: {full_oid_str}"
+    );
+    assert!(full_oid_str.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let abbrev_oid = run_libra_command(
+        &[
+            "ls-files",
+            "--abbrev=8",
+            "--format=%(objectname)",
+            "alpha.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&abbrev_oid, "--abbrev=8 %(objectname)");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev_oid.stdout).trim(),
+        &full_oid_str[..8]
+    );
+
+    // Part 2: conflict stages 1/2/3 in `%(stage)` also match `--stage` byte-for-byte.
+    let conflict_repo = setup_lf05_dedup_repo();
+    let croot = conflict_repo.path();
+    let conflict_stage = run_libra_command(&["ls-files", "--stage", "conf.txt"], croot);
+    assert_cli_success(&conflict_stage, "conflict --stage");
+    let conflict_fmt = run_libra_command(
+        &[
+            "ls-files",
+            "--format=%(objectmode) %(objectname) %(stage)%x09%(path)",
+            "conf.txt",
+        ],
+        croot,
+    );
+    assert_cli_success(&conflict_fmt, "conflict --format");
+    assert_eq!(
+        conflict_fmt.stdout, conflict_stage.stdout,
+        "conflict stages 1/2/3 must match --stage byte-for-byte"
+    );
+
+    let stages_only = run_libra_command(&["ls-files", "--format=%(stage)", "conf.txt"], croot);
+    assert_cli_success(&stages_only, "%(stage) conf.txt");
+    assert_eq!(stages_only.stdout, b"1\n2\n3\n");
+}

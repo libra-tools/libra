@@ -895,12 +895,36 @@ impl GitStore for SqliteGitStore {
         keys: &[RefKey],
         fail_after_first_for_test: bool,
     ) -> StorageResult<()> {
-        if keys.is_empty() {
+        let items: Vec<(RefKey, Option<String>)> =
+            keys.iter().cloned().map(|key| (key, None)).collect();
+        let failpoint = fail_after_first_for_test.then_some("LIBRA_TEST_TAG_FAIL_DELETE failpoint");
+        self.delete_refs_with_reflogs_batch_atomic(&items, failpoint)
+            .await
+    }
+
+    async fn delete_refs_with_reflogs_batch_atomic(
+        &self,
+        keys_and_reflog_names: &[(RefKey, Option<String>)],
+        failpoint_after_first_for_test: Option<&str>,
+    ) -> StorageResult<()> {
+        if keys_and_reflog_names.is_empty() {
             return Ok(());
         }
         self.ensure_writable()?;
-        for key in keys {
+        for (key, reflog_name) in keys_and_reflog_names {
             validate_ref_key(key)?;
+            if let Some(name) = reflog_name {
+                if name.is_empty() || name.contains('\0') {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: "reflog ref_name must be non-empty".to_string(),
+                    });
+                }
+                if name == REFLOG_HEAD_REF_NAME && !key.is_worktree_local() {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: "HEAD reflog deletion requires a LocalHead ref key".to_string(),
+                    });
+                }
+            }
         }
         let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
             map_sqlite_db_err(
@@ -909,7 +933,7 @@ impl GitStore for SqliteGitStore {
                 err,
             )
         })?;
-        for (idx, key) in keys.iter().enumerate() {
+        for (idx, (key, reflog_name)) in keys_and_reflog_names.iter().enumerate() {
             let Some(existing) = find_ref_model_in_conn(&txn, key).await? else {
                 let _ = txn.rollback().await;
                 return Err(StorageBackendError::BackendInternal {
@@ -922,10 +946,27 @@ impl GitStore for SqliteGitStore {
                 .map_err(|err| {
                     map_sqlite_db_err(DatabaseRole::Repository, "delete git ref in batch", err)
                 })?;
-            if fail_after_first_for_test && idx == 0 {
+            if let Some(name) = reflog_name {
+                let mut del =
+                    reflog::Entity::delete_many().filter(reflog::Column::RefName.eq(name.as_str()));
+                if name == REFLOG_HEAD_REF_NAME {
+                    del = match key.worktree_id() {
+                        Some(wt) => del.filter(reflog::Column::WorktreeId.eq(wt)),
+                        None => del.filter(reflog::Column::WorktreeId.is_null()),
+                    };
+                } else {
+                    del = del.filter(reflog::Column::WorktreeId.is_null());
+                }
+                del.exec(&txn).await.map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete reflog rows in batch", err)
+                })?;
+            }
+            if idx == 0
+                && let Some(detail) = failpoint_after_first_for_test
+            {
                 let _ = txn.rollback().await;
                 return Err(StorageBackendError::BackendInternal {
-                    detail: "LIBRA_TEST_TAG_FAIL_DELETE failpoint".to_string(),
+                    detail: detail.to_string(),
                 });
             }
         }

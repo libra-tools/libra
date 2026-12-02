@@ -5300,6 +5300,21 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
+    // RL-06 / ADR-RL-06: scan the post-`rev-list` argv tokens in order so
+    // `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--glob`,
+    // `--exclude`, and RL-05 implicit-path ordering preserve exact argv order.
+    if let Commands::RevList(ref mut rev_list_args) = args.command {
+        let mut built = root_cmd.clone();
+        built.build();
+        if let Some((rev_list_idx, _)) = find_subcommand_index(&argv)
+            && let Some(rev_list_cmd) = built.find_subcommand("rev-list")
+        {
+            rev_list_args.scanned_inputs = Some(command::rev_list_input::scan_rev_list_inputs(
+                &argv[rev_list_idx + 1..],
+                rev_list_cmd,
+            ));
+        }
+    }
     if args.bare {
         crate::utils::util::set_global_bare_context(true);
         if let Commands::Init(init) = &mut args.command {

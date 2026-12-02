@@ -572,6 +572,32 @@ pub(super) fn diff_status_code(file: &DiffFileStat) -> char {
 pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -> String {
     let mut output = String::new();
     for file in &result.files {
+        if let Some(parents) = &file.combined_parents {
+            let colons = ":".repeat(parents.len());
+            let mut modes = String::new();
+            for parent in parents {
+                let _ = write!(modes, "{} ", raw_mode(parent.mode));
+            }
+            modes.push_str(&raw_mode(file.new_mode));
+
+            let mut oids = String::new();
+            for parent in parents {
+                let _ = write!(oids, "{} ", raw_id(parent.id, full_ids));
+            }
+            oids.push_str(&raw_id(file.new_id, full_ids));
+
+            let statuses: String = parents.iter().map(|parent| parent.status).collect();
+            let metadata = format!("{colons}{modes} {oids} {statuses}");
+            if null {
+                output.push_str(&metadata);
+                output.push('\0');
+                output.push_str(&file.path);
+                output.push('\0');
+            } else {
+                let _ = writeln!(output, "{metadata}\t{}", file.path);
+            }
+            continue;
+        }
         let status = diff_status_code(file);
         let status_field = if status == 'R' {
             format!("R{:03}", file.similarity.unwrap_or(0))

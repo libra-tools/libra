@@ -67,7 +67,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | Old commit | | `--old <COMMIT>` | 指定比较的“旧”侧。使用 `--staged` 时默认为 HEAD，否则默认为索引。 |
 | New commit | | `--new <COMMIT>` | 指定“新”侧。需要 `--old`。与 `--staged` 冲突。 |
 | Staged | | `--staged` | 比较 HEAD 和索引（已暂存更改）。与 `--new` 冲突。 |
-| 修订 | | 位置参数 | 最多两个前导修订，Git 风格：`diff A`（A 对工作树）、`diff A B`（≡`A..B`）、`diff A..B`、`diff A...B`（merge-base 对 B）、`diff --staged A`（A 对索引）。给出 `--old`/`--new` 时不做修订解释。 |
+| 修订 | | 位置参数 | 前导修订，Git 风格：`diff A`（A 对工作树）、`diff A B`（≡`A..B`）、`diff A..B`、`diff A...B`（merge-base 对 B）、`diff --staged A`（A 对索引；`--staged` 带 2 个及以上修订报 `LBR-CLI-002`），以及 3 个及以上修订的合并比较，如 `diff --name-only HEAD HEAD^ HEAD^2` 或 `diff --cc --raw M P1 P2`（首个修订为结果树，其余为父树；3+ 修订目前仅支持 `--name-only` 与 `--raw`/`--cc --raw`，其余格式以 `LBR-UNSUPPORTED-001` 拒绝）。给出 `--old`/`--new` 时不做修订解释。 |
 | Pathspec | | 位置参数 | 一个或多个文件或目录，用于限制 diff（位于修订之后；用 `--` 强制按路径解读）。支持精确文件、目录前缀、默认通配符，以及 `:(top)` / `:(exclude)` / `:(icase)` / `:(literal)` / `:(glob)` magic。`--` 前的路径须存在，或带有通配符语法 / 已支持的 pathspec magic；`--` 后的路径原样接受。 |
 | Algorithm | | `--algorithm <name>` | 选择 `myers`（默认）、`myersMinimal`、`patience` 或 `histogram`；全部都是真实后端。Libra 不设置 diff deadline，所以 Myers-minimal 与 Myers 输出等价。 |
 | Minimal | | `--minimal` | 请求最短 Myers 编辑脚本，等价于 `--algorithm=myersMinimal`；不会替换显式选择的 Patience/Histogram/Anchored。 |
@@ -77,7 +77,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | Output file | | `--output <FILENAME>` | 将人类可读输出写入文件而不是 stdout。在 `--json` 模式中忽略。 |
 | Name only | | `--name-only` | 只显示已更改文件名。 |
 | Name status | | `--name-status` | 显示已更改文件名和状态字母（适用时为 A/D/M/R/T/U）。 |
-| Raw | | `--raw` | 输出 Git 形状的 `:<oldmode> <newmode> <oldid> <newid> <status>\t<path>` 记录。ID 缩写为 7 字符；工作树或缺失侧为零。重命名带 `R<score>` 与旧/新路径。任意路径名请配合 `-z`。 |
+| Raw | | `--raw` | 输出 Git 形状的 `:<oldmode> <newmode> <oldid> <newid> <status>\t<path>` 记录。ID 缩写为 7 字符；工作树或缺失侧为零。重命名带 `R<score>` 与旧/新路径。对于 3 个及以上修订（`diff --raw M P1 P2` 或 `diff --cc --raw M P1 P2`），输出 Git combined raw 记录（每个父一列冒号、所有父与结果的 mode/ID 以及逐父状态字母）。任意路径名请配合 `-z`。 |
+| Combined raw | | `--cc` | 配合 `--raw` 用于 3 个及以上修订的 combined raw 输出（`libra diff --cc --raw <result> <parent1> <parent2>...`）。不带 `--raw` 的 dense combined patch 以及少于 3 个修订（含单修订、工作区或未合并索引）上的 `--cc` 继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
 | Word diff | | `--word-diff[=<mode>]` | 以单词粒度重新渲染补丁。MODE 为 `plain`（默认；删除词 `[-…-]`、新增词 `{+…+}`）、`color`（终端着色、无括号）、`porcelain`（每 token 一行，` `/`-`/`+` 前缀，`~` 标记换行）或 `none`（常规补丁）。词按空白分隔。须写作 `--word-diff` 或 `--word-diff=<mode>`。 |
 | 单词正则 | | `--word-diff-regex=<REGEX>` | 把每个非重叠 Rust regex 匹配当作词；匹配间文本不参与比较（旧侧分隔符消失，新侧分隔符保留可见）。跨换行匹配在换行处截断。单独使用时隐含 plain mode；显式 `--word-diff=none` 关闭渲染。无效 regex 在 config、progress、textconv、external driver 之前以 `LBR-CLI-002` 失败。 |
 | 单词着色 | | `--color-words[=<REGEX>]` | `--word-diff=color` 的简写，可附同一自定义分词 regex。自动颜色策略下，即使 stdout 被重定向也输出单词颜色；显式全局 `--color=never` 仍禁止 ANSI。只能裸用或使用等号形式；两种 regex 同时给出时，显式 `--word-diff-regex` 优先。 |

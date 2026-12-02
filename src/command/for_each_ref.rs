@@ -179,8 +179,13 @@ pub async fn execute_safe(args: ForEachRefArgs, output: &OutputConfig) -> CliRes
     };
     // Resolve each branch's upstream tracking ref for `%(upstream)`.
     let upstreams = resolve_upstreams(&result).await;
-    // Resolve each branch's push tracking ref for `%(push)`.
-    let pushes = resolve_pushes(&result).await;
+    // Resolve each branch's push tracking ref for `%(push)` (only when the
+    // format references `%(push`, reusing `util::resolve_push_ref_for_branch`).
+    let pushes = if format_uses_push_atom(args.format.as_deref()) {
+        resolve_pushes(&result).await?
+    } else {
+        HashMap::new()
+    };
     // Resolve which worktree has each branch checked out for `%(worktreepath)`
     // (only when the atom is present — it touches the worktree registry + a
     // scoped HEAD read per worktree).
@@ -237,57 +242,43 @@ async fn resolve_upstreams(entries: &[RefEntry]) -> HashMap<String, String> {
     map
 }
 
-/// Resolve a Git config variable case-insensitively in its variable name (the
-/// segment after `prefix`) — Git config variable names are case-insensitive, so
-/// both the documented camelCase spelling (e.g. `pushRemote`) and the lowercase
-/// form emitted by `git config --list` / imports (`pushremote`) resolve to the
-/// same logical variable. See [`ConfigKv::get_var_case_insensitive`] for the
-/// single-row-vs-anomaly semantics.
-async fn config_var(prefix: &str, variable: &str) -> Option<String> {
-    ConfigKv::get_var_case_insensitive(prefix, variable)
-        .await
-        .ok()
-        .flatten()
-        .map(|entry| entry.value)
+fn format_uses_push_atom(format: Option<&str>) -> bool {
+    format.is_some_and(|f| f.contains("%(push"))
 }
 
-/// Map each `refs/heads/<branch>` entry to its push tracking ref for `%(push)`.
-/// The push remote follows Git's precedence — `branch.<name>.pushRemote`, then
-/// `remote.pushDefault`, then `branch.<name>.remote` — combined with
-/// `branch.<name>.merge` to form `refs/remotes/<push-remote>/<branch>`. Like
-/// `resolve_upstreams`, this is a config-derived computation (the standard refspec);
-/// it does not check that the tracking ref exists and does not model custom refspecs.
-async fn resolve_pushes(entries: &[RefEntry]) -> HashMap<String, String> {
+/// Map each `refs/heads/<branch>` entry to its push tracking ref for `%(push)`
+/// by reusing the shared Git `branch_get_push_1` resolver in
+/// [`crate::utils::util::resolve_push_ref_for_branch`] (BR-28 / #684).
+///
+/// Branches with no push destination (missing upstream, triangular `simple`
+/// mismatch, `push.default=nothing`, etc.) resolve to empty string (omitted
+/// from the map), matching Git `ref-filter.c`. Malformed `push.default` values
+/// and config storage read failures propagate as non-zero CLI errors.
+async fn resolve_pushes(entries: &[RefEntry]) -> CliResult<HashMap<String, String>> {
+    use crate::utils::util::{PushRefResolution, resolve_push_ref_for_branch};
+
     let mut map = HashMap::new();
-    let push_default = config_var("remote.", "pushDefault").await;
     for entry in entries {
         let Some(branch) = entry.refname.strip_prefix("refs/heads/") else {
             continue;
         };
-        let mut push_remote = config_var(&format!("branch.{branch}."), "pushRemote")
-            .await
-            .or_else(|| push_default.clone());
-        if push_remote.is_none() {
-            push_remote = ConfigKv::get(&format!("branch.{branch}.remote"))
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.value);
-        }
-        let merge = ConfigKv::get(&format!("branch.{branch}.merge"))
-            .await
-            .ok()
-            .flatten()
-            .map(|e| e.value);
-        if let (Some(push_remote), Some(merge)) = (push_remote, merge) {
-            let merge_short = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-            map.insert(
-                entry.refname.clone(),
-                format!("refs/remotes/{push_remote}/{merge_short}"),
-            );
+        match resolve_push_ref_for_branch(branch).await {
+            Ok(PushRefResolution::Ref(full_ref)) => {
+                map.insert(entry.refname.clone(), full_ref);
+            }
+            Ok(PushRefResolution::NoDestination(_)) => {}
+            Ok(PushRefResolution::MalformedConfig(msg)) => {
+                return Err(CliError::fatal(msg)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128));
+            }
+            Err(err) => {
+                return Err(CliError::fatal(err.to_string())
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+            }
         }
     }
-    map
+    Ok(map)
 }
 
 /// Map each branch refname to the absolute path of the worktree that has it
@@ -1500,7 +1491,11 @@ async fn render_ref_entries_format_lines(
         Head::Detached(_) => None,
     };
     let upstreams = resolve_upstreams(entries).await;
-    let pushes = resolve_pushes(entries).await;
+    let pushes = if format_uses_push_atom(Some(format)) {
+        resolve_pushes(entries).await?
+    } else {
+        HashMap::new()
+    };
     let worktree_paths = if format.contains("%(worktreepath)") {
         worktree_paths_by_ref().await
     } else {
@@ -1636,9 +1631,12 @@ fn render_format(
         .unwrap_or("");
     let upstream_short = upstream.strip_prefix("refs/remotes/").unwrap_or(upstream);
     // `%(push)`: the push-tracking ref (empty when none); `:short` strips the
-    // `refs/remotes/` prefix.
+    // `refs/remotes/` or `refs/heads/` prefix.
     let push = pushes.get(&entry.refname).map(String::as_str).unwrap_or("");
-    let push_short = push.strip_prefix("refs/remotes/").unwrap_or(push);
+    let push_short = push
+        .strip_prefix("refs/remotes/")
+        .or_else(|| push.strip_prefix("refs/heads/"))
+        .unwrap_or(push);
     // Commit-field atoms (`%(subject)`, author/committer name+email) require
     // loading the ref's object. Load it once, only when at least one such atom
     // is present, to avoid extra object reads.

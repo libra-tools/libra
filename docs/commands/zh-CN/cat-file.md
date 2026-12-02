@@ -37,7 +37,7 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `-s` | | 打印对象大小（字节）。 |
 | `-p` | | 美化打印对象内容。 |
 | `-e` | | 检查对象是否存在。不带 `--json` 时仅退出状态（0 = 存在，1 = 缺失），无 stdout；带 `--json`/`--machine` 时输出 `{ "exists": bool }`，并保持相同退出码。 |
-| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`）。可选格式原子 `%(objectname)`/`%(objecttype)`/`%(objectsize)`。 |
+| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`）。可选格式原子：`%(objectname)`、`%(objecttype)`、`%(objectsize)`、`%(objectmode)`（tree/index 路径解析出的 6 位八进制 mode，其余情况为空）、`%(rest)`（stdin batch 模式中首个 ASCII 空格或制表符之后的内容；`--batch-command` 与 `--batch-all-objects` 下为空）及 `%%`（字面 `%`）。格式串在读取 stdin 前预检：`%(deltabase)` 与 `%(objectsize:disk)` 显式报不支持（`LBR-UNSUPPORTED-001`，退出 128），未知或未闭合原子报 `fatal: bad cat-file format: …`（`LBR-CLI-002`，退出 128）。 |
 | `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行。 |
 | `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效。 |
 | `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次（覆盖先前的 `--no-buffer`）。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
@@ -229,7 +229,7 @@ Libra 的 AI 代理基础设施将流程产物（intents、plans、tasks、runs�
 
 ### Batch 模式与结构化输出
 
-Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info <object>`、`contents <object>` 与 `flush`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` / `--no-buffer`（后者覆盖前者）控制缓冲（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 以 `fatal: flush is only for --buffer mode` 退出 128，且 `--buffer`/`--no-buffer` 需配合 batch 模式）。`--follow-symlinks` 未公开。
+Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info <object>`、`contents <object>` 与 `flush`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` / `--no-buffer`（后者覆盖前者）控制缓冲（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 以 `fatal: flush is only for --buffer mode` 退出 128，且 `--buffer`/`--no-buffer` 需配合 batch 模式）。`--follow-symlinks` / `--no-follow-symlinks` 用于在 batch 模式下解析 `<tree-ish>:<path>` 时跟随对象树内符号链接。当 batch 格式串含 `%(rest)`（而非转义后的 `%%(rest)`）时，`--batch` 与 `--batch-check` 在 UTF-8 校验之前按首个 ASCII 空格或制表符切分输入行（仅跳过连续空格/制表符，`\v`/`\f` 等不作为分隔符），仅解析前段对象名并把后段原始字节原样写入 `%(rest)`（即使后段含非 UTF-8 字节；`--batch-command` 中 `%(rest)` 恒为空）。
 
 在 `--batch-command` 模式下，每行按 Git 命令表（`contents`、`info`、`flush`）解析：`contents`/`info` 的参数为单个空格之后的全部内容，原样传递、不做空白修剪（例如 `info  HEAD` 按 ` HEAD` 解析，`info HEAD extra` 按 `HEAD extra` 解析）。六类非法输入在刷出此前有效行的响应后以 `fatal:`（`LBR-CLI-002`、退出码 `128`）终止：`empty command in input`、`whitespace before command: '<行>'`、`unknown command: '<行>'`、`info requires arguments` / `contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`。Git 的 `mailmap` 与 `remote-object-info` 命令暂不支持，按未知命令拒绝。
 
@@ -247,7 +247,7 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 | 打印对象大小 | `-s` | `-s` | N/A |
 | 美化打印内容 | `-p` | `-p` | N/A（blob 使用 `jj file show`） |
 | 检查存在性 | `-e` | `-e` | N/A |
-| Batch 模式 | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`（带可选 `=<format>`），逐行流式处理且输入按字节安全处理，`--buffer` | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer` | N/A |
+| Batch 模式 | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`（支持 `%(objectname)`/`%(objecttype)`/`%(objectsize)`/`%(objectmode)`/`%(rest)`/`%%` 原子；`%(deltabase)`/`%(objectsize:disk)` 显式拒绝），逐行流式处理且输入按字节安全处理，`--buffer`、`-z`/`-Z`、`--follow-symlinks` | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer`, `-z`/`-Z`, `--follow-symlinks` | N/A |
 | AI 对象检查 | `--ai`, `--ai-type` | N/A | N/A |
 | AI 对象列出 | `--ai-list`, `--ai-list-types` | N/A | N/A |
 | JSON 输出 | `--json` | 无 | 无 |
@@ -281,6 +281,8 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 | 无效对象 / 修订或无法剥离（`Not a valid object name …`、`libra cat-file <object>: bad file`，T 型） | `LBR-CLI-003` | 129 |
 | `<type> <object>` 非法类型名（`invalid object type "<type>"`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
 | `--batch-command` 输入错误（`empty command in input`、`whitespace before command: '…'`、`unknown command: '…'`、`info requires arguments`、`contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
+| 非法 batch 格式串（`bad cat-file format: unknown atom '…'` / `unterminated atom`，D 型，读取 stdin 前校验） | `LBR-CLI-002` | 128 |
+| 不支持的 batch 格式原子（`%(deltabase)`、`%(objectsize:disk)`，X 型，读取 stdin 前校验） | `LBR-UNSUPPORTED-001` | 128 |
 | 位置参数个数 / 模式组合错误（`only two arguments allowed in <type> <object> mode, not <n>`、`too many arguments`、`<object> required with '-<c>'`、`batch modes take no arguments`、`<object> is required for Git object modes`，U/C 型） | `LBR-CLI-002` | 129 |
 | 无法读取对象数据 | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 

@@ -4179,6 +4179,25 @@ fn is_push_selector(selector: &str) -> bool {
     selector.eq_ignore_ascii_case("push")
 }
 
+fn strip_push_suffix(spec: &str) -> Option<&str> {
+    let body = spec.strip_suffix('}')?;
+    let (prefix, selector) = body.rsplit_once("@{")?;
+    is_push_selector(selector).then_some(prefix)
+}
+
+/// Outcome of resolving a branch's push destination ref (`@{push}` / `%(push)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushRefResolution {
+    /// Concrete tracking ref (e.g. `refs/remotes/origin/published` or `refs/heads/up`).
+    Ref(String),
+    /// Branch has no push destination under current push configuration (rendered
+    /// empty by `for-each-ref %(push)`, reported as an invalid ref by `rev-parse`).
+    NoDestination(String),
+    /// Malformed push configuration (e.g. invalid `push.default`), which
+    /// `for-each-ref %(push)` must surface as a non-zero error rather than empty.
+    MalformedConfig(String),
+}
+
 fn parse_git_bool_truthy(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -4362,20 +4381,21 @@ async fn resolve_push_tracking_atom_typed(
     resolve_object_atom_typed(full_ref).await
 }
 
-/// Resolve `@{push}` for `branch_name` following Git `remote.c:1975-2027`
-/// (`branch_get_push_1`):
+/// Resolve the push tracking ref name for `branch_name` following Git
+/// `remote.c:1975-2027` (`branch_get_push_1`):
 /// 1. Select push remote (`branch.<name>.pushRemote` -> `remote.pushDefault`
 ///    -> `branch.<name>.remote` -> unique remote -> `origin`, BR-25).
 /// 2. Apply explicit `remote.<r>.push` refspecs when configured (BR-26).
 /// 3. Apply `remote.<r>.mirror=true` via `tracking_for_push_dest` (BR-26).
 /// 4. Dispatch on `push.default`: `nothing`/`matching`/`current` (BR-26),
 ///    `upstream`/`tracking` (BR-25 — returns upstream directly without checking
-///    push remote), and `simple`/unset (kept fail-closed from BR-40 until
-///    BR-27 lands).
-async fn resolve_push_atom_typed(
+///    push remote), and `simple`/unset (`allow_simple = true` for `for-each-ref`
+///    `%(push)` in BR-28; `allow_simple = false` retains the BR-40 transitional
+///    guard for `rev-parse @{push}` until BR-27 lands).
+async fn resolve_push_ref_for_branch_inner(
     branch_name: &str,
-    display_name: &str,
-) -> Result<ResolvedAtom, CommitBaseError> {
+    allow_simple: bool,
+) -> Result<PushRefResolution, CommitBaseError> {
     let push_remote = resolve_push_remote_for_branch(branch_name).await?;
     let remote_prefix = format!("remote.{push_remote}.");
     let local_full_ref = format!("refs/heads/{branch_name}");
@@ -4394,13 +4414,18 @@ async fn resolve_push_atom_typed(
             .filter(|value| !value.trim().is_empty())
             .collect();
     if !push_refspecs.is_empty() {
-        let dest_ref = query_refspec_dst(&push_refspecs, &local_full_ref).ok_or_else(|| {
-            CommitBaseError::InvalidReference(format!(
+        let Some(dest_ref) = query_refspec_dst(&push_refspecs, &local_full_ref) else {
+            return Ok(PushRefResolution::NoDestination(format!(
                 "push refspecs for '{push_remote}' do not include '{branch_name}'"
-            ))
-        })?;
-        let tracking_ref = tracking_for_push_dest(&push_remote, &dest_ref).await?;
-        return resolve_push_tracking_atom_typed(&tracking_ref, display_name).await;
+            )));
+        };
+        return match tracking_for_push_dest(&push_remote, &dest_ref).await {
+            Ok(tracking_ref) => Ok(PushRefResolution::Ref(tracking_ref)),
+            Err(CommitBaseError::InvalidReference(msg)) => {
+                Ok(PushRefResolution::NoDestination(msg))
+            }
+            Err(err) => Err(err),
+        };
     }
 
     // 2. Mirror remote (`remote.<r>.mirror=true`, Git `remote.c:1992-1993`).
@@ -4415,8 +4440,13 @@ async fn resolve_push_atom_typed(
         .as_ref()
         .is_some_and(|entry| parse_git_bool_truthy(&entry.value))
     {
-        let tracking_ref = tracking_for_push_dest(&push_remote, &local_full_ref).await?;
-        return resolve_push_tracking_atom_typed(&tracking_ref, display_name).await;
+        return match tracking_for_push_dest(&push_remote, &local_full_ref).await {
+            Ok(tracking_ref) => Ok(PushRefResolution::Ref(tracking_ref)),
+            Err(CommitBaseError::InvalidReference(msg)) => {
+                Ok(PushRefResolution::NoDestination(msg))
+            }
+            Err(err) => Err(err),
+        };
     }
 
     // 3. `push.default` mode (unset defaults to `simple`, Git `remote.c:1995-2026`).
@@ -4436,26 +4466,149 @@ async fn resolve_push_atom_typed(
         .unwrap_or_else(|| "simple".to_string());
 
     match push_default.as_str() {
-        "nothing" => Err(CommitBaseError::InvalidReference(
+        "nothing" => Ok(PushRefResolution::NoDestination(
             "push has no destination (push.default is 'nothing')".to_string(),
         )),
-        "matching" | "current" => {
-            let tracking_ref = tracking_for_push_dest(&push_remote, &local_full_ref).await?;
-            resolve_push_tracking_atom_typed(&tracking_ref, display_name).await
-        }
+        "matching" | "current" => match tracking_for_push_dest(&push_remote, &local_full_ref).await
+        {
+            Ok(tracking_ref) => Ok(PushRefResolution::Ref(tracking_ref)),
+            Err(CommitBaseError::InvalidReference(msg)) => {
+                Ok(PushRefResolution::NoDestination(msg))
+            }
+            Err(err) => Err(err),
+        },
         "upstream" | "tracking" => {
             // Git `remote.c:2003-2004`: `upstream` returns the configured
             // upstream directly without requiring pushRemote == upstream remote.
-            resolve_upstream_atom_typed(branch_name, display_name).await
+            match resolve_branch_upstream_ref(branch_name).await {
+                Ok(UpstreamRef::Local(target)) => {
+                    Ok(PushRefResolution::Ref(format!("refs/heads/{target}")))
+                }
+                Ok(UpstreamRef::Remote { remote, branch }) => Ok(PushRefResolution::Ref(format!(
+                    "refs/remotes/{remote}/{branch}"
+                ))),
+                Err(CommitBaseError::InvalidReference(msg)) => {
+                    Ok(PushRefResolution::NoDestination(msg))
+                }
+                Err(err) => Err(err),
+            }
         }
-        "simple" => Err(CommitBaseError::InvalidReference(
-            "@{push} is not yet supported for push.default=simple".to_string(),
-        )),
+        "simple" => {
+            if !allow_simple {
+                return Ok(PushRefResolution::NoDestination(
+                    "@{push} is not yet supported for push.default=simple".to_string(),
+                ));
+            }
+            // Git `remote.c:2006-2025`: resolve both upstream tracking ref and
+            // `tracking_for_push_dest(push_remote, local_full_ref)`; succeed
+            // only when both exist and point to the exact same tracking ref.
+            let upstream = match resolve_branch_upstream_ref(branch_name).await {
+                Ok(up) => up,
+                Err(CommitBaseError::InvalidReference(msg)) => {
+                    return Ok(PushRefResolution::NoDestination(msg));
+                }
+                Err(err) => return Err(err),
+            };
+            let upstream_tracking = match upstream {
+                UpstreamRef::Local(target) => format!("refs/heads/{target}"),
+                UpstreamRef::Remote { remote, branch } => {
+                    let remote_dest = format!("refs/heads/{branch}");
+                    match tracking_for_push_dest(&remote, &remote_dest).await {
+                        Ok(tracking_ref) => tracking_ref,
+                        Err(CommitBaseError::InvalidReference(msg)) => {
+                            return Ok(PushRefResolution::NoDestination(msg));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            let push_tracking = if push_remote == "." {
+                local_full_ref
+            } else {
+                match tracking_for_push_dest(&push_remote, &local_full_ref).await {
+                    Ok(tracking_ref) => tracking_ref,
+                    Err(CommitBaseError::InvalidReference(msg)) => {
+                        return Ok(PushRefResolution::NoDestination(msg));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            if upstream_tracking == push_tracking {
+                Ok(PushRefResolution::Ref(upstream_tracking))
+            } else {
+                Ok(PushRefResolution::NoDestination(
+                    "cannot resolve 'simple' push to a single destination".to_string(),
+                ))
+            }
+        }
         _ => {
             let shown = raw_push_default.as_deref().unwrap_or(push_default.as_str());
-            Err(CommitBaseError::InvalidReference(format!(
+            Ok(PushRefResolution::MalformedConfig(format!(
                 "malformed value for push.default: {shown}"
             )))
+        }
+    }
+}
+
+/// Resolve a local branch's push tracking ref for `for-each-ref --format='%(push)'`
+/// (BR-28), reusing the shared Git `branch_get_push_1` logic.
+pub async fn resolve_push_ref_for_branch(
+    branch_name: &str,
+) -> Result<PushRefResolution, CommitBaseError> {
+    resolve_push_ref_for_branch_inner(branch_name, true).await
+}
+
+/// Resolve an `@{push}` (case-insensitive) or `<branch>@{push}` expression to
+/// its full target reference name (`refs/heads/...` or `refs/remotes/...`) for
+/// branch-name interpretation and `--set-upstream-to` (BR-29 / #684).
+///
+/// Returns `Ok(None)` when `spec` does not end with a `@{push}` selector.
+pub async fn resolve_push_spec(spec: &str) -> Result<Option<String>, CommitBaseError> {
+    let Some(prefix) = strip_push_suffix(spec) else {
+        return Ok(None);
+    };
+    let branch_name = if prefix.is_empty() || prefix == "HEAD" || prefix == "@" {
+        resolve_current_head_branch_name(spec).await?
+    } else if let Some(nth) = strip_prior_checkout_spec(prefix)? {
+        match resolve_prior_checkout_entry(nth, spec).await? {
+            PriorCheckoutTarget::Branch { name, .. } => name,
+            PriorCheckoutTarget::Detached { .. } => {
+                return Err(CommitBaseError::InvalidReference(format!(
+                    "@{{-{nth}}} does not refer to a branch"
+                )));
+            }
+        }
+    } else {
+        let candidate = prefix.strip_prefix("refs/heads/").unwrap_or(prefix);
+        match Branch::find_branch_result(candidate, None).await {
+            Ok(Some(_)) => candidate.to_string(),
+            Ok(None) => return Err(invalid_reference(spec)),
+            Err(error) => {
+                return Err(CommitBaseError::from_branch_store_error(
+                    format!("failed to look up branch '{candidate}' for '{spec}'"),
+                    error,
+                ));
+            }
+        }
+    };
+    match resolve_push_ref_for_branch_inner(&branch_name, false).await? {
+        PushRefResolution::Ref(full_ref) => Ok(Some(full_ref)),
+        PushRefResolution::NoDestination(msg) | PushRefResolution::MalformedConfig(msg) => {
+            Err(CommitBaseError::InvalidReference(msg))
+        }
+    }
+}
+
+async fn resolve_push_atom_typed(
+    branch_name: &str,
+    display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    match resolve_push_ref_for_branch_inner(branch_name, false).await? {
+        PushRefResolution::Ref(full_ref) => {
+            resolve_push_tracking_atom_typed(&full_ref, display_name).await
+        }
+        PushRefResolution::NoDestination(msg) | PushRefResolution::MalformedConfig(msg) => {
+            Err(CommitBaseError::InvalidReference(msg))
         }
     }
 }
@@ -4613,12 +4766,31 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         .ok_or_else(|| invalid_reference(spec))
 }
 
-fn resolve_tree_path_typed(
+/// Concrete object resolution result carrying optional mode context from
+/// tree-path (`<rev>:<path>`) or index-path (`:<path>`) lookups (ADR-CF-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectSpecResolution {
+    pub id: ObjectHash,
+    pub mode: Option<u32>,
+}
+
+fn tree_item_mode_to_u32(mode: git_internal::internal::object::tree::TreeItemMode) -> u32 {
+    use git_internal::internal::object::tree::TreeItemMode;
+    match mode {
+        TreeItemMode::Blob => 0o100644,
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Tree => 0o040000,
+        TreeItemMode::Commit => 0o160000,
+        TreeItemMode::Link => 0o120000,
+    }
+}
+
+fn resolve_tree_path_context_typed(
     root: ObjectHash,
     path_spec: &str,
     display_name: &str,
     relative_tree_path: bool,
-) -> Result<ObjectHash, CommitBaseError> {
+) -> Result<ObjectSpecResolution, CommitBaseError> {
     let mut current = peel_object_to_type_typed(root, Some(ObjectType::Tree), display_name)?;
     let resolved_path;
     let effective_path =
@@ -4629,7 +4801,10 @@ fn resolve_tree_path_typed(
             path_spec
         };
     if effective_path.is_empty() {
-        return Ok(current);
+        return Ok(ObjectSpecResolution {
+            id: current,
+            mode: Some(0o040000),
+        });
     }
 
     let components = effective_path.split('/').collect::<Vec<_>>();
@@ -4642,6 +4817,7 @@ fn resolve_tree_path_typed(
         )));
     }
 
+    let mut final_mode = None;
     for (index, component) in components.iter().enumerate() {
         let tree: Tree = load_object(&current).map_err(|error| {
             CommitBaseError::classify_storage_failure(format!(
@@ -4667,8 +4843,14 @@ fn resolve_tree_path_typed(
                 None
             },
         )?;
+        if index + 1 == components.len() {
+            final_mode = Some(tree_item_mode_to_u32(item.mode));
+        }
     }
-    Ok(current)
+    Ok(ObjectSpecResolution {
+        id: current,
+        mode: final_mode,
+    })
 }
 
 /// Convert a `./` or `../`-prefixed object-spec path relative to the current
@@ -4718,7 +4900,9 @@ fn parse_index_path_spec(rest: &str) -> (u8, &str) {
 ///
 /// `./` / `../` prefixes are resolved relative to the current directory; every
 /// other path is already repository-relative (Git's `resolve_relative_path`).
-async fn resolve_index_path_typed(name: &str) -> Result<ObjectHash, CommitBaseError> {
+async fn resolve_index_path_context_typed(
+    name: &str,
+) -> Result<ObjectSpecResolution, CommitBaseError> {
     let rest = &name[1..];
     let (stage, path_spec) = parse_index_path_spec(rest);
 
@@ -4732,8 +4916,11 @@ async fn resolve_index_path_typed(name: &str) -> Result<ObjectHash, CommitBaseEr
         ))
     })?;
 
-    if let Some(object_id) = index.get_hash(&path_name, stage) {
-        return Ok(object_id);
+    if let Some(entry) = index.get(&path_name, stage) {
+        return Ok(ObjectSpecResolution {
+            id: entry.hash,
+            mode: Some(entry.mode),
+        });
     }
     // Git reports `path '<p>' is in the index, but not at stage <n>` when the
     // requested stage is absent but any other stage of the path exists.
@@ -4994,11 +5181,12 @@ pub struct ObjectSpecOptions {
 }
 
 /// Single implementation for strict Git object specification resolution with
-/// explicit opt-in options (`auto_merge` and `relative_tree_path`).
-pub async fn resolve_object_spec_with_options_typed(
+/// explicit opt-in options (`auto_merge` and `relative_tree_path`), returning
+/// both the resolved object ID and optional entry mode context (ADR-CF-07).
+pub async fn resolve_object_spec_with_options_context_typed(
     name: &str,
     options: ObjectSpecOptions,
-) -> Result<ObjectHash, CommitBaseError> {
+) -> Result<ObjectSpecResolution, CommitBaseError> {
     if options.auto_merge {
         for pseudo in [
             crate::internal::pseudo_ref::PseudoRef::AutoMerge,
@@ -5016,7 +5204,7 @@ pub async fn resolve_object_spec_with_options_typed(
             return match refs.resolve(pseudo).await {
                 Ok(Some(value)) => {
                     let projected_spec = format!("{}{suffix}", value.oid);
-                    Box::pin(resolve_object_spec_with_options_typed(
+                    Box::pin(resolve_object_spec_with_options_context_typed(
                         &projected_spec,
                         ObjectSpecOptions {
                             auto_merge: false,
@@ -5037,20 +5225,60 @@ pub async fn resolve_object_spec_with_options_typed(
     if let Some(rest) = name.strip_prefix(':')
         && !rest.starts_with('/')
     {
-        return resolve_index_path_typed(name).await;
+        return resolve_index_path_context_typed(name).await;
     }
     // `:/<pattern>` (RV-02) has no `<rev>:` part — it is a revision atom.
     if name.starts_with(":/") {
-        return resolve_revision_expression_typed(name).await;
+        return Ok(ObjectSpecResolution {
+            id: resolve_revision_expression_typed(name).await?,
+            mode: None,
+        });
     }
     if let Some((revision, tree_path)) = split_tree_path_spec(name) {
         if revision.is_empty() {
             return Err(invalid_reference(name));
         }
         let root = resolve_revision_expression_typed(revision).await?;
-        return resolve_tree_path_typed(root, tree_path, name, options.relative_tree_path);
+        return resolve_tree_path_context_typed(root, tree_path, name, options.relative_tree_path);
     }
-    resolve_revision_expression_typed(name).await
+    Ok(ObjectSpecResolution {
+        id: resolve_revision_expression_typed(name).await?,
+        mode: None,
+    })
+}
+
+/// Single implementation for strict Git object specification resolution with
+/// explicit opt-in options (`auto_merge` and `relative_tree_path`).
+pub async fn resolve_object_spec_with_options_typed(
+    name: &str,
+    options: ObjectSpecOptions,
+) -> Result<ObjectHash, CommitBaseError> {
+    resolve_object_spec_with_options_context_typed(name, options)
+        .await
+        .map(|resolved| resolved.id)
+}
+
+/// Resolve one strict Git object specification to its concrete object id and
+/// optional tree/index entry mode context (ADR-CF-07).
+pub async fn resolve_object_spec_context_typed(
+    name: &str,
+) -> Result<ObjectSpecResolution, CommitBaseError> {
+    resolve_object_spec_with_options_context_typed(name, ObjectSpecOptions::default()).await
+}
+
+/// Resolve one strict Git object specification with `AUTO_MERGE` opt-in,
+/// returning both the object id and optional mode context (ADR-CF-07).
+pub async fn resolve_object_spec_with_auto_merge_context_typed(
+    name: &str,
+) -> Result<ObjectSpecResolution, CommitBaseError> {
+    resolve_object_spec_with_options_context_typed(
+        name,
+        ObjectSpecOptions {
+            auto_merge: true,
+            relative_tree_path: false,
+        },
+    )
+    .await
 }
 
 /// Resolve one strict Git object specification to its concrete object id.

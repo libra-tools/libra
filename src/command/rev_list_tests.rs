@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
@@ -8,12 +10,13 @@ use git_internal::{
 };
 
 use super::{
-    ParentCountFilter, RevListArgs, RevListArgvItem, RevListObject, RevProbeResult,
+    ParentCountFilter, RevListArgs, RevListInputItem, RevListObject, RevProbeResult,
     classify_rev_list_items, commit_matches_message, commit_matches_parent_count,
     format_rev_list_object, format_rev_list_object_nul, indent_commit_message, parent_count_filter,
     parse_rev_list_count, resolve_rev_list_counts, rev_list_message_filter, sort_rev_list_commits,
-    validate_disk_usage_format,
+    validate_disk_usage_format, wildmatch,
 };
+use crate::command::rev_list_input::scan_rev_list_inputs;
 
 fn test_signature(timestamp: usize) -> Signature {
     Signature {
@@ -367,11 +370,11 @@ fn rl04_frame_root_tree() {
 #[tokio::test]
 async fn rl05_classify_rest_are_paths() {
     let items = vec![
-        RevListArgvItem::Positional("HEAD".to_string()),
-        RevListArgvItem::Positional("wanted_file".to_string()),
-        RevListArgvItem::Positional("foo".to_string()),
+        RevListInputItem::Spec("HEAD".to_string()),
+        RevListInputItem::Spec("wanted_file".to_string()),
+        RevListInputItem::Spec("foo".to_string()),
     ];
-    let classified = classify_rev_list_items(
+    let (rev_items, paths) = classify_rev_list_items(
         &items,
         false,
         |spec| async move {
@@ -385,11 +388,127 @@ async fn rl05_classify_rest_are_paths() {
     )
     .await
     .expect("classification should succeed");
+    let revs: Vec<String> = rev_items
+        .into_iter()
+        .filter_map(|item| match item {
+            RevListInputItem::Spec(spec) => Some(spec),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        classified,
+        (revs, paths),
         (
             vec!["HEAD".to_string()],
             vec!["wanted_file".to_string(), "foo".to_string()]
         )
     );
+}
+
+fn scan_for_rl06_test(tokens: &[&str]) -> Vec<RevListInputItem> {
+    let mut root = crate::cli::build_cli_command();
+    root.build();
+    let rev_list_cmd = root
+        .find_subcommand("rev-list")
+        .expect("rev-list subcommand should exist");
+    let os_args: Vec<OsString> = tokens.iter().map(OsString::from).collect();
+    scan_rev_list_inputs(&os_args, rev_list_cmd)
+}
+
+#[test]
+fn rl06_scan_repeated_not() {
+    assert_eq!(
+        scan_for_rl06_test(&["main", "--not", "--not", "feat"]),
+        vec![
+            RevListInputItem::Spec("main".to_string()),
+            RevListInputItem::Not,
+            RevListInputItem::Not,
+            RevListInputItem::Spec("feat".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rl06_scan_all_not_all() {
+    assert_eq!(
+        scan_for_rl06_test(&["--all", "--not", "--all"]),
+        vec![
+            RevListInputItem::All,
+            RevListInputItem::Not,
+            RevListInputItem::All,
+        ]
+    );
+}
+
+#[test]
+fn rl06_scan_skips_option_values() {
+    assert_eq!(
+        scan_for_rl06_test(&["--author", "x", "--grep", "y", "main"]),
+        vec![
+            RevListInputItem::Opt {
+                raw: "--author".to_string(),
+                is_global: false,
+            },
+            RevListInputItem::Opt {
+                raw: "--grep".to_string(),
+                is_global: false,
+            },
+            RevListInputItem::Spec("main".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rl06_scan_stops_at_dashdash() {
+    assert_eq!(
+        scan_for_rl06_test(&["main", "--", "--not"]),
+        vec![
+            RevListInputItem::Spec("main".to_string()),
+            RevListInputItem::DashDash,
+        ]
+    );
+}
+
+#[test]
+fn rl06_scan_short_cluster_separated() {
+    assert_eq!(
+        scan_for_rl06_test(&["-qn", "2", "main", "--not", "feat"]),
+        vec![
+            RevListInputItem::Opt {
+                raw: "-qn".to_string(),
+                is_global: false,
+            },
+            RevListInputItem::Spec("main".to_string()),
+            RevListInputItem::Not,
+            RevListInputItem::Spec("feat".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rl06_scan_short_cluster_attached() {
+    assert_eq!(
+        scan_for_rl06_test(&["-qn2", "main"]),
+        vec![
+            RevListInputItem::Opt {
+                raw: "-qn2".to_string(),
+                is_global: false,
+            },
+            RevListInputItem::Spec("main".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rl07_wildmatch_star_crosses_slash() {
+    assert!(wildmatch("refs/remotes/*", "refs/remotes/origin/main"));
+}
+
+#[test]
+fn rl07_wildmatch_question() {
+    assert!(wildmatch("t?", "t1"));
+}
+
+#[test]
+fn rl07_wildmatch_bracket() {
+    assert!(wildmatch("[a-f]eat", "feat"));
 }

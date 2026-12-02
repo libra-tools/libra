@@ -3479,11 +3479,21 @@ fn test_diff_ambiguous_and_unknown_arguments() {
         "{}",
         String::from_utf8_lossy(&unk.stderr)
     );
-    // More than two revisions is a declined surface (no combined diff).
+    // Three revisions with default patch output is unsupported (DIFF-12 AC5 /
+    // DEFER-DIFF-02: dense combined patch is deferred; `--name-only` and `--raw`
+    // are accepted for 3+ revisions).
     let many = run_libra_command(&["diff", "HEAD", "HEAD", "HEAD"], p);
-    assert_eq!(many.status.code(), Some(129), "three revisions rejected");
     assert!(
-        String::from_utf8_lossy(&many.stderr).contains("more than two revisions"),
+        !many.status.success(),
+        "three revisions default patch rejected"
+    );
+    assert!(
+        many.stdout.is_empty(),
+        "stdout must be empty on rejection: {}",
+        String::from_utf8_lossy(&many.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&many.stderr).contains("LBR-UNSUPPORTED-001"),
         "{}",
         String::from_utf8_lossy(&many.stderr)
     );
@@ -5796,4 +5806,552 @@ fn hunk_header_includes_function_context() {
             l_hunks[0]
         );
     }
+}
+
+/// Build fixture F12 / F13 in both Libra and Git:
+/// - Base B: `both.txt`="b\n", `x.txt`="a\n", `keep.txt`="k\n"
+/// - P1 (child of B): `both.txt`="p1\n"
+/// - P2 (child of B): `both.txt`="p2\n", `x.txt`="b\n"
+/// - Merge M (parents P1, P2): `both.txt`="m\n", `x.txt`="b\n"
+fn build_f12_merge_repos() -> (
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+) {
+    let libra_repo = tempdir().expect("libra F12 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    let l_rev = |spec: &str| -> String {
+        let out = run_libra_command(&["rev-parse", spec], lp);
+        assert_cli_success(&out, &format!("libra rev-parse {spec}"));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    fs::write(lp.join("both.txt"), "b\n").expect("write both");
+    fs::write(lp.join("x.txt"), "a\n").expect("write x");
+    fs::write(lp.join("keep.txt"), "k\n").expect("write keep");
+    assert_cli_success(
+        &run_libra_command(&["add", "both.txt", "x.txt", "keep.txt"], lp),
+        "libra add B",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B", "--no-verify"], lp),
+        "libra commit B",
+    );
+    let lb = l_rev("HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "-c", "p1"], lp), "switch p1");
+    fs::write(lp.join("both.txt"), "p1\n").expect("write p1");
+    assert_cli_success(&run_libra_command(&["add", "both.txt"], lp), "add p1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "P1", "--no-verify"], lp),
+        "commit p1",
+    );
+    let lp1 = l_rev("HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "p2", &lb], lp),
+        "switch p2",
+    );
+    fs::write(lp.join("both.txt"), "p2\n").expect("write p2");
+    fs::write(lp.join("x.txt"), "b\n").expect("write x p2");
+    assert_cli_success(
+        &run_libra_command(&["add", "both.txt", "x.txt"], lp),
+        "add p2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "P2", "--no-verify"], lp),
+        "commit p2",
+    );
+    let lp2 = l_rev("HEAD");
+
+    assert_cli_success(&run_libra_command(&["switch", "p1"], lp), "switch back p1");
+    let merge_out = run_libra_command(&["merge", "p2"], lp);
+    assert!(!merge_out.status.success(), "libra merge p2 must conflict");
+    fs::write(lp.join("both.txt"), "m\n").expect("resolve both");
+    fs::write(lp.join("x.txt"), "b\n").expect("resolve x");
+    assert_cli_success(
+        &run_libra_command(&["add", "both.txt", "x.txt"], lp),
+        "add merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "M", "--no-verify"], lp),
+        "commit M",
+    );
+    let lm = l_rev("HEAD");
+
+    let git_repo = tempdir().expect("git F12 tempdir");
+    let gp = git_repo.path();
+    let g_rev = |spec: &str| -> String {
+        let out = diff08_git(gp, &["rev-parse", spec]);
+        assert!(out.status.success(), "git rev-parse {spec}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("both.txt"), "b\n").expect("git write both");
+    fs::write(gp.join("x.txt"), "a\n").expect("git write x");
+    fs::write(gp.join("keep.txt"), "k\n").expect("git write keep");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "B"])
+            .status
+            .success()
+    );
+    let gb = g_rev("HEAD");
+
+    assert!(
+        diff08_git(gp, &["checkout", "-q", "-b", "p1"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("both.txt"), "p1\n").expect("git p1");
+    assert!(diff08_git(gp, &["add", "both.txt"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "P1"])
+            .status
+            .success()
+    );
+    let gp1 = g_rev("HEAD");
+
+    assert!(
+        diff08_git(gp, &["checkout", "-q", "-b", "p2", &gb])
+            .status
+            .success()
+    );
+    fs::write(gp.join("both.txt"), "p2\n").expect("git p2 both");
+    fs::write(gp.join("x.txt"), "b\n").expect("git p2 x");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "P2"])
+            .status
+            .success()
+    );
+    let gp2 = g_rev("HEAD");
+
+    assert!(diff08_git(gp, &["checkout", "-q", "p1"]).status.success());
+    let _ = diff08_git(gp, &["merge", "-q", "--no-commit", "p2"]);
+    fs::write(gp.join("both.txt"), "m\n").expect("git resolve both");
+    fs::write(gp.join("x.txt"), "b\n").expect("git resolve x");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "M"])
+            .status
+            .success()
+    );
+    let gm = g_rev("HEAD");
+
+    (libra_repo, lm, lp1, lp2, git_repo, gm, gp1, gp2)
+}
+
+/// DIFF-12 (V1 / AC1, AC2, AC4–AC7; with DIFF-13 V4 migration of AC7):
+/// 3+ positional revisions enter combined diff for `--name-only` and `--raw`,
+/// preserve `--staged` range rejection (`LBR-CLI-002`), and fail closed with
+/// `LBR-UNSUPPORTED-001` for deferred formats (default patch, `--stat`).
+#[test]
+fn diff_accepts_three_revisions_for_combine_diff() {
+    let (libra_repo, lm, lp1, lp2, git_repo, gm, gp1, gp2) = build_f12_merge_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1: `diff --name-only M P1 P2` matches Git (`both.txt\n`).
+    let l_ac1 = run_libra_command(&["diff", "--name-only", &lm, &lp1, &lp2], lp);
+    assert_cli_success(&l_ac1, "DIFF-12 AC1");
+    assert!(l_ac1.stderr.is_empty(), "AC1 stderr must be empty");
+    let g_ac1 = diff08_git(gp, &["diff", "--name-only", &gm, &gp1, &gp2]);
+    assert!(g_ac1.status.success());
+    assert_eq!(l_ac1.stdout, g_ac1.stdout, "AC1 stdout must match Git");
+    assert_eq!(String::from_utf8_lossy(&l_ac1.stdout), "both.txt\n");
+
+    // AC2: first revision is the result side (`diff --name-only P1 P2 M` lists `both.txt` and `x.txt`).
+    let l_ac2 = run_libra_command(&["diff", "--name-only", &lp1, &lp2, &lm], lp);
+    assert_cli_success(&l_ac2, "DIFF-12 AC2");
+    assert!(l_ac2.stderr.is_empty(), "AC2 stderr must be empty");
+    let g_ac2 = diff08_git(gp, &["diff", "--name-only", &gp1, &gp2, &gm]);
+    assert!(g_ac2.status.success());
+    assert_eq!(l_ac2.stdout, g_ac2.stdout, "AC2 stdout must match Git");
+    assert_eq!(String::from_utf8_lossy(&l_ac2.stdout), "both.txt\nx.txt\n");
+
+    // AC4: `--staged` with 2+ revisions still rejected with `LBR-CLI-002`.
+    let l_ac4 = run_libra_command(&["diff", "--staged", &lp1, &lp2], lp);
+    assert!(!l_ac4.status.success(), "AC4 must reject --staged P1 P2");
+    assert!(l_ac4.stdout.is_empty(), "AC4 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac4.stderr).contains("LBR-CLI-002"),
+        "AC4 stderr must contain LBR-CLI-002: {}",
+        String::from_utf8_lossy(&l_ac4.stderr)
+    );
+
+    // AC5: 3+ revisions default patch rejected with `LBR-UNSUPPORTED-001`.
+    let l_ac5 = run_libra_command(&["diff", &lm, &lp1, &lp2], lp);
+    assert!(!l_ac5.status.success(), "AC5 default patch must fail");
+    assert!(l_ac5.stdout.is_empty(), "AC5 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac5.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC5 stderr must contain LBR-UNSUPPORTED-001: {}",
+        String::from_utf8_lossy(&l_ac5.stderr)
+    );
+
+    // AC6: 3+ revisions `--stat` rejected with `LBR-UNSUPPORTED-001`.
+    let l_ac6 = run_libra_command(&["diff", "--stat", &lm, &lp1, &lp2], lp);
+    assert!(!l_ac6.status.success(), "AC6 --stat must fail");
+    assert!(l_ac6.stdout.is_empty(), "AC6 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac6.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC6 stderr must contain LBR-UNSUPPORTED-001: {}",
+        String::from_utf8_lossy(&l_ac6.stderr)
+    );
+
+    // DIFF-13 V4 migration of DIFF-12 AC7: `--raw M P1 P2` now succeeds and
+    // matches Git combined raw output byte-for-byte.
+    let l_ac7 = run_libra_command(&["diff", "--raw", &lm, &lp1, &lp2], lp);
+    assert_cli_success(&l_ac7, "DIFF-13 migrated AC7 --raw M P1 P2");
+    assert!(l_ac7.stderr.is_empty(), "AC7 stderr must be empty");
+    let g_ac7 = diff08_git(gp, &["diff", "--raw", &gm, &gp1, &gp2]);
+    assert!(g_ac7.status.success());
+    assert_eq!(
+        l_ac7.stdout, g_ac7.stdout,
+        "migrated AC7 --raw M P1 P2 must match Git"
+    );
+}
+
+/// DIFF-12 (V2 / AC3; #823): `libra diff --name-only HEAD HEAD^ HEAD^2` outputs
+/// paths in tree object order on the upstream `t4056-diff-order.sh:117` fixture.
+#[test]
+fn diff_combine_name_only_tree_order_t4056() {
+    let write_files = |root: &Path, suffix: &str| {
+        fs::create_dir_all(root.join("c")).expect("mkdir c");
+        fs::write(root.join("a.h"), format!("a{suffix}\n")).expect("write a.h");
+        fs::write(root.join("b.c"), format!("b{suffix}\n")).expect("write b.c");
+        fs::write(root.join("c/Makefile"), format!("c{suffix}\n")).expect("write c/Makefile");
+        fs::write(root.join("d.txt"), format!("d{suffix}\n")).expect("write d.txt");
+    };
+
+    let libra_repo = tempdir().expect("libra t4056 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    write_files(lp, "0");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
+        "libra add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "libra commit base",
+    );
+    let l_base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], lp),
+        "switch side",
+    );
+    write_files(lp, "2");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
+        "libra add side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], lp),
+        "libra commit side",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "main2", &l_base], lp),
+        "switch main2",
+    );
+    write_files(lp, "1");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
+        "libra add main2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main2", "--no-verify"], lp),
+        "libra commit main2",
+    );
+    let _ = run_libra_command(&["merge", "side"], lp);
+    write_files(lp, "m");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.h", "b.c", "c/Makefile", "d.txt"], lp),
+        "libra add merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "merge", "--no-verify"], lp),
+        "libra commit merge",
+    );
+
+    let git_repo = tempdir().expect("git t4056 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    write_files(gp, "0");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+    let g_base = String::from_utf8_lossy(&diff08_git(gp, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    assert!(
+        diff08_git(gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    write_files(gp, "2");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "side"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["checkout", "-q", "-b", "main2", &g_base])
+            .status
+            .success()
+    );
+    write_files(gp, "1");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "main2"])
+            .status
+            .success()
+    );
+    let _ = diff08_git(gp, &["merge", "-q", "--no-commit", "side"]);
+    write_files(gp, "m");
+    assert!(diff08_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "merge"])
+            .status
+            .success()
+    );
+
+    let l_out = run_libra_command(&["diff", "--name-only", "HEAD", "HEAD^", "HEAD^2"], lp);
+    assert_cli_success(&l_out, "DIFF-12 AC3 HEAD HEAD^ HEAD^2");
+    assert!(l_out.stderr.is_empty(), "AC3 stderr must be empty");
+    let g_out = diff08_git(gp, &["diff", "--name-only", "HEAD", "HEAD^", "HEAD^2"]);
+    assert!(g_out.status.success());
+    assert_eq!(l_out.stdout, g_out.stdout, "AC3 must match Git tree order");
+    assert_eq!(
+        String::from_utf8_lossy(&l_out.stdout),
+        "a.h\nb.c\nc/Makefile\nd.txt\n"
+    );
+}
+
+/// DIFF-13 (V1 / AC1, AC2, AC4–AC7; #809): multi-revision `--cc --raw` and
+/// `--raw` emit Git-identical combined raw records while deferred `--cc` forms
+/// continue failing closed with `LBR-UNSUPPORTED-001`.
+#[test]
+fn combined_raw_for_multiple_revisions() {
+    let (libra_repo, lm, lp1, lp2, git_repo, gm, gp1, gp2) = build_f12_merge_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1: `libra diff --cc --raw M P1 P2` matches Git (`::` prefix).
+    let l_ac1 = run_libra_command(&["diff", "--cc", "--raw", &lm, &lp1, &lp2], lp);
+    assert_cli_success(&l_ac1, "DIFF-13 AC1 --cc --raw");
+    assert!(l_ac1.stderr.is_empty(), "AC1 stderr must be empty");
+    let g_ac1 = diff08_git(gp, &["diff", "--cc", "--raw", &gm, &gp1, &gp2]);
+    assert!(g_ac1.status.success());
+    assert_eq!(l_ac1.stdout, g_ac1.stdout, "AC1 stdout must match Git");
+    assert!(
+        String::from_utf8_lossy(&l_ac1.stdout).starts_with("::"),
+        "AC1 must start with ::"
+    );
+
+    // AC2: `libra diff --raw M P1 P2` (without `--cc`) matches Git.
+    let l_ac2 = run_libra_command(&["diff", "--raw", &lm, &lp1, &lp2], lp);
+    assert_cli_success(&l_ac2, "DIFF-13 AC2 --raw");
+    assert!(l_ac2.stderr.is_empty(), "AC2 stderr must be empty");
+    let g_ac2 = diff08_git(gp, &["diff", "--raw", &gm, &gp1, &gp2]);
+    assert!(g_ac2.status.success());
+    assert_eq!(l_ac2.stdout, g_ac2.stdout, "AC2 stdout must match Git");
+
+    // AC4: `libra diff --cc M P1 P2` (without `--raw`, dense combined patch) -> LBR-UNSUPPORTED-001.
+    let l_ac4 = run_libra_command(&["diff", "--cc", &lm, &lp1, &lp2], lp);
+    assert!(!l_ac4.status.success(), "AC4 must reject --cc M P1 P2");
+    assert!(l_ac4.stdout.is_empty(), "AC4 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac4.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC4 stderr: {}",
+        String::from_utf8_lossy(&l_ac4.stderr)
+    );
+
+    // AC5: `libra diff --cc --raw HEAD~1 HEAD` (2 revisions) -> LBR-UNSUPPORTED-001.
+    let l_ac5 = run_libra_command(&["diff", "--cc", "--raw", "HEAD~1", "HEAD"], lp);
+    assert!(!l_ac5.status.success(), "AC5 must reject 2-rev --cc --raw");
+    assert!(l_ac5.stdout.is_empty(), "AC5 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac5.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC5 stderr: {}",
+        String::from_utf8_lossy(&l_ac5.stderr)
+    );
+
+    // AC6: `libra diff --cc HEAD` (1 revision vs worktree) -> LBR-UNSUPPORTED-001.
+    let l_ac6 = run_libra_command(&["diff", "--cc", "HEAD"], lp);
+    assert!(!l_ac6.status.success(), "AC6 must reject 1-rev --cc");
+    assert!(l_ac6.stdout.is_empty(), "AC6 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac6.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC6 stderr: {}",
+        String::from_utf8_lossy(&l_ac6.stderr)
+    );
+
+    // AC7: unmerged index with `libra diff --cc` -> LBR-UNSUPPORTED-001.
+    let conflict_repo = tempdir().expect("DIFF-13 AC7 tempdir");
+    let cp = conflict_repo.path();
+    init_repo_via_cli(cp);
+    configure_identity_via_cli(cp);
+    fs::write(cp.join("u.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], cp), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], cp),
+        "commit base",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "-c", "r"], cp), "switch r");
+    fs::write(cp.join("u.txt"), "right\n").expect("write right");
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], cp), "add right");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "right", "--no-verify"], cp),
+        "commit right",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], cp), "switch main");
+    fs::write(cp.join("u.txt"), "left\n").expect("write left");
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], cp), "add left");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "left", "--no-verify"], cp),
+        "commit left",
+    );
+    let m = run_libra_command(&["merge", "r"], cp);
+    assert!(!m.status.success(), "AC7 merge must conflict");
+    let l_ac7 = run_libra_command(&["diff", "--cc"], cp);
+    assert!(!l_ac7.status.success(), "AC7 must reject unmerged --cc");
+    assert!(l_ac7.stdout.is_empty(), "AC7 stdout must be empty");
+    assert!(
+        String::from_utf8_lossy(&l_ac7.stderr).contains("LBR-UNSUPPORTED-001"),
+        "AC7 stderr: {}",
+        String::from_utf8_lossy(&l_ac7.stderr)
+    );
+}
+
+/// DIFF-13 (V2 / AC3; #809): 5 revisions (`T1 T2 T3 T4 B`) produce combined raw
+/// records prefixed with `::::` matching upstream `t4038-diff-combined.sh:106-121`.
+#[test]
+fn combined_raw_four_parents_t4038() {
+    let libra_repo = tempdir().expect("libra t4038 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    let git_repo = tempdir().expect("git t4038 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+
+    let commit_pair = |branch: &str, content: &str| -> (String, String) {
+        if branch != "main" {
+            assert_cli_success(
+                &run_libra_command(&["switch", "--orphan", branch], lp),
+                &format!("libra orphan {branch}"),
+            );
+            assert!(
+                diff08_git(gp, &["checkout", "-q", "--orphan", branch])
+                    .status
+                    .success()
+            );
+            let _ = diff08_git(gp, &["rm", "-rfq", "."]);
+        }
+        fs::write(lp.join("file"), content).expect("libra write file");
+        assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add file");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", branch, "--no-verify"], lp),
+            &format!("libra commit {branch}"),
+        );
+        let l_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+
+        fs::write(gp.join("file"), content).expect("git write file");
+        assert!(diff08_git(gp, &["add", "file"]).status.success());
+        assert!(
+            diff08_git(gp, &["commit", "-q", "-m", branch])
+                .status
+                .success()
+        );
+        let g_oid = String::from_utf8_lossy(&diff08_git(gp, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        (l_oid, g_oid)
+    };
+
+    let (lb, gb) = commit_pair("main", "file\n");
+    let (lt1, gt1) = commit_pair("t1", "file1\n");
+    let (lt2, gt2) = commit_pair("t2", "file2\n");
+    let (lt3, gt3) = commit_pair("t3", "file3\n");
+    let (lt4, gt4) = commit_pair("t4", "file4\n");
+
+    let l_out = run_libra_command(&["diff", "--cc", "--raw", &lt1, &lt2, &lt3, &lt4, &lb], lp);
+    assert_cli_success(&l_out, "DIFF-13 AC3 5-rev --cc --raw");
+    assert!(l_out.stderr.is_empty(), "AC3 stderr must be empty");
+
+    let g_out = diff08_git(gp, &["diff", "--cc", "--raw", &gt1, &gt2, &gt3, &gt4, &gb]);
+    assert!(g_out.status.success());
+
+    assert_eq!(l_out.stdout, g_out.stdout, "AC3 stdout must match Git");
+    let stdout = String::from_utf8_lossy(&l_out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 combined raw line: {stdout}");
+    assert!(
+        lines[0].starts_with("::::") && !lines[0].starts_with(":::::"),
+        "expected exactly four leading colons (`^::::[^:]`), got: {}",
+        lines[0]
+    );
 }

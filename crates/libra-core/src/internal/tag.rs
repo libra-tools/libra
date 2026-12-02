@@ -21,8 +21,13 @@ use sea_orm::{
 
 use crate::{
     internal::{
-        branch::BranchStoreError, config::ConfigKv, db::get_db_conn_instance, head::Head,
-        model::reference, object_io::load_object,
+        branch::BranchStoreError,
+        config::ConfigKv,
+        db::{begin_write_transaction, get_db_conn_instance},
+        head::Head,
+        model::{reference, reflog},
+        object_io::load_object,
+        reflog::{Reflog, ReflogAction, ReflogContext},
     },
     utils::{client_storage::ClientStorage, path, util},
 };
@@ -149,6 +154,50 @@ pub async fn create_with_target(
     sign: bool,
     target: Option<TagTarget>,
 ) -> Result<CreateTagResult, CreateTagError> {
+    create_with_target_and_reflog(name, message, force, sign, target, false).await
+}
+
+/// Format the reflog message (without the leading `tag: ` action prefix) for a
+/// tag pointing at `target` (unpeeled), matching Git's `create_reflog_msg` in
+/// `builtin/tag.c` (ADR-TG-10):
+/// - commit target: `tagging <7-char> (<subject>, <UTC YYYY-MM-DD>)`
+/// - tag target: `tagging <7-char> (other tag object)`
+fn format_tag_reflog_message(target: TagTarget) -> Result<String, CreateTagError> {
+    let id_str = target.id.to_string();
+    let abbrev = id_str.get(..7).unwrap_or(id_str.as_str());
+    match target.kind {
+        ObjectType::Commit => {
+            let commit: Commit = load_object(&target.id).map_err(|e| {
+                CreateTagError::PersistReference(DbErr::Custom(format!(
+                    "failed to load target commit {id_str} for tag reflog: {e}"
+                )))
+            })?;
+            let (body, _) = crate::utils::commit_msg::parse_commit_msg(&commit.message);
+            let subject = body.lines().next().unwrap_or("").trim_end();
+            let date = chrono::DateTime::from_timestamp(commit.committer.timestamp as i64, 0)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "1970-01-01".to_string());
+            Ok(format!("tagging {abbrev} ({subject}, {date})"))
+        }
+        ObjectType::Tag => Ok(format!("tagging {abbrev} (other tag object)")),
+        other => Ok(format!("tagging {abbrev} (other {other} object)")),
+    }
+}
+
+/// Like [`create_with_target`], additionally controlling whether a new reflog
+/// should be created for `refs/tags/<name>` (`--create-reflog` or
+/// `core.logAllRefUpdates=always`, ADR-TG-10 / TG-15). When the tag already has
+/// reflog entries, updates that change the ref value always append a new entry
+/// regardless of `create_reflog`. Same-value overwrites write neither the ref
+/// nor a reflog entry.
+pub async fn create_with_target_and_reflog(
+    name: &str,
+    message: Option<String>,
+    force: bool,
+    sign: bool,
+    target: Option<TagTarget>,
+    create_reflog: bool,
+) -> Result<CreateTagResult, CreateTagError> {
     let target = match target {
         Some(target) => target,
         None => match Head::current_commit_result().await {
@@ -163,42 +212,42 @@ pub async fn create_with_target(
 
     let backend = crate::storage::runtime::detect_current_repo_backend()
         .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?;
+    let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
 
-    let mut redb_expected: Option<crate::storage::RefTarget> = None;
-    let mut sqlite_existing: Option<reference::Model> = None;
-    let mut sqlite_db: Option<sea_orm::DatabaseConnection> = None;
-
-    match backend {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_only()
-                .await
-                .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?;
-            let key = crate::storage::RefKey::Tag {
-                name: format!("{TAG_REF_PREFIX}{name}"),
-            };
-            let current = store
-                .get_ref(&key)
-                .await
-                .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?;
-            if current.is_some() && !force {
-                return Err(CreateTagError::AlreadyExists(name.to_string()));
+    // Fast-fail before creating/signing an annotated tag object when `!force`
+    // and the tag already exists. The authoritative existence / same-target /
+    // old_oid checks still run atomically at persistence time below.
+    if !force {
+        match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?;
+                let key = crate::storage::RefKey::Tag {
+                    name: full_ref_name.clone(),
+                };
+                if store
+                    .get_ref(&key)
+                    .await
+                    .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?
+                    .is_some()
+                {
+                    return Err(CreateTagError::AlreadyExists(name.to_string()));
+                }
             }
-            redb_expected = current;
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db = get_db_conn_instance().await;
-            let exists = reference::Entity::find()
-                .filter(reference::Column::Name.eq(format!("{}{}", TAG_REF_PREFIX, name)))
-                .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
-                .one(&db)
-                .await
-                .map_err(CreateTagError::CheckExisting)?;
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                let exists = reference::Entity::find()
+                    .filter(reference::Column::Name.eq(&full_ref_name))
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                    .one(&db)
+                    .await
+                    .map_err(CreateTagError::CheckExisting)?;
 
-            if exists.is_some() && !force {
-                return Err(CreateTagError::AlreadyExists(name.to_string()));
+                if exists.is_some() {
+                    return Err(CreateTagError::AlreadyExists(name.to_string()));
+                }
             }
-            sqlite_existing = exists;
-            sqlite_db = Some(db);
         }
     }
 
@@ -275,71 +324,201 @@ pub async fn create_with_target(
         ref_target_id = target.id;
     };
 
-    let previous_target = match backend {
-        crate::storage::StorageBackendKind::Redb => redb_expected.as_ref().map(|t| match t {
-            crate::storage::RefTarget::Direct(s) | crate::storage::RefTarget::Symbolic(s) => {
-                s.clone()
-            }
-        }),
-        crate::storage::StorageBackendKind::Sqlite => {
-            sqlite_existing.as_ref().and_then(|m| m.commit.clone())
-        }
-    };
-
-    // Save the reference in the database
+    // Save the reference (and reflog entry, when applicable) atomically against
+    // the LIVE stored tag value. Same-value overwrites (`-f` pointing at the
+    // exact same live object) write neither the ref nor a reflog entry
+    // (ADR-TG-10).
     let ref_target = ref_target_id.to_string();
-    match backend {
+    let previous_target = match backend {
         crate::storage::StorageBackendKind::Redb => {
+            const MAX_TAG_CAS_RETRIES: usize = 8;
             let store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|err| CreateTagError::PersistReference(DbErr::Custom(err.to_string())))?;
             let key = crate::storage::RefKey::Tag {
-                name: format!("{TAG_REF_PREFIX}{name}"),
+                name: full_ref_name.clone(),
             };
-            let new_target = crate::storage::RefTarget::Direct(ref_target);
-            match store
-                .update_ref_cas(&key, redb_expected.as_ref(), Some(&new_target), &[])
-                .await
-                .map_err(|err| CreateTagError::PersistReference(DbErr::Custom(err.to_string())))?
-            {
-                crate::storage::git_store::RefCasOutcome::Applied { .. } => {}
-                crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
-                    return Err(CreateTagError::PersistReference(DbErr::Custom(
-                        "concurrent modification detected while persisting tag reference"
-                            .to_string(),
-                    )));
+            let new_target = crate::storage::RefTarget::Direct(ref_target.clone());
+            let mut attempts = 0usize;
+            loop {
+                let live_existing = store
+                    .get_ref(&key)
+                    .await
+                    .map_err(|err| CreateTagError::CheckExisting(DbErr::Custom(err.to_string())))?;
+                if !force && live_existing.is_some() {
+                    return Err(CreateTagError::AlreadyExists(name.to_string()));
+                }
+                let live_previous = live_existing.as_ref().map(|t| match t {
+                    crate::storage::RefTarget::Direct(s)
+                    | crate::storage::RefTarget::Symbolic(s) => s.clone(),
+                });
+                if live_previous.as_deref() == Some(ref_target.as_str()) {
+                    break live_previous;
+                }
+
+                let has_existing_reflog = Reflog::find_one_with_store(&*store, &full_ref_name)
+                    .await
+                    .map_err(|err| {
+                        CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                    })?
+                    .is_some();
+                let mut reflog_writes = Vec::new();
+                if create_reflog || has_existing_reflog {
+                    #[cfg(debug_assertions)]
+                    if reflog_write_failpoint_enabled() {
+                        return Err(CreateTagError::PersistReference(DbErr::Custom(
+                            "LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint".to_string(),
+                        )));
+                    }
+                    let old_oid = live_previous.clone().unwrap_or_else(|| {
+                        ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
+                    });
+                    let reflog_msg = format_tag_reflog_message(target)?;
+                    let context = ReflogContext {
+                        old_oid,
+                        new_oid: ref_target.clone(),
+                        action: ReflogAction::Tag {
+                            message: reflog_msg,
+                        },
+                    };
+                    let cfg_store =
+                        crate::storage::runtime::open_current_repo_config_store_read_only()
+                            .await
+                            .map_err(|err| {
+                                CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                            })?;
+                    let write = Reflog::build_reflog_write_with_store(
+                        &*cfg_store,
+                        &context,
+                        &full_ref_name,
+                    )
+                    .await
+                    .map_err(|err| {
+                        CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                    })?;
+                    reflog_writes.push(write);
+                }
+
+                match store
+                    .update_ref_cas(
+                        &key,
+                        live_existing.as_ref(),
+                        Some(&new_target),
+                        &reflog_writes,
+                    )
+                    .await
+                    .map_err(|err| {
+                        CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                    })? {
+                    crate::storage::git_store::RefCasOutcome::Applied { .. } => {
+                        break live_previous;
+                    }
+                    crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
+                        attempts += 1;
+                        if attempts >= MAX_TAG_CAS_RETRIES {
+                            return Err(CreateTagError::PersistReference(DbErr::Custom(
+                                "concurrent modification detected while persisting tag reference"
+                                    .to_string(),
+                            )));
+                        }
+                    }
                 }
             }
         }
         crate::storage::StorageBackendKind::Sqlite => {
-            let db = match sqlite_db {
-                Some(db) => db,
-                None => get_db_conn_instance().await,
-            };
-            match sqlite_existing {
-                Some(existing_ref) => {
-                    let mut existing_ref: reference::ActiveModel = existing_ref.into();
-                    existing_ref.commit = Set(Some(ref_target));
-                    existing_ref
-                        .update(&db)
-                        .await
-                        .map_err(CreateTagError::PersistReference)?;
+            let db = get_db_conn_instance().await;
+            let txn = begin_write_transaction(&db)
+                .await
+                .map_err(CreateTagError::PersistReference)?;
+            let write_res: Result<(Option<String>, bool), CreateTagError> = async {
+                let live_existing = reference::Entity::find()
+                    .filter(reference::Column::Name.eq(&full_ref_name))
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                    .one(&txn)
+                    .await
+                    .map_err(CreateTagError::CheckExisting)?;
+                if !force && live_existing.is_some() {
+                    return Err(CreateTagError::AlreadyExists(name.to_string()));
                 }
-                None => {
-                    let new_ref = reference::ActiveModel {
-                        name: Set(Some(format!("{}{}", TAG_REF_PREFIX, name))),
-                        kind: Set(reference::ConfigKind::Tag),
-                        commit: Set(Some(ref_target)),
-                        ..Default::default()
+                let live_previous = live_existing.as_ref().and_then(|m| m.commit.clone());
+                if live_previous.as_deref() == Some(ref_target.as_str()) {
+                    return Ok((live_previous, false));
+                }
+
+                match live_existing {
+                    Some(existing_ref) => {
+                        let mut existing_ref: reference::ActiveModel = existing_ref.into();
+                        existing_ref.commit = Set(Some(ref_target.clone()));
+                        existing_ref
+                            .update(&txn)
+                            .await
+                            .map_err(CreateTagError::PersistReference)?;
+                    }
+                    None => {
+                        let new_ref = reference::ActiveModel {
+                            name: Set(Some(full_ref_name.clone())),
+                            kind: Set(reference::ConfigKind::Tag),
+                            commit: Set(Some(ref_target.clone())),
+                            ..Default::default()
+                        };
+                        new_ref
+                            .insert(&txn)
+                            .await
+                            .map_err(CreateTagError::PersistReference)?;
+                    }
+                }
+
+                let has_existing_reflog = Reflog::find_one(&txn, &full_ref_name)
+                    .await
+                    .map_err(|err| {
+                        CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                    })?
+                    .is_some();
+                if create_reflog || has_existing_reflog {
+                    #[cfg(debug_assertions)]
+                    if reflog_write_failpoint_enabled() {
+                        return Err(CreateTagError::PersistReference(DbErr::Custom(
+                            "LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint".to_string(),
+                        )));
+                    }
+                    let old_oid = live_previous.clone().unwrap_or_else(|| {
+                        ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
+                    });
+                    let reflog_msg = format_tag_reflog_message(target)?;
+                    let context = ReflogContext {
+                        old_oid,
+                        new_oid: ref_target.clone(),
+                        action: ReflogAction::Tag {
+                            message: reflog_msg,
+                        },
                     };
-                    new_ref
-                        .insert(&db)
+                    Reflog::insert_single_entry(&txn, &context, &full_ref_name)
+                        .await
+                        .map_err(|err| {
+                            CreateTagError::PersistReference(DbErr::Custom(err.to_string()))
+                        })?;
+                }
+                Ok((live_previous, true))
+            }
+            .await;
+            match write_res {
+                Ok((live_previous, true)) => {
+                    txn.commit()
                         .await
                         .map_err(CreateTagError::PersistReference)?;
+                    live_previous
+                }
+                Ok((live_previous, false)) => {
+                    let _ = txn.rollback().await;
+                    live_previous
+                }
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(err);
                 }
             }
         }
-    }
+    };
 
     Ok(CreateTagResult {
         name: name.to_string(),
@@ -649,7 +828,13 @@ fn delete_failpoint_enabled() -> bool {
         && std::env::var("LIBRA_TEST_TAG_FAIL_DELETE").is_ok_and(|value| value == "1")
 }
 
-/// Deletes multiple tag references atomically.
+#[cfg(debug_assertions)]
+fn reflog_write_failpoint_enabled() -> bool {
+    std::env::var("LIBRA_TEST").is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE").is_ok_and(|value| value == "1")
+}
+
+/// Deletes multiple tag references (and any associated reflog entries) atomically.
 ///
 /// Both SQLite and Redb execute all deletions inside a single database write
 /// transaction so any missing tag or mid-batch failure aborts the entire batch
@@ -665,20 +850,34 @@ pub async fn delete_many(names: &[String]) -> Result<(), anyhow::Error> {
             let store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-            let keys: Vec<crate::storage::RefKey> = names
+            #[cfg(debug_assertions)]
+            let failpoint: Option<&str> = if reflog_write_failpoint_enabled() {
+                Some("LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint")
+            } else if delete_failpoint_enabled() {
+                Some("LIBRA_TEST_TAG_FAIL_DELETE failpoint")
+            } else {
+                None
+            };
+            #[cfg(not(debug_assertions))]
+            let failpoint: Option<&str> = None;
+
+            let items: Vec<(crate::storage::RefKey, Option<String>)> = names
                 .iter()
-                .map(|name| crate::storage::RefKey::Tag {
-                    name: format!("{TAG_REF_PREFIX}{name}"),
+                .map(|name| {
+                    let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
+                    (
+                        crate::storage::RefKey::Tag {
+                            name: full_ref_name.clone(),
+                        },
+                        Some(full_ref_name),
+                    )
                 })
                 .collect();
-            #[cfg(debug_assertions)]
-            let failpoint = delete_failpoint_enabled();
-            #[cfg(not(debug_assertions))]
-            let failpoint = false;
             store
-                .delete_refs_batch_atomic(&keys, failpoint)
+                .delete_refs_with_reflogs_batch_atomic(&items, failpoint)
                 .await
-                .map_err(|err| anyhow::anyhow!(err.to_string()))
+                .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+            Ok(())
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db_conn = get_db_conn_instance().await;
@@ -686,7 +885,7 @@ pub async fn delete_many(names: &[String]) -> Result<(), anyhow::Error> {
             for (_idx, name) in names.iter().enumerate() {
                 let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
                 let result = reference::Entity::delete_many()
-                    .filter(reference::Column::Name.eq(full_ref_name))
+                    .filter(reference::Column::Name.eq(&full_ref_name))
                     .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
                     .exec(&txn)
                     .await?;
@@ -694,6 +893,17 @@ pub async fn delete_many(names: &[String]) -> Result<(), anyhow::Error> {
                     let _ = txn.rollback().await;
                     return Err(anyhow::anyhow!("tag '{}' not found", name));
                 }
+                #[cfg(debug_assertions)]
+                if reflog_write_failpoint_enabled() {
+                    let _ = txn.rollback().await;
+                    return Err(anyhow::anyhow!(
+                        "LIBRA_TEST_TAG_FAIL_REFLOG_WRITE failpoint"
+                    ));
+                }
+                reflog::Entity::delete_many()
+                    .filter(reflog::Column::RefName.eq(&full_ref_name))
+                    .exec(&txn)
+                    .await?;
                 #[cfg(debug_assertions)]
                 if _idx == 0 && delete_failpoint_enabled() {
                     let _ = txn.rollback().await;
@@ -706,34 +916,9 @@ pub async fn delete_many(names: &[String]) -> Result<(), anyhow::Error> {
     }
 }
 
-/// Deletes a tag reference from the repository.
+/// Deletes a tag reference (and any associated reflog entries) from the repository.
 pub async fn delete(name: &str) -> Result<(), anyhow::Error> {
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?
-    {
-        crate::storage::StorageBackendKind::Redb => {
-            let store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|err| anyhow::anyhow!(err.to_string()))?;
-            delete_with_store(store.as_ref(), name).await
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db_conn = get_db_conn_instance().await;
-            let full_ref_name = format!("{}{}", TAG_REF_PREFIX, name);
-
-            let result = reference::Entity::delete_many()
-                .filter(reference::Column::Name.eq(full_ref_name))
-                .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
-                .exec(&db_conn)
-                .await?;
-
-            if result.rows_affected == 0 {
-                Err(anyhow::anyhow!("tag '{}' not found", name))
-            } else {
-                Ok(())
-            }
-        }
-    }
+    delete_many(&[name.to_string()]).await
 }
 
 /// Finds the raw tag reference row without dereferencing the target object.

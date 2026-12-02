@@ -206,6 +206,23 @@ pub struct TagArgs {
     /// Do not print a newline after formatted refs that expand to an empty string.
     #[clap(long = "omit-empty")]
     pub omit_empty: bool,
+
+    /// Create a reflog for the tag (`refs/tags/<name>`). Overrides an earlier
+    /// `--no-create-reflog` on the command line.
+    #[clap(
+        long = "create-reflog",
+        overrides_with_all = ["create_reflog", "no_create_reflog"]
+    )]
+    pub create_reflog: bool,
+
+    /// Do not create a reflog for the tag, countermanding an earlier
+    /// `--create-reflog` on the command line. Does not override
+    /// `core.logAllRefUpdates=always` or an existing reflog on the tag.
+    #[clap(
+        long = "no-create-reflog",
+        overrides_with_all = ["create_reflog", "no_create_reflog"]
+    )]
+    pub no_create_reflog: bool,
 }
 
 /// Sentinel value injected into `--sort` by [`rewrite_tag_n_lines_args`]
@@ -446,12 +463,12 @@ fn should_retain_raw_tags(args: &TagArgs, output: &OutputConfig) -> bool {
 pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()> {
     let retain_raw = should_retain_raw_tags(&args, output);
     match run_tag_with_raw(&args, retain_raw).await {
-        Ok((result, raw_tags)) => {
+        Ok((result, raw_tags, column_spec)) => {
             render_tag_output(
                 &result,
                 &raw_tags,
                 output,
-                args.column.as_deref(),
+                column_spec,
                 args.format.as_deref(),
                 args.omit_empty,
             )
@@ -859,6 +876,18 @@ enum TagError {
     #[error("failed to read config 'tag.sort': {detail}")]
     SortConfigRead { detail: String },
 
+    #[error("bad boolean config value '{value}' for 'core.logallrefupdates'")]
+    InvalidLogAllRefUpdatesConfig { value: String },
+
+    #[error("failed to read config 'core.logAllRefUpdates': {detail}")]
+    LogAllRefUpdatesConfigRead { detail: String },
+
+    #[error("invalid {key} mode '{value}'")]
+    InvalidColumnConfig { key: &'static str, value: String },
+
+    #[error("failed to read config '{key}': {detail}")]
+    ColumnConfigRead { key: &'static str, detail: String },
+
     #[error("failed to sign tag: {0}")]
     VaultSign(String),
 
@@ -1055,8 +1084,14 @@ impl From<TagError> for CliError {
                 .with_hint(
                     "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag)",
                 ),
-            TagError::SortConfigRead { .. } => {
+            TagError::SortConfigRead { .. }
+            | TagError::LogAllRefUpdatesConfigRead { .. }
+            | TagError::ColumnConfigRead { .. } => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+            TagError::InvalidLogAllRefUpdatesConfig { .. }
+            | TagError::InvalidColumnConfig { .. } => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
             }
             TagError::VaultSign(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -1229,7 +1264,7 @@ async fn create_tag(tag_name: &str, message: Option<String>, force: bool) {
 
 #[cfg(test)]
 async fn create_tag_safe(tag_name: &str, message: Option<String>, force: bool) -> CliResult<()> {
-    run_create_tag(tag_name, message, force, false, None)
+    run_create_tag(tag_name, message, force, false, None, false)
         .await
         .map(|_| ())
         .map_err(CliError::from)?;
@@ -1260,7 +1295,7 @@ fn map_create_tag_error(tag_name: &str, error: tag::CreateTagError) -> TagError 
 async fn run_tag_with_raw(
     args: &TagArgs,
     retain_raw: bool,
-) -> Result<(TagOutput, Vec<tag::Tag>), TagError> {
+) -> Result<(TagOutput, Vec<tag::Tag>, Option<ColumnSpec>), TagError> {
     // Create-only and list-only checks first so `tag -a -l` / `tag -e -d` /
     // `tag -d --contains HEAD v1.0` report the mode conflict (129) before any
     // repository read or write.
@@ -1283,7 +1318,8 @@ async fn run_tag_with_raw(
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
     if args.verify {
-        return run_verify_tags(args.names(), retain_raw).await;
+        let (output, raw) = run_verify_tags(args.names(), retain_raw).await?;
+        return Ok((output, raw, None));
     }
 
     if tag_is_list_mode(args) {
@@ -1343,6 +1379,10 @@ async fn run_tag_with_raw(
                 .map_err(|_| TagError::InvalidSortConfig { value: cfg_key })?;
             sort_keys.push(parsed);
         }
+        // Read and validate `column.ui` / `column.tag` (even with `-n` or
+        // `--json`, per TG-16 / probe #47) before producing any output, after
+        // `tag.sort` so a global config read error reports `tag.sort` first.
+        let column_spec = resolve_list_column_spec(args).await?;
         for raw in &args.sort {
             if raw == NO_SORT_SENTINEL {
                 sort_keys.clear();
@@ -1363,12 +1403,17 @@ async fn run_tag_with_raw(
                 raw_tags.push(raw);
             }
         }
-        return Ok((TagOutput::List { tags }, raw_tags));
+        return Ok((TagOutput::List { tags }, raw_tags, column_spec));
     }
 
     if args.delete {
-        return Ok((run_delete_tags(args.names()).await?, Vec::new()));
+        return Ok((run_delete_tags(args.names()).await?, Vec::new(), None));
     }
+
+    // Validate `core.logAllRefUpdates` before resolving targets, launching an
+    // editor, or performing any writes (ADR-TG-10 / GC-TG-02).
+    let config_log_always = configured_log_all_ref_updates_always().await?;
+    let create_reflog = args.create_reflog || config_log_always;
 
     let name = args.create_name().unwrap_or_default();
     // The target is resolved before the message file is read, the editor
@@ -1423,8 +1468,17 @@ async fn run_tag_with_raw(
         base_message
     };
     Ok((
-        run_create_tag(name, message, args.force, should_sign, target).await?,
+        run_create_tag(
+            name,
+            message,
+            args.force,
+            should_sign,
+            target,
+            create_reflog,
+        )
+        .await?,
         Vec::new(),
+        None,
     ))
 }
 
@@ -1548,7 +1602,7 @@ async fn render_tag_output(
     result: &TagOutput,
     raw_tags: &[tag::Tag],
     output: &OutputConfig,
-    column: Option<&str>,
+    column_spec: Option<ColumnSpec>,
     format: Option<&str>,
     omit_empty: bool,
 ) -> CliResult<()> {
@@ -1573,31 +1627,23 @@ async fn render_tag_output(
                 if omit_empty {
                     lines.retain(|line| !line.is_empty());
                 }
-                if let Some(mode) = column {
-                    let spec = parse_column_spec(mode)?;
-                    if spec.enabled {
-                        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-                        print!(
-                            "{}",
-                            format_string_columns(&line_refs, column_layout_width(), spec)
-                        );
-                    } else {
-                        for line in &lines {
-                            println!("{line}");
-                        }
-                    }
+                if let Some(spec) = column_spec
+                    && spec.enabled
+                {
+                    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                    print!(
+                        "{}",
+                        format_string_columns(&line_refs, column_layout_width(), spec)
+                    );
                 } else {
                     for line in &lines {
                         println!("{line}");
                     }
                 }
-            } else if let Some(mode) = column {
-                let spec = parse_column_spec(mode)?;
-                if spec.enabled {
-                    print!("{}", format_tag_columns(tags, column_layout_width(), spec));
-                } else {
-                    print!("{}", format_tag_entries(tags));
-                }
+            } else if let Some(spec) = column_spec
+                && spec.enabled
+            {
+                print!("{}", format_tag_columns(tags, column_layout_width(), spec));
             } else {
                 print!("{}", format_tag_entries(tags));
             }
@@ -1732,10 +1778,12 @@ async fn run_create_tag(
     force: bool,
     sign: bool,
     target: Option<tag::TagTarget>,
+    create_reflog: bool,
 ) -> Result<TagOutput, TagError> {
-    let created = tag::create_with_target(tag_name, message, force, sign, target)
-        .await
-        .map_err(|error| map_create_tag_error(tag_name, error))?;
+    let created =
+        tag::create_with_target_and_reflog(tag_name, message, force, sign, target, create_reflog)
+            .await
+            .map_err(|error| map_create_tag_error(tag_name, error))?;
     Ok(TagOutput::Create {
         name: created.name,
         hash: created.target.to_string(),
@@ -2036,6 +2084,121 @@ async fn configured_tag_sort() -> Result<Option<String>, TagError> {
     .map_err(|error| TagError::SortConfigRead {
         detail: format!("{error:#}"),
     })
+}
+
+/// Read `core.logAllRefUpdates` through the strict local → global → system
+/// cascade (ADR-TG-10 / TG-15).
+///
+/// - `always` (ASCII case-insensitive) → `Ok(true)` (always log tags).
+/// - Git boolean values (`true`/`yes`/`on`/`1`/`false`/`no`/`off`/`0`/empty)
+///   → `Ok(false)` (tags are not logged by default under boolean values).
+/// - Any other value → `TagError::InvalidLogAllRefUpdatesConfig` (U-type, 129).
+async fn configured_log_all_ref_updates_always() -> Result<bool, TagError> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.logAllRefUpdates",
+    )
+    .await
+    .map_err(|error| TagError::LogAllRefUpdatesConfigRead {
+        detail: format!("{error:#}"),
+    })?;
+    let Some(value) = raw else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "always" => Ok(true),
+        "" | "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(TagError::InvalidLogAllRefUpdatesConfig { value }),
+    }
+}
+
+/// Merge a single column-option source (`column.ui`, `column.tag`, or CLI
+/// `--column=<opts>`) into `spec` following Git's `column.c` `parse_config`
+/// rules (TG-16 / probes #35, #45, #47):
+/// - Later tokens within the same category override earlier ones; unmentioned
+///   categories retain the value from earlier sources.
+/// - If a source specifies a layout token (`column`/`row`/`plain`) without an
+///   enablement token (`always`/`auto`/`never`), that source sets
+///   `spec.enabled = true`.
+/// - Specifying only `dense`/`nodense` does not change `spec.enabled`.
+fn merge_column_source(spec: &mut ColumnSpec, mode: &str) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let mut source_enablement: Option<bool> = None;
+    let mut source_saw_layout = false;
+    for token in mode.split([',', ' ']).filter(|t| !t.is_empty()) {
+        match token {
+            "always" => source_enablement = Some(true),
+            "auto" => source_enablement = Some(std::io::stdout().is_terminal()),
+            "never" => source_enablement = Some(false),
+            "column" => {
+                spec.row_major = false;
+                spec.plain = false;
+                source_saw_layout = true;
+            }
+            "row" => {
+                spec.row_major = true;
+                spec.plain = false;
+                source_saw_layout = true;
+            }
+            "plain" => {
+                spec.plain = true;
+                source_saw_layout = true;
+            }
+            "dense" => spec.dense = true,
+            "nodense" => spec.dense = false,
+            other => return Err(other.to_string()),
+        }
+    }
+    if let Some(enabled) = source_enablement {
+        spec.enabled = enabled;
+    } else if source_saw_layout {
+        spec.enabled = true;
+    }
+    Ok(())
+}
+
+/// Read and validate `column.ui`, `column.tag`, and CLI `--column`/`--no-column`
+/// in source order for list mode (TG-16). Both configs are validated even when
+/// `-n` is passed (probe #47); `-n` then suppresses column layout.
+async fn resolve_list_column_spec(args: &TagArgs) -> Result<Option<ColumnSpec>, TagError> {
+    let mut spec = ColumnSpec {
+        enabled: false,
+        dense: false,
+        row_major: false,
+        plain: false,
+    };
+    for key in ["column.ui", "column.tag"] {
+        let raw = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            key,
+        )
+        .await
+        .map_err(|error| TagError::ColumnConfigRead {
+            key,
+            detail: format!("{error:#}"),
+        })?;
+        if let Some(value) = raw {
+            merge_column_source(&mut spec, &value)
+                .map_err(|_| TagError::InvalidColumnConfig { key, value })?;
+        }
+    }
+    if args.n_lines.is_some() {
+        return Ok(None);
+    }
+    if args.no_column {
+        spec.enabled = false;
+    } else if let Some(mode) = args.column.as_deref() {
+        merge_column_source(&mut spec, mode).map_err(|other| {
+            TagError::Format(
+                CliError::command_usage(format!("unsupported --column mode '{other}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint(
+                        "supported options: always, auto, never, column, row, plain, dense, nodense",
+                    ),
+            )
+        })?;
+    }
+    Ok(Some(spec))
 }
 
 fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
@@ -2517,12 +2680,13 @@ fn format_string_columns(names: &[&str], width: usize, spec: ColumnSpec) -> Stri
     };
 
     let (rows, col_widths) = if spec.dense {
-        // DENSE: each column is sized to its own widest entry. Pick the fewest
-        // rows (most columns) whose summed padded widths are `< width`. The
-        // per-column widths depend on the fill order, so this is computed for the
-        // actual order. (Matches Git's `display_dense`.)
-        let try_rows = |rows: usize| -> Option<Vec<usize>> {
-            let cols = n.div_ceil(rows);
+        // DENSE: each column is sized to its own widest entry.
+        // - Column-major (`COL_COLUMN`): pick the fewest rows (with
+        //   `cols = ceil(n / rows)`) whose summed padded widths are `< width`.
+        // - Row-major (`COL_ROW`): pick the most columns (with
+        //   `rows = ceil(n / cols)`) whose summed padded widths are `< width`,
+        //   matching Git's `display_dense` / `shrink_columns` in `column.c`.
+        let try_grid = |rows: usize, cols: usize| -> Option<Vec<usize>> {
             let mut col_widths = vec![0usize; cols];
             for (c, w) in col_widths.iter_mut().enumerate() {
                 let mut m = 0;
@@ -2536,9 +2700,22 @@ fn format_string_columns(names: &[&str], width: usize, spec: ColumnSpec) -> Stri
             }
             (col_widths.iter().sum::<usize>() < width).then_some(col_widths)
         };
-        (1..=n)
-            .find_map(|rows| try_rows(rows).map(|w| (rows, w)))
-            .unwrap_or_else(|| (n, vec![max_len + PAD]))
+        if spec.row_major {
+            (1..=n)
+                .rev()
+                .find_map(|cols| {
+                    let rows = n.div_ceil(cols);
+                    try_grid(rows, cols).map(|w| (rows, w))
+                })
+                .unwrap_or_else(|| (n, vec![max_len + PAD]))
+        } else {
+            (1..=n)
+                .find_map(|rows| {
+                    let cols = n.div_ceil(rows);
+                    try_grid(rows, cols).map(|w| (rows, w))
+                })
+                .unwrap_or_else(|| (n, vec![max_len + PAD]))
+        }
     } else {
         // NODENSE: every column shares the widest entry's width. The column count
         // is the most such columns whose total is strictly `< width` (Git's fit

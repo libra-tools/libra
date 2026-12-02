@@ -2,13 +2,13 @@
 //!
 //! **Layer:** L1 — deterministic, no external dependencies.
 
-#[cfg(feature = "storage-sqlite")]
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
 use libra::internal::{db::get_db_conn_instance, model::reference};
 use libra::{
     internal::{branch::TRACES_BRANCH, head::Head},
     utils::test::ChangeDirGuard,
 };
-#[cfg(feature = "storage-sqlite")]
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
 use sea_orm::{ActiveModelTrait, Set};
 
 use super::*;
@@ -97,7 +97,7 @@ fn test_restore_pathspec_from_file_restores_listed_paths() {
     );
 }
 
-#[cfg(feature = "storage-sqlite")]
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_restore_source_does_not_fall_back_from_unborn_branch_to_hash_prefix() {
@@ -3878,5 +3878,223 @@ fn restore_issue1041_merge_and_resolve_undo_reject_symlink_parent_outside_worktr
     assert_eq!(
         journal_after, journal_before,
         "failed resolve-undo restore --merge must preserve resolve-undo journal"
+    );
+}
+
+// ===========================================================================
+// Issue #1041 I1041-11: `restore --merge` preflight before writes
+// ===========================================================================
+
+/// Create a repo with two resolved-conflict paths (`a.txt` and `b.txt`) in the
+/// valid per-index resolve-undo journal so a single `restore --worktree --merge`
+/// invocation matches both a recoverable path and a second path whose preflight
+/// can be failed (non-empty directory or gitlink).
+fn setup_issue1041_two_resolved_conflicts_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create I1041-11 two-path tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("a.txt"), "base-a\n").expect("write a.txt");
+    std::fs::write(root.join("b.txt"), "base-b\n").expect("write b.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], root),
+        "add initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    let hash_blob = |content: &str| -> String {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, content);
+        assert_cli_success(&out, "hash-object");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let a_base = hash_blob("base-a\n");
+    let a_ours = hash_blob("ours-a\n");
+    let a_theirs = hash_blob("theirs-a\n");
+    let b_base = hash_blob("base-b\n");
+    let b_ours = hash_blob("ours-b\n");
+    let b_theirs = hash_blob("theirs-b\n");
+    let zero_oid = "0".repeat(a_base.len());
+
+    let index_info = format!(
+        "0 {zero_oid} 0\ta.txt\n\
+         100644 {a_base} 1\ta.txt\n\
+         100644 {a_ours} 2\ta.txt\n\
+         100644 {a_theirs} 3\ta.txt\n\
+         0 {zero_oid} 0\tb.txt\n\
+         100644 {b_base} 1\tb.txt\n\
+         100644 {b_ours} 2\tb.txt\n\
+         100644 {b_theirs} 3\tb.txt\n"
+    );
+    assert_cli_success(
+        &run_libra_command_with_stdin(&["update-index", "--index-info"], root, &index_info),
+        "update-index 3 stages for a.txt and b.txt",
+    );
+
+    std::fs::write(root.join("a.txt"), "resolved-a\n").expect("write resolved a");
+    std::fs::write(root.join("b.txt"), "resolved-b\n").expect("write resolved b");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], root),
+        "add resolved a.txt b.txt",
+    );
+    repo
+}
+
+/// Replace `b.txt` in the worktree with a non-empty directory `b.txt/nested.txt`.
+fn replace_b_with_non_empty_dir(root: &Path) {
+    std::fs::remove_file(root.join("b.txt")).expect("remove file b.txt");
+    std::fs::create_dir_all(root.join("b.txt")).expect("create dir b.txt");
+    std::fs::write(root.join("b.txt/nested.txt"), "keep\n").expect("write nested file");
+}
+
+/// Mark `b.txt`'s stage 2 in the valid resolve-undo journal as a gitlink
+/// (`0o160000`) without touching `.libra/index` so epoch and `(len, mtime)` stay valid.
+fn mark_b_resolve_undo_as_gitlink(root: &Path) {
+    let journal_path = libra::utils::index_tx::journal_path(&root.join(".libra/index"));
+    let raw = std::fs::read(&journal_path).expect("read resolve-undo journal");
+    let mut journal: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&raw).expect("parse resolve-undo journal");
+    let record = journal
+        .records
+        .get_mut("b.txt")
+        .expect("b.txt record in journal");
+    if let Some(stage2) = record.stage2.as_mut() {
+        stage2.mode = 0o160000;
+    }
+    let updated = serde_json::to_vec(&journal).expect("serialize journal");
+    std::fs::write(&journal_path, updated).expect("write updated journal");
+}
+
+#[test]
+fn restore_issue1041_preflight_directory_index_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    replace_b_with_non_empty_dir(root);
+
+    let index_before = std::fs::read(root.join(".libra/index")).expect("read index before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched path is a non-empty directory"
+    );
+    let index_after = std::fs::read(root.join(".libra/index")).expect("read index after");
+    assert_eq!(
+        index_after, index_before,
+        "index bytes must remain unchanged when directory preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_directory_worktree_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    replace_b_with_non_empty_dir(root);
+
+    let a_before = std::fs::read(root.join("a.txt")).expect("read a.txt before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched path is a non-empty directory"
+    );
+    let a_after = std::fs::read(root.join("a.txt")).expect("read a.txt after");
+    assert_eq!(
+        a_after, a_before,
+        "recoverable path a.txt worktree bytes must remain unchanged when directory preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_gitlink_index_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    mark_b_resolve_undo_as_gitlink(root);
+
+    let index_before = std::fs::read(root.join(".libra/index")).expect("read index before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched resolve-undo record contains a gitlink"
+    );
+    let index_after = std::fs::read(root.join(".libra/index")).expect("read index after");
+    assert_eq!(
+        index_after, index_before,
+        "index bytes must remain unchanged when gitlink preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_gitlink_worktree_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    mark_b_resolve_undo_as_gitlink(root);
+
+    let a_before = std::fs::read(root.join("a.txt")).expect("read a.txt before");
+    let b_before = std::fs::read(root.join("b.txt")).expect("read b.txt before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched resolve-undo record contains a gitlink"
+    );
+    assert_eq!(
+        std::fs::read(root.join("a.txt")).expect("read a.txt after"),
+        a_before,
+        "a.txt worktree bytes must remain unchanged when gitlink preflight fails"
+    );
+    assert_eq!(
+        std::fs::read(root.join("b.txt")).expect("read b.txt after"),
+        b_before,
+        "b.txt worktree bytes must remain unchanged when gitlink preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_journal_unlink_failure_exits_0() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = base_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path())
+        .env(libra::utils::pager::LIBRA_TEST_ENV, "1")
+        .env("LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL", "1")
+        .output()
+        .expect("run restore --worktree --merge with journal unlink failpoint");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "journal unlink failure must still exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let content = std::fs::read_to_string(repo.path().join("file")).expect("read restored file");
+    assert!(
+        content.contains("<<<<<<<"),
+        "conflict markers must still be written on journal unlink failure:\n{content}"
+    );
+}
+
+#[test]
+fn restore_issue1041_journal_unlink_failure_warns() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = base_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path())
+        .env(libra::utils::pager::LIBRA_TEST_ENV, "1")
+        .env("LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL", "1")
+        .output()
+        .expect("run restore --worktree --merge with journal unlink failpoint");
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("resolve-undo journal was not removed"),
+        "stderr must contain warning 'resolve-undo journal was not removed', got:\n{stderr}"
     );
 }

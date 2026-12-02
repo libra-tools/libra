@@ -227,6 +227,16 @@ separator uses the series' last commit oid and the same fixed timestamp.
 The cover letter emits `MIME-Version`/`Content-Type`/`Content-Transfer-Encoding`
 headers only when at least one commit's raw object buffer contains non-ASCII
 bytes (Git's `make_cover_letter` rule); an all-ASCII series has no MIME headers.
+Individual patch emails likewise emit `MIME-Version: 1.0`,
+`Content-Type: text/plain; charset=UTF-8`, and `Content-Transfer-Encoding: 8bit`
+on demand: only when the commit message (subject or body), an in-body `From:`
+header, or the `-s`/`--signoff` trailer (resolved from `GIT_COMMITTER_*` or
+`user.*`) contains non-ASCII bytes. Pure-ASCII patches omit MIME headers (a
+non-ASCII author alone RFC 2047-encodes `From:` without emitting MIME headers,
+and non-ASCII diff or notes bytes do not trigger MIME headers). Non-ASCII
+`Signed-off-by:` trailers are written verbatim in UTF-8 in the patch body.
+`--attach` and `--inline` always emit a single `MIME-Version: 1.0` header and
+`Content-Type: multipart/mixed; boundary=...` envelope (including with `-s`).
 
 The cover letter's `From:` defaults to the execution-time committer identity (`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`, else `user.name`/`user.email`) when no `--from`/`format.from` is given; patches keep the commit author. `format.coverLetter=true|false|auto` supplies the default (`auto` = only for series with more than one patch); `--cover-letter`/`--no-cover-letter` override it, and `--commit-list-format` implies a cover letter unless `--no-cover-letter` is given. The cover letter also carries the series diffstat (the tree difference from the unique boundary commit — the oldest patch's parent — to the last patch). `--no-stat`/`-p` only suppress the per-patch diffstat, and a series that starts at a root commit (no unique boundary) omits the cover diffstat. The cover diffstat inherits the patch rename options (`-M`/`--find-renames`/`--no-renames`, last one wins). When `--cover-letter` is set, the list includes the cover letter as record
 number `0` before the commit patch records. Its filename is

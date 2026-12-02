@@ -4860,3 +4860,50 @@ fn push_modes_and_refspec() {
         );
     }
 }
+
+/// BR-29 (plan-20261117-branch.md / #684 5/9): explicit `<branch>@{push}` and
+/// case-insensitive `@{PUSH}` / `@{pUSh}` / `@{PuSH}` variants (AC1–AC4).
+#[test]
+fn push_explicit_branch_and_case() {
+    let (local, _origin, _other) = br_push_fixture_fp();
+    let lp = local.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], lp),
+        "set push.default=upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], lp),
+        "create local topic branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.remote", "origin"], lp),
+        "set branch.topic.remote=origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.merge", "refs/heads/topic"], lp),
+        "set branch.topic.merge=refs/heads/topic",
+    );
+
+    // AC1: `rev-parse topic@{push}` while on `main` resolves to `refs/remotes/origin/topic`.
+    let expected_topic = br_rev_parse_stdout(lp, "refs/remotes/origin/topic", "origin/topic");
+    let actual_topic = br_rev_parse_stdout(lp, "topic@{push}", "AC1 topic@{push}");
+    assert_eq!(actual_topic, expected_topic, "AC1 topic@{{push}} mismatch");
+
+    // AC2–AC4: case-insensitive `@{PUSH}`, `@{pUSh}`, `@{PuSH}` match `@{push}`.
+    let baseline = br_rev_parse_stdout(lp, "@{push}", "baseline @{push}");
+    assert_eq!(
+        br_rev_parse_stdout(lp, "@{PUSH}", "AC2 @{PUSH}"),
+        baseline,
+        "AC2 @{{PUSH}} must match @{{push}}"
+    );
+    assert_eq!(
+        br_rev_parse_stdout(lp, "@{pUSh}", "AC3 @{pUSh}"),
+        baseline,
+        "AC3 @{{pUSh}} must match @{{push}}"
+    );
+    assert_eq!(
+        br_rev_parse_stdout(lp, "@{PuSH}", "AC4 @{PuSH}"),
+        baseline,
+        "AC4 @{{PuSH}} must match @{{push}}"
+    );
+}

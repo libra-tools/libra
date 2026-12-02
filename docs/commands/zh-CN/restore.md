@@ -38,6 +38,10 @@ restore --merge rebuilds conflict stages from the per-index resolve-undo journal
 
 restore --merge does not revive stages after a later index publication
 
+restore --merge checks every matched path before it writes the index or the worktree
+
+若匹配路径在工作树中是非空目录，或有效 resolve-undo 记录包含 gitlink，`restore --merge` 会在写入索引或任何工作树文件前预检失败并保持原字节不变。所有 resolve-undo 记录消费并发布新索引后会删除空 journal 文件；若删除 journal 失败，命令在 stderr 输出含 `resolve-undo journal was not removed` 的警告并以 0 退出，不回滚已完成的恢复。
+
 从引用 LFS 指针的提交恢复时，LFS 管理的文件会自动从 LFS 服务器下载。
 
 从来源 tree、索引或冲突 stage 恢复符号链接时，Libra 会在支持 symlink 的平台上创建真正的 symlink，并把链接 blob 字节作为目标路径。恢复过程不会跟随或打开目标路径，因此指向仓库外部的 symlink 也只会被恢复为链接本身。`--merge` 重建冲突标记时也会先替换工作树中的既有 symlink，再写入普通冲突标记文件。不支持 symlink 的平台会返回明确诊断，而不是把链接目标写成普通文件内容。

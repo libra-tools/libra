@@ -89,7 +89,7 @@ merges do not create it. The historical pseudo-refs (`ORIG_HEAD`,
 | `-s` | | Print the object size in bytes. |
 | `-p` | | Pretty-print the object content. |
 | `-e` | | Check if the object exists. Without `--json`, exit status only (0 = exists, 1 = absent), no stdout. With `--json`/`--machine`, emits `{ "exists": bool }` while keeping the same exit codes. |
-| `--batch-check[=<fmt>]` | | Read object names from stdin (one per line); print `<sha> <type> <size>` (or `<input> missing`). Optional format atoms `%(objectname)`/`%(objecttype)`/`%(objectsize)`. |
+| `--batch-check[=<fmt>]` | | Read object names from stdin (one per line); print `<sha> <type> <size>` (or `<input> missing`). Optional format atoms: `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectmode)` (6-digit octal mode from tree/index path specs, empty otherwise), `%(rest)` (remainder after the first ASCII space or tab in stdin batch modes; empty in `--batch-command` and `--batch-all-objects`), and `%%` (literal `%`). Format strings are validated before reading stdin: `%(deltabase)` and `%(objectsize:disk)` are rejected as unsupported (`LBR-UNSUPPORTED-001`, exit 128), and unknown or unterminated atoms fail with `fatal: bad cat-file format: …` (`LBR-CLI-002`, exit 128). |
 | `--batch[=<fmt>]` | | Like `--batch-check` plus the raw object contents and a trailing newline. |
 | `--batch-command[=<fmt>]` | | Read commands from stdin: `info <object>` (header only) or `contents <object>` (header + contents). The `flush` command is accepted only under `--buffer`. |
 | `--buffer` | | Block-buffer batch output instead of flushing it after every object (overrides an earlier `--no-buffer`). With `--batch-command`, commands are queued and run only on an explicit `flush` (or at end of input); this is what makes `flush` valid. Requires a batch mode (`'--buffer' requires a batch mode`, exit 129). |
@@ -308,7 +308,14 @@ failing the batch. `--buffer` / `--no-buffer` (last flag wins) control buffering
 queue commands until an explicit `flush` command or end of input — it is what
 makes `flush` valid; without `--buffer` the `flush` command is rejected with
 `fatal: flush is only for --buffer mode`, exit 128, and `--buffer`/`--no-buffer`
-require a batch mode). `--follow-symlinks` is not exposed.
+require a batch mode). `--follow-symlinks` / `--no-follow-symlinks` follow
+in-tree symbolic links when resolving `<tree-ish>:<path>` specs in batch modes.
+When a batch format string contains `%(rest)` (not escaped as `%%(rest)`),
+`--batch` and `--batch-check` split each stdin record at the first ASCII space
+or tab (skipping consecutive spaces/tabs only; other whitespace such as `\v` or
+`\f` is not a separator) before UTF-8 validation, passing the raw rest bytes
+verbatim into `%(rest)` while resolving only the leading spec (even if the rest
+contains non-UTF-8 bytes; `--batch-command` leaves `%(rest)` empty).
 
 In `--batch-command` mode, each input line is validated against Git's command
 table (`contents`, `info`, `flush`): the argument for `contents` and `info` is
@@ -343,7 +350,7 @@ hard error (`LBR-CLI-003`, exit 129) that emits no envelope.
 | Print object size | `-s` | `-s` | N/A |
 | Pretty-print content | `-p` | `-p` | N/A (`jj file show` for blobs) |
 | Check existence | `-e` | `-e` | N/A |
-| Batch mode | `--batch[=<format>]`, `--batch-check[=<format>]`, `--batch-command[=<format>]` (info/contents), `--batch-all-objects` (`%(objectname)`/`%(objecttype)`/`%(objectsize)` atoms), line-by-line streaming with byte-safe input, `--buffer` (block buffering; enables `--batch-command`'s `flush`) | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer` | N/A |
+| Batch mode | `--batch[=<format>]`, `--batch-check[=<format>]`, `--batch-command[=<format>]` (info/contents), `--batch-all-objects` (`%(objectname)`/`%(objecttype)`/`%(objectsize)`/`%(objectmode)`/`%(rest)`/`%%` atoms; `%(deltabase)`/`%(objectsize:disk)` explicitly unsupported), line-by-line streaming with byte-safe input, `--buffer` (block buffering; enables `--batch-command`'s `flush`), `-z`/`-Z`, `--follow-symlinks` | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer`, `-z`/`-Z`, `--follow-symlinks` | N/A |
 | AI object inspection | `--ai`, `--ai-type` | N/A | N/A |
 | AI object listing | `--ai-list`, `--ai-list-types` | N/A | N/A |
 | JSON output | `--json` | No | No |
@@ -379,6 +386,8 @@ Negated forms that select Git's default behavior are accepted as hidden no-ops:
 | Invalid object / revision or impossible peel (`Not a valid object name …`, `libra cat-file <object>: bad file`) | `LBR-CLI-003` | 129 |
 | Invalid object type in `<type> <object>` (`invalid object type "<type>"`, D-type Git `die()`) | `LBR-CLI-002` | 128 |
 | `--batch-command` input errors (`empty command in input`, `whitespace before command: '…'`, `unknown command: '…'`, `info requires arguments`, `contents requires arguments`, `flush takes no arguments`, `flush is only for --buffer mode`, D-type Git `die()`) | `LBR-CLI-002` | 128 |
+| Invalid batch format string (`bad cat-file format: unknown atom '…'` / `unterminated atom`, D-type Git `die()`, checked before reading stdin) | `LBR-CLI-002` | 128 |
+| Unsupported batch format atom (`%(deltabase)`, `%(objectsize:disk)`, X-type, checked before reading stdin) | `LBR-UNSUPPORTED-001` | 128 |
 | Positional count / mode usage error (`only two arguments allowed in <type> <object> mode, not <n>`, `too many arguments`, `<object> required with '-<c>'`, `batch modes take no arguments`, `<object> is required for Git object modes`) | `LBR-CLI-002` | 129 |
 | Failed to read object data | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 

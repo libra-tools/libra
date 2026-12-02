@@ -8965,3 +8965,528 @@ fn cln05_wrongtype_connected() {
     let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
     super::assert_cli_success(&fsck, "fsck after wrongtype");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #530 CLN-06: `--bundle-uri` bundle list (21 integration gates)
+// ---------------------------------------------------------------------------
+
+fn cln06_fx_b() -> Cln05FxB {
+    let fx = cln05_fx_b();
+    let cf = &fx.clone_from;
+    let home = &fx.home;
+
+    let a_tree = cln02_git(cf, home, &["rev-parse", "A^{tree}"]);
+    let vb_oid = cln02_git(cf, home, &["rev-parse", "refs/tags/vB"]);
+
+    // fromA.bundle (prereq A, pack.window=0 so it is non-thin)
+    cln02_git(cf, home, &["checkout", "-qb", "fromA", "A"]);
+    std::fs::write(cf.join("x.t"), "x\n").unwrap();
+    cln02_git(cf, home, &["add", "x.t"]);
+    cln02_git(cf, home, &["commit", "-qm", "x"]);
+    let from_a_tip = cln02_git(cf, home, &["rev-parse", "fromA"]);
+    let from_a_tree = cln02_git(cf, home, &["rev-parse", "fromA^{tree}"]);
+    let x_blob_oid = cln02_git(cf, home, &["rev-parse", "fromA:x.t"]);
+    cln02_git(
+        cf,
+        home,
+        &[
+            "-c",
+            "pack.window=0",
+            "bundle",
+            "create",
+            "fromA.bundle",
+            "A..fromA",
+        ],
+    );
+    cln02_git(cf, home, &["checkout", "-q", "merge"]);
+
+    // onB.bundle (prereq B, pack.window=0 so it is non-thin)
+    cln02_git(cf, home, &["checkout", "-qb", "onB", "B"]);
+    std::fs::write(cf.join("c.t"), "c\n").unwrap();
+    cln02_git(cf, home, &["add", "c.t"]);
+    cln02_git(cf, home, &["commit", "-qm", "c"]);
+    cln02_git(
+        cf,
+        home,
+        &[
+            "-c",
+            "pack.window=0",
+            "bundle",
+            "create",
+            "onB.bundle",
+            "B..onB",
+        ],
+    );
+    cln02_git(cf, home, &["checkout", "-q", "merge"]);
+
+    // mixed.bundle: same pack as unadvertised.bundle (A + A_tree + A.t + vB),
+    // advertising both refs/heads/topic and refs/tags/vB.
+    let mixed_pack = cln05_pack_objects(cf, home, &[&fx.a_tip, &a_tree, &fx.a_blob_oid, &vb_oid]);
+    cln05_write_bundle(
+        &cf.join("mixed.bundle"),
+        &[(&fx.a_tip, "refs/heads/topic"), (&vb_oid, "refs/tags/vB")],
+        &mixed_pack,
+    );
+
+    // ya.bundle: head fromA, no prerequisite header, pack contains fromA + tree
+    // + A.t + x.t (missing parent commit A).
+    let ya_pack = cln05_pack_objects(
+        cf,
+        home,
+        &[&from_a_tip, &from_a_tree, &fx.a_blob_oid, &x_blob_oid],
+    );
+    cln05_write_bundle(
+        &cf.join("ya.bundle"),
+        &[(&from_a_tip, "refs/heads/fromA")],
+        &ya_pack,
+    );
+
+    fx
+}
+
+fn cln06_applied_names(json: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    json["data"]["bundle_uri"]["applied"]
+        .as_array()
+        .expect("data.bundle_uri.applied array")
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .expect("applied entry name")
+                .to_string()
+        })
+        .collect()
+}
+
+fn cln06_name_set(names: &[&str]) -> std::collections::BTreeSet<String> {
+    names.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn cln06_write_list(fx: &Cln05FxB, filename: &str, content: &str) -> std::path::PathBuf {
+    let path = fx.work.join(filename);
+    std::fs::write(&path, content).expect("write bundle list");
+    path
+}
+
+fn cln06_clone_with_list(fx: &Cln05FxB, bundle_uri_arg: &str, dest: &str) -> std::process::Output {
+    let uri_flag = format!("--bundle-uri={bundle_uri_arg}");
+    super::run_libra_command(
+        &["--json", "clone", &uri_flag, "clone-from", dest],
+        &fx.work,
+    )
+}
+
+#[test]
+fn cln06_all_file_url() {
+    let fx = cln06_fx_b();
+    let cf = fx.clone_from.display();
+    let list_path = cln06_write_list(
+        &fx,
+        "list-all-file.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\
+             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n"
+        ),
+    );
+    let uri = format!("file://{}", list_path.display());
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &uri, "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"])
+    );
+}
+
+#[test]
+fn cln06_all_relative_out_of_order() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-rel.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"bundle-2\"]\n\turi = clone-from/bundle-2.bundle\n\
+         [bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-rel.cfg", "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"])
+    );
+}
+
+#[test]
+fn cln06_interior_prerequisite() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-interior.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"fromA\"]\n\turi = clone-from/fromA.bundle\n\
+         [bundle \"B\"]\n\turi = clone-from/B.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-interior.cfg", "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/fromA", "refs/heads/topic"])
+    );
+}
+
+fn cln06_some_missing_list(fx: &Cln05FxB) -> String {
+    let cf = fx.clone_from.display();
+    cln06_write_list(
+        fx,
+        "list-some-missing.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\
+             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
+             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+        ),
+    );
+    "list-some-missing.cfg".to_string()
+}
+
+#[test]
+fn cln06_all_some_missing_applied() {
+    let fx = cln06_fx_b();
+    let list = cln06_some_missing_list(&fx);
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"])
+    );
+}
+
+#[test]
+fn cln06_all_some_missing_warning() {
+    let fx = cln06_fx_b();
+    let list = cln06_some_missing_list(&fx);
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    let warnings = cln05_warnings(&json);
+    let expected = format!(
+        "failed to download bundle from URI 'file://{}/bundle-0.bundle'",
+        fx.clone_from.display()
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains(&expected)),
+        "expected {expected:?} in warnings={warnings:?}"
+    );
+}
+
+fn cln06_thin_list(fx: &Cln05FxB) -> String {
+    let cf = fx.clone_from.display();
+    cln06_write_list(
+        fx,
+        "list-thin.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\
+             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
+             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\
+             [bundle \"bundle-3\"]\n\turi = file://{cf}/bundle-3.bundle\n\
+             [bundle \"bundle-4\"]\n\turi = file://{cf}/bundle-4.bundle\n"
+        ),
+    );
+    "list-thin.cfg".to_string()
+}
+
+#[test]
+fn cln06_thin_bundle_skipped_applied() {
+    let fx = cln06_fx_b();
+    let list = cln06_thin_list(&fx);
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left", "refs/heads/right"])
+    );
+}
+
+#[test]
+fn cln06_thin_bundle_skipped_warning() {
+    let fx = cln06_fx_b();
+    let list = cln06_thin_list(&fx);
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    let warnings = cln05_warnings(&json);
+    let expected = format!(
+        "failed to unbundle bundle from URI 'file://{}/bundle-4.bundle'",
+        fx.clone_from.display()
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains(&expected)),
+        "expected {expected:?} in warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln06_all_all_missing() {
+    let fx = cln06_fx_b();
+    let cf = fx.clone_from.display();
+    cln06_write_list(
+        &fx,
+        "list-all-missing.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\
+             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+        ),
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-all-missing.cfg", "dst"));
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln06_any_mode() {
+    let fx = cln06_fx_b();
+    let cf = fx.clone_from.display();
+    cln06_write_list(
+        &fx,
+        "list-any.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = any\n\
+             [bundle \"bundle-0\"]\n\turi = file://{cf}/bundle-0.bundle\n\
+             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\
+             [bundle \"bundle-5\"]\n\turi = file://{cf}/bundle-5.bundle\n"
+        ),
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-any.cfg", "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base"])
+    );
+}
+
+#[test]
+fn cln06_any_mode_skips_unapplicable() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-any-skip.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = any\n\
+         [bundle \"bundle-2\"]\n\turi = clone-from/bundle-2.bundle\n\
+         [bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-any-skip.cfg", "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base"])
+    );
+}
+
+fn cln06_run_bare_list_clone(
+    fx: &Cln05FxB,
+    branch: &str,
+    list_name: &str,
+    list_content: &str,
+) -> std::process::Output {
+    cln06_write_list(fx, list_name, list_content);
+    let uri_flag = format!("--bundle-uri={list_name}");
+    let branch_flag = format!("--branch={branch}");
+    super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bare",
+            "--no-local",
+            "--single-branch",
+            &branch_flag,
+            "--no-tags",
+            &uri_flag,
+            "clone-from",
+            "d.git",
+        ],
+        &fx.work,
+    )
+}
+
+#[test]
+fn cln06_chain_after_incomplete_applied() {
+    let fx = cln06_fx_b();
+    let out = cln06_run_bare_list_clone(
+        &fx,
+        "onB",
+        "list-chain-incomplete.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"noparent\"]\n\turi = clone-from/noparent.bundle\n\
+         [bundle \"onB\"]\n\turi = clone-from/onB.bundle\n",
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln06_chain_after_incomplete_connected() {
+    let fx = cln06_fx_b();
+    let out = cln06_run_bare_list_clone(
+        &fx,
+        "onB",
+        "list-chain-incomplete.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"noparent\"]\n\turi = clone-from/noparent.bundle\n\
+         [bundle \"onB\"]\n\turi = clone-from/onB.bundle\n",
+    );
+    super::assert_cli_success(&out, "chain after incomplete clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after chain incomplete");
+}
+
+#[test]
+fn cln06_removed_objects_not_reused_applied() {
+    let fx = cln06_fx_b();
+    let out = cln06_run_bare_list_clone(
+        &fx,
+        "fromA",
+        "list-removed.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"mixed\"]\n\turi = clone-from/mixed.bundle\n\
+         [bundle \"ya\"]\n\turi = clone-from/ya.bundle\n",
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln06_removed_objects_not_reused_connected() {
+    let fx = cln06_fx_b();
+    let out = cln06_run_bare_list_clone(
+        &fx,
+        "fromA",
+        "list-removed.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"mixed\"]\n\turi = clone-from/mixed.bundle\n\
+         [bundle \"ya\"]\n\turi = clone-from/ya.bundle\n",
+    );
+    super::assert_cli_success(&out, "removed objects not reused clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after removed objects");
+}
+
+#[test]
+fn cln06_later_supplier_applied() {
+    let fx = cln06_fx_b();
+    let out = cln06_run_bare_list_clone(
+        &fx,
+        "topic",
+        "list-later-supplier.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         [bundle \"noparent\"]\n\turi = clone-from/noparent.bundle\n\
+         [bundle \"A\"]\n\turi = clone-from/A.bundle\n",
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["applied"],
+        serde_json::json!([{"name": "refs/heads/topic", "oid": fx.a_tip}])
+    );
+}
+
+fn cln06_creation_token_list(fx: &Cln05FxB) -> String {
+    let cf = fx.clone_from.display();
+    cln06_write_list(
+        fx,
+        "list-token.cfg",
+        &format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n\
+             [bundle \"bundle-1\"]\n\turi = file://{cf}/bundle-1.bundle\n\tcreationToken = 1\n\
+             [bundle \"bundle-2\"]\n\turi = file://{cf}/bundle-2.bundle\n\tcreationToken = 2\n"
+        ),
+    );
+    "list-token.cfg".to_string()
+}
+
+#[test]
+fn cln06_creation_token() {
+    let fx = cln06_fx_b();
+    let list = cln06_creation_token_list(&fx);
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, &list, "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"])
+    );
+}
+
+#[test]
+fn cln06_creation_token_no_config() {
+    let fx = cln06_fx_b();
+    let list = cln06_creation_token_list(&fx);
+    let out = cln06_clone_with_list(&fx, &list, "dst");
+    super::assert_cli_success(&out, "creationToken clone");
+    let cfg = super::run_libra_command(&["config", "get", "fetch.bundleURI"], &fx.work.join("dst"));
+    assert!(
+        !cfg.status.success(),
+        "fetch.bundleURI must not be persisted (DEFER-CLN-04), stdout={}",
+        String::from_utf8_lossy(&cfg.stdout)
+    );
+}
+
+#[test]
+fn cln06_defaults() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-defaults.cfg",
+        "[bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n\
+         [bundle \"bundle-2\"]\n\turi = clone-from/bundle-2.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-defaults.cfg", "dst"));
+    assert_eq!(
+        cln06_applied_names(&json),
+        cln06_name_set(&["refs/heads/base", "refs/heads/left"])
+    );
+}
+
+#[test]
+fn cln06_version_2_invalid() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-v2.cfg",
+        "[bundle]\n\tversion = 2\n\tmode = all\n\
+         [bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-v2.cfg", "dst"));
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("file at URI 'list-v2.cfg' is not a bundle or bundle list")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln06_bad_mode_invalid() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-bad-mode.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = some\n\
+         [bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-bad-mode.cfg", "dst"));
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("file at URI 'list-bad-mode.cfg' is not a bundle or bundle list")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln06_bad_line_invalid() {
+    let fx = cln06_fx_b();
+    cln06_write_list(
+        &fx,
+        "list-bad-line.cfg",
+        "[bundle]\n\tversion = 1\n\tmode = all\n\
+         this is not config\n\
+         [bundle \"bundle-1\"]\n\turi = clone-from/bundle-1.bundle\n",
+    );
+    let json = cln05_parse_json(&cln06_clone_with_list(&fx, "list-bad-line.cfg", "dst"));
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("file at URI 'list-bad-line.cfg' is not a bundle or bundle list")),
+        "warnings={warnings:?}"
+    );
+}

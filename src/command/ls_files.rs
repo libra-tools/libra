@@ -47,7 +47,8 @@ EXAMPLES:
     libra ls-files -s --abbrev=8        Abbreviate object names to 8 digits
     libra ls-files -t                   Prefix each path with a status tag
     libra ls-files -u                   Show only unmerged (conflict) entries
-    libra ls-files --eol                Show index/worktree line-ending info per file";
+    libra ls-files --eol                Show index/worktree line-ending info per file
+    libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'  Custom format output";
 
 #[derive(Parser, Debug)]
 #[command(after_help = LS_FILES_EXAMPLES)]
@@ -170,6 +171,13 @@ pub struct LsFilesArgs {
     #[clap(long = "deduplicate")]
     pub deduplicate: bool,
 
+    /// Format each entry with a custom format string instead of the default
+    /// layout. Supported placeholders: `%(path)`, `%(objectmode)`,
+    /// `%(objectname)`, `%(stage)`, `%xNN` (hex byte escape, e.g. `%x09`), and
+    /// `%%`.
+    #[clap(long = "format", value_name = "FORMAT", overrides_with = "format")]
+    pub format: Option<String>,
+
     /// Limit output to files matching the given pathspec(s)
     #[clap(value_name = "pathspec")]
     pub pathspec: Vec<String>,
@@ -247,8 +255,144 @@ impl CachedStat {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FormatToken {
+    Literal(Vec<u8>),
+    Path,
+    ObjectMode,
+    ObjectName,
+    Stage,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledFormat {
+    tokens: Vec<FormatToken>,
+}
+
+fn bad_format_error(detail: impl std::fmt::Display) -> CliError {
+    CliError::fatal(format!("bad ls-files format: {detail}"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+        .with_hint(
+            "supported --format placeholders: %(path), %(objectmode), %(objectname), %(stage), %xNN, %%",
+        )
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl CompiledFormat {
+    fn parse(raw: &str) -> CliResult<Self> {
+        let bytes = raw.as_bytes();
+        let mut tokens = Vec::new();
+        let mut literal = Vec::new();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                literal.push(bytes[i]);
+                i += 1;
+                continue;
+            }
+            match bytes.get(i + 1).copied() {
+                Some(b'%') => {
+                    literal.push(b'%');
+                    i += 2;
+                }
+                Some(b'x') => {
+                    if let (Some(hi), Some(lo)) = (
+                        bytes.get(i + 2).copied().and_then(hex_nibble),
+                        bytes.get(i + 3).copied().and_then(hex_nibble),
+                    ) {
+                        literal.push((hi << 4) | lo);
+                        i += 4;
+                    } else {
+                        return Err(bad_format_error(format!(
+                            "element '{}' does not start with '('",
+                            &raw[i + 1..]
+                        )));
+                    }
+                }
+                Some(b'(') => {
+                    if !literal.is_empty() {
+                        tokens.push(FormatToken::Literal(std::mem::take(&mut literal)));
+                    }
+                    let rest = &raw[i + 2..];
+                    let Some(close_rel) = rest.find(')') else {
+                        return Err(bad_format_error(format!(
+                            "element '{}' does not end in ')'",
+                            &raw[i + 1..]
+                        )));
+                    };
+                    let atom = &rest[..close_rel];
+                    let token = match atom {
+                        "path" => FormatToken::Path,
+                        "objectmode" => FormatToken::ObjectMode,
+                        "objectname" => FormatToken::ObjectName,
+                        "stage" => FormatToken::Stage,
+                        _ => return Err(bad_format_error(format!("%({atom})"))),
+                    };
+                    tokens.push(token);
+                    i = i + 2 + close_rel + 1;
+                }
+                _ => {
+                    return Err(bad_format_error(format!(
+                        "element '{}' does not start with '('",
+                        &raw[i + 1..]
+                    )));
+                }
+            }
+        }
+        if !literal.is_empty() {
+            tokens.push(FormatToken::Literal(literal));
+        }
+        Ok(Self { tokens })
+    }
+
+    fn render_entry(
+        &self,
+        entry: &FileEntry,
+        display: &str,
+        abbrev: Option<usize>,
+        out: &mut Vec<u8>,
+    ) {
+        for token in &self.tokens {
+            match token {
+                FormatToken::Literal(bytes) => out.extend_from_slice(bytes),
+                FormatToken::Path => out.extend_from_slice(display.as_bytes()),
+                FormatToken::ObjectMode => {
+                    if let Some(mode) = entry.mode.as_deref() {
+                        out.extend_from_slice(mode.as_bytes());
+                    }
+                }
+                FormatToken::ObjectName => {
+                    if let Some(hash) = entry.hash.as_deref() {
+                        let rendered = match abbrev {
+                            Some(n) => hash.get(..n.min(hash.len())).unwrap_or(hash),
+                            None => hash,
+                        };
+                        out.extend_from_slice(rendered.as_bytes());
+                    }
+                }
+                FormatToken::Stage => {
+                    if let Some(stage) = entry.stage {
+                        let _ = write!(out, "{stage}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct LsFilesResult {
     entries: Vec<FileEntry>,
+    compiled_format: Option<CompiledFormat>,
     unmatch_error: Option<CliError>,
 }
 
@@ -259,7 +403,12 @@ pub async fn execute(args: LsFilesArgs) -> CliResult<()> {
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
     let result = run_ls_files(&args, &view, output.is_json())?;
-    render_output(&result.entries, &args, &output)?;
+    render_output(
+        &result.entries,
+        result.compiled_format.as_ref(),
+        &args,
+        &output,
+    )?;
     if let Some(err) = result.unmatch_error {
         return Err(err);
     }
@@ -270,7 +419,12 @@ pub async fn execute_safe(args: LsFilesArgs, output: &OutputConfig) -> CliResult
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
     let result = run_ls_files(&args, &view, output.is_json())?;
-    render_output(&result.entries, &args, output)?;
+    render_output(
+        &result.entries,
+        result.compiled_format.as_ref(),
+        &args,
+        output,
+    )?;
     if let Some(err) = result.unmatch_error {
         return Err(err);
     }
@@ -283,6 +437,11 @@ fn run_ls_files(
     json: bool,
 ) -> CliResult<LsFilesResult> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    let compiled_format = _args
+        .format
+        .as_deref()
+        .map(CompiledFormat::parse)
+        .transpose()?;
     let workdir = util::working_dir();
     let current_dir = util::cur_dir();
     let pathspecs = PathspecSet::from_workdir(&_args.pathspec, &current_dir, &workdir)
@@ -624,6 +783,7 @@ fn run_ls_files(
 
     Ok(LsFilesResult {
         entries,
+        compiled_format,
         unmatch_error,
     })
 }
@@ -1434,6 +1594,7 @@ fn display_path(path: &str, cwd_relative: &Path, full_name: bool) -> String {
 
 fn render_output(
     entries: &[FileEntry],
+    compiled_format: Option<&CompiledFormat>,
     args: &LsFilesArgs,
     output: &OutputConfig,
 ) -> CliResult<()> {
@@ -1461,51 +1622,60 @@ fn render_output(
         .unwrap_or_default();
 
     let mut stdout = std::io::stdout().lock();
+    let mut format_buf = Vec::new();
     for entry in entries {
         let display = display_path(&entry.path, &cwd_relative, args.full_name);
-        let eol_col = if args.eol {
-            eol_column(entry, &workdir)
+        if let Some(compiled) = compiled_format {
+            format_buf.clear();
+            compiled.render_entry(entry, &display, args.abbrev, &mut format_buf);
+            stdout
+                .write_all(&format_buf)
+                .map_err(|source| stdout_write_error("write ls-files output", source))?;
         } else {
-            String::new()
-        };
-        let mut record = if args.short || args.stage || args.unmerged {
-            let hash = entry
-                .hash
-                .as_deref()
-                .unwrap_or("0000000000000000000000000000000000000000");
-            // `--abbrev[=N]` truncates the object name to N hex digits.
-            let hash = match args.abbrev {
-                Some(n) => hash.get(..n.min(hash.len())).unwrap_or(hash),
-                None => hash,
-            };
-            format!(
-                "{} {} {}\t{}{}",
-                entry.mode.as_deref().unwrap_or("000000"),
-                hash,
-                entry.stage.unwrap_or(0),
-                eol_col,
-                display
-            )
-        } else {
-            format!("{}{}", eol_col, display)
-        };
-        // `-t`/`-v` prefix a status tag (matching `git ls-files -t`).
-        // Unmerged wins over skip-worktree, which wins over the worktree-state
-        // tags (git's `ce_stage ? M : ce_skip_worktree ? S : H/C/R/...`).
-        if args.tag || args.show_valid {
-            let tag = if entry.stage.unwrap_or(0) > 0 {
-                'M'
-            } else if entry.skip_worktree {
-                'S'
+            let eol_col = if args.eol {
+                eol_column(entry, &workdir)
             } else {
-                status_tag(&entry.status)
+                String::new()
             };
-            record = format!("{} {}", tag, record);
-        }
+            let mut record = if args.short || args.stage || args.unmerged {
+                let hash = entry
+                    .hash
+                    .as_deref()
+                    .unwrap_or("0000000000000000000000000000000000000000");
+                // `--abbrev[=N]` truncates the object name to N hex digits.
+                let hash = match args.abbrev {
+                    Some(n) => hash.get(..n.min(hash.len())).unwrap_or(hash),
+                    None => hash,
+                };
+                format!(
+                    "{} {} {}\t{}{}",
+                    entry.mode.as_deref().unwrap_or("000000"),
+                    hash,
+                    entry.stage.unwrap_or(0),
+                    eol_col,
+                    display
+                )
+            } else {
+                format!("{}{}", eol_col, display)
+            };
+            // `-t`/`-v` prefix a status tag (matching `git ls-files -t`).
+            // Unmerged wins over skip-worktree, which wins over the worktree-state
+            // tags (git's `ce_stage ? M : ce_skip_worktree ? S : H/C/R/...`).
+            if args.tag || args.show_valid {
+                let tag = if entry.stage.unwrap_or(0) > 0 {
+                    'M'
+                } else if entry.skip_worktree {
+                    'S'
+                } else {
+                    status_tag(&entry.status)
+                };
+                record = format!("{} {}", tag, record);
+            }
 
-        stdout
-            .write_all(record.as_bytes())
-            .map_err(|source| stdout_write_error("write ls-files output", source))?;
+            stdout
+                .write_all(record.as_bytes())
+                .map_err(|source| stdout_write_error("write ls-files output", source))?;
+        }
         // `--debug` appends Git's cached-stat block after the record.
         if args.debug
             && let Some(stat) = entry.stat.as_ref()

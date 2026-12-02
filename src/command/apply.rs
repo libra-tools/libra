@@ -1533,7 +1533,7 @@ fn prepare_patch_with_options(
                 );
                 continue;
             }
-            if headers.deleted_file_mode.is_some() {
+            if headers.deleted_file_mode.is_some() || headers.svn_empty_delete_target.is_some() {
                 let (bytes, _permissions) = load_base(&results, &target, &absolute)?;
                 if !bytes.is_empty() {
                     return Err(PatchPreparationError::DoesNotApply(format!(
@@ -1890,6 +1890,9 @@ pub(crate) struct SectionHeaders {
     index_new: Option<String>,
     /// A content-less `Binary files … differ` marker.
     binary_marker: bool,
+    /// Verified SVN-style empty deletion (`@@ +1 0,0 @@` with empty body),
+    /// projected directly to a deletion target without forging a `diffy` hunk.
+    svn_empty_delete_target: Option<String>,
     /// The section carries `--- `/`+++ ` unified content hunks.
     has_hunks: bool,
 }
@@ -1904,8 +1907,9 @@ impl SectionHeaders {
     }
 
     fn display_target(&self) -> Option<String> {
-        self.git_new
+        self.svn_empty_delete_target
             .clone()
+            .or_else(|| self.git_new.clone())
             .or_else(|| self.git_old.clone())
             .or_else(|| self.rename_to.clone())
             .or_else(|| self.copy_to.clone())
@@ -1920,6 +1924,7 @@ impl SectionHeaders {
 
     fn is_deletion(&self, section: &str) -> bool {
         self.deleted_file_mode.is_some()
+            || self.svn_empty_delete_target.is_some()
             || diffy::Patch::from_str(section)
                 .ok()
                 .is_some_and(|patch| patch.modified() == Some("/dev/null"))
@@ -1927,9 +1932,13 @@ impl SectionHeaders {
 
     /// Resolve a non-rename/copy section's single target path. Content
     /// hunks keep the diffy-derived name (the `+++`/`---` lines, which
-    /// handle `/dev/null` sides); header-only and binary sections fall
-    /// back to the `diff --git` sides.
+    /// handle `/dev/null` sides); verified SVN empty deletions return their
+    /// projected target directly; header-only and binary sections fall back
+    /// to the `diff --git` sides.
     fn single_target(&self, section: &str, strip: u32) -> Result<String, String> {
+        if let Some(target) = &self.svn_empty_delete_target {
+            return Ok(target.clone());
+        }
         if self.has_hunks {
             let patch = diffy::Patch::from_str(section)
                 .map_err(|error| format!("malformed patch: {error}"))?;
@@ -1948,6 +1957,127 @@ impl SectionHeaders {
     }
 }
 
+enum SvnEmptyDeleteParse {
+    NotSvnEmptyDelete,
+    Verified { target: String },
+    Malformed(String),
+}
+
+fn is_svn_empty_delete_hunk_header(line: &str) -> bool {
+    let trimmed = line.trim_end_matches('\r');
+    trimmed == "@@ +1 0,0 @@" || trimmed.starts_with("@@ +1 0,0 @@ ")
+}
+
+fn parse_unified_header_path_and_meta<'a>(
+    line: &'a str,
+    prefix: &str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let rest = line.strip_prefix(prefix)?.trim_end_matches('\r');
+    match rest.split_once('\t') {
+        Some((path, meta)) => Some((path, Some(meta.trim()))),
+        None => Some((rest, None)),
+    }
+}
+
+/// Inspect the hunk portion of a section (starting at the first `--- ` or `@@ `
+/// line) for an SVN-style empty deletion (`@@ +1 0,0 @@`).
+///
+/// Verified empty deletions are projected into deletion metadata without
+/// forging a synthetic `diffy` hunk; malformed `@@ +1 0,0 @@` sections (e.g.,
+/// carrying non-empty body lines or lacking a deletion header) are rejected
+/// fail-closed.
+fn detect_svn_empty_delete(
+    tail_lines: &[&str],
+    headers: &SectionHeaders,
+    strip: u32,
+) -> SvnEmptyDeleteParse {
+    let mut old_header: Option<(&str, Option<&str>)> = None;
+    let mut new_header: Option<(&str, Option<&str>)> = None;
+    let mut first_hunk_idx: Option<usize> = None;
+
+    for (idx, line) in tail_lines.iter().enumerate() {
+        if line.starts_with("@@ ") {
+            first_hunk_idx = Some(idx);
+            break;
+        }
+        if old_header.is_none()
+            && let Some(parsed) = parse_unified_header_path_and_meta(line, "--- ")
+        {
+            old_header = Some(parsed);
+        } else if new_header.is_none()
+            && let Some(parsed) = parse_unified_header_path_and_meta(line, "+++ ")
+        {
+            new_header = Some(parsed);
+        }
+    }
+
+    let Some(hunk_idx) = first_hunk_idx else {
+        return SvnEmptyDeleteParse::NotSvnEmptyDelete;
+    };
+
+    if !is_svn_empty_delete_hunk_header(tail_lines[hunk_idx]) {
+        if tail_lines[hunk_idx + 1..]
+            .iter()
+            .any(|line| is_svn_empty_delete_hunk_header(line))
+        {
+            return SvnEmptyDeleteParse::Malformed(
+                "malformed patch: unexpected SVN empty deletion '@@ +1 0,0 @@' after another hunk"
+                    .to_string(),
+            );
+        }
+        return SvnEmptyDeleteParse::NotSvnEmptyDelete;
+    }
+
+    let is_delete_header = headers.deleted_file_mode.is_some()
+        || new_header
+            .is_some_and(|(path, meta)| path == "/dev/null" || meta == Some("(nonexistent)"));
+    if !is_delete_header {
+        return SvnEmptyDeleteParse::Malformed(
+            "malformed patch: SVN empty deletion '@@ +1 0,0 @@' requires a deletion header"
+                .to_string(),
+        );
+    }
+
+    for body_line in &tail_lines[hunk_idx + 1..] {
+        if !body_line.trim_end_matches('\r').is_empty() {
+            return SvnEmptyDeleteParse::Malformed(
+                "malformed patch: SVN empty deletion '@@ +1 0,0 @@' cannot carry non-empty body lines"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some((old_raw, _)) = old_header
+        && old_raw == "/dev/null"
+    {
+        return SvnEmptyDeleteParse::Malformed(
+            "malformed patch: SVN empty deletion '@@ +1 0,0 @@' cannot delete '/dev/null'"
+                .to_string(),
+        );
+    }
+
+    let target = if let Some(git_old) = &headers.git_old {
+        git_old.clone()
+    } else if let Some((old_raw, _)) = old_header {
+        match strip_validated_raw_path(old_raw, strip) {
+            Ok(Some(stripped)) => stripped,
+            Ok(None) => {
+                return SvnEmptyDeleteParse::Malformed(format!(
+                    "malformed patch: cannot strip {strip} path components from '{old_raw}'"
+                ));
+            }
+            Err(err) => return SvnEmptyDeleteParse::Malformed(err),
+        }
+    } else {
+        return SvnEmptyDeleteParse::Malformed(
+            "malformed patch: SVN empty deletion '@@ +1 0,0 @@' is missing a source path"
+                .to_string(),
+        );
+    };
+
+    SvnEmptyDeleteParse::Verified { target }
+}
+
 /// A decoded `GIT binary patch` forward hunk (inflated payload).
 #[derive(Debug)]
 enum BinaryHunk {
@@ -1962,14 +2092,21 @@ enum BinaryHunk {
 fn parse_section_headers(section: &str, strip: u32) -> Result<SectionHeaders, String> {
     let mut headers = SectionHeaders::default();
     let bare_strip = strip.saturating_sub(1);
-    let mut lines = section.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.starts_with("--- ") {
-            headers.has_hunks = true;
-            break;
-        }
-        if line.starts_with("@@ ") {
-            headers.has_hunks = true;
+    let all_lines: Vec<&str> = section.lines().collect();
+    let mut idx = 0usize;
+    while idx < all_lines.len() {
+        let line = all_lines[idx];
+        if line.starts_with("--- ") || line.starts_with("@@ ") {
+            match detect_svn_empty_delete(&all_lines[idx..], &headers, strip) {
+                SvnEmptyDeleteParse::NotSvnEmptyDelete => {
+                    headers.has_hunks = true;
+                }
+                SvnEmptyDeleteParse::Verified { target } => {
+                    headers.svn_empty_delete_target = Some(target);
+                    headers.has_hunks = false;
+                }
+                SvnEmptyDeleteParse::Malformed(err) => return Err(err),
+            }
             break;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -1994,7 +2131,8 @@ fn parse_section_headers(section: &str, strip: u32) -> Result<SectionHeaders, St
         } else if let Some(rest) = line.strip_prefix("copy to ") {
             headers.copy_to = Some(strip_bare_header_path(rest, bare_strip)?);
         } else if line == "GIT binary patch" {
-            headers.binary = Some(parse_binary_hunk(&mut lines)?);
+            let mut rest_iter = all_lines[idx + 1..].iter().copied().peekable();
+            headers.binary = Some(parse_binary_hunk(&mut rest_iter)?);
             break;
         } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
             headers.binary_marker = true;
@@ -2020,6 +2158,7 @@ fn parse_section_headers(section: &str, strip: u32) -> Result<SectionHeaders, St
         }
         // `index`, `similarity index`, `dissimilarity index`, mail noise —
         // ignored.
+        idx += 1;
     }
     if headers.rename_from.is_some() != headers.rename_to.is_some() {
         return Err("rename patch is missing one of its 'rename from'/'rename to' lines".into());

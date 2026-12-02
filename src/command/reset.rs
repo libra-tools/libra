@@ -2804,10 +2804,23 @@ fn snapshot_revert_with_seam() -> Result<Option<Vec<u8>>, String> {
 }
 
 const SNAPSHOT_STREAM_BUF_SIZE: usize = 64 * 1024;
+/// Maximum blob size eligible for in-memory rollback when the object is not
+/// stored as a streamable loose object file (e.g., packed/remote). Larger
+/// non-loose files fall back to a streaming `0o700` disk snapshot so rollback
+/// never buffers an unbounded blob in memory.
+const MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 enum StreamingWorktreeEntryKind {
     Missing,
+    /// Clean non-LFS/non-filtered regular file whose worktree bytes match the
+    /// object-store blob byte-for-byte; reuses the OID without copying bytes to
+    /// the snapshot directory while still preserving exact Unix permissions.
+    ObjectBlob {
+        oid: ObjectHash,
+        #[cfg(unix)]
+        unix_mode: u32,
+    },
     File {
         backup_path: PathBuf,
         #[cfg(unix)]
@@ -2835,18 +2848,33 @@ struct RemovedDirectorySnapshot {
     unix_mode: u32,
 }
 
-/// Pre-mutation streaming `0o700` worktree snapshot for `reset --hard`.
+/// Optional test-only quota injection for streaming reset snapshots
+/// (`LIBRA_TEST` + `LIBRA_TEST_RESET_SNAPSHOT_MAX_BYTES`). Production never
+/// imposes an artificial byte truncation cap.
+fn snapshot_quota_max_bytes() -> Option<u64> {
+    std::env::var_os("LIBRA_TEST")?;
+    let raw = std::env::var_os("LIBRA_TEST_RESET_SNAPSHOT_MAX_BYTES")?;
+    raw.to_string_lossy().trim().parse::<u64>().ok()
+}
+
+/// Pre-mutation streaming `0o700` worktree snapshot for `reset --hard` and
+/// guarded resets (`--merge`/`--keep`).
 ///
 /// Captures the union of target-tree write paths and deletion paths (including
 /// any untracked blocking files, symlinks, or permissions sitting on target
 /// paths) before any mutation occurs, and records non-ignored empty directories
 /// removed during empty-directory cleanup so failure rollback restores them
-/// along with their Unix permissions. Dropping the snapshot cleans up its
-/// `0o700` temporary directory automatically.
+/// along with their Unix permissions. Clean non-LFS/non-filtered files whose
+/// bytes match the object store reuse their OID; dirty, LFS/filtered, and
+/// untracked files stream in fixed O(1) chunks to `0o600` `O_NOFOLLOW` files
+/// inside a `0o700` temporary directory with no artificial byte cap. Dropping
+/// the snapshot cleans up its `0o700` temporary directory automatically.
 #[derive(Debug)]
 struct HardWorktreeSnapshot {
     temp_dir: tempfile::TempDir,
     next_backup_id: u64,
+    copied_bytes: u64,
+    max_chunk_bytes: usize,
     entries: Vec<StreamingWorktreeEntry>,
     missing_ancestors: BTreeSet<PathBuf>,
     removed_empty_dirs: Vec<RemovedDirectorySnapshot>,
@@ -2861,14 +2889,18 @@ impl HardWorktreeSnapshot {
                 ResetError::WorktreeRead(format!("failed to locate repository storage: {source}"))
             }
         })?;
-        let temp_dir = tempfile::Builder::new()
-            .prefix("reset-snapshot-")
-            .tempdir_in(&storage_path)
-            .map_err(|error| {
-                ResetError::WorktreeRestore(format!(
-                    "failed to create reset snapshot directory: {error}"
-                ))
-            })?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("reset-snapshot-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let temp_dir = builder.tempdir_in(&storage_path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to create reset snapshot directory: {error}"
+            ))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2932,6 +2964,14 @@ impl HardWorktreeSnapshot {
         target_path_set: &HashSet<PathBuf>,
     ) -> Result<Self, ResetError> {
         let workdir = util::working_dir();
+        let workdir_fd = crate::utils::beneath::open_root(&workdir).map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to open working directory: {error}"))
+        })?;
+        let current_index = Index::load(path::index()).ok();
+        let storage =
+            crate::utils::client_storage::ClientStorage::init_local_existing(path::objects());
+        let quota_max_bytes = snapshot_quota_max_bytes();
+
         let mut blocking_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
         let mut missing_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
         for rel_path in &snapshot_paths {
@@ -2974,13 +3014,22 @@ impl HardWorktreeSnapshot {
         let mut snapshot = Self {
             temp_dir: Self::new_temp_dir()?,
             next_backup_id: 0,
+            copied_bytes: 0,
+            max_chunk_bytes: 0,
             entries: Vec::with_capacity(snapshot_paths.len()),
             missing_ancestors,
             removed_empty_dirs: Vec::new(),
         };
 
         for rel_path in snapshot_paths {
-            let entry = snapshot.capture_entry(&workdir, &rel_path)?;
+            let entry = snapshot.capture_entry(
+                &workdir,
+                &workdir_fd,
+                current_index.as_ref(),
+                &storage,
+                quota_max_bytes,
+                &rel_path,
+            )?;
             snapshot.entries.push(entry);
         }
 
@@ -2990,6 +3039,10 @@ impl HardWorktreeSnapshot {
     fn capture_entry(
         &mut self,
         workdir: &Path,
+        workdir_fd: &fs::File,
+        current_index: Option<&Index>,
+        storage: &crate::utils::client_storage::ClientStorage,
+        quota_max_bytes: Option<u64>,
         rel_path: &Path,
     ) -> Result<StreamingWorktreeEntry, ResetError> {
         if relative_blocking_ancestor(workdir, rel_path)?.is_some() {
@@ -3048,23 +3101,77 @@ impl HardWorktreeSnapshot {
             });
         }
 
+        let mut src_file = crate::utils::beneath::open_file_beneath_nonblocking(
+            workdir_fd, rel_path,
+        )
+        .map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to open {}: {error}", rel_path.display()))
+        })?;
+        let file_meta = src_file.metadata().map_err(|error| {
+            ResetError::WorktreeRead(format!(
+                "failed to stat opened file {}: {error}",
+                rel_path.display()
+            ))
+        })?;
+        if !file_meta.is_file() {
+            return Err(ResetError::WorktreeRead(format!(
+                "refusing to snapshot non-regular file {}",
+                rel_path.display()
+            )));
+        }
         #[cfg(unix)]
         let unix_mode = {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o7777
+            file_meta.permissions().mode() & 0o7777
         };
+        let file_len = file_meta.len();
+
+        // Reuse the object-store OID ONLY when the path is tracked as a regular
+        // blob in the current index, has no LFS/filter attribute, the blob
+        // exists in object storage, rollback can restore it with bounded memory
+        // (either as a streamable loose object or <= MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES),
+        // and the worktree file's raw bytes match the blob byte-for-byte
+        // (verified via O(1) streaming hash).
+        let index_key = rel_path.to_string_lossy().replace('\\', "/");
+        if let Some(entry) = current_index.and_then(|idx| idx.get(&index_key, 0))
+            && entry.mode != 0o120000
+            && entry.mode != 0o160000
+            && !path_has_filter_attribute(workdir, workdir_fd, rel_path)
+            && can_reuse_object_blob_for_rollback(file_len, loose_object_exists(&entry.hash))
+            && matches!(
+                storage.get_object_type_bounded(&entry.hash),
+                Ok(git_internal::internal::object::types::ObjectType::Blob)
+            )
+        {
+            let (computed_oid, chunk_max) =
+                stream_hash_blob_file(&mut src_file, file_len, rel_path)?;
+            self.max_chunk_bytes = self.max_chunk_bytes.max(chunk_max);
+            if computed_oid == Some(entry.hash) {
+                return Ok(StreamingWorktreeEntry {
+                    path: rel_path.to_path_buf(),
+                    kind: StreamingWorktreeEntryKind::ObjectBlob {
+                        oid: entry.hash,
+                        #[cfg(unix)]
+                        unix_mode,
+                    },
+                });
+            }
+        }
+
         let backup_path = self
             .temp_dir
             .path()
             .join(format!("entry-{}", self.next_backup_id));
         self.next_backup_id += 1;
-        let mut dst = fs::File::create(&backup_path).map_err(|error| {
-            ResetError::WorktreeRestore(format!(
-                "failed to create snapshot file for {}: {error}",
-                rel_path.display()
-            ))
-        })?;
-        stream_copy_to_writer(&full_path, &mut dst, rel_path)?;
+        let mut dst = create_snapshot_backup_file(&backup_path, rel_path)?;
+        stream_copy_file_to_writer(
+            &mut src_file,
+            &mut dst,
+            rel_path,
+            quota_max_bytes,
+            &mut self.copied_bytes,
+            &mut self.max_chunk_bytes,
+        )?;
         Ok(StreamingWorktreeEntry {
             path: rel_path.to_path_buf(),
             kind: StreamingWorktreeEntryKind::File {
@@ -3254,6 +3361,45 @@ impl HardWorktreeSnapshot {
             match &entry.kind {
                 StreamingWorktreeEntryKind::Missing
                 | StreamingWorktreeEntryKind::Directory { .. } => {}
+                StreamingWorktreeEntryKind::ObjectBlob {
+                    oid,
+                    #[cfg(unix)]
+                    unix_mode,
+                } => {
+                    let parent = full_path.parent().ok_or_else(|| {
+                        ResetError::WorktreeRestore(format!(
+                            "cannot restore file with no parent: {}",
+                            entry.path.display()
+                        ))
+                    })?;
+                    let mut writer =
+                        crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)
+                            .map_err(|error| {
+                                ResetError::WorktreeRestore(format!(
+                                    "failed to stage rollback file for {}: {error}",
+                                    entry.path.display()
+                                ))
+                            })?;
+                    let _ = restore_object_blob_to_writer(oid, &mut writer, &entry.path)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        writer
+                            .set_permissions(fs::Permissions::from_mode(*unix_mode))
+                            .map_err(|error| {
+                                ResetError::WorktreeRestore(format!(
+                                    "failed to restore permissions for {}: {error}",
+                                    entry.path.display()
+                                ))
+                            })?;
+                    }
+                    writer.persist(&full_path).map_err(|error| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to restore file {}: {error}",
+                            entry.path.display()
+                        ))
+                    })?;
+                }
                 StreamingWorktreeEntryKind::File {
                     backup_path,
                     #[cfg(unix)]
@@ -3273,7 +3419,18 @@ impl HardWorktreeSnapshot {
                                     entry.path.display()
                                 ))
                             })?;
-                    stream_copy_to_writer(backup_path, &mut writer, &entry.path)?;
+                    let mut backup_file =
+                        open_snapshot_backup_file_for_read(backup_path, &entry.path)?;
+                    let mut ignored_copied = 0u64;
+                    let mut ignored_chunk = 0usize;
+                    stream_copy_file_to_writer(
+                        &mut backup_file,
+                        &mut writer,
+                        &entry.path,
+                        None,
+                        &mut ignored_copied,
+                        &mut ignored_chunk,
+                    )?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -3369,13 +3526,111 @@ fn relative_blocking_ancestor(
     Ok(None)
 }
 
-fn stream_copy_to_writer(
-    src_path: &Path,
+fn create_snapshot_backup_file(
+    backup_path: &Path,
+    rel_path: &Path,
+) -> Result<fs::File, ResetError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(backup_path).map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "failed to create snapshot file for {}: {error}",
+            rel_path.display()
+        ))
+    })
+}
+
+fn open_snapshot_backup_file_for_read(
+    backup_path: &Path,
+    rel_path: &Path,
+) -> Result<fs::File, ResetError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(backup_path).map_err(|error| {
+        ResetError::WorktreeRead(format!(
+            "failed to open snapshot backup for {}: {error}",
+            rel_path.display()
+        ))
+    })
+}
+
+fn path_has_filter_attribute(workdir: &Path, workdir_fd: &fs::File, rel_path: &Path) -> bool {
+    // Fail-closed: if LFS/attribute lookup errors, never reuse OID.
+    if crate::utils::lfs::is_lfs_tracked_beneath(workdir, workdir_fd, rel_path).unwrap_or(true) {
+        return true;
+    }
+    matches!(
+        crate::utils::attributes::attribute_state_for_path("filter", &workdir.join(rel_path)),
+        Some(
+            crate::utils::attributes::AttributeState::Set
+                | crate::utils::attributes::AttributeState::Value(_)
+        )
+    )
+}
+
+fn stream_hash_blob_file(
+    src: &mut fs::File,
+    expected_len: u64,
+    rel_path: &Path,
+) -> Result<(Option<ObjectHash>, usize), ResetError> {
+    use std::io::Seek;
+
+    src.seek(io::SeekFrom::Start(0)).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to seek {}: {error}", rel_path.display()))
+    })?;
+
+    let header = format!("blob {expected_len}\0");
+    let kind = git_internal::hash::get_hash_kind();
+    let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(kind);
+    hasher.update(header.as_bytes());
+    let mut buf = vec![0u8; SNAPSHOT_STREAM_BUF_SIZE];
+    let mut total_read: u64 = 0;
+    let mut max_chunk: usize = 0;
+
+    loop {
+        let read = src.read(&mut buf).map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to read {}: {error}", rel_path.display()))
+        })?;
+        if read == 0 {
+            break;
+        }
+        max_chunk = max_chunk.max(read);
+        total_read = total_read.saturating_add(read as u64);
+        if total_read > expected_len {
+            return Ok((None, max_chunk));
+        }
+        hasher.update(&buf[..read]);
+    }
+    if total_read != expected_len {
+        return Ok((None, max_chunk));
+    }
+
+    let computed = hasher.finalize_object_hash();
+    Ok((Some(computed), max_chunk))
+}
+
+fn stream_copy_file_to_writer(
+    src: &mut fs::File,
     dst: &mut impl Write,
     rel_path: &Path,
+    quota_max_bytes: Option<u64>,
+    copied_bytes: &mut u64,
+    max_chunk_bytes: &mut usize,
 ) -> Result<(), ResetError> {
-    let mut src = fs::File::open(src_path).map_err(|error| {
-        ResetError::WorktreeRead(format!("failed to open {}: {error}", rel_path.display()))
+    use std::io::Seek;
+
+    src.seek(io::SeekFrom::Start(0)).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to seek {}: {error}", rel_path.display()))
     })?;
     let mut buf = vec![0u8; SNAPSHOT_STREAM_BUF_SIZE];
     loop {
@@ -3385,14 +3640,243 @@ fn stream_copy_to_writer(
         if read == 0 {
             break;
         }
+        *max_chunk_bytes = (*max_chunk_bytes).max(read);
+        let next_total = copied_bytes.saturating_add(read as u64);
+        if let Some(max_bytes) = quota_max_bytes
+            && next_total > max_bytes
+        {
+            return Err(ResetError::WorktreeRestore(format!(
+                "reset snapshot quota exceeded while capturing {} ({next_total} > {max_bytes} bytes)",
+                rel_path.display()
+            )));
+        }
         dst.write_all(&buf[..read]).map_err(|error| {
             ResetError::WorktreeRestore(format!(
                 "failed to copy snapshot data for {}: {error}",
                 rel_path.display()
             ))
         })?;
+        *copied_bytes = next_total;
     }
     Ok(())
+}
+
+fn can_reuse_object_blob_for_rollback(file_len: u64, is_loose: bool) -> bool {
+    is_loose || file_len <= MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES
+}
+
+fn loose_object_path(oid: &ObjectHash) -> Option<PathBuf> {
+    let hex = oid.to_string();
+    let shard = hex.get(..2)?;
+    let rest = hex.get(2..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(path::objects().join(shard).join(rest))
+}
+
+fn loose_object_exists(oid: &ObjectHash) -> bool {
+    loose_object_path(oid)
+        .and_then(|loose| fs::symlink_metadata(loose).ok())
+        .is_some_and(|meta| meta.is_file())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum BlobRestorePath {
+    StreamedLoose { max_chunk_bytes: usize },
+    BoundedInMemory,
+}
+
+/// Stream a loose Git blob directly from `.libra/objects/xx/yyyy...` into `dst`
+/// using fixed `SNAPSHOT_STREAM_BUF_SIZE` chunks without materializing the full
+/// blob in memory. Returns `Ok(None)` when no loose object file exists at the
+/// local objects path (e.g., packed or remote object).
+fn stream_restore_loose_blob(
+    oid: &ObjectHash,
+    dst: &mut impl Write,
+    rel_path: &Path,
+) -> Result<Option<usize>, ResetError> {
+    let Some(loose_path) = loose_object_path(oid) else {
+        return Ok(None);
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&loose_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ResetError::WorktreeRestore(format!(
+                "failed to open loose object {} for {}: {error}",
+                oid,
+                rel_path.display()
+            )));
+        }
+    };
+    let meta = file.metadata().map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "failed to stat loose object {} for {}: {error}",
+            oid,
+            rel_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(ResetError::WorktreeRestore(format!(
+            "loose object {} for {} is not a regular file",
+            oid,
+            rel_path.display()
+        )));
+    }
+
+    let mut decoder = flate2::read::ZlibDecoder::new(file);
+    let mut buf = vec![0u8; SNAPSHOT_STREAM_BUF_SIZE];
+    let mut filled = 0usize;
+    let mut header_end = None;
+    const MAX_LOOSE_HEADER_BYTES: usize = 64;
+
+    while filled < MAX_LOOSE_HEADER_BYTES {
+        match decoder.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => {
+                let prev = filled;
+                filled += read;
+                let scan_end = filled.min(MAX_LOOSE_HEADER_BYTES);
+                if let Some(rel_nul) = buf[prev..scan_end].iter().position(|&b| b == 0) {
+                    header_end = Some(prev + rel_nul);
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(ResetError::WorktreeRestore(format!(
+                    "failed to decode loose blob header {} for {}: {error}",
+                    oid,
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+
+    let nul_pos = header_end.ok_or_else(|| {
+        ResetError::WorktreeRestore(format!(
+            "corrupt loose blob header for {} ({oid})",
+            rel_path.display()
+        ))
+    })?;
+    let header_str = std::str::from_utf8(&buf[..nul_pos]).map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "invalid UTF-8 in loose blob header {oid} for {}: {error}",
+            rel_path.display()
+        ))
+    })?;
+    let size_str = header_str.strip_prefix("blob ").ok_or_else(|| {
+        ResetError::WorktreeRestore(format!(
+            "object {oid} for {} is not a blob (header: {header_str})",
+            rel_path.display()
+        ))
+    })?;
+    let expected_size = size_str.parse::<u64>().map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "invalid size in loose blob header {oid} for {}: {error}",
+            rel_path.display()
+        ))
+    })?;
+
+    let mut hasher =
+        git_internal::utils::HashAlgorithm::new_for_kind(git_internal::hash::get_hash_kind());
+    hasher.update(&buf[..=nul_pos]);
+
+    let mut written: u64 = 0;
+    let mut max_chunk: usize = 0;
+
+    let initial_payload = &buf[nul_pos + 1..filled];
+    if !initial_payload.is_empty() {
+        max_chunk = max_chunk.max(initial_payload.len());
+        written = written.saturating_add(initial_payload.len() as u64);
+        if written > expected_size {
+            return Err(ResetError::WorktreeRestore(format!(
+                "loose blob {oid} for {} exceeds declared size ({written} > {expected_size})",
+                rel_path.display()
+            )));
+        }
+        hasher.update(initial_payload);
+        dst.write_all(initial_payload).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to write rollback blob data for {}: {error}",
+                rel_path.display()
+            ))
+        })?;
+    }
+
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                max_chunk = max_chunk.max(read);
+                written = written.saturating_add(read as u64);
+                if written > expected_size {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "loose blob {oid} for {} exceeds declared size ({written} > {expected_size})",
+                        rel_path.display()
+                    )));
+                }
+                hasher.update(&buf[..read]);
+                dst.write_all(&buf[..read]).map_err(|error| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to write rollback blob data for {}: {error}",
+                        rel_path.display()
+                    ))
+                })?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(ResetError::WorktreeRestore(format!(
+                    "failed to decode loose blob {oid} for {}: {error}",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+
+    if written != expected_size {
+        return Err(ResetError::WorktreeRestore(format!(
+            "loose blob {oid} for {} truncated ({written} != {expected_size})",
+            rel_path.display()
+        )));
+    }
+
+    let actual = hasher.finalize_object_hash();
+    if actual != *oid {
+        return Err(ResetError::WorktreeRestore(format!(
+            "loose blob {oid} hash mismatch during rollback (computed {actual})"
+        )));
+    }
+
+    Ok(Some(max_chunk))
+}
+
+fn restore_object_blob_to_writer(
+    oid: &ObjectHash,
+    dst: &mut impl Write,
+    rel_path: &Path,
+) -> Result<BlobRestorePath, ResetError> {
+    if let Some(max_chunk_bytes) = stream_restore_loose_blob(oid, dst, rel_path)? {
+        return Ok(BlobRestorePath::StreamedLoose { max_chunk_bytes });
+    }
+    let blob: Blob = load_object(oid)
+        .map_err(|error| object_load_error("blob", oid.to_string(), error.to_string()))?;
+    dst.write_all(&blob.data).map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "failed to write rollback blob data for {}: {error}",
+            rel_path.display()
+        ))
+    })?;
+    Ok(BlobRestorePath::BoundedInMemory)
 }
 
 #[cfg(unix)]
@@ -4513,6 +4997,14 @@ async fn perform_hard_reset_durable(
         validate_guarded_relative_path(rel)?;
         let pre_identity = recovery::capture_physical_identity(&workdir, rel)
             .map_err(|e| ResetError::WorktreeRead(format!("inspect {}: {e}", rel.display())))?;
+        if let Some(pre) = pre_identity.as_ref()
+            && pre.kind == EntryKind::Other
+        {
+            return Err(ResetError::WorktreeRead(format!(
+                "refusing to reset non-regular file {}",
+                rel.display()
+            )));
+        }
         let (target_blob_oid, target_mode) = match target_map.get(rel) {
             Some((oid, mode)) => (Some(oid.to_string()), Some(tree_mode_to_u32(*mode))),
             None => (None, None),
@@ -4528,6 +5020,26 @@ async fn perform_hard_reset_durable(
             outcome: ResourceRecoveryOutcome::Pending,
             conflict_detail: None,
         });
+    }
+
+    if let Some(max_bytes) = snapshot_quota_max_bytes() {
+        let mut planned_backup_bytes: u64 = 0;
+        for res in &resources {
+            if let Some(pre) = res.pre_identity.as_ref()
+                && pre.kind == EntryKind::File
+            {
+                let file_len = fs::symlink_metadata(workdir.join(&res.path))
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                planned_backup_bytes = planned_backup_bytes.saturating_add(file_len);
+                if planned_backup_bytes > max_bytes {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "reset snapshot quota exceeded while planning {} ({planned_backup_bytes} > {max_bytes} bytes)",
+                        res.path
+                    )));
+                }
+            }
+        }
     }
 
     let index_path = path::index();
@@ -5798,25 +6310,59 @@ fn worktree_entry_matches(
         return Ok(false);
     }
 
+    if metadata.is_dir() {
+        return Ok(false);
+    }
+
+    if !metadata.is_file() {
+        return Err(ResetError::WorktreeRead(format!(
+            "refusing to read non-regular file {}",
+            path.display()
+        )));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+    })?;
+    let opened_meta = file.metadata().map_err(|error| {
+        ResetError::WorktreeRead(format!(
+            "failed to inspect file {}: {}",
+            path.display(),
+            error
+        ))
+    })?;
+    if opened_meta.is_dir() {
+        return Ok(false);
+    }
+    if !opened_meta.is_file() {
+        return Err(ResetError::WorktreeRead(format!(
+            "refusing to read non-regular file {}",
+            path.display()
+        )));
+    }
+
     #[cfg(unix)]
     if matches!(mode, TreeItemMode::Blob | TreeItemMode::BlobExecutable) {
         use std::os::unix::fs::PermissionsExt;
-        let actual_executable = metadata.permissions().mode() & 0o111 != 0;
+        let actual_executable = opened_meta.permissions().mode() & 0o111 != 0;
         let expected_executable = mode == TreeItemMode::BlobExecutable;
         if actual_executable != expected_executable {
             return Ok(false);
         }
     }
 
-    if metadata.is_dir() {
-        return Ok(false);
-    }
-
     if crate::utils::lfs::is_lfs_tracked(path)
         && crate::utils::lfs::parse_pointer_data(expected).is_some()
     {
         let (pointer, _) =
-            crate::utils::lfs::generate_pointer_file_result(path).map_err(|error| {
+            crate::utils::lfs::generate_pointer_from_file(&mut file).map_err(|error| {
                 ResetError::WorktreeRead(format!(
                     "failed to read file {}: {}",
                     path.display(),
@@ -5826,16 +6372,20 @@ fn worktree_entry_matches(
         if pointer.as_bytes() == expected {
             return Ok(true);
         }
+        use std::io::Seek;
+        file.seek(io::SeekFrom::Start(0)).map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to seek file {}: {}", path.display(), error))
+        })?;
     }
 
-    match fs::read(path) {
-        Ok(existing) => Ok(existing == expected),
-        Err(error) => Err(ResetError::WorktreeRead(format!(
-            "failed to read file {}: {}",
-            path.display(),
-            error
-        ))),
-    }
+    let mut existing = Vec::new();
+    (&mut file)
+        .take((expected.len() as u64).saturating_add(1))
+        .read_to_end(&mut existing)
+        .map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+        })?;
+    Ok(existing == expected)
 }
 
 fn write_worktree_entry(path: &Path, mode: TreeItemMode, content: &[u8]) -> Result<(), ResetError> {
@@ -7510,5 +8060,888 @@ mod tests {
     fn rs06_refresh_last_refresh_wins() {
         let args = ResetArgs::try_parse_from(["reset", "--no-refresh", "--refresh"]).unwrap();
         assert!(args.refresh());
+    }
+
+    // -----------------------------------------------------------------------
+    // I660-16: streaming `0o700` worktree snapshot (no artificial truncation)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_streams_large_file_without_cap() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("large.bin", b"initial\n").expect("write initial large.bin");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        // Dirty large file well above multiple 64 KiB stream chunks (4 MiB + 777 bytes).
+        let large_len = 4 * 1024 * 1024 + 777;
+        let large_bytes: Vec<u8> = (0..large_len).map(|i| ((i * 31) & 0xff) as u8).collect();
+        fs::write("large.bin", &large_bytes).expect("write dirty large.bin");
+
+        let tracked = tracked_paths_for_hard_reset(&commit1).expect("tracked paths");
+        let snapshot =
+            HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture large file");
+        assert_eq!(snapshot.copied_bytes, large_len as u64);
+
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path == Path::new("large.bin"))
+            .expect("large.bin captured");
+        let backup_path = match &entry.kind {
+            StreamingWorktreeEntryKind::File { backup_path, .. } => backup_path.clone(),
+            other => panic!("expected streamed backup file for dirty large.bin, got {other:?}"),
+        };
+        assert_eq!(
+            fs::metadata(&backup_path).expect("stat backup file").len(),
+            large_len as u64
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup_path)
+                .expect("stat backup file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "backup temp file must be 0o600");
+        }
+
+        // Mutate worktree and verify lossless streaming restore.
+        fs::write("large.bin", b"overwritten\n").expect("overwrite large.bin");
+        snapshot.restore().expect("restore large.bin");
+        assert_eq!(
+            fs::read("large.bin").expect("read restored large.bin"),
+            large_bytes
+        );
+
+        drop(snapshot);
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_streams_aggregate_without_cap() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        let file_count = 6usize;
+        let per_file_len = 1024 * 1024 + 513;
+        for i in 0..file_count {
+            fs::write(format!("part_{i}.bin"), format!("base-{i}\n")).expect("write base");
+        }
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        let mut expected = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let bytes: Vec<u8> = (0..per_file_len)
+                .map(|j| (((j + i * 17) * 13) & 0xff) as u8)
+                .collect();
+            fs::write(format!("part_{i}.bin"), &bytes).expect("write dirty part");
+            expected.push(bytes);
+        }
+
+        let tracked = tracked_paths_for_hard_reset(&commit1).expect("tracked paths");
+        let snapshot =
+            HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture aggregate files");
+        assert_eq!(snapshot.copied_bytes, (file_count * per_file_len) as u64);
+
+        for i in 0..file_count {
+            fs::write(format!("part_{i}.bin"), b"clobbered").expect("clobber part");
+        }
+        snapshot.restore().expect("restore aggregate files");
+        for (i, bytes) in expected.iter().enumerate() {
+            assert_eq!(
+                fs::read(format!("part_{i}.bin")).expect("read restored part"),
+                *bytes
+            );
+        }
+
+        drop(snapshot);
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_buffer_stays_bounded() {
+        const {
+            assert!(
+                SNAPSHOT_STREAM_BUF_SIZE <= 64 * 1024,
+                "streaming buffer must stay O(1) bounded (<= 64 KiB)"
+            );
+        }
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("chunked.bin", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        let size = SNAPSHOT_STREAM_BUF_SIZE * 16 + 12345;
+        let payload = vec![0x5au8; size];
+        fs::write("chunked.bin", &payload).expect("write multi-chunk dirty file");
+
+        let tracked = tracked_paths_for_hard_reset(&commit1).expect("tracked paths");
+        let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+        assert!(snapshot.max_chunk_bytes > 0);
+        assert!(
+            snapshot.max_chunk_bytes <= SNAPSHOT_STREAM_BUF_SIZE,
+            "max chunk {} exceeded bounded buffer {}",
+            snapshot.max_chunk_bytes,
+            SNAPSHOT_STREAM_BUF_SIZE
+        );
+        assert_eq!(snapshot.copied_bytes, size as u64);
+
+        drop(snapshot);
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_reuses_oid_only_when_bytes_match() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write(".gitattributes", b"*.lfs filter=lfs\n*.flt filter=custom\n")
+            .expect("write .gitattributes");
+        fs::write("clean.txt", b"clean blob bytes\n").expect("write clean.txt");
+        fs::write("dirty.txt", b"original dirty bytes\n").expect("write dirty.txt");
+        fs::write("filtered.flt", b"filtered bytes\n").expect("write filtered.flt");
+        let lfs_bytes = b"materialized-lfs-payload-0123456789\n".to_vec();
+        fs::write("asset.lfs", &lfs_bytes).expect("write asset.lfs");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        // Re-materialize asset.lfs raw bytes, modify dirty.txt, and add an untracked file.
+        fs::write("asset.lfs", &lfs_bytes).expect("materialize lfs bytes");
+        fs::write("dirty.txt", b"modified dirty bytes\n").expect("modify dirty.txt");
+        fs::write("untracked.txt", b"untracked bytes\n").expect("write untracked.txt");
+
+        let mut paths = BTreeSet::new();
+        for name in [
+            "clean.txt",
+            "dirty.txt",
+            "asset.lfs",
+            "filtered.flt",
+            "untracked.txt",
+        ] {
+            paths.insert(PathBuf::from(name));
+        }
+        let target_set: HashSet<PathBuf> = paths.iter().cloned().collect();
+        let snapshot =
+            HardWorktreeSnapshot::capture_path_sets(paths, &target_set).expect("capture");
+
+        let kind_of = |name: &str| {
+            &snapshot
+                .entries
+                .iter()
+                .find(|e| e.path == Path::new(name))
+                .expect("entry present")
+                .kind
+        };
+
+        assert!(
+            matches!(
+                kind_of("clean.txt"),
+                StreamingWorktreeEntryKind::ObjectBlob { .. }
+            ),
+            "clean non-LFS/non-filtered file must reuse object-store OID"
+        );
+        assert!(
+            matches!(
+                kind_of("dirty.txt"),
+                StreamingWorktreeEntryKind::File { .. }
+            ),
+            "dirty file must stream to backup file instead of reusing OID"
+        );
+        assert!(
+            matches!(
+                kind_of("asset.lfs"),
+                StreamingWorktreeEntryKind::File { .. }
+            ),
+            "LFS-tracked file must stream to backup file instead of reusing OID"
+        );
+        assert!(
+            matches!(
+                kind_of("filtered.flt"),
+                StreamingWorktreeEntryKind::File { .. }
+            ),
+            "filter-attributed file must stream to backup file instead of reusing OID"
+        );
+        assert!(
+            matches!(
+                kind_of("untracked.txt"),
+                StreamingWorktreeEntryKind::File { .. }
+            ),
+            "untracked file must stream to backup file instead of reusing OID"
+        );
+
+        // Overwrite all files and confirm restore reproduces exact original bytes.
+        for name in [
+            "clean.txt",
+            "dirty.txt",
+            "asset.lfs",
+            "filtered.flt",
+            "untracked.txt",
+        ] {
+            fs::write(name, b"clobbered\n").expect("clobber");
+        }
+        snapshot.restore().expect("restore all entries");
+        assert_eq!(fs::read("clean.txt").unwrap(), b"clean blob bytes\n");
+        assert_eq!(fs::read("dirty.txt").unwrap(), b"modified dirty bytes\n");
+        assert_eq!(fs::read("asset.lfs").unwrap(), lfs_bytes);
+        assert_eq!(fs::read("filtered.flt").unwrap(), b"filtered bytes\n");
+        assert_eq!(fs::read("untracked.txt").unwrap(), b"untracked bytes\n");
+
+        let _ = commit1;
+        drop(snapshot);
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_ignores_artificial_byte_cap() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        // Even if LIBRA_TEST_RESET_SNAPSHOT_MAX_BYTES is set without LIBRA_TEST,
+        // production must impose no artificial truncation cap.
+        let prev_libra_test = std::env::var_os("LIBRA_TEST");
+        // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+        unsafe {
+            std::env::remove_var("LIBRA_TEST");
+        }
+        let _env_max = ScopedEnvVar::set("LIBRA_TEST_RESET_SNAPSHOT_MAX_BYTES", "16");
+        assert!(
+            snapshot_quota_max_bytes().is_none(),
+            "production must not enforce any artificial snapshot byte cap"
+        );
+
+        fs::write("big.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        let dirty = vec![b'x'; 256 * 1024];
+        fs::write("big.txt", &dirty).expect("write 256 KiB dirty file");
+
+        let tracked = tracked_paths_for_hard_reset(&commit1).expect("tracked paths");
+        let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked)
+            .expect("snapshot must succeed without artificial byte cap");
+        assert_eq!(snapshot.copied_bytes, dirty.len() as u64);
+
+        drop(snapshot);
+        drop(_env_max);
+        if let Some(prev) = prev_libra_test {
+            // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+            unsafe {
+                std::env::set_var("LIBRA_TEST", prev);
+            }
+        }
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_io_failure_aborts_before_mutation() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("a.txt", b"commit1\n").expect("write commit1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("a.txt", b"commit2\n").expect("write commit2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let dirty_bytes = vec![b'D'; 8192];
+        fs::write("a.txt", &dirty_bytes).expect("write dirty a.txt");
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_quota = ScopedEnvVar::set("LIBRA_TEST_RESET_SNAPSHOT_MAX_BYTES", "1024");
+
+        // Direct streaming snapshot capture aborts with quota error and cleans temp dir.
+        let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked");
+        let cap_err = HardWorktreeSnapshot::capture(&commit1, &tracked)
+            .expect_err("capture must fail when quota exceeded");
+        assert!(matches!(cap_err, ResetError::WorktreeRestore(_)));
+        assert_no_lingering_snapshot_dirs(temp.path());
+
+        // Full reset --hard aborts before mutating HEAD, index, or worktree.
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let err = execute_safe(args, &OutputConfig::default())
+            .await
+            .expect_err("reset --hard must abort before mutation on quota error");
+        assert_eq!(err.exit_code(), 128);
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+        assert_eq!(fs::read("a.txt").expect("read a.txt"), dirty_bytes);
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_drop_guard_cleans_temp_dir() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("f.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("f.txt", b"dirty-v2\n").expect("write dirty");
+
+        let tracked = tracked_paths_for_hard_reset(&commit1).expect("tracked");
+        let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+        let dir_path = snapshot.temp_dir.path().to_path_buf();
+        assert!(dir_path.is_dir(), "snapshot temp dir must exist while live");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir_path)
+                .expect("stat snapshot dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "snapshot temp dir must have 0o700 permissions");
+        }
+
+        drop(snapshot);
+        assert!(
+            !dir_path.exists(),
+            "Drop guard must remove snapshot temp dir"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    // -----------------------------------------------------------------------
+    // I660-08: mixed/hard pre-mutation snapshot rollback unit tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn mixed_snapshot_restores_pre_mutation_index_bytes() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"commit1\n").expect("write commit1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("file.txt", b"commit2\n").expect("write commit2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        // Stage a distinct change so pre-mutation index differs from both commits.
+        fs::write("file.txt", b"staged-before-mixed-rollback\n").expect("write staged");
+        let add_args = crate::command::add::AddArgs::try_parse_from(["add", "file.txt"]).unwrap();
+        crate::command::add::execute_safe(add_args, &OutputConfig::default())
+            .await
+            .expect("stage file.txt");
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+        let args = ResetArgs::try_parse_from(["reset", "--mixed", &commit1.to_string()]).unwrap();
+        let err = execute_safe(args, &OutputConfig::default()).await;
+        assert!(err.is_err(), "reset --mixed must fail on injected error");
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_eq!(
+            fs::read(path::index()).expect("read index after rollback"),
+            pre_index,
+            "mixed rollback must preserve/restore exact pre-mutation index bytes"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_pre_mutation_index_bytes() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"commit1\n").expect("write commit1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("file.txt", b"commit2\n").expect("write commit2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        // Stage a distinct change so pre-mutation index differs from both commits.
+        fs::write("file.txt", b"staged-before-hard-rollback\n").expect("write staged");
+        let add_args = crate::command::add::AddArgs::try_parse_from(["add", "file.txt"]).unwrap();
+        crate::command::add::execute_safe(add_args, &OutputConfig::default())
+            .await
+            .expect("stage file.txt");
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let err = execute_safe(args, &OutputConfig::default()).await;
+        assert!(err.is_err(), "reset --hard must fail on injected error");
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_eq!(
+            fs::read(path::index()).expect("read index after rollback"),
+            pre_index,
+            "hard rollback must restore exact pre-mutation index bytes"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_dirty_file_bytes() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"commit1\n").expect("write commit1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("file.txt", b"commit2\n").expect("write commit2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let dirty = b"dirty-worktree-bytes-distinct-from-both-commits\n".to_vec();
+        fs::write("file.txt", &dirty).expect("write dirty bytes");
+
+        // Verify HardWorktreeSnapshot restore directly AND full reset --hard failure rollback.
+        let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked");
+        let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+        fs::write("file.txt", b"mutated-during-reset\n").expect("mutate");
+        snapshot.restore().expect("restore dirty bytes");
+        assert_eq!(fs::read("file.txt").unwrap(), dirty);
+        drop(snapshot);
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let err = execute_safe(args, &OutputConfig::default()).await;
+        assert!(err.is_err(), "reset --hard must fail on injected error");
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_eq!(
+            fs::read("file.txt").expect("read restored dirty file"),
+            dirty
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_unix_permissions() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("script.sh", b"echo v1\n").expect("write v1");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+            fs::write("script.sh", b"echo v2\n").expect("write v2");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let dirty = b"#!/bin/sh\necho dirty\n".to_vec();
+            fs::write("script.sh", &dirty).expect("write dirty script");
+            fs::set_permissions("script.sh", fs::Permissions::from_mode(0o750))
+                .expect("set mode 0o750");
+
+            // Verify HardWorktreeSnapshot restores exact Unix mode.
+            let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked");
+            let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+            fs::write("script.sh", b"overwritten\n").expect("overwrite");
+            fs::set_permissions("script.sh", fs::Permissions::from_mode(0o644))
+                .expect("set mode 0o644");
+            snapshot.restore().expect("restore permissions");
+            assert_eq!(
+                fs::symlink_metadata("script.sh")
+                    .expect("stat restored")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o750
+            );
+            drop(snapshot);
+
+            // Verify full reset --hard failure rollback also restores exact 0o750 mode.
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+            let args =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            let err = execute_safe(args, &OutputConfig::default()).await;
+            assert!(err.is_err(), "reset --hard must fail on injected error");
+            assert_eq!(Head::current_commit().await, Some(commit2));
+            assert_eq!(fs::read("script.sh").unwrap(), dirty);
+            assert_eq!(
+                fs::symlink_metadata("script.sh")
+                    .expect("stat rolled back script.sh")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o750
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_symlink_target() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("entry", b"commit1-regular\n").expect("write commit1");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+            fs::write("entry", b"commit2-regular\n").expect("write commit2");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let custom_target = PathBuf::from("custom/dirty-symlink-target");
+            fs::remove_file("entry").expect("remove regular entry");
+            symlink(&custom_target, "entry").expect("create dirty symlink");
+
+            // Verify HardWorktreeSnapshot restores exact symlink target.
+            let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked");
+            let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+            fs::remove_file("entry").expect("remove symlink");
+            fs::write("entry", b"replaced-with-regular\n").expect("write regular");
+            snapshot.restore().expect("restore symlink");
+            assert!(
+                fs::symlink_metadata("entry")
+                    .expect("stat restored")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link("entry").expect("readlink restored"),
+                custom_target
+            );
+            drop(snapshot);
+
+            // Verify full reset --hard failure rollback also restores exact symlink target.
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+            let args =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            let err = execute_safe(args, &OutputConfig::default()).await;
+            assert!(err.is_err(), "reset --hard must fail on injected error");
+            assert_eq!(Head::current_commit().await, Some(commit2));
+            assert!(
+                fs::symlink_metadata("entry")
+                    .expect("stat rolled back entry")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link("entry").expect("readlink rolled back"),
+                custom_target
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn reset_hard_rejects_fifo_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("pipe.txt", b"commit1\n").expect("write commit1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+        fs::write("pipe.txt", b"commit2\n").expect("write commit2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        fs::remove_file("pipe.txt").expect("remove tracked regular file");
+        let fifo_path = temp.path().join("pipe.txt");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("valid CString path");
+        // SAFETY: `c_path` is a valid NUL-terminated path and `mkfifo` creates a FIFO node.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        // Verify HardWorktreeSnapshot::capture itself rejects the FIFO without blocking.
+        let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked paths");
+        let snap_err = HardWorktreeSnapshot::capture(&commit1, &tracked)
+            .expect_err("HardWorktreeSnapshot::capture must reject a FIFO without blocking");
+        assert!(matches!(snap_err, ResetError::WorktreeRead(_)));
+
+        // Verify full `reset --hard` rejects the FIFO without blocking or mutating HEAD/index.
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let timed = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_safe(args, &OutputConfig::default()),
+        )
+        .await
+        .expect("reset --hard must not block indefinitely on a FIFO at a tracked path");
+
+        let err = timed.expect_err("reset --hard must fail closed on a FIFO at a tracked path");
+        assert_eq!(err.exit_code(), 128);
+        assert_eq!(
+            Head::current_commit().await,
+            Some(commit2),
+            "HEAD must remain unchanged when FIFO rejection aborts reset"
+        );
+        assert_eq!(
+            fs::read(path::index()).expect("read index after FIFO rejection"),
+            pre_index,
+            "index must remain unchanged when FIFO rejection aborts reset"
+        );
+        assert!(
+            !fs::symlink_metadata(&fifo_path)
+                .expect("FIFO must remain intact")
+                .is_file()
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_rollback_streams_large_loose_blob_without_full_buffer() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("large_clean.bin", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        // Clean tracked file > MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES (2 MiB + 333 bytes).
+        let large_len = 2 * 1024 * 1024 + 333;
+        let large_bytes: Vec<u8> = (0..large_len)
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        fs::write("large_clean.bin", &large_bytes).expect("write large_clean.bin");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let tracked = tracked_paths_for_hard_reset(&commit2).expect("tracked paths");
+        let snapshot = HardWorktreeSnapshot::capture(&commit1, &tracked).expect("capture");
+        assert_eq!(
+            snapshot.copied_bytes, 0,
+            "clean loose blob should reuse OID without copying to snapshot temp dir"
+        );
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path == Path::new("large_clean.bin"))
+            .expect("large_clean.bin captured");
+        let oid = match &entry.kind {
+            StreamingWorktreeEntryKind::ObjectBlob { oid, .. } => *oid,
+            other => panic!("expected ObjectBlob for clean loose large file, got {other:?}"),
+        };
+
+        // Verify direct streaming restore uses bounded chunks <= SNAPSHOT_STREAM_BUF_SIZE.
+        let mut streamed_out = Vec::new();
+        let path_used =
+            restore_object_blob_to_writer(&oid, &mut streamed_out, Path::new("large_clean.bin"))
+                .expect("stream restore loose blob");
+        match path_used {
+            BlobRestorePath::StreamedLoose { max_chunk_bytes } => {
+                assert!(max_chunk_bytes > 0);
+                assert!(
+                    max_chunk_bytes <= SNAPSHOT_STREAM_BUF_SIZE,
+                    "rollback chunk {max_chunk_bytes} exceeded bounded buffer {SNAPSHOT_STREAM_BUF_SIZE}"
+                );
+            }
+            BlobRestorePath::BoundedInMemory => {
+                panic!("expected StreamedLoose rollback path for loose blob");
+            }
+        }
+        assert_eq!(streamed_out, large_bytes);
+
+        // Verify snapshot.restore() restores exact bytes after worktree mutation.
+        fs::write("large_clean.bin", b"clobbered\n").expect("clobber large_clean.bin");
+        snapshot.restore().expect("restore large loose blob");
+        assert_eq!(
+            fs::read("large_clean.bin").expect("read restored large_clean.bin"),
+            large_bytes
+        );
+        drop(snapshot);
+
+        // Verify full reset --hard failure rollback restores the clean 2 MiB file.
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let err = execute_safe(args, &OutputConfig::default()).await;
+        assert!(err.is_err(), "reset --hard must fail on injected error");
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_eq!(
+            fs::read("large_clean.bin").expect("read rolled-back large_clean.bin"),
+            large_bytes
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[test]
+    fn snapshot_large_non_loose_blob_falls_back_to_disk_backup() {
+        assert!(can_reuse_object_blob_for_rollback(
+            MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES * 8,
+            true
+        ));
+        assert!(can_reuse_object_blob_for_rollback(
+            MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES,
+            false
+        ));
+        assert!(!can_reuse_object_blob_for_rollback(
+            MAX_IN_MEMORY_ROLLBACK_BLOB_BYTES + 1,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn stream_restore_loose_blob_verifies_blake3_hash() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use git_internal::{
+            hash::{HashKind, set_hash_kind_for_test},
+            internal::object::types::ObjectType,
+        };
+
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+        let _hash_kind = set_hash_kind_for_test(HashKind::Blake3);
+
+        let valid_payload = b"valid blake3 rollback blob payload\n";
+        let expected_oid = ObjectHash::from_type_and_data(ObjectType::Blob, valid_payload);
+        assert_eq!(expected_oid.kind(), HashKind::Blake3);
+
+        let loose_path = loose_object_path(&expected_oid).expect("blake3 loose object path");
+        fs::create_dir_all(loose_path.parent().expect("loose shard dir"))
+            .expect("create loose shard dir");
+
+        let write_loose = |payload: &[u8]| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(format!("blob {}\0", payload.len()).as_bytes())
+                .expect("write loose header");
+            encoder.write_all(payload).expect("write loose payload");
+            let compressed = encoder.finish().expect("finish zlib stream");
+            fs::write(&loose_path, compressed).expect("write loose blob file");
+        };
+
+        // Valid BLAKE3 loose blob verifies and restores exact bytes.
+        write_loose(valid_payload);
+        let mut out = Vec::new();
+        let max_chunk = stream_restore_loose_blob(&expected_oid, &mut out, Path::new("data.bin"))
+            .expect("valid blake3 loose blob should verify and stream")
+            .expect("loose blob should be found");
+        assert!(max_chunk > 0);
+        assert_eq!(out, valid_payload);
+
+        // Corrupted BLAKE3 loose blob with valid header and exact same size but
+        // wrong payload bytes must fail hash verification.
+        let mut corrupted_payload = valid_payload.to_vec();
+        corrupted_payload[0] ^= 0xff;
+        assert_eq!(corrupted_payload.len(), valid_payload.len());
+        write_loose(&corrupted_payload);
+
+        let mut corrupt_out = Vec::new();
+        let err = stream_restore_loose_blob(&expected_oid, &mut corrupt_out, Path::new("data.bin"))
+            .expect_err("corrupted blake3 loose blob must fail hash verification");
+        match err {
+            ResetError::WorktreeRestore(msg) => {
+                assert!(
+                    msg.contains("hash mismatch"),
+                    "expected hash mismatch error, got: {msg}"
+                );
+            }
+            other => panic!("expected WorktreeRestore hash mismatch error, got: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn reset_hard_rejects_lfs_fifo_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write(".gitattributes", b"*.bin filter=lfs\n").expect("write .gitattributes");
+        let payload_v1 = b"\x00\x01lfs-fifo-payload-v1\xff\xfe\n";
+        let payload_v2 = b"\x02\x03lfs-fifo-payload-v2\xaa\xbb\n";
+        fs::write("asset.bin", payload_v1).expect("write asset.bin v1");
+        let asset_path = temp.path().join("asset.bin");
+        assert!(
+            crate::utils::lfs::is_lfs_tracked(&asset_path),
+            "asset.bin must be LFS-tracked"
+        );
+        let commit1 = commit_all_for_reset_test("commit 1 lfs").await;
+
+        fs::write("asset.bin", payload_v2).expect("write asset.bin v2");
+        let commit2 = commit_all_for_reset_test("commit 2 lfs").await;
+
+        let commit1_tree: Tree = load_object(&load_object::<Commit>(&commit1).unwrap().tree_id)
+            .expect("load commit1 tree");
+        let asset_blob_id = commit1_tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == "asset.bin")
+            .expect("asset.bin in commit1 tree")
+            .id;
+        let pointer_blob: git_internal::internal::object::blob::Blob =
+            load_object(&asset_blob_id).expect("load commit1 asset.bin pointer blob");
+        assert!(
+            crate::utils::lfs::parse_pointer_data(&pointer_blob.data).is_some(),
+            "stored blob for asset.bin must be an LFS pointer"
+        );
+
+        // Sanity-check descriptor-based LFS matching on regular files before swapping to FIFO.
+        fs::write(&asset_path, payload_v1).expect("write smudged v1");
+        assert!(
+            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+                .expect("smudged v1 matches pointer")
+        );
+        fs::write(&asset_path, &pointer_blob.data).expect("write literal pointer v1");
+        assert!(
+            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+                .expect("literal pointer matches pointer")
+        );
+        fs::write(&asset_path, payload_v2).expect("restore v2");
+        assert!(
+            !worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+                .expect("smudged v2 differs from v1 pointer")
+        );
+
+        // Replace the LFS-tracked file with a real FIFO (no writer).
+        fs::remove_file(&asset_path).expect("remove tracked LFS regular file");
+        let c_path = CString::new(asset_path.as_os_str().as_bytes()).expect("valid CString path");
+        // SAFETY: `c_path` is a valid NUL-terminated path and `mkfifo` creates a FIFO node.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        // Direct `worktree_entry_matches` check must reject the LFS FIFO without blocking.
+        let match_err = worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+            .expect_err("worktree_entry_matches must reject an LFS-tracked FIFO without blocking");
+        assert!(matches!(match_err, ResetError::WorktreeRead(_)));
+
+        // Full `reset --hard` must fail closed in <1s without blocking or mutating HEAD/index.
+        let args = ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        let timed = tokio::time::timeout(
+            Duration::from_secs(1),
+            execute_safe(args, &OutputConfig::default()),
+        )
+        .await
+        .expect("reset --hard must reject an LFS-tracked FIFO in <1s without blocking");
+
+        let err = timed.expect_err("reset --hard must fail closed on an LFS-tracked FIFO");
+        assert_eq!(err.exit_code(), 128);
+        assert_eq!(
+            Head::current_commit().await,
+            Some(commit2),
+            "HEAD must remain unchanged when LFS FIFO rejection aborts reset"
+        );
+        assert_eq!(
+            fs::read(path::index()).expect("read index after LFS FIFO rejection"),
+            pre_index,
+            "index must remain unchanged when LFS FIFO rejection aborts reset"
+        );
+        assert!(
+            !fs::symlink_metadata(&asset_path)
+                .expect("FIFO must remain intact")
+                .is_file()
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
     }
 }

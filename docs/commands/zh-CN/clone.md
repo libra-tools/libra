@@ -431,7 +431,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | 不检出 | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | 稀疏检出 | `--sparse` | N/A | N/A |
 | Filter（部分克隆） | `--filter=<spec>` | `blob:none` 本地传输生效（只传提交/tree + promisor 配置 + 按需拉取）；`sparse:oid=` 仅校验；其余 `LBR-UNSUPPORTED-001` | 网络远端 filter 协商未实现；`--depth` 仍可叠加 |
-| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`） / `--no-bundle-uri` |
+| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`，单个 bundle 或 bundle list） / `--no-bundle-uri` |
 | Vault 签名引导 | N/A | N/A | 始终启用（匹配 init） |
 | SSH key 检测 | N/A | N/A | 自动检测 + 提示 |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
@@ -471,12 +471,14 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 
 ### `--bundle-uri=<uri>` 与 `--no-bundle-uri`
 
-`--bundle-uri=<uri>` 在拉取远端之前从本地路径或 `file://` URI 读取单个 bundle（可重复，后者覆盖前者；可由后续 `--no-bundle-uri` 取消）。空值（`--bundle-uri=`）作为无操作接受；但给出 `--bundle-uri`（含空值）同时给出 `--depth`、`--shallow-since` 或 `--shallow-exclude` 时，在发现远端与创建目标目录前即拒绝（`LBR-CLI-002`，退出 `129`；Git 为 `128`）。
+`--bundle-uri=<uri>` 在拉取远端之前从本地路径或 `file://` URI 读取单个 bundle 或 bundle list（当 URI 不指向 bundle 文件时按 bundle list 解析；可重复，后者覆盖前者；可由后续 `--no-bundle-uri` 取消）。空值（`--bundle-uri=`）作为无操作接受；但给出 `--bundle-uri`（含空值）同时给出 `--depth`、`--shallow-since` 或 `--shallow-exclude` 时，在发现远端与创建目标目录前即拒绝（`LBR-CLI-002`，退出 `129`；Git 为 `128`）。
 
 关键语义与差异：
 
 - 仅读取本地普通文件与 `file://` URI（Unix 上先以 `O_NONBLOCK` 打开再检查 `fstat` 是否为普通文件，不会在 FIFO 上阻塞，且受 `MAX_BUNDLE_BYTES` 上限保护）；`https://` 等未支持 scheme 发出警告后降级为正常克隆。
-- 任何 bundle 读取、格式、解包或闭包完整性失败均降级为脱敏警告（凭据经 `redact_url_credentials` 脱敏，在克隆结束时随 `warnings` 输出），继续从远端克隆；前置条件缺失的 bundle 静默跳过。
+- bundle list 格式：严格解析 `[bundle]`（默认 `version = 1`、`mode = all`，可选 `mode = any` 与 `heuristic = creationToken`）与 `[bundle "<id>"]`（必须提供 `uri`，可选 `creationToken`）；任何不可解析行、未知 `version`/`mode` 或缺失 `uri` 均使整份列表无效。相对 URI 按列表文件所在目录解析并按规范化绝对路径去重（保留首次出现者）；先读头部（每个 ≤ 1 MiB），仅在决定安装时读取完整 bundle（同一时刻内存中只保留一个 bundle）。`all` 模式按对象库实况多轮交替检查前置条件与安装（使前一个 bundle 的内部提交可满足后续前置条件）；`creationToken` 按 token 从大到小尝试并在每次安装后回溯重试较新的待定条目，直至最新条目安装或无法前进。
+- bundle list 与 Git 的差异及上限：`any` 模式按列表顺序尝试并跳过前置条件不满足的条目（Git 的顺序未定义且在首个下载成功条目处停止）；不持久化 `fetch.bundleURI`/`fetch.bundleCreationToken`；不支持嵌套 bundle list 与依赖外部 delta base 的 thin bundle（安装失败即发警告并跳过）。列表上限 1 MiB、去重后 ≤ 1024 条，单次 `--bundle-uri` 累计读取上限 4 GiB（超限时停止并警告 `bundle URI processing stopped: read budget exhausted`）。
+- 任何 bundle 或列表读取、格式、解包或闭包完整性失败均降级为脱敏警告（凭据经 `redact_url_credentials` 脱敏，在克隆结束时随 `warnings` 输出），继续从远端克隆；前置条件缺失的 bundle 静默跳过。
 - 安装后的 pack 在同一把 `PackInstallLock` 内逐对象校验直接引用及对象类型，不完整即立即删除新安装的 pack/idx，保证 `libra fsck` 通过。
 - 暂不写入 `refs/bundles/*`，改为在 `--json`/`--machine` 中输出可选字段 `data.bundle_uri`（`{"uri":"<脱敏值>","applied":[{"name":"...","oid":"..."}]}`；未给出、已取消或为空值时省略）。
 

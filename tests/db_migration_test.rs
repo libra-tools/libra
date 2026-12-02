@@ -9240,3 +9240,93 @@ async fn namespace_reference_old_binary_refuses() {
         }
     }
 }
+
+// =========================================================================
+// Issue #1048 (I1048-15): Config DB allowlist exclusions & SystemConfig ledger
+// =========================================================================
+
+#[tokio::test]
+async fn namespace_reference_global_allowlist_excludes() {
+    let global_migrations = db::schema::migrations_for_role(DatabaseRole::GlobalConfig);
+    assert!(
+        !global_migrations
+            .iter()
+            .any(|m| m.version == I1048_NS_VERSION || m.name == "namespace_reference"),
+        "GlobalConfig migration allowlist must exclude {I1048_NS_VERSION}_namespace_reference"
+    );
+}
+
+#[tokio::test]
+async fn namespace_reference_system_allowlist_excludes() {
+    let system_migrations = db::schema::migrations_for_role(DatabaseRole::SystemConfig);
+    assert!(
+        !system_migrations
+            .iter()
+            .any(|m| m.version == I1048_NS_VERSION || m.name == "namespace_reference"),
+        "SystemConfig migration allowlist must exclude {I1048_NS_VERSION}_namespace_reference"
+    );
+}
+
+#[tokio::test]
+async fn namespace_reference_system_ledger_excludes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::create_dir_all(&repo).expect("create isolated repo");
+
+    let system_db_path = home.join("system.db");
+    let conn = db::create_database_for_role(
+        system_db_path.to_str().expect("utf8 path"),
+        DatabaseRole::SystemConfig,
+    )
+    .await
+    .expect("create isolated system config db");
+    conn.close().await.expect("close initial system config db");
+
+    // Exercise an isolated `libra init` pointing `LIBRA_CONFIG_SYSTEM_DB` at
+    // our temporary system config database (never `/etc/libra/config.db`) and
+    // verify the repository migration never leaks into SystemConfig's ledger.
+    let init = i1048_run_libra(
+        Path::new(env!("CARGO_BIN_EXE_libra")),
+        &repo,
+        &home,
+        &["init", "--vault", "false"],
+    );
+    assert!(
+        init.status.success(),
+        "isolated libra init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let conn = db::establish_connection_for_role(
+        system_db_path.to_str().expect("utf8 path"),
+        DatabaseRole::SystemConfig,
+    )
+    .await
+    .expect("reopen isolated system config db");
+    assert!(
+        !table_exists(&conn, "schema_versions").await,
+        "SystemConfig must not contain Repository schema_versions table"
+    );
+    assert!(
+        !table_exists(&conn, "namespace_reference").await,
+        "SystemConfig must not contain namespace_reference table"
+    );
+    let config_count: i64 = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM configuration_schema_versions WHERE version = ?",
+            [I1048_NS_VERSION.into()],
+        ))
+        .await
+        .expect("query configuration_schema_versions")
+        .expect("count row")
+        .try_get_by_index(0)
+        .expect("count value");
+    assert_eq!(
+        config_count, 0,
+        "SystemConfig configuration_schema_versions ledger must exclude {I1048_NS_VERSION}"
+    );
+    conn.close().await.expect("close reopened system config db");
+}

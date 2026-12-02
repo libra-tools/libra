@@ -176,6 +176,8 @@ unified diff
 
 带 `--json` 或 `--machine` 时，`data.patches` 列出每个生成的输出。设置 `--cover-letter` 时，列表会在 commit patch records 前包含 record number `0` 的 cover letter。其文件名为带配置 suffix 的 `0000-cover-letter`（默认 `.patch`），或在 `--numbered-files` 下为 `0`。
 
+补丁邮件按需输出 MIME 头（对齐 Git `pretty.c` 与 t4036）：仅当提交说明（标题或正文）、in-body `From:` 或 `-s`/`--signoff` 签名行（由 `GIT_COMMITTER_*` 或 `user.*` 解析）含非 ASCII 字节时，才输出 `MIME-Version: 1.0`、`Content-Type: text/plain; charset=UTF-8` 与 `Content-Transfer-Encoding: 8bit`；纯 ASCII 补丁（包括 ASCII 签名者、仅作者名非 ASCII 或仅 diff/notes 含非 ASCII 字节的情形）省略 MIME 头。非 ASCII 签名行以 UTF-8 原样写入正文而非邮件头；`--attach` 与 `--inline` 始终输出 multipart MIME 头且与 `-s` 联用时 `MIME-Version: 1.0` 仅出现一次。封面信仅当系列中任一提交的原始对象缓冲含非 ASCII 字节时输出 MIME 头。
+
 `-N` 会取消 commit patch 与 cover-letter Subject 中的 `[PATCH n/m]` 计数，
 文件名仍保留 `NNNN-` 序号前缀。默认遵循 Git 的 `format.numbered=auto` 语义：多补丁系列（`total > 1`）与带 `--cover-letter` 的系列自动编号（cover letter 为 `[PATCH 0/N]`），单个补丁默认不编号（即使带 `--start-number` 仍保持 `[PATCH]`）。计数宽度跟随显示的最终编号，也包括 `--start-number`：
 单个 patch 为 `[PATCH 1/1]`；从 9 开始的两个 patch，其 cover letter 为

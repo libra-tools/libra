@@ -1011,6 +1011,26 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         fail_after_first_for_test: bool,
     ) -> StorageResult<()>;
 
+    /// Atomically delete all references in `keys_and_reflog_names` together
+    /// with all associated reflog entries inside a single database write
+    /// transaction.
+    ///
+    /// For each `(key, reflog_name)`:
+    /// - deletes `key` from the `reference` table (failing and aborting the
+    ///   whole transaction if any key does not exist);
+    /// - when `reflog_name` is `Some(name)`, deletes every reflog row for
+    ///   `(name, worktree_scope)` in the same transaction (`worktree_scope` is
+    ///   `key.worktree_id()` for `"HEAD"` and `None` for all shared refs).
+    ///
+    /// If `failpoint_after_first_for_test` is `Some(detail)`, a mid-batch error
+    /// with `detail` is injected after the first item so callers/tests can
+    /// verify full atomic rollback of both reference and reflog deletions.
+    async fn delete_refs_with_reflogs_batch_atomic(
+        &self,
+        keys_and_reflog_names: &[(RefKey, Option<String>)],
+        failpoint_after_first_for_test: Option<&str>,
+    ) -> StorageResult<()>;
+
     /// Atomically rename a local branch (`refs/heads/<old>` -> `refs/heads/<new>`),
     /// verify D/F namespace exclusivity and worktree HEAD invariants, update the
     /// current worktree's symbolic `HEAD` when attached to `<old>`, and migrate

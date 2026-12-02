@@ -159,8 +159,9 @@ pub struct UpdateIndexArgs {
     #[clap(long = "info-only")]
     pub info_only: bool,
 
-    /// Report each action on stdout: `add '<path>'`, `remove '<path>'`
-    /// (force-remove), and `chmod +x '<path>'` / `chmod -x '<path>'`.
+    /// Report each action on stdout: `add '<path>'` (including `--cacheinfo`
+    /// entries), `remove '<path>'` (force-remove), and `chmod +x '<path>'` /
+    /// `chmod -x '<path>'`.
     #[clap(long)]
     pub verbose: bool,
 

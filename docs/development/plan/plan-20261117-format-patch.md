@@ -1,7 +1,7 @@
 # format-patch Git 兼容补齐计划（2026-11-17）
 
 > 模板版本：v2.16；继承 [plan-template.md](plan-template.md) 的 GC-01..13、ER-01..14、G-01..11。
-> 状态：Claude R41 与 Codex R41 双审 PASS（受审 SHA-256 前 12 位 `7249da6bea02`），计划可提交；全部任务 pending，尚未执行；记录时间 2026-11-18 14:13:26 UTC。
+> 状态：Claude R41 与 Codex R41 双审 PASS（受审 SHA-256 前 12 位 `7249da6bea02`）；**全部 64/64 张任务卡已 `done` / `locally-accepted`（100% 本地闭环，2026-12-02 UTC，Wave O `O2` 完成最后两张 `FPG-30` 与 `FPG-51`）**；`COMPATIBILITY.md`、`plan-status.md` 与网站 `format-patch.en.md` 交由协调者统一收口。
 > 审阅合同：按用户 2026-11-18 指令，本计划的计划文本提交门为 Claude（Subagent）与 Codex 双审，二者须对同一受审字节（同一 SHA-256）均给出字面 `VERDICT: PASS` 方可提交（取代 2026-11-17 的 Codex 单审口径）；网站交付仍须独立的 Claude Code `PASS`，与计划文本双审不可互相替代。
 > 跟踪范围：GitHub open issues #880–#891、#892–#901、#903–#906、#908–#912、#914–#917（共 35 项）。
 
@@ -1827,7 +1827,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC，Wave O `O2`：`src/command/format_patch.rs::format_patch_body` 按 Git `pretty.c` 改为按需输出 MIME 头——仅当提交说明（标题/正文）、in-body `From:` 或 `Signed-off-by:` 含非 ASCII 字节，或启用 `--attach`/`--inline` 时输出 `MIME-Version`/`Content-Type`/`Content-Transfer-Encoding`；纯 ASCII、仅作者名非 ASCII（仅 `From:` RFC 2047 编码）与仅 diff/notes 非 ASCII 均省略 MIME 头。`tests/command/format_patch_test.rs` 新增 `patch_mime_headers_on_demand`（AC1–AC8 全覆盖）并按行为迁移更新 `no_attach_stays_plain_text` 与 `recipient_headers_to_and_cc`。验证：SQLite `format_patch_test` 402/402、`compat_format_patch_mail_roundtrip` 16/16；Redb `format_patch_test` 402/402、`compat_format_patch_mail_roundtrip` 16/16；EN/zh-CN/开发文档已更新；nightly `rustfmt --check` 与 `--all-features` clippy 零告警。`COMPATIBILITY.md`、`plan-status.md` 与网站 `format-patch.en.md` 交由协调者统一收口。）
 
 **Description:** 自 `FPG-08` 拆出的独立轴：补丁邮件按 Git 只在提交说明（含主题与签名行）或 in-body `From:` 含非 ASCII，或启用 `--attach`/`--inline` 时输出 `MIME-Version`/`Content-Type`/`Content-Transfer-Encoding`；仅作者名非 ASCII 时只对 `From:` 头做 RFC 2047 编码（`FPG-08`）而不输出 MIME 头——Git 判定 8bit 时跳过提交对象头区、只扫描提交说明（`git show 6de20f6092:pretty.c` 第 2326–2342 行），`pp_email_subject` 另检查 in-body 头（同文件第 2133–2141 行），#897 第 2 项把「author」列入触发条件与上游不符，本计划以上游为准并在关闭 #897 时说明。按 `git@6de20f6092` `t/t4036-format-patch-signer-mime.sh` #2 闭环 `#897` 第 1 项。封面信的 MIME 头由自本卡拆出的 `FPG-42` 承接；`#881` 的 t4036 #3–#5（签名者身份与 MIME）由自本卡拆出的 `FPG-51` 承接。
 
@@ -1908,7 +1908,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC，Wave O `O2`：在 `FPG-02`/`FPG-30` 之上闭环 `#881` t4036 #3–#5——纯由 `GIT_COMMITTER_*` 提供的 ASCII 签名者省略 MIME 头，非 ASCII 签名者触发 `Content-Type: text/plain; charset=UTF-8` 并将 `Signed-off-by: はまの ふにおう <committer@example.com>` 原样以 UTF-8 写入正文（不出现在头区），`--attach -s` 仅输出 1 行 `MIME-Version:`。`tests/command/format_patch_test.rs` 新增 `t4036_signer_mime_cases`（AC1–AC4 全覆盖）。验证：SQLite `format_patch_test` 402/402、`compat_format_patch_mail_roundtrip` 16/16；Redb `format_patch_test` 402/402、`compat_format_patch_mail_roundtrip` 16/16；EN/zh-CN/开发文档已更新；nightly `rustfmt --check` 与 `--all-features` clippy 零告警。**本卡完成即标志着 `plan-20261117-format-patch.md` 全部 64/64 卡（100%）达成 `done` / `locally-accepted`。**`COMPATIBILITY.md`、`plan-status.md` 与网站 `format-patch.en.md` 交由协调者统一收口。）
 
 **Description:** 自 `FPG-30` 拆出的独立轴：在 `FPG-02` 核实的 `GIT_COMMITTER_*` 身份与 `FPG-30` 按需 MIME 头之上，按 `git@6de20f6092` `t/t4036-format-patch-signer-mime.sh` #3–#5 闭环 `#881`：ASCII 签名者不触发 MIME 头、非 ASCII 签名者触发 UTF-8 MIME 头且签名行以 UTF-8 原样写入正文、`--attach -s` 不重复 `MIME-Version:`。#881 第 3 项「signer name encoded」按 Git 解释：Git 不对正文中的签名行做 RFC 2047 编码，而以 `charset=UTF-8` 声明 8bit 正文。
 

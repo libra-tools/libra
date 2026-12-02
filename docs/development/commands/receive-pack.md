@@ -20,4 +20,4 @@
 
 ## 验收与回归
 
-- 集成测试：`tests/command/receive_pack_test.rs`（`receive_pack_hidden_command_registered`、`receive_pack_namespace_advertisement`、`receive_pack_branch_update_report_status`、`receive_pack_malformed_command_writes_no_refs`、`receive_pack_stale_ref_cas`、`receive_pack_rejects_bad_packet_without_ref_write`、`receive_pack_command_doc_guard`、`receive_pack_invalid_refname_writes_no_refs`）。
+- 集成测试：`tests/command/receive_pack_test.rs`（`receive_pack_hidden_command_registered`、`receive_pack_namespace_advertisement`、`receive_pack_branch_update_report_status`、`receive_pack_malformed_command_writes_no_refs`、`receive_pack_stale_ref_cas`、`receive_pack_rejects_bad_packet_without_ref_write`、`receive_pack_command_doc_guard`、`receive_pack_invalid_refname_writes_no_refs` 等）与 `tests/command/push_test.rs`（`I1048-16`：`receive_pack_advertisement_omits_atomic`、`receive_pack_rejects_unadvertised_capability`；`I1048-18`：`receive_pack_independent_ref_updates`；`I1048-19`：`receive_pack_advertisement_eof_is_read_only`）。

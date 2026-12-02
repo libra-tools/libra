@@ -41,8 +41,8 @@ libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [-
 | `%(HEAD)` | 如果 ref 是当前 checkout 的分支则为 `*`，否则为空格 |
 | `%(upstream)` | 分支的 upstream tracking ref（例如 `refs/remotes/origin/main`）；没有时为空 |
 | `%(upstream:short)` | 去掉 `refs/remotes/` prefix 的 upstream ref（例如 `origin/main`） |
-| `%(push)` | 分支的 push tracking ref。Push remote 依次遵循 `branch.<name>.pushRemote`、`remote.pushDefault`、`branch.<name>.remote`；没有时为空 |
-| `%(push:short)` | 去掉 `refs/remotes/` prefix 的 push ref |
+| `%(push)` | 分支的 push tracking ref，复用共享的 Git `branch_get_push_1` 解析器（按 `branch.<name>.pushRemote` → `remote.pushDefault` → `branch.<name>.remote` → 唯一远端 → `origin` 选择远端，应用 `remote.<r>.push` refspec、`remote.<r>.mirror=true`、`remote.<r>.fetch` 追踪映射以及含 `simple` 三角工作流空输出在内的 `push.default` 语义）；无推送目标时为空；非法 `push.default` 值会以退出码 128 报错而非静默为空 |
+| `%(push:short)` | 去掉 `refs/remotes/`（或 `refs/heads/`）前缀的 push ref |
 | `%(symref)` | 对 symbolic ref（例如 `refs/remotes/<remote>/HEAD`），为其指向的完整 ref 名；普通 ref 为空 |
 | `%(symref:short)` | 去掉 namespace prefix 的 symbolic-ref target（例如 `origin/main`）；普通 ref 为空 |
 | `%(symref:lstrip=N)` / `%(symref:rstrip=N)` | 去掉 `N` 个开头/结尾路径组件的 symbolic-ref target（`N<0` 保留最后/最前 `\|N\|` 个）；普通 ref 为空 |

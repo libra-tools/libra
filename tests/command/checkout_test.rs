@@ -4030,3 +4030,271 @@ fn checkout_ours_theirs_rejections() {
         );
     }
 }
+
+// =========================================================================
+// CSR-05 (#704): `checkout --no-overlay <tag>` resolves lightweight & annotated tags
+// =========================================================================
+
+fn csr05_setup_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("csr05 libra tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::create_dir_all(lp.join("sub")).expect("create libra sub/");
+    fs::write(lp.join("file1"), "1\n").expect("write libra file1");
+    fs::write(lp.join("sub/file3"), "3a\n").expect("write libra C1 sub/file3");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "sub/file3"], lp),
+        "libra add C1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "lt"], lp), "libra tag lt");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "at", "-m", "at"], lp),
+        "libra tag -a at",
+    );
+    fs::write(lp.join("sub/file3"), "3b\n").expect("write libra C2 sub/file3");
+    fs::write(lp.join("sub/extra-file3"), "e\n").expect("write libra C2 sub/extra-file3");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file3", "sub/extra-file3"], lp),
+        "libra add C2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+
+    let git_repo = tempdir().expect("csr05 git tempdir");
+    let gp = git_repo.path();
+    for args in [
+        &["init", "-q", "-b", "main", "."][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        assert!(
+            csr27a_run_git(gp, args, None).status.success(),
+            "git {args:?}"
+        );
+    }
+    fs::create_dir_all(gp.join("sub")).expect("create git sub/");
+    fs::write(gp.join("file1"), "1\n").expect("write git file1");
+    fs::write(gp.join("sub/file3"), "3a\n").expect("write git C1 sub/file3");
+    assert!(
+        csr27a_run_git(gp, &["add", "file1", "sub/file3"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    assert!(csr27a_run_git(gp, &["tag", "lt"], None).status.success());
+    assert!(
+        csr27a_run_git(gp, &["tag", "-a", "at", "-m", "at"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("sub/file3"), "3b\n").expect("write git C2 sub/file3");
+    fs::write(gp.join("sub/extra-file3"), "e\n").expect("write git C2 sub/extra-file3");
+    assert!(
+        csr27a_run_git(gp, &["add", "sub/file3", "sub/extra-file3"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "C2"], None)
+            .status
+            .success()
+    );
+
+    (libra_repo, git_repo)
+}
+
+fn csr05_worktree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".libra" || name_str == ".git" || name_str == ".libra-test-home" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, fs::read(&path).expect("read file")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// CSR-05 (V1 / AC1–AC4; #704): `checkout --no-overlay <tag>` resolves both
+/// lightweight (`lt`) and annotated (`at`) tags to their target commit tree,
+/// restores matching glob paths (`*file3`), removes tracked paths missing from
+/// the source tree from both worktree and index, and works identically with or
+/// without `--`.
+#[test]
+fn no_overlay_tag_source() {
+    // AC1: lightweight tag `lt -- '*file3'` restores `sub/file3` to `3a\n`.
+    {
+        let (libra_repo, git_repo) = csr05_setup_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let l_out = run_libra_command(&["checkout", "--no-overlay", "lt", "--", "*file3"], lp);
+        assert_cli_success(&l_out, "CSR-05 AC1 lightweight tag");
+        let g_out = csr27a_run_git(
+            gp,
+            &["checkout", "--no-overlay", "lt", "--", "*file3"],
+            None,
+        );
+        assert!(g_out.status.success(), "git AC1");
+
+        assert_eq!(
+            fs::read(lp.join("sub/file3")).expect("libra sub/file3"),
+            b"3a\n"
+        );
+        assert_eq!(
+            fs::read(lp.join("sub/file3")).expect("libra sub/file3"),
+            fs::read(gp.join("sub/file3")).expect("git sub/file3"),
+            "AC1 sub/file3 must match Git"
+        );
+        assert_eq!(
+            csr05_worktree_snapshot(lp),
+            csr05_worktree_snapshot(gp),
+            "AC1 worktree snapshot must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC1 index snapshot must match Git"
+        );
+    }
+
+    // AC2 & AC3: annotated tag `at -- '*file3'` restores `sub/file3` and deletes
+    // tracked `sub/extra-file3` from both worktree and index.
+    {
+        let (libra_repo, git_repo) = csr05_setup_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        // Fixture control (AC2): annotated tag object OID != C1 commit OID.
+        let c1_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "lt"], lp).stdout)
+            .trim()
+            .to_string();
+        let at_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "at"], lp).stdout)
+            .trim()
+            .to_string();
+        assert_ne!(
+            at_oid, c1_oid,
+            "annotated tag 'at' OID must differ from C1 commit OID"
+        );
+
+        let l_out = run_libra_command(&["checkout", "--no-overlay", "at", "--", "*file3"], lp);
+        assert_cli_success(&l_out, "CSR-05 AC2/AC3 annotated tag");
+        let g_out = csr27a_run_git(
+            gp,
+            &["checkout", "--no-overlay", "at", "--", "*file3"],
+            None,
+        );
+        assert!(g_out.status.success(), "git AC2/AC3");
+
+        assert_eq!(
+            fs::read(lp.join("sub/file3")).expect("libra sub/file3"),
+            b"3a\n"
+        );
+        assert!(
+            !lp.join("sub/extra-file3").exists(),
+            "AC3 must delete sub/extra-file3 from worktree"
+        );
+        assert_eq!(
+            csr05_worktree_snapshot(lp),
+            csr05_worktree_snapshot(gp),
+            "AC3 worktree snapshot must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC3 index snapshot must match Git"
+        );
+    }
+
+    // AC4: without `--`, `libra checkout --no-overlay at '*file3'` matches AC3.
+    {
+        let (libra_repo, git_repo) = csr05_setup_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let l_out = run_libra_command(&["checkout", "--no-overlay", "at", "*file3"], lp);
+        assert_cli_success(&l_out, "CSR-05 AC4 without --");
+        let g_out = csr27a_run_git(gp, &["checkout", "--no-overlay", "at", "*file3"], None);
+        assert!(g_out.status.success(), "git AC4");
+
+        assert!(
+            !lp.join("sub/extra-file3").exists(),
+            "AC4 must delete sub/extra-file3 from worktree"
+        );
+        assert_eq!(
+            csr05_worktree_snapshot(lp),
+            csr05_worktree_snapshot(gp),
+            "AC4 worktree snapshot must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC4 index snapshot must match Git"
+        );
+    }
+}
+
+/// CSR-05 (V2 / AC5; #704): `checkout --no-overlay nosuch -- '*file3'` is
+/// rejected with `LBR-CLI-003` and leaves worktree, index, and refs unchanged.
+#[test]
+fn no_overlay_invalid_tag_rejected() {
+    let (libra_repo, _git_repo) = csr05_setup_pair();
+    let lp = libra_repo.path();
+
+    let wt_before = csr05_worktree_snapshot(lp);
+    let idx_before = csr03_libra_index_snapshot(lp);
+    let refs_before =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], lp).stdout).into_owned();
+
+    let out = run_libra_command(&["checkout", "--no-overlay", "nosuch", "--", "*file3"], lp);
+    assert!(!out.status.success(), "AC5 invalid tag must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-003"),
+        "AC5 expected Error-Code: LBR-CLI-003, got stderr:\n{stderr}"
+    );
+    assert_eq!(
+        csr05_worktree_snapshot(lp),
+        wt_before,
+        "AC5 worktree unchanged"
+    );
+    assert_eq!(
+        csr03_libra_index_snapshot(lp),
+        idx_before,
+        "AC5 index unchanged"
+    );
+    let refs_after =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], lp).stdout).into_owned();
+    assert_eq!(refs_after, refs_before, "AC5 refs unchanged");
+}

@@ -1,6 +1,6 @@
 //! Implements `rev-list` to enumerate commits reachable from revisions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use clap::Parser;
 use git_internal::{
@@ -14,7 +14,12 @@ use git_internal::{
 };
 
 use crate::{
-    command::{load_object, log, replace},
+    command::{
+        load_object, log, replace,
+        rev_list_input::{
+            RevListInputItem, normalize_full_ref_glob, normalize_short_ref_glob, wildmatch,
+        },
+    },
     internal::{branch::Branch, config::ConfigKv, head::Head, tag},
     utils::{
         client_storage::ClientStorage,
@@ -52,8 +57,8 @@ use rev_list_output::{
 #[cfg(test)]
 use rev_list_output::{format_rev_list_object, format_rev_list_object_nul, indent_commit_message};
 use rev_list_spec::{
-    RevListArgvItem, classify_positional_specs, collect_date_priority_selection,
-    resolve_revision_selection, single_positive_tip_spec,
+    EvaluatedRevInput, RevisionTerm, classify_positional_specs, collect_date_priority_selection,
+    parse_revision_term, resolve_revision_selection, single_positive_tip_spec,
 };
 #[cfg(test)]
 use rev_list_spec::{RevProbeResult, classify_rev_list_items};
@@ -102,15 +107,72 @@ pub struct RevListArgs {
     pub reverse: bool,
 
     /// Pretend as if all refs (branches, remote-tracking branches, and
-    /// tags) and the current HEAD are listed as `<SPEC>`, in addition to any
-    /// explicit revisions.
-    #[clap(long)]
-    pub all: bool,
+    /// tags) and the current HEAD are listed on the command line at this
+    /// position. Repeatable; respects preceding `--not` and `--exclude`.
+    #[clap(long, action = clap::ArgAction::Count)]
+    pub all: u8,
 
-    /// Reverse the meaning of the `^` prefix for following revision specifiers
-    /// (order-sensitive evaluation lands with RL-06).
+    /// Reverse the meaning of the `^` prefix (inclusion/exclusion polarity)
+    /// for all following revision specifiers and ref pseudo-options until the
+    /// next `--not`.
     #[clap(long = "not", action = clap::ArgAction::Count)]
     pub not: u8,
+
+    /// Pretend as if all refs in `refs/heads` matching optional glob
+    /// `<PATTERN>` are listed on the command line at this position.
+    #[clap(
+        long = "branches",
+        value_name = "PATTERN",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append
+    )]
+    pub branches: Vec<String>,
+
+    /// Pretend as if all refs in `refs/tags` matching optional glob
+    /// `<PATTERN>` are listed on the command line at this position.
+    #[clap(
+        long = "tags",
+        value_name = "PATTERN",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append
+    )]
+    pub tags: Vec<String>,
+
+    /// Pretend as if all refs in `refs/remotes` matching optional glob
+    /// `<PATTERN>` are listed on the command line at this position.
+    #[clap(
+        long = "remotes",
+        value_name = "PATTERN",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append
+    )]
+    pub remotes: Vec<String>,
+
+    /// Pretend as if all refs matching shell glob `<GLOB_PATTERN>` (prefixed
+    /// with `refs/` if omitted) are listed on the command line at this
+    /// position.
+    #[clap(
+        long = "glob",
+        value_name = "GLOB_PATTERN",
+        action = clap::ArgAction::Append
+    )]
+    pub glob: Vec<String>,
+
+    /// Do not include refs matching `<GLOB_PATTERN>` that the next `--all`,
+    /// `--branches`, `--tags`, `--remotes`, or `--glob` would otherwise
+    /// consider. Accumulates until consumed by the next ref pseudo-option.
+    #[clap(
+        long = "exclude",
+        value_name = "GLOB_PATTERN",
+        action = clap::ArgAction::Append
+    )]
+    pub exclude: Vec<String>,
 
     /// Show commits in committer-date order (newest first). This is Libra's
     /// default ordering, so the flag is accepted for Git compatibility and
@@ -353,6 +415,11 @@ pub struct RevListArgs {
     /// Paths to limit the commit list after an explicit `--` separator
     #[clap(last = true, value_name = "PATH")]
     pub pathspecs: Vec<String>,
+
+    /// Ordered pre-`--` argv input stream captured by `src/cli.rs` via
+    /// `scan_rev_list_inputs` (ADR-RL-06 / RL-06 / RL-07).
+    #[clap(skip)]
+    pub(crate) scanned_inputs: Option<Vec<RevListInputItem>>,
 }
 
 /// Total on-disk size of the selected objects: loose objects use their
@@ -553,107 +620,67 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     }
 }
 
-fn is_global_option_token(token: &str, rev_list_cmd: &clap::Command) -> bool {
-    if let Some(long_body) = token.strip_prefix("--") {
-        let name = long_body
-            .split_once('=')
-            .map_or(long_body, |(name, _)| name);
-        return rev_list_cmd.get_arguments().any(|arg| {
-            arg.is_global_set()
-                && (arg.get_long() == Some(name)
-                    || arg
-                        .get_all_aliases()
-                        .is_some_and(|aliases| aliases.into_iter().any(|alias| alias == name)))
+/// Fallback input stream synthesizer used only when `execute_safe` is invoked
+/// directly from Rust without going through `src/cli.rs` (where `scanned_inputs`
+/// is always populated from the live argv).
+fn synthesize_fallback_inputs(args: &RevListArgs) -> (Vec<RevListInputItem>, bool) {
+    let mut items = Vec::new();
+    for pat in &args.exclude {
+        items.push(RevListInputItem::Exclude {
+            pattern: pat.clone(),
+            raw: format!("--exclude={pat}"),
         });
     }
-    if let Some(cluster) = token.strip_prefix('-')
-        && !cluster.is_empty()
-    {
-        for ch in cluster.chars() {
-            let Some(arg) = rev_list_cmd.get_arguments().find(|arg| {
-                arg.get_short() == Some(ch)
-                    || arg
-                        .get_all_short_aliases()
-                        .is_some_and(|aliases| aliases.into_iter().any(|alias| alias == ch))
-            }) else {
-                return false;
-            };
-            if !arg.is_global_set() {
-                return false;
-            }
-            if arg.get_action().takes_values() && !arg.is_require_equals_set() {
-                return true;
-            }
-        }
-        return true;
+    for _ in 0..args.all {
+        items.push(RevListInputItem::All);
     }
-    false
-}
-
-/// Scan the process argv after `rev-list` up to the first `--` so RL-05 can
-/// enforce option ordering after implicit paths and detect bare `--` even when
-/// no path follows it (`rev-list HEAD .. --`).
-fn scan_rev_list_argv_items(
-    raw_args: &[std::ffi::OsString],
-    root_cmd: &clap::Command,
-) -> Option<(Vec<RevListArgvItem>, bool)> {
-    let mut built = root_cmd.clone();
-    built.build();
-    let mut idx = 1usize;
-    let mut sub_idx = None;
-    while idx < raw_args.len() {
-        if raw_args[idx] == "--" {
-            if raw_args.get(idx + 1).is_some_and(|arg| arg == "rev-list") {
-                sub_idx = Some(idx + 1);
-            }
-            break;
-        }
-        let span = crate::command::rev_list_input::option_value_span(raw_args, idx, &built);
-        if span > 0 {
-            idx += span;
-            continue;
-        }
-        if raw_args[idx] == "rev-list" {
-            sub_idx = Some(idx);
-        }
-        break;
+    for pat in &args.branches {
+        items.push(RevListInputItem::Branches {
+            pattern: (!pat.is_empty()).then(|| pat.clone()),
+            raw: if pat.is_empty() {
+                "--branches".to_string()
+            } else {
+                format!("--branches={pat}")
+            },
+        });
     }
-    let sub_idx = sub_idx?;
-    let rev_list_cmd = built.find_subcommand("rev-list")?;
-
-    let mut items = Vec::new();
-    let mut saw_dash_dash = false;
-    let mut i = sub_idx + 1;
-    while i < raw_args.len() {
-        if raw_args[i] == "--" {
-            saw_dash_dash = true;
-            break;
-        }
-        let span = crate::command::rev_list_input::option_value_span(raw_args, i, rev_list_cmd);
-        if span > 0 {
-            let raw = raw_args[i].to_string_lossy().into_owned();
-            let is_global = is_global_option_token(&raw, rev_list_cmd);
-            items.push(RevListArgvItem::Option { raw, is_global });
-            i += span;
-            continue;
-        }
-        if let Some(text) = raw_args[i].to_str()
-            && text.starts_with('-')
-            && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-        {
-            items.push(RevListArgvItem::Option {
-                raw: text.to_string(),
-                is_global: false,
-            });
-            i += 1;
-            continue;
-        }
-        items.push(RevListArgvItem::Positional(
-            raw_args[i].to_string_lossy().into_owned(),
-        ));
-        i += 1;
+    for pat in &args.tags {
+        items.push(RevListInputItem::Tags {
+            pattern: (!pat.is_empty()).then(|| pat.clone()),
+            raw: if pat.is_empty() {
+                "--tags".to_string()
+            } else {
+                format!("--tags={pat}")
+            },
+        });
     }
-    Some((items, saw_dash_dash))
+    for pat in &args.remotes {
+        items.push(RevListInputItem::Remotes {
+            pattern: (!pat.is_empty()).then(|| pat.clone()),
+            raw: if pat.is_empty() {
+                "--remotes".to_string()
+            } else {
+                format!("--remotes={pat}")
+            },
+        });
+    }
+    for pat in &args.glob {
+        items.push(RevListInputItem::Glob {
+            pattern: pat.clone(),
+            raw: format!("--glob={pat}"),
+        });
+    }
+    for _ in 0..args.not {
+        items.push(RevListInputItem::Not);
+    }
+    for spec in &args.specs {
+        items.push(RevListInputItem::Spec(spec.clone()));
+    }
+    let saw_dash_dash = !args.pathspecs.is_empty();
+    if saw_dash_dash {
+        items.push(RevListInputItem::DashDash);
+    }
+    (items, saw_dash_dash)
 }
 
 async fn resolve_rev_list(
@@ -665,62 +692,32 @@ async fn resolve_rev_list(
     log::reset_log_debug_counters();
     let _log_debug_hooks = log::LogDebugHookGuard;
 
-    // RL-05 / ADR-RL-05: disambiguate positional arguments before `--` into
-    // revisions and implicit working-tree paths, rejecting options after
-    // implicit paths (except global flags) and checking `--` semantics.
-    let raw_argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let root_cmd = crate::cli::build_cli_command();
-    let (argv_items, saw_dash_dash) = match scan_rev_list_argv_items(&raw_argv, &root_cmd) {
-        Some((items, dash_dash)) => {
-            let scanned_positionals = items
+    // RL-05 / RL-06 / ADR-RL-06: use the ordered argv scan produced by `cli.rs`,
+    // failing closed if the scanned positional count ever disagrees with clap's
+    // parsed `args.specs`.
+    let (argv_items, saw_dash_dash) = match &args.scanned_inputs {
+        Some(scanned) => {
+            let scanned_specs = scanned
                 .iter()
-                .filter(|item| matches!(item, RevListArgvItem::Positional(_)))
+                .filter(|item| matches!(item, RevListInputItem::Spec(_)))
                 .count();
-            if scanned_positionals == args.specs.len() {
-                (items, dash_dash)
-            } else {
-                (
-                    args.specs
-                        .iter()
-                        .cloned()
-                        .map(RevListArgvItem::Positional)
-                        .collect(),
-                    !args.pathspecs.is_empty(),
-                )
+            if scanned_specs != args.specs.len() {
+                return Err(CliError::fatal(format!(
+                    "internal error: scanned rev-list positional count ({scanned_specs}) disagrees with parsed specs ({})",
+                    args.specs.len()
+                ))
+                .with_stable_code(StableErrorCode::InternalInvariant));
             }
+            let saw_dash_dash = scanned.last() == Some(&RevListInputItem::DashDash);
+            (scanned.clone(), saw_dash_dash)
         }
-        None => (
-            args.specs
-                .iter()
-                .cloned()
-                .map(RevListArgvItem::Positional)
-                .collect(),
-            !args.pathspecs.is_empty(),
-        ),
+        None => synthesize_fallback_inputs(args),
     };
-    let (classified_revs, implicit_paths) =
+    let (ordered_rev_items, implicit_paths) =
         classify_positional_specs(&argv_items, saw_dash_dash).await?;
-
-    if args.not > 0 {
-        return Err(
-            CliError::fatal("option '--not' is not implemented yet in libra rev-list")
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::Unsupported),
-        );
-    }
 
     let mut effective_pathspecs = implicit_paths;
     effective_pathspecs.extend(args.pathspecs.iter().cloned());
-
-    // `--all` seeds the walk with every ref tip; explicit specs (incl `^`
-    // exclusions) are appended so they still apply.
-    let specs = if args.all {
-        let mut specs = all_ref_specs().await?;
-        specs.extend(classified_revs.iter().cloned());
-        specs
-    } else {
-        classified_revs.clone()
-    };
 
     // Whitelist: only a bare single positive tip with options ⊆
     // {max_count/-n, skip, first_parent, date_order} uses the date-priority
@@ -728,14 +725,28 @@ async fn resolve_rev_list(
     // path so filters cannot early-stop before matching `max_count` results.
     let no_walk = !args.do_walk && args.no_walk.is_some();
     let unsorted = !args.do_walk && args.no_walk.as_deref() == Some("unsorted");
+    let plain_specs: Vec<String> = ordered_rev_items
+        .iter()
+        .filter_map(|item| match item {
+            RevListInputItem::Spec(spec) => Some(spec.clone()),
+            _ => None,
+        })
+        .collect();
     let selection = if let Some(tip) =
-        date_priority_walker_tip(args, &classified_revs, effective_pathspecs.is_empty())
+        date_priority_walker_tip(args, &plain_specs, effective_pathspecs.is_empty())
     {
         collect_date_priority_selection(&tip, args.first_parent, counts.skip, counts.max_count)
             .await?
     } else {
-        let mut selection =
-            resolve_revision_selection(&specs, args.first_parent, !args.all, no_walk).await?;
+        let (evaluated_inputs, display_inputs) =
+            evaluate_ordered_rev_list_inputs(&ordered_rev_items).await?;
+        let mut selection = resolve_revision_selection(
+            &evaluated_inputs,
+            display_inputs,
+            args.first_parent,
+            no_walk,
+        )
+        .await?;
         if !unsorted {
             sort_rev_list_commits(&mut selection.commits);
         }
@@ -1012,8 +1023,13 @@ fn date_priority_walker_tip(
         || args.timestamp
         || args.boundary
         || args.reverse
-        || args.all
+        || args.all > 0
         || args.not > 0
+        || !args.branches.is_empty()
+        || !args.tags.is_empty()
+        || !args.remotes.is_empty()
+        || !args.glob.is_empty()
+        || !args.exclude.is_empty()
         || args.left_right
         || args.left_only
         || args.right_only
@@ -1514,67 +1530,905 @@ fn compute_boundary_entries(
         .collect()
 }
 
-/// Collect a resolvable spec for every ref (local branches, remote-tracking
-/// branches, and tags) for `--all`. Branches/remote-tracking refs contribute
-/// their tip commit hash directly (unambiguous); tags contribute their name so
-/// the normal spec resolver peels annotated tags. The resolver de-duplicates
-/// the resulting commits.
-async fn all_ref_specs() -> CliResult<Vec<String>> {
-    let mut specs = Vec::new();
+/// Snapshot of repository refs used by ordered ref-collection pseudo-options
+/// (`--all`, `--branches`, `--tags`, `--remotes`, `--glob`) and `--exclude`
+/// (ADR-RL-06 / RL-06 / RL-07).
+struct RevListRefInventory {
+    head: Option<String>,
+    /// `(short_name, oid)` where `short_name` has `refs/heads/` stripped.
+    branches: Vec<(String, String)>,
+    /// `(short_name, oid)` where `short_name` has `refs/remotes/` stripped (e.g. `origin/main`).
+    remotes: Vec<(String, String)>,
+    /// `(short_name, oid)` where `short_name` has `refs/tags/` stripped.
+    tags: Vec<(String, String)>,
+    /// `(full_name, oid)` for all other refs under `refs/` (such as
+    /// `refs/replace/*`, `refs/notes/*`, `refs/stash`, and custom `refs/*`).
+    extra_refs: Vec<(String, String)>,
+}
 
-    // Git's `--all` seeds from every ref in refs/ AND the current HEAD, so a
-    // detached-HEAD commit not pointed to by any branch/tag is still walked.
-    // An unborn HEAD (None) contributes nothing; the resolver de-duplicates a
-    // HEAD that coincides with a branch tip.
-    if let Some(head_commit) = Head::current_commit_result().await.map_err(|source| {
-        CliError::fatal(format!("failed to resolve HEAD: {source}"))
+enum LooseRefTarget {
+    Direct(ObjectHash),
+    Symbolic(String),
+}
+
+fn current_storage_root() -> Option<std::path::PathBuf> {
+    if let Some(pinned) = crate::internal::worktree_scope::WorktreeScope::request_scope() {
+        return Some(pinned.storage.clone());
+    }
+    util::try_get_storage_path(None).ok()
+}
+
+const MAX_LOOSE_REF_DIR_DEPTH: usize = 128;
+const MAX_LOOSE_REF_FILE_BYTES: u64 = 64 * 1024;
+const MAX_LOOSE_REF_ENTRIES: usize = 100_000;
+const MAX_LOOSE_REF_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TAG_PEEL_DEPTH: usize = 1024;
+const MAX_LOOSE_SYMREF_DEPTH: usize = 16;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RefInventoryNeeds {
+    head: bool,
+    branches: bool,
+    tags: bool,
+    remotes: bool,
+    all_refs: bool,
+}
+
+impl RefInventoryNeeds {
+    fn from_items(items: &[RevListInputItem]) -> Self {
+        let mut needs = Self::default();
+        for item in items {
+            match item {
+                RevListInputItem::All => {
+                    needs.head = true;
+                    needs.branches = true;
+                    needs.tags = true;
+                    needs.remotes = true;
+                    needs.all_refs = true;
+                }
+                RevListInputItem::Glob { .. } => {
+                    needs.branches = true;
+                    needs.tags = true;
+                    needs.remotes = true;
+                    needs.all_refs = true;
+                }
+                RevListInputItem::Branches { .. } => {
+                    needs.branches = true;
+                }
+                RevListInputItem::Tags { .. } => {
+                    needs.tags = true;
+                }
+                RevListInputItem::Remotes { .. } => {
+                    needs.remotes = true;
+                }
+                _ => {}
+            }
+        }
+        needs
+    }
+
+    fn any(self) -> bool {
+        self.head || self.branches || self.tags || self.remotes || self.all_refs
+    }
+}
+
+fn is_skippable_loose_ref_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+        || crate::utils::beneath::is_beneath_reparse_or_escape_error(err)
+}
+
+fn loose_ref_io_error(context: &str, path_desc: &str, err: impl std::fmt::Display) -> CliError {
+    CliError::fatal(format!("{context} '{path_desc}': {err}"))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::IoReadFailed)
+}
+
+fn collect_loose_refs_under(
+    refs_root: &std::fs::File,
+    rel_dir: &std::path::Path,
+    prefix: &str,
+    depth: usize,
+    visited_entries: &mut usize,
+    total_bytes: &mut usize,
+    out: &mut Vec<(String, LooseRefTarget)>,
+) -> CliResult<()> {
+    if depth > MAX_LOOSE_REF_DIR_DEPTH {
+        return Err(loose_ref_io_error(
+            "loose ref directory depth exceeds limit",
+            prefix,
+            format!("depth > {MAX_LOOSE_REF_DIR_DEPTH}"),
+        ));
+    }
+    let dir_fd = match crate::utils::beneath::open_beneath(refs_root, rel_dir) {
+        Ok(fd) => fd,
+        Err(err) if is_skippable_loose_ref_err(&err) => return Ok(()),
+        Err(err) => {
+            return Err(loose_ref_io_error(
+                "failed to open loose ref directory",
+                prefix,
+                err,
+            ));
+        }
+    };
+    let entries = crate::utils::beneath::read_dir_fd(dir_fd)
+        .map_err(|err| loose_ref_io_error("failed to read loose ref directory", prefix, err))?;
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            loose_ref_io_error("failed to iterate loose ref directory", prefix, err)
+        })?;
+        *visited_entries = visited_entries.saturating_add(1);
+        if *visited_entries > MAX_LOOSE_REF_ENTRIES {
+            return Err(loose_ref_io_error(
+                "loose ref inventory exceeds entry limit",
+                prefix,
+                format!("more than {MAX_LOOSE_REF_ENTRIES} loose ref entries"),
+            ));
+        }
+        *total_bytes = total_bytes.saturating_add(entry.name.len());
+        if *total_bytes > MAX_LOOSE_REF_TOTAL_BYTES {
+            return Err(loose_ref_io_error(
+                "loose ref inventory exceeds memory limit",
+                prefix,
+                format!("exceeded {MAX_LOOSE_REF_TOTAL_BYTES} bytes"),
+            ));
+        }
+        names.push(entry.name);
+    }
+    names.sort();
+
+    for file_name in names {
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.ends_with(".lock") {
+            continue;
+        }
+        let child_rel = if rel_dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(&file_name)
+        } else {
+            rel_dir.join(&file_name)
+        };
+        let full_ref = format!("{prefix}/{name}");
+        let stat = match crate::utils::beneath::lstat_beneath(refs_root, &child_rel) {
+            Ok(stat) => stat,
+            Err(err) if is_skippable_loose_ref_err(&err) => continue,
+            Err(err) => {
+                return Err(loose_ref_io_error(
+                    "failed to stat loose ref",
+                    &full_ref,
+                    err,
+                ));
+            }
+        };
+        if stat.is_symlink {
+            continue;
+        }
+        if stat.is_dir {
+            collect_loose_refs_under(
+                refs_root,
+                &child_rel,
+                &full_ref,
+                depth + 1,
+                visited_entries,
+                total_bytes,
+                out,
+            )?;
+        } else if stat.is_file {
+            let file =
+                match crate::utils::beneath::open_file_beneath_nonblocking(refs_root, &child_rel) {
+                    Ok(file) => file,
+                    Err(err) if is_skippable_loose_ref_err(&err) => continue,
+                    Err(err) => {
+                        return Err(loose_ref_io_error(
+                            "failed to open loose ref",
+                            &full_ref,
+                            err,
+                        ));
+                    }
+                };
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_LOOSE_REF_FILE_BYTES + 1),
+                &mut raw,
+            )
+            .map_err(|err| loose_ref_io_error("failed to read loose ref", &full_ref, err))?;
+            if raw.len() as u64 > MAX_LOOSE_REF_FILE_BYTES {
+                return Err(loose_ref_io_error(
+                    "loose ref file exceeds size limit",
+                    &full_ref,
+                    format!("larger than {MAX_LOOSE_REF_FILE_BYTES} bytes"),
+                ));
+            }
+            *total_bytes = total_bytes.saturating_add(full_ref.len().saturating_add(raw.len()));
+            if *total_bytes > MAX_LOOSE_REF_TOTAL_BYTES {
+                return Err(loose_ref_io_error(
+                    "loose ref inventory exceeds memory limit",
+                    &full_ref,
+                    format!("exceeded {MAX_LOOSE_REF_TOTAL_BYTES} bytes"),
+                ));
+            }
+            let Ok(content) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let trimmed = content.trim();
+            if let Some(sym) = trimmed.strip_prefix("ref:") {
+                let target_ref = sym.trim();
+                if !target_ref.is_empty() {
+                    out.push((full_ref, LooseRefTarget::Symbolic(target_ref.to_string())));
+                }
+            } else if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                out.push((full_ref, LooseRefTarget::Direct(oid)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn oid_peels_to_commit(
+    storage: &ClientStorage,
+    oid: ObjectHash,
+    ref_name: &str,
+) -> CliResult<bool> {
+    let mut current = oid;
+    let mut visited = HashSet::new();
+    for _ in 0..MAX_TAG_PEEL_DEPTH {
+        if !visited.insert(current) {
+            return Err(CliError::fatal(format!(
+                "tag cycle detected while peeling '{ref_name}' at {current}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        match storage.get_object_type(&current) {
+            Ok(git_internal::internal::object::types::ObjectType::Commit) => return Ok(true),
+            Ok(git_internal::internal::object::types::ObjectType::Tag) => {
+                let tag_obj = load_object::<git_internal::internal::object::tag::Tag>(&current)
+                    .map_err(|source| {
+                        CliError::fatal(format!(
+                            "failed to load tag object {current} while peeling '{ref_name}': {source}"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                current = tag_obj.object_hash;
+            }
+            Ok(_) => return Ok(false),
+            Err(source) => {
+                return Err(CliError::fatal(format!(
+                    "failed to inspect object {current} while peeling '{ref_name}': {source}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Err(CliError::fatal(format!(
+        "tag peel depth exceeded {MAX_TAG_PEEL_DEPTH} while peeling '{ref_name}'"
+    ))
+    .with_exit_code(128)
+    .with_stable_code(StableErrorCode::RepoCorrupt))
+}
+
+fn normalize_stored_remote_short_name(remote: &str, name: &str) -> String {
+    if let Some(short) = name.strip_prefix("refs/remotes/") {
+        short.to_string()
+    } else {
+        format!("{remote}/{name}")
+    }
+}
+
+async fn load_stored_remotes_and_namespace_refs(
+    load_remotes: bool,
+    load_namespace_refs: bool,
+) -> CliResult<(Vec<(String, String)>, Vec<(String, ObjectHash)>)> {
+    let mut remotes = Vec::new();
+    let mut namespace_refs = Vec::new();
+    if !load_remotes && !load_namespace_refs {
+        return Ok((remotes, namespace_refs));
+    }
+
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
+        CliError::fatal(format!("failed to detect repository backend: {source}"))
+            .with_exit_code(128)
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
-        specs.push(head_commit.to_string());
-    }
+        crate::storage::StorageBackendKind::Redb => {
+            if load_remotes {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!("failed to open git store: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let records = store.list_refs(None).await.map_err(|source| {
+                    CliError::fatal(format!("failed to list remote branches: {source}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                for rec in records {
+                    if let crate::storage::RefKey::RemoteBranch { remote, name } = rec.key
+                        && let crate::storage::RefTarget::Direct(commit_str) = rec.target
+                    {
+                        let commit = crate::internal::object_format::parse_repo_oid(&commit_str)
+                            .map_err(|source| {
+                                CliError::fatal(format!(
+                                    "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                                ))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                            })?;
+                        let short = normalize_stored_remote_short_name(&remote, &name);
+                        remotes.push((short, commit.to_string()));
+                    }
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-    let branches = Branch::list_branches_result(None).await.map_err(|source| {
-        CliError::fatal(format!("failed to list branches: {source}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
-    for branch in branches {
-        specs.push(branch.commit.to_string());
-    }
+            use crate::internal::model::reference;
 
-    let remotes = ConfigKv::all_remote_configs().await.map_err(|source| {
-        CliError::fatal(format!("failed to list remotes: {source}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
-    for remote in remotes {
-        let remote_branches = Branch::list_branches_result(Some(&remote.name))
-            .await
-            .map_err(|source| {
-                CliError::fatal(format!("failed to list remote branches: {source}"))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-        for branch in remote_branches {
-            specs.push(branch.commit.to_string());
+            let db = crate::internal::db::get_db_conn_instance().await;
+            if load_remotes {
+                let rows = reference::Entity::find()
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+                    .filter(reference::Column::Remote.is_not_null())
+                    .all(&db)
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!("failed to list remote branches: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for row in rows {
+                    let Some(commit_str) = row.commit else {
+                        continue;
+                    };
+                    let remote = row.remote.filter(|r| !r.is_empty()).ok_or_else(|| {
+                        CliError::fatal("stored remote branch is missing its remote name")
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                    let name = row.name.ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "stored remote branch for '{remote}' is missing its ref name"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                    let commit = crate::internal::object_format::parse_repo_oid(&commit_str)
+                        .map_err(|source| {
+                            CliError::fatal(format!(
+                                "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                    let short = normalize_stored_remote_short_name(&remote, &name);
+                    remotes.push((short, commit.to_string()));
+                }
+            }
+
+            if load_namespace_refs {
+                let ns_rows =
+                    crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(&db)
+                        .await
+                        .map_err(|source| {
+                            CliError::fatal(format!(
+                                "failed to list namespace references: {source}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                for entry in ns_rows {
+                    let full = entry.full_refname();
+                    let oid = crate::internal::object_format::parse_repo_oid(&entry.target_oid)
+                        .map_err(|source| {
+                            CliError::fatal(format!(
+                                "namespace reference '{full}' has invalid object id '{}': {source}",
+                                entry.target_oid
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                    namespace_refs.push((full, oid));
+                }
+            }
         }
     }
 
-    let tags = tag::list().await.map_err(|source| {
-        CliError::fatal(format!("failed to list tags: {source}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
-    for t in tags {
-        // Seed by the ref target's object id (unambiguous) rather than the tag
-        // name — a same-named branch would otherwise shadow the tag and drop
-        // its tag-only commits. The resolver peels annotated-tag objects.
-        let oid = match &t.object {
-            tag::TagObject::Commit(commit) => commit.id,
-            tag::TagObject::Tag(tag_obj) => tag_obj.id,
-            tag::TagObject::Tree(tree) => tree.id,
-            tag::TagObject::Blob(blob) => blob.id,
+    Ok((remotes, namespace_refs))
+}
+
+fn route_loose_ref(
+    full: String,
+    oid_str: String,
+    branches: &mut Vec<(String, String)>,
+    remotes: &mut Vec<(String, String)>,
+    tags: &mut Vec<(String, String)>,
+    extra_refs: &mut Vec<(String, String)>,
+) {
+    if let Some(short) = full.strip_prefix("refs/heads/") {
+        branches.push((short.to_string(), oid_str));
+    } else if let Some(short) = full.strip_prefix("refs/remotes/") {
+        remotes.push((short.to_string(), oid_str));
+    } else if let Some(short) = full.strip_prefix("refs/tags/") {
+        tags.push((short.to_string(), oid_str));
+    } else {
+        extra_refs.push((full, oid_str));
+    }
+}
+
+impl RevListRefInventory {
+    async fn load(needs: RefInventoryNeeds) -> CliResult<Self> {
+        let head = if needs.head {
+            Head::current_commit_result()
+                .await
+                .map_err(|source| {
+                    CliError::fatal(format!("failed to resolve HEAD: {source}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+                .map(|oid| oid.to_string())
+        } else {
+            None
         };
-        specs.push(oid.to_string());
+
+        let mut branches: Vec<(String, String)> = if needs.branches {
+            Branch::list_branches_result(None)
+                .await
+                .map_err(|source| {
+                    CliError::fatal(format!("failed to list branches: {source}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+                .into_iter()
+                .map(|branch| (branch.name, branch.commit.to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (mut remotes, db_extra_refs) =
+            load_stored_remotes_and_namespace_refs(needs.remotes, needs.all_refs).await?;
+
+        let mut tags: Vec<(String, String)> = if needs.tags {
+            tag::list()
+                .await
+                .map_err(|source| {
+                    CliError::fatal(format!("failed to list tags: {source}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+                .into_iter()
+                .map(|t| {
+                    let short = t
+                        .name
+                        .strip_prefix("refs/tags/")
+                        .unwrap_or(&t.name)
+                        .to_string();
+                    let oid = match &t.object {
+                        tag::TagObject::Commit(commit) => commit.id,
+                        tag::TagObject::Tag(tag_obj) => tag_obj.id,
+                        tag::TagObject::Tree(tree) => tree.id,
+                        tag::TagObject::Blob(blob) => blob.id,
+                    };
+                    (short, oid.to_string())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Enumerate requested namespaces under `<storage>/refs/` (and DB-stored
+        // `namespace_reference` rows when `all_refs` is requested).
+        let mut known_full: HashMap<String, String> = HashMap::new();
+        for (short, oid) in &branches {
+            known_full.insert(format!("refs/heads/{short}"), oid.clone());
+        }
+        for (short, oid) in &remotes {
+            known_full.insert(format!("refs/remotes/{short}"), oid.clone());
+        }
+        for (short, oid) in &tags {
+            known_full.insert(format!("refs/tags/{short}"), oid.clone());
+        }
+
+        let obj_storage = ClientStorage::try_init(path::objects()).ok();
+        let mut extra_refs = Vec::new();
+        for (full, oid) in db_extra_refs {
+            if known_full.contains_key(&full) {
+                continue;
+            }
+            if let Some(storage) = obj_storage.as_ref()
+                && !oid_peels_to_commit(storage, oid, &full)?
+            {
+                continue;
+            }
+            let oid_str = oid.to_string();
+            known_full.insert(full.clone(), oid_str.clone());
+            extra_refs.push((full, oid_str));
+        }
+
+        if let Some(storage_root) = current_storage_root() {
+            let refs_dir = storage_root.join("refs");
+            let refs_root_opt = match std::fs::symlink_metadata(&refs_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => None,
+                Ok(_) => match crate::utils::beneath::open_root(&refs_dir) {
+                    Ok(root) => Some(root),
+                    Err(err) if is_skippable_loose_ref_err(&err) => None,
+                    Err(err) => {
+                        return Err(loose_ref_io_error(
+                            "failed to open loose refs directory",
+                            "refs",
+                            err,
+                        ));
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(loose_ref_io_error(
+                        "failed to stat loose refs directory",
+                        "refs",
+                        err,
+                    ));
+                }
+            };
+
+            if let Some(refs_root) = refs_root_opt {
+                let mut loose_raw = Vec::new();
+                let mut visited_entries: usize = 0;
+                let mut total_bytes: usize = 0;
+                if needs.all_refs {
+                    collect_loose_refs_under(
+                        &refs_root,
+                        std::path::Path::new(""),
+                        "refs",
+                        0,
+                        &mut visited_entries,
+                        &mut total_bytes,
+                        &mut loose_raw,
+                    )?;
+                } else {
+                    if needs.branches {
+                        collect_loose_refs_under(
+                            &refs_root,
+                            std::path::Path::new("heads"),
+                            "refs/heads",
+                            0,
+                            &mut visited_entries,
+                            &mut total_bytes,
+                            &mut loose_raw,
+                        )?;
+                    }
+                    if needs.remotes {
+                        collect_loose_refs_under(
+                            &refs_root,
+                            std::path::Path::new("remotes"),
+                            "refs/remotes",
+                            0,
+                            &mut visited_entries,
+                            &mut total_bytes,
+                            &mut loose_raw,
+                        )?;
+                    }
+                    if needs.tags {
+                        collect_loose_refs_under(
+                            &refs_root,
+                            std::path::Path::new("tags"),
+                            "refs/tags",
+                            0,
+                            &mut visited_entries,
+                            &mut total_bytes,
+                            &mut loose_raw,
+                        )?;
+                    }
+                }
+
+                let mut loose_direct: BTreeMap<String, ObjectHash> = BTreeMap::new();
+                let mut loose_sym: Vec<(String, String)> = Vec::new();
+                for (full, target) in loose_raw {
+                    match target {
+                        LooseRefTarget::Direct(oid) => {
+                            loose_direct.insert(full, oid);
+                        }
+                        LooseRefTarget::Symbolic(sym_target) => {
+                            loose_sym.push((full, sym_target));
+                        }
+                    }
+                }
+                loose_sym.sort_by(|a, b| a.0.cmp(&b.0));
+
+                for (full, oid) in &loose_direct {
+                    if known_full.contains_key(full) {
+                        continue;
+                    }
+                    if let Some(storage) = obj_storage.as_ref()
+                        && !oid_peels_to_commit(storage, *oid, full)?
+                    {
+                        continue;
+                    }
+                    let oid_str = oid.to_string();
+                    known_full.insert(full.clone(), oid_str.clone());
+                    route_loose_ref(
+                        full.clone(),
+                        oid_str,
+                        &mut branches,
+                        &mut remotes,
+                        &mut tags,
+                        &mut extra_refs,
+                    );
+                }
+
+                let sym_map: HashMap<String, String> = loose_sym.iter().cloned().collect();
+                for (full, initial_target) in loose_sym {
+                    if known_full.contains_key(&full) {
+                        continue;
+                    }
+                    let mut current = initial_target;
+                    let mut visited_syms = HashSet::new();
+                    visited_syms.insert(full.clone());
+                    let mut resolved_oid: Option<ObjectHash> = None;
+                    for _ in 0..MAX_LOOSE_SYMREF_DEPTH {
+                        if let Some(oid) = loose_direct.get(&current) {
+                            resolved_oid = Some(*oid);
+                            break;
+                        }
+                        if let Some(oid_str) = known_full.get(&current)
+                            && let Ok(oid) = crate::internal::object_format::parse_repo_oid(oid_str)
+                        {
+                            resolved_oid = Some(oid);
+                            break;
+                        }
+                        if !visited_syms.insert(current.clone()) {
+                            break;
+                        }
+                        if let Some(next) = sym_map.get(&current) {
+                            current = next.clone();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(oid) = resolved_oid {
+                        if let Some(storage) = obj_storage.as_ref()
+                            && !oid_peels_to_commit(storage, oid, &full)?
+                        {
+                            continue;
+                        }
+                        let oid_str = oid.to_string();
+                        known_full.insert(full.clone(), oid_str.clone());
+                        route_loose_ref(
+                            full,
+                            oid_str,
+                            &mut branches,
+                            &mut remotes,
+                            &mut tags,
+                            &mut extra_refs,
+                        );
+                    }
+                }
+            }
+        }
+
+        branches.sort_by(|a, b| a.0.cmp(&b.0));
+        branches.dedup_by(|a, b| a.0 == b.0);
+        remotes.sort_by(|a, b| a.0.cmp(&b.0));
+        remotes.dedup_by(|a, b| a.0 == b.0);
+        tags.sort_by(|a, b| a.0.cmp(&b.0));
+        tags.dedup_by(|a, b| a.0 == b.0);
+        extra_refs.sort_by(|a, b| a.0.cmp(&b.0));
+        extra_refs.dedup_by(|a, b| a.0 == b.0);
+
+        Ok(Self {
+            head,
+            branches,
+            remotes,
+            tags,
+            extra_refs,
+        })
     }
 
-    Ok(specs)
+    fn all_full_refs(&self) -> Vec<(String, String)> {
+        let mut refs = Vec::new();
+        if let Some(head_oid) = &self.head {
+            refs.push(("HEAD".to_string(), head_oid.clone()));
+        }
+        refs.extend(self.refs_under_refs_namespace());
+        refs
+    }
+
+    fn refs_under_refs_namespace(&self) -> Vec<(String, String)> {
+        let mut refs = Vec::new();
+        for (short, oid) in &self.branches {
+            refs.push((format!("refs/heads/{short}"), oid.clone()));
+        }
+        for (short, oid) in &self.remotes {
+            refs.push((format!("refs/remotes/{short}"), oid.clone()));
+        }
+        for (short, oid) in &self.tags {
+            refs.push((format!("refs/tags/{short}"), oid.clone()));
+        }
+        for (full, oid) in &self.extra_refs {
+            refs.push((full.clone(), oid.clone()));
+        }
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+        refs.dedup_by(|a, b| a.0 == b.0);
+        refs
+    }
+}
+
+fn ref_is_excluded(name: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|pattern| wildmatch(pattern, name))
+}
+
+/// Evaluate ordered revision inputs (`--not`, `--exclude`, `--all`,
+/// `--branches`, `--tags`, `--remotes`, `--glob`, and positional revision
+/// specs) into polarity-resolved [`EvaluatedRevInput`] entries (ADR-RL-06).
+async fn evaluate_ordered_rev_list_inputs(
+    items: &[RevListInputItem],
+) -> CliResult<(Vec<EvaluatedRevInput>, Vec<String>)> {
+    let needs = RefInventoryNeeds::from_items(items);
+    let inventory = if needs.any() {
+        Some(RevListRefInventory::load(needs).await?)
+    } else {
+        None
+    };
+
+    let mut negated = false;
+    let mut pending_excludes: Vec<String> = Vec::new();
+    let mut evaluated: Vec<EvaluatedRevInput> = Vec::new();
+    let mut display_inputs: Vec<String> = Vec::new();
+    let mut saw_revision_source = false;
+
+    for item in items {
+        match item {
+            RevListInputItem::Not => {
+                negated = !negated;
+            }
+            RevListInputItem::Exclude { pattern, .. } => {
+                pending_excludes.push(pattern.clone());
+            }
+            RevListInputItem::All => {
+                saw_revision_source = true;
+                if let Some(inv) = inventory.as_ref() {
+                    for (full_name, oid) in inv.all_full_refs() {
+                        if !ref_is_excluded(&full_name, &pending_excludes) {
+                            display_inputs.push(if negated {
+                                format!("^{oid}")
+                            } else {
+                                oid.clone()
+                            });
+                            evaluated.push(EvaluatedRevInput::Single { spec: oid, negated });
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevListInputItem::Branches { pattern, .. } => {
+                saw_revision_source = true;
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.branches {
+                        if wildmatch(&glob, short) && !ref_is_excluded(short, &pending_excludes) {
+                            display_inputs.push(if negated {
+                                format!("^{oid}")
+                            } else {
+                                oid.clone()
+                            });
+                            evaluated.push(EvaluatedRevInput::Single {
+                                spec: oid.clone(),
+                                negated,
+                            });
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevListInputItem::Tags { pattern, .. } => {
+                saw_revision_source = true;
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.tags {
+                        if wildmatch(&glob, short) && !ref_is_excluded(short, &pending_excludes) {
+                            display_inputs.push(if negated {
+                                format!("^{oid}")
+                            } else {
+                                oid.clone()
+                            });
+                            evaluated.push(EvaluatedRevInput::Single {
+                                spec: oid.clone(),
+                                negated,
+                            });
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevListInputItem::Remotes { pattern, .. } => {
+                saw_revision_source = true;
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.remotes {
+                        if wildmatch(&glob, short) && !ref_is_excluded(short, &pending_excludes) {
+                            display_inputs.push(if negated {
+                                format!("^{oid}")
+                            } else {
+                                oid.clone()
+                            });
+                            evaluated.push(EvaluatedRevInput::Single {
+                                spec: oid.clone(),
+                                negated,
+                            });
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevListInputItem::Glob { pattern, .. } => {
+                saw_revision_source = true;
+                let glob = normalize_full_ref_glob(pattern);
+                if let Some(inv) = inventory.as_ref() {
+                    for (full_name, oid) in inv.refs_under_refs_namespace() {
+                        if wildmatch(&glob, &full_name)
+                            && !ref_is_excluded(&full_name, &pending_excludes)
+                        {
+                            display_inputs.push(if negated {
+                                format!("^{oid}")
+                            } else {
+                                oid.clone()
+                            });
+                            evaluated.push(EvaluatedRevInput::Single { spec: oid, negated });
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevListInputItem::Spec(raw) => {
+                saw_revision_source = true;
+                display_inputs.push(raw.clone());
+                match parse_revision_term(raw) {
+                    RevisionTerm::Include(spec) => {
+                        evaluated.push(EvaluatedRevInput::Single {
+                            spec: spec.to_string(),
+                            negated,
+                        });
+                    }
+                    RevisionTerm::Exclude(spec) => {
+                        evaluated.push(EvaluatedRevInput::Single {
+                            spec: spec.to_string(),
+                            negated: !negated,
+                        });
+                    }
+                    RevisionTerm::Range { start, end } => {
+                        evaluated.push(EvaluatedRevInput::Single {
+                            spec: end.to_string(),
+                            negated,
+                        });
+                        evaluated.push(EvaluatedRevInput::Single {
+                            spec: start.to_string(),
+                            negated: !negated,
+                        });
+                    }
+                    RevisionTerm::Symmetric { left, right } => {
+                        evaluated.push(EvaluatedRevInput::Symmetric {
+                            left: left.to_string(),
+                            right: right.to_string(),
+                            negated,
+                        });
+                    }
+                }
+            }
+            RevListInputItem::Opt { .. } | RevListInputItem::DashDash => {}
+        }
+    }
+
+    if !saw_revision_source {
+        display_inputs.push("HEAD".to_string());
+        evaluated.push(EvaluatedRevInput::Single {
+            spec: "HEAD".to_string(),
+            negated,
+        });
+    }
+
+    Ok((evaluated, display_inputs))
 }
 
 fn rev_list_count_fields(commits: &[RevListSelectedCommit], args: &RevListArgs) -> Vec<usize> {

@@ -482,10 +482,17 @@ fn no_attach_stays_plain_text() {
     let out = run_libra_command(&["format-patch", "--stdout", "HEAD~1..HEAD"], repo.path());
     assert_cli_success(&out, "format-patch plain");
     let body = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        body.contains("Content-Type: text/plain; charset=UTF-8\n"),
-        "default output should be plain text: {body}"
-    );
+    // FPG-30: pure ASCII commits omit MIME headers (matching Git).
+    for prefix in [
+        "MIME-Version:",
+        "Content-Type:",
+        "Content-Transfer-Encoding:",
+    ] {
+        assert!(
+            !body.lines().any(|line| line.starts_with(prefix)),
+            "pure ASCII default output should omit {prefix}: {body}"
+        );
+    }
     assert!(
         !body.contains("multipart/mixed"),
         "default output must not be multipart: {body}"
@@ -1263,12 +1270,16 @@ fn recipient_headers_to_and_cc() {
         stdout.contains("Cc: cc1@example.com,\n    cc2@example.com\n"),
         "Cc: folds multiple addresses: {stdout}"
     );
-    // The recipient headers sit after the MIME header block, matching git.
-    let mime_pos = stdout
-        .find("Content-Transfer-Encoding:")
-        .expect("mime block");
+    // The recipient headers sit in the header block after Subject: (pure ASCII
+    // patches omit MIME headers per FPG-30).
+    let header_end = stdout.find("\n\n").expect("header/body blank line");
+    let subject_pos = stdout.find("Subject:").expect("Subject header");
     let to_pos = stdout.find("To: rev@example.com").expect("to");
-    assert!(mime_pos < to_pos, "To: follows the MIME headers: {stdout}");
+    let cc_pos = stdout.find("Cc: cc1@example.com").expect("cc");
+    assert!(
+        subject_pos < to_pos && to_pos < cc_pos && cc_pos < header_end,
+        "To:/Cc: follow Subject: inside the header block: {stdout}"
+    );
 
     // Recipients are passed through verbatim even with --encode-email-headers
     // (git does not RFC2047-encode addresses).
@@ -14512,5 +14523,296 @@ fn format_patch_emits_hunk_function_context() {
     assert_eq!(
         l_hunks, g_hunks,
         "DIFF-11 AC2 format-patch hunk header must match Git"
+    );
+}
+
+/// FPG-30 (#897, #881 t4036#2): patch emails emit MIME headers on demand,
+/// matching Git (`pretty.c` 8-bit scan of commit message + in-body headers,
+/// plus unconditional multipart MIME headers for `--attach`/`--inline`).
+#[test]
+fn patch_mime_headers_on_demand() {
+    let extract_header_block =
+        |text: &str| -> String { text.split("\n\n").next().unwrap_or(text).to_string() };
+    let mime_lines = |text: &str| -> Vec<String> {
+        extract_header_block(text)
+            .lines()
+            .filter(|line| {
+                line.starts_with("MIME-Version:")
+                    || line.starts_with("Content-Type:")
+                    || line.starts_with("Content-Transfer-Encoding:")
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let has_any_mime_line = |text: &str| -> bool {
+        text.lines().any(|line| {
+            line.starts_with("MIME-Version:")
+                || line.starts_with("Content-Type:")
+                || line.starts_with("Content-Transfer-Encoding:")
+        })
+    };
+    // Git 2.56.0 golden sequence for 8-bit plain-text patch MIME headers.
+    let git_plain_mime: Vec<String> = vec![
+        "MIME-Version: 1.0".to_string(),
+        "Content-Type: text/plain; charset=UTF-8".to_string(),
+        "Content-Transfer-Encoding: 8bit".to_string(),
+    ];
+
+    let repo = tempdir().expect("FPG-30 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Base commit.
+    fs::write(p.join("f.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit base",
+    );
+
+    // AC1 (t4036#2): pure ASCII commit omits MIME headers.
+    fs::write(p.join("f.txt"), "ascii\n").expect("write ac1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add ac1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "pure ascii commit", "--no-verify"], p),
+        "commit ac1",
+    );
+    let ac1 = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&ac1, "AC1 pure ASCII");
+    let ac1_text = String::from_utf8(ac1.stdout).expect("ac1 utf8");
+    assert!(
+        !has_any_mime_line(&ac1_text),
+        "AC1 pure ASCII must omit MIME headers:\n{ac1_text}"
+    );
+
+    // AC2: pure ASCII commit with `--attach` emits multipart MIME headers.
+    let ac2 = run_libra_command(&["format-patch", "--attach", "--stdout", "-1"], p);
+    assert_cli_success(&ac2, "AC2 --attach");
+    let ac2_text = String::from_utf8(ac2.stdout).expect("ac2 utf8");
+    let ac2_hdr_mime: Vec<String> = extract_header_block(&ac2_text)
+        .lines()
+        .filter(|line| line.starts_with("MIME-Version:") || line.starts_with("Content-Type:"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        ac2_hdr_mime.len(),
+        2,
+        "AC2 header MIME lines: {ac2_hdr_mime:?}"
+    );
+    assert_eq!(ac2_hdr_mime[0], "MIME-Version: 1.0");
+    assert!(
+        ac2_hdr_mime[1].starts_with("Content-Type: multipart/mixed; boundary="),
+        "AC2 multipart Content-Type: {:?}",
+        ac2_hdr_mime[1]
+    );
+
+    // AC3: pure ASCII commit with `--inline` emits multipart MIME headers.
+    let ac3 = run_libra_command(&["format-patch", "--inline", "--stdout", "-1"], p);
+    assert_cli_success(&ac3, "AC3 --inline");
+    let ac3_text = String::from_utf8(ac3.stdout).expect("ac3 utf8");
+    let ac3_hdr_mime: Vec<String> = extract_header_block(&ac3_text)
+        .lines()
+        .filter(|line| line.starts_with("MIME-Version:") || line.starts_with("Content-Type:"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        ac3_hdr_mime.len(),
+        2,
+        "AC3 header MIME lines: {ac3_hdr_mime:?}"
+    );
+    assert_eq!(ac3_hdr_mime[0], "MIME-Version: 1.0");
+    assert!(
+        ac3_hdr_mime[1].starts_with("Content-Type: multipart/mixed; boundary="),
+        "AC3 multipart Content-Type: {:?}",
+        ac3_hdr_mime[1]
+    );
+
+    // AC4: non-ASCII author name with pure ASCII commit message omits MIME headers
+    // (only `From:` is RFC 2047 encoded).
+    fs::write(p.join("f.txt"), "non-ascii-author\n").expect("write ac4");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add ac4");
+    let commit_ac4 = base_libra_command(&["commit", "-m", "ascii message", "--no-verify"], p)
+        .env("GIT_AUTHOR_NAME", "Jöhn Doe")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .output()
+        .expect("commit ac4");
+    assert_cli_success(&commit_ac4, "commit ac4");
+    let ac4 = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&ac4, "AC4 non-ASCII author");
+    let ac4_text = String::from_utf8(ac4.stdout).expect("ac4 utf8");
+    assert!(
+        !has_any_mime_line(&ac4_text),
+        "AC4 non-ASCII author with ASCII message must omit MIME headers:\n{ac4_text}"
+    );
+
+    // AC7: `--from` rewrites sender so non-ASCII original author moves to
+    // in-body `From:`, triggering plain-text MIME headers.
+    let ac7 = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "-1",
+            "--from=C O Mitter <committer@example.com>",
+        ],
+        p,
+    );
+    assert_cli_success(&ac7, "AC7 in-body From");
+    let ac7_text = String::from_utf8(ac7.stdout).expect("ac7 utf8");
+    assert_eq!(
+        mime_lines(&ac7_text),
+        git_plain_mime,
+        "AC7 non-ASCII in-body From must emit Git plain MIME headers:\n{ac7_text}"
+    );
+
+    // AC5: non-ASCII subject with pure ASCII body emits MIME headers.
+    fs::write(p.join("f.txt"), "non-ascii-subj\n").expect("write ac5");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add ac5");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "café subject", "--no-verify"], p),
+        "commit ac5",
+    );
+    let ac5 = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&ac5, "AC5 non-ASCII subject");
+    let ac5_text = String::from_utf8(ac5.stdout).expect("ac5 utf8");
+    assert_eq!(
+        mime_lines(&ac5_text),
+        git_plain_mime,
+        "AC5 non-ASCII subject must emit Git plain MIME headers:\n{ac5_text}"
+    );
+
+    // AC6: ASCII subject with non-ASCII body emits MIME headers.
+    fs::write(p.join("f.txt"), "non-ascii-body\n").expect("write ac6");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add ac6");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "ascii subject\n\nbody with café",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit ac6",
+    );
+    let ac6 = run_libra_command(&["format-patch", "--stdout", "-1"], p);
+    assert_cli_success(&ac6, "AC6 non-ASCII body");
+    let ac6_text = String::from_utf8(ac6.stdout).expect("ac6 utf8");
+    assert_eq!(
+        mime_lines(&ac6_text),
+        git_plain_mime,
+        "AC6 non-ASCII body must emit Git plain MIME headers:\n{ac6_text}"
+    );
+
+    // AC8: pure ASCII message with non-ASCII diff (`café`) and non-ASCII note
+    // (`nöte`) under `--notes` must NOT emit MIME headers.
+    fs::write(p.join("f.txt"), "café\n").expect("write ac8");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add ac8");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ascii diff and note", "--no-verify"], p),
+        "commit ac8",
+    );
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-m", "nöte"], p),
+        "notes add ac8",
+    );
+    let ac8 = run_libra_command(&["format-patch", "--notes", "--stdout", "-1"], p);
+    assert_cli_success(&ac8, "AC8 non-ASCII diff+notes");
+    let ac8_text = String::from_utf8(ac8.stdout).expect("ac8 utf8");
+    assert!(
+        !has_any_mime_line(&ac8_text),
+        "AC8 non-ASCII diff + notes must not trigger MIME headers:\n{ac8_text}"
+    );
+}
+
+/// FPG-51 (#881 t4036 #3–#5): signer identity from `GIT_COMMITTER_*` drives
+/// on-demand MIME headers, writes non-ASCII `Signed-off-by:` verbatim in UTF-8
+/// in the patch body, and never duplicates `MIME-Version:` under `--attach -s`.
+#[test]
+fn t4036_signer_mime_cases() {
+    let repo = tempdir().expect("FPG-51 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+
+    // Commit purely via env vars without setting `user.name` / `user.email` in
+    // config, matching Git t4036 #3–#5 where signer identity comes solely from
+    // `GIT_COMMITTER_*`.
+    let env_commit = |content: &str, msg: &str| {
+        fs::write(p.join("f.txt"), content).expect("write f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
+        let out = base_libra_command(&["commit", "-m", msg, "--no-verify"], p)
+            .env("GIT_AUTHOR_NAME", "A U Thor")
+            .env("GIT_AUTHOR_EMAIL", "author@example.com")
+            .env("GIT_COMMITTER_NAME", "C O Mitter")
+            .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+            .output()
+            .expect("commit");
+        assert_cli_success(&out, "env commit");
+    };
+    env_commit("base\n", "initial");
+    env_commit("changed\n", "ascii change");
+
+    // AC1 (t4036#3): ASCII `GIT_COMMITTER_*` with `-s` omits MIME headers.
+    let ac1 = base_libra_command(&["format-patch", "-s", "--stdout", "-1"], p)
+        .env("GIT_COMMITTER_NAME", "C O Mitter")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .output()
+        .expect("t4036#3");
+    assert_cli_success(&ac1, "t4036#3 ASCII signer");
+    let ac1_text = String::from_utf8(ac1.stdout).expect("ac1 utf8");
+    assert!(
+        !ac1_text.lines().any(|line| {
+            line.starts_with("MIME-Version:")
+                || line.starts_with("Content-Type:")
+                || line.starts_with("Content-Transfer-Encoding:")
+        }),
+        "AC1 ASCII signer must omit MIME headers:\n{ac1_text}"
+    );
+
+    // AC2 & AC3 (t4036#4): non-ASCII `GIT_COMMITTER_NAME` triggers UTF-8 MIME
+    // headers and writes `Signed-off-by:` verbatim in UTF-8 in the body only.
+    let ac2 = base_libra_command(&["format-patch", "-s", "--stdout", "-1"], p)
+        .env("GIT_COMMITTER_NAME", "はまの ふにおう")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .output()
+        .expect("t4036#4");
+    assert_cli_success(&ac2, "t4036#4 non-ASCII signer");
+    let ac2_text = String::from_utf8(ac2.stdout).expect("ac2 utf8");
+    assert!(
+        ac2_text
+            .lines()
+            .any(|line| line.starts_with("Content-Type: text/plain; charset=UTF-8")),
+        "AC2 non-ASCII signer must emit UTF-8 Content-Type:\n{ac2_text}"
+    );
+    let (headers, body) = ac2_text
+        .split_once("\n\n")
+        .expect("patch must have header/body separator");
+    let expected_signoff = "Signed-off-by: はまの ふにおう <committer@example.com>";
+    assert!(
+        !headers.lines().any(|line| line == expected_signoff),
+        "AC3 Signed-off-by must not appear in headers:\n{headers}"
+    );
+    assert!(
+        body.lines().any(|line| line == expected_signoff),
+        "AC3 Signed-off-by must appear verbatim in UTF-8 in body:\n{body}"
+    );
+
+    // AC4 (t4036#5): non-ASCII signer with `--attach -s` emits `MIME-Version:`
+    // exactly once.
+    let ac4 = base_libra_command(&["format-patch", "--attach", "-s", "--stdout", "-1"], p)
+        .env("GIT_COMMITTER_NAME", "はまの ふにおう")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .output()
+        .expect("t4036#5");
+    assert_cli_success(&ac4, "t4036#5 --attach -s");
+    let ac4_text = String::from_utf8(ac4.stdout).expect("ac4 utf8");
+    let mime_version_count = ac4_text
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("mime-version:"))
+        .count();
+    assert_eq!(
+        mime_version_count, 1,
+        "AC4 --attach -s must emit exactly one MIME-Version header:\n{ac4_text}"
     );
 }

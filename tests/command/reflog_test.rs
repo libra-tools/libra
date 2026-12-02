@@ -896,3 +896,98 @@ fn test_reflog_exists_exit_status() {
         String::from_utf8_lossy(&missing.stderr)
     );
 }
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_gc_expires_tag_reflogs_on_redb() {
+    let repo = tempdir().expect("create redb gc reflog repo");
+    let p = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], p, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Reflog Tester"], p, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "reflog@example.com"],
+            p,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &redb_env),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], p, &redb_env),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    fs::write(p.join("a.txt"), "two\n").expect("write a.txt v2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &redb_env),
+        "add a.txt v2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], p, &redb_env),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "--create-reflog", "v1", &c1], p, &redb_env),
+        "create tag v1 with reflog",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "-f", "v1", &c2], p, &redb_env),
+        "force-update tag v1",
+    );
+
+    let before_exists =
+        run_libra_command_with_env(&["reflog", "exists", "refs/tags/v1"], p, &redb_env);
+    assert_eq!(
+        before_exists.status.code(),
+        Some(0),
+        "tag reflog must exist before gc"
+    );
+
+    // Expire all reflog entries during `libra gc`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "gc.reflogExpire", "all"], p, &redb_env),
+        "config gc.reflogExpire=all",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["gc"], p, &redb_env),
+        "run libra gc on redb",
+    );
+
+    let after_exists =
+        run_libra_command_with_env(&["reflog", "exists", "refs/tags/v1"], p, &redb_env);
+    assert_eq!(
+        after_exists.status.code(),
+        Some(1),
+        "gc must expire refs/tags/v1 reflog on Redb"
+    );
+
+    // The tag ref itself must remain intact pointing to c2.
+    let tag_tip = run_libra_command_with_env(&["rev-parse", "v1"], p, &redb_env);
+    assert_cli_success(&tag_tip, "rev-parse v1 after gc");
+    assert_eq!(String::from_utf8_lossy(&tag_tip.stdout).trim(), c2);
+}

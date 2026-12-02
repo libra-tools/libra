@@ -26,7 +26,13 @@ the commit object.
 | `-<N>`, `-n <N>`, `--max-count <N>` | Limit output to at most `N` commits after the walk (or after filters on the full-path pipeline). Accepts signed 32-bit integers (optional leading whitespace and `+`/`-`); negative values mean unlimited; repeated forms are validated in argv order and the last valid value wins. Non-integer values fail with `'<v>': not an integer` (`LBR-CLI-002`, exit 129; Git exits 128). On an eligible single-tip call, the date-priority walk stops after producing `skip + N` commits. |
 | `--skip <N>` | Skip the first `N` commits before output or counting. Accepts signed 32-bit integers; negative values normalize to `0`; repeated occurrences are validated in order and the last wins. |
 | `--reverse` | Output the selected commits in reverse order. Commit limiting (`--max-count`/`--skip`) is applied first, then the result is reversed. |
-| `--all` | Seed the walk with every ref (branches, remote-tracking branches, and tags) and the current HEAD, in addition to any explicit `<SPEC>`. |
+| `--all` | Seed the walk with every ref (branches, remote-tracking branches, and tags) and the current `HEAD` at this position in argv order. Repeatable; respects preceding `--not` polarity and `--exclude` patterns (matched against full ref names, with `HEAD` matched as `HEAD`). |
+| `--not` | Reverse the meaning of the `^` prefix (inclusion/exclusion polarity) for all following revision specifiers (including `^rev`, `A..B`, and `A...B` endpoints/merge bases) and ref-collection pseudo-options (`--all`, `--branches`, `--tags`, `--remotes`, `--glob`) until the next `--not`, evaluated in argv order. |
+| `--branches[=<PATTERN>]` | Seed the walk with all local branches (`refs/heads/*`) matching optional shell glob `<PATTERN>` (matching short branch names without `refs/heads/`; patterns without glob specials `*`, `?`, `[`, or `\` imply `/*`). Repeatable; respects preceding `--not` and `--exclude` (matched against short branch names), then clears pending `--exclude` patterns. |
+| `--tags[=<PATTERN>]` | Seed the walk with all tags (`refs/tags/*`) matching optional shell glob `<PATTERN>` (matching short tag names without `refs/tags/`; patterns without glob specials imply `/*`). Repeatable; respects preceding `--not` and `--exclude` (matched against short tag names), then clears pending `--exclude` patterns. |
+| `--remotes[=<PATTERN>]` | Seed the walk with all remote-tracking branches (`refs/remotes/*`) matching optional shell glob `<PATTERN>` (matching short names like `origin/main` without `refs/remotes/`; patterns without glob specials imply `/*`). Repeatable; respects preceding `--not` and `--exclude` (matched against short remote-tracking names), then clears pending `--exclude` patterns. |
+| `--glob=<GLOB_PATTERN>` | Seed the walk with all refs under `refs/` matching shell glob `<GLOB_PATTERN>` (automatically prefixed with `refs/` when omitted; patterns without glob specials imply `/*`; does not match `HEAD`). Repeatable; respects preceding `--not` and `--exclude` (matched against full `refs/...` names), then clears pending `--exclude` patterns. |
+| `--exclude=<GLOB_PATTERN>` | Exclude refs matching `<GLOB_PATTERN>` (Git `wildmatch`, where `*` crosses `/`) from the next `--all`, `--branches`, `--tags`, `--remotes`, or `--glob` pseudo-option. Multiple `--exclude` flags accumulate until consumed and cleared by the next ref pseudo-option; trailing `--exclude` flags with no following pseudo-option have no effect. Uses full ref names (including `HEAD`) for `--all`/`--glob` and stripped short names for `--branches`/`--tags`/`--remotes`. |
 | `--date-order` | Show commits in committer-date priority order (newest first). Accepted as a parity no-op for Libra's default single-tip walk. Unlike Git, Libra does not add the topo "no parent before its children" constraint (only observable under committer-date skew). |
 | `--count` | Print only the number of commits after filters. |
 | `--since <DATE>`, `--after <DATE>` | Print commits whose committer timestamp is at or after `DATE`. |
@@ -75,6 +81,9 @@ libra rev-list -3 HEAD
 libra rev-list -n 5 HEAD
 libra rev-list --reverse HEAD
 libra rev-list --all
+libra rev-list main --not feat
+libra rev-list --exclude='refs/remotes/*' --all
+libra rev-list --branches=sub/*
 libra rev-list --date-order HEAD
 libra rev-list --skip 5 --max-count 10 HEAD
 libra rev-list --since 2026-01-01 HEAD
@@ -284,7 +293,7 @@ Eligible bare single-tip calls (options ⊆ `-n`/`--max-count`, `--skip`, `--fir
 
 `rev-list -n N HEAD` is a prefix of unlimited `rev-list HEAD` for that walk. When `--max-count` is set, the walk stops after producing `skip + N` commits (parents of those yields are still enqueued). Unlimited eligible calls use the same walker without early stop.
 
-Everything else — filters (`--merges`, `--author`, `--grep`, `--since`, …), `--count`, `--objects` / `--objects-edge` / `--objects-edge-aggressive`, `--parents` / `--children` / `--timestamp` / `--boundary`, `--reverse`, `--all`, ranges / exclusions / multi-tip specs, and pathspecs — stays on the full collect + global sort path so filter-then-limit cannot under-count. That is an intentional asymmetry with `log`, whose filtered default-order calls still use the walker without early stop.
+Everything else — filters (`--merges`, `--author`, `--grep`, `--since`, …), `--count`, `--objects` / `--objects-edge` / `--objects-edge-aggressive`, `--parents` / `--children` / `--timestamp` / `--boundary`, `--reverse`, `--all`, `--not`, `--branches` / `--tags` / `--remotes` / `--glob` / `--exclude`, ranges / exclusions / multi-tip specs, and pathspecs — stays on the full collect + global sort path so filter-then-limit cannot under-count. That is an intentional asymmetry with `log`, whose filtered default-order calls still use the walker without early stop.
 
 ## Error Handling
 

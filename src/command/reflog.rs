@@ -1,13 +1,16 @@
 //! Reads and displays reflog entries for HEAD or branches with filtering and timestamp formatting options.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{Display, Formatter},
 };
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
+use git_internal::{
+    hash::ObjectHash,
+    internal::object::{commit::Commit, types::ObjectType},
+};
 use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, Statement, TransactionError, sqlx::types::chrono,
 };
@@ -21,8 +24,9 @@ use crate::{
         log::date_parser::parse_date,
         model::reflog::Model,
         reflog::{
-            ExpireCutoff, ExpireOptions, ExpireResult, HEAD, Reflog, ReflogError,
-            expire_defaults_with_conn, expire_reflog, parse_expire_cutoff,
+            ExpireCutoff, ExpireOptions, ExpireResult, HEAD, PruneReason, PrunedEntry, Reflog,
+            ReflogError, collect_reachable, expire_defaults_with_conn, expire_reflog, is_expired,
+            parse_expire_cutoff,
         },
     },
     utils::{
@@ -477,7 +481,7 @@ async fn handle_show(
         no_abbrev: options.no_abbrev,
     };
 
-    let rendered = formatter.to_string();
+    let rendered = formatter.render()?;
     if !rendered.is_empty() {
         let mut pager = Pager::with_config(output)?;
         pager.write_line(&rendered)?;
@@ -522,7 +526,7 @@ fn build_reflog_entry(
     log: &Model,
     options: &ReflogShowOptions,
 ) -> CliResult<ReflogEntryOutput> {
-    let commit = find_commit_checked(&log.new_oid)?;
+    let commit = reflog_entry_commit(&log.new_oid)?;
     let patch = if options.patch {
         Some(generate_diff_sync(&commit).map_err(|e| {
             CliError::fatal(format!(
@@ -660,6 +664,42 @@ async fn handle_exists(ref_name: &str, output: &OutputConfig) -> CliResult<()> {
     Ok(())
 }
 
+/// Resolve a reflog entry's OID to its target commit, peeling annotated or
+/// nested tag chains via [`crate::utils::util::peel_to_non_tag_typed`]
+/// (ADR-TG-10 / TG-15). Returns `RepoCorrupt` (`LBR-REPO-002`) when the OID is
+/// malformed, missing, broken, cyclic, or peels to a non-commit object.
+fn reflog_entry_commit(oid: &str) -> CliResult<Commit> {
+    let hash = crate::internal::object_format::parse_repo_oid(oid).map_err(|e| {
+        CliError::fatal(format!("invalid reflog object id '{oid}': {e}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    if let Ok(commit) = load_object::<Commit>(&hash) {
+        return Ok(commit);
+    }
+    let (peeled, kind) = crate::utils::util::peel_to_non_tag_typed(hash, oid).map_err(|e| {
+        CliError::fatal(format!("failed to resolve reflog object '{oid}': {e}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    if kind != ObjectType::Commit {
+        return Err(CliError::fatal(format!(
+            "reflog object '{oid}' resolves to {kind}, expected commit"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    load_object::<Commit>(&peeled).map_err(|e| {
+        CliError::fatal(format!("failed to load reflog commit '{oid}': {e}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })
+}
+
+/// Resolve a reflog entry's OID to the canonical string OID of its underlying
+/// commit (peeling tag chains), or `None` when it cannot be resolved.
+fn resolve_reflog_commit_oid(oid: &str) -> Option<String> {
+    reflog_entry_commit(oid)
+        .ok()
+        .map(|commit| commit.id.to_string())
+}
+
 /// Production reachability loader: a commit OID → its parent OIDs (or `None`
 /// when the OID does not load as a commit). A plain `fn` (captures nothing) so
 /// it satisfies the `Send + 'static` bound of [`expire_reflog`].
@@ -675,11 +715,10 @@ fn load_commit_parents(oid: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Production `--stale-fix` predicate: whether `oid` loads as a commit object.
+/// Production `--stale-fix` predicate: whether `oid` resolves to a commit
+/// object (including through annotated/nested tag chains, ADR-TG-10).
 fn oid_is_commit(oid: &str) -> bool {
-    crate::internal::object_format::parse_repo_oid(oid)
-        .ok()
-        .is_some_and(|hash| load_object::<Commit>(&hash).is_ok())
+    reflog_entry_commit(oid).is_ok()
 }
 
 /// Reject obviously-malformed ref names before touching the database.
@@ -787,15 +826,10 @@ async fn handle_expire(options: ExpireCliOptions, output: &OutputConfig) -> CliR
                     CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
                 })?;
             let refs = if options.all {
-                let all = store.list_refs(None).await.map_err(|e| {
+                let all_logs = store.list_all_reflogs().await.map_err(|e| {
                     CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
                 })?;
-                let mut names = vec![HEAD.to_string()];
-                for rec in all {
-                    if let crate::storage::git_store::RefKey::LocalBranch { name } = rec.key {
-                        names.push(format!("refs/heads/{name}"));
-                    }
-                }
+                let mut names: Vec<String> = all_logs.into_iter().map(|e| e.ref_name).collect();
                 names.sort();
                 names.dedup();
                 names
@@ -869,54 +903,24 @@ async fn handle_expire(options: ExpireCliOptions, output: &OutputConfig) -> CliR
                 }
             }
 
-            let now_ts = chrono::Utc::now().timestamp();
-            let cutoff_ts = match &options.expire {
-                Some(raw) => match parse_cli_expire_cutoff(raw)? {
-                    ExpireCutoff::All => i64::MAX,
-                    ExpireCutoff::Never => i64::MIN,
-                    ExpireCutoff::Before(ts) => ts,
-                },
-                None => now_ts - 90 * 86_400,
+            let (default_expire, default_unreachable) = expire_defaults_redb().await?;
+            let expire = match &options.expire {
+                Some(raw) => parse_cli_expire_cutoff(raw)?,
+                None => default_expire,
             };
-            let mut results = Vec::new();
-            for ref_name in refs {
-                let wt = if ref_name == HEAD {
-                    crate::utils::util::current_worktree_id()
-                } else {
-                    None
-                };
-                let existing = store
-                    .list_reflog(&ref_name, wt.as_deref(), None)
-                    .await
-                    .map_err(|e| {
-                        CliError::fatal(e.to_string())
-                            .with_stable_code(StableErrorCode::IoReadFailed)
-                    })?;
-                let scanned = existing.len();
-                let expired_ids: Vec<i64> = existing
-                    .iter()
-                    .filter(|e| e.timestamp < cutoff_ts)
-                    .map(|e| e.id)
-                    .collect();
-                let pruned = if options.dry_run {
-                    expired_ids.len()
-                } else {
-                    store
-                        .delete_reflog_entries(&ref_name, wt.as_deref(), &expired_ids)
-                        .await
-                        .map_err(|e| {
-                            CliError::fatal(e.to_string())
-                                .with_stable_code(StableErrorCode::IoWriteFailed)
-                        })?
-                };
-                results.push(ExpireResult {
-                    ref_name,
-                    scanned,
-                    pruned,
-                    rewritten: 0,
-                    pruned_entries: Vec::new(),
-                });
-            }
+            let expire_unreachable = match &options.expire_unreachable {
+                Some(raw) => parse_cli_expire_cutoff(raw)?,
+                None => default_unreachable,
+            };
+            let results = expire_redb_reflogs(
+                &*store,
+                refs,
+                expire,
+                expire_unreachable,
+                options.stale_fix,
+                options.dry_run,
+            )
+            .await?;
             render_expire(&results, options.verbose, output)
         }
         crate::storage::StorageBackendKind::Sqlite => {
@@ -989,6 +993,7 @@ async fn handle_expire(options: ExpireCliOptions, output: &OutputConfig) -> CliR
                     &expire_options,
                     load_commit_parents,
                     oid_is_commit,
+                    resolve_reflog_commit_oid,
                 )
                 .await
                 .map_err(map_reflog_error)?;
@@ -998,6 +1003,111 @@ async fn handle_expire(options: ExpireCliOptions, output: &OutputConfig) -> CliR
             render_expire(&results, options.verbose, output)
         }
     }
+}
+
+async fn expire_defaults_redb() -> CliResult<(ExpireCutoff, ExpireCutoff)> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let expire = match config::ConfigKv::get("gc.reflogExpire")
+        .await
+        .map_err(|e| map_reflog_error(ReflogError::Config(e.to_string())))?
+        .map(|entry| entry.value)
+    {
+        None => ExpireCutoff::Before(now_ts - 90 * 86_400),
+        Some(raw) => parse_expire_cutoff(&raw).ok_or_else(|| {
+            map_reflog_error(ReflogError::Config(format!(
+                "gc.reflogExpire='{raw}' is not a valid expire value"
+            )))
+        })?,
+    };
+    let unreachable = match config::ConfigKv::get("gc.reflogExpireUnreachable")
+        .await
+        .map_err(|e| map_reflog_error(ReflogError::Config(e.to_string())))?
+        .map(|entry| entry.value)
+    {
+        None => ExpireCutoff::Before(now_ts - 30 * 86_400),
+        Some(raw) => parse_expire_cutoff(&raw).ok_or_else(|| {
+            map_reflog_error(ReflogError::Config(format!(
+                "gc.reflogExpireUnreachable='{raw}' is not a valid expire value"
+            )))
+        })?,
+    };
+    Ok((expire, unreachable))
+}
+
+async fn expire_redb_reflogs(
+    store: &dyn crate::storage::GitStore,
+    refs: Vec<String>,
+    expire: ExpireCutoff,
+    expire_unreachable: ExpireCutoff,
+    stale_fix: bool,
+    dry_run: bool,
+) -> CliResult<Vec<ExpireResult>> {
+    let mut results = Vec::new();
+    for ref_name in refs {
+        let wt = if ref_name == HEAD {
+            crate::utils::util::current_worktree_id()
+        } else {
+            None
+        };
+        let existing = store
+            .list_reflog(&ref_name, wt.as_deref(), None)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let scanned = existing.len();
+        let reachable = if existing.is_empty() || matches!(expire_unreachable, ExpireCutoff::Never)
+        {
+            HashSet::new()
+        } else {
+            let tip = resolve_reflog_commit_oid(&existing[0].new_oid)
+                .unwrap_or_else(|| existing[0].new_oid.clone());
+            collect_reachable(&[tip], load_commit_parents)
+        };
+        let mut doomed_ids = Vec::new();
+        let mut pruned_entries = Vec::new();
+        for (index, entry) in existing.iter().enumerate() {
+            let reason = if stale_fix && !oid_is_commit(&entry.new_oid) {
+                Some(PruneReason::Stale)
+            } else if is_expired(expire, entry.timestamp) {
+                Some(PruneReason::Expired)
+            } else if is_expired(expire_unreachable, entry.timestamp)
+                && !resolve_reflog_commit_oid(&entry.new_oid)
+                    .is_some_and(|commit_oid| reachable.contains(&commit_oid))
+            {
+                Some(PruneReason::Unreachable)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                doomed_ids.push(entry.id);
+                pruned_entries.push(PrunedEntry {
+                    index,
+                    old_oid: entry.old_oid.clone(),
+                    new_oid: entry.new_oid.clone(),
+                    reason,
+                });
+            }
+        }
+        let pruned = if dry_run || doomed_ids.is_empty() {
+            doomed_ids.len()
+        } else {
+            store
+                .delete_reflog_entries(&ref_name, wt.as_deref(), &doomed_ids)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+                })?
+        };
+        results.push(ExpireResult {
+            ref_name,
+            scanned,
+            pruned,
+            rewritten: 0,
+            pruned_entries,
+        });
+    }
+    Ok(results)
 }
 
 /// Expire every ref's reflog using the default `gc.reflogExpire` /
@@ -1016,54 +1126,22 @@ pub(crate) async fn expire_all_reflogs() -> CliResult<Vec<ExpireResult>> {
                 .map_err(|e| {
                     CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
                 })?;
-            let cutoff_ts = chrono::Utc::now().timestamp() - 90 * 86_400;
-            let all = store.list_refs(None).await.map_err(|e| {
+            let (default_expire, default_unreachable) = expire_defaults_redb().await?;
+            let all_logs = store.list_all_reflogs().await.map_err(|e| {
                 CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             })?;
-            let mut names = vec![HEAD.to_string()];
-            for rec in all {
-                if let crate::storage::git_store::RefKey::LocalBranch { name } = rec.key {
-                    names.push(format!("refs/heads/{name}"));
-                }
-            }
+            let mut names: Vec<String> = all_logs.into_iter().map(|e| e.ref_name).collect();
             names.sort();
             names.dedup();
-            let mut results = Vec::new();
-            for ref_name in names {
-                let wt = if ref_name == HEAD {
-                    crate::utils::util::current_worktree_id()
-                } else {
-                    None
-                };
-                let existing = store
-                    .list_reflog(&ref_name, wt.as_deref(), None)
-                    .await
-                    .map_err(|e| {
-                        CliError::fatal(e.to_string())
-                            .with_stable_code(StableErrorCode::IoReadFailed)
-                    })?;
-                let scanned = existing.len();
-                let expired_ids: Vec<i64> = existing
-                    .iter()
-                    .filter(|e| e.timestamp < cutoff_ts)
-                    .map(|e| e.id)
-                    .collect();
-                let pruned = store
-                    .delete_reflog_entries(&ref_name, wt.as_deref(), &expired_ids)
-                    .await
-                    .map_err(|e| {
-                        CliError::fatal(e.to_string())
-                            .with_stable_code(StableErrorCode::IoWriteFailed)
-                    })?;
-                results.push(ExpireResult {
-                    ref_name,
-                    scanned,
-                    pruned,
-                    rewritten: 0,
-                    pruned_entries: Vec::new(),
-                });
-            }
-            Ok(results)
+            expire_redb_reflogs(
+                &*store,
+                names,
+                default_expire,
+                default_unreachable,
+                false,
+                false,
+            )
+            .await
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
@@ -1098,6 +1176,7 @@ pub(crate) async fn expire_all_reflogs() -> CliResult<Vec<ExpireResult>> {
                     &expire_options,
                     load_commit_parents,
                     oid_is_commit,
+                    resolve_reflog_commit_oid,
                 )
                 .await
                 .map_err(map_reflog_error)?;
@@ -1499,138 +1578,100 @@ struct ReflogFormatter<'a> {
     no_abbrev: bool,
 }
 
-impl Display for ReflogFormatter<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let all = self.logs
-            .iter()
-            .map(|(idx, log)| {
-                let short_selector = format_reflog_selector(
-                    &log.ref_name,
-                    *idx,
-                    log.timestamp,
-                    self.date.as_deref(),
-                    false,
-                );
-                let full_selector = format_reflog_selector(
-                    &log.ref_name,
-                    *idx,
-                    log.timestamp,
-                    self.date.as_deref(),
-                    true,
-                );
-                let new_oid = if self.no_abbrev {
-                    log.new_oid.as_str()
-                } else {
-                    // Abbreviate to 7 hex chars; `get` avoids a panic if the
-                    // stored id is somehow shorter than 7 bytes.
-                    log.new_oid.get(..7).unwrap_or(log.new_oid.as_str())
-                };
+impl ReflogFormatter<'_> {
+    fn render(&self) -> CliResult<String> {
+        let mut rendered = Vec::with_capacity(self.logs.len());
+        for (idx, log) in self.logs {
+            let short_selector = format_reflog_selector(
+                &log.ref_name,
+                *idx,
+                log.timestamp,
+                self.date.as_deref(),
+                false,
+            );
+            let full_selector = format_reflog_selector(
+                &log.ref_name,
+                *idx,
+                log.timestamp,
+                self.date.as_deref(),
+                true,
+            );
+            let new_oid = if self.no_abbrev {
+                log.new_oid.as_str()
+            } else {
+                // Abbreviate to 7 hex chars; `get` avoids a panic if the
+                // stored id is somehow shorter than 7 bytes.
+                log.new_oid.get(..7).unwrap_or(log.new_oid.as_str())
+            };
 
-                let commit = find_commit(&log.new_oid);
-                let full_msg = format!("{}: {}", log.action, log.message.trim_end());
+            let commit = reflog_entry_commit(&log.new_oid)?;
+            let full_msg = format!("{}: {}", log.action, log.message.trim_end());
 
-                let author = format!("{} <{}>", commit.author.name, commit.author.email);
-                let committer = format!("{} <{}>", log.committer_name, log.committer_email);
-                let commit_msg = &commit.message.trim();
-                let datetime = match &self.date {
-                    Some(mode) => crate::internal::log::formatter::format_timestamp_with(
-                        log.timestamp,
-                        mode,
-                    ),
-                    None => format_datetime(log.timestamp),
-                };
-
-                let mut output = match self.kind {
-                    FormatterKind::Oneline => format!(
-                        "{} {short_selector}: {full_msg}",
-                        new_oid.to_string().bright_magenta(),
-                    ),
-                    FormatterKind::Short => format!(
-                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\n\n  {commit_msg}\n",
-                        format!("commit {new_oid}").bright_magenta(),
-                    ),
-                    FormatterKind::Medium => format!(
-                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nDate:   {datetime}\n\n  {commit_msg}\n",
-                        format!("commit {new_oid}").bright_magenta(),
-                    ),
-                    FormatterKind::Full => format!(
-                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nCommit: {committer}\n\n  {commit_msg}\n",
-                        format!("commit {new_oid}").bright_magenta(),
-                    ),
-                    FormatterKind::Custom(template) => expand_custom_reflog_format(
-                        template,
-                        &short_selector,
-                        &full_selector,
-                        &full_msg,
-                        log,
-                        &commit,
-                        new_oid,
-                    ),
-                };
-
-                // Append diff output if requested
-                if self.patch
-                    && let Ok(patch_output) = generate_diff_sync(&commit)
-                    && !patch_output.is_empty()
-                {
-                    if !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    output.push_str(&patch_output);
+            let author = format!("{} <{}>", commit.author.name, commit.author.email);
+            let committer = format!("{} <{}>", log.committer_name, log.committer_email);
+            let commit_msg = &commit.message.trim();
+            let datetime = match &self.date {
+                Some(mode) => {
+                    crate::internal::log::formatter::format_timestamp_with(log.timestamp, mode)
                 }
+                None => format_datetime_checked(log.timestamp)?,
+            };
 
-                // Append stat output if requested
-                if self.stat
-                    && let Ok(stat_output) = generate_stat_sync(&commit)
-                    && !stat_output.is_empty()
-                {
-                    if !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    output.push_str(&stat_output);
+            let mut output = match self.kind {
+                FormatterKind::Oneline => format!(
+                    "{} {short_selector}: {full_msg}",
+                    new_oid.to_string().bright_magenta(),
+                ),
+                FormatterKind::Short => format!(
+                    "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\n\n  {commit_msg}\n",
+                    format!("commit {new_oid}").bright_magenta(),
+                ),
+                FormatterKind::Medium => format!(
+                    "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nDate:   {datetime}\n\n  {commit_msg}\n",
+                    format!("commit {new_oid}").bright_magenta(),
+                ),
+                FormatterKind::Full => format!(
+                    "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nCommit: {committer}\n\n  {commit_msg}\n",
+                    format!("commit {new_oid}").bright_magenta(),
+                ),
+                FormatterKind::Custom(template) => expand_custom_reflog_format(
+                    template,
+                    &short_selector,
+                    &full_selector,
+                    &full_msg,
+                    log,
+                    &commit,
+                    new_oid,
+                ),
+            };
+
+            // Append diff output if requested
+            if self.patch
+                && let Ok(patch_output) = generate_diff_sync(&commit)
+                && !patch_output.is_empty()
+            {
+                if !output.ends_with('\n') {
+                    output.push('\n');
                 }
+                output.push_str(&patch_output);
+            }
 
-                output
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        write!(f, "{}", all.trim_end_matches('\n'))
+            // Append stat output if requested
+            if self.stat
+                && let Ok(stat_output) = generate_stat_sync(&commit)
+                && !stat_output.is_empty()
+            {
+                if !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str(&stat_output);
+            }
+
+            rendered.push(output);
+        }
+        let all = rendered.join("\n");
+        Ok(all.trim_end_matches('\n').to_string())
     }
-}
-
-// INVARIANT: `commit_hash` comes from the reflog which only stores valid hashes
-// pointing to existing objects. If the object store is corrupt, panicking during
-// formatting is acceptable. The Result-returning sibling `find_commit_checked`
-// surfaces both failure modes as `RepoCorrupt` for callers that handle them.
-fn find_commit(commit_hash: &str) -> Commit {
-    let hash = crate::internal::object_format::parse_repo_oid(commit_hash)
-        .expect("reflog commit hash is malformed (reflog object store may be corrupt)");
-    load_object::<Commit>(&hash)
-        .expect("reflog commit object is missing (reflog object store may be corrupt)")
-}
-
-fn find_commit_checked(commit_hash: &str) -> CliResult<Commit> {
-    let hash = crate::internal::object_format::parse_repo_oid(commit_hash).map_err(|e| {
-        CliError::fatal(format!("invalid reflog object id '{commit_hash}': {e}"))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-    })?;
-    load_object::<Commit>(&hash).map_err(|e| {
-        CliError::fatal(format!("failed to load reflog commit '{commit_hash}': {e}"))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-    })
-}
-
-// INVARIANT: reflog timestamps are always valid Unix timestamps written by our
-// own code. `from_timestamp` only returns `None` for out-of-range values that
-// cannot occur in practice. The Result-returning sibling `format_datetime_checked`
-// surfaces an out-of-range timestamp as `RepoCorrupt`.
-fn format_datetime(timestamp: i64) -> String {
-    let naive = chrono::DateTime::from_timestamp(timestamp, 0)
-        .expect("reflog timestamp out of chrono::DateTime range (reflog may be corrupt)");
-    let local = naive.with_timezone(&chrono::Local);
-
-    let git_format = "%a %b %d %H:%M:%S %Y %z";
-    local.format(git_format).to_string()
 }
 
 fn format_datetime_checked(timestamp: i64) -> CliResult<String> {
@@ -1974,5 +2015,83 @@ mod tests {
             });
             assert_eq!(reflog_is_read_only_query(&args), *expected, "{argv:?}");
         }
+    }
+
+    /// TG-15 (ADR-TG-10): `reflog_entry_commit` resolves commit OIDs directly,
+    /// peels annotated tag OIDs to their underlying commit, and returns
+    /// `LBR-REPO-002` (`RepoCorrupt`) without panicking for a tag whose target
+    /// object is missing.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn reflog_entry_commit_handles_tags() {
+        use git_internal::internal::object::{
+            ObjectTrait,
+            signature::{Signature, SignatureType},
+            tag::Tag as GitTag,
+            types::ObjectType,
+        };
+
+        let repo = tempfile::tempdir().expect("temp repo");
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+
+        crate::command::commit::execute(crate::command::commit::CommitArgs {
+            message: Some("base commit".to_string()),
+            allow_empty: true,
+            disable_pre: true,
+            no_verify: true,
+            ..Default::default()
+        })
+        .await;
+        let head = crate::internal::head::Head::current_commit()
+            .await
+            .expect("HEAD commit");
+        let head_str = head.to_string();
+
+        // 1. Commit OID returns that commit.
+        let direct = reflog_entry_commit(&head_str).expect("direct commit OID should resolve");
+        assert_eq!(direct.id, head);
+
+        // 2. Annotated tag OID resolves to its peeled commit.
+        let created = crate::internal::tag::create(
+            "ann-reflog-unit",
+            Some("tag body".to_string()),
+            false,
+            false,
+        )
+        .await
+        .expect("create annotated tag");
+        let peeled = reflog_entry_commit(&created.target.to_string())
+            .expect("annotated tag OID should peel to commit");
+        assert_eq!(peeled.id, head);
+
+        // 3. Tag OID pointing to a missing object returns RepoCorrupt (LBR-REPO-002) without panicking.
+        let missing_target =
+            ObjectHash::from_bytes_for_kind(git_internal::hash::get_hash_kind(), &[0xab; 20])
+                .or_else(|_| {
+                    ObjectHash::from_bytes_for_kind(
+                        git_internal::hash::get_hash_kind(),
+                        &[0xab; 32],
+                    )
+                })
+                .expect("synthetic missing OID");
+        let broken_tag = GitTag::new(
+            missing_target,
+            ObjectType::Commit,
+            "broken-tag".to_string(),
+            Signature::new(SignatureType::Tagger, "T".to_string(), "t@e".to_string()),
+            "broken".to_string(),
+        );
+        let storage =
+            crate::utils::client_storage::ClientStorage::try_init(crate::utils::path::objects())
+                .expect("open storage");
+        let data = broken_tag.to_data().expect("serialize broken tag");
+        storage
+            .put(&broken_tag.id, &data, broken_tag.get_type())
+            .expect("store broken tag");
+
+        let err = reflog_entry_commit(&broken_tag.id.to_string())
+            .expect_err("broken tag target must return error");
+        assert_eq!(err.stable_code(), StableErrorCode::RepoCorrupt);
     }
 }

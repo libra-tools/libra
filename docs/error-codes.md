@@ -196,9 +196,11 @@ structured report is always present.
 > **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
 > `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type
 > CLI usage errors). Currently covered: `invalid object type "<type>"` in `<type> <object>` mode
-> (`CF-01`), and the six `--batch-command` input errors (`empty command in input`, `whitespace
+> (`CF-01`), the six `--batch-command` input errors (`empty command in input`, `whitespace
 > before command: '<line>'`, `unknown command: '<line>'`, `info requires arguments` / `contents
-> requires arguments`, `flush takes no arguments`, and `flush is only for --buffer mode`, `CF-05`).
+> requires arguments`, `flush takes no arguments`, and `flush is only for --buffer mode`, `CF-05`),
+> and invalid/unterminated batch format strings (`bad cat-file format: %(foo)` and
+> `bad cat-file format: element '(objectname' does not end in ')'`, `CF-08`).
 >
 > **update-index exit-code exception** — `update-index` fatal errors and legacy `--cacheinfo`
 > content/validation errors using `LBR-CLI-002` / `LBR-CLI-003` exit **128** (e.g.,

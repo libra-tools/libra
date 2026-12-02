@@ -56,6 +56,10 @@ restore --merge rebuilds conflict stages from the per-index resolve-undo journal
 
 restore --merge does not revive stages after a later index publication
 
+restore --merge checks every matched path before it writes the index or the worktree
+
+If a matched path is a non-empty worktree directory or its resolve-undo record contains a gitlink, `restore --merge` fails before modifying the index or any matched worktree file. Once all records in the resolve-undo journal are consumed and the updated index is published, Libra removes the empty journal file; if unlinking the journal fails, the command warns on stderr (`resolve-undo journal was not removed`) and exits 0 without rolling back the completed restore.
+
 LFS-managed files are automatically downloaded from the LFS server when restoring from a commit that references LFS pointers.
 
 Tracked symlinks are restored as symlinks on Unix for source tree, index, and

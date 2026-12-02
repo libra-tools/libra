@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [-s | -u <key-id>]
+libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [--create-reflog | --no-create-reflog] [-s | -u <key-id>]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -17,7 +17,7 @@ libra tag -d [<name>...]
 
 不带参数（或带 `-l`）时，命令列出所有标签。给出名称时，它会在 HEAD 处创建新标签；同时给出 `<commit>` 时则在该对象上创建（`libra tag v1.0 HEAD~1`）。`<commit>` 接受任意 commit-ish——分支、提交 id、`HEAD~2` 之类的表达式或另一个标签——并与 Git 一样**不 peel** 地记录：给出附注标签名时，新标签指向该标签对象——附注或签名标签由此成为嵌套标签（标签的标签），轻量标签则只是该标签对象的另一个名字。若要标记附注标签所指的提交，用 `<tag>^{}`（`libra tag v1.0-commit 'v1.0^{}'`）。解析到 tree 或 blob 的目标会被拒绝（Libra 目前无法传输 tree / blob 的标签）。给出 `<commit>` 时不读取 HEAD，因此在未诞生的分支上也能打标签。目标在读取 `-F` 文件、打开编辑器以及写入任何标签引用或标签对象之前解析，无效目标不会留下新的标签引用或标签对象。添加 `-a`/`--annotate`、`-m <message>` 或 `-F <file>`（从文件或 `-` 表示 stdin 读取消息）会创建附注标签，而不是轻量标签；单独使用 `-a` 会打开编辑器，`-e`/`--edit` 在编辑器中撰写消息（有 `-m`/`-F` 时预填）。与 `-d`/`-l`/`-v` 组合时，`-a` 为用法错误。`-f` 标志允许覆盖同名已有标签。
 
-标签引用与分支引用一起存储在 SQLite 数据库中，提供相同的事务保证。
+标签引用与分支引用一起存储在 SQLite 数据库中，提供相同的事务保证。当启用标签 reflog（`--create-reflog`、`core.logAllRefUpdates=always`，或更新已有 reflog 的标签）时，`refs/tags/<name>` 的 reflog 行与标签引用在同一数据库事务内原子写入（不存在平面文件 `.git/logs/refs/tags/<name>`；可用 `libra reflog show refs/tags/<name>` 查看）。与 Git 的有意差异：使用 `libra reflog expire --expire=all refs/tags/<name>` 清空标签 reflog 后，SQLite 中不保留空的日志文件标记行，因此后续不带 `--create-reflog` 且未配置 `core.logAllRefUpdates=always` 的 `libra tag -f` 不会自动再写入 reflog。若需降级到不支持在 `reflog show` 中读取附注标签 OID 的旧版 Libra，请先执行 `libra reflog expire --expire=all refs/tags/<name>`（注意：这会删除标签 reflog 历史）。
 
 列表形态（`-l`、`-n`、`--contains`、`--no-contains`、`--points-at`、`--merged`、`--no-merged`，或无位置参数）以及 `--verify` / `-v` 不会写入 Operation v2 记录。`--sort`、`--column` 与 `--no-column` 不再隐含列表模式——`libra tag --sort=<k> <name>` 与 `libra tag --column <name>` 现在会创建 tag（与 Git 一致），按模式列表请加 `-l`（`libra tag -l --sort=<k> <pattern>`）。创建或删除标签仍各记录一笔（`libra op log --command tag`）。
 
@@ -37,7 +37,9 @@ libra tag -d [<name>...]
 | `-f` | `--force` | | 覆盖已有标签。未指定 `-f` 时，已存在检查先于读取 `-F` 消息文件与启动编辑器执行（已有标签立即报错而不启动编辑器）。使用 `-f` 走编辑器且未给 `-m`/`-F` 时，若被覆盖的是附注标签，会先用其经 `tag_message_without_signature` 剥离签名块后的正文预填编辑器模板，不改动即沿用原正文；被覆盖的是轻量标签时模板为空。覆盖导致 ref 值改变时，人类可读输出改为 `Updated tag '<name>' (was <旧值 7 位缩写>)`（ref 值不变时保留既有 `Created … tag …` 行；`--json` 结构不变）。 |
 | `-n` | `--n-lines` | `[<num>]` | 列出时显示的附注行数（`-n[<num>]` / `--n-lines[=<num>]`：值须紧贴，单独 `-n` 默认 1，`-n0` 只显示名称）。迁移提示：`-n 2` 现在把 `2` 当作 pattern，请写 `-n2` |
 | `-i` | `--ignore-case` | | 列表模式下对通配符模式匹配与排序按 ASCII 大小写不敏感处理（仅在列表模式生效，创建模式下忽略） |
-| | `--column` | `[options]` | 以多列布局列出标签。逗号/空格分隔的选项：启用 `always`/`auto`/`never`（缺省 = `always`）、填充顺序 `column`（自上而下，默认）/ `row`（自左而右）/ `plain`（单列）、列宽 `dense`（每列自适应）/ `nodense`（等宽，默认）。与 `git tag --column` 字节一致。不能与 `-n` 同用。 |
+| | `--create-reflog` | | 创建或覆盖标签时在 `refs/tags/<name>` 写入 reflog 记录（配置 `core.logAllRefUpdates=always` 或该标签已有 reflog 时也会自动记录）。`-f` 覆盖为相同目标 OID 时既不写 ref 也不写 reflog；删除标签会原子清理对应 reflog 行。 |
+| | `--no-create-reflog` | | 撤销命令行上先前的 `--create-reflog`（最后出现者生效）；不覆盖 `core.logAllRefUpdates=always` 或标签既有 reflog。 |
+| | `--column` | `[options]` | 以多列布局列出标签。逗号/空格分隔的选项：启用 `always`/`auto`/`never`（缺省 = `always`）、填充顺序 `column`（自上而下，默认）/ `row`（自左而右）/ `plain`（单列）、列宽 `dense`（每列自适应）/ `nodense`（等宽，默认）。列表模式下会依次读取 `column.ui` 与 `column.tag` 配置默认（在 `-n` 与 `--json` 下同样校验合法性），再与命令行 `--column`/`--no-column` 合并（`row`/`column`/`plain` 等布局词隐含 `always`，单独的 `dense`/`nodense` 保留既有启用状态）。与 `git tag --column` 字节一致。命令行 `--column` 不能与 `-n` 同用；在 `-n` 下配置的 `column.ui`/`column.tag` 经校验后被忽略，保持 `-n` 列表格式。 |
 | | `--no-column` | | 不以多列布局列出标签（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。标签默认每行一个，故单独使用时为 no-op。 |
 | | `--points-at` | `[<object>]` | 只列出指向给定对象的标签（省略值时默认为 `HEAD`）；隐含列表模式。可重复给出（取并集）。参数本身不 peel——给出附注标签名时只匹配该标签对象及指向它的嵌套标签（要匹配其提交请写 `<tag>^{}`），并接受树或 blob 对象。只要标签的 ref 值或沿其标签链上的任一对象命中集合，即列出该标签。 |
 | | `--contains` | `<commit>` | 只列出 tip 以 `<commit>` 为祖先的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
@@ -257,6 +259,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 创建时标签名非法（`fatal: '<name>' is not a valid tag name.`） | `LBR-CLI-002` | --（退出码 129；Git 为 128；在解析 `<commit>`、读取 `-F`、打开编辑器或写入任何对象前拒绝） |
 | 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag"（在任何写入前校验） |
 | 列表模式下无效的 `tag.sort` 配置值（`error: bad config value '<v>' for 'tag.sort'`） | `LBR-CLI-002` | "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag)"（可被 `--no-sort` 清除） |
+| 创建模式下无效的 `core.logAllRefUpdates` 配置值（`fatal: bad boolean config value '<v>' for 'core.logallrefupdates'`） | `LBR-CLI-002` | --（退出码 129；接受 Git 布尔值与 `always`，在目标解析、编辑器启动与任何写入前校验） |
+| 列表模式下无效的 `column.ui` 或 `column.tag` 配置值（`fatal: invalid column.<key> mode '<v>'`） | `LBR-CLI-002` | --（退出码 129；在 `-n` 与 `--json` 列表模式下同样校验；创建/删除/验证模式下忽略） |
 | 编辑消息为空（`-e` 缓冲全为注释/空白） | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |
 | `-e` 无可用编辑器（无 GIT_EDITOR/core.editor/VISUAL/EDITOR 且无 TTY） | `LBR-REPO-003` | "set GIT_EDITOR, core.editor, VISUAL, or EDITOR" |
 | 无法解析 HEAD | `LBR-IO-001` 或 `LBR-REPO-002` | -- |

@@ -9056,3 +9056,449 @@ fn redb_copy_and_rollback_preserve_concurrent_type_only_metadata_edits() {
         "rollback CAS must still restore untouched destination metadata keys"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BR-13 (plan-20261117-branch.md / #692): `branch -c -f` / `--copy --force`
+// ---------------------------------------------------------------------------
+
+fn br13_copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create target dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            br13_copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), dst_path).expect("copy file");
+        }
+    }
+}
+
+fn br13_setup_fixture() -> tempfile::TempDir {
+    let repo = tempdir().expect("create BR-13 fixture");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "existing"], root),
+        "create existing at c1",
+    );
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "topic"], root),
+        "create topic at c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.remote", "origin"], root),
+        "set branch.topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.merge", "refs/heads/topic"], root),
+        "set branch.topic.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+        ),
+        "set topic metadata",
+    );
+    repo
+}
+
+#[cfg(not(feature = "storage-redb"))]
+fn br13_assert_sqlite_snap_equiv(lhs_root: &Path, rhs_root: &Path, label: &str) {
+    let lhs = br09_read_snap(lhs_root);
+    let rhs = br09_read_snap(rhs_root);
+    assert_eq!(lhs.reference, rhs.reference, "{label}: reference table");
+    assert_eq!(lhs.config_kv, rhs.config_kv, "{label}: config_kv table");
+    assert_eq!(lhs.config, rhs.config, "{label}: config table");
+    let strip_reflog_ts = |rows: &[(
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+    )]| {
+        rows.iter()
+            .map(|r| {
+                (
+                    r.0.clone(),
+                    r.1.clone(),
+                    r.2.clone(),
+                    r.3.clone(),
+                    r.4.clone(),
+                    r.6.clone(),
+                    r.7.clone(),
+                    r.8.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strip_reflog_ts(&lhs.reflog),
+        strip_reflog_ts(&rhs.reflog),
+        "{label}: reflog table"
+    );
+    assert_eq!(
+        lhs.metadata_kv, rhs.metadata_kv,
+        "{label}: metadata_kv table"
+    );
+}
+
+fn br13_assert_cli_state_equiv(lhs_root: &Path, rhs_root: &Path, label: &str) {
+    let refs_l = run_libra_command(&["show-ref"], lhs_root);
+    let refs_r = run_libra_command(&["show-ref"], rhs_root);
+    assert_cli_success(&refs_l, "show-ref lhs");
+    assert_cli_success(&refs_r, "show-ref rhs");
+    assert_eq!(refs_l.stdout, refs_r.stdout, "{label}: show-ref");
+
+    let cfg_l = run_libra_command(&["config", "--list"], lhs_root);
+    let cfg_r = run_libra_command(&["config", "--list"], rhs_root);
+    assert_cli_success(&cfg_l, "config --list lhs");
+    assert_cli_success(&cfg_r, "config --list rhs");
+    assert_eq!(cfg_l.stdout, cfg_r.stdout, "{label}: config --list");
+
+    let meta_l = run_libra_command(
+        &["--json", "metadata", "list", "--branch", "existing"],
+        lhs_root,
+    );
+    let meta_r = run_libra_command(
+        &["--json", "metadata", "list", "--branch", "existing"],
+        rhs_root,
+    );
+    assert_cli_success(&meta_l, "metadata list lhs");
+    assert_cli_success(&meta_r, "metadata list rhs");
+    let ml: serde_json::Value = serde_json::from_slice(&meta_l.stdout).expect("meta lhs json");
+    let mr: serde_json::Value = serde_json::from_slice(&meta_r.stdout).expect("meta rhs json");
+    let extract_meta = |v: &serde_json::Value| -> Vec<(String, String, String)> {
+        v["data"]["entries"]
+            .as_array()
+            .expect("meta entries")
+            .iter()
+            .map(|e| {
+                (
+                    e["key"].as_str().unwrap_or("").to_string(),
+                    e["value"].as_str().unwrap_or("").to_string(),
+                    e["value_type"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(extract_meta(&ml), extract_meta(&mr), "{label}: metadata");
+
+    let rl_l = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/existing"],
+        lhs_root,
+    );
+    let rl_r = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/existing"],
+        rhs_root,
+    );
+    assert_cli_success(&rl_l, "reflog lhs");
+    assert_cli_success(&rl_r, "reflog rhs");
+    let rjl: serde_json::Value = serde_json::from_slice(&rl_l.stdout).expect("reflog lhs json");
+    let rjr: serde_json::Value = serde_json::from_slice(&rl_r.stdout).expect("reflog rhs json");
+    let extract_rl = |v: &serde_json::Value| -> Vec<(String, String, String)> {
+        v["data"]["entries"]
+            .as_array()
+            .expect("reflog entries")
+            .iter()
+            .map(|e| {
+                (
+                    e["old_oid"].as_str().unwrap_or("").to_string(),
+                    e["new_oid"].as_str().unwrap_or("").to_string(),
+                    e["summary"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(extract_rl(&rjl), extract_rl(&rjr), "{label}: reflog");
+}
+
+#[test]
+fn copy_with_force_flag() {
+    // AC1: `branch -c -f topic existing` == `branch -C topic existing` on byte-identical repo clone.
+    {
+        let tested = br13_setup_fixture();
+        let control = tempdir().expect("create AC1 control");
+        br13_copy_dir_recursive(tested.path(), control.path());
+
+        let out_tested =
+            run_libra_command(&["branch", "-c", "-f", "topic", "existing"], tested.path());
+        assert_cli_success(&out_tested, "AC1 branch -c -f topic existing");
+        let out_control = run_libra_command(&["branch", "-C", "topic", "existing"], control.path());
+        assert_cli_success(&out_control, "AC1 branch -C topic existing");
+
+        br13_assert_cli_state_equiv(tested.path(), control.path(), "AC1 -c -f vs -C");
+        #[cfg(not(feature = "storage-redb"))]
+        br13_assert_sqlite_snap_equiv(tested.path(), control.path(), "AC1 -c -f vs -C");
+    }
+
+    // AC2: `branch --copy --force topic existing` == `branch -C topic existing`.
+    {
+        let tested = br13_setup_fixture();
+        let control = tempdir().expect("create AC2 control");
+        br13_copy_dir_recursive(tested.path(), control.path());
+
+        let out_tested = run_libra_command(
+            &["branch", "--copy", "--force", "topic", "existing"],
+            tested.path(),
+        );
+        assert_cli_success(&out_tested, "AC2 branch --copy --force topic existing");
+        let out_control = run_libra_command(&["branch", "-C", "topic", "existing"], control.path());
+        assert_cli_success(&out_control, "AC2 branch -C topic existing");
+
+        br13_assert_cli_state_equiv(tested.path(), control.path(), "AC2 --copy --force vs -C");
+        #[cfg(not(feature = "storage-redb"))]
+        br13_assert_sqlite_snap_equiv(tested.path(), control.path(), "AC2 --copy --force vs -C");
+    }
+
+    // AC3 & AC4: `branch -f` == `branch`, and `branch --list -f` == `branch --list`.
+    {
+        let repo = br13_setup_fixture();
+        let bare = run_libra_command(&["branch"], repo.path());
+        assert_cli_success(&bare, "baseline branch");
+        let with_f = run_libra_command(&["branch", "-f"], repo.path());
+        assert_cli_success(&with_f, "AC3 branch -f");
+        assert_eq!(
+            with_f.stdout, bare.stdout,
+            "AC3 branch -f must match branch"
+        );
+
+        let list = run_libra_command(&["branch", "--list"], repo.path());
+        assert_cli_success(&list, "baseline branch --list");
+        let list_f = run_libra_command(&["branch", "--list", "-f"], repo.path());
+        assert_cli_success(&list_f, "AC4 branch --list -f");
+        assert_eq!(
+            list_f.stdout, list.stdout,
+            "AC4 branch --list -f must match branch --list"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BR-29 (plan-20261117-branch.md / #684 5/9): `branch` `@{push}` name interpretation
+// ---------------------------------------------------------------------------
+
+fn br29_setup_push_fp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+    let origin = tempdir().expect("origin");
+    let op = origin.path();
+    init_repo_via_cli(op);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], op),
+        "origin name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], op),
+        "origin email",
+    );
+    fs::write(op.join("a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "origin main", "--no-verify"], op),
+        "origin main commit",
+    );
+    for (br, content) in [
+        ("topic", "origin topic\n"),
+        ("feature", "origin feature\n"),
+        ("published", "origin published\n"),
+    ] {
+        assert_cli_success(&run_libra_command(&["switch", "-c", br], op), br);
+        fs::write(op.join("a.txt"), content).expect("write branch file");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", br, "--no-verify"], op),
+            br,
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], op), "switch main");
+    }
+
+    let other = tempdir().expect("other");
+    let otp = other.path();
+    init_repo_via_cli(otp);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], otp),
+        "other name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], otp),
+        "other email",
+    );
+    fs::write(otp.join("b.txt"), "other main\n").expect("write other");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], otp), "other add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other main", "--no-verify"], otp),
+        "other commit",
+    );
+
+    let local = tempdir().expect("local");
+    let lp = local.path();
+    init_repo_via_cli(lp);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], lp),
+        "local name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], lp),
+        "local email",
+    );
+    fs::write(lp.join("l.txt"), "local c1\n").expect("write local c1");
+    assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local c1", "--no-verify"], lp),
+        "local c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "scratch"], lp),
+        "branch scratch",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "up"], lp), "branch up");
+    assert_cli_success(&run_libra_command(&["branch", "topic"], lp), "branch topic");
+
+    fs::write(lp.join("l.txt"), "local c2\n").expect("write local c2");
+    assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local c2", "--no-verify"], lp),
+        "local c2",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "two"], lp), "branch two");
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
+        "add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "other", &otp.to_string_lossy()], lp),
+        "add other",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], lp), "fetch origin");
+    assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], lp),
+        "set push.default=upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], lp),
+        "branch.main.remote=origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], lp),
+        "branch.main.merge=refs/heads/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.remote", "origin"], lp),
+        "branch.topic.remote=origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.merge", "refs/heads/topic"], lp),
+        "branch.topic.merge=refs/heads/topic",
+    );
+
+    (local, origin, other)
+}
+
+#[test]
+fn branch_push_name_interpretation() {
+    // AC5: `branch -f scratch @{push}` sets `scratch` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        let expected = String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], lp).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "scratch", "@{push}"], lp),
+            "AC5 branch -f scratch @{push}",
+        );
+        let actual =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "scratch"], lp).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(actual, expected, "AC5 scratch must match origin/main");
+    }
+
+    // AC6: `branch --set-upstream-to=topic@{push}` sets `branch.main.merge=refs/heads/topic`.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "--set-upstream-to=topic@{push}"], lp),
+            "AC6 branch --set-upstream-to=topic@{push}",
+        );
+        let merge = run_libra_command(&["config", "get", "branch.main.merge"], lp);
+        assert_cli_success(&merge, "get branch.main.merge");
+        assert_eq!(
+            String::from_utf8_lossy(&merge.stdout).trim(),
+            "refs/heads/topic",
+            "AC6 branch.main.merge must be refs/heads/topic"
+        );
+    }
+
+    // AC7: local upstream `up` (`branch.main.remote=.`, `merge=refs/heads/up`):
+    // `branch -f @{push} two` updates `up` to `two`'s commit ID.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.remote", "."], lp),
+            "AC7 branch.main.remote=.",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], lp),
+            "AC7 branch.main.merge=refs/heads/up",
+        );
+        let two_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "two"], lp).stdout)
+            .trim()
+            .to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "@{push}", "two"], lp),
+            "AC7 branch -f @{push} two",
+        );
+        let up_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], lp).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(up_oid, two_oid, "AC7 up must point to two");
+    }
+
+    // AC8: remote tracking `@{push}` (`refs/remotes/origin/main`):
+    // `branch -f @{push} two` fails non-zero and leaves SNAP unchanged.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        let snap_before = br04_repo_snap(lp);
+        let out = run_libra_command(&["branch", "-f", "@{push}", "two"], lp);
+        assert!(
+            !out.status.success(),
+            "AC8 remote-tracking @{{push}} as local branch name must fail"
+        );
+        let snap_after = br04_repo_snap(lp);
+        assert_eq!(snap_after, snap_before, "AC8 SNAP must remain unchanged");
+    }
+}
