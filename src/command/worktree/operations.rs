@@ -2098,11 +2098,11 @@ pub(crate) async fn move_worktree_locked(
         let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
         match res {
             Ok(()) => {
-                let marker = dest_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER);
+                let marker = dest_path.join(util::ROOT_DIR).join(DETACHED_MARKER);
                 match fs::remove_file(&marker) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(WorktreeError::Io(format!(
+                    Err(err) => Err(io::Error::other(format!(
                         "worktree renamed to '{}', but failed to clear detached marker '{}': {err}",
                         dest_path.display(),
                         marker.display()
@@ -2128,7 +2128,7 @@ pub(crate) async fn move_worktree_locked(
         // only while the pinned source still has its original identity.
         if source_unchanged {
             #[cfg(windows)]
-            let _ = fs::remove_file(src_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER));
+            let _ = fs::remove_file(src_path.join(util::ROOT_DIR).join(DETACHED_MARKER));
             state.entries[index].path = old_path;
             write_state(&state)?;
             let _ = journal_resolve(&db, journal_id).await;
