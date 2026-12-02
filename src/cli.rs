@@ -1383,7 +1383,7 @@ enum Commands {
     )]
     FmtMergeMsg(command::fmt_merge_msg::FmtMergeMsgArgs),
     #[command(
-        about = "Check whether a patch applies (git apply --check)",
+        about = "Apply a patch to files and/or to the index (git apply)",
         after_help = command::apply::APPLY_EXAMPLES
     )]
     Apply(command::apply::ApplyArgs),

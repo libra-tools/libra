@@ -395,3 +395,37 @@ fn mailinfo_rejects_shift_jis_charset() {
     assert_failure(&out, "unsupported text charset 'Shift_JIS'");
     assert_eq!(out.status.code(), Some(129), "Shift_JIS exit code");
 }
+
+/// LG-25 (M-INTEROP I4): two-argument `mailinfo <msg> <patch>` matches Git's
+/// metadata and file outputs; single-argument invocation exits 129 (usage).
+#[test]
+fn two_argument_form_and_single_argument_usage() {
+    let temp = tempdir().expect("create tempdir");
+    let ok = run_mailinfo(temp.path(), &["mailinfo", "msg", "patch"], MAIL.as_bytes());
+    assert_success(&ok);
+    assert_eq!(
+        String::from_utf8(ok.stdout).expect("utf8 metadata"),
+        "Author: Alice Example\nEmail: alice@example.com\nSubject: fix greeting\nDate: Tue, 14 Jul 2026 10:00:00 +0800\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("msg")).expect("read msg"),
+        "Explain why.\n\nSecond paragraph.\n"
+    );
+    assert!(
+        fs::read_to_string(temp.path().join("patch"))
+            .expect("read patch")
+            .contains("diff --git a/file.txt b/file.txt")
+    );
+
+    let single = run_mailinfo(temp.path(), &["mailinfo", "patch-only"], MAIL.as_bytes());
+    assert_eq!(
+        single.status.code(),
+        Some(129),
+        "single-argument mailinfo must exit 129 (usage error), stderr:\n{}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    assert!(
+        !temp.path().join("patch-only").exists(),
+        "failed single-argument invocation must not create output file"
+    );
+}

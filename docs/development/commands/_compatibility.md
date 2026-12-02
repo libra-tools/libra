@@ -145,7 +145,7 @@ unsupported 子面。
 
 ### D4：`clone --recurse-submodules`
 
-- 状态：拒绝。该 flag 依赖 D1 submodule 能力。
+- 状态：拒绝。该 flag 依赖 D1 submodule 能力。CLI 显式解析 `--recurse-submodules[=<pathspec>]` / `--recursive` 并在任何写操作或远端连接前以 `LBR-UNSUPPORTED-001`（退出 128）拒绝，同时接受 `--no-recurse-submodules` / `--no-recursive`（与开启项按末次生效决议，`CLN-08`）。
 - 重启条件：D1 重启时同步重启。
 
 ### D5：Git LFS `.gitattributes` filter / hooks bridge

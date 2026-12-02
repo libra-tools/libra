@@ -1870,6 +1870,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
                 unshallow,
                 &results,
                 None,
+                None,
             )
             .await
             .map_err(CliError::from);
@@ -1997,6 +1998,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         effective_refmap.as_deref(),
         &negotiation_tip,
         unshallow,
+        None,
         None,
     )
     .await
@@ -2916,6 +2918,7 @@ pub async fn fetch_repository_safe(
         &[],
         false,
         None,
+        None,
     )
     .await
     .map(|result| {
@@ -3036,6 +3039,7 @@ pub(crate) async fn fetch_repository_with_result(
     negotiation_tip: &[String],
     unshallow: bool,
     filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
 ) -> Result<FetchRepositoryResult, FetchError> {
     fetch_repository_with_result_reusing(
         remote_config,
@@ -3055,8 +3059,153 @@ pub(crate) async fn fetch_repository_with_result(
         unshallow,
         &[],
         filter,
+        bundle_verification,
     )
     .await
+}
+
+/// Apply verified bundle heads and retained pack objects from CLN-05/06 to fetch
+/// negotiation (CLN-07 / ADR-CLN-07):
+/// - Append each verified bundle head OID to `have` (deduplicated).
+/// - Remove from `want` any OID already present in `bundle_verification.objects`
+///   via O(1) set lookup (never re-walking the object store).
+fn apply_bundle_verification_to_negotiation(
+    want: &mut Vec<String>,
+    have: &mut Vec<String>,
+    bundle_verification: &crate::command::bundle::bundle_uri::BundleVerification,
+    hash_kind: HashKind,
+) {
+    let mut have_seen: HashSet<String> = have.iter().cloned().collect();
+    for (_, head_oid) in &bundle_verification.heads {
+        if have_seen.insert(head_oid.clone()) {
+            have.push(head_oid.clone());
+        }
+    }
+    want.retain(|oid_hex| {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, oid_hex) else {
+            return true;
+        };
+        !bundle_verification.objects.contains(&oid)
+    });
+}
+
+/// Under `TagFetchMode::AutoFollow`, keep annotated tag objects in `want` when
+/// their peeled target is already satisfied by a verified bundle (so the remote
+/// will not send the tag via `include-tag`), unless the tag object itself is
+/// already in the verified bundle's retained object set.
+fn append_bundle_autofollow_tag_wants(
+    want: &mut Vec<String>,
+    discovery_refs: &[DiscRef],
+    bundle_verification: &crate::command::bundle::bundle_uri::BundleVerification,
+    hash_kind: HashKind,
+) {
+    let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
+        .iter()
+        .filter_map(|r| {
+            r._ref
+                .strip_suffix("^{}")
+                .filter(|base| base.starts_with("refs/tags/"))
+                .map(|base| (base, r._hash.as_str()))
+        })
+        .collect();
+
+    for r in discovery_refs {
+        if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+            continue;
+        }
+        let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+            continue;
+        };
+        let Ok(peeled_oid) =
+            crate::internal::object_format::parse_hex_for_kind(hash_kind, peeled_hex)
+        else {
+            continue;
+        };
+        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+        else {
+            continue;
+        };
+        if bundle_verification.objects.contains(&peeled_oid)
+            && !bundle_verification.objects.contains(&tag_oid)
+        {
+            want.push(r._hash.clone());
+        }
+    }
+    want.sort();
+    want.dedup();
+}
+
+#[cfg(debug_assertions)]
+fn record_fetch_negotiation_log(have: &[String], want: &[String]) {
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let Some(path) = std::env::var_os("LIBRA_TEST_FETCH_NEGOTIATION_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        for oid in have {
+            let _ = writeln!(file, "have {oid}");
+        }
+        for oid in want {
+            let _ = writeln!(file, "want {oid}");
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn record_fetch_negotiation_log(_have: &[String], _want: &[String]) {}
+
+#[cfg(debug_assertions)]
+fn record_fetch_negotiation_transport_call() {
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let Some(path) = std::env::var_os("LIBRA_TEST_FETCH_NEGOTIATION_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "fetch_objects");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn record_fetch_negotiation_transport_call() {}
+
+/// Invoke the object transport only when `want` is non-empty, logging the final
+/// negotiation vectors in debug test builds (ADR-CLN-07).
+async fn run_negotiated_transport<T, F, Fut>(
+    have: &[String],
+    want: &[String],
+    empty_value: T,
+    transport: F,
+) -> Result<T, FetchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchError>>,
+{
+    record_fetch_negotiation_log(have, want);
+    if want.is_empty() {
+        return Ok(empty_value);
+    }
+    record_fetch_negotiation_transport_call();
+    transport().await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3078,6 +3227,7 @@ async fn fetch_repository_with_result_reusing(
     unshallow: bool,
     prior_results: &[FetchRepositoryResult],
     filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
 ) -> Result<FetchRepositoryResult, FetchError> {
     let cli_prune_refspec = branch.clone();
 
@@ -3319,7 +3469,14 @@ async fn fetch_repository_with_result_reusing(
     want.sort();
     want.dedup();
     let have = current_have_safe(discovery.hash_kind).await?;
-    let have = narrow_have_by_negotiation_tips(have, negotiation_tip, discovery.hash_kind).await?;
+    let mut have =
+        narrow_have_by_negotiation_tips(have, negotiation_tip, discovery.hash_kind).await?;
+    if let Some(bv) = bundle_verification {
+        apply_bundle_verification_to_negotiation(&mut want, &mut have, bv, discovery.hash_kind);
+        if tag_mode == TagFetchMode::AutoFollow {
+            append_bundle_autofollow_tag_wants(&mut want, &discovery.refs, bv, discovery.hash_kind);
+        }
+    }
     let shallow_boundaries = read_shallow_boundaries_for_kind(discovery.hash_kind)?;
     // `--unshallow` requests the complete history: force a full (unlimited)
     // depth, and refuse when the repository is not actually shallow.
@@ -3331,208 +3488,224 @@ async fn fetch_repository_with_result_reusing(
     }
     let effective_depth = if unshallow { None } else { depth };
     let shallow = shallow_boundaries.iter().cloned().collect::<Vec<_>>();
-    let mut result_stream = remote_client
-        .fetch_objects(
-            &have,
-            &want,
-            &shallow,
-            effective_depth,
-            &discovery.capabilities,
-            &discovery.shallow_boundaries,
-            discovery.version,
-            discovery.hash_kind,
-            filter,
-        )
-        .await
-        .map_err(|source| FetchError::FetchObjects {
-            remote: remote_config.url.clone(),
-            source,
-        })?;
+    let (objects_fetched, bytes_received, keep_lock, pack_pin) = run_negotiated_transport(
+        &have,
+        &want,
+        (0usize, 0usize, None, PackPinGuard(None)),
+        || async {
+            let mut result_stream = remote_client
+                .fetch_objects(
+                    &have,
+                    &want,
+                    &shallow,
+                    effective_depth,
+                    &discovery.capabilities,
+                    &discovery.shallow_boundaries,
+                    discovery.version,
+                    discovery.hash_kind,
+                    filter,
+                )
+                .await
+                .map_err(|source| FetchError::FetchObjects {
+                    remote: remote_config.url.clone(),
+                    source,
+                })?;
 
-    let task = format!("fetch {}", remote_config.name);
-    let mut fetch_data =
-        read_fetch_stream_for_kind(&mut result_stream, output, &task, discovery.hash_kind).await?;
-    if matches!(&remote_client, RemoteClient::Http(_)) {
-        // Smart HTTP separates discovery (GET) and upload-pack (POST). A source
-        // can become shallower between them, and without `deepen` the POST need
-        // not repeat its new boundary. Recheck before persisting the pack or
-        // any refs, so the initial advertisement cannot hide a missing parent.
-        let latest = remote_client
-            .discovery_reference(UploadPack)
-            .await
-            .map_err(|source| FetchError::Discovery {
-                remote: normalized_url.clone(),
-                source,
-            })?;
-        if latest.shallow_boundaries != discovery.shallow_boundaries {
-            return Err(FetchError::ShallowAdvertisementChanged {
-                remote: normalized_url,
-            });
-        }
-    }
-    let objects_fetched = fetch_data.object_count;
-    let bytes_received = fetch_data.pack_len;
-    let (keep_lock, install_lock, pack_file, pack_pin) =
-        if let Some(spool_path) = fetch_data.take_pack_spool_path() {
-            write_pack_and_index_from_file(
-                &spool_path,
-                fetch_data.pack_len,
+            let task = format!("fetch {}", remote_config.name);
+            let mut fetch_data = read_fetch_stream_for_kind(
+                &mut result_stream,
+                output,
+                &task,
                 discovery.hash_kind,
-                prior_results,
             )
-            .await?
-        } else {
-            (None, None, None, PackPinGuard(None))
-        };
-    // Pack::decode still consults git-internal's thread-local hash kind.
-    set_hash_kind(discovery.hash_kind);
-    // W2 §C.4.3: the `.keep` sentinel was created INSIDE
-    // `write_pack_and_index`, before the pack's final name became visible.
-    // The guard removes only a sentinel this fetch created on any error;
-    // success transfers it to the result until FETCH_HEAD is recorded.
-    let validate_network_history = matches!(
-        &remote_client,
-        RemoteClient::Http(_) | RemoteClient::Git(_) | RemoteClient::Ssh(_)
-    );
-    let received = Arc::new(ReceivedObjects::default());
-    let mut commit_edges = pack_file
-        .as_deref()
-        .map(|path| {
-            build_received_index(
-                path,
-                discovery.hash_kind,
-                validate_network_history,
-                Some(received.clone()),
-            )
-        })
-        .transpose()?
-        .flatten();
-    // The pack and index are complete, so local readers can use them after the
-    // install lock is released. Keep the separate pin lease through the
-    // caller's FETCH_HEAD record, preventing same-pack fetches from sharing a
-    // `.keep` sentinel while either caller still needs it.
-    drop(install_lock);
-    // A shallow source advertises its boundaries during discovery. Without a
-    // deepen request Git does not repeat them in the pack response. Only record
-    // boundaries whose commits are present after indexing the fetched pack.
-    let mut shallow_updates = fetch_data.shallow;
-    let storage = &configured_storage;
-    if validate_network_history {
-        shallow_response_validation::validate_response_shallow_updates(
-            storage,
-            &want,
-            depth,
-            &shallow_boundaries,
-            &shallow_updates,
-            &fetch_data.unshallow,
-            discovery.hash_kind,
-        )?;
-    }
-    let advertised_boundaries = discovery
-        .shallow_boundaries
-        .iter()
-        .map(|boundary| {
-            ObjectHash::from_hex_for_kind(discovery.hash_kind, boundary)
-                .map(|oid| (boundary, oid))
-                .map_err(|source| FetchError::InvalidAdvertisedShallowBoundary {
-                    reason: format!("invalid object ID '{boundary}': {source}"),
+            .await?;
+            if matches!(&remote_client, RemoteClient::Http(_)) {
+                // Smart HTTP separates discovery (GET) and upload-pack (POST). A source
+                // can become shallower between them, and without `deepen` the POST need
+                // not repeat its new boundary. Recheck before persisting the pack or
+                // any refs, so the initial advertisement cannot hide a missing parent.
+                let latest = remote_client
+                    .discovery_reference(UploadPack)
+                    .await
+                    .map_err(|source| FetchError::Discovery {
+                        remote: normalized_url.clone(),
+                        source,
+                    })?;
+                if latest.shallow_boundaries != discovery.shallow_boundaries {
+                    return Err(FetchError::ShallowAdvertisementChanged {
+                        remote: normalized_url.clone(),
+                    });
+                }
+            }
+            let objects_fetched = fetch_data.object_count;
+            let bytes_received = fetch_data.pack_len;
+            let (keep_lock, install_lock, pack_file, pack_pin) =
+                if let Some(spool_path) = fetch_data.take_pack_spool_path() {
+                    write_pack_and_index_from_file(
+                        &spool_path,
+                        fetch_data.pack_len,
+                        discovery.hash_kind,
+                        prior_results,
+                    )
+                    .await?
+                } else {
+                    (None, None, None, PackPinGuard(None))
+                };
+            // Pack::decode still consults git-internal's thread-local hash kind.
+            set_hash_kind(discovery.hash_kind);
+            // W2 §C.4.3: the `.keep` sentinel was created INSIDE
+            // `write_pack_and_index`, before the pack's final name became visible.
+            // The guard removes only a sentinel this fetch created on any error;
+            // success transfers it to the result until FETCH_HEAD is recorded.
+            let validate_network_history = matches!(
+                &remote_client,
+                RemoteClient::Http(_) | RemoteClient::Git(_) | RemoteClient::Ssh(_)
+            );
+            let received = Arc::new(ReceivedObjects::default());
+            let mut commit_edges = pack_file
+                .as_deref()
+                .map(|path| {
+                    build_received_index(
+                        path,
+                        discovery.hash_kind,
+                        validate_network_history,
+                        Some(received.clone()),
+                    )
                 })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let boundary_ids = advertised_boundaries
-        .iter()
-        .map(|(_, oid)| *oid)
-        .collect::<Vec<_>>();
-    let boundary_presence = storage
-        .exist_checked_many(&boundary_ids)
-        .map_err(|source| FetchError::LocalState {
-            message: format!("failed to probe advertised shallow commits: {source}"),
-        })?;
-    let mut present_boundaries = Vec::new();
-    for (boundary, oid) in advertised_boundaries {
-        let present =
-            boundary_presence
-                .get(&oid)
-                .copied()
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing presence result for advertised shallow commit '{boundary}'"
-                    ),
+                .transpose()?
+                .flatten();
+            // The pack and index are complete, so local readers can use them after the
+            // install lock is released. Keep the separate pin lease through the
+            // caller's FETCH_HEAD record, preventing same-pack fetches from sharing a
+            // `.keep` sentinel while either caller still needs it.
+            drop(install_lock);
+            // A shallow source advertises its boundaries during discovery. Without a
+            // deepen request Git does not repeat them in the pack response. Only record
+            // boundaries whose commits are present after indexing the fetched pack.
+            let mut shallow_updates = fetch_data.shallow;
+            let storage = &configured_storage;
+            if validate_network_history {
+                shallow_response_validation::validate_response_shallow_updates(
+                    storage,
+                    &want,
+                    depth,
+                    &shallow_boundaries,
+                    &shallow_updates,
+                    &fetch_data.unshallow,
+                    discovery.hash_kind,
+                )?;
+            }
+            let advertised_boundaries = discovery
+                .shallow_boundaries
+                .iter()
+                .map(|boundary| {
+                    ObjectHash::from_hex_for_kind(discovery.hash_kind, boundary)
+                        .map(|oid| (boundary, oid))
+                        .map_err(|source| FetchError::InvalidAdvertisedShallowBoundary {
+                            reason: format!("invalid object ID '{boundary}': {source}"),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let boundary_ids = advertised_boundaries
+                .iter()
+                .map(|(_, oid)| *oid)
+                .collect::<Vec<_>>();
+            let boundary_presence =
+                storage
+                    .exist_checked_many(&boundary_ids)
+                    .map_err(|source| FetchError::LocalState {
+                        message: format!("failed to probe advertised shallow commits: {source}"),
+                    })?;
+            let mut present_boundaries = Vec::new();
+            for (boundary, oid) in advertised_boundaries {
+                let present = boundary_presence.get(&oid).copied().ok_or_else(|| {
+                    FetchError::LocalState {
+                        message: format!(
+                            "missing presence result for advertised shallow commit '{boundary}'"
+                        ),
+                    }
                 })?;
-        if !present {
-            continue;
-        }
-        present_boundaries.push((boundary, oid));
-    }
-    let present_ids = present_boundaries
-        .iter()
-        .map(|(_, oid)| *oid)
-        .collect::<Vec<_>>();
-    let mut loaded_parents = storage
-        .commit_parents_many(&present_ids)
-        .map_err(map_advertised_shallow_inspection_error)?;
-    let commit_parents = present_boundaries
-        .into_iter()
-        .map(|(boundary, oid)| {
-            let parents = loaded_parents
-                .remove(&oid)
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing parent result for advertised shallow commit '{boundary}'"
-                    ),
-                })?;
-            Ok((boundary, parents))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let parent_ids = commit_parents
-        .iter()
-        .flat_map(|(_, parents)| parents.iter().copied())
-        .collect::<Vec<_>>();
-    let parent_presence =
-        storage
-            .exist_checked_many(&parent_ids)
-            .map_err(|source| FetchError::LocalState {
-                message: format!("failed to probe parents of advertised shallow commits: {source}"),
-            })?;
-    for (boundary, parents) in commit_parents {
-        let mut missing_parent = false;
-        for parent in &parents {
-            let present = parent_presence
-                .get(parent)
-                .copied()
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing presence result for parent '{parent}' of advertised shallow commit '{boundary}'"
-                    )})?;
-            missing_parent |= !present;
-        }
-        if missing_parent {
-            shallow_updates.push(boundary.to_owned());
-        }
-    }
-    let final_boundaries = merged_shallow_boundaries(
-        shallow_boundaries,
-        &shallow_updates,
-        &fetch_data.unshallow,
-        discovery.hash_kind,
-    )?;
-    if validate_network_history {
-        validate_fetched_history(
-            storage,
-            &want,
-            commit_edges.as_mut(),
-            &fetch_data.unshallow,
-            &final_boundaries,
-            discovery.hash_kind,
-        )?;
-    }
-    record_received_objects(&received).await?;
-    if unshallow {
-        // `--unshallow` drops the shallow boundary records entirely.
-        write_shallow_boundaries(&BTreeSet::new())?;
-    } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
-        write_shallow_boundaries(&final_boundaries)?;
-    }
+                if !present {
+                    continue;
+                }
+                present_boundaries.push((boundary, oid));
+            }
+            let present_ids = present_boundaries
+                .iter()
+                .map(|(_, oid)| *oid)
+                .collect::<Vec<_>>();
+            let mut loaded_parents = storage
+                .commit_parents_many(&present_ids)
+                .map_err(map_advertised_shallow_inspection_error)?;
+            let commit_parents = present_boundaries
+                .into_iter()
+                .map(|(boundary, oid)| {
+                    let parents =
+                        loaded_parents
+                            .remove(&oid)
+                            .ok_or_else(|| FetchError::LocalState {
+                                message: format!(
+                                    "missing parent result for advertised shallow commit '{boundary}'"
+                                ),
+                            })?;
+                    Ok((boundary, parents))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parent_ids = commit_parents
+                .iter()
+                .flat_map(|(_, parents)| parents.iter().copied())
+                .collect::<Vec<_>>();
+            let parent_presence =
+                storage
+                    .exist_checked_many(&parent_ids)
+                    .map_err(|source| FetchError::LocalState {
+                        message: format!(
+                            "failed to probe parents of advertised shallow commits: {source}"
+                        ),
+                    })?;
+            for (boundary, parents) in commit_parents {
+                let mut missing_parent = false;
+                for parent in &parents {
+                    let present = parent_presence.get(parent).copied().ok_or_else(|| {
+                        FetchError::LocalState {
+                            message: format!(
+                                "missing presence result for parent '{parent}' of advertised shallow commit '{boundary}'"
+                            ),
+                        }
+                    })?;
+                    missing_parent |= !present;
+                }
+                if missing_parent {
+                    shallow_updates.push(boundary.to_owned());
+                }
+            }
+            let final_boundaries = merged_shallow_boundaries(
+                shallow_boundaries,
+                &shallow_updates,
+                &fetch_data.unshallow,
+                discovery.hash_kind,
+            )?;
+            if validate_network_history {
+                validate_fetched_history(
+                    storage,
+                    &want,
+                    commit_edges.as_mut(),
+                    &fetch_data.unshallow,
+                    &final_boundaries,
+                    discovery.hash_kind,
+                )?;
+            }
+            record_received_objects(&received).await?;
+            if unshallow {
+                // `--unshallow` drops the shallow boundary records entirely.
+                write_shallow_boundaries(&BTreeSet::new())?;
+            } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
+                write_shallow_boundaries(&final_boundaries)?;
+            }
+            Ok((objects_fetched, bytes_received, keep_lock, pack_pin))
+        },
+    )
+    .await?;
 
     /// Reject a tag source whose peeled chain ends at a non-commit when the
     /// destination is branch-like (`RB/I997-01` AC5): a tag may name a tree/blob,
@@ -10709,5 +10882,231 @@ mod tests {
             !spool3.exists(),
             "failed collision must still clean up tmp_pack_* spool file"
         );
+    }
+
+    #[test]
+    fn cln07_bundle_tips_prune_wants() {
+        use git_internal::hash::HashKind;
+
+        use crate::command::bundle::bundle_uri::BundleVerification;
+
+        let x_hex = "1111111111111111111111111111111111111111";
+        let y_hex = "2222222222222222222222222222222222222222";
+        let x_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, x_hex).unwrap();
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), x_hex.to_string())],
+            objects: std::collections::HashSet::from([x_oid]),
+        };
+
+        let mut want = vec![x_hex.to_string(), y_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        assert_eq!(want, vec![y_hex.to_string()]);
+    }
+
+    #[test]
+    fn cln07_bundle_tips_extend_haves() {
+        use git_internal::hash::HashKind;
+
+        use crate::command::bundle::bundle_uri::BundleVerification;
+
+        let x_hex = "1111111111111111111111111111111111111111";
+        let y_hex = "2222222222222222222222222222222222222222";
+        let x_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, x_hex).unwrap();
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), x_hex.to_string())],
+            objects: std::collections::HashSet::from([x_oid]),
+        };
+
+        let mut want = vec![x_hex.to_string(), y_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        assert!(
+            have.contains(&x_hex.to_string()),
+            "verified bundle head must be appended to have: {have:?}"
+        );
+    }
+
+    #[test]
+    fn cln07_pruning_does_not_rewalk() {
+        use std::{
+            cell::Cell,
+            collections::{HashMap, HashSet},
+        };
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                ObjectTrait, blob::Blob, commit::Commit, signature::Signature, tree::Tree,
+                types::ObjectType,
+            },
+        };
+
+        use crate::command::bundle::bundle_uri::{
+            BundleObjectLookup, BundleVerification, verify_pack_objects_complete,
+        };
+
+        struct CountingStore {
+            objects: HashMap<ObjectHash, (ObjectType, Vec<u8>)>,
+            reads: Cell<usize>,
+        }
+        impl BundleObjectLookup for CountingStore {
+            fn get_typed(&self, oid: &ObjectHash) -> Option<(ObjectType, Vec<u8>)> {
+                self.reads.set(self.reads.get() + 1);
+                self.objects.get(oid).cloned()
+            }
+            fn get_type(&self, oid: &ObjectHash) -> Option<ObjectType> {
+                self.reads.set(self.reads.get() + 1);
+                self.objects.get(oid).map(|(ty, _)| *ty)
+            }
+        }
+
+        let blob = Blob::from_content_bytes(b"hello\n".to_vec());
+        let tree =
+            Tree::from_tree_items(vec![git_internal::internal::object::tree::TreeItem::new(
+                git_internal::internal::object::tree::TreeItemMode::Blob,
+                blob.id,
+                "a.txt".to_string(),
+            )])
+            .unwrap();
+        let author = Signature::new(
+            git_internal::internal::object::signature::SignatureType::Author,
+            "T".to_string(),
+            "t@e".to_string(),
+        );
+        let committer = Signature::new(
+            git_internal::internal::object::signature::SignatureType::Committer,
+            "T".to_string(),
+            "t@e".to_string(),
+        );
+        let commit = Commit::new(author, committer, tree.id, vec![], "msg");
+        let commit_oid = commit.id;
+        let other_hex = "3333333333333333333333333333333333333333";
+
+        let mut map = HashMap::new();
+        map.insert(blob.id, (ObjectType::Blob, blob.to_data().unwrap()));
+        map.insert(tree.id, (ObjectType::Tree, tree.to_data().unwrap()));
+        map.insert(commit.id, (ObjectType::Commit, commit.to_data().unwrap()));
+
+        let store = CountingStore {
+            objects: map,
+            reads: Cell::new(0),
+        };
+        let pack_oid_slice = [blob.id, tree.id, commit_oid];
+        assert!(verify_pack_objects_complete(
+            &pack_oid_slice,
+            &store,
+            pack_oid_slice.len()
+        ));
+        let pack_oids = HashSet::from(pack_oid_slice);
+        assert!(
+            store.reads.get() > 0,
+            "verification phase must read the counting store"
+        );
+
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/main".to_string(), commit_oid.to_string())],
+            objects: pack_oids,
+        };
+        let reads_before_prune = store.reads.get();
+        let mut want = vec![commit_oid.to_string(), other_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        let reads_during_prune = store.reads.get() - reads_before_prune;
+        assert_eq!(
+            reads_during_prune, 0,
+            "want pruning must use BundleVerification set lookup without re-walking object storage"
+        );
+        assert_eq!(want, vec![other_hex.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cln07_empty_want_returns_fetch_head_records() {
+        use std::{
+            collections::HashSet,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use git_internal::hash::HashKind;
+
+        use crate::{command::bundle::bundle_uri::BundleVerification, internal::protocol::DiscRef};
+
+        let commit_hex = "4444444444444444444444444444444444444444";
+        let commit_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, commit_hex).unwrap();
+        let ref_plans = vec![super::FetchRefPlan {
+            reference: DiscRef {
+                _ref: "refs/heads/topic".to_string(),
+                _hash: commit_hex.to_string(),
+            },
+            destination: "refs/remotes/origin/topic".to_string(),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: true,
+        }];
+        let tags_to_persist = vec![DiscRef {
+            _ref: "refs/tags/B".to_string(),
+            _hash: commit_hex.to_string(),
+        }];
+
+        // Case 1: without bundle verification, transport runs and tail builds FETCH_HEAD records.
+        let mut want_with_transport = vec![commit_hex.to_string()];
+        let have_with_transport = Vec::new();
+        let transport_called_1 = Arc::new(AtomicBool::new(false));
+        let flag1 = Arc::clone(&transport_called_1);
+        super::run_negotiated_transport(
+            &have_with_transport,
+            &want_with_transport,
+            (),
+            || async move {
+                flag1.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("transport path succeeds");
+        assert!(transport_called_1.load(Ordering::SeqCst));
+        let records_with_transport =
+            super::build_fetch_head_records(&ref_plans, &tags_to_persist, true);
+
+        // Case 2: with complete BundleVerification, want becomes empty, transport is skipped,
+        // and the shared post-fetch tail produces the exact same non-empty FETCH_HEAD records.
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), commit_hex.to_string())],
+            objects: HashSet::from([commit_oid]),
+        };
+        let mut have_empty_want = Vec::new();
+        super::apply_bundle_verification_to_negotiation(
+            &mut want_with_transport,
+            &mut have_empty_want,
+            &bv,
+            HashKind::Sha1,
+        );
+        assert!(want_with_transport.is_empty());
+
+        let transport_called_2 = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&transport_called_2);
+        super::run_negotiated_transport(
+            &have_empty_want,
+            &want_with_transport,
+            (),
+            || async move {
+                flag2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("empty-want path succeeds");
+        assert!(
+            !transport_called_2.load(Ordering::SeqCst),
+            "empty want must skip transport invocation"
+        );
+        let records_empty_want =
+            super::build_fetch_head_records(&ref_plans, &tags_to_persist, true);
+
+        assert!(!records_empty_want.is_empty());
+        assert_eq!(records_empty_want, records_with_transport);
     }
 }

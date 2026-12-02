@@ -305,10 +305,11 @@ pub(super) fn render_diff_output(
         let field_sep = if args.null { '\0' } else { '\t' };
         join_diff_records(
             result.files.iter().map(|file| {
-                if file.status == "renamed" {
-                    // `R<score>` then old + new paths (Git pads the score to 3 digits).
+                if file.status == "renamed" || file.status == "copied" {
+                    let letter = if file.status == "copied" { 'C' } else { 'R' };
+                    // `R<score>` / `C<score>` then old + new paths (Git pads score to 3 digits).
                     format!(
-                        "R{:03}{sep}{}{sep}{}",
+                        "{letter}{:03}{sep}{}{sep}{}",
                         file.similarity.unwrap_or(0),
                         file.rename_from.as_deref().unwrap_or(""),
                         file.path,
@@ -325,7 +326,17 @@ pub(super) fn render_diff_output(
     } else if (args.stat || args.compact_summary)
         && !(args.plumbing_stat_with_patch || args.patch_with_stat)
     {
-        format_diff_stat_output_with_compact(result, args.compact_summary)
+        let mut out = format_diff_stat_output_with_compact(result, args.compact_summary);
+        if args.summary {
+            let summary = format_diff_summary(result);
+            if !summary.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&summary);
+            }
+        }
+        out
     } else if args.shortstat {
         format_diff_shortstat_output(result)
     } else if args.summary {
@@ -506,9 +517,14 @@ pub(super) fn format_diff_summary(result: &DiffOutput) -> String {
 }
 
 pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
-    if file.status == "renamed" {
+    if file.status == "renamed" || file.status == "copied" {
+        let verb = if file.status == "copied" {
+            "copy"
+        } else {
+            "rename"
+        };
         let mut summary = format!(
-            " rename {} ({}%)",
+            " {verb} {} ({}%)",
             rename_display(file.rename_from.as_deref().unwrap_or(""), &file.path),
             file.similarity.unwrap_or(0),
         );
@@ -555,6 +571,9 @@ pub(super) fn diff_status_code(file: &DiffFileStat) -> char {
     if file.status == "renamed" {
         return 'R';
     }
+    if file.status == "copied" {
+        return 'C';
+    }
     if file.status == "added" {
         return 'A';
     }
@@ -599,8 +618,8 @@ pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -
             continue;
         }
         let status = diff_status_code(file);
-        let status_field = if status == 'R' {
-            format!("R{:03}", file.similarity.unwrap_or(0))
+        let status_field = if status == 'R' || status == 'C' {
+            format!("{status}{:03}", file.similarity.unwrap_or(0))
         } else {
             status.to_string()
         };
@@ -622,13 +641,13 @@ pub(crate) fn format_diff_raw(result: &DiffOutput, null: bool, full_ids: bool) -
         if null {
             output.push_str(&metadata);
             output.push('\0');
-            if status == 'R' {
+            if status == 'R' || status == 'C' {
                 output.push_str(file.rename_from.as_deref().unwrap_or(""));
                 output.push('\0');
             }
             output.push_str(&file.path);
             output.push('\0');
-        } else if status == 'R' {
+        } else if status == 'R' || status == 'C' {
             let _ = writeln!(
                 output,
                 "{metadata}\t{}\t{}",
@@ -656,9 +675,13 @@ pub(super) fn rename_display(old: &str, new: &str) -> String {
         }
         i += 1;
     }
+    // Like Git's `pprint_rename`, allow the common suffix's leading `/` to
+    // share the same `/` that terminates the common prefix (`d/e` -> `d/f/e`
+    // formats as `d/{ => f}/e`, and `d/f/e` -> `d/f/f/e` as `d/f/{ => f}/e`).
+    let min_i = pfx.saturating_sub(1);
     let mut sfx = 0;
     let (mut oi, mut ni) = (oa.len(), nb.len());
-    while oi > pfx && ni > pfx && oa[oi - 1] == nb[ni - 1] {
+    while oi > min_i && ni > min_i && oa[oi - 1] == nb[ni - 1] {
         oi -= 1;
         ni -= 1;
         if oa[oi] == b'/' {
@@ -668,12 +691,22 @@ pub(super) fn rename_display(old: &str, new: &str) -> String {
     if pfx == 0 && sfx == 0 {
         format!("{old} => {new}")
     } else {
+        let old_end = oa.len() - sfx;
+        let new_end = nb.len() - sfx;
+        let old_mid = if pfx <= old_end {
+            &old[pfx..old_end]
+        } else {
+            ""
+        };
+        let new_mid = if pfx <= new_end {
+            &new[pfx..new_end]
+        } else {
+            ""
+        };
         format!(
-            "{}{{{} => {}}}{}",
+            "{}{{{old_mid} => {new_mid}}}{}",
             &old[..pfx],
-            &old[pfx..oa.len() - sfx],
-            &new[pfx..nb.len() - sfx],
-            &old[oa.len() - sfx..],
+            &old[old_end..],
         )
     }
 }
@@ -819,7 +852,7 @@ pub(crate) fn format_numstat_output(result: &DiffOutput, null: bool) -> String {
             } else {
                 (file.insertions.to_string(), file.deletions.to_string())
             };
-            if file.status == "renamed" {
+            if file.status == "renamed" || file.status == "copied" {
                 let from = file.rename_from.as_deref().unwrap_or("");
                 if null {
                     // `<ins>\t<del>\t\0<old>\0<new>` (empty path column, then NUL-separated).
@@ -844,11 +877,11 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
         return String::new();
     }
 
-    let mut lines = result
+    let display_names: Vec<String> = result
         .files
         .iter()
         .map(|file| {
-            let mut name = if file.status == "renamed" {
+            let mut name = if file.status == "renamed" || file.status == "copied" {
                 rename_display(file.rename_from.as_deref().unwrap_or(""), &file.path)
             } else {
                 file.path.clone()
@@ -858,6 +891,40 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
                 name.push_str(&summary);
                 name.push(')');
             }
+            name
+        })
+        .collect();
+    let max_name_len = display_names.iter().map(String::len).max().unwrap_or(0);
+    let max_change = result
+        .files
+        .iter()
+        .filter(|f| f.binary.is_none())
+        .map(|f| f.insertions + f.deletions)
+        .max()
+        .unwrap_or(0);
+    let number_width = max_change.max(1).to_string().len();
+    // Git's default `--stat` line width is 80 columns (`graph_width = 80 - name - number - 6`).
+    let graph_width = 80usize
+        .saturating_sub(max_name_len)
+        .saturating_sub(number_width)
+        .saturating_sub(6)
+        .max(1);
+    let scale_linear = |it: usize, width: usize, max_c: usize| -> usize {
+        if it == 0 {
+            return 0;
+        }
+        if it < max_c && max_c > 0 {
+            ((it - 1) * width.saturating_sub(1)) / max_c + 1
+        } else {
+            width
+        }
+    };
+
+    let mut lines = result
+        .files
+        .iter()
+        .zip(display_names)
+        .map(|(file, name)| {
             // Binary files show `Bin <old> -> <new> bytes` instead of a graph; an
             // UNCHANGED binary (an exact rename, which keeps a header-only body
             // with no `Binary files`/`GIT binary patch`) shows a bare `Bin`,
@@ -872,11 +939,27 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
                 };
             }
             let total = file.insertions + file.deletions;
-            let bar = format!(
-                "{}{}",
-                "+".repeat(file.insertions.min(40)),
-                "-".repeat(file.deletions.min(40))
-            );
+            let (plus_len, minus_len) = if max_change > graph_width {
+                let scaled_total = scale_linear(total, graph_width, max_change);
+                let scaled_total = if scaled_total < 2 && file.insertions > 0 && file.deletions > 0
+                {
+                    2
+                } else {
+                    scaled_total
+                };
+                if file.insertions < file.deletions {
+                    let add =
+                        scale_linear(file.insertions, graph_width, max_change).min(scaled_total);
+                    (add, scaled_total.saturating_sub(add))
+                } else {
+                    let del =
+                        scale_linear(file.deletions, graph_width, max_change).min(scaled_total);
+                    (scaled_total.saturating_sub(del), del)
+                }
+            } else {
+                (file.insertions, file.deletions)
+            };
+            let bar = format!("{}{}", "+".repeat(plus_len), "-".repeat(minus_len));
             // Git omits the trailing space when the change graph is empty
             // (e.g. a pure rename with 0 line changes shows `name | 0`).
             if bar.is_empty() {

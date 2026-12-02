@@ -837,3 +837,283 @@ fn git_available() -> bool {
         .status()
         .is_ok_and(|status| status.success())
 }
+
+fn run_isolated_git(cwd: &Path, home: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LANG", "C")
+        .env("LC_ALL", "C");
+    neutralize_host_git_signing(&mut command);
+    command.output().expect("spawn isolated system Git")
+}
+
+fn run_isolated_git_stdin(cwd: &Path, home: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    neutralize_host_git_signing(&mut command);
+    let mut child = command.spawn().expect("spawn isolated system Git");
+    child
+        .stdin
+        .take()
+        .expect("piped Git stdin")
+        .write_all(input)
+        .expect("write Git stdin");
+    child
+        .wait_with_output()
+        .expect("collect isolated Git output")
+}
+
+/// LG-25 (M-INTEROP I1–I2): `libra format-patch` <-> `git am`/`git apply`
+/// and `git format-patch` <-> `libra am`/`libra apply` bidirectional interop.
+#[test]
+fn format_patch_and_am_interoperate_with_real_git() {
+    if !git_available() {
+        return;
+    }
+
+    let isolated_home = tempdir().expect("isolated git HOME");
+
+    // ---- I1: `libra format-patch -1 --stdout` -> `git apply --check` & `git am` ----
+    let libra_src = tempdir().expect("Libra format-patch source");
+    init_libra(libra_src.path());
+    success(
+        &run_libra(libra_src.path(), &["config", "user.name", "Alice Interop"]),
+        "libra user.name",
+    );
+    success(
+        &run_libra(
+            libra_src.path(),
+            &["config", "user.email", "alice@example.com"],
+        ),
+        "libra user.email",
+    );
+    fs::write(libra_src.path().join("hello.txt"), "line1\nline2\n").expect("write base");
+    success(
+        &run_libra(libra_src.path(), &["add", "hello.txt"]),
+        "libra add base",
+    );
+    success(
+        &run_libra(
+            libra_src.path(),
+            &["commit", "-m", "base commit", "--no-verify"],
+        ),
+        "libra base commit",
+    );
+    fs::write(libra_src.path().join("hello.txt"), "line1\nline2-libra\n").expect("write edit");
+    fs::write(libra_src.path().join("added.txt"), "from libra\n").expect("write added");
+    success(
+        &run_libra(libra_src.path(), &["add", "hello.txt", "added.txt"]),
+        "libra add edit",
+    );
+    success(
+        &run_libra(
+            libra_src.path(),
+            &["commit", "-m", "feat: libra interop patch", "--no-verify"],
+        ),
+        "libra second commit",
+    );
+    let libra_patch = run_libra(libra_src.path(), &["format-patch", "-1", "--stdout"]);
+    success(&libra_patch, "libra format-patch -1 --stdout");
+    assert!(
+        !libra_patch.stdout.is_empty(),
+        "libra format-patch must emit patch bytes"
+    );
+
+    let git_dst = tempdir().expect("Git am destination");
+    success(
+        &run_isolated_git(
+            git_dst.path(),
+            isolated_home.path(),
+            &["init", "-b", "main"],
+        ),
+        "git init dst",
+    );
+    success(
+        &run_isolated_git(
+            git_dst.path(),
+            isolated_home.path(),
+            &["config", "user.name", "Git Receiver"],
+        ),
+        "git config user.name",
+    );
+    success(
+        &run_isolated_git(
+            git_dst.path(),
+            isolated_home.path(),
+            &["config", "user.email", "receiver@example.com"],
+        ),
+        "git config user.email",
+    );
+    fs::write(git_dst.path().join("hello.txt"), "line1\nline2\n").expect("write git base");
+    success(
+        &run_isolated_git(git_dst.path(), isolated_home.path(), &["add", "hello.txt"]),
+        "git add base",
+    );
+    success(
+        &run_isolated_git(
+            git_dst.path(),
+            isolated_home.path(),
+            &["commit", "-m", "base commit"],
+        ),
+        "git commit base",
+    );
+
+    let git_check = run_isolated_git_stdin(
+        git_dst.path(),
+        isolated_home.path(),
+        &["apply", "--check"],
+        &libra_patch.stdout,
+    );
+    success(&git_check, "git apply --check on Libra format-patch");
+
+    let git_am = run_isolated_git_stdin(
+        git_dst.path(),
+        isolated_home.path(),
+        &["am"],
+        &libra_patch.stdout,
+    );
+    success(&git_am, "git am on Libra format-patch");
+
+    let git_meta = run_isolated_git(
+        git_dst.path(),
+        isolated_home.path(),
+        &["log", "-1", "--format=%s%n%an%n%ae"],
+    );
+    success(&git_meta, "git log -1 metadata");
+    assert_eq!(
+        String::from_utf8_lossy(&git_meta.stdout),
+        "feat: libra interop patch\nAlice Interop\nalice@example.com\n"
+    );
+    assert_eq!(
+        fs::read_to_string(git_dst.path().join("hello.txt")).expect("read hello.txt"),
+        "line1\nline2-libra\n"
+    );
+    assert_eq!(
+        fs::read_to_string(git_dst.path().join("added.txt")).expect("read added.txt"),
+        "from libra\n"
+    );
+
+    // ---- I2: `git format-patch -1 --stdout` -> `libra apply --check` & `libra am` ----
+    let git_src = tempdir().expect("Git format-patch source");
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["init", "-b", "main"],
+        ),
+        "git init src",
+    );
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["config", "user.name", "Bob Interop"],
+        ),
+        "git src user.name",
+    );
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["config", "user.email", "bob@example.com"],
+        ),
+        "git src user.email",
+    );
+    fs::write(git_src.path().join("hello.txt"), "line1\nline2\n").expect("write git src base");
+    success(
+        &run_isolated_git(git_src.path(), isolated_home.path(), &["add", "hello.txt"]),
+        "git src add base",
+    );
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["commit", "-m", "base commit"],
+        ),
+        "git src commit base",
+    );
+    fs::write(git_src.path().join("hello.txt"), "line1\nline2-git\n").expect("write git edit");
+    fs::write(git_src.path().join("from_git.txt"), "hello from git\n").expect("write from_git");
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["add", "hello.txt", "from_git.txt"],
+        ),
+        "git src add edit",
+    );
+    success(
+        &run_isolated_git(
+            git_src.path(),
+            isolated_home.path(),
+            &["commit", "-m", "feat: git interop patch"],
+        ),
+        "git src commit edit",
+    );
+    let git_patch = run_isolated_git(
+        git_src.path(),
+        isolated_home.path(),
+        &["format-patch", "-1", "--stdout"],
+    );
+    success(&git_patch, "git format-patch -1 --stdout");
+    assert!(
+        !git_patch.stdout.is_empty(),
+        "git format-patch must emit patch bytes"
+    );
+
+    let libra_dst = tempdir().expect("Libra am destination");
+    init_libra(libra_dst.path());
+    fs::write(libra_dst.path().join("hello.txt"), "line1\nline2\n").expect("write libra dst base");
+    success(
+        &run_libra(libra_dst.path(), &["add", "hello.txt"]),
+        "libra dst add base",
+    );
+    success(
+        &run_libra(
+            libra_dst.path(),
+            &["commit", "-m", "base commit", "--no-verify"],
+        ),
+        "libra dst commit base",
+    );
+
+    let libra_check = run_libra_stdin(libra_dst.path(), &["apply", "--check"], &git_patch.stdout);
+    success(&libra_check, "libra apply --check on Git format-patch");
+
+    let patch_file = libra_dst.path().join("from-git.patch");
+    fs::write(&patch_file, &git_patch.stdout).expect("write git patch file");
+    let libra_am = run_libra(
+        libra_dst.path(),
+        &["am", patch_file.to_str().expect("utf8 patch path")],
+    );
+    success(&libra_am, "libra am on Git format-patch");
+
+    let libra_meta = run_libra(libra_dst.path(), &["log", "-1", "--format=%s%n%an%n%ae"]);
+    success(&libra_meta, "libra log -1 metadata");
+    assert_eq!(
+        String::from_utf8_lossy(&libra_meta.stdout),
+        "feat: git interop patch\nBob Interop\nbob@example.com\n"
+    );
+    assert_eq!(
+        fs::read_to_string(libra_dst.path().join("hello.txt")).expect("read hello.txt"),
+        "line1\nline2-git\n"
+    );
+    assert_eq!(
+        fs::read_to_string(libra_dst.path().join("from_git.txt")).expect("read from_git.txt"),
+        "hello from git\n"
+    );
+}

@@ -147,6 +147,18 @@ libra init --initial-branch trunk
 
 Set the object hash algorithm for a **fresh** repository. Accepted values are
 `sha1` (default), `sha256`, and `blake3` (Libra extension; not a Git object format).
+When `--object-format` is omitted for a fresh repository, Libra resolves the default
+format from the cascade `--object-format` > `GIT_DEFAULT_HASH` >
+`init.defaultObjectFormat` (strict `local` -> `global` -> `system` config cascade) >
+`sha1`.
+
+- An unrecognized `init.defaultObjectFormat` config value prints a warning
+  (`unknown hash algorithm '<value>'; falling back to sha1`) and falls back to `sha1`.
+- An unrecognized `GIT_DEFAULT_HASH` environment value fails closed with
+  `LBR-CLI-002` (exit 129) before creating the target directory or any `.libra` files.
+- Re-initialization and `--from-git-repository` do **not** consult `GIT_DEFAULT_HASH`
+  or `init.defaultObjectFormat`; re-initialization preserves the existing format and
+  Git conversion preserves the source repository's format.
 
 ```bash
 libra init --object-format sha256
@@ -167,10 +179,16 @@ as `sha1`.
 ### `--from-git-repository <PATH>`
 
 Import objects and refs from an existing local Git repository. The source must contain
-valid `HEAD`, `config`, and `objects` structures. An `origin` remote is configured pointing
+valid `HEAD`, `config`, and `objects` structures. `<PATH>` may be a normal working tree,
+a bare Git directory, a working tree whose `.git` is a `gitdir:` pointer file (for example
+created by `git init --separate-git-dir`), or the `gitdir:` pointer file path itself;
+relative `gitdir:` targets resolve against the pointer file's parent directory. Malformed
+pointer files or pointers to a linked worktree's private gitdir (missing `config` and
+`objects`) fail closed with `LBR-CLI-003` (exit 129) before creating the target directory.
+An `origin` remote is configured pointing
 to the imported branch layout, and the JSON/human result reports the source `HEAD` branch.
-`init.defaultBranch` is not consulted for this conversion path. Empty Git repositories
-(no refs) produce an error.
+`init.defaultBranch`, `GIT_DEFAULT_HASH`, and `init.defaultObjectFormat` are not consulted
+for this conversion path. Empty Git repositories (no refs) produce an error.
 
 For non-bare imports, Libra converts every `.gitignore` it can see into a sibling
 `.libraignore`. Existing user-owned `.libraignore` files are preserved and reported as
@@ -248,8 +266,19 @@ libra init --vault false
 ### `--template <PATH>`
 
 Path to a template directory whose contents are copied into the new `.libra` directory.
-An empty value (`--template=`) means "no template", like Git: nothing is copied and the
-built-in `info/exclude` + hook templates are skipped. A missing or unreadable template path (including an over-long `ENAMETOOLONG` name) prints `warning: templates not found in <path>` and initializes the same no-template layout instead of failing.
+When `--template` is omitted, Libra resolves the template directory from the cascade
+`--template` > `GIT_TEMPLATE_DIR` > `init.templateDir` (strict `local` -> `global` ->
+`system` config cascade with leading `~/` expanded to `HOME`) > built-in defaults.
+An empty value (`--template=`) means "no template", like Git: nothing is copied, the
+environment/config cascade is skipped, and the built-in `info/exclude` + hook templates
+are omitted. An explicit `--template <PATH>` pointing to a missing or unreadable path
+(including an over-long `ENAMETOOLONG` name) prints `warning: templates not found in <path>`
+and initializes the same no-template layout instead of failing; a missing `GIT_TEMPLATE_DIR`
+or `init.templateDir` target fails with `LBR-IO-001` (`TemplateNotFound`, exit 128), and
+an unreadable local/global config database while reading `init.templateDir` fails with
+`LBR-IO-001` (matching `init.defaultBranch`). Git-specific files inside a template such as
+`config` are copied as ordinary files and never applied as Libra database configuration
+(intentional difference, ADR-IN-03).
 
 The template can never be copied into itself. A template that **is** the target
 repository is refused with a CLI error (`LBR-CLI-002`), and a template that **contains**
@@ -289,8 +318,8 @@ such as `0400` or `0200` are rejected with `LBR-CLI-002` before any files are cr
 Permissions for files and directories are computed separately aligning with Git's `calc_shared_perm`:
 - Regular files receive shared bits overlay (`0660` for `group`, `0664` for `all`/`everybody`; numeric modes replace the lower 9 bits). Executable files copy read bits to execute bits (`mode |= (mode & 0444) >> 2`).
 - Directories copy read bits to execute bits for directory traversal and receive the setgid bit (`02000`) whenever group access is present (`group`, `all`, or numeric mode with group read/write).
-- The configured shared mode applies to all post-init writes: new loose objects (`0444`/`0440`) and their fanout directories (`2775`/`2750`), repack output (`.pack` and `.idx` files `0444` and `objects/pack` `2775`), the repository database (`libra.db`) and its SQLite sidecars (`0664`/`0640`), and the index file (`0664`/`0640`). Unshared repositories (`umask`/`false`/`0` or unset) leave post-init objects and fanout directories at the process umask default without setting setgid.
-- Post-init shared-permission helpers fail closed with path context instead of silently ignoring errors: failures reading `core.sharedRepository` surface `LBR-IO-001` (exit 128), and `chmod` failures on loose objects, packs/indexes, database creation/write transactions, or index writes surface `LBR-IO-002` (exit 128).
+- The configured shared mode applies to all post-init writes: new loose objects (`0444`/`0440`) and their fanout directories (`2775`/`2750`), repack output (`.pack` and `.idx` files `0444` and `objects/pack` `2775`), the repository database (`libra.db`) and its SQLite sidecars (`0664`/`0640`), the index file (`0664`/`0640`), and post-init metadata write points (`COMMIT_EDITMSG`, `info/operation-pointer.json`, scope lease directories, `maintenance.lock`, `object-index-repair*`, and stash metadata directories). Unshared repositories (`umask`/`false`/`0` or unset) leave post-init objects and fanout directories at the process umask default without setting setgid.
+- Post-init shared-permission helpers fail closed with path context instead of silently ignoring errors: failures reading `core.sharedRepository` surface `LBR-IO-001` (exit 128), and `chmod` failures on loose objects, packs/indexes, database creation/write transactions, index writes, `COMMIT_EDITMSG`, lease directories, `maintenance.lock`, or object-index repair paths surface `LBR-IO-002` (exit 128). Operation pointer (`info/operation-pointer.json`) and stash directory shared-mode failures also propagate without being ignored.
 - Private signing keys in `vault.db` and its SQLite sidecars are strictly excluded and remain owner-only.
 - Symlinks within the repository layout are never followed during permission sweeps.
 
@@ -493,7 +522,8 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 |----------|-----------|------|------|
 | Invalid argument (bad branch name, bad format) | `LBR-CLI-002` | 129 | varies by argument |
 | Empty or invalid `init.defaultBranch` | `LBR-CLI-002` | 129 | fix the local/global value or use `--initial-branch <name>` |
-| Unreadable local/global default config | `LBR-IO-001` | 128 | pass `--initial-branch <name>` to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
+| Unreadable local/global default config (including `init.templateDir`, `init.defaultObjectFormat`, and post-init `core.sharedRepository` reads) | `LBR-IO-001` | 128 | pass the explicit CLI flag to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
+| Post-init shared-permission `chmod` failure (objects, pack/idx, database/write txn, index, `COMMIT_EDITMSG`, lease dirs, `maintenance.lock`, or object-index repair paths) | `LBR-IO-002` | 128 | inspect permissions or filesystem state on the reported path and retry |
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
 | `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | Re-initializing with a different `--object-format` | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |

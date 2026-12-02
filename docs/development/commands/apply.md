@@ -2,27 +2,27 @@
 
 ## 命令实现目标
 
-`libra apply --check` 校验一个 unified-diff 补丁能否干净应用到当前工作树，**不写入**。MVP：解析 + 路径安全 + 试应用 + 退出码；真正写入（临时文件 + 原子 rename）为后续扩展。
+`libra apply` 将 unified-diff 或 Git 扩展/二进制补丁应用到工作树和/或索引，或进行校验（`--check`）与统计报告（`--stat`/`--numstat`/`--summary`），支持 `--apply`、`-R`/`--reverse`、`--3way`、`--index`/`--cached`、`--include`/`--exclude`、`--directory`（strip 后投影）、`-p<n>`、`--recount` 及 `--binary`/`--allow-binary-replacement`。
 
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`apply --check [-p<n>] [<patch>...]`（无文件时读 stdin）、单/多文件 unified diff、新增（`--- /dev/null`）/修改/删除（`+++ /dev/null`）、`--json`/`--machine`。
-- 退出码：0 可应用 / 1 不可应用（上下文冲突或目标缺失）/ 128 错误（非仓库、未带 `--check`、格式错误/超大(>64 MiB)/非 UTF-8、目标路径不安全）。
-- 未公开（延后）：真正写入（无 `--check`）、`--index`/`--cached`、`--3way`、`--reverse`、`--unidiff-zero`、二进制补丁、rename/mode hunk。
+- 已支持：默认原子写入、`--check`、`--stat`/`--numstat`/`--summary`、`--apply`（覆盖 `--check` 与报告模式）、`--recount`（含匹配 context 的 no-op；无 `--recount` 拒绝纯 context no-op）、`--binary`/`--allow-binary-replacement`（兼容无动作开关）、`-R`/`--reverse`、`--3way`（含无载荷 full-index 二进制三方回退）、`--index`/`--cached`、按命令行顺序首个匹配的 `--include`/`--exclude`、`--directory`（规范化且在 `-p<n>` 剥离后统一投影）、traditional 语法优先路径选择、quoted-prefix 解引、SVN `@@ +1 0,0 @@` 空删除投影、`-p<n>`、`--json`/`--machine`。
+- 退出码：0 应用或校验通过 / 1 不可应用（上下文冲突、目标缺失、preimage 不匹配或三方冲突）/ 128 错误（非仓库、参数互斥、格式错误、无 `--recount` 纯 context no-op、超大(>64 MiB)/非 UTF-8，或目录/目标路径不安全）。
+- 延后：`--unidiff-zero`、`--allow-empty`、完整 C-style 八进制转义引号路径（`DEFER-AP-01`）及部分 `--whitespace`/`--reject` 细节。
 
 ## 设计方案
 
 - 入口与分发：`src/cli.rs::Commands::Apply` → `command::apply::execute_safe`。
-- 源码分层：`src/command/apply.rs`：`ApplyArgs`（`check`/`strip`(`-p<n>` 默认 1)/`patches`）、`execute`/`execute_safe`、`ApplyOutput`（`--json`：`applies`/`files`）、`read_patch`/`split_file_patches`/`patch_target`/`strip_path`/`resolve_safe`。
-- 合并/补丁核心：`diffy::Patch::from_str`（跳过 `diff --git`/`index` 前导）+ `diffy::apply(base, &patch)`（Ok=可应用 / Err=不可应用）。与 `merge`/`merge-file` 同一 `diffy` 引擎。
+- 源码分层：`src/command/apply.rs`：`ApplyArgs`、`execute`/`execute_safe`、`ApplyOutput`（`--json`：`applies`/`files`/`applied`）、`read_patch`、`normalize_patch_quoted_prefixes`、`preprocess_patch_hunks`（纯 context no-op 拒绝与 `--recount`）、`filter_patch_sections`、`format_apply_{stat,numstat,summary}`、`prepare_patch_for_apply`/`prepare_patch_opts`、`PreparedPatch::write`、`patch_targets`/`patch_targets_with_directory`、`normalize_directory`/`project_target`/`patch_target`/`strip_path`/`resolve_safe`/`validate_patch_target`。
+- 共享预处理流水线（ADR-AP-03）：quoted-prefix 规范化 → SVN 空删除元数据投影 → hunk 校验与 `--recount` 重计数 → `--include`/`--exclude` 过滤 → `-p<n>` strip + `--directory` 统一投影 + `resolve_safe`/`reject_symlink_components` 校验 → 先全量内存 prepare 后原子写入。
+- 合并/补丁核心：`diffy::Patch::from_str` + `diffy::apply`（三方回退使用 `diffy::merge_bytes`）；二进制补丁使用 literal/delta 解码与 preimage OID 校验。
 - 多文件拆分（`split_file_patches`）：含 `diff --git ` 则按其行拆；否则按「`--- ` 行且下一行 `+++ `」拆（避免把内容里的 `--- ...` 删除行误判为文件头）。
-- 路径解析与安全（`patch_target` + `strip_path` + `resolve_safe`）：目标取 modified 侧（删除取 original 侧），`-p<n>` 剥离前导组件；`resolve_safe` 拒绝绝对路径、空/`.`/`..` component、NUL、`.libra/` 内部，防止 path alias 绕过 collision check，并用 `util::is_sub_path` 守卫越出工作树；`reject_symlink_components` 拒绝通过已有 symlink 逃逸 → 128。
-- 内部复用 seam：`prepare_patch` 先在 memory 中算出所有 target 结果，`PreparedPatch::write` 才以 atomic rename 写入并恢复已有 permissions；仅供 `am` 使用，公开 `apply` 仍严格 check-only。
-- 资源边界：补丁 > 64 MiB → 128（`MAX_PATCH_BYTES`，stdin 用 `take(cap+1)`）。
-- 输入：positional 补丁文件（拼接）或 stdin（无文件时）。
-- 退出语义：任一文件不可应用 → `silent_exit(1)`（工作树未触碰）；解析/路径/大小错误 → 128。
-- 底层操作对象：补丁输入 + 只读工作树文件。**无写入**（--check）。
+- 路径解析与安全（ADR-AP-01/02）：先解析 header 并按 `-p<n>` 剥离，再拼接经 `normalize_directory` 规范化的 `--directory`（拒绝绝对路径、NUL 及前导 `../`，报错含 `unable to normalize directory`），且不对 target 内的 `..` 二次归一，统一经 `resolve_safe` 与 `reject_symlink_components` 拦截越界、非规范 alias、`.libra/` 与 symlink 组件 → 128。
+- 内部复用 seam：`prepare_patch_opts` 与 `patch_targets` 保持原签名供 `am` 复用；`prepare_patch_for_apply` 与 `patch_targets_with_directory` 供 `apply` 接入 post-strip `--directory` 与二进制三方回退。
+- 资源边界：补丁输入与 `--recount` 重写输出均严格受 `MAX_PATCH_BYTES`（64 MiB）约束（stdin 用 `take(cap+1)`）。
+- 退出语义：任一文件不可应用 → `silent_exit(1)`（工作树与索引未触碰）；解析/路径/大小错误 → 128。
+- 底层操作对象：补丁输入 + 工作树与/或索引（`--check` 与纯报告模式只读零写入）。
 
 ## 实现历史
 
@@ -31,15 +31,14 @@
 ## 当前状态
 
 - 公开状态：已公开（`Commands::Apply`）。
-- 测试：`tests/command/apply_test.rs`（干净修改 exit 0、上下文不符 exit 1、新文件、多文件、`-p0`、stdin、路径越界/非规范 alias/symlink component/`.libra/` 128、缺 `--check` 128、格式错误 128、`--json`、非仓库 128）。
+- 测试：`tests/command/apply_test.rs`（含 `ap01_*..ap08_*`, `ap11_*`, `ap12_*`、`test_apply_*` 等）、`lib::command::apply::tests` 与 `tests/compat/mail_am_basic_test.rs`。
 - 用户文档：`docs/commands/apply.md`（EN + zh-CN）。
 
 ## 还未实现的功能
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 写入模式 | 真正应用（无 `--check`）+ 临时文件 + 原子 rename + 回滚 | **有意延后**（计划「写入模式（未来扩展）」）；当前必须带 `--check`，否则 128。 |
-| 兼容差异项 | `--index`/`--cached`/`--3way`/`--reverse`/`--unidiff-zero`/二进制/rename/mode | 延后。 |
+| 兼容差异项 | `--unidiff-zero`、`--allow-empty`、完整 C-style 引号路径转义、部分 `--whitespace`/`--reject` 细节 | 延后（见 `DEFER-AP-01`/`DEFER-AP-02`）。 |
 | hunk 上限 | 1 MiB hunk 行数上限 | 暂仅补丁总大小上限（64 MiB）；hunk 级上限后续补。 |
 
 ## 维护要求
@@ -66,3 +65,8 @@ apply rebuilds full-index binary patches without payload.
 - 2026-12-01（AP-02 / #546）：在 `SectionHeaders` 记录 `is_git_diff`，并在 `patch_target` 中按 Git `apply.c`（ADR-AP-02）实现 traditional unified diff（无 `diff --git` 头）的纯语法 `---`/`+++` 目标选择：`--- /dev/null` 创建、`+++ /dev/null` 删除、剥离后较短 `old` 为 `new` 前缀时选 `old`、其余选解析后的 `new`（`new` 侧 strip 不足且 `old` 可解析时回退 `old`），不探测工作树，且所选路径继续经 `resolve_safe` / `validate_patch_target` 校验。回归：`apply_test::ap02_*`（6 门，覆盖 AC1–AC6）。
 - 2026-12-01（AP-03 / #546）：按 ADR-AP-02/03 新增 `normalize_section_quoted_prefixes` / `unquote_header_path` / `unquote_diff_git_header_sides`，在 `execute_safe`、`prepare_patch_with_options`、`patch_targets` 与 `apply_section_content` 的 header 预处理阶段支持传统与 `diff --git` 补丁中的 `"a/"sub/file1`、`"b/"sub/file1` quoted-prefix 形式（含创建/删除），以 exit 128 拒绝未闭合/空/畸形引号与 `../`/`.libra/` 逃逸，且零分配快路径不触碰 hunk 正文；完整 C 风格反斜杠转义路径仍归 `DEFER-AP-01`。回归：`apply_test::ap03_*`（5 门，覆盖 AC1–AC5）。
 - 2026-12-02（AP-04 / #546）：按 ADR-AP-03 在 `parse_section_headers` 新增 `detect_svn_empty_delete` 与 `SectionHeaders::svn_empty_delete_target`，将已验证的 SVN 空删除元数据 `@@ +1 0,0 @@`（要求 `deleted file mode`、`+++ /dev/null` 或 `+++ <path>\t(nonexistent)` 删除头且其后无非空正文行）直接投影为无 hunk 的安全空文件删除（不向 `diffy` 伪造标准 hunk），统一支持默认应用、`--check`、`--stat` 与 `--numstat`；夹带非空正文、缺失删除头或目标文件非空均 fail-closed 退出非零且零写入。回归：`apply_test::{ap04_svn_empty_delete_apply,ap04_svn_empty_delete_check,ap04_svn_empty_delete_stat,ap04_svn_malformed_body_rejected}`。
+- 2026-12-02（AP-08 / #546）：按 ADR-AP-01 移除 strip 前文本重写，改为在 `-p<n>` 剥离之后经 `project_target` 统一投影已规范化的 `--directory`（覆盖工作树写入、`--index`、`--check`、`--stat`/`--numstat`/`--summary`、`--include`/`--exclude` 与 `patch_targets_with_directory`），且不对 target 内 `..` 二次归一以保持 `resolve_safe` 拒绝逃逸；同步清零 `src/command/apply.rs` 模块注释、`src/cli.rs` `Apply` `about`、`docs/commands/zh-CN/apply.md` 与本开发文档中的 check-only 失真。回归：`command::apply::tests::ap08_directory_p3_targets`、`apply_test::{ap08_directory_p3_worktree,ap08_directory_p3_index,ap08_directory_p3_check,ap08_directory_escape_rejected}`。
+- 2026-12-02（AP-12 / #546）：按 ADR-AP-04 在 `preprocess_patch_hunks` 中于未开启 `--recount` 时拒绝纯 context、无 `+`/`-` 变更的 hunk fragment（退出 128、零写入，且 `--stat`/`--numstat`/`--summary` 不打印成功统计）；有实际增删行的正常 hunk 保持通过。回归：`apply_test::{ap12_noop_check_rejected,ap12_noop_stat_rejected,ap12_noop_apply_rejected,ap12_non_empty_hunk_still_succeeds}`。
+- 2026-12-02（AP-11 / #546）：按 ADR-AP-04 修复 `execute_safe` 标志优先级，使 `--apply` 覆盖 `--check` 与报告标志（`--stat --check --apply`、`--check --apply`、`--numstat --check --apply` 均在校验通过后输出报告并写入工作树；`--stat --check` 无 `--apply` 时只校验并输出统计、不写入；`--stat --apply` 遇不适用 hunk 时退出 1 且零写入），并消除冗余的二次 `prepare_patch_for_apply`。回归：`apply_test::{ap11_stat_check_apply_writes,ap11_check_apply_writes,ap11_numstat_check_apply_writes,ap11_stat_apply_failure_no_write,ap11_stat_check_without_apply_no_write}`。
+- 2026-12-02（AP-06 / #546）：按 ADR-AP-03/04 新增 `--recount` 开关，在 `preprocess_patch_hunks` 中依据 hunk 实际 body 行重算 `@@` 计数（支持不准确行计数补丁与匹配 context 的纯 context no-op fragment，拒绝不匹配 context、截断/畸形 hunk、异常行与逃逸路径，且强制 64 MiB `MAX_PATCH_BYTES` 上限），并将 `--recount` 移出文档 Deferred 列表。回归：`apply_test::{ap06_recount_inaccurate_counts_apply,ap06_recount_check_matching_noop,ap06_recount_check_mismatch_rejected,ap06_recount_stat_and_apply,ap06_recount_escape_rejected,ap06_recount_malformed_rejected}`。
+- 2026-12-02（AP-07 / #546）：按 ADR-AP-05 在 `ApplyArgs` 新增 `--allow-binary-replacement` Git 兼容无动作开关（与 `--binary` 并存），保持既有 literal/delta 解码、preimage OID 校验、长度/畸形拒绝（exit 128）与 `../`/`.libra/` 路径安全边界不变。回归：`apply_test::{ap07_binary_replacement_literal_apply,ap07_binary_replacement_delta_apply,ap07_binary_replacement_preimage_mismatch,ap07_binary_replacement_malformed_rejected,ap07_binary_replacement_escape_rejected}`。

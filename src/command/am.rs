@@ -722,11 +722,11 @@ async fn apply_remaining(
                 state.save().await?;
             }
         }
-        let map_resolver = |oid: &str| -> Option<Vec<u8>> {
-            resolved_bases
-                .get(oid)
-                .cloned()
-                .or_else(|| resolve_local_base_blob(oid))
+        let map_resolver = |oid: &str| -> Result<Option<Vec<u8>>, String> {
+            if let Some(bytes) = resolved_bases.get(oid) {
+                return Ok(Some(bytes.clone()));
+            }
+            resolve_local_base_blob(oid)
         };
         let resolver: crate::command::apply::BaseBlobResolver<'_> = &map_resolver;
         let prepared = match prepare_patch_opts(

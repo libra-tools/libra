@@ -362,10 +362,13 @@ fn open_files_with_permissions(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(storage_error("create directory for", info, error)),
     }
-    if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(info) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm(info, &shared);
-    }
     let parent = open_parent(info)?;
+    if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(info)
+        .map_err(|error| shared_perm_read_error("read core.sharedRepository for", info, error))?
+    {
+        crate::utils::shared_perm::adjust_shared_perm_for_lease_dir(info, &shared)
+            .map_err(|error| shared_perm_write_error("apply shared permissions to", info, error))?;
+    }
     let file = open_leaf(&parent, path, permissions.creation_mode())?;
     if !metadata(&file, path)?.is_file() {
         return Err(storage_error(
@@ -384,10 +387,16 @@ fn open_repository_files(
     path: &Path,
     permissions: LeaseFilePermissions,
 ) -> Result<(File, File), OperationError> {
-    if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(parent_path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm(parent_path, &shared);
-    }
     let parent = open_parent(parent_path)?;
+    if let Some(shared) =
+        crate::utils::shared_perm::get_shared_mode_for_path(parent_path).map_err(|error| {
+            shared_perm_read_error("read core.sharedRepository for", parent_path, error)
+        })?
+    {
+        crate::utils::shared_perm::adjust_shared_perm_for_lease_dir(parent_path, &shared).map_err(
+            |error| shared_perm_write_error("apply shared permissions to", parent_path, error),
+        )?;
+    }
     let file = {
         #[cfg(unix)]
         {
@@ -532,6 +541,26 @@ fn storage_error(action: &str, path: &Path, error: io::Error) -> OperationError 
         "cannot {action} operation scope lease '{}': {error}",
         path.display()
     ))
+}
+
+fn shared_perm_read_error(action: &str, path: &Path, error: io::Error) -> OperationError {
+    OperationError::Cli(
+        crate::utils::error::CliError::fatal(format!(
+            "cannot {action} operation scope lease '{}': {error}",
+            path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed),
+    )
+}
+
+fn shared_perm_write_error(action: &str, path: &Path, error: io::Error) -> OperationError {
+    OperationError::Cli(
+        crate::utils::error::CliError::fatal(format!(
+            "cannot {action} operation scope lease '{}': {error}",
+            path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed),
+    )
 }
 
 fn lock_error(error: TryLockError, key: &str, path: &Path) -> OperationError {

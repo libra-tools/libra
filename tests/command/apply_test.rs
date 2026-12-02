@@ -1,4 +1,4 @@
-//! Integration tests for `libra apply --check`.
+//! Integration tests for `libra apply`.
 //!
 //! Layer: L1 (deterministic; tempdir + isolated HOME, no network).
 
@@ -1987,5 +1987,1639 @@ fn ap04_svn_malformed_body_rejected() {
     assert!(
         stat_out.stdout.is_empty(),
         "AP-04 AC4 --stat must not print misleading stats on malformed SVN body"
+    );
+}
+
+// =========================================================================
+// AP-08 (issues/546.md): post-strip `--directory` projection
+// =========================================================================
+
+fn ap08_setup_p3_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    let dir = p.join("some/sub/dir");
+    std::fs::create_dir_all(&dir).expect("create some/sub/dir");
+    std::fs::write(dir.join("file"), "before\n").expect("write target file");
+    assert_cli_success(&run_libra_command(&["add", "some/sub/dir/file"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track target", "--no-verify"], p),
+        "commit",
+    );
+
+    let patch_path = p.join("ap08.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "diff --git a/one/two/dir/file b/one/two/dir/file\n",
+            "--- a/one/two/dir/file\n",
+            "+++ b/one/two/dir/file\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        ),
+    )
+    .expect("write ap08.patch");
+    (repo, patch_path)
+}
+
+/// AP-08 AC1: `--directory=some/sub -p3 --index` strips `-p3` first and writes
+/// the final working-tree target `some/sub/dir/file`.
+#[test]
+fn ap08_directory_p3_worktree() {
+    let (repo, patch_path) = ap08_setup_p3_repo();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory=some/sub",
+            "-p3",
+            "--index",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-08 AC1 apply --directory=some/sub -p3 --index");
+    assert_eq!(
+        std::fs::read_to_string(p.join("some/sub/dir/file")).expect("read patched target"),
+        "after\n"
+    );
+    assert!(
+        !p.join("one").exists(),
+        "AP-08 AC1 must not leave pre-strip directory components"
+    );
+}
+
+/// AP-08 AC2: `--directory=some/sub -p3 --index` stages the identical final
+/// target content into the index.
+#[test]
+fn ap08_directory_p3_index() {
+    let (repo, patch_path) = ap08_setup_p3_repo();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory=some/sub",
+            "-p3",
+            "--index",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-08 AC2 apply --directory=some/sub -p3 --index");
+
+    let diff_cached = run_libra_command(&["diff", "--cached", "--", "some/sub/dir/file"], p);
+    assert_cli_success(&diff_cached, "diff --cached");
+    let diff_text = String::from_utf8_lossy(&diff_cached.stdout);
+    assert!(
+        diff_text.contains("-before") && diff_text.contains("+after"),
+        "AP-08 AC2 expected staged diff for some/sub/dir/file, got:\n{diff_text}"
+    );
+    let diff_wt = run_libra_command(&["diff", "--", "some/sub/dir/file"], p);
+    assert_cli_success(&diff_wt, "diff worktree vs index");
+    assert!(
+        diff_wt.stdout.is_empty(),
+        "AP-08 AC2 index must match worktree for some/sub/dir/file, got:\n{}",
+        String::from_utf8_lossy(&diff_wt.stdout)
+    );
+}
+
+/// AP-08 AC3: `--check` uses the same post-strip `--directory` projection,
+/// validates cleanly, and leaves the working tree untouched.
+#[test]
+fn ap08_directory_p3_check() {
+    let (repo, patch_path) = ap08_setup_p3_repo();
+    let p = repo.path();
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--check",
+            "--directory=some/sub",
+            "-p3",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-08 AC3 apply --check --directory=some/sub -p3");
+    assert_eq!(
+        std::fs::read_to_string(p.join("some/sub/dir/file")).expect("read target after check"),
+        "before\n",
+        "AP-08 AC3 --check must not modify the working tree"
+    );
+}
+
+/// AP-08 AC5: leading `../` directory escape and post-strip `..` target escape
+/// are rejected with zero writes under the new projection.
+#[test]
+fn ap08_directory_escape_rejected() {
+    let (repo, patch_path) = ap08_setup_p3_repo();
+    let p = repo.path();
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--directory=../escape",
+            "-p3",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "AP-08 AC5 leading ../ directory must exit 128"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unable to normalize directory"),
+        "AP-08 AC5 stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("some/sub/dir/file")).expect("read untouched file"),
+        "before\n"
+    );
+    assert!(!p.parent().expect("parent").join("escape").exists());
+
+    // Also verify a patch whose post-strip path contains `..` is still rejected
+    // even when projected under a valid `--directory=some/sub`.
+    let sneaky = p.join("sneaky.patch");
+    std::fs::write(
+        &sneaky,
+        concat!(
+            "--- /dev/null\n",
+            "+++ b/one/two/../../escape.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+evil\n",
+        ),
+    )
+    .expect("write sneaky.patch");
+    let out2 = run_libra_command(
+        &[
+            "apply",
+            "--directory=some/sub",
+            "-p3",
+            sneaky.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(128),
+        "AP-08 AC5 post-strip .. escape must exit 128"
+    );
+    assert!(!p.join("escape.txt").exists());
+    assert!(!p.join("some/escape.txt").exists());
+}
+
+// =========================================================================
+// AP-12 (issues/546.md): reject pure-context no-op fragments without --recount
+// =========================================================================
+
+const PURE_CONTEXT_NOOP_PATCH: &str = "\
+--- a/f.txt
++++ b/f.txt
+@@ -1,3 +1,3 @@
+ a
+ b
+ c
+";
+
+/// AP-12 AC1: without `--recount`, `--check` rejects a pure-context no-op
+/// fragment with a non-zero exit code.
+#[test]
+fn ap12_noop_check_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("noop.patch");
+    fs::write(&patch_path, PURE_CONTEXT_NOOP_PATCH).expect("write noop.patch");
+
+    let out = run_libra_command(
+        &["apply", "--check", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert!(
+        !out.status.success(),
+        "AP-12 AC1 --check must reject pure-context no-op without --recount"
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+/// AP-12 AC2: without `--recount`, `--stat` rejects a pure-context no-op
+/// fragment and prints no misleading success statistics.
+#[test]
+fn ap12_noop_stat_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("noop.patch");
+    fs::write(&patch_path, PURE_CONTEXT_NOOP_PATCH).expect("write noop.patch");
+
+    let out = run_libra_command(
+        &["apply", "--stat", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert!(
+        !out.status.success(),
+        "AP-12 AC2 --stat must reject pure-context no-op without --recount"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "AP-12 AC2 --stat must not print success statistics, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// AP-12 AC3: without `--recount`, default `apply` rejects a pure-context
+/// no-op fragment with zero writes.
+#[test]
+fn ap12_noop_apply_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("noop.patch");
+    fs::write(&patch_path, PURE_CONTEXT_NOOP_PATCH).expect("write noop.patch");
+
+    let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert!(
+        !out.status.success(),
+        "AP-12 AC3 default apply must reject pure-context no-op without --recount"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nb\nc\n"
+    );
+}
+
+/// AP-12 AC4: normal hunks containing `+`/`-` lines continue to pass `--check`,
+/// `--stat`, and default apply.
+#[test]
+fn ap12_non_empty_hunk_still_succeeds() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("mod.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write mod.patch");
+
+    let check = run_libra_command(
+        &["apply", "--check", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert_cli_success(&check, "AP-12 AC4 --check");
+
+    let stat = run_libra_command(
+        &["apply", "--stat", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert_cli_success(&stat, "AP-12 AC4 --stat");
+    assert!(
+        String::from_utf8_lossy(&stat.stdout).contains("1 file changed"),
+        "AP-12 AC4 stat output"
+    );
+
+    let applied = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert_cli_success(&applied, "AP-12 AC4 apply");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nB\nc\n"
+    );
+}
+
+// =========================================================================
+// AP-11 (issues/546.md): `--apply` overrides `--check`
+// =========================================================================
+
+/// AP-11 AC1: `libra apply --stat --check --apply` prints stat, writes the
+/// working tree, and exits 0.
+#[test]
+fn ap11_stat_check_apply_writes() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("p.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--stat",
+            "--check",
+            "--apply",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-11 AC1 --stat --check --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("f.txt") && stdout.contains("1 file changed"),
+        "AP-11 AC1 expected stat output, got:\n{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nB\nc\n"
+    );
+}
+
+/// AP-11 AC2: `libra apply --check --apply` writes the working tree and exits 0.
+#[test]
+fn ap11_check_apply_writes() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("p.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--check",
+            "--apply",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-11 AC2 --check --apply");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nB\nc\n"
+    );
+}
+
+/// AP-11 AC3: `libra apply --numstat --check --apply` prints numstat, writes
+/// the working tree, and exits 0.
+#[test]
+fn ap11_numstat_check_apply_writes() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("p.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--numstat",
+            "--check",
+            "--apply",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-11 AC3 --numstat --check --apply");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\t1\tf.txt\n");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nB\nc\n"
+    );
+}
+
+/// AP-11 AC4: `libra apply --stat --apply` on a non-applicable hunk exits
+/// non-zero with zero working-tree writes.
+#[test]
+fn ap11_stat_apply_failure_no_write() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "x\ny\nz\n").expect("write f.txt");
+    let patch_path = p.join("p.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--stat",
+            "--apply",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert!(
+        !out.status.success(),
+        "AP-11 AC4 non-applicable --stat --apply must exit non-zero"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "x\ny\nz\n",
+        "AP-11 AC4 must write zero files"
+    );
+}
+
+/// AP-11 AC5: `libra apply --stat --check` (without `--apply`) prints stat,
+/// validates, and does NOT write to the working tree.
+#[test]
+fn ap11_stat_check_without_apply_no_write() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("p.patch");
+    fs::write(&patch_path, MODIFY_PATCH).expect("write patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--stat",
+            "--check",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-11 AC5 --stat --check");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 file changed"),
+        "AP-11 AC5 expected stat output"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nb\nc\n",
+        "AP-11 AC5 --stat --check without --apply must not modify working tree"
+    );
+}
+
+// =========================================================================
+// AP-06 (issues/546.md): `--recount` actual hunk line recounting
+// =========================================================================
+
+/// AP-06 AC1: `--recount` accepts patches with inaccurate `@@` line counts
+/// (both overcounted and undercounted) and applies them cleanly.
+#[test]
+fn ap06_recount_inaccurate_counts_apply() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let overcount = p.join("over.patch");
+    fs::write(
+        &overcount,
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,99 +1,99 @@\n a\n-b\n+B\n c\n",
+    )
+    .expect("write over.patch");
+
+    let out = run_libra_command(
+        &["apply", "--recount", overcount.to_str().expect("utf8 path")],
+        p,
+    );
+    assert_cli_success(&out, "AP-06 AC1 --recount overcount");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nB\nc\n"
+    );
+
+    let undercount = p.join("under.patch");
+    fs::write(
+        &undercount,
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n a\n-B\n+FINAL\n c\n",
+    )
+    .expect("write under.patch");
+    let out2 = run_libra_command(
+        &[
+            "apply",
+            "--recount",
+            undercount.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out2, "AP-06 AC1 --recount undercount");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nFINAL\nc\n"
+    );
+}
+
+/// AP-06 AC2: `--recount --check` accepts a pure-context no-op patch whose
+/// context matches the working tree (pinned `t4136:20-42`).
+#[test]
+fn ap06_recount_check_matching_noop() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    let patch_path = p.join("noop.patch");
+    fs::write(&patch_path, PURE_CONTEXT_NOOP_PATCH).expect("write noop.patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--recount",
+            "--check",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&out, "AP-06 AC2 --recount --check matching no-op");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nb\nc\n"
+    );
+}
+
+/// AP-06 AC3: `--recount --check` rejects a pure-context no-op patch whose
+/// context does NOT match the working tree.
+#[test]
+fn ap06_recount_check_mismatch_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nDIFFERENT\nc\n").expect("write f.txt");
+    let patch_path = p.join("noop.patch");
+    fs::write(&patch_path, PURE_CONTEXT_NOOP_PATCH).expect("write noop.patch");
+
+    let out = run_libra_command(
+        &[
+            "apply",
+            "--recount",
+            "--check",
+            patch_path.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "AP-06 AC3 mismatched pure-context no-op must exit 1"
+    );
+}
+
+/// AP-06 AC4: `--recount --stat` and `--recount --stat --apply` report and
+/// apply patches with inaccurate hunk counts and matching no-op fragments.
+#[test]
+fn ap06_recount_stat_and_apply() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+
+    let bad_count = p.join("bad-count.patch");
+    fs::write(
+        &bad_count,
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,42 +1,42 @@\n a\n-b\n+B\n c\n",
+    )
+    .expect("write bad-count.patch");
+
+    let stat_only = run_libra_command(
+        &[
+            "apply",
+            "--recount",
+            "--stat",
+            bad_count.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&stat_only, "AP-06 AC4 --recount --stat");
+    let stat_text = String::from_utf8_lossy(&stat_only.stdout);
+    assert!(
+        stat_text.contains("f.txt")
+            && stat_text.contains("1 insertion(+)")
+            && stat_text.contains("1 deletion(-)"),
+        "AP-06 AC4 stat output:\n{stat_text}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nb\nc\n",
+        "AP-06 AC4 --recount --stat must not write"
+    );
+
+    let stat_apply = run_libra_command(
+        &[
+            "apply",
+            "--recount",
+            "--stat",
+            "--apply",
+            bad_count.to_str().expect("utf8 path"),
+        ],
+        p,
+    );
+    assert_cli_success(&stat_apply, "AP-06 AC4 --recount --stat --apply");
+    assert!(
+        String::from_utf8_lossy(&stat_apply.stdout).contains("1 file changed"),
+        "AP-06 AC4 --recount --stat --apply stat output"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read"),
+        "a\nB\nc\n"
+    );
+}
+
+/// AP-06 AC5: `--recount` still rejects `../` and `.libra/` escape paths with
+/// zero writes.
+#[test]
+fn ap06_recount_escape_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    for (name, target) in [
+        ("escape-parent.patch", "b/../escape.txt"),
+        ("escape-libra.patch", "b/.libra/evil"),
+    ] {
+        let patch_path = p.join(name);
+        fs::write(
+            &patch_path,
+            format!("--- /dev/null\n+++ {target}\n@@ -0,0 +1,99 @@\n+evil\n"),
+        )
+        .expect("write escape patch");
+        let out = run_libra_command(
+            &[
+                "apply",
+                "--recount",
+                patch_path.to_str().expect("utf8 path"),
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AP-06 AC5 {name} must exit 128"
+        );
+    }
+    assert!(!p.parent().expect("parent").join("escape.txt").exists());
+    assert!(!p.join(".libra/evil").exists());
+}
+
+/// AP-06 AC6: `--recount` rejects truncated or malformed hunks non-zero with
+/// zero writes.
+#[test]
+fn ap06_recount_malformed_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+
+    let bad_patches: &[(&str, &str)] = &[
+        (
+            "unclosed-header.patch",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3\n a\n-b\n+B\n c\n",
+        ),
+        (
+            "non-numeric-range.patch",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -x,y +1,3 @@\n a\n-b\n+B\n c\n",
+        ),
+        (
+            "truncated-empty.patch",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n",
+        ),
+        (
+            "unexpected-body-line.patch",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n a\nGARBAGE\n c\n",
+        ),
+    ];
+
+    for (name, body) in bad_patches {
+        let patch_path = p.join(name);
+        fs::write(&patch_path, body).expect("write malformed patch");
+        let out = run_libra_command(
+            &[
+                "apply",
+                "--recount",
+                patch_path.to_str().expect("utf8 path"),
+            ],
+            p,
+        );
+        assert!(
+            !out.status.success(),
+            "AP-06 AC6 {name} must fail non-zero under --recount"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+            "a\nb\nc\n",
+            "AP-06 AC6 {name} must leave f.txt untouched"
+        );
+    }
+}
+
+// =========================================================================
+// AP-07 (issues/546.md): `--allow-binary-replacement` compatibility switch
+// =========================================================================
+
+const AP07_B85: &[u8; 85] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+fn ap07_binary_hunk(kind: &str, payload: &[u8]) -> String {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(payload).expect("deflate payload");
+    let deflated = encoder.finish().expect("finish deflate");
+
+    let mut out = format!("GIT binary patch\n{kind} {}\n", payload.len());
+    for chunk in deflated.chunks(52) {
+        let len_char = if chunk.len() <= 26 {
+            (b'A' + chunk.len() as u8 - 1) as char
+        } else {
+            (b'a' + chunk.len() as u8 - 27) as char
+        };
+        out.push(len_char);
+        for group in chunk.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..group.len()].copy_from_slice(group);
+            let mut acc = u32::from_be_bytes(buf);
+            let mut chars = [0u8; 5];
+            for slot in (0..5).rev() {
+                chars[slot] = AP07_B85[(acc % 85) as usize];
+                acc /= 85;
+            }
+            out.push_str(std::str::from_utf8(&chars).expect("ascii"));
+        }
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
+fn ap07_delta_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn ap07_git_delta(base: &[u8], copy_len: usize, tail: &[u8]) -> Vec<u8> {
+    let mut delta = Vec::new();
+    ap07_delta_varint(base.len() as u64, &mut delta);
+    ap07_delta_varint((copy_len + tail.len()) as u64, &mut delta);
+    assert!(copy_len > 0 && copy_len < 256);
+    delta.push(0x80 | 0x10);
+    delta.push(copy_len as u8);
+    for chunk in tail.chunks(127) {
+        delta.push(chunk.len() as u8);
+        delta.extend_from_slice(chunk);
+    }
+    delta
+}
+
+/// AP-07 AC1: `--allow-binary-replacement` accepts and applies a valid literal
+/// binary patch.
+#[test]
+fn ap07_binary_replacement_literal_apply() {
+    let repo = init_repo();
+    let p = repo.path();
+    let payload: Vec<u8> = b"\x00\x01\x02literal-bin-\xff\xfe\x00".to_vec();
+    let patch = format!(
+        "diff --git a/bin.dat b/bin.dat\n\
+         new file mode 100644\n\
+         {}",
+        ap07_binary_hunk("literal", &payload)
+    );
+    let out = run_libra_command_with_stdin(&["apply", "--allow-binary-replacement"], p, &patch);
+    assert_cli_success(&out, "AP-07 AC1 --allow-binary-replacement literal");
+    assert_eq!(fs::read(p.join("bin.dat")).expect("read bin.dat"), payload);
+}
+
+/// AP-07 AC2: `--allow-binary-replacement` applies a valid delta binary patch
+/// when the recorded preimage matches the current file.
+#[test]
+fn ap07_binary_replacement_delta_apply() {
+    let repo = init_repo();
+    let p = repo.path();
+    let base: Vec<u8> = (0u8..64).collect();
+    fs::write(p.join("bin.dat"), &base).expect("write base");
+    let hash_out = run_libra_command(&["hash-object", "bin.dat"], p);
+    assert_cli_success(&hash_out, "hash-object base");
+    let pre_oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+
+    let tail = b"\x00TAIL\xff";
+    let delta = ap07_git_delta(&base, 32, tail);
+    let patch = format!(
+        "diff --git a/bin.dat b/bin.dat\n\
+         index {pre_oid}..1111111111111111111111111111111111111111 100644\n\
+         {}",
+        ap07_binary_hunk("delta", &delta)
+    );
+    let out = run_libra_command_with_stdin(&["apply", "--allow-binary-replacement"], p, &patch);
+    assert_cli_success(&out, "AP-07 AC2 --allow-binary-replacement delta");
+
+    let mut expected = base[..32].to_vec();
+    expected.extend_from_slice(tail);
+    assert_eq!(fs::read(p.join("bin.dat")).expect("read bin.dat"), expected);
+}
+
+/// AP-07 AC3: `--allow-binary-replacement` rejects a delta binary patch whose
+/// preimage does not match the current file and leaves zero writes.
+#[test]
+fn ap07_binary_replacement_preimage_mismatch() {
+    let repo = init_repo();
+    let p = repo.path();
+    let current: Vec<u8> = (10u8..74).collect();
+    fs::write(p.join("bin.dat"), &current).expect("write current");
+
+    let stale_base: Vec<u8> = (0u8..64).collect();
+    let delta = ap07_git_delta(&stale_base, 32, b"NEW");
+    let patch = format!(
+        "diff --git a/bin.dat b/bin.dat\n\
+         index deadbeefdeadbeefdeadbeefdeadbeefdeadbeef..1111111111111111111111111111111111111111 100644\n\
+         {}",
+        ap07_binary_hunk("delta", &delta)
+    );
+    let out = run_libra_command_with_stdin(&["apply", "--allow-binary-replacement"], p, &patch);
+    assert!(
+        !out.status.success(),
+        "AP-07 AC3 preimage mismatch must exit non-zero"
+    );
+    assert_eq!(fs::read(p.join("bin.dat")).expect("read bin.dat"), current);
+}
+
+/// AP-07 AC4: `--allow-binary-replacement` rejects malformed or length-mismatched
+/// binary hunks with exit 128 and zero writes.
+#[test]
+fn ap07_binary_replacement_malformed_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    fs::write(p.join("bin.dat"), b"original").expect("write original");
+
+    let declared_mismatch =
+        ap07_binary_hunk("literal", b"short").replace("literal 5", "literal 99");
+    let bad_patches: &[(&str, String)] = &[
+        (
+            "length-mismatch",
+            format!("diff --git a/bin.dat b/bin.dat\n{declared_mismatch}"),
+        ),
+        (
+            "corrupt-base85",
+            "diff --git a/bin.dat b/bin.dat\nGIT binary patch\nliteral 4\nA!!!!\n\n".to_string(),
+        ),
+    ];
+
+    for (name, patch) in bad_patches {
+        let out = run_libra_command_with_stdin(&["apply", "--allow-binary-replacement"], p, patch);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AP-07 AC4 {name} must exit 128, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(p.join("bin.dat")).expect("read bin.dat"),
+            b"original",
+            "AP-07 AC4 {name} must write zero bytes"
+        );
+    }
+}
+
+/// AP-07 AC5: `--allow-binary-replacement` still rejects `../` and `.libra/`
+/// escape paths with zero writes.
+#[test]
+fn ap07_binary_replacement_escape_rejected() {
+    let repo = init_repo();
+    let p = repo.path();
+    let hunk = ap07_binary_hunk("literal", b"\x00evil\x00");
+
+    for (name, header) in [
+        (
+            "parent-escape",
+            "diff --git a/../escape.bin b/../escape.bin\nnew file mode 100644\n",
+        ),
+        (
+            "libra-escape",
+            "diff --git a/.libra/evil.bin b/.libra/evil.bin\nnew file mode 100644\n",
+        ),
+    ] {
+        let patch = format!("{header}{hunk}");
+        let out = run_libra_command_with_stdin(&["apply", "--allow-binary-replacement"], p, &patch);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AP-07 AC5 {name} must exit 128"
+        );
+    }
+    assert!(!p.parent().expect("parent").join("escape.bin").exists());
+    assert!(!p.join(".libra/evil.bin").exists());
+}
+
+// =========================================================================
+// Codex R1 Regression Tests: symlink ancestor escape, cumulative binary
+// memory budget, CRLF preservation under --recount, format-patch signatures
+// =========================================================================
+
+#[cfg(unix)]
+#[test]
+fn apply_security_rejects_multisection_symlink_ancestor_escape() {
+    let repo = init_repo();
+    let p = repo.path();
+    let outside = tempdir().expect("outside tempdir");
+    let outside_str = outside.path().to_str().expect("utf8 outside path");
+
+    // (a) Section 1 creates symlink `a -> outside`, Section 2 writes `a/evil`.
+    let forward_patch = format!(
+        "diff --git a/a b/a\n\
+         new file mode 120000\n\
+         --- /dev/null\n\
+         +++ b/a\n\
+         @@ -0,0 +1 @@\n\
+         +{outside_str}\n\
+         \\ No newline at end of file\n\
+         diff --git a/a/evil b/a/evil\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ b/a/evil\n\
+         @@ -0,0 +1 @@\n\
+         +pwned\n"
+    );
+
+    for args in [
+        &["apply"][..],
+        &["apply", "--check"][..],
+        &["apply", "--cached"][..],
+        &["apply", "--index"][..],
+    ] {
+        let out = run_libra_command_with_stdin(args, p, &forward_patch);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must reject symlink-then-descendant patch, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!p.join("a").exists() && p.join("a").symlink_metadata().is_err());
+        assert!(!outside.path().join("evil").exists());
+    }
+
+    // (b) Reverse order: Section 1 creates `a/child`, Section 2 creates symlink `a -> outside`.
+    let reverse_patch = format!(
+        "diff --git a/a/child b/a/child\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ b/a/child\n\
+         @@ -0,0 +1 @@\n\
+         +hello\n\
+         diff --git a/a b/a\n\
+         new file mode 120000\n\
+         --- /dev/null\n\
+         +++ b/a\n\
+         @@ -0,0 +1 @@\n\
+         +{outside_str}\n\
+         \\ No newline at end of file\n"
+    );
+    let out_rev = run_libra_command_with_stdin(&["apply"], p, &reverse_patch);
+    assert_eq!(
+        out_rev.status.code(),
+        Some(128),
+        "reverse descendant-then-symlink patch must exit 128, stderr: {}",
+        String::from_utf8_lossy(&out_rev.stderr)
+    );
+    assert!(!p.join("a").exists() && p.join("a").symlink_metadata().is_err());
+    assert!(!p.join("a/child").exists());
+    assert!(!outside.path().join("child").exists());
+
+    // (c) Regular file vs directory D/F collision across sections (both orders).
+    let df_patch = concat!(
+        "diff --git a/df b/df\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/df\n",
+        "@@ -0,0 +1 @@\n",
+        "+file\n",
+        "diff --git a/df/sub b/df/sub\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/df/sub\n",
+        "@@ -0,0 +1 @@\n",
+        "+child\n",
+    );
+    let out_df = run_libra_command_with_stdin(&["apply"], p, df_patch);
+    assert_eq!(
+        out_df.status.code(),
+        Some(128),
+        "file/directory collision across sections must exit 128, stderr: {}",
+        String::from_utf8_lossy(&out_df.stderr)
+    );
+    assert!(!p.join("df").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_security_existing_symlink_parent_never_followed_on_apply_delete_chmod() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = init_repo();
+    let p = repo.path();
+    let outside = tempdir().expect("outside tempdir");
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "safe\n").expect("write victim");
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).expect("chmod victim");
+    symlink(outside.path(), p.join("link")).expect("create symlink parent");
+
+    let modify_patch = "diff --git a/link/victim.txt b/link/victim.txt\n--- a/link/victim.txt\n+++ b/link/victim.txt\n@@ -1 +1 @@\n-safe\n+pwned\n";
+    let delete_patch = "diff --git a/link/victim.txt b/link/victim.txt\ndeleted file mode 100644\n--- a/link/victim.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-safe\n";
+    let chmod_patch =
+        "diff --git a/link/victim.txt b/link/victim.txt\nold mode 100644\nnew mode 100755\n";
+
+    for (label, args, patch) in [
+        ("modify", &["apply"][..], modify_patch),
+        ("modify --index", &["apply", "--index"][..], modify_patch),
+        ("delete", &["apply"][..], delete_patch),
+        ("chmod", &["apply"][..], chmod_patch),
+    ] {
+        let out = run_libra_command_with_stdin(args, p, patch);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label} through existing symlink parent must exit 128, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&victim).expect("read victim"), "safe\n");
+        assert_eq!(
+            fs::symlink_metadata(&victim)
+                .expect("stat victim")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+}
+
+#[test]
+fn apply_security_rejects_multi_hunk_binary_cumulative_memory_bomb() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    // 5 x 16 MiB = 80 MiB of zero-filled literal payloads: each individual hunk
+    // is well below the 64 MiB single-hunk cap and the compressed patch is only
+    // ~100 KiB, but the cumulative inflated output exceeds the 64 MiB budget.
+    let zeros_16m = vec![0u8; 16 * 1024 * 1024];
+    let hunk = ap07_binary_hunk("literal", &zeros_16m);
+    let mut patch = String::with_capacity(hunk.len() * 5 + 512);
+    for i in 0..5 {
+        patch.push_str(&format!(
+            "diff --git a/bomb{i}.bin b/bomb{i}.bin\nnew file mode 100644\n{hunk}"
+        ));
+    }
+    assert!(
+        patch.len() < 1024 * 1024,
+        "compressed multi-hunk patch should remain compact (<1 MiB), got {} bytes",
+        patch.len()
+    );
+
+    for args in [
+        &["apply"][..],
+        &["apply", "--check"][..],
+        &["apply", "--allow-binary-replacement"][..],
+    ] {
+        let out = run_libra_command_with_stdin(args, p, &patch);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must reject multi-hunk binary bomb with exit 128, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("64 MiB limit"),
+            "{args:?} expected cumulative limit error, got: {stderr}"
+        );
+        for i in 0..5 {
+            assert!(
+                !p.join(format!("bomb{i}.bin")).exists(),
+                "{args:?} must write zero files on budget rejection"
+            );
+        }
+    }
+}
+
+#[test]
+fn apply_recount_preserves_crlf_line_endings() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    // (a) Full CRLF patch with intentionally wrong hunk header counts.
+    fs::write(p.join("crlf.txt"), b"a\r\nb\r\nc\r\n").expect("write crlf.txt");
+    let crlf_patch =
+        "--- a/crlf.txt\r\n+++ b/crlf.txt\r\n@@ -1,99 +1,99 @@\r\n a\r\n-b\r\n+B\r\n c\r\n";
+    let out = run_libra_command_with_stdin(&["apply", "--recount"], p, crlf_patch);
+    assert_cli_success(&out, "apply --recount CRLF");
+    assert_eq!(
+        fs::read(p.join("crlf.txt")).expect("read crlf.txt"),
+        b"a\r\nB\r\nc\r\n",
+        "apply --recount must preserve exact CRLF bytes"
+    );
+
+    // (b) Git-style CRLF diff with `\ No newline at end of file` and wrong counts.
+    fs::write(p.join("crlf_noeol.txt"), b"a\r\nb").expect("write crlf_noeol.txt");
+    let noeol_patch = "diff --git a/crlf_noeol.txt b/crlf_noeol.txt\n\
+                       --- a/crlf_noeol.txt\n\
+                       +++ b/crlf_noeol.txt\n\
+                       @@ -1,99 +1,99 @@\n\
+                       \x20a\r\n\
+                       -b\n\
+                       \\ No newline at end of file\n\
+                       +B\n\
+                       \\ No newline at end of file\n";
+    let out2 = run_libra_command_with_stdin(&["apply", "--recount"], p, noeol_patch);
+    assert_cli_success(&out2, "apply --recount CRLF no-eol");
+    assert_eq!(
+        fs::read(p.join("crlf_noeol.txt")).expect("read crlf_noeol.txt"),
+        b"a\r\nB",
+        "apply --recount must preserve CRLF + missing final newline"
+    );
+}
+
+#[test]
+fn apply_recount_accepts_format_patch_signatures_and_dash_space_deletions() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    // (a) format-patch email with LF `-- \n2.47.0\n\n` (both right and wrong counts).
+    for (label, header) in [
+        ("right-counts", "@@ -1,3 +1,3 @@"),
+        ("wrong-counts", "@@ -1,99 +1,99 @@"),
+    ] {
+        fs::write(p.join("f.txt"), b"a\nb\nc\n").expect("write f.txt");
+        let fp = format!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n\
+             From: Test <test@example.com>\n\
+             Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+             Subject: [PATCH] update f\n\
+             \n\
+             ---\n\
+              f.txt | 2 +-\n\
+              1 file changed, 1 insertion(+), 1 deletion(-)\n\
+             \n\
+             diff --git a/f.txt b/f.txt\n\
+             --- a/f.txt\n\
+             +++ b/f.txt\n\
+             {header}\n\
+             \x20a\n\
+             -b\n\
+             +B\n\
+             \x20c\n\
+             -- \n\
+             2.47.0\n\
+             \n"
+        );
+        let out = run_libra_command_with_stdin(&["apply", "--recount"], p, &fp);
+        assert_cli_success(&out, &format!("apply --recount format-patch LF {label}"));
+        assert_eq!(fs::read(p.join("f.txt")).expect("read f.txt"), b"a\nB\nc\n");
+    }
+
+    // (b) CRLF format-patch email with `-- \r\nlibra 0.30.805\r\n\r\n` and wrong counts.
+    fs::write(p.join("fc.txt"), b"a\r\nb\r\nc\r\n").expect("write fc.txt");
+    let fp_crlf = "diff --git a/fc.txt b/fc.txt\r\n\
+                   --- a/fc.txt\r\n\
+                   +++ b/fc.txt\r\n\
+                   @@ -1,99 +1,99 @@\r\n\
+                   \x20a\r\n\
+                   -b\r\n\
+                   +B\r\n\
+                   \x20c\r\n\
+                   -- \r\n\
+                   libra 0.30.805\r\n\
+                   \r\n";
+    let out_crlf = run_libra_command_with_stdin(&["apply", "--recount"], p, fp_crlf);
+    assert_cli_success(&out_crlf, "apply --recount format-patch CRLF");
+    assert_eq!(
+        fs::read(p.join("fc.txt")).expect("read fc.txt"),
+        b"a\r\nB\r\nc\r\n"
+    );
+
+    // (c) Genuine deletion of `- ` mid-hunk, at EOF, and directly before a signature.
+    fs::write(p.join("d1.txt"), b"a\n- \nc\n").expect("write d1.txt");
+    let dash_mid = "diff --git a/d1.txt b/d1.txt\n--- a/d1.txt\n+++ b/d1.txt\n@@ -1,99 +1,99 @@\n a\n-- \n c\n";
+    let out_d1 = run_libra_command_with_stdin(&["apply", "--recount"], p, dash_mid);
+    assert_cli_success(&out_d1, "delete '- ' mid-hunk");
+    assert_eq!(fs::read(p.join("d1.txt")).expect("read d1.txt"), b"a\nc\n");
+
+    fs::write(p.join("d2.txt"), b"a\n- \n").expect("write d2.txt");
+    let dash_eof =
+        "diff --git a/d2.txt b/d2.txt\n--- a/d2.txt\n+++ b/d2.txt\n@@ -1,99 +1,99 @@\n a\n-- \n";
+    let out_d2 = run_libra_command_with_stdin(&["apply", "--recount"], p, dash_eof);
+    assert_cli_success(&out_d2, "delete '- ' at EOF");
+    assert_eq!(fs::read(p.join("d2.txt")).expect("read d2.txt"), b"a\n");
+
+    fs::write(p.join("d3.txt"), b"a\n- \n").expect("write d3.txt");
+    let dash_before_sig = "diff --git a/d3.txt b/d3.txt\n--- a/d3.txt\n+++ b/d3.txt\n@@ -1,99 +1,99 @@\n a\n-- \n-- \n2.47.0\n";
+    let out_d3 = run_libra_command_with_stdin(&["apply", "--recount"], p, dash_before_sig);
+    assert_cli_success(&out_d3, "delete '- ' before signature");
+    assert_eq!(fs::read(p.join("d3.txt")).expect("read d3.txt"), b"a\n");
+
+    // (d) Malformed junk lines inside a hunk body are still rejected.
+    fs::write(p.join("bad.txt"), b"a\nb\nc\n").expect("write bad.txt");
+    let junk_before_next_hunk = "diff --git a/bad.txt b/bad.txt\n--- a/bad.txt\n+++ b/bad.txt\n@@ -1,3 +1,3 @@\n a\n-- \nGARBAGE\n@@ -2,1 +2,1 @@\n-b\n+B\n";
+    let out_bad = run_libra_command_with_stdin(&["apply", "--recount"], p, junk_before_next_hunk);
+    assert!(
+        !out_bad.status.success(),
+        "junk between hunks must still fail under --recount"
+    );
+    assert_eq!(
+        fs::read(p.join("bad.txt")).expect("read bad.txt"),
+        b"a\nb\nc\n"
+    );
+}
+
+// =========================================================================
+// Codex R2 Regression Tests: --cached mode preservation, FIFO non-blocking,
+// --index filemode mismatch, and file-to-directory replacement
+// =========================================================================
+
+#[cfg(unix)]
+#[test]
+fn apply_cached_preserves_existing_executable_and_symlink_modes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = init_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], p),
+        "config name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e.com"], p),
+        "config email",
+    );
+
+    fs::write(p.join("run.sh"), "#!/bin/sh\necho old\n").expect("write run.sh");
+    fs::set_permissions(p.join("run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod run.sh");
+    symlink("old-target", p.join("mylink")).expect("create mylink");
+    assert_cli_success(
+        &run_libra_command(&["add", "run.sh", "mylink"], p),
+        "add exec and symlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // 1. Patch executable file via --cached without a mode header: must stay 100755.
+    let exec_patch =
+        "--- a/run.sh\n+++ b/run.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo old\n+echo new\n";
+    let out_exec = run_libra_command_with_stdin(&["apply", "--cached"], p, exec_patch);
+    assert_cli_success(&out_exec, "apply --cached on 100755");
+    assert_eq!(
+        fs::read_to_string(p.join("run.sh")).expect("read worktree run.sh"),
+        "#!/bin/sh\necho old\n",
+        "--cached must leave worktree run.sh untouched"
+    );
+
+    // 2. Patch symlink via --cached without a mode header: must stay 120000.
+    let sym_patch = "diff --git a/mylink b/mylink\n\
+                     --- a/mylink\n\
+                     +++ b/mylink\n\
+                     @@ -1 +1 @@\n\
+                     -old-target\n\
+                     \\ No newline at end of file\n\
+                     +new-target\n\
+                     \\ No newline at end of file\n";
+    let out_sym = run_libra_command_with_stdin(&["apply", "--cached"], p, sym_patch);
+    assert_cli_success(&out_sym, "apply --cached on 120000");
+    assert_eq!(
+        fs::read_link(p.join("mylink")).expect("readlink mylink"),
+        std::path::Path::new("old-target"),
+        "--cached must leave worktree symlink untouched"
+    );
+
+    // 3. Brand-new file via --cached without mode header still gets 100644.
+    let new_patch = "--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+hello\n";
+    let out_new = run_libra_command_with_stdin(&["apply", "--cached"], p, new_patch);
+    assert_cli_success(&out_new, "apply --cached new file");
+
+    let stage = run_libra_command(&["ls-files", "--stage"], p);
+    assert_cli_success(&stage, "ls-files --stage");
+    let stage_out = String::from_utf8_lossy(&stage.stdout);
+    assert!(
+        stage_out
+            .lines()
+            .any(|line| line.starts_with("100755 ") && line.ends_with("\trun.sh")),
+        "run.sh must retain mode 100755 in index:\n{stage_out}"
+    );
+    assert!(
+        stage_out
+            .lines()
+            .any(|line| line.starts_with("120000 ") && line.ends_with("\tmylink")),
+        "mylink must retain mode 120000 in index:\n{stage_out}"
+    );
+    assert!(
+        stage_out
+            .lines()
+            .any(|line| line.starts_with("100644 ") && line.ends_with("\tfresh.txt")),
+        "fresh.txt must receive mode 100644 in index:\n{stage_out}"
+    );
+
+    // Verify the cached symlink blob actually updated to `new-target`.
+    let sym_oid = stage_out
+        .lines()
+        .find(|line| line.ends_with("\tmylink"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .expect("mylink oid");
+    let cat = run_libra_command(&["cat-file", "-p", sym_oid], p);
+    assert_cli_success(&cat, "cat-file mylink");
+    assert_eq!(cat.stdout, b"new-target");
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_rejects_fifo_target_without_hanging() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let repo = init_repo();
+    let p = repo.path();
+    let fifo = p.join("pipe.txt");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+    // SAFETY: `c_fifo` is a valid NUL-terminated path inside our tempdir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let patch = "--- a/pipe.txt\n+++ b/pipe.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    for args in [&["apply"][..], &["apply", "--index"][..]] {
+        let out = run_libra_command_with_stdin(args, p, patch);
+        assert!(
+            !out.status.success(),
+            "{args:?} targeting a FIFO must fail immediately without hanging"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_index_rejects_worktree_mode_mismatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], p),
+        "config name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e.com"], p),
+        "config email",
+    );
+    fs::write(p.join("f.txt"), "a\nb\nc\n").expect("write f.txt");
+    fs::set_permissions(p.join("f.txt"), fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // Unstaged chmod +x makes worktree mode diverge from 100644 index entry.
+    fs::set_permissions(p.join("f.txt"), fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let out = run_libra_command_with_stdin(&["apply", "--index"], p, MODIFY_PATCH);
+    assert!(
+        !out.status.success(),
+        "apply --index must reject worktree/index mode mismatch when core.filemode=true"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not match index"),
+        "expected 'does not match index', got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nb\nc\n",
+        "worktree must remain untouched on mode mismatch"
+    );
+
+    // With core.filemode=false, the executable bit difference is ignored.
+    assert_cli_success(
+        &run_libra_command(&["config", "core.filemode", "false"], p),
+        "set core.filemode false",
+    );
+    let out_ok = run_libra_command_with_stdin(&["apply", "--index"], p, MODIFY_PATCH);
+    assert_cli_success(&out_ok, "apply --index with core.filemode=false");
+    assert_eq!(
+        fs::read_to_string(p.join("f.txt")).expect("read f.txt"),
+        "a\nB\nc\n"
+    );
+}
+
+#[test]
+fn apply_file_to_directory_replacement_succeeds_and_rejects_symlink_ancestor() {
+    let forward_patch = concat!(
+        "diff --git a/a b/a\n",
+        "deleted file mode 100644\n",
+        "--- a/a\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-hello\n",
+        "diff --git a/a/b b/a/b\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/a/b\n",
+        "@@ -0,0 +1 @@\n",
+        "+child\n",
+    );
+    let reverse_order_patch = concat!(
+        "diff --git a/a/b b/a/b\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/a/b\n",
+        "@@ -0,0 +1 @@\n",
+        "+child\n",
+        "diff --git a/a b/a\n",
+        "deleted file mode 100644\n",
+        "--- a/a\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-hello\n",
+    );
+
+    let init_with_file_a = || {
+        let repo = init_repo();
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], p),
+            "config name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e.com"], p),
+            "config email",
+        );
+        fs::write(p.join("a"), "hello\n").expect("write a");
+        assert_cli_success(&run_libra_command(&["add", "a"], p), "add a");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit a",
+        );
+        repo
+    };
+
+    // (a) Default worktree apply: delete a, add a/b
+    let repo1 = init_with_file_a();
+    let out1 = run_libra_command_with_stdin(&["apply"], repo1.path(), forward_patch);
+    assert_cli_success(&out1, "default apply file-to-dir");
+    assert_eq!(
+        fs::read_to_string(repo1.path().join("a/b")).expect("read a/b"),
+        "child\n"
+    );
+
+    // (b) Reverse section order: add a/b, delete a
+    let repo2 = init_with_file_a();
+    let out2 = run_libra_command_with_stdin(&["apply"], repo2.path(), reverse_order_patch);
+    assert_cli_success(&out2, "reverse-order apply file-to-dir");
+    assert_eq!(
+        fs::read_to_string(repo2.path().join("a/b")).expect("read a/b"),
+        "child\n"
+    );
+
+    // (c) --index and --cached file-to-dir replacement
+    let repo3 = init_with_file_a();
+    let out3 = run_libra_command_with_stdin(&["apply", "--index"], repo3.path(), forward_patch);
+    assert_cli_success(&out3, "apply --index file-to-dir");
+    assert_eq!(
+        fs::read_to_string(repo3.path().join("a/b")).expect("read a/b"),
+        "child\n"
+    );
+    let stage3 = run_libra_command(&["ls-files", "--stage"], repo3.path());
+    assert_cli_success(&stage3, "ls-files --stage after --index");
+    let stage3_out = String::from_utf8_lossy(&stage3.stdout);
+    assert!(
+        stage3_out.lines().any(|line| line.ends_with("\ta/b")),
+        "expected a/b staged:\n{stage3_out}"
+    );
+    assert!(
+        !stage3_out.lines().any(|line| line.ends_with("\ta")),
+        "old file a must be removed from index:\n{stage3_out}"
+    );
+
+    let repo4 = init_with_file_a();
+    let out4 = run_libra_command_with_stdin(&["apply", "--cached"], repo4.path(), forward_patch);
+    assert_cli_success(&out4, "apply --cached file-to-dir");
+    assert!(
+        repo4.path().join("a").is_file(),
+        "--cached must leave worktree file a untouched"
+    );
+    let stage4 = run_libra_command(&["ls-files", "--stage"], repo4.path());
+    assert_cli_success(&stage4, "ls-files --stage after --cached");
+    let stage4_out = String::from_utf8_lossy(&stage4.stdout);
+    assert!(stage4_out.lines().any(|line| line.ends_with("\ta/b")));
+    assert!(!stage4_out.lines().any(|line| line.ends_with("\ta")));
+
+    // (d) Existing symlink parent above `a` must still be rejected fail-closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let repo5 = init_repo();
+        let outside = tempdir().expect("outside");
+        fs::write(outside.path().join("a"), "hello\n").expect("write outside a");
+        symlink(outside.path(), repo5.path().join("link")).expect("create link");
+        let symlink_patch = concat!(
+            "diff --git a/link/a b/link/a\n",
+            "deleted file mode 100644\n",
+            "--- a/link/a\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-hello\n",
+            "diff --git a/link/a/b b/link/a/b\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/link/a/b\n",
+            "@@ -0,0 +1 @@\n",
+            "+child\n",
+        );
+        let out5 = run_libra_command_with_stdin(&["apply"], repo5.path(), symlink_patch);
+        assert_eq!(
+            out5.status.code(),
+            Some(128),
+            "symlink parent above deleted file must exit 128, stderr: {}",
+            String::from_utf8_lossy(&out5.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("a")).expect("outside a intact"),
+            "hello\n"
+        );
+        assert!(!outside.path().join("a/b").exists());
+    }
+}
+
+#[test]
+fn apply_three_way_resolves_abbreviated_packed_base_after_repack() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    let base_content = "line1\nline2\nline3\nline4\nline5\nline6\n";
+    fs::write(p.join("story.txt"), base_content).expect("write story.txt");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "config user.email",
+    );
+    assert_cli_success(&run_libra_command(&["add", "story.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial story"], p),
+        "commit",
+    );
+
+    // Record the committed base blob OID from `ls-files --stage`.
+    let stage_out = run_libra_command(&["ls-files", "--stage", "story.txt"], p);
+    assert_cli_success(&stage_out, "ls-files --stage");
+    let stage_text = String::from_utf8_lossy(&stage_out.stdout);
+    let base_oid = stage_text
+        .split_whitespace()
+        .nth(1)
+        .expect("stage output must contain blob OID")
+        .to_string();
+    assert!(
+        base_oid.len() >= 40,
+        "expected full blob OID, got: {base_oid}"
+    );
+    let base_short = &base_oid[..7];
+
+    // Repack all objects into a packfile and prune loose objects.
+    let repack_out = run_libra_command(&["repack", "-a", "-d"], p);
+    assert_cli_success(&repack_out, "repack -a -d");
+
+    // Verify the base blob is NO LONGER loose and lives only inside a packfile.
+    let loose_path = p
+        .join(".libra")
+        .join("objects")
+        .join(&base_oid[..2])
+        .join(&base_oid[2..]);
+    assert!(
+        !loose_path.exists(),
+        "repack -a -d must remove loose base blob at {}",
+        loose_path.display()
+    );
+    let pack_dir = p.join(".libra").join("objects").join("pack");
+    let has_pack_and_idx = fs::read_dir(&pack_dir)
+        .expect("read pack dir")
+        .flatten()
+        .any(|entry| {
+            let path = entry.path();
+            path.extension().is_some_and(|ext| ext == "idx")
+                && path.with_extension("pack").is_file()
+        });
+    assert!(
+        has_pack_and_idx,
+        "expected packed .pack + .idx under {}",
+        pack_dir.display()
+    );
+
+    // Diverge line 1 in the working tree so direct apply fails on context mismatch,
+    // forcing `--3way` to look up the abbreviated base blob in the packfile.
+    fs::write(
+        p.join("story.txt"),
+        "LINE1_OURS\nline2\nline3\nline4\nline5\nline6\n",
+    )
+    .expect("diverge worktree");
+
+    let patch = format!(
+        "diff --git a/story.txt b/story.txt\n\
+         index {base_short}..1111111 100644\n\
+         --- a/story.txt\n\
+         +++ b/story.txt\n\
+         @@ -1,6 +1,6 @@\n\
+         \x20line1\n\
+         \x20line2\n\
+         -line3\n\
+         +LINE3_THEIRS\n\
+         \x20line4\n\
+         \x20line5\n\
+         \x20line6\n"
+    );
+
+    // Without `--3way`, the diverged context must fail to apply.
+    let plain = run_libra_command_with_stdin(&["apply"], p, &patch);
+    assert!(
+        !plain.status.success(),
+        "plain apply should fail on diverged context"
+    );
+
+    // With `--3way`, abbreviated packed base OID resolves cleanly and merges!
+    let three_way = run_libra_command_with_stdin(&["apply", "--3way"], p, &patch);
+    assert_cli_success(&three_way, "apply --3way against packed abbreviated base");
+
+    let expected = "LINE1_OURS\nline2\nLINE3_THEIRS\nline4\nline5\nline6\n";
+    assert_eq!(
+        fs::read_to_string(p.join("story.txt")).expect("read merged story.txt"),
+        expected
     );
 }

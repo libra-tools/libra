@@ -687,7 +687,7 @@ entry **D10** for the restart conditions.
 ### `--recurse-submodules` is intentionally unsupported
 
 Per the broader product boundary on submodules (no submodule subcommand surface),
-`clone --recurse-submodules` is also unsupported. See
+`--recurse-submodules[=<pathspec>]` and its alias `--recursive[=<pathspec>]` are explicitly rejected before remote discovery or directory creation (`LBR-UNSUPPORTED-001`, exit `128`): the clone is rejected because Libra does not implement submodules. Passing `--no-recurse-submodules` or `--no-recursive` is accepted as Git's default no-op (when both positive and negative flags are given, the last one wins). See
 [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
 entries **D1** (submodule) and **D4** (clone --recurse-submodules) for restart
 conditions.
@@ -722,7 +722,7 @@ not, because its operation-log model fetches all refs by design.
 | Shared object store | `--shared` / `-s` | N/A | guarded alternate for local Libra source; v1 still copies objects; explicit use on other sources warns |
 | Dissociate from reference | `--dissociate` | N/A | disables shared alternate registration; fetched objects are already copied |
 | No hardlinks | `--no-hardlinks` | N/A | Force copying local objects instead of hard-linking |
-| Recurse submodules | `--recurse-submodules` | N/A | N/A (no submodules) |
+| Recurse submodules | `--recurse-submodules` | N/A | Explicitly rejected (`LBR-UNSUPPORTED-001`, exit 128); `--no-recurse-submodules` / `--no-recursive` accepted as default |
 | Shallow submodules | `--shallow-submodules` | N/A | N/A |
 | Separate git dir | `--separate-git-dir=<dir>` | N/A | N/A (removed) |
 | Template directory | `--template=<dir>` | N/A | N/A (handled by init internally) |
@@ -747,6 +747,8 @@ Every `CloneError` variant maps to an explicit `StableErrorCode` -- no message s
 |----------|-----------|------|------|
 | Cannot infer destination path | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
 | `--bundle-uri` combined with `--depth` / `--shallow-since` / `--shallow-exclude` | `LBR-CLI-002` | 129 (Git exits 128) | None (`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`) |
+| `--recurse-submodules` / `--recursive` specified | `LBR-UNSUPPORTED-001` | 128 | "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules" |
+| Corrupt remote HEAD during clone setup | `LBR-REPO-002` | 128 | "run 'libra remote set-head <remote> --auto' or verify the local repository state" (fails closed without writing HEAD, branches, or reflog, and without exposing DB paths or raw row contents) |
 | Destination exists and is non-empty | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | Destination already contains a repo | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
 | Cannot create destination directory | `LBR-IO-002` | 128 | "check directory permissions and disk space" |
@@ -781,6 +783,7 @@ Key behaviors and differences from Git:
 - Bundle list differences and limits vs Git: `mode = any` tries entries in list order (Git's order is unspecified) and skips unapplicable entries whose prerequisites are unmet (Git stops at the first downloaded entry); Libra does not persist `fetch.bundleURI` or `fetch.bundleCreationToken`; nested bundle lists are rejected as non-bundles; thin bundles requiring external delta bases fail to unbundle with a warning and are skipped. Lists are bounded to 1 MiB and 1024 deduplicated entries, per-entry headers to 1 MiB, and aggregate bytes read across one `--bundle-uri` run to 4 GiB (emitting `bundle URI processing stopped: read budget exhausted` when reached).
 - All bundle failures (missing/non-regular file, non-bundle content, invalid list, corrupt header/pack, incomplete object closure) degrade to redacted warnings (credentials stripped via `redact_url_credentials`) emitted in the clone summary warnings list, and cloning continues from the remote. Bundles whose prerequisites are not yet present in the repository are silently skipped.
 - Every installed bundle pack is verified under `PackInstallLock` to ensure all objects in the pack parse cleanly and their direct references exist with expected Git types; incomplete packs are removed before releasing the lock so `libra fsck` remains clean.
+- Verified bundle heads participate in fetch negotiation as `have` tips and commit wants already covered by verified bundle packs are pruned via set lookup without re-walking the object store, so history already covered by the bundle is not transferred again (when every wanted object is already satisfied, object transport is skipped and `objects_fetched` is `0`, while refs and auto-followed tags still update normally; annotated tag objects outside the bundle are still fetched when tags are enabled). Incomplete bundles are removed and do not participate in negotiation. `GIT_TRACE_PACKET` is not supported.
 - Libra does not persist `refs/bundles/*`; instead, `--json` / `--machine` includes an optional `data.bundle_uri` object (`{"uri": "<redacted>", "applied": [{"name": "...", "oid": "..."}]}`), omitted when `--bundle-uri` is absent, cancelled, or empty.
 
 **Cloud backup restore kind (B3-14):** `libra cloud restore` uses D1 `repositories.object_format` metadata only (never `o_id` length). See [`cloud.md`](cloud.md#object-format-b3-09--b3-14).

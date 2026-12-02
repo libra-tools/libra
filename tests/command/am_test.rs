@@ -874,3 +874,92 @@ fn am_routes_index_publish() {
         "am must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(cwd)]
+async fn am_three_way_full_oid_propagates_dangling_pack_idx_as_error_not_conflict() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false", "."], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    fs::write(p.join("f.txt"), "diverged worktree line\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Place a dangling `.idx` symlink inside `.libra/objects/pack/`.
+    let pack_dir = p.join(".libra/objects/pack");
+    fs::create_dir_all(&pack_dir).expect("create pack dir");
+    std::os::unix::fs::symlink(
+        pack_dir.join("missing-target.idx"),
+        pack_dir.join("pack-dangling.idx"),
+    )
+    .expect("create dangling idx symlink");
+
+    // Full 40-hex OID bypasses prefix scanning and reaches `load_blob_bounded`.
+    // The dangling `.idx` scan failure MUST surface as a fatal error (`Invalid` /
+    // `am_state_error`), NEVER as a misleading `LBR-CONFLICT-001`!
+    let full_pre = "1111111111111111111111111111111111111111";
+    let full_post = "2222222222222222222222222222222222222222";
+    let patch_dir = tempdir().expect("patch tempdir");
+    let patch_path = patch_dir.path().join("full_oid.patch");
+    fs::write(
+        &patch_path,
+        format!(
+            "From 3333333333333333333333333333333333333333 Mon Sep 17 00:00:00 2001\n\
+From: T <t@t>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+Subject: [PATCH] full oid three-way\n\n\
+---\n\
+diff --git a/f.txt b/f.txt\n\
+index {full_pre}..{full_post} 100644\n\
+--- a/f.txt\n\
++++ b/f.txt\n\
+@@ -1 +1 @@\n\
+-old base line\n\
++new theirs line\n"
+        ),
+    )
+    .expect("write patch");
+
+    // Invoke `am::execute_safe` directly so it exercises `resolve_three_way_bases` ->
+    // `prepare_patch_opts` -> `map_resolver` -> `resolve_local_base_blob` ->
+    // `load_blob_bounded` -> `list_pack_indexes` without the CLI op-snapshot wrapper.
+    let _guard = libra::utils::test::ChangeDirGuard::new(p);
+    let err = libra::command::am::execute_safe(
+        libra::command::am::AmArgs {
+            patches: vec![patch_path.to_string_lossy().into_owned()],
+            continue_am: false,
+            skip: false,
+            abort: false,
+            three_way: true,
+        },
+        &libra::utils::output::OutputConfig::default(),
+    )
+    .await
+    .expect_err("am -3 must fail closed on dangling pack .idx");
+    assert_ne!(
+        err.stable_code(),
+        libra::utils::error::StableErrorCode::ConflictOperationBlocked,
+        "dangling .idx scan failure must not be misclassified as conflict; err={err}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cannot apply") && msg.contains("cannot list pack indexes"),
+        "expected pack-index scan error propagated via Invalid in am error, got: {msg}"
+    );
+}

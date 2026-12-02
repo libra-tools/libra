@@ -115,7 +115,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 对移动行着色 | | `--color-moved[=<mode>]` | 在彩色输出中，对“一处删除、另一处新增”的行用独立颜色着色（删除→粗体洋红，新增→粗体青）。裸 `--color-moved` 与块模式（`default`/`zebra`/`blocks`/`dimmed-zebra`）被接受但以 `plain` 近似——所有移动行都着色；Libra 不实现 Git 保守的移动块显著性/zebra 条带。`--color-moved=no` / `--no-color-moved` 关闭。仅影响彩色输出（终端或 `--color=always`）。 |
 | 移动行空白规则 | | `--color-moved-ws=<modes>` | 匹配移动行时使用的空白规则：`no`（清空此前模式）、`ignore-space-at-eol`、`ignore-space-change`、`ignore-all-space`、`allow-indentation-change`，逗号分隔且可重复；`no` 清空此前模式，且 `allow-indentation-change` 不能与 `ignore-*` 组合（否则 `LBR-CLI-002`）。 |
 | 不对移动行着色 | | `--no-color-moved` | 不对移动行单独着色（默认行为；countermand 先前的 `--color-moved`）。 |
-| 检测重命名 | `-M[<n>]` | `--find-renames[=<n>]` | 检测重命名：内容足够相似的 删除+新增 文件对会合并为一条重命名（`similarity index N%` / `rename from`/`rename to`，name-status/numstat/summary 表面显示 `R<score>` / `old => new`）。与 Git 一致，默认按 50% 阈值开启。裸 `-M` 使用 50%；`-M<n>` / `-M<n>%` / `--find-renames=<n>` 设定阈值（裸整数与 Git 一样读作 `0.<digits>`，故 `-M5` 为 50%、`-M100%` 仅精确匹配）。精确阶段按 blob id 建索引；任一剩余侧超过 1000 个文件时保留精确**与已评分的唯一 basename** 重命名、仅跳过二次方穷举阶段并告警（见*重命名检测预算*）。相似度对真实内容与 Git 一致（分块哈希不同，故专门构造的哈希碰撞输入可能不同）；同时重命名多个文件时，所选的 old/new 配对可能与 Git 不同。`diff.renames=true|false|copies` 通过严格 local → global → system 级联生效；真值或未设置时使用 50%，`copies`/`copy` 退化为普通重命名检测（Libra 无 `-C`），`--no-renames`/`-M` 恒胜。无效值在进度或 diff 输出前以 `LBR-CLI-002` fail-closed；该 porcelain-only 配置被 `diff-tree`、`diff-index`、`diff-files` 忽略。裸 `-M`/`--find-renames` 后不能紧跟 pathspec——请置于该 flag 之前或 `--` 之后。 |
+| 拆解完全重写 | `-B` | `--break-rewrites` | 使用 Git 默认阈值（50% 拆解、60% 合并、400 字节下限）将完全重写拆解为删除+新增：未配对的重写输出 `dissimilarity index N%`、完整增删 hunk 与重写 `--stat` 计数；`-B -M` 允许拆解片段参与重命名/拷贝配对。带显式阈值的形式（`-B<n>[/<m>]`、`--break-rewrites=<n>[/<m>]`）继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
+| 检测重命名 | `-M[<n>]` | `--find-renames[=<n>]` | 检测重命名：内容足够相似的 删除+新增 文件对会合并为一条重命名（`similarity index N%` / `rename from`/`rename to`，name-status/numstat/stat/summary 表面显示 `R<score>` / `old => new`，并在 `/` 边界提取公共前后缀，例如 `d/{ => f}/e` 与 `d/f/{ => f}/e`）。与 Git 一致，默认按 50% 阈值开启。裸 `-M` / `--find-renames` 使用 50% 且不会吞并其后的独立修订或数字 pathspec（如 `libra diff --numstat -M HEAD`、`libra diff -M HEAD~1 HEAD`、`libra diff -M 50`）；仅粘连的 `-M<n>` / `-M<n>%` 或 `--find-renames=<n>` 解析为显式阈值（裸整数与 Git 一样读作 `0.<digits>`，故 `-M5` 为 50%、`-M100%` 仅精确匹配）。精确阶段按 blob id 建索引；任一剩余侧超过 1000 个文件时保留精确**与已评分的唯一 basename** 重命名、仅跳过二次方穷举阶段并告警（见*重命名检测预算*）。相似度对真实内容与 Git 一致（分块哈希不同，故专门构造的哈希碰撞输入可能不同）；同时重命名多个文件时，所选的 old/new 配对可能与 Git 不同。`diff.renames=true|false|copies` 通过严格 local → global → system 级联生效；真值或未设置时使用 50%，`copies`/`copy` 退化为普通重命名检测（Libra 无 `-C`），`--no-renames`/`-M` 恒胜。无效值在进度或 diff 输出前以 `LBR-CLI-002` fail-closed；该 porcelain-only 配置被 `diff-tree`、`diff-index`、`diff-files` 忽略。 |
 | 不检测重命名 | | `--no-renames` | 关闭重命名检测，覆盖默认行为、`diff.renames` 与先前的 `-M`/`--find-renames`。 |
 | 相对路径 | | `--relative[=<path>]` | 将 diff 限定到某个目录并显示相对该目录的路径：带值时 `<path>` 相对当前目录解析，裸 `--relative` 用当前目录。该目录之外的文件被排除，显示路径剥离该前缀（`--stat` 与 JSON 同样如此）。配合外部 `diff.external` 驱动时，文件集仍按前缀过滤，但不对驱动的 verbatim 输出剥离前缀。 |
 | 不用相对路径 | | `--no-relative` | 显示完整的仓库根相对路径。这是 Libra 的默认行为；为 Git 兼容而接受，并优先于 `--relative`（两者同时给出时关闭相对输出）。 |
@@ -442,7 +443,8 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 外部 diff 工具 | `diff.external` + `--ext-diff` / `--no-ext-diff`（GIT_EXTERNAL_DIFF 协议；仅 patch 输出） | `diff.external` + `--ext-diff` / `--no-ext-diff` | `--tool <name>` |
 | Quiet（仅退出码） | `--quiet` | `--quiet` | N/A |
 | JSON 输出 | `--json` | 不支持 | N/A |
-| Rename 检测 | `-M[<n>]` / `--find-renames[=<n>]` 加 `diff.renames`（默认 true；相似度对真实内容与 Git 一致） | `-M` / `--find-renames`、`diff.renames` 默认 true | 自动 |
+| 拆解完全重写 | `-B` / `--break-rewrites`（Git 默认阈值；显式 `-B<n>[/<m>]` 返回 `LBR-UNSUPPORTED-001`） | `-B[<n>][/<m>]` / `--break-rewrites[=<n>][/<m>]` | N/A |
+| Rename 检测 | `-M[<n>]` / `--find-renames[=<n>]` 加 `diff.renames`（默认 true；裸 `-M`/`--find-renames` 不吞后续修订/pathspec；`=>` 花括号压缩在 `/` 处提取公共前后缀） | `-M` / `--find-renames`、`diff.renames` 默认 true | 自动 |
 | 移动行着色 | `--color-moved[=<mode>]` / `--no-color-moved`（plain 语义；块模式以 plain 近似） | `--color-moved[=<mode>]` | N/A |
 | Textconv | `--textconv` / `--no-textconv`（默认开启；Git/Libra attributes 的 `diff=<driver>` + `diff.<driver>.textconv`） | `--textconv` / `--no-textconv` | N/A |
 | Copy 检测 | 不支持 | `-C` / `--find-copies` | N/A |
@@ -458,4 +460,4 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 无法读取索引或对象存储 | `LBR-REPO-002` | 128 |
 | 无法读取文件 | `LBR-IO-001` | 128 |
 | 无法写入输出文件 | `LBR-IO-002` | 128 |
-| 已识别但未实现的选项（`--stat-name-width`、`-I`/`--ignore-matching-lines`、`-B`/`--break-rewrites`、`--cc`） | `LBR-UNSUPPORTED-001` | 128 |
+| 已识别但未实现的选项（`--stat-name-width`、`-I`/`--ignore-matching-lines`、带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |

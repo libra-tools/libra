@@ -71,7 +71,11 @@ libra init --initial-branch trunk
 
 ### `--object-format <FORMAT>`
 
-设置**新建**仓库的对象哈希算法。可接受值为 `sha1`（默认）、`sha256`，以及 Libra 扩展 `blake3`（不是 Git 对象格式）。
+设置**新建**仓库的对象哈希算法。可接受值为 `sha1`（默认）、`sha256`，以及 Libra 扩展 `blake3`（不是 Git 对象格式）。新建仓库省略 `--object-format` 时，按 `--object-format` > `GIT_DEFAULT_HASH` > `init.defaultObjectFormat`（严格 `local` -> `global` -> `system` 级联）> `sha1` 解析：
+
+- 非法 `init.defaultObjectFormat` 配置值会输出 `warning: unknown hash algorithm '<value>'; falling back to sha1` 并回落为 `sha1`；
+- 非法 `GIT_DEFAULT_HASH` 环境变量值在创建目标目录或 `.libra` 之前以 `LBR-CLI-002`（退出码 129）fail-closed 拒绝；
+- 重新初始化（reinit）与 `--from-git-repository` **不会**读取 `GIT_DEFAULT_HASH` 或 `init.defaultObjectFormat`：reinit 保留既有格式，Git 转换保留源仓库格式。
 
 ```bash
 libra init --object-format sha256
@@ -82,7 +86,7 @@ Convert（`--from-git-repository`）仅允许 SHA-1 Git → SHA-1 Libra。与 Co
 
 ### `--from-git-repository <PATH>`
 
-从已有本地 Git 仓库导入对象和 refs。源仓库必须包含有效的 `HEAD`、`config` 和 `objects` 结构。会配置一个指向导入分支布局的 `origin` 远程，结果中的 `initial_branch` 与人类输出报告源仓库的 `HEAD` 分支；此路径不读取 `init.defaultBranch`。空 Git 仓库（无 refs）会产生错误。
+从已有本地 Git 仓库导入对象和 refs。源仓库必须包含有效的 `HEAD`、`config` 和 `objects` 结构。`<PATH>` 支持普通工作树、bare Git 目录、`.git` 为 `gitdir:` 指针文件的工作树（如 `git init --separate-git-dir` 生成）以及直接指向该 `gitdir:` 指针文件的路径；相对 `gitdir:` 目标相对于指针文件所在父目录解析。格式非法的指针文件或指向 linked worktree 私有 gitdir（缺少 `config`/`objects`）的指针会在创建目标目录前以 `LBR-CLI-003`（退出码 129）拒绝。会配置一个指向导入分支布局的 `origin` 远程，结果中的 `initial_branch` 与人类输出报告源仓库的 `HEAD` 分支；此路径不读取 `init.defaultBranch`、`GIT_DEFAULT_HASH` 或 `init.defaultObjectFormat`。空 Git 仓库（无 refs）会产生错误。
 
 对于非 bare 导入，Libra 会把能看到的每个 `.gitignore` 转换为同级 `.libraignore`。已有用户拥有的 `.libraignore` 文件会被保留，并在结构化输出中作为 warnings 报告。
 
@@ -112,8 +116,7 @@ libra init --vault false
 
 ### `--template <PATH>`
 
-模板目录路径，其内容会复制到新的 `.libra` 目录。空值（`--template=`）与 Git 一致，
-表示「不使用模板」：不复制任何内容，也跳过内置的 `info/exclude` 与 hook 模板。
+模板目录路径，其内容会复制到新的 `.libra` 目录。省略 `--template` 时，按 `--template` > `GIT_TEMPLATE_DIR` > `init.templateDir`（严格 `local` -> `global` -> `system` 级联，开头的 `~/` 展开到 `HOME`）> 内置默认模板解析。空值（`--template=`）与 Git 一致，表示「不使用模板」：不复制任何内容，跳过环境变量/配置级联，也跳过内置的 `info/exclude` 与 hook 模板。显式传入不存在或不可读的 `--template <PATH>`（含超长 `ENAMETOOLONG` 路径）会打印 `warning: templates not found in <path>` 并按无模板布局继续初始化；但 `GIT_TEMPLATE_DIR` 或 `init.templateDir` 指向不存在路径时以 `LBR-IO-001`（`TemplateNotFound`，退出码 128）失败，读取 `init.templateDir` 遇到不可读的 local/global 配置数据库同样沿用 `LBR-IO-001`。模板中的 Git 专有文件（如 `config`）仅作为普通文件复制，绝不作为 Libra 数据库配置生效（有意差异，ADR-IN-03）。
 
 模板永远不会被复制进自身：模板**就是**目标仓库时以 CLI 错误拒绝（`LBR-CLI-002`）；
 模板**包含**目标时（例如创建 `./repo` 时用 `--template=.`）会跳过目标工作树，因此重复执行
@@ -139,7 +142,8 @@ libra init --template=            # 完全不使用模板
 文件与目录的权限计算完全对齐 Git `calc_shared_perm`：
 - 普通文件叠加共享位（`group` 对应 `0660`，`all`/`everybody` 对应 `0664`；八进制模式替换低 9 位）。可执行文件将读位复制到执行位（`mode |= (mode & 0444) >> 2`）。
 - 目录额外将读位复制到执行位以保证可遍历，且在存在组访问权限时（`group`、`all` 或包含组读/写的八进制模式）添加 setgid 位（`02000`）。
-- 所配置的共享模式对 init 之后的全部新写入生效：新松散对象（`0444`/`0440`）与 fanout 目录（`2775`/`2750`）、repack 产生的 `.pack` 与 `.idx`（`0444`，`objects/pack` `2775`）、仓库数据库 `libra.db` 及其 SQLite sidecar（`0664`/`0640`），以及 `index` 文件（`0664`/`0640`）。非共享仓库（`umask`/`false`/`0` 或未设置）保持进程默认 umask 权限且不设置 setgid 位。
+- 所配置的共享模式对 init 之后的全部新写入生效：新松散对象（`0444`/`0440`）与 fanout 目录（`2775`/`2750`）、repack 产生的 `.pack` 与 `.idx`（`0444`，`objects/pack` `2775`）、仓库数据库 `libra.db` 及其 SQLite sidecar（`0664`/`0640`）、`index` 文件（`0664`/`0640`），以及其余元数据写入点（`COMMIT_EDITMSG`、`info/operation-pointer.json`、租约目录、`maintenance.lock`、`object-index-repair*` 与 stash 元数据目录）。非共享仓库（`umask`/`false`/`0` 或未设置）保持进程默认 umask 权限且不设置 setgid 位。
+- 后建共享权限 helper 全部带路径上下文 fail-closed 传播错误：读取 `core.sharedRepository` 失败返回 `LBR-IO-001`（退出码 128）；松散对象、pack/idx、数据库创建/写事务、`index`、`COMMIT_EDITMSG`、租约目录、`maintenance.lock` 与 object-index 修复路径的 `chmod` 失败返回 `LBR-IO-002`（退出码 128）；操作指针与 stash 目录权限读取失败同样不会静默忽略。
 - 私有签名库 `vault.db` 及其 SQLite sidecar 始终排除在权限放宽之外，保持 owner-only。
 - 权限扫描过程中绝不跟随存储目录内的符号链接。
 
@@ -298,8 +302,8 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 |----------|-----------|------|------|
 | 无效参数（错误分支名、错误格式） | `LBR-CLI-002` | 129 | 因参数而异 |
 | `init.defaultBranch` 为空或无效 | `LBR-CLI-002` | 129 | 修复 local/global 值或使用 `--initial-branch <name>` |
-| local/global 默认配置不可读（含后建共享权限读取 `core.sharedRepository` 失败） | `LBR-IO-001` | 128 | 修复错误中列出的数据库，或使用 `--initial-branch <name>`；`libra config --global` 无法修复仓库的本地数据库 |
-| 共享仓库后建文件权限调整（对象、pack/idx、数据库创建/写事务、索引 `chmod`）失败 | `LBR-IO-002` | 128 | 检查对应路径权限或文件系统状态后重试 |
+| local/global 默认配置不可读（含 `init.templateDir`、`init.defaultObjectFormat` 与后建共享权限读取 `core.sharedRepository` 失败） | `LBR-IO-001` | 128 | 修复错误中列出的数据库，或显式传入对应命令行标志；`libra config --global` 无法修复仓库的本地数据库 |
+| 共享仓库后建文件与元数据权限调整（对象、pack/idx、数据库创建/写事务、索引、`COMMIT_EDITMSG`、租约目录、`maintenance.lock`、object-index 修复路径 `chmod`）失败 | `LBR-IO-002` | 128 | 检查对应路径权限或文件系统状态后重试 |
 | 仓库存储根为用户级 Libra home | `LBR-CLI-002` | 129 | 选择独立项目目录，例如 `libra init <project>` |
 | 在普通已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | 使用不同 `--object-format` 重新初始化已有仓库 | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |

@@ -4747,3 +4747,30 @@ fn dtr04_full_index_machine_matches_baseline_snapshot() {
         );
     }
 }
+
+/// LG-25 (M-INTEROP I8): non-TTY `diff-index HEAD` and `diff-files` stdout
+/// must not contain `Scanning` progress noise.
+#[test]
+fn test_plumbing_stdout_has_no_progress_when_not_tty() {
+    let (repo, _c1, _c2) = repo_with_two_commits();
+    fs::write(repo.path().join("tracked.txt"), "non-tty-edit\n").expect("modify tracked.txt");
+
+    for args in [&["diff-index", "HEAD"][..], &["diff-files"][..]] {
+        let out = run_libra_command(args, repo.path());
+        assert_cli_success(&out, &format!("LG-25 I8 {args:?}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains("tracked.txt"),
+            "{args:?} stdout must report tracked.txt, got:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("Scanning") && !stdout.contains('\r'),
+            "{args:?} non-TTY stdout must not contain progress noise:\n{stdout:?}"
+        );
+        assert!(
+            !stderr.contains("Scanning"),
+            "{args:?} non-TTY stderr must not contain Scanning progress:\n{stderr:?}"
+        );
+    }
+}

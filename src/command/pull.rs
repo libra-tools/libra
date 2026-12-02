@@ -439,6 +439,7 @@ pub(crate) async fn run_pull(
         &[],
         false,
         None,
+        None,
     )
     .await
     .map_err(PullError::Fetch)?;

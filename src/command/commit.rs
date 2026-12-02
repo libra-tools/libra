@@ -3347,7 +3347,12 @@ fn write_commit_message_file(path: &std::path::Path, message: &str) -> Result<()
     })?;
     // Git creates COMMIT_EDITMSG with the normal 0644 umask baseline and then
     // applies `core.sharedRepository`; the atomic write starts private.
-    let _ = crate::utils::shared_perm::reset_metadata_file_perm(path);
+    crate::utils::shared_perm::reset_metadata_file_perm(path).map_err(|error| {
+        CommitError::MessageFileWrite {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    })?;
     Ok(())
 }
 

@@ -991,3 +991,66 @@ fn test_gc_expires_tag_reflogs_on_redb() {
     assert_cli_success(&tag_tip, "rev-parse v1 after gc");
     assert_eq!(String::from_utf8_lossy(&tag_tip.stdout).trim(), c2);
 }
+
+/// LG-25 (M-INTEROP I7 reflog): regression guard for `reflog delete HEAD@{1}`.
+#[test]
+fn test_reflog_delete_regression() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("f2.txt"), "two\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("f3.txt"), "three\n").expect("write f3");
+    assert_cli_success(&run_libra_command(&["add", "f3.txt"], p), "add f3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third commit", "--no-verify"], p),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let before = run_libra_command(&["reflog", "-n", "3"], p);
+    assert_cli_success(&before, "reflog before delete");
+    let before_text = String::from_utf8_lossy(&before.stdout);
+    assert!(
+        before_text.contains(&c2[..7]),
+        "expected c2 in reflog before delete:\n{before_text}"
+    );
+
+    let deleted = run_libra_command(&["reflog", "delete", "HEAD@{1}"], p);
+    assert_cli_success(&deleted, "reflog delete HEAD@{1}");
+
+    let after = run_libra_command(&["reflog", "-n", "2"], p);
+    assert_cli_success(&after, "reflog -n 2 after delete");
+    let after_lines: Vec<&str> = std::str::from_utf8(&after.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(after_lines.len(), 2, "expected 2 entries: {after_lines:?}");
+    assert!(
+        after_lines[0].contains(&c3[..7]),
+        "HEAD@{{0}} must still be c3: {:?}",
+        after_lines[0]
+    );
+    assert!(
+        after_lines[1].contains(&c1[..7]),
+        "HEAD@{{1}} must now be c1 (c2 removed): {:?}",
+        after_lines[1]
+    );
+    assert!(
+        !after_lines.iter().any(|line| line.contains(&c2[..7])),
+        "deleted entry c2 must not appear: {after_lines:?}"
+    );
+}

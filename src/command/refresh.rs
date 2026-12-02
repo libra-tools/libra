@@ -133,40 +133,47 @@ pub fn refresh_unchanged_tracked(
     file_mode: bool,
     index_file_mtime: Option<SystemTime>,
 ) -> UnchangedRefresh {
-    let exclude: std::collections::HashSet<&Path> = exclude.iter().map(PathBuf::as_path).collect();
-    let candidates: Vec<PathBuf> = index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| !entry.flags.intent_to_add)
-        .map(|entry| PathBuf::from(&entry.name))
-        .filter(|path| !exclude.contains(path.as_path()))
-        .filter(|path| pathspecs.is_none_or(|specs| specs.matches_path(path)))
-        .collect();
-    let cleared_assume_valid = candidates.iter().any(|path| {
-        path.to_str()
-            .and_then(|name| index.get(name, 0))
-            .is_some_and(|entry| entry.flags.assume_valid)
-    });
-    let options = RefreshOptions {
-        quiet: true,
-        ignore_missing: true,
-        allow_unmerged: true,
+    match try_refresh_unchanged_tracked(
+        index,
+        pathspecs,
+        exclude,
+        workdir,
         file_mode,
-    };
-    let refreshed = refresh_candidates(index, &candidates, workdir, &options).refreshed;
-    let refreshed_set: std::collections::HashSet<&Path> =
-        refreshed.iter().map(PathBuf::as_path).collect();
-    let smudged: Vec<PathBuf> = candidates
-        .iter()
-        .filter(|path| !refreshed_set.contains(path.as_path()))
-        .filter(|path| smudge_if_racily_modified(index, path, workdir, index_file_mtime))
-        .cloned()
-        .collect();
-    let index_changed = cleared_assume_valid || !refreshed.is_empty() || !smudged.is_empty();
-    UnchangedRefresh {
-        refreshed,
-        smudged,
-        index_changed,
+        index_file_mtime,
+        false,
+    ) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            if injected_stat_refresh_mode().is_some() {
+                return UnchangedRefresh::default();
+            }
+            // Infallible legacy wrapper: when a real I/O error aborts the
+            // fail-closed pass (for example an unreadable racily-clean file
+            // under R2-P1-1), fall back to smudging untrusted racy entries so
+            // `add`/`commit` callers that use the legacy infallible helper
+            // never turn uncertainty into trust.
+            let exclude_set: std::collections::HashSet<&Path> =
+                exclude.iter().map(PathBuf::as_path).collect();
+            let candidates: Vec<PathBuf> = index
+                .tracked_entries(0)
+                .into_iter()
+                .filter(|entry| !entry.flags.intent_to_add)
+                .map(|entry| PathBuf::from(&entry.name))
+                .filter(|path| !exclude_set.contains(path.as_path()))
+                .filter(|path| pathspecs.is_none_or(|specs| specs.matches_path(path)))
+                .collect();
+            let smudged: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|path| smudge_if_racily_modified(index, path, workdir, index_file_mtime))
+                .cloned()
+                .collect();
+            let index_changed = !smudged.is_empty();
+            UnchangedRefresh {
+                refreshed: Vec::new(),
+                smudged,
+                index_changed,
+            }
+        }
     }
 }
 
@@ -376,7 +383,6 @@ fn open_parent_dir_nofollow(root: &fs::File, rel: &Path) -> io::Result<(DirFd, s
     Ok((dir, leaf))
 }
 
-#[cfg(not(unix))]
 fn check_non_unix_no_symlink_components(
     workdir: &Path,
     rel: &Path,
@@ -413,6 +419,13 @@ fn check_non_unix_no_symlink_components(
         }
     }
     Ok(saw_any)
+}
+
+#[cfg(unix)]
+fn simulate_non_unix_symlink_rejection() -> bool {
+    std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var_os("LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX")
+            .is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 fn injected_stat_refresh_mode() -> Option<String> {
@@ -514,6 +527,18 @@ fn refresh_unchanged_tracked_core(
 
         #[cfg(unix)]
         {
+            if honor_failpoint && simulate_non_unix_symlink_rejection() {
+                match check_non_unix_no_symlink_components(workdir, rel, &name) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        return Err(RefreshBeneathError::new(
+                            format!("failed to stat {name}: {err}"),
+                            err,
+                        ));
+                    }
+                }
+            }
             let (parent_dir, leaf) = match open_parent_dir_nofollow(&root, rel) {
                 Ok(pair) => pair,
                 Err(err)
@@ -842,7 +867,6 @@ fn refresh_unchanged_tracked_core(
 ///   closed without zeroing stat.
 /// - When `preserve_assume_valid` is true, entries marked `assume_valid`
 ///   (`CE_VALID`) are preserved untouched rather than cleared.
-#[allow(dead_code)]
 pub(crate) fn try_refresh_unchanged_tracked(
     index: &mut Index,
     pathspecs: Option<&PathspecSet>,
@@ -862,7 +886,7 @@ pub(crate) fn try_refresh_unchanged_tracked(
         preserve_assume_valid,
         true,
     )
-    .map_err(|err| err.io_error)
+    .map_err(|err| io::Error::new(err.io_error.kind(), err.message))
 }
 
 /// Descriptor-relative variant of [`refresh_unchanged_tracked`] that opens
@@ -1264,6 +1288,7 @@ mod tests {
     /// Git's `ce_smudge_racily_clean_entry`: a stat-matching entry that is not
     /// older than the index snapshot and whose content differs is smudged.
     #[test]
+    #[serial_test::serial(env)]
     fn racy_entry_with_different_content_is_smudged() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut index = racy_index(dir.path(), "racy.txt", "old\n", "new\n");
@@ -1281,6 +1306,7 @@ mod tests {
 
     /// A racily clean entry whose content still matches stays as it is.
     #[test]
+    #[serial_test::serial(env)]
     fn racy_entry_with_same_content_is_kept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut index = racy_index(dir.path(), "same.txt", "same\n", "same\n");
@@ -1293,6 +1319,7 @@ mod tests {
     /// An entry strictly older than the index snapshot is trusted and never
     /// re-read, matching the `status` racily-clean guard.
     #[test]
+    #[serial_test::serial(env)]
     fn entry_older_than_snapshot_is_trusted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut index = racy_index(dir.path(), "old.txt", "old\n", "new\n");
@@ -1307,6 +1334,7 @@ mod tests {
     /// happens before the entry records its stat, because `chmod` moves ctime.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn unreadable_racy_entry_is_smudged() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1342,6 +1370,7 @@ mod tests {
     /// R3-P1-1: a clean file of 4 GiB or more matches its entry's truncated
     /// size, so refresh trusts it instead of re-hashing the whole payload.
     #[test]
+    #[serial_test::serial(env)]
     fn clean_oversized_file_matches_truncated_index_size() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("huge.bin");
@@ -1578,6 +1607,7 @@ mod tests {
     /// skips refreshing the entry without following the symlink.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn try_refresh_skips_symlinked_parent_without_following() {
         let workdir = tempfile::tempdir().expect("workdir tempdir");
         let outside = tempfile::tempdir().expect("outside tempdir");
@@ -1619,6 +1649,7 @@ mod tests {
     /// symlink target).
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn try_refresh_expected_symlink_uses_fstatat_nofollow() {
         use std::os::unix::fs::MetadataExt;
 
@@ -1668,6 +1699,7 @@ mod tests {
     /// unrefreshed.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn try_refresh_rejects_unexpected_final_symlink() {
         let workdir = tempfile::tempdir().expect("workdir tempdir");
         let outside = tempfile::tempdir().expect("outside tempdir");
@@ -1709,6 +1741,7 @@ mod tests {
     /// with `Err` and never follows or refreshes the entry.
     #[cfg(not(unix))]
     #[test]
+    #[serial_test::serial(env)]
     fn try_refresh_non_unix_symlink_component_returns_err() {
         let workdir = tempfile::tempdir().expect("workdir tempdir");
         let outside = tempfile::tempdir().expect("outside tempdir");
@@ -1742,5 +1775,384 @@ mod tests {
         let zero = Time::from_system_time(std::time::UNIX_EPOCH);
         let entry = index.get("link.txt", 0).expect("entry preserved");
         assert_eq!(entry.mtime, zero, "stat must remain zeroed");
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: caller tests hold #[serial_test::serial(env)].
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            // SAFETY: caller tests hold #[serial_test::serial(env)].
+            unsafe {
+                if let Some(prev) = self.previous.take() {
+                    std::env::set_var(self.key, prev);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    /// I660-02 AC1: `try_refresh_unchanged_tracked` skips `NotFound` entries
+    /// (compatible with `ignore_missing = true`) while refreshing existing
+    /// unchanged entries without returning `Err`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_skips_not_found_when_ignore_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("present.txt"), "hello\n").expect("write present");
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "gone.txt".to_string(),
+            Blob::from_content("missing\n").id,
+            8,
+        ));
+        index.add(IndexEntry::new_from_blob(
+            "present.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+
+        let outcome = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            dir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect("missing entry must be skipped without Err");
+        assert_eq!(
+            outcome.refreshed,
+            vec![std::path::PathBuf::from("present.txt")]
+        );
+        assert!(outcome.index_changed);
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        assert_eq!(index.get("gone.txt", 0).expect("gone entry").mtime, zero);
+        assert_ne!(
+            index.get("present.txt", 0).expect("present entry").mtime,
+            zero
+        );
+    }
+
+    /// I660-02 AC2: `try_refresh_unchanged_tracked` fails closed with `Err` on
+    /// non-`NotFound` stat errors (both injected `stat` and real Unix
+    /// permission errors).
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_fails_on_stat_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), "hello\n").expect("write a");
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+
+        {
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+            let err = super::try_refresh_unchanged_tracked(
+                &mut index,
+                None,
+                &[],
+                dir.path(),
+                true,
+                None,
+                false,
+            )
+            .expect_err("injected stat failure must return Err");
+            assert!(
+                err.to_string()
+                    .contains("injected stat refresh failure (stat)"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // SAFETY: `geteuid` only reads the process credential and has no pointer argument.
+            if unsafe { libc::geteuid() } != 0 {
+                let locked = dir.path().join("locked_dir");
+                std::fs::create_dir(&locked).expect("mkdir locked_dir");
+                std::fs::write(locked.join("b.txt"), "hello\n").expect("write b");
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 dir");
+                let mut locked_index = Index::new();
+                locked_index.add(IndexEntry::new_from_blob(
+                    "locked_dir/b.txt".to_string(),
+                    Blob::from_content("hello\n").id,
+                    6,
+                ));
+                let result = super::try_refresh_unchanged_tracked(
+                    &mut locked_index,
+                    None,
+                    &[],
+                    dir.path(),
+                    true,
+                    None,
+                    false,
+                );
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore dir perms");
+                let err = result.expect_err("unreadable parent dir must fail closed");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        }
+    }
+
+    /// I660-02 AC3: `try_refresh_unchanged_tracked` fails closed with `Err` on
+    /// content-hash read errors on the opened descriptor (`content` injection).
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_fails_on_content_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("dirty.txt"), "hello\n").expect("write dirty");
+        let mut index = Index::new();
+        // Zeroed stat forces the content-hash branch on the opened fd.
+        index.add(IndexEntry::new_from_blob(
+            "dirty.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "content");
+        let err = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            dir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect_err("injected content failure must return Err");
+        assert!(
+            err.to_string()
+                .contains("injected stat refresh failure (content)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// I660-02 AC4: `try_refresh_unchanged_tracked` fails closed with `Err` on
+    /// racy-clean recheck errors (`racy` injection).
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_fails_on_racy_recheck_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = racy_index(dir.path(), "racy.txt", "same\n", "same\n");
+        let snapshot = mtime(dir.path(), "racy.txt") - Duration::from_secs(2);
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "racy");
+        let err = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            dir.path(),
+            true,
+            Some(snapshot),
+            false,
+        )
+        .expect_err("injected racy recheck failure must return Err");
+        assert!(
+            err.to_string()
+                .contains("injected stat refresh failure (racy)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// I660-02 AC5: `try_refresh_unchanged_tracked` with
+    /// `preserve_assume_valid = true` keeps `assume_valid` (`CE_VALID`) entries
+    /// untouched while still refreshing ordinary tracked entries.
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_preserves_assume_valid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("assumed.txt"), "hello\n").expect("write assumed");
+        std::fs::write(dir.path().join("normal.txt"), "world\n").expect("write normal");
+
+        let mut index = Index::new();
+        let mut assumed = IndexEntry::new_from_blob(
+            "assumed.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        );
+        assumed.flags.assume_valid = true;
+        index.add(assumed);
+        index.add(IndexEntry::new_from_blob(
+            "normal.txt".to_string(),
+            Blob::from_content("world\n").id,
+            6,
+        ));
+
+        let outcome = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            dir.path(),
+            true,
+            None,
+            true,
+        )
+        .expect("refresh must succeed");
+        assert_eq!(
+            outcome.refreshed,
+            vec![std::path::PathBuf::from("normal.txt")]
+        );
+        let assumed_entry = index.get("assumed.txt", 0).expect("assumed entry");
+        assert!(
+            assumed_entry.flags.assume_valid,
+            "assume_valid (CE_VALID) must be preserved when preserve_assume_valid=true"
+        );
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        assert_eq!(
+            assumed_entry.mtime, zero,
+            "assume_valid entry must be skipped untouched"
+        );
+        assert_ne!(
+            index.get("normal.txt", 0).expect("normal entry").mtime,
+            zero
+        );
+    }
+
+    /// I660-02 AC6: `refresh_unchanged_tracked` delegates directly to
+    /// `try_refresh_unchanged_tracked` rather than maintaining a separate
+    /// refresh implementation.
+    #[test]
+    #[serial_test::serial(env)]
+    fn refresh_unchanged_tracked_delegates_to_try_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clean.txt"), "hello\n").expect("write clean");
+
+        // When the `try_refresh_unchanged_tracked` failpoint fires, the
+        // wrapper observes its `Err` and does not run a fallback refresh pass.
+        let mut fail_index = Index::new();
+        fail_index.add(IndexEntry::new_from_blob(
+            "clean.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+        {
+            let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+            let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+            let outcome =
+                refresh_unchanged_tracked(&mut fail_index, None, &[], dir.path(), true, None);
+            assert!(
+                outcome.refreshed.is_empty() && !outcome.index_changed,
+                "refresh_unchanged_tracked must delegate to try_refresh_unchanged_tracked"
+            );
+            let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+            assert_eq!(
+                fail_index.get("clean.txt", 0).expect("entry").mtime,
+                zero,
+                "delegated failpoint must prevent stat refresh"
+            );
+        }
+
+        // Without failpoint, delegation refreshes unchanged entries and
+        // inherits no-follow symlinked-parent protection on Unix.
+        let mut ok_index = Index::new();
+        ok_index.add(IndexEntry::new_from_blob(
+            "clean.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+        #[cfg(unix)]
+        let _outside = {
+            let outside = tempfile::tempdir().expect("outside tempdir");
+            std::fs::write(outside.path().join("secret.txt"), "hello\n").expect("write outside");
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("sub"))
+                .expect("symlink parent");
+            ok_index.add(IndexEntry::new_from_blob(
+                "sub/secret.txt".to_string(),
+                Blob::from_content("hello\n").id,
+                6,
+            ));
+            outside
+        };
+        let outcome = refresh_unchanged_tracked(&mut ok_index, None, &[], dir.path(), true, None);
+        assert_eq!(
+            outcome.refreshed,
+            vec![std::path::PathBuf::from("clean.txt")]
+        );
+        assert!(outcome.index_changed);
+        #[cfg(unix)]
+        {
+            let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+            assert_eq!(
+                ok_index.get("sub/secret.txt", 0).expect("sub entry").mtime,
+                zero,
+                "delegation must not follow symlinked parent"
+            );
+        }
+    }
+
+    /// I660-02 AC7: a stat error in `try_refresh_unchanged_tracked` must not
+    /// overwrite the entry's existing stat fields with zeros.
+    #[test]
+    #[serial_test::serial(env)]
+    fn try_refresh_stat_error_does_not_write_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("keep.txt"), "hello\n").expect("write keep");
+
+        let mut index = Index::new();
+        let mut entry =
+            IndexEntry::new_from_blob("keep.txt".to_string(), Blob::from_content("hello\n").id, 6);
+        let original_ctime =
+            Time::from_system_time(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_001));
+        let original_mtime =
+            Time::from_system_time(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_002));
+        entry.ctime = original_ctime.clone();
+        entry.mtime = original_mtime.clone();
+        entry.dev = 7;
+        entry.ino = 42;
+        entry.uid = 1000;
+        entry.gid = 1000;
+        index.add(entry);
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat");
+        let err = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            dir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect_err("stat error must fail closed");
+        assert!(
+            err.to_string()
+                .contains("injected stat refresh failure (stat)"),
+            "unexpected error: {err}"
+        );
+
+        let after = index.get("keep.txt", 0).expect("entry retained");
+        assert_eq!(after.ctime, original_ctime, "ctime must not be zeroed");
+        assert_eq!(after.mtime, original_mtime, "mtime must not be zeroed");
+        assert_eq!(after.dev, 7, "dev must not be zeroed");
+        assert_eq!(after.ino, 42, "ino must not be zeroed");
+        assert_eq!(after.size, 6, "size must not be zeroed");
     }
 }

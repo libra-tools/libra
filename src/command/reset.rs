@@ -1127,6 +1127,7 @@ async fn run_reset(
         return Err(ResetError::LockedTarget(request.target.clone()));
     }
 
+    let refresh = args.refresh();
     let mode = if args.soft {
         ResetMode::Soft
     } else if args.hard {
@@ -1153,7 +1154,7 @@ async fn run_reset(
 
         let target = resolve_pathspec_target(&request.target).await?;
         reject_bare_repository_for_mode(mode).await?;
-        let changed_paths = reset_pathspecs(&request.pathspecs, &target).await?;
+        let changed_paths = reset_pathspecs(&request.pathspecs, &target, refresh).await?;
         let (target_kind, commit, subject) = match target {
             PathspecTarget::Commit(commit_id) => (
                 "commit",
@@ -1235,7 +1236,7 @@ async fn run_reset(
     } else {
         Ok(None)
     };
-    let mut reset_stats = perform_reset(target_commit_id, mode, &request.target).await?;
+    let mut reset_stats = perform_reset(target_commit_id, mode, &request.target, refresh).await?;
 
     // The reset itself is already durable, so a bookkeeping failure only adds a
     // warning (exit 0) naming the command that finishes the leftover state.
@@ -1511,6 +1512,7 @@ fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
 async fn reset_pathspecs(
     pathspecs: &[String],
     target: &PathspecTarget,
+    refresh: bool,
 ) -> Result<Vec<String>, ResetError> {
     // Rebuild the target index before applying pathspecs. Besides providing
     // the exact target entries, this validates every traversed subtree. A
@@ -1523,6 +1525,9 @@ async fn reset_pathspecs(
     };
 
     let index_file = path::index();
+    let index_file_mtime = fs::metadata(&index_file)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
     let mut index = Index::load(&index_file).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
 
     // Containment and parsing (RS-11 / ADR-RS-13): compile the whole pathspec
@@ -1601,7 +1606,23 @@ async fn reset_pathspecs(
         }
     }
 
-    if changed {
+    let mut index_dirty = changed;
+    if refresh {
+        let file_mode = crate::internal::config::core_file_mode()
+            .await
+            .map_err(ResetError::Config)?;
+        let refresh_outcome = refresh_reset_index_stat(
+            &mut index,
+            &util::working_dir(),
+            file_mode,
+            index_file_mtime,
+        )?;
+        if refresh_outcome.index_changed {
+            index_dirty = true;
+        }
+    }
+
+    if index_dirty {
         crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| ResetError::IndexSave(e.to_string()))?;
     }
@@ -3933,6 +3954,7 @@ async fn perform_reset(
     target_commit_id: ObjectHash,
     mode: ResetMode,
     target_ref_str: &str, // e.g, "HEAD~2"
+    refresh: bool,
 ) -> Result<ResetStats, ResetError> {
     // avoids holding the transaction open while doing read-only preparations.
     let need_head_state = matches!(mode, ResetMode::Hard);
@@ -4009,6 +4031,7 @@ async fn perform_reset(
         &target_commit_id,
         &previously_tracked_paths,
         hard_snapshot.as_mut(),
+        refresh,
     )
     .await
     {
@@ -4045,14 +4068,21 @@ async fn apply_reset_side_effects(
     target_commit_id: &ObjectHash,
     previously_tracked_paths: &HashSet<PathBuf>,
     hard_snapshot: Option<&mut HardWorktreeSnapshot>,
+    refresh: bool,
 ) -> Result<ResetStats, ResetError> {
     let mut stats = ResetStats::default();
     match mode {
         ResetMode::Soft => {}
         ResetMode::Mixed => {
-            let file_mode = crate::internal::config::core_file_mode()
-                .await
-                .map_err(ResetError::Config)?;
+            let file_mode = if refresh {
+                Some(
+                    crate::internal::config::core_file_mode()
+                        .await
+                        .map_err(ResetError::Config)?,
+                )
+            } else {
+                None
+            };
             reset_index_to_commit_and_refresh_typed(target_commit_id, file_mode)?;
         }
         ResetMode::Hard => {
@@ -6052,37 +6082,81 @@ fn refresh_reset_index_stat(
     workdir: &Path,
     file_mode: bool,
     index_file_mtime: Option<std::time::SystemTime>,
-) -> Result<(), ResetError> {
-    maybe_inject_stat_refresh_failure()?;
-
-    let assume_valid_paths: HashSet<String> = index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| entry.flags.assume_valid)
-        .map(|entry| entry.name.clone())
-        .collect();
-
-    crate::command::refresh::refresh_unchanged_tracked_beneath(
+) -> Result<crate::command::refresh::UnchangedRefresh, ResetError> {
+    let outcome = crate::command::refresh::try_refresh_unchanged_tracked(
         index,
+        None,
+        &[],
         workdir,
         file_mode,
         index_file_mtime,
+        true,
     )
-    .map_err(ResetError::WorktreeRead)?;
+    .map_err(|err| ResetError::WorktreeRead(err.to_string()))?;
 
-    for name in assume_valid_paths {
-        if let Some(mut restored) = index.remove(&name, 0) {
-            restored.flags.assume_valid = true;
-            index.update(restored);
+    maybe_inject_stat_refresh_failure()?;
+
+    Ok(outcome)
+}
+
+/// Carry stat metadata and flags from `previous` onto entries in `rebuilt` that
+/// were NOT replaced by the target tree (matching Git `read_from_tree` /
+/// `unpack_trees`: identical stage-0 `(hash, mode)`, no unmerged stages 1–3,
+/// and not intent-to-add). Entries replaced by the target tree keep their
+/// zeroed stat until refreshed (or stay zero under `reset --mixed --no-refresh`).
+fn preserve_unreplaced_entries_from(previous: &Index, rebuilt: &mut Index) {
+    let candidates: Vec<String> = rebuilt
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    for name in candidates {
+        if [1u8, 2, 3]
+            .iter()
+            .any(|stage| previous.get(&name, *stage).is_some())
+        {
+            continue;
         }
+        let Some(prev) = previous.get(&name, 0) else {
+            continue;
+        };
+        if prev.flags.intent_to_add {
+            continue;
+        }
+        let Some(target) = rebuilt.get(&name, 0) else {
+            continue;
+        };
+        if prev.hash != target.hash || prev.mode != target.mode {
+            continue;
+        }
+        let mut preserved = IndexEntry {
+            ctime: prev.ctime.clone(),
+            mtime: prev.mtime.clone(),
+            dev: prev.dev,
+            ino: prev.ino,
+            mode: target.mode,
+            uid: prev.uid,
+            gid: prev.gid,
+            size: prev.size,
+            hash: target.hash,
+            flags: git_internal::internal::index::Flags {
+                assume_valid: prev.flags.assume_valid,
+                extended: false,
+                stage: 0,
+                name_length: target.flags.name_length,
+                skip_worktree: prev.flags.skip_worktree,
+                intent_to_add: false,
+            },
+            name: target.name.clone(),
+        };
+        preserved.flags.extended = preserved.flags.extended_word().is_some();
+        rebuilt.update(preserved);
     }
-
-    Ok(())
 }
 
 fn reset_index_to_commit_and_refresh_typed(
     commit_id: &ObjectHash,
-    file_mode: bool,
+    refresh_file_mode: Option<bool>,
 ) -> Result<(), ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
@@ -6099,12 +6173,15 @@ fn reset_index_to_commit_and_refresh_typed(
 
     rebuild_index_from_tree_typed(&tree, &mut index, "")?;
     crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
-    refresh_reset_index_stat(
-        &mut index,
-        &util::working_dir(),
-        file_mode,
-        index_file_mtime,
-    )?;
+    preserve_unreplaced_entries_from(&previous, &mut index);
+    if let Some(file_mode) = refresh_file_mode {
+        let _ = refresh_reset_index_stat(
+            &mut index,
+            &util::working_dir(),
+            file_mode,
+            index_file_mtime,
+        )?;
+    }
 
     crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| ResetError::IndexSave(e.to_string()))?;

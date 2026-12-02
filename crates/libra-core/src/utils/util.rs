@@ -4358,11 +4358,28 @@ async fn resolve_push_tracking_atom_typed(
     display_name: &str,
 ) -> Result<ResolvedAtom, CommitBaseError> {
     if full_ref.starts_with("refs/remotes/") {
-        return resolve_remote_branch_atom_typed(full_ref, display_name)
-            .await?
-            .ok_or_else(|| {
-                CommitBaseError::InvalidReference(format!("push branch '{full_ref}' not found"))
+        if let Some(atom) = resolve_remote_branch_atom_typed(full_ref, display_name).await? {
+            return Ok(atom);
+        }
+        // Custom `remote.<r>.fetch` refspecs may map into an unconfigured
+        // `refs/remotes/<alias>/*` namespace (e.g. `refs/remotes/o2/main`),
+        // which `fetch` stores with `remote = None` under the full ref name.
+        if let Some(commit) = resolve_branch_commit_typed(full_ref, None, display_name).await? {
+            let storage = objects_storage()?;
+            let object_id = validate_referenced_object(
+                &storage,
+                commit,
+                display_name,
+                Some(ObjectType::Commit),
+            )?;
+            return Ok(ResolvedAtom {
+                object_id,
+                reflog_ref: Some(full_ref.to_string()),
             });
+        }
+        return Err(CommitBaseError::InvalidReference(format!(
+            "push branch '{full_ref}' not found"
+        )));
     }
     if let Some(local_branch) = full_ref.strip_prefix("refs/heads/") {
         let storage = objects_storage()?;
@@ -4389,12 +4406,10 @@ async fn resolve_push_tracking_atom_typed(
 /// 3. Apply `remote.<r>.mirror=true` via `tracking_for_push_dest` (BR-26).
 /// 4. Dispatch on `push.default`: `nothing`/`matching`/`current` (BR-26),
 ///    `upstream`/`tracking` (BR-25 — returns upstream directly without checking
-///    push remote), and `simple`/unset (`allow_simple = true` for `for-each-ref`
-///    `%(push)` in BR-28; `allow_simple = false` retains the BR-40 transitional
-///    guard for `rev-parse @{push}` until BR-27 lands).
-async fn resolve_push_ref_for_branch_inner(
+///    push remote), and `simple`/unset (BR-27 — requires upstream and
+///    `tracking_for_push_dest` to match).
+pub async fn resolve_push_ref_for_branch(
     branch_name: &str,
-    allow_simple: bool,
 ) -> Result<PushRefResolution, CommitBaseError> {
     let push_remote = resolve_push_remote_for_branch(branch_name).await?;
     let remote_prefix = format!("remote.{push_remote}.");
@@ -4494,11 +4509,6 @@ async fn resolve_push_ref_for_branch_inner(
             }
         }
         "simple" => {
-            if !allow_simple {
-                return Ok(PushRefResolution::NoDestination(
-                    "@{push} is not yet supported for push.default=simple".to_string(),
-                ));
-            }
             // Git `remote.c:2006-2025`: resolve both upstream tracking ref and
             // `tracking_for_push_dest(push_remote, local_full_ref)`; succeed
             // only when both exist and point to the exact same tracking ref.
@@ -4550,14 +4560,6 @@ async fn resolve_push_ref_for_branch_inner(
     }
 }
 
-/// Resolve a local branch's push tracking ref for `for-each-ref --format='%(push)'`
-/// (BR-28), reusing the shared Git `branch_get_push_1` logic.
-pub async fn resolve_push_ref_for_branch(
-    branch_name: &str,
-) -> Result<PushRefResolution, CommitBaseError> {
-    resolve_push_ref_for_branch_inner(branch_name, true).await
-}
-
 /// Resolve an `@{push}` (case-insensitive) or `<branch>@{push}` expression to
 /// its full target reference name (`refs/heads/...` or `refs/remotes/...`) for
 /// branch-name interpretation and `--set-upstream-to` (BR-29 / #684).
@@ -4591,7 +4593,7 @@ pub async fn resolve_push_spec(spec: &str) -> Result<Option<String>, CommitBaseE
             }
         }
     };
-    match resolve_push_ref_for_branch_inner(&branch_name, false).await? {
+    match resolve_push_ref_for_branch(&branch_name).await? {
         PushRefResolution::Ref(full_ref) => Ok(Some(full_ref)),
         PushRefResolution::NoDestination(msg) | PushRefResolution::MalformedConfig(msg) => {
             Err(CommitBaseError::InvalidReference(msg))
@@ -4603,7 +4605,7 @@ async fn resolve_push_atom_typed(
     branch_name: &str,
     display_name: &str,
 ) -> Result<ResolvedAtom, CommitBaseError> {
-    match resolve_push_ref_for_branch_inner(branch_name, false).await? {
+    match resolve_push_ref_for_branch(branch_name).await? {
         PushRefResolution::Ref(full_ref) => {
             resolve_push_tracking_atom_typed(&full_ref, display_name).await
         }

@@ -339,13 +339,76 @@ fn open_file_beneath_with_nonblocking(
     open_file_in_dir(&directory, name, root, nonblocking)
 }
 
-/// Read a regular file beneath an already-pinned root. This is used for
-/// attributes and other metadata inputs that must not be re-discovered by
-/// pathname after the root has been pinned.
+/// Open a regular file beneath an already-pinned root without following
+/// symlinks or blocking on special files (e.g. FIFOs), returning a descriptor
+/// ready for ordinary blocking reads.
+///
+/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, immediately `fstat`s the
+/// descriptor to verify it is a regular file (rejecting FIFOs, sockets,
+/// devices, directories, and symlinks before any read), and clears `O_NONBLOCK`
+/// before returning the descriptor.
+pub fn open_file_beneath_blocking(root: &fs::File, rel: &Path) -> io::Result<fs::File> {
+    let file = open_file_beneath_nonblocking(root, rel)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is a valid, verified regular-file descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// Read a regular file beneath an already-pinned root without following
+/// symlinks or blocking on special files (e.g. FIFOs).
 pub fn read_file_beneath(root: &fs::File, rel: &Path) -> io::Result<Vec<u8>> {
-    let mut file = open_file_beneath(root, rel)?;
+    let mut file = open_file_beneath_blocking(root, rel)?;
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read at most `max_bytes` from a regular file beneath an already-pinned root
+/// without following symlinks or blocking on special files.
+///
+/// Checks `fstat` size BEFORE allocating or reading any bytes, then bounds the
+/// read with `Take(max_bytes + 1)` so concurrent file growth also fails closed
+/// without unbounded allocation.
+pub fn read_file_beneath_bounded(
+    root: &fs::File,
+    rel: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let file = open_file_beneath_blocking(root, rel)?;
+    let declared_len = file.metadata()?.len();
+    if declared_len > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file size {declared_len} exceeds maximum allowed {max_bytes} bytes"),
+        ));
+    }
+    let cap = usize::try_from(declared_len)
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    io::Read::read_to_end(&mut io::Read::take(file, limit), &mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file size exceeds maximum allowed {max_bytes} bytes"),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -460,6 +523,94 @@ pub fn remove_empty_dir_beneath(root: &fs::File, rel: &Path) -> io::Result<()> {
     }
     reject_dotdot(rel)?;
     remove_empty_dir_beneath_platform(root, rel)
+}
+
+/// Atomically create or replace a regular file beneath an already-pinned `root`
+/// without following symlinks or reparse points at any path component.
+///
+/// Missing parent directories are created strictly relative to `root`
+/// (`mkdirat` + no-follow `open_beneath` on Unix; handle-relative NT syscalls
+/// on Windows). Existing symlink or directory leaves fail closed. On Unix,
+/// when `unix_mode` is `Some(mode)`, `fchmod` is applied directly to the staged
+/// temporary file descriptor before `renameat` publishes it.
+pub fn write_regular_file_atomic_beneath(
+    root: &fs::File,
+    rel: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let (parents, leaf) = split_beneath_components(rel)?;
+    write_regular_file_atomic_beneath_platform(root, &parents, &leaf, bytes, unix_mode)
+}
+
+/// Atomically create or replace a symbolic link beneath an already-pinned
+/// `root` without following symlinks or reparse points along any parent
+/// component.
+///
+/// Missing parent directories are created strictly relative to `root`. An
+/// existing directory at the leaf fails closed. On non-Unix platforms this
+/// returns [`io::ErrorKind::Unsupported`].
+pub fn create_symlink_beneath(root: &fs::File, rel: &Path, target: &[u8]) -> io::Result<()> {
+    let (parents, leaf) = split_beneath_components(rel)?;
+    create_symlink_beneath_platform(root, &parents, &leaf, target)
+}
+
+/// Update the Unix permission bits of an existing regular file beneath an
+/// already-pinned `root` without following symlinks at any component.
+///
+/// Opens the target via [`open_file_beneath_nonblocking`] (`O_NOFOLLOW` +
+/// regular-file check) and applies `fchmod` directly to the verified
+/// descriptor on Unix. On non-Unix platforms this verifies the regular file
+/// exists beneath `root` without following reparse points and returns `Ok(())`.
+pub fn chmod_regular_file_beneath(root: &fs::File, rel: &Path, unix_mode: u32) -> io::Result<()> {
+    let file = open_file_beneath_nonblocking(root, rel)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is an open, verified regular-file descriptor beneath `root`.
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), (unix_mode & 0o7777) as libc::mode_t) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, unix_mode);
+        Ok(())
+    }
+}
+
+fn split_beneath_components(
+    rel: &Path,
+) -> io::Result<(Vec<std::ffi::OsString>, std::ffi::OsString)> {
+    if rel.is_absolute() || is_root_rel(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path must be a non-empty relative path",
+        ));
+    }
+    reject_dotdot(rel)?;
+    let mut components = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => components.push(name.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "beneath path must not contain '..' or a prefix",
+                ));
+            }
+        }
+    }
+    let leaf = components.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path has no final component",
+        )
+    })?;
+    Ok((components, leaf))
 }
 
 /// Read a symlink's target bytes relative to a pinned root and parent
@@ -955,6 +1106,319 @@ fn remove_empty_dir_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_parent_dir_beneath_unix(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let mut current_dir = dup_file(root)?;
+    for parent in parents {
+        let c_parent = component_cstring(parent)?;
+        // SAFETY: `current_dir` is a valid open directory fd beneath `root`
+        // and `c_parent` is a single NUL-terminated component name.
+        // `mkdirat` never follows symlinks.
+        let rc = unsafe { libc::mkdirat(current_dir.as_raw_fd(), c_parent.as_ptr(), 0o777) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        // Pin the child directory via no-follow beneath open: rejects symlinks and non-dirs.
+        current_dir = open_beneath(&current_dir, Path::new(parent))?;
+    }
+    Ok(current_dir)
+}
+
+#[cfg(unix)]
+struct TempEntryInDirGuard {
+    dir_fd: std::os::fd::RawFd,
+    name: std::ffi::CString,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for TempEntryInDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `dir_fd` remains open for the lifetime of this guard
+            // (declared after `current_dir`) and `name` is a valid CString.
+            unsafe {
+                libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_regular_file_atomic_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        io::Write as _,
+        os::fd::{AsRawFd, FromRawFd},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static BENEATH_ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let current_dir = ensure_parent_dir_beneath_unix(root, parents)?;
+    let check_leaf = |dir: &fs::File| -> io::Result<()> {
+        match lstat_beneath(dir, Path::new(leaf)) {
+            Ok(meta) if meta.is_symlink => Err(io::Error::other(BeneathReparseOrEscapeError(
+                "beneath target leaf is a symlink",
+            ))),
+            Ok(meta) if meta.is_dir => Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "beneath target leaf is a directory",
+            )),
+            Ok(meta) if !meta.is_file => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath target leaf is not a regular file",
+            )),
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    };
+    check_leaf(&current_dir)?;
+
+    let c_leaf = component_cstring(leaf)?;
+    let pid = std::process::id();
+    let mut created: Option<(fs::File, CString)> = None;
+    for _ in 0..64 {
+        let seq = BENEATH_ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".libra-beneath-tmp-{pid}-{seq}");
+        let c_tmp = CString::new(tmp_name).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath temp filename contains NUL",
+            )
+        })?;
+        // SAFETY: `current_dir` is a verified pinned directory fd beneath `root`,
+        // `c_tmp` is a single-component CString, and `O_CREAT | O_EXCL | O_NOFOLLOW`
+        // creates a fresh regular file strictly inside `current_dir`.
+        let raw_fd = unsafe {
+            libc::openat(
+                current_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd >= 0 {
+            // SAFETY: `raw_fd` is a newly opened exclusive file descriptor.
+            let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+            created = Some((file, c_tmp));
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let (mut tmp_file, c_tmp) = created.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary filename attempts in pinned directory",
+        )
+    })?;
+    let mut guard = TempEntryInDirGuard {
+        dir_fd: current_dir.as_raw_fd(),
+        name: c_tmp,
+        armed: true,
+    };
+
+    tmp_file.write_all(bytes)?;
+    tmp_file.flush()?;
+    if let Some(mode) = unix_mode {
+        // SAFETY: `tmp_file` is our exclusively owned staging descriptor.
+        let rc = unsafe { libc::fchmod(tmp_file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    drop(tmp_file);
+
+    // Re-verify the leaf is not a symlink/directory right before publication.
+    check_leaf(&current_dir)?;
+
+    // SAFETY: `guard.name` and `c_leaf` are single-component CStrings inside
+    // the same pinned directory fd `current_dir`. `renameat` never follows a
+    // destination symlink.
+    let rc = unsafe {
+        libc::renameat(
+            current_dir.as_raw_fd(),
+            guard.name.as_ptr(),
+            current_dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    target: &[u8],
+) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::fd::AsRawFd,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static BENEATH_SYMLINK_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let current_dir = ensure_parent_dir_beneath_unix(root, parents)?;
+    match lstat_beneath(&current_dir, Path::new(leaf)) {
+        Ok(meta) if meta.is_dir && !meta.is_symlink => {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "beneath symlink leaf is an existing directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let c_target = CString::new(target).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath symlink target contains interior NUL",
+        )
+    })?;
+    let c_leaf = component_cstring(leaf)?;
+    let pid = std::process::id();
+    let mut created_tmp: Option<CString> = None;
+    for _ in 0..64 {
+        let seq = BENEATH_SYMLINK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".libra-beneath-sym-{pid}-{seq}");
+        let c_tmp = CString::new(tmp_name).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath temp symlink filename contains NUL",
+            )
+        })?;
+        // SAFETY: `current_dir` is a verified pinned directory fd beneath `root`,
+        // `c_target` and `c_tmp` are valid NUL-terminated CStrings.
+        let rc =
+            unsafe { libc::symlinkat(c_target.as_ptr(), current_dir.as_raw_fd(), c_tmp.as_ptr()) };
+        if rc == 0 {
+            created_tmp = Some(c_tmp);
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let c_tmp = created_tmp.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary symlink filename attempts in pinned directory",
+        )
+    })?;
+    let mut guard = TempEntryInDirGuard {
+        dir_fd: current_dir.as_raw_fd(),
+        name: c_tmp,
+        armed: true,
+    };
+
+    // SAFETY: `guard.name` and `c_leaf` are single-component CStrings inside
+    // the same pinned directory fd `current_dir`. `renameat` atomically
+    // replaces a file or existing symlink without following it.
+    let rc = unsafe {
+        libc::renameat(
+            current_dir.as_raw_fd(),
+            guard.name.as_ptr(),
+            current_dir.as_raw_fd(),
+            c_leaf.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_regular_file_atomic_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let _ = unix_mode;
+    let mut rel = PathBuf::new();
+    for parent in parents {
+        rel.push(parent);
+    }
+    rel.push(leaf);
+    match lstat_beneath(root, &rel) {
+        Ok(meta) if meta.is_symlink => {
+            return Err(io::Error::other(BeneathReparseOrEscapeError(
+                "beneath target leaf is a symlink",
+            )));
+        }
+        Ok(meta) if meta.is_dir => {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "beneath target leaf is a directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    write_regular_file_atomic_beneath_windows(root, parents, leaf, bytes)
+}
+
+#[cfg(not(unix))]
+fn create_symlink_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    target: &[u8],
+) -> io::Result<()> {
+    let _ = (root, parents, leaf, target);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "symlink creation is not supported on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_regular_file_atomic_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let _ = (root, parents, leaf, bytes, unix_mode);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "beneath atomic file write unsupported on this platform",
+    ))
 }
 
 fn read_symlink_in_dir(
@@ -3495,5 +3959,169 @@ mod tests {
         )
         .expect("empty dir should be replaced");
         assert_eq!(fs::read(&empty_dir).unwrap(), b"now-a-file\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_file_atomic_beneath_rejects_symlink_parent_and_leaf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::write(outside.path().join("victim.txt"), b"original\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root_dir.path().join("link_dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("victim.txt"),
+            root_dir.path().join("link_file"),
+        )
+        .unwrap();
+
+        let root = open_root(root_dir.path()).expect("open root");
+
+        // Nested regular file creation with explicit mode succeeds.
+        write_regular_file_atomic_beneath(
+            &root,
+            Path::new("nested/sub/app.sh"),
+            b"#!/bin/sh\n",
+            Some(0o755),
+        )
+        .expect("nested atomic write");
+        assert_eq!(
+            fs::read(root_dir.path().join("nested/sub/app.sh")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+        let mode = fs::symlink_metadata(root_dir.path().join("nested/sub/app.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Symlink ancestor must be rejected without touching outside.
+        let err = write_regular_file_atomic_beneath(
+            &root,
+            Path::new("link_dir/victim.txt"),
+            b"pwned\n",
+            Some(0o644),
+        )
+        .expect_err("symlink ancestor must fail");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read(outside.path().join("victim.txt")).unwrap(),
+            b"original\n"
+        );
+
+        // Symlink leaf must be rejected without modifying target.
+        let err = write_regular_file_atomic_beneath(
+            &root,
+            Path::new("link_file"),
+            b"pwned\n",
+            Some(0o644),
+        )
+        .expect_err("symlink leaf must fail");
+        assert!(is_beneath_reparse_or_escape_error(&err), "err={err:?}");
+        assert_eq!(
+            fs::read(outside.path().join("victim.txt")).unwrap(),
+            b"original\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_symlink_and_chmod_beneath_refuse_symlink_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = tempfile::tempdir().expect("root");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("victim.txt");
+        fs::write(&outside_file, b"keep\n").unwrap();
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        std::os::unix::fs::symlink(outside.path(), root_dir.path().join("escape")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, root_dir.path().join("leaf_link")).unwrap();
+        fs::write(root_dir.path().join("real.sh"), b"echo hi\n").unwrap();
+        fs::set_permissions(
+            root_dir.path().join("real.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let root = open_root(root_dir.path()).expect("open root");
+
+        // Creating a nested symlink succeeds and records exact target.
+        create_symlink_beneath(&root, Path::new("dir/nested/link"), b"../target.txt")
+            .expect("create nested symlink");
+        assert_eq!(
+            fs::read_link(root_dir.path().join("dir/nested/link")).unwrap(),
+            Path::new("../target.txt")
+        );
+
+        // Creating a symlink through a symlink parent must fail closed.
+        create_symlink_beneath(&root, Path::new("escape/evil_link"), b"target")
+            .expect_err("symlink parent must reject symlink creation");
+        assert!(!outside.path().join("evil_link").exists());
+
+        // chmod on a real file updates its mode.
+        chmod_regular_file_beneath(&root, Path::new("real.sh"), 0o755).expect("chmod real.sh");
+        assert_eq!(
+            fs::symlink_metadata(root_dir.path().join("real.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // chmod through a symlink parent or on a symlink leaf must fail closed.
+        chmod_regular_file_beneath(&root, Path::new("escape/victim.txt"), 0o777)
+            .expect_err("chmod through symlink parent must fail");
+        chmod_regular_file_beneath(&root, Path::new("leaf_link"), 0o777)
+            .expect_err("chmod on symlink leaf must fail");
+        assert_eq!(
+            fs::symlink_metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_beneath_rejects_fifo_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let root_dir = tempfile::tempdir().expect("root");
+        let fifo_path = root_dir.path().join("pipe");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let root = open_root(root_dir.path()).expect("open root");
+        let err = read_file_beneath(&root, Path::new("pipe"))
+            .expect_err("FIFO must be rejected immediately without blocking");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = read_file_beneath_bounded(&root, Path::new("pipe"), 1024)
+            .expect_err("bounded read on FIFO must fail immediately without blocking");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_file_beneath_bounded_enforces_size_limit() {
+        let root_dir = tempfile::tempdir().expect("root");
+        let payload = vec![b'a'; 256];
+        fs::write(root_dir.path().join("data.bin"), &payload).expect("write");
+
+        let root = open_root(root_dir.path()).expect("open root");
+        let exact = read_file_beneath_bounded(&root, Path::new("data.bin"), 256)
+            .expect("exact limit should succeed");
+        assert_eq!(exact, payload);
+
+        let err = read_file_beneath_bounded(&root, Path::new("data.bin"), 255)
+            .expect_err("file larger than limit must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum allowed"));
     }
 }

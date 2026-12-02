@@ -369,8 +369,8 @@ fn open_index_repair_lock_file(path: &Path) -> io::Result<fs::File> {
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
-        if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(parent) {
-            let _ = crate::utils::shared_perm::adjust_shared_perm(parent, &shared);
+        if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(parent)? {
+            crate::utils::shared_perm::adjust_shared_perm_for_object_index(parent, &shared)?;
         }
     }
     let file = fs::OpenOptions::new()
@@ -380,8 +380,8 @@ fn open_index_repair_lock_file(path: &Path) -> io::Result<fs::File> {
         .write(true)
         .mode(0o600)
         .open(path)?;
-    if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm(path, &shared);
+    if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(path)? {
+        crate::utils::shared_perm::adjust_shared_perm_for_object_index(path, &shared)?;
     }
     Ok(file)
 }
@@ -813,12 +813,12 @@ fn persist_index_repair_marker_under_lock(msg: &IndexUpdateMsg) -> io::Result<Pa
     )?;
     writer.write_all(&bytes)?;
     writer.persist(&marker_path)?;
-    if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(&marker_path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm(&staging_dir, &shared);
+    if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(&marker_path)? {
+        crate::utils::shared_perm::adjust_shared_perm_for_object_index(&staging_dir, &shared)?;
         if let Some(parent) = marker_path.parent() {
-            let _ = crate::utils::shared_perm::adjust_shared_perm(parent, &shared);
+            crate::utils::shared_perm::adjust_shared_perm_for_object_index(parent, &shared)?;
         }
-        let _ = crate::utils::shared_perm::adjust_shared_perm(&marker_path, &shared);
+        crate::utils::shared_perm::adjust_shared_perm_for_object_index(&marker_path, &shared)?;
     }
     Ok(marker_path)
 }

@@ -106,7 +106,11 @@ In a bare repository (`core.bare=true`), only `--soft` is permitted:
 
 ### `--refresh` and `--no-refresh`
 
-Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; reset --merge refreshes ctime, mtime, dev, ino, and size to the Git index encoding; reset --mixed refreshes ctime, mtime, dev, ino, and size to the Git index encoding; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
+Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`, which refreshes the index stat cache; issue #660). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; reset --merge refreshes ctime, mtime, dev, ino, and size to the Git index encoding; reset --mixed refreshes ctime, mtime, dev, ino, and size to the Git index encoding; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree).
+
+For pathspec resets (`libra reset [--mixed] [<tree-ish>] -- <pathspec>...`), a selected pathspec refreshes when content, type, and mode match; an unselected OID stays unchanged. Matching Git's full-index refresh boundary, reset pathspec refreshes unchanged unselected entries, keeps assume_valid, and does not follow a symlinked parent (on non-Unix platforms lacking descriptor-relative `O_NOFOLLOW`, a symlink path component fails closed with `LBR-IO-001`). On refresh errors, a pathspec stat or content refresh failure returns LBR-IO-001, exits nonzero, and leaves the index bytes unchanged; a pathspec racy refresh failure returns LBR-IO-001, exits nonzero, leaves the index bytes unchanged, and keeps an unselected mode (and `HEAD` always remains at its pre-command commit).
+
+For mode-level refresh gating (aligned with Git's `builtin/reset.c`), --no-refresh gates only mixed reset; hard --no-refresh and merge --no-refresh still refresh stat. Under `reset --mixed --no-refresh` (both whole-tree and pathspec forms), entries not replaced by the target tree keep their existing dirty stat, while entries replaced or rebuilt from the target tree write zero stat.
 
 ### `--end-of-options`
 
@@ -272,7 +276,7 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | Keep reset | `git reset --keep <target>` | `libra reset --keep <target>` | N/A |
 | Pathspec from file | `git reset --pathspec-from-file=<f>` | `libra reset --pathspec-from-file=<f>` (newline mode decodes C-style quoted items; NUL mode literal) | N/A |
 | Pathspec file NUL | `git reset --pathspec-file-nul` | `libra reset --pathspec-file-nul` (requires `--pathspec-from-file`) | N/A |
-| Index refresh control | `git reset --[no-]refresh` | `--refresh` and `--no-refresh` accepted, last wins (`--hard`/`--merge` refresh exact Git index stat; `--mixed` clears `diff-files`) | N/A |
+| Index refresh control | `git reset --[no-]refresh` | `--refresh` and `--no-refresh` accepted, last wins (`--no-refresh` gates only `--mixed` whole-tree/pathspec; `--hard`/`--merge` still refresh exact Git index stat) | N/A |
 | Default target | HEAD | HEAD | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 | Pathspec + soft | Rejected | Rejected (`LBR-CLI-002`) | N/A |

@@ -6,8 +6,9 @@ Git-compatible subset of `git apply`.
 ## Synopsis
 
 ```
-libra apply [--check] [--stat | --numstat | --summary] [--apply] [-R]
-            [--3way] [--index] [--include=<pat>...] [--exclude=<pat>...]
+libra apply [--check] [--stat | --numstat | --summary] [--apply] [--recount]
+            [--binary | --allow-binary-replacement] [-R] [--3way]
+            [--index | --cached] [--include=<pat>...] [--exclude=<pat>...]
             [--directory=<dir>] [-p<n>] [<patch>...]
 ```
 
@@ -16,10 +17,14 @@ libra apply [--check] [--stat | --numstat | --summary] [--apply] [-R]
 `apply` reads one or more patches (from the named files, or from stdin when none
 are given), splits them into per-file sections, and for each file:
 
-1. parses the hunks (a malformed patch is a fatal error);
+1. parses the hunks (a malformed patch is a fatal error; without `--recount`,
+   pure-context hunks require --recount and are rejected with exit 128 across
+   `--check`, `--stat`, `--numstat`, `--summary`, and default apply);
 2. resolves the target path, stripping `<n>` leading components (`-p<n>`,
-   default 1) and rejecting any path that is absolute, contains NUL, or escapes
-   the worktree. For a traditional unified diff (without a `diff --git`
+   default 1), applying `--directory` (`--directory` is applied after stripping
+   path components, i.e., directory is applied after stripping path components),
+   and rejecting any path that is absolute, contains NUL, or escapes the
+   worktree. For a traditional unified diff (without a `diff --git`
    header), target selection is purely syntax-first (no working-tree probing,
    matching Git `apply.c`): `--- /dev/null` selects the stripped `+++` path
    (create), `+++ /dev/null` selects the stripped `---` path (delete), a
@@ -35,18 +40,23 @@ are given), splits them into per-file sections, and for each file:
 
 Without `--check` the working tree is written. `--check` validates only.
 `--stat`, `--numstat`, and `--summary` print a report and do not apply unless
-`--apply` is also given (in which case the report is printed first, then the
-patch is applied). `-R`/`--reverse` applies the patch backwards.
+`--apply` is also given (in which case the report is printed and the patch is
+applied). `--apply overrides --check` when combined (for example
+`--check --apply`, `--stat --check --apply`, or `--numstat --check --apply`),
+validating and then writing the working tree while printing any requested
+report. `-R`/`--reverse` applies the patch backwards.
 A patch that does not apply reports the first failing target and exits 1 without
 writing.
 
 Extended git sections are supported: `GIT binary patch` (literal and delta),
 `rename from`/`to`, `copy from`/`to`, mode-only changes, and
-`new file mode`/`deleted file mode` annotations. SVN-style empty deletion
-patches carrying `@@ +1 0,0 @@` with an empty hunk body are projected directly
-to safe empty-file deletion (supporting apply, `--check`, `--stat`, and
-`--numstat`); non-empty body lines after `@@ +1 0,0 @@` or non-empty targets
-are rejected without writing.
+`new file mode`/`deleted file mode` annotations. `--binary` and
+`--allow-binary-replacement` are accepted as Git-compatible no-op switches while
+retaining all literal/delta preimage, size, OID, and path-safety checks.
+SVN-style empty deletion patches carrying `@@ +1 0,0 @@` with an empty hunk body
+are projected directly to safe empty-file deletion (supporting apply, `--check`,
+`--stat`, and `--numstat`); non-empty body lines after `@@ +1 0,0 @@` or
+non-empty targets are rejected without writing.
 
 Patches larger than 64 MiB are rejected.
 
@@ -54,11 +64,13 @@ Patches larger than 64 MiB are rejected.
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `--check` | Validate without writing. | `libra apply --check fix.patch` |
+| `--check` | Validate without writing (unless `--apply` is also passed). | `libra apply --check fix.patch` |
 | `--stat` | Print a Git-style diffstat and exit without applying. | `libra apply --stat fix.patch` |
 | `--numstat` | Print `insertions\tdeletions\tpath` and exit without applying. | `libra apply --numstat fix.patch` |
 | `--summary` | Print create/delete/mode-change lines and exit without applying. | `libra apply --summary fix.patch` |
-| `--apply` | Apply even with a report flag: print the report first, then apply. | `libra apply --stat --apply fix.patch` |
+| `--apply` | Apply even with `--check` or a report flag (`--apply overrides --check`): print any requested report and apply. | `libra apply --stat --check --apply fix.patch` |
+| `--recount` | Ignore line counts in `@@` hunk headers and recount from the actual hunk body lines; also accepts pure-context no-op hunks whose context matches the working tree. | `libra apply --recount fix.patch` |
+| `--binary`, `--allow-binary-replacement` | Git compatibility no-op switches for binary patches; literal and delta binary payloads are always parsed with full preimage, size, and path-safety validation. | `libra apply --allow-binary-replacement bin.patch` |
 | `-R`, `--reverse` | Apply the patch in reverse (swap old/new sides). | `libra apply -R fix.patch` |
 | `--3way` | Three-way fallback using the patch's `index` blobs when a hunk does not apply. A clean merge prints `Applied patch to '<path>' cleanly.`, stages the result (implies `--index`), and exits 0; a conflict writes markers plus unmerged stages and exits 1; a missing pre-image blob fails without writing. | `libra apply --3way fix.patch` |
 | `--index` | Require the working tree to match the index for every touched path (`<path>: does not match index` otherwise, with no writes), then update both. | `libra apply --index fix.patch` |
@@ -67,7 +79,7 @@ Patches larger than 64 MiB are rejected.
 
 | `--include=<pat>` | Only apply sections whose target matches the pattern. | `libra apply --include='src/*' fix.patch` |
 | `--exclude=<pat>` | Skip sections whose target matches the pattern. | `libra apply --exclude='docs/*' fix.patch` |
-| `--directory=<dir>` | Prepend a normalized relative directory to every patched path. Trailing `/`, leading `./`, repeated `//`, internal `/./`, and resolvable `a/../b` segments are collapsed; absolute paths, NUL bytes, and leading `../` escapes are rejected with `unable to normalize directory` before writing. | `libra apply --directory=build fix.patch` |
+| `--directory=<dir>` | Prepend a normalized relative directory to every patched path after `-p<n>` stripping (directory is applied after stripping path components). Trailing `/`, leading `./`, repeated `//`, internal `/./`, and resolvable `a/../b` segments are collapsed; absolute paths, NUL bytes, and leading `../` escapes are rejected with `unable to normalize directory` before writing. | `libra apply --directory=build -p3 fix.patch` |
 | `-p<n>` | Strip `<n>` leading path components (default 1). | `libra apply -p0 fix.patch` |
 | `--json` / `--machine` | Structured output: `{ applies, files, applied }`. | `libra --json apply --check fix.patch` |
 
@@ -110,7 +122,7 @@ git format-patch -1 --stdout | libra apply --check
 | Reverse-apply | `libra apply -R p` | `git apply -R p` |
 | Three-way fallback | `libra apply --3way p` | `git apply --3way p` |
 
-Deferred: `--unidiff-zero`, `--recount`, and `--allow-empty`. Libra's `--3way`
+Deferred: `--unidiff-zero` and `--allow-empty`. Libra's `--3way`
 does not pre-check that the index matches (Git refuses first), and conflict
 markers are written with a warning + exit 1 like Git.
 

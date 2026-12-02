@@ -301,6 +301,32 @@ pub struct CloneArgs {
     /// Cancel an earlier `--bundle-uri` option, matching `git clone --no-bundle-uri`.
     #[clap(long = "no-bundle-uri", overrides_with_all = ["bundle_uri", "no_bundle_uri"])]
     pub no_bundle_uri: bool,
+
+    /// Explicitly rejected: Libra does not implement Git submodules (D1/D4).
+    /// Hidden from `--help`; accepts optional `=<pathspec>` so it is classified
+    /// with `LBR-UNSUPPORTED-001` instead of an unknown option.
+    #[clap(
+        long = "recurse-submodules",
+        alias = "recursive",
+        value_name = "pathspec",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        hide = true,
+        action = clap::ArgAction::Set,
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    pub recurse_submodules: Option<String>,
+
+    /// Explicitly accepted as Git's default (no submodules); cancels an earlier
+    /// `--recurse-submodules` / `--recursive`. Hidden from `--help`.
+    #[clap(
+        long = "no-recurse-submodules",
+        alias = "no-recursive",
+        hide = true,
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
+    pub no_recurse_submodules: bool,
 }
 
 /// `--reject-shallow`: refuse a clone that ended up shallow without the user
@@ -1125,6 +1151,10 @@ pub enum CloneError {
         "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together"
     )]
     BundleUriWithShallow,
+    #[error("--recurse-submodules is not supported: Libra does not implement submodules")]
+    RecurseSubmodulesUnsupported,
+    #[error("failed to resolve remote HEAD for '{remote}'")]
+    RemoteHeadState { remote: String, corrupt: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,7 +1289,34 @@ impl From<CloneError> for CliError {
                 ),
             CloneError::BundleUriWithShallow => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
+            CloneError::RecurseSubmodulesUnsupported => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::Unsupported)
+                .with_hint(
+                    "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules",
+                ),
+            CloneError::RemoteHeadState { remote, corrupt } => {
+                if corrupt {
+                    CliError::fatal(format!(
+                        "failed to resolve remote HEAD for '{remote}': remote HEAD entry is corrupt"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_hint(
+                        "run 'libra remote set-head <remote> --auto' or verify the local repository state",
+                    )
+                } else {
+                    CliError::fatal(format!("failed to read remote HEAD for '{remote}'"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                        .with_hint("verify repository storage permissions and try again")
+                }
+            }
         }
+    }
+}
+
+fn map_remote_head_error(remote: &str, source: branch::BranchStoreError) -> CloneError {
+    CloneError::RemoteHeadState {
+        remote: remote.to_string(),
+        corrupt: matches!(source, branch::BranchStoreError::Corrupt { .. }),
     }
 }
 
@@ -2112,6 +2169,10 @@ async fn execute_clone_inner(
     original_dir: &Path,
     output: &OutputConfig,
 ) -> Result<CloneOutput, (CloneError, Option<String>)> {
+    if args.recurse_submodules.is_some() {
+        return Err((CloneError::RecurseSubmodulesUnsupported, None));
+    }
+
     if args.bundle_uri.is_some()
         && (args.depth.is_some()
             || args.shallow_since.is_some()
@@ -2531,25 +2592,30 @@ async fn clone_into_destination(
         let _ = ConfigKv::add(key, value, false).await;
     }
 
-    // `--bundle-uri=<uri>` (CLN-05 / CLN-06 / ADR-CLN-05 / ADR-CLN-06): apply
+    // `--bundle-uri=<uri>` (CLN-05 / CLN-06 / CLN-07 / ADR-CLN-05..07): apply
     // a local/file:// bundle or bundle list after init and before fetching from
-    // the remote; all failures degrade to redacted warnings.
+    // the remote; all failures degrade to redacted warnings, and verified heads
+    // and retained objects participate in fetch negotiation.
     let mut bundle_warnings = Vec::new();
-    let bundle_uri_output = match args.bundle_uri.as_deref() {
+    let (bundle_uri_output, bundle_verification) = match args.bundle_uri.as_deref() {
         Some(raw_uri) if !raw_uri.is_empty() => {
             let applied =
                 crate::command::bundle::bundle_uri::apply_bundle_uri(raw_uri, original_dir).await;
             bundle_warnings.extend(applied.warnings);
-            Some(CloneBundleUriOutput {
+            let verification = (!applied.verification.heads.is_empty()
+                || !applied.verification.objects.is_empty())
+            .then_some(applied.verification);
+            let output = Some(CloneBundleUriOutput {
                 uri: applied.uri,
                 applied: applied
                     .applied
                     .into_iter()
                     .map(|(name, oid)| CloneBundleAppliedHead { name, oid })
                     .collect(),
-            })
+            });
+            (output, verification)
         }
-        _ => None,
+        _ => (None, None),
     };
 
     // `--reference <R>` / `--reference-if-able <R>`: register the reference's
@@ -2770,6 +2836,7 @@ async fn clone_into_destination(
             &[],
             false,
             object_filter.clone(),
+            bundle_verification.as_ref(),
         )
         .await
         .map_err(|source| CloneError::FetchFailed { source })?;
@@ -2809,6 +2876,7 @@ async fn clone_into_destination(
                     &[],
                     false,
                     object_filter,
+                    bundle_verification.as_ref(),
                 )
                 .await
                 .map_err(|source| CloneError::FetchFailed { source })?;
@@ -3502,8 +3570,7 @@ pub(crate) async fn setup_repository(
             let remote_head =
                 Head::remote_current_result_with_store(&*git_store, &remote_config.name)
                     .await
-                    .ok()
-                    .flatten();
+                    .map_err(|source| map_remote_head_error(&remote_config.name, source))?;
             let branch_to_checkout = match start_point {
                 CloneStartPoint::Branch(branch_name) => Some(branch_name),
                 CloneStartPoint::Default if advertised_head => match remote_head {
@@ -3781,7 +3848,9 @@ pub(crate) async fn setup_repository(
             }
 
             let db = get_db_conn_instance().await;
-            let remote_head = Head::remote_current_with_conn(&db, &remote_config.name).await;
+            let remote_head = Head::remote_current_result_with_conn(&db, &remote_config.name)
+                .await
+                .map_err(|source| map_remote_head_error(&remote_config.name, source))?;
 
             let branch_to_checkout = match start_point {
                 CloneStartPoint::Branch(branch_name) => Some(branch_name),
@@ -3939,6 +4008,29 @@ pub(crate) async fn setup_repository(
             }
         }
     }
+}
+
+/// Integration-test entry point into [`setup_repository`] with
+/// [`CloneStartPoint::Default`] (used by `urm05_corrupt_remote_head_error` to
+/// exercise corrupt/symbolic/missing remote HEAD handling directly).
+#[doc(hidden)]
+pub async fn setup_repository_default_for_test(
+    remote_config: RemoteConfig,
+    checkout_worktree: bool,
+    single_branch: bool,
+    advertised_head: bool,
+) -> CliResult<Option<String>> {
+    setup_repository(
+        remote_config,
+        CloneStartPoint::Default,
+        checkout_worktree,
+        single_branch,
+        advertised_head,
+        false,
+    )
+    .await
+    .map(|result| result.branch_name)
+    .map_err(CliError::from)
 }
 
 async fn default_tracked_branch_with_store(

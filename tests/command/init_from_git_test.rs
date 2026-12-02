@@ -1158,6 +1158,17 @@ fn test_init_from_git_gitdir_file_matrix() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(root.path().join("conv/f").exists());
+    let log_out = run_libra_command(&["log", "-n", "1", "--oneline"], &root.path().join("conv"));
+    assert!(
+        log_out.status.success(),
+        "libra log failed: {}",
+        String::from_utf8_lossy(&log_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&log_out.stdout).contains("x"),
+        "expected converted commit message in log, got: {}",
+        String::from_utf8_lossy(&log_out.stdout)
+    );
 
     // G2: pointer file path.
     let out = run_libra_command(
@@ -1191,7 +1202,223 @@ fn test_init_from_git_gitdir_file_matrix() {
     assert_eq!(out.status.code(), Some(129));
     let (_h, report) = parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-CLI-003");
-    assert!(!root.path().join("conv3").join(".libra").exists());
+    assert!(
+        !root.path().join("conv3").exists(),
+        "malformed gitdir pointer must not create target directory"
+    );
+}
+
+/// Build a minimal valid bare SHA-1 Git repository in pure Rust (GC-IN-01: new tests
+/// must not invoke the system `git` binary).
+fn create_pure_rust_bare_git_repo(git_dir: &Path, filename: &str, content: &[u8], message: &str) {
+    use git_internal::internal::object::{
+        ObjectTrait,
+        commit::Commit,
+        signature::{Signature, SignatureType},
+        tree::{Tree, TreeItem, TreeItemMode},
+    };
+
+    fs::create_dir_all(git_dir.join("objects")).unwrap();
+    fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n",
+    )
+    .unwrap();
+
+    let blob_id = libra::utils::object::write_git_object(git_dir, "blob", content).unwrap();
+    let tree = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        blob_id,
+        filename.to_string(),
+    )])
+    .unwrap();
+    let tree_id =
+        libra::utils::object::write_git_object(git_dir, "tree", &tree.to_data().unwrap()).unwrap();
+    let author = Signature::new(
+        SignatureType::Author,
+        "Libra Tester".to_string(),
+        "tester@example.com".to_string(),
+    );
+    let committer = Signature::new(
+        SignatureType::Committer,
+        "Libra Tester".to_string(),
+        "tester@example.com".to_string(),
+    );
+    let commit = Commit::new(author, committer, tree_id, vec![], message);
+    let commit_id =
+        libra::utils::object::write_git_object(git_dir, "commit", &commit.to_data().unwrap())
+            .unwrap();
+    fs::write(git_dir.join("refs/heads/main"), format!("{commit_id}\n")).unwrap();
+}
+
+/// IN-18 (M-DEFHASH H6): `--from-git-repository` ignores `GIT_DEFAULT_HASH` and
+/// `init.defaultObjectFormat`, preserving the source Git repository's SHA-1 format.
+#[test]
+fn test_init_from_git_ignores_default_hash() {
+    let root = tempdir().unwrap();
+    let git_dir = root.path().join("src.git");
+    create_pure_rust_bare_git_repo(&git_dir, "hello.txt", b"hello\n", "source commit");
+
+    let target = root.path().join("converted");
+    let out = super::run_libra_command_with_env(
+        &[
+            "init",
+            "--vault",
+            "false",
+            "--from-git-repository",
+            git_dir.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        root.path(),
+        &[("GIT_DEFAULT_HASH", "sha256")],
+    );
+    assert!(
+        out.status.success(),
+        "init --from-git-repository failed under GIT_DEFAULT_HASH=sha256: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &target,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
+
+    // Global `init.defaultObjectFormat=sha256` must also be bypassed by `--from-git-repository`.
+    let global_db = root.path().join("global-config.db");
+    let env = [("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap())];
+    let set_cfg = super::run_libra_command_with_env(
+        &["config", "--global", "init.defaultObjectFormat", "sha256"],
+        root.path(),
+        &env,
+    );
+    assert!(set_cfg.status.success());
+
+    let target_cfg = root.path().join("converted_cfg");
+    let out_cfg = super::run_libra_command_with_env(
+        &[
+            "init",
+            "--vault",
+            "false",
+            "--from-git-repository",
+            git_dir.to_str().unwrap(),
+            target_cfg.to_str().unwrap(),
+        ],
+        root.path(),
+        &env,
+    );
+    assert!(
+        out_cfg.status.success(),
+        "init --from-git-repository failed under init.defaultObjectFormat=sha256: {}",
+        String::from_utf8_lossy(&out_cfg.stderr)
+    );
+    let stored_cfg = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &target_cfg,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored_cfg.stdout).trim(), "sha1");
+}
+
+/// IN-10 (M-GITFILE G3): relative `gitdir: real` resolves against the pointer file's parent directory.
+#[test]
+fn test_init_from_git_relative_gitdir() {
+    let root = tempdir().unwrap();
+    let worktree = root.path().join("wt");
+    let real_git_dir = worktree.join("real");
+    create_pure_rust_bare_git_repo(
+        &real_git_dir,
+        "rel.txt",
+        b"relative payload\n",
+        "relative gitdir commit",
+    );
+    fs::write(worktree.join(".git"), "gitdir: real\n").unwrap();
+
+    let target = root.path().join("converted_rel");
+    let out = run_libra_command(
+        &[
+            "--json",
+            "init",
+            "--vault",
+            "false",
+            "--from-git-repository",
+            worktree.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(
+        out.status.success(),
+        "relative gitdir conversion failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON envelope");
+    let converted_from = envelope["data"]["converted_from"]
+        .as_str()
+        .expect("converted_from string");
+    let expected_real = real_git_dir.canonicalize().unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(converted_from),
+        expected_real,
+        "relative `gitdir: real` must resolve to pointer parent's `real` directory"
+    );
+
+    let log_out = run_libra_command(&["log", "-n", "1", "--oneline"], &target);
+    assert!(log_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&log_out.stdout).contains("relative gitdir commit"),
+        "expected commit from relative gitdir in log, got: {}",
+        String::from_utf8_lossy(&log_out.stdout)
+    );
+}
+
+/// IN-10 (M-GITFILE G5): a `gitdir:` pointer targeting a linked worktree's private gitdir
+/// (which lacks `config` and `objects`) is rejected with exit 129 (`LBR-CLI-003`) and zero writes.
+#[test]
+fn test_init_from_git_linked_worktree_private_gitdir() {
+    let root = tempdir().unwrap();
+    let main_git = root.path().join("main.git");
+    create_pure_rust_bare_git_repo(&main_git, "a.txt", b"a\n", "main commit");
+
+    let private_wt_dir = main_git.join("worktrees/linked");
+    fs::create_dir_all(&private_wt_dir).unwrap();
+    fs::write(private_wt_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(private_wt_dir.join("commondir"), "../..\n").unwrap();
+
+    let linked_wt = root.path().join("linked_wt");
+    fs::create_dir_all(&linked_wt).unwrap();
+    fs::write(
+        linked_wt.join(".git"),
+        format!("gitdir: {}\n", private_wt_dir.display()),
+    )
+    .unwrap();
+
+    let target = root.path().join("converted_linked");
+    let out = run_libra_command(
+        &[
+            "init",
+            "--vault",
+            "false",
+            "--from-git-repository",
+            linked_wt.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "linked worktree private gitdir must exit 129, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(
+        !target.exists(),
+        "rejected linked worktree gitdir must not create target directory"
+    );
 }
 
 #[test]

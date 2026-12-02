@@ -3113,3 +3113,64 @@ fn notes_default_ref_follows_env() {
         "AC6"
     );
 }
+
+/// LG-25 (M-INTEROP I7 notes): regression guard for `notes get-ref`,
+/// `notes --ref=other get-ref`, `notes merge other`, and `notes prune -n`.
+#[test]
+fn test_notes_merge_prune_get_ref_regression() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("second.txt"), "second\n").expect("write second.txt");
+    assert_cli_success(&run_libra_command(&["add", "second.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // `notes get-ref` and `notes --ref=other get-ref`.
+    let default_ref = run_libra_command(&["notes", "get-ref"], p);
+    assert_cli_success(&default_ref, "notes get-ref");
+    assert_eq!(
+        String::from_utf8_lossy(&default_ref.stdout),
+        "refs/notes/commits\n"
+    );
+
+    let other_ref = run_libra_command(&["notes", "--ref=other", "get-ref"], p);
+    assert_cli_success(&other_ref, "notes --ref=other get-ref");
+    assert_eq!(
+        String::from_utf8_lossy(&other_ref.stdout),
+        "refs/notes/other\n"
+    );
+
+    // Add disjoint notes on default ref and `other`, then merge `other` into default.
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-m", "note on c1", &c1], p),
+        "notes add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["notes", "--ref=other", "add", "-m", "note on c2", &c2], p),
+        "notes --ref=other add c2",
+    );
+    let merged = run_libra_command(&["notes", "merge", "other"], p);
+    assert_cli_success(&merged, "notes merge other");
+
+    let show_c1 = run_libra_command(&["notes", "show", &c1], p);
+    assert_cli_success(&show_c1, "notes show c1 after merge");
+    assert!(String::from_utf8_lossy(&show_c1.stdout).contains("note on c1"));
+    let show_c2 = run_libra_command(&["notes", "show", &c2], p);
+    assert_cli_success(&show_c2, "notes show c2 after merge");
+    assert!(String::from_utf8_lossy(&show_c2.stdout).contains("note on c2"));
+
+    // Dry-run prune succeeds and preserves live notes.
+    let prune = run_libra_command(&["notes", "prune", "-n"], p);
+    assert_cli_success(&prune, "notes prune -n");
+    let show_c2_after = run_libra_command(&["notes", "show", &c2], p);
+    assert_cli_success(&show_c2_after, "live note preserved after prune -n");
+}

@@ -3651,7 +3651,6 @@ fn diff_unimplemented_options_are_classified() {
     for args in [
         vec!["diff", "--stat-name-width=20"],
         vec!["diff", "-I", "needle"],
-        vec!["diff", "-B"],
         vec!["diff", "--cc", "--raw"],
     ] {
         let out = run_libra_command(&args, root);
@@ -6354,4 +6353,577 @@ fn combined_raw_four_parents_t4038() {
         "expected exactly four leading colons (`^::::[^:]`), got: {}",
         lines[0]
     );
+}
+
+type DiffP5ReadonlySnapshot = (Vec<u8>, Vec<u8>, Vec<(String, Vec<u8>)>);
+
+fn diff_p5_readonly_snapshot(repo_root: &Path) -> DiffP5ReadonlySnapshot {
+    let refs = run_libra_command(&["show-ref", "--head"], repo_root).stdout;
+    let index = run_libra_command(&["ls-files", "--stage"], repo_root).stdout;
+    let mut files = Vec::new();
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            if name == ".libra" || name == ".libra-test-home" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    walk(repo_root, repo_root, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    (refs, index, files)
+}
+
+fn diff_p5_run_clean_env(args: &[&str], cwd: &Path) -> std::process::Output {
+    let home = cwd.join(".libra-test-home");
+    let _ = fs::create_dir_all(&home);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
+        .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
+        .env_remove("LIBRA_FINE_EXIT_CODES")
+        .env_remove("LIBRA_ERROR_JSON");
+    cmd.output().expect("run libra diff")
+}
+
+/// DIFF-14 (V1 / AC1-AC3, AC5-AC7; #785): bare `-B` / `--break-rewrites` uses
+/// Git default thresholds (50%/60%/400B) and emits `dissimilarity index` +
+/// rewrite `--stat`; explicit thresholds (`-B50%`, `-B/70%`,
+/// `--break-rewrites=50%/70%`) remain `LBR-UNSUPPORTED-001` (DEFER-DIFF-10).
+#[test]
+fn break_rewrites_b_flag() {
+    let old_body: String = (101..=200).map(|i| format!("{i}\n")).collect();
+    let new_body: String = (200..=300).map(|i| format!("{i}\n")).collect();
+
+    let libra_repo = tempdir().expect("libra f14 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("a.txt"), &old_body).expect("libra write old a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+        "libra commit",
+    );
+    fs::write(lp.join("a.txt"), &new_body).expect("libra write new a.txt");
+
+    let git_repo = tempdir().expect("git f14 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), &old_body).expect("git write old a.txt");
+    assert!(diff08_git(gp, &["add", "a.txt"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), &new_body).expect("git write new a.txt");
+
+    let snap_before = diff_p5_readonly_snapshot(lp);
+
+    // AC1: --break-rewrites -- a.txt
+    let l_ac1 = diff_p5_run_clean_env(&["diff", "--break-rewrites", "--", "a.txt"], lp);
+    assert_cli_success(&l_ac1, "DIFF-14 AC1");
+    assert!(l_ac1.stderr.is_empty(), "AC1 stderr must be empty");
+    let g_ac1 = diff08_git(gp, &["diff", "--break-rewrites", "--", "a.txt"]);
+    assert!(g_ac1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_ac1.stdout),
+        String::from_utf8_lossy(&g_ac1.stdout),
+        "AC1 stdout must match Git byte-for-byte"
+    );
+
+    // AC2: -B -- a.txt (single `diff --git` header + `dissimilarity index`)
+    let l_ac2 = diff_p5_run_clean_env(&["diff", "-B", "--", "a.txt"], lp);
+    assert_cli_success(&l_ac2, "DIFF-14 AC2");
+    assert!(l_ac2.stderr.is_empty(), "AC2 stderr must be empty");
+    let g_ac2 = diff08_git(gp, &["diff", "-B", "--", "a.txt"]);
+    assert!(g_ac2.status.success());
+    let ac2_stdout = String::from_utf8_lossy(&l_ac2.stdout);
+    assert_eq!(
+        ac2_stdout,
+        String::from_utf8_lossy(&g_ac2.stdout),
+        "AC2 stdout must match Git byte-for-byte"
+    );
+    assert_eq!(
+        ac2_stdout.matches("diff --git ").count(),
+        1,
+        "AC2 must emit exactly one diff --git header"
+    );
+    assert!(
+        ac2_stdout.contains("dissimilarity index "),
+        "AC2 must include dissimilarity index"
+    );
+
+    // AC3: --stat --break-rewrites -- a.txt (distinct from plain --stat)
+    let l_ac3 = diff_p5_run_clean_env(&["diff", "--stat", "--break-rewrites", "--", "a.txt"], lp);
+    assert_cli_success(&l_ac3, "DIFF-14 AC3");
+    assert!(l_ac3.stderr.is_empty(), "AC3 stderr must be empty");
+    let g_ac3 = diff08_git(gp, &["diff", "--stat", "--break-rewrites", "--", "a.txt"]);
+    let g_plain_stat = diff08_git(gp, &["diff", "--stat", "--", "a.txt"]);
+    assert!(g_ac3.status.success());
+    assert_ne!(
+        g_ac3.stdout, g_plain_stat.stdout,
+        "F14 fixture must distinguish --stat --break-rewrites from plain --stat"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_ac3.stdout),
+        String::from_utf8_lossy(&g_ac3.stdout),
+        "AC3 stdout must match Git byte-for-byte"
+    );
+
+    // AC5, AC6, AC7: explicit thresholds remain LBR-UNSUPPORTED-001
+    for (label, argv) in [
+        ("AC5 -B50%", vec!["diff", "-B50%", "--", "a.txt"]),
+        ("AC6 -B/70%", vec!["diff", "-B/70%", "--", "a.txt"]),
+        (
+            "AC7 --break-rewrites=50%/70%",
+            vec!["diff", "--break-rewrites=50%/70%", "--", "a.txt"],
+        ),
+    ] {
+        let out = diff_p5_run_clean_env(&argv, lp);
+        assert!(
+            out.stdout.is_empty(),
+            "{label} stdout must be empty, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-UNSUPPORTED-001"),
+            "{label} stderr must contain LBR-UNSUPPORTED-001, got: {stderr}"
+        );
+    }
+
+    assert_eq!(
+        diff_p5_readonly_snapshot(lp),
+        snap_before,
+        "DIFF-14 must be read-only"
+    );
+}
+
+/// DIFF-14 (V2 / AC4; #785): `-B -M` pairs the old content of a rewritten file
+/// with a newly added file carrying that content, matching `git diff --cached -B -M`.
+#[test]
+fn break_rewrites_rename_pairing() {
+    let orig: String = (1..=40).map(|i| format!("rename line {i:02}\n")).collect();
+    let fresh: String = (1..=40).map(|i| format!("fresh line {i:02}\n")).collect();
+
+    let libra_repo = tempdir().expect("libra f14r tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("r.txt"), &orig).expect("libra write r.txt");
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], lp), "libra add r");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+        "libra commit",
+    );
+    fs::write(lp.join("n.txt"), &orig).expect("libra write n.txt");
+    fs::write(lp.join("r.txt"), &fresh).expect("libra rewrite r.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "n.txt", "r.txt"], lp),
+        "libra add n r",
+    );
+
+    let git_repo = tempdir().expect("git f14r tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("r.txt"), &orig).expect("git write r.txt");
+    assert!(diff08_git(gp, &["add", "r.txt"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("n.txt"), &orig).expect("git write n.txt");
+    fs::write(gp.join("r.txt"), &fresh).expect("git rewrite r.txt");
+    assert!(diff08_git(gp, &["add", "n.txt", "r.txt"]).status.success());
+
+    let snap_before = diff_p5_readonly_snapshot(lp);
+    let l_out = diff_p5_run_clean_env(&["diff", "--cached", "-B", "-M"], lp);
+    assert_cli_success(&l_out, "DIFF-14 AC4");
+    assert!(l_out.stderr.is_empty(), "AC4 stderr must be empty");
+    let g_out = diff08_git(gp, &["diff", "--cached", "-B", "-M"]);
+    assert!(g_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_out.stdout),
+        String::from_utf8_lossy(&g_out.stdout),
+        "AC4 stdout must match Git byte-for-byte"
+    );
+    assert_eq!(
+        diff_p5_readonly_snapshot(lp),
+        snap_before,
+        "DIFF-14 AC4 must be read-only"
+    );
+}
+
+/// DIFF-15 (V1 / AC1-AC6; #813): bare `-M` / `--find-renames` never swallows a
+/// separate following revision or numeric pathspec (`HEAD`, `HEAD~1`, `50`),
+/// while glued `-M90%` and `--find-renames=90%` continue parsing thresholds.
+#[test]
+fn find_renames_does_not_consume_revision() {
+    // --- AC1 dedicated repo (t4016-diff-quote.sh:59 without HT/LF) ---
+    {
+        let libra_repo = tempdir().expect("libra f15 ac1 tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("pathname.0"), "P0.0\n").unwrap();
+        fs::write(lp.join("pathname.2"), "P0.2\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "pathname.0", "pathname.2"], lp),
+            "libra add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c0", "--no-verify"], lp),
+            "libra commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["mv", "pathname.0", "Rpathname.0"], lp),
+            "libra mv 0",
+        );
+        assert_cli_success(
+            &run_libra_command(&["mv", "pathname.2", "Rpathname with SP.0"], lp),
+            "libra mv 2",
+        );
+
+        let git_repo = tempdir().expect("git f15 ac1 tempdir");
+        let gp = git_repo.path();
+        assert!(
+            diff08_git(gp, &["init", "-q", "-b", "main"])
+                .status
+                .success()
+        );
+        assert!(
+            diff08_git(gp, &["config", "user.name", "T"])
+                .status
+                .success()
+        );
+        assert!(
+            diff08_git(gp, &["config", "user.email", "t@e"])
+                .status
+                .success()
+        );
+        fs::write(gp.join("pathname.0"), "P0.0\n").unwrap();
+        fs::write(gp.join("pathname.2"), "P0.2\n").unwrap();
+        assert!(
+            diff08_git(gp, &["add", "pathname.0", "pathname.2"])
+                .status
+                .success()
+        );
+        assert!(
+            diff08_git(gp, &["commit", "-q", "-m", "c0"])
+                .status
+                .success()
+        );
+        assert!(
+            diff08_git(gp, &["mv", "pathname.0", "Rpathname.0"])
+                .status
+                .success()
+        );
+        assert!(
+            diff08_git(gp, &["mv", "pathname.2", "Rpathname with SP.0"])
+                .status
+                .success()
+        );
+
+        let snap_before = diff_p5_readonly_snapshot(lp);
+        let l_ac1 = diff_p5_run_clean_env(&["diff", "--numstat", "-M", "HEAD"], lp);
+        assert_cli_success(&l_ac1, "DIFF-15 AC1");
+        assert!(l_ac1.stderr.is_empty(), "AC1 stderr must be empty");
+        let g_ac1 = diff08_git(gp, &["diff", "--numstat", "-M", "HEAD"]);
+        assert!(g_ac1.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_ac1.stdout),
+            String::from_utf8_lossy(&g_ac1.stdout),
+            "AC1 stdout must match Git byte-for-byte"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_before);
+    }
+
+    // --- F15 main repo (AC2-AC6) ---
+    let orig: String = (1..=20)
+        .map(|i| format!("content line number {i:02}\n"))
+        .collect();
+    let mut modified: String = (1..=14)
+        .map(|i| format!("content line number {i:02}\n"))
+        .collect();
+    for i in 15..=20 {
+        modified.push_str(&format!("changed text {i:02}\n"));
+    }
+
+    let libra_repo = tempdir().expect("libra f15 main tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("a.txt"), &orig).unwrap();
+    fs::write(lp.join("50"), "x\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "50"], lp),
+        "libra add c0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c0", "--no-verify"], lp),
+        "libra commit c0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["mv", "a.txt", "b.txt"], lp),
+        "libra mv",
+    );
+    fs::write(lp.join("b.txt"), &modified).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], lp), "libra add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+        "libra commit c1",
+    );
+    fs::write(lp.join("50"), "y\n").unwrap();
+
+    let git_repo = tempdir().expect("git f15 main tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), &orig).unwrap();
+    fs::write(gp.join("50"), "x\n").unwrap();
+    assert!(diff08_git(gp, &["add", "a.txt", "50"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "c0"])
+            .status
+            .success()
+    );
+    assert!(diff08_git(gp, &["mv", "a.txt", "b.txt"]).status.success());
+    fs::write(gp.join("b.txt"), &modified).unwrap();
+    assert!(diff08_git(gp, &["add", "b.txt"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("50"), "y\n").unwrap();
+
+    let snap_before = diff_p5_readonly_snapshot(lp);
+    for (label, argv) in [
+        ("AC2 -M HEAD~1 HEAD", vec!["diff", "-M", "HEAD~1", "HEAD"]),
+        ("AC3 -M90% HEAD~1", vec!["diff", "-M90%", "HEAD~1"]),
+        ("AC4 -M 50", vec!["diff", "-M", "50"]),
+        (
+            "AC5 --find-renames=90% HEAD~1",
+            vec!["diff", "--find-renames=90%", "HEAD~1"],
+        ),
+        (
+            "AC6 --find-renames HEAD~1 HEAD",
+            vec!["diff", "--find-renames", "HEAD~1", "HEAD"],
+        ),
+    ] {
+        let l_out = diff_p5_run_clean_env(&argv, lp);
+        assert_cli_success(&l_out, label);
+        assert!(l_out.stderr.is_empty(), "{label} stderr must be empty");
+        let g_out = diff08_git(gp, &argv);
+        assert!(g_out.status.success(), "{label} git failed");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "{label} stdout must match Git byte-for-byte"
+        );
+    }
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap_before);
+}
+
+/// DIFF-16 (V1 / AC1-AC4; #821): `rename_display` allows common prefix and
+/// suffix to share a `/` separator (`d/e` -> `d/f/e` prints `d/{ => f}/e`;
+/// `d/f/e` -> `d/f/f/e` prints `d/f/{ => f}/e`), matching Git `pprint_rename`.
+#[test]
+fn rename_pretty_print_factors_common_prefix_and_suffix() {
+    let libra_repo = tempdir().expect("libra f16 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    let git_repo = tempdir().expect("git f16 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff08_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff08_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+
+    // Initial commit: a/b/c (empty file)
+    fs::create_dir_all(lp.join("a/b")).unwrap();
+    fs::write(lp.join("a/b/c"), "").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a/b/c"], lp), "libra add c0");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c0", "--no-verify"], lp),
+        "libra commit c0",
+    );
+
+    fs::create_dir_all(gp.join("a/b")).unwrap();
+    fs::write(gp.join("a/b/c"), "").unwrap();
+    assert!(diff08_git(gp, &["add", "a/b/c"]).status.success());
+    assert!(
+        diff08_git(gp, &["commit", "-q", "-m", "c0"])
+            .status
+            .success()
+    );
+
+    let step_mv = |old: &str, new: &str| {
+        if let Some(parent) = lp.join(new).parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        assert_cli_success(
+            &run_libra_command(&["mv", old, new], lp),
+            &format!("libra mv {old} -> {new}"),
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", &format!("{old} -> {new}"), "--no-verify"],
+                lp,
+            ),
+            &format!("libra commit {old} -> {new}"),
+        );
+        if let Some(parent) = gp.join(new).parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        assert!(diff08_git(gp, &["mv", old, new]).status.success());
+        assert!(
+            diff08_git(gp, &["commit", "-q", "-m", &format!("{old} -> {new}")])
+                .status
+                .success()
+        );
+    };
+
+    // Step 1: a/b/c -> c/b/a (AC4: no common prefix or suffix)
+    step_mv("a/b/c", "c/b/a");
+    {
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_out =
+            diff_p5_run_clean_env(&["diff", "-M", "--stat", "--summary", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_out, "DIFF-16 AC4");
+        assert!(l_out.stderr.is_empty());
+        let g_out = diff08_git(gp, &["diff", "-M", "--stat", "--summary", "HEAD~1", "HEAD"]);
+        assert!(g_out.status.success());
+        let stdout = String::from_utf8_lossy(&l_out.stdout);
+        assert_eq!(stdout, String::from_utf8_lossy(&g_out.stdout));
+        assert!(stdout.contains(" a/b/c => c/b/a"), "AC4 stdout={stdout}");
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // Step 2 & 3: c/b/a -> c/d/e -> d/e
+    step_mv("c/b/a", "c/d/e");
+    step_mv("c/d/e", "d/e");
+
+    // Step 4: d/e -> d/f/e (AC1 --summary, AC2 --stat)
+    step_mv("d/e", "d/f/e");
+    {
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_ac1 = diff_p5_run_clean_env(&["diff", "-M", "--summary", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_ac1, "DIFF-16 AC1");
+        assert!(l_ac1.stderr.is_empty());
+        let g_ac1 = diff08_git(gp, &["diff", "-M", "--summary", "HEAD~1", "HEAD"]);
+        assert!(g_ac1.status.success());
+        let ac1_stdout = String::from_utf8_lossy(&l_ac1.stdout);
+        assert_eq!(ac1_stdout, String::from_utf8_lossy(&g_ac1.stdout));
+        assert!(
+            ac1_stdout.contains("d/{ => f}/e"),
+            "AC1 stdout={ac1_stdout}"
+        );
+
+        let l_ac2 = diff_p5_run_clean_env(&["diff", "-M", "--stat", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_ac2, "DIFF-16 AC2");
+        assert!(l_ac2.stderr.is_empty());
+        let g_ac2 = diff08_git(gp, &["diff", "-M", "--stat", "HEAD~1", "HEAD"]);
+        assert!(g_ac2.status.success());
+        let ac2_stdout = String::from_utf8_lossy(&l_ac2.stdout);
+        assert_eq!(ac2_stdout, String::from_utf8_lossy(&g_ac2.stdout));
+        assert!(
+            ac2_stdout.contains(" d/{ => f}/e"),
+            "AC2 stdout={ac2_stdout}"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // Step 5: d/f/e -> d/f/f/e (AC3: prefix/suffix overlap)
+    step_mv("d/f/e", "d/f/f/e");
+    {
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_ac3 =
+            diff_p5_run_clean_env(&["diff", "-M", "--stat", "--summary", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_ac3, "DIFF-16 AC3");
+        assert!(l_ac3.stderr.is_empty());
+        let g_ac3 = diff08_git(gp, &["diff", "-M", "--stat", "--summary", "HEAD~1", "HEAD"]);
+        assert!(g_ac3.status.success());
+        let ac3_stdout = String::from_utf8_lossy(&l_ac3.stdout);
+        assert_eq!(ac3_stdout, String::from_utf8_lossy(&g_ac3.stdout));
+        assert!(
+            ac3_stdout.contains(" d/f/{ => f}/e"),
+            "AC3 stdout={ac3_stdout}"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
 }

@@ -618,3 +618,20 @@ crates/libra-core/src/utils/object_ext.rs	get_items_with_mode_corrupt_subtree_re
 src/command/rebase.rs	finalize_replayed_commit_without_unseal_key_writes_nothing	lane:cwd+env	unkeyed+touch;env:setup_with_new_libra_in;cwd;callees:finalize_replayed_commit_without_unseal_key_writes_nothing,store_commit_history
 crates/libra-core/src/internal/config.rs	cascaded_values_strict_preserves_layer_order	lane:env	classifier-derived env lane for FPG-04 cascaded multi-value config unit test
 crates/libra-core/src/internal/config.rs	cascaded_values_strict_reports_read_failure	lane:env	classifier-derived env lane for FPG-04 cascaded multi-value config unit test
+src/command/refresh.rs	racy_entry_with_different_content_is_smudged	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	racy_entry_with_same_content_is_kept	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	entry_older_than_snapshot_is_trusted	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	unreadable_racy_entry_is_smudged	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	clean_oversized_file_matches_truncated_index_size	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	unreadable_racy_lfs_entry_is_smudged_without_panic	lane:cwd+env	I660-02: sets up isolated repo (cwd) and shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests
+src/command/refresh.rs	try_refresh_skips_symlinked_parent_without_following	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_expected_symlink_uses_fstatat_nofollow	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_rejects_unexpected_final_symlink	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_non_unix_symlink_component_returns_err	lane:env	I660-02: mutates LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX process env var
+src/command/refresh.rs	try_refresh_skips_not_found_when_ignore_missing	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_fails_on_stat_error	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_fails_on_content_error	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_fails_on_racy_recheck_error	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_preserves_assume_valid	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	refresh_unchanged_tracked_delegates_to_try_refresh	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
+src/command/refresh.rs	try_refresh_stat_error_does_not_write_zero	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs

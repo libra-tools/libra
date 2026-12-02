@@ -4318,55 +4318,30 @@ fn br_push_fixture_fp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::Temp
     (local, origin, other)
 }
 
-/// BR-40 (plan-20261117-branch.md / #684): remaining transitional fail-closed
-/// guards for `@{push}` (`push.default=simple` and unset `push.default`) kept
-/// until BR-27 implements `simple`; BR-25 lifted `upstream` and BR-26 lifted
-/// `remote.<r>.push`, `remote.<r>.mirror`, `nothing`, `matching`, and `current`.
+/// BR-40 (plan-20261117-branch.md / #684): all 8 transitional fail-closed
+/// guards have been lifted by BR-25 (`upstream`), BR-26 (`remote.<r>.push`,
+/// `remote.<r>.mirror`, `nothing`, `matching`, `current`), and BR-27
+/// (`simple` / unset `push.default`). Verify malformed `push.default` still
+/// fails closed.
 #[test]
 fn push_transition_fail_closed_guards() {
-    struct PushGuardCase {
-        label: &'static str,
-        cfg: Option<(&'static str, &'static str)>,
-        expected_msg: &'static str,
-    }
-
-    let cases = [
-        PushGuardCase {
-            label: "AC3 unset push.default (defaults to simple)",
-            cfg: None,
-            expected_msg: "@{push} is not yet supported for push.default=simple",
-        },
-        PushGuardCase {
-            label: "AC4 push.default=simple",
-            cfg: Some(("push.default", "simple")),
-            expected_msg: "@{push} is not yet supported for push.default=simple",
-        },
-    ];
-
-    for case in &cases {
-        let (local, _origin, _other) = br_push_fixture_fp();
-        if let Some((key, val)) = case.cfg {
-            assert_cli_success(
-                &run_libra_command(&["config", key, val], local.path()),
-                &format!("{}: set {key}={val}", case.label),
-            );
-        }
-        let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
-        assert!(
-            !out.status.success(),
-            "{}: expected non-zero exit for `rev-parse @{{push}}`, stdout={}, stderr={}",
-            case.label,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(case.expected_msg),
-            "{}: expected stderr to contain `{}`, got:\n{stderr}",
-            case.label,
-            case.expected_msg
-        );
-    }
+    let (local, _origin, _other) = br_push_fixture_fp();
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "bogus"], local.path()),
+        "set push.default=bogus",
+    );
+    let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit for malformed push.default=bogus, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("malformed value for push.default: bogus"),
+        "expected malformed push.default error, got:\n{stderr}"
+    );
 }
 
 fn br_rev_parse_stdout(repo: &Path, spec: &str, label: &str) -> String {
@@ -4905,5 +4880,251 @@ fn push_explicit_branch_and_case() {
         br_rev_parse_stdout(lp, "@{PuSH}", "AC4 @{PuSH}"),
         baseline,
         "AC4 @{{PuSH}} must match @{{push}}"
+    );
+}
+
+/// BR-27 (plan-20261117-branch.md / #684 6/9): `@{push}` under default/unset
+/// and explicit `push.default=simple` plus `tracking_for_push_dest` fetch
+/// refspec mapping and diagnostic ordering (AC1–AC7).
+#[test]
+fn push_simple_and_tracking() {
+    // AC1: unset `push.default` resolves `@{push}` on `main` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        let expected = br_rev_parse_stdout(lp, "refs/remotes/origin/main", "AC1 origin/main");
+        let actual = br_rev_parse_stdout(lp, "@{push}", "AC1 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC1 unset push.default must resolve to origin/main"
+        );
+    }
+
+    // AC2: explicit `push.default=simple` resolves `@{push}` on `main` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "simple"], lp),
+            "AC2 set push.default=simple",
+        );
+        let expected = br_rev_parse_stdout(lp, "refs/remotes/origin/main", "AC2 origin/main");
+        let actual = br_rev_parse_stdout(lp, "@{push}", "AC2 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC2 push.default=simple must resolve to origin/main"
+        );
+    }
+
+    // AC3: `remote.origin.fetch=+refs/heads/*:refs/remotes/o2/*` maps push
+    // destination through the fetch refspec (`refs/remotes/o2/main`), with
+    // `refs/remotes/origin/main` absent.
+    {
+        let origin = create_committed_repo_via_cli();
+        let op = origin.path();
+        std::fs::write(op.join("origin-o2.txt"), "o2\n").expect("write origin-o2.txt");
+        assert_cli_success(&run_libra_command(&["add", "origin-o2.txt"], op), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "origin o2 commit", "--no-verify"], op),
+            "commit",
+        );
+
+        let local = create_committed_repo_via_cli();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
+            "AC3 remote add origin",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/o2/*",
+                ],
+                lp,
+            ),
+            "AC3 set custom remote.origin.fetch",
+        );
+        assert_cli_success(
+            &run_libra_command(&["fetch", "origin"], lp),
+            "AC3 fetch origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.remote", "origin"], lp),
+            "AC3 branch.main.remote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], lp),
+            "AC3 branch.main.merge=refs/heads/main",
+        );
+
+        let missing_default =
+            run_libra_command(&["rev-parse", "--verify", "refs/remotes/origin/main"], lp);
+        assert!(
+            !missing_default.status.success(),
+            "AC3 precondition: refs/remotes/origin/main must not exist"
+        );
+        let expected = br_rev_parse_stdout(lp, "refs/remotes/o2/main", "AC3 refs/remotes/o2/main");
+        let actual = br_rev_parse_stdout(lp, "@{push}", "AC3 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC3 @{{push}} must resolve to refs/remotes/o2/main"
+        );
+    }
+
+    // AC4: `main` without upstream fails with `no upstream configured for branch 'main'`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "--unset-upstream", "main"], lp),
+            "AC4 unset upstream",
+        );
+        let out = run_libra_command(&["rev-parse", "@{push}"], lp);
+        assert!(
+            !out.status.success(),
+            "AC4 expected failure without upstream"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no upstream configured for branch 'main'"),
+            "AC4 unexpected stderr: {stderr}"
+        );
+    }
+
+    // AC5: `feature` tracks `origin/main` while `remote.origin.fetch` only maps
+    // `refs/heads/main` -> `has no local tracking branch`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "feature"], lp),
+            "AC5 create feature",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.remote", "origin"], lp),
+            "AC5 branch.feature.remote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.merge", "refs/heads/main"], lp),
+            "AC5 branch.feature.merge=refs/heads/main",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/main:refs/remotes/origin/main",
+                ],
+                lp,
+            ),
+            "AC5 narrow remote.origin.fetch",
+        );
+        let out = run_libra_command(&["rev-parse", "feature@{push}"], lp);
+        assert!(
+            !out.status.success(),
+            "AC5 expected failure when push dest has no local tracking branch"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "push destination 'refs/heads/feature' on remote 'origin' has no local tracking branch"
+            ),
+            "AC5 unexpected stderr: {stderr}"
+        );
+    }
+
+    // AC6: `feature` tracks `origin/main` with default fetch refspec ->
+    // `cannot resolve 'simple' push to a single destination`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "feature"], lp),
+            "AC6 create feature",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.remote", "origin"], lp),
+            "AC6 branch.feature.remote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.merge", "refs/heads/main"], lp),
+            "AC6 branch.feature.merge=refs/heads/main",
+        );
+        let out = run_libra_command(&["rev-parse", "feature@{push}"], lp);
+        assert!(
+            !out.status.success(),
+            "AC6 expected simple mismatch failure for feature tracking origin/main"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot resolve 'simple' push to a single destination"),
+            "AC6 unexpected stderr: {stderr}"
+        );
+    }
+
+    // AC7: triangular `branch.main.pushRemote=other` with default `simple` ->
+    // `cannot resolve 'simple' push to a single destination`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.pushRemote", "other"], lp),
+            "AC7 set branch.main.pushRemote=other",
+        );
+        let out = run_libra_command(&["rev-parse", "@{push}"], lp);
+        assert!(
+            !out.status.success(),
+            "AC7 expected simple triangular failure"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot resolve 'simple' push to a single destination"),
+            "AC7 unexpected stderr: {stderr}"
+        );
+    }
+}
+
+/// BR-30 (plan-20261117-branch.md / #684 7/9): detached HEAD rules for `@{push}`
+/// (implicit `@{push}` fails with `HEAD does not point to a branch`; explicit
+/// `main@{push}` succeeds under default `simple` mode).
+#[test]
+fn push_detached_head() {
+    let (local, _origin, _other) = br_push_fixture_fp();
+    let lp = local.path();
+
+    let head_oid = br_rev_parse_stdout(lp, "HEAD", "HEAD oid");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &head_oid], lp),
+        "switch --detach HEAD",
+    );
+    let abbrev = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], lp);
+    assert_cli_success(&abbrev, "precondition rev-parse --abbrev-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "HEAD",
+        "precondition: HEAD must be detached"
+    );
+
+    // AC1: implicit `@{push}` on detached HEAD fails with `HEAD does not point to a branch`.
+    let implicit = run_libra_command(&["rev-parse", "@{push}"], lp);
+    assert!(
+        !implicit.status.success(),
+        "AC1 implicit @{{push}} must fail on detached HEAD"
+    );
+    let stderr = String::from_utf8_lossy(&implicit.stderr);
+    assert!(
+        stderr.contains("HEAD does not point to a branch"),
+        "AC1 unexpected stderr: {stderr}"
+    );
+
+    // AC2: explicit `main@{push}` on detached HEAD resolves to `refs/remotes/origin/main`
+    // (with unset `push.default`).
+    let expected = br_rev_parse_stdout(lp, "refs/remotes/origin/main", "AC2 origin/main");
+    let actual = br_rev_parse_stdout(lp, "main@{push}", "AC2 main@{push}");
+    assert_eq!(
+        actual, expected,
+        "AC2 main@{{push}} on detached HEAD must resolve to origin/main"
     );
 }

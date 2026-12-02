@@ -209,8 +209,23 @@ fn open_lock_file(path: &Path) -> CliResult<File> {
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
-    if let Ok(Some(shared)) = crate::utils::shared_perm::get_shared_mode_for_path(path) {
-        let _ = crate::utils::shared_perm::adjust_shared_perm(path, &shared);
+    if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(path).map_err(
+        |error| {
+            CliError::fatal(format!(
+                "failed to read core.sharedRepository for the repository maintenance lock '{}': {error}",
+                path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        },
+    )? {
+        crate::utils::shared_perm::adjust_shared_perm_for_maintenance_lock(path, &shared)
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to adjust shared permissions on the repository maintenance lock '{}': {error}",
+                    path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
     }
     Ok(file)
 }

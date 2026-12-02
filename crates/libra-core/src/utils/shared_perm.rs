@@ -124,11 +124,21 @@ pub fn find_storage_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Enforce the `config-read` test failpoint if active.
+/// Enforce the `config-read` (or direct `repo-config-read`) test failpoint if active.
 pub(crate) fn check_config_read_failpoint(path: &Path) -> io::Result<()> {
     if shared_perm_failpoint_active("config-read") {
         return Err(io::Error::other(format!(
             "failed to read core.sharedRepository for '{}': LIBRA_TEST_SHARED_PERM_FAIL=config-read failpoint",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_direct_repo_config_read_failpoint(path: &Path) -> io::Result<()> {
+    if shared_perm_failpoint_active("repo-config-read") {
+        return Err(io::Error::other(format!(
+            "failed to read core.sharedRepository for '{}': LIBRA_TEST_SHARED_PERM_FAIL=repo-config-read failpoint",
             path.display()
         )));
     }
@@ -147,9 +157,14 @@ pub(crate) fn get_cached_repo_shared_mode(
     Ok(cache.get(storage_root).cloned())
 }
 
-/// Retrieve the cached repository shared mode, or query and cache it once.
-pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode>> {
+fn get_repo_shared_mode_inner(
+    storage_root: &Path,
+    direct_repo_call: bool,
+) -> io::Result<Option<SharedMode>> {
     check_config_read_failpoint(storage_root)?;
+    if direct_repo_call {
+        check_direct_repo_config_read_failpoint(storage_root)?;
+    }
     if let Some(mode) = get_cached_repo_shared_mode(storage_root)? {
         return Ok(mode);
     }
@@ -160,6 +175,11 @@ pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode
         .map_err(|e| io::Error::other(e.to_string()))?;
     cache.insert(storage_root.to_path_buf(), mode.clone());
     Ok(mode)
+}
+
+/// Retrieve the cached repository shared mode, or query and cache it once.
+pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode>> {
+    get_repo_shared_mode_inner(storage_root, true)
 }
 
 fn read_shared_mode_sqlite(db_path: PathBuf) -> io::Result<Option<String>> {
@@ -296,7 +316,7 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
 /// Get the shared mode for the repository containing `path`, or `None` if outside a repo.
 pub fn get_shared_mode_for_path(path: &Path) -> io::Result<Option<SharedMode>> {
     if let Some(root) = find_storage_root(path) {
-        get_repo_shared_mode(&root)
+        get_repo_shared_mode_inner(&root, false)
     } else {
         Ok(None)
     }
@@ -879,23 +899,105 @@ pub fn adjust_shared_perm_for_db_sidecars(db_path: &Path, shared: &SharedMode) -
     Ok(())
 }
 
+/// Adjust permissions for an operation scope lease directory (`.libra/info` or `.libra`).
+pub fn adjust_shared_perm_for_lease_dir(path: &Path, shared: &SharedMode) -> io::Result<()> {
+    if matches!(shared, SharedMode::Umask) || is_owner_only_path(path) {
+        return Ok(());
+    }
+    if shared_perm_failpoint_active("lease-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on lease directory '{}': LIBRA_TEST_SHARED_PERM_FAIL=lease-chmod failpoint",
+                path.display()
+            ),
+        ));
+    }
+    adjust_shared_perm(path, shared)
+}
+
+/// Adjust permissions for the repository maintenance lock file (`.libra/maintenance.lock`).
+pub fn adjust_shared_perm_for_maintenance_lock(path: &Path, shared: &SharedMode) -> io::Result<()> {
+    if matches!(shared, SharedMode::Umask) || is_owner_only_path(path) {
+        return Ok(());
+    }
+    if shared_perm_failpoint_active("maintenance-lock-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on maintenance lock '{}': LIBRA_TEST_SHARED_PERM_FAIL=maintenance-lock-chmod failpoint",
+                path.display()
+            ),
+        ));
+    }
+    adjust_shared_perm(path, shared)
+}
+
+/// Adjust permissions for object-index repair directories, lock files, and durable markers.
+pub fn adjust_shared_perm_for_object_index(path: &Path, shared: &SharedMode) -> io::Result<()> {
+    if matches!(shared, SharedMode::Umask) || is_owner_only_path(path) {
+        return Ok(());
+    }
+    if shared_perm_failpoint_active("object-index-chmod") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on object-index repair path '{}': LIBRA_TEST_SHARED_PERM_FAIL=object-index-chmod failpoint",
+                path.display()
+            ),
+        ));
+    }
+    adjust_shared_perm(path, shared)
+}
+
 /// Restore Git's 0644 baseline for a metadata file created by an atomic
 /// write, then apply the repository's shared mode in a single descriptor-pinned
 /// `fchmod` without following symlinks. Git creates `COMMIT_EDITMSG`, the
 /// operation pointer and similar files with the normal umask baseline, so a
 /// group-shared repository sees 0664 rather than 0660.
 pub fn reset_metadata_file_perm(path: &Path) -> io::Result<()> {
+    if is_owner_only_path(path) {
+        return Ok(());
+    }
+    if path.file_name() == Some(std::ffi::OsStr::new("COMMIT_EDITMSG"))
+        && shared_perm_failpoint_active("commit-editmsg-chmod")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on '{}': LIBRA_TEST_SHARED_PERM_FAIL=commit-editmsg-chmod failpoint",
+                path.display()
+            ),
+        ));
+    }
+    if path.file_name() == Some(std::ffi::OsStr::new("operation-pointer.json"))
+        && shared_perm_failpoint_active("operation-pointer-chmod")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to adjust shared permissions on '{}': LIBRA_TEST_SHARED_PERM_FAIL=operation-pointer-chmod failpoint",
+                path.display()
+            ),
+        ));
+    }
     #[cfg(unix)]
     {
-        if is_owner_only_path(path) {
-            return Ok(());
-        }
         let target_mode = match get_shared_mode_for_path(path)? {
             Some(shared) => calc_shared_perm(0o644, false, &shared),
             None => 0o644,
         };
         chmod_entry_no_follow(path, true, |_current, is_file, _is_dir| {
             Ok(is_file.then_some(target_mode))
+        })
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to adjust shared permissions on '{}': {err}",
+                    path.display()
+                ),
+            )
         })?;
     }
     #[cfg(not(unix))]

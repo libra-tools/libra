@@ -9502,3 +9502,382 @@ fn branch_push_name_interpretation() {
         assert_eq!(snap_after, snap_before, "AC8 SNAP must remain unchanged");
     }
 }
+
+/// BR-14 (plan-20261117-branch.md / #693): `-i` short flag alias for
+/// `--ignore-case` in both `--list <pattern>` and default branch listing.
+#[test]
+fn short_ignore_case_flag() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for name in ["a", "Alpha", "beta"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create branch {name}"),
+        );
+    }
+
+    // AC1: `libra branch -i --list 'a*'` outputs `"  a\n  Alpha\n"`.
+    let filtered = run_libra_command(&["branch", "-i", "--list", "a*"], root);
+    assert_cli_success(&filtered, "AC1 branch -i --list 'a*'");
+    assert_eq!(
+        String::from_utf8_lossy(&filtered.stdout),
+        "  a\n  Alpha\n",
+        "AC1 stdout must match case-insensitive sorted listing"
+    );
+
+    // AC2: `libra branch -i` stdout is byte-identical to `libra branch --ignore-case`.
+    let short_out = run_libra_command(&["branch", "-i"], root);
+    assert_cli_success(&short_out, "AC2 branch -i");
+    let long_out = run_libra_command(&["branch", "--ignore-case"], root);
+    assert_cli_success(&long_out, "AC2 branch --ignore-case");
+    assert_eq!(
+        short_out.stdout, long_out.stdout,
+        "AC2 `branch -i` must be byte-identical to `branch --ignore-case`"
+    );
+}
+
+/// BR-15 (plan-20261117-branch.md / #694): `--show-current` stays silent
+/// (empty stdout and stderr, exit 0) on detached HEAD, while printing `<name>\n`
+/// on attached and unborn branches.
+#[test]
+fn show_current_detached_silent() {
+    // Repo A: committed repo on `main`, then detached HEAD.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+
+    // AC3: attached branch `main` outputs `"main\n"`.
+    let attached = run_libra_command(&["branch", "--show-current"], root_a);
+    assert_cli_success(&attached, "AC3 branch --show-current on main");
+    assert_eq!(
+        String::from_utf8_lossy(&attached.stdout),
+        "main\n",
+        "AC3 attached stdout mismatch"
+    );
+
+    // Detach HEAD and verify precondition `rev-parse --abbrev-ref HEAD == HEAD`.
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root_a).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &head_oid], root_a),
+        "detach HEAD",
+    );
+    let abbrev = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root_a);
+    assert_cli_success(&abbrev, "precondition rev-parse --abbrev-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "HEAD",
+        "precondition: HEAD must be detached"
+    );
+
+    // AC1 & AC2: detached HEAD outputs empty stdout and empty stderr with exit 0.
+    let detached = run_libra_command(&["branch", "--show-current"], root_a);
+    assert_cli_success(&detached, "AC1/AC2 branch --show-current on detached HEAD");
+    assert!(
+        detached.stdout.is_empty(),
+        "AC1 expected empty stdout on detached HEAD, got: {:?}",
+        String::from_utf8_lossy(&detached.stdout)
+    );
+    assert!(
+        detached.stderr.is_empty(),
+        "AC2 expected empty stderr on detached HEAD, got: {:?}",
+        String::from_utf8_lossy(&detached.stderr)
+    );
+
+    // Repo B: unborn branch (`libra init` with no commits).
+    let repo_b = tempfile::tempdir().expect("tempdir for unborn repo");
+    assert_cli_success(
+        &run_libra_command(&["init"], repo_b.path()),
+        "init unborn repo",
+    );
+    // AC4: unborn `main` outputs `"main\n"`.
+    let unborn = run_libra_command(&["branch", "--show-current"], repo_b.path());
+    assert_cli_success(&unborn, "AC4 branch --show-current on unborn main");
+    assert_eq!(
+        String::from_utf8_lossy(&unborn.stdout),
+        "main\n",
+        "AC4 unborn stdout mismatch"
+    );
+}
+
+/// BR-16 (plan-20261117-branch.md / #695): repeatable `--merged` (union) and
+/// `--no-merged` (exclude reachable from any target).
+#[test]
+fn repeated_merged_filters() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let commit_file = |file: &str, content: &str, msg: &str| {
+        std::fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // main at root r.
+    // a1 = r -> x1, tipA = x1 -> x2.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "a1", "main"], root),
+        "a1",
+    );
+    commit_file("a1.txt", "x1\n", "x1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "tipA", "a1"], root),
+        "tipA",
+    );
+    commit_file("a2.txt", "x2\n", "x2");
+
+    // b1 = r -> y1, tipB = y1 -> y2.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "b1", "main"], root),
+        "b1",
+    );
+    commit_file("b1.txt", "y1\n", "y1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "tipB", "b1"], root),
+        "tipB",
+    );
+    commit_file("b2.txt", "y2\n", "y2");
+
+    // lone = r -> z1.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "lone", "main"], root),
+        "lone",
+    );
+    commit_file("lone.txt", "z1\n", "z1");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    let parse_names = |stdout: &[u8]| -> std::collections::BTreeSet<String> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                line.strip_prefix("* ")
+                    .or_else(|| line.strip_prefix("  "))
+                    .unwrap_or(line)
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    // AC1: `--merged tipA --merged tipB` yields `{main, a1, tipA, b1, tipB}`.
+    let merged = run_libra_command(&["branch", "--merged", "tipA", "--merged", "tipB"], root);
+    assert_cli_success(&merged, "AC1 branch --merged tipA --merged tipB");
+    let expected_merged: std::collections::BTreeSet<String> = ["main", "a1", "tipA", "b1", "tipB"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        parse_names(&merged.stdout),
+        expected_merged,
+        "AC1 repeated --merged must return union of merged branches"
+    );
+
+    // AC2: `--no-merged tipA --no-merged tipB` yields `{lone}`.
+    let no_merged = run_libra_command(
+        &["branch", "--no-merged", "tipA", "--no-merged", "tipB"],
+        root,
+    );
+    assert_cli_success(&no_merged, "AC2 branch --no-merged tipA --no-merged tipB");
+    let expected_no_merged: std::collections::BTreeSet<String> =
+        ["lone"].into_iter().map(String::from).collect();
+    assert_eq!(
+        parse_names(&no_merged.stdout),
+        expected_no_merged,
+        "AC2 repeated --no-merged must exclude branches merged into any target"
+    );
+}
+
+/// BR-17 (plan-20261117-branch.md / #696): `libra branch --forked <pattern>`
+/// (literal + wildcard, repeatable union, positional pattern narrowing,
+/// `--no-merged` + `--format`, and unknown literal branch rejection).
+#[test]
+fn forked_branch_listing() {
+    // Build remote `forked-upstream` with `main`, `one`, `two` all at `base`.
+    let upstream_remote = create_committed_repo_via_cli();
+    let up = upstream_remote.path();
+    assert_cli_success(&run_libra_command(&["branch", "one"], up), "remote one");
+    assert_cli_success(&run_libra_command(&["branch", "two"], up), "remote two");
+
+    // Build remote `forked-other` with branch `foreign`.
+    let other_remote = create_committed_repo_via_cli();
+    let op = other_remote.path();
+    std::fs::write(op.join("other.txt"), "foreign\n").expect("write other.txt");
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], op), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "foreign commit", "--no-verify"], op),
+        "commit foreign",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "foreign"], op),
+        "remote foreign",
+    );
+
+    // Build local repository matching Git `t/t3200-branch.sh:1760-1791`:
+    // clone `forked-upstream` so `main` starts at `base` tracking `origin/main`,
+    // then fetch `other`.
+    let local_parent = tempfile::tempdir().expect("tempdir for local repo parent");
+    let lp = local_parent.path().join("local");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", &up.to_string_lossy(), &lp.to_string_lossy()],
+            local_parent.path(),
+        ),
+        "clone forked-upstream",
+    );
+    let lp = lp.as_path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], lp),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], lp),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "other", &op.to_string_lossy()], lp),
+        "remote add other",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+
+    // Create `local-base` (untracked) and tracked branches.
+    assert_cli_success(
+        &run_libra_command(&["branch", "local-base", "main"], lp),
+        "create local-base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-one", "origin/one"], lp),
+        "create local-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-two", "origin/two"], lp),
+        "create local-two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-foreign", "other/foreign"], lp),
+        "create local-foreign",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-onbase", "local-base"], lp),
+        "create local-onbase",
+    );
+
+    // Advance `local-one` and `local-foreign` by one commit each.
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-one"], lp),
+        "switch local-one",
+    );
+    std::fs::write(lp.join("one.txt"), "local one\n").expect("write one.txt");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], lp), "add one.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local one commit", "--no-verify"], lp),
+        "commit local-one",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-foreign"], lp),
+        "switch local-foreign",
+    );
+    std::fs::write(lp.join("foreign.txt"), "local foreign\n").expect("write foreign.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "foreign.txt"], lp),
+        "add foreign.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local foreign commit", "--no-verify"], lp),
+        "commit local-foreign",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], lp), "switch main");
+
+    // AC1: `libra branch --forked origin/one --format='%(refname:short)'` -> `local-one\n`.
+    let ac1 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/one",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac1, "AC1 --forked origin/one");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "local-one\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC2: `--forked local-base --forked 'other/*'` -> `local-foreign\nlocal-onbase\n`.
+    let ac2 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "local-base",
+            "--forked",
+            "other/*",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac2, "AC2 repeated --forked union");
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        "local-foreign\nlocal-onbase\n",
+        "AC2 stdout mismatch"
+    );
+
+    // AC3: `--forked 'origin/*' --no-merged origin/one` -> `local-one\n`.
+    let ac3 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/*",
+            "--no-merged",
+            "origin/one",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac3, "AC3 --forked + --no-merged + --format");
+    assert_eq!(
+        String::from_utf8_lossy(&ac3.stdout),
+        "local-one\n",
+        "AC3 stdout mismatch"
+    );
+
+    // AC4: `--forked 'origin/*' 'local-*'` -> `local-one\nlocal-two\n`.
+    let ac4 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/*",
+            "local-*",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac4, "AC4 --forked with positional pattern narrowing");
+    assert_eq!(
+        String::from_utf8_lossy(&ac4.stdout),
+        "local-one\nlocal-two\n",
+        "AC4 stdout mismatch"
+    );
+
+    // AC5: `--forked nope` exits non-zero and stderr contains `not a valid branch or pattern`.
+    let ac5 = run_libra_command(&["branch", "--forked", "nope"], lp);
+    assert!(
+        !ac5.status.success(),
+        "AC5 --forked nope must fail, stdout={}",
+        String::from_utf8_lossy(&ac5.stdout)
+    );
+    let ac5_stderr = String::from_utf8_lossy(&ac5.stderr);
+    assert!(
+        ac5_stderr.contains("not a valid branch or pattern"),
+        "AC5 expected stderr to contain 'not a valid branch or pattern', got:\n{ac5_stderr}"
+    );
+}

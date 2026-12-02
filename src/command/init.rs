@@ -967,11 +967,18 @@ async fn run_init_internal(
         convert::validate_source_head(source)?;
     }
     let is_git_conversion = from_git.is_some();
-    // Boxed: keeps the init future's layout depth bounded for callers.
-    let object_format = Box::pin(resolve_object_format_from_sources(
-        args.object_format.as_deref(),
-    ))
-    .await?;
+    let object_format = if is_git_conversion {
+        // ADR-IN-06 item 4 (IN-18): `--from-git-repository` does not consult
+        // `GIT_DEFAULT_HASH` or `init.defaultObjectFormat`; only an explicit
+        // CLI `--object-format` is validated (and non-sha1 rejected below).
+        resolve_object_format(args.object_format.as_deref())?
+    } else {
+        // Boxed: keeps the init future's layout depth bounded for callers.
+        Box::pin(resolve_object_format_from_sources(
+            args.object_format.as_deref(),
+        ))
+        .await?
+    };
     // ADR-B3-01: Convert is SHA-1→SHA-1 only. Refuse sha256/blake3 targets (and
     // sha256 Git sources) before create_dir_all / layout / DB.
     if let Some(source) = from_git.as_deref() {

@@ -1679,3 +1679,101 @@ fn broken_check_failure_marks() {
     assert_eq!(json["data"]["dirty_mark"], "-broken", "AC3");
     assert_eq!(json["data"]["result"], "v1.0-broken", "AC4");
 }
+
+/// LG-25 (M-INTEROP I5): regression guard for the aligned `describe` option
+/// matrix (`--long`, `--match`, `--exclude --always`, `--abbrev=4`,
+/// `--candidates=1`, `--first-parent`, `--tags`, `--dirty`).
+#[test]
+fn test_describe_option_matrix_matches_git() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "release v1.0"], p),
+        "annotated tag v1.0",
+    );
+
+    // On exact tag: plain describe vs `--long`.
+    let exact = run_libra_command(&["describe"], p);
+    assert_cli_success(&exact, "describe exact");
+    assert_eq!(String::from_utf8_lossy(&exact.stdout).trim(), "v1.0");
+
+    let exact_long = run_libra_command(&["describe", "--long"], p);
+    assert_cli_success(&exact_long, "describe --long exact");
+    let exact_long_str = String::from_utf8_lossy(&exact_long.stdout)
+        .trim()
+        .to_string();
+    assert!(
+        exact_long_str.starts_with("v1.0-0-g") && exact_long_str.len() == "v1.0-0-g".len() + 7,
+        "expected v1.0-0-g<7hex>, got: {exact_long_str}"
+    );
+
+    // Add a second commit and a lightweight tag at HEAD.
+    std::fs::write(p.join("extra.txt"), "second\n").expect("write extra.txt");
+    assert_cli_success(&run_libra_command(&["add", "extra.txt"], p), "add extra");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "second commit",
+    );
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["tag", "lw-tip"], p), "lightweight tag");
+
+    // Plain describe skips lightweight tag and counts distance 1 from v1.0.
+    let plain = run_libra_command(&["describe"], p);
+    assert_cli_success(&plain, "describe distance 1");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout).trim(),
+        format!("v1.0-1-g{}", &head[..7])
+    );
+
+    // `--tags` picks up the lightweight tag at HEAD.
+    let with_tags = run_libra_command(&["describe", "--tags"], p);
+    assert_cli_success(&with_tags, "describe --tags");
+    assert_eq!(String::from_utf8_lossy(&with_tags.stdout).trim(), "lw-tip");
+
+    // `--match` selects matching annotated tag.
+    let matched = run_libra_command(&["describe", "--match", "v1.*"], p);
+    assert_cli_success(&matched, "describe --match v1.*");
+    assert_eq!(
+        String::from_utf8_lossy(&matched.stdout).trim(),
+        format!("v1.0-1-g{}", &head[..7])
+    );
+
+    // `--exclude --always` falls back to abbreviated commit hash.
+    let excluded = run_libra_command(&["describe", "--exclude", "v1.*", "--always"], p);
+    assert_cli_success(&excluded, "describe --exclude v1.* --always");
+    assert_eq!(String::from_utf8_lossy(&excluded.stdout).trim(), &head[..7]);
+
+    // `--abbrev=4` controls hash width.
+    let abbrev4 = run_libra_command(&["describe", "--abbrev=4"], p);
+    assert_cli_success(&abbrev4, "describe --abbrev=4");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev4.stdout).trim(),
+        format!("v1.0-1-g{}", &head[..4])
+    );
+
+    // `--candidates=1` and `--first-parent` succeed on linear history.
+    let cand = run_libra_command(&["describe", "--candidates=1", "--first-parent"], p);
+    assert_cli_success(&cand, "describe --candidates=1 --first-parent");
+    assert_eq!(
+        String::from_utf8_lossy(&cand.stdout).trim(),
+        format!("v1.0-1-g{}", &head[..7])
+    );
+
+    // `--dirty`: clean has no suffix; modified tracked file gets `-dirty`.
+    let clean_dirty = run_libra_command(&["describe", "--dirty"], p);
+    assert_cli_success(&clean_dirty, "describe --dirty clean");
+    assert_eq!(
+        String::from_utf8_lossy(&clean_dirty.stdout).trim(),
+        format!("v1.0-1-g{}", &head[..7])
+    );
+    std::fs::write(p.join("extra.txt"), "modified\n").expect("modify extra.txt");
+    let dirty = run_libra_command(&["describe", "--dirty"], p);
+    assert_cli_success(&dirty, "describe --dirty modified");
+    assert_eq!(
+        String::from_utf8_lossy(&dirty.stdout).trim(),
+        format!("v1.0-1-g{}-dirty", &head[..7])
+    );
+}

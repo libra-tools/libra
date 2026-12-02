@@ -239,6 +239,8 @@ async fn test_clone_branch() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -299,6 +301,8 @@ async fn test_clone_bare_repository() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -374,6 +378,8 @@ async fn test_clone_branch_single_branch() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -433,6 +439,8 @@ async fn test_clone_default_branch() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -492,6 +500,8 @@ async fn test_clone_default_branch_single_branch() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -553,6 +563,8 @@ async fn test_clone_to_existing_empty_dir() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -617,6 +629,8 @@ async fn test_clone_to_existing_dir() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -677,6 +691,8 @@ async fn test_clone_to_dir_with_existing_file_name() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -736,6 +752,8 @@ async fn test_clone_with_depth() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -797,6 +815,8 @@ async fn test_clone_with_depth_and_branch() {
         deps_depth_limit: None,
         bundle_uri: None,
         no_bundle_uri: false,
+        recurse_submodules: None,
+        no_recurse_submodules: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -9489,4 +9509,1094 @@ fn cln06_bad_line_invalid() {
             .any(|w| w.contains("file at URI 'list-bad-line.cfg' is not a bundle or bundle list")),
         "warnings={warnings:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// CLN-07: bundle tip participates in fetch negotiation (11 integration gates)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cln07_all_wanted_in_bundle_fetches_nothing() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--no-tags",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_all_wanted_in_bundle_fetches_nothing");
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["objects_fetched"].as_u64(), Some(0));
+}
+
+#[test]
+fn cln07_bundle_list_all_wanted_fetches_nothing() {
+    let fx = cln06_fx_b();
+    let list_name = cln06_creation_token_list(&fx);
+    let list_uri = format!("file://{}", fx.work.join(&list_name).display());
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=left",
+            "--no-tags",
+            &format!("--bundle-uri={list_uri}"),
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_bundle_list_all_wanted_fetches_nothing");
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["objects_fetched"].as_u64(), Some(0));
+}
+
+#[test]
+fn cln07_refs_updated_without_pack() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--no-tags",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_refs_updated_without_pack");
+    let rev = super::run_libra_command(
+        &["rev-parse", "refs/remotes/origin/topic"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&rev, "rev-parse refs/remotes/origin/topic");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), fx.topic_tip);
+}
+
+#[test]
+fn cln07_clone_is_connected() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--no-tags",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_clone_is_connected clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d"));
+    super::assert_cli_success(&fsck, "cln07_clone_is_connected fsck");
+}
+
+#[test]
+fn cln07_partial_bundle_reduces_transfer() {
+    let fx = cln05_fx_b();
+    let with_bundle = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--bundle-uri=clone-from/A.bundle",
+            "clone-from",
+            "d_bundle",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &with_bundle,
+        "cln07_partial_bundle_reduces_transfer with bundle",
+    );
+    let without_bundle = super::run_libra_command(
+        &["--json", "clone", "--no-local", "clone-from", "d_plain"],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &without_bundle,
+        "cln07_partial_bundle_reduces_transfer without bundle",
+    );
+    let with_count = cln05_parse_json(&with_bundle)["data"]["objects_fetched"]
+        .as_u64()
+        .expect("objects_fetched with bundle");
+    let without_count = cln05_parse_json(&without_bundle)["data"]["objects_fetched"]
+        .as_u64()
+        .expect("objects_fetched without bundle");
+    assert!(
+        with_count < without_count,
+        "partial bundle objects_fetched ({with_count}) must be strictly less than plain clone ({without_count})"
+    );
+}
+
+#[test]
+fn cln07_annotated_tag_outside_complete_bundle() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_annotated_tag_outside_complete_bundle clone");
+    let cat = super::run_libra_command(&["cat-file", "-t", "vB"], &fx.work.join("d"));
+    super::assert_cli_success(&cat, "cln07_annotated_tag_outside_complete_bundle cat-file");
+    assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "tag");
+}
+
+#[test]
+fn cln07_annotated_tag_outside_partial_bundle() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--bundle-uri=clone-from/A.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln07_annotated_tag_outside_partial_bundle clone");
+    let cat = super::run_libra_command(&["cat-file", "-t", "vB"], &fx.work.join("d"));
+    super::assert_cli_success(&cat, "cln07_annotated_tag_outside_partial_bundle cat-file");
+    assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "tag");
+}
+
+#[test]
+fn cln07_complete_has_have() {
+    let fx = cln05_fx_b();
+    let log_path = fx._root.path().join("neg-have.log");
+    let log_str = log_path.to_str().expect("utf8 log path");
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--no-tags",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_FETCH_NEGOTIATION_LOG", log_str),
+        ],
+    );
+    super::assert_cli_success(&out, "cln07_complete_has_have");
+    let log = std::fs::read_to_string(&log_path).expect("read negotiation log");
+    let expected = format!("have {}", fx.b_tip);
+    assert!(
+        log.lines().any(|line| line == expected),
+        "expected '{expected}' in negotiation log:\n{log}"
+    );
+}
+
+#[test]
+fn cln07_complete_skips_transport() {
+    let fx = cln05_fx_b();
+    let log_path = fx._root.path().join("neg-skip.log");
+    let log_str = log_path.to_str().expect("utf8 log path");
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--no-tags",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_FETCH_NEGOTIATION_LOG", log_str),
+        ],
+    );
+    super::assert_cli_success(&out, "cln07_complete_skips_transport");
+    let log = std::fs::read_to_string(&log_path).expect("read negotiation log");
+    assert!(
+        !log.lines().any(|line| line == "fetch_objects"),
+        "expected no fetch_objects call in negotiation log:\n{log}"
+    );
+}
+
+#[test]
+fn cln07_empty_want_tags() {
+    let fx = cln05_fx_b();
+    let log_path = fx._root.path().join("neg-empty-tags.log");
+    let log_str = log_path.to_str().expect("utf8 log path");
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--bundle-uri=clone-from/Bv.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_FETCH_NEGOTIATION_LOG", log_str),
+        ],
+    );
+    super::assert_cli_success(&out, "cln07_empty_want_tags clone");
+    let refs = super::run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/tags"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&refs, "cln07_empty_want_tags for-each-ref");
+    let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&refs.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let expected: std::collections::BTreeSet<String> =
+        ["refs/tags/A", "refs/tags/B", "refs/tags/vB"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn cln07_empty_want_skips_transport() {
+    let fx = cln05_fx_b();
+    let log_path = fx._root.path().join("neg-empty-skip.log");
+    let log_str = log_path.to_str().expect("utf8 log path");
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch=topic",
+            "--bundle-uri=clone-from/Bv.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_FETCH_NEGOTIATION_LOG", log_str),
+        ],
+    );
+    super::assert_cli_success(&out, "cln07_empty_want_skips_transport");
+    let log = std::fs::read_to_string(&log_path).expect("read negotiation log");
+    assert!(
+        !log.lines().any(|line| line == "fetch_objects"),
+        "expected no fetch_objects call in negotiation log:\n{log}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CLN-08: explicit rejection of --recurse-submodules / --recursive (83 gates)
+// ---------------------------------------------------------------------------
+
+const CLN08_MSG: &str =
+    "--recurse-submodules is not supported: Libra does not implement submodules";
+const CLN08_HINT: &str = "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules";
+
+macro_rules! cln08_x_refusal_gates {
+    (
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        fs_fn = $fs_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_fn = $machine_fn:ident,
+        hint_fn = $hint_fn:ident;
+        sentinel = $sentinel:expr,
+        argv = [$($arg:expr),+ $(,)?]
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&[$($arg),+], &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr
+                .lines()
+                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .unwrap_or("");
+            assert_eq!(first, format!("error: {CLN08_MSG}"), "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&[$($arg),+], &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .expect("fatal/error line");
+            assert_eq!(
+                lines.get(idx + 1).copied().unwrap_or(""),
+                "Error-Code: LBR-UNSUPPORTED-001",
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&[$($arg),+], &fx.work);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&[$($arg),+], &fx.work);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $fs_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let before = cln05_snapshot_tree(&fx.work);
+            let _out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+                .args(&[$($arg),+])
+                .current_dir(&fx.work)
+                .env("HOME", &fx.home)
+                .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+                .env("LIBRA_CONFIG_GLOBAL_DB", fx.home.join("global.db"))
+                .env("LIBRA_CONFIG_SYSTEM_DB", fx.home.join("system.db"))
+                .output()
+                .expect("run isolated libra");
+            let after = cln05_snapshot_tree(&fx.work);
+            assert_eq!(after, before);
+            if $sentinel {
+                assert_eq!(
+                    std::fs::read_to_string(fx.work.join("d/keep")).unwrap(),
+                    "sentinel"
+                );
+            } else {
+                assert!(!fx.work.join("d").exists());
+            }
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&["--json", $($arg),+], &fx.work);
+            let actual = cln05_parse_last_json_error(&out.stderr);
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 128,
+                "severity": "error",
+                "message": CLN08_MSG,
+                "hints": [CLN08_HINT],
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&["--machine", $($arg),+], &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let last_line = stderr.lines().last().unwrap_or("");
+            let actual: serde_json::Value =
+                serde_json::from_str(last_line).expect("valid machine JSON line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 128,
+                "severity": "error",
+                "message": CLN08_MSG,
+                "hints": [CLN08_HINT],
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let fx = cln02_fx_t();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let out = super::run_libra_command(&[$($arg),+], &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {CLN08_HINT}");
+            let count = stderr.lines().filter(|l| *l == expected).count();
+            assert_eq!(count, 1, "expected exactly one hint line in stderr:\n{stderr}");
+        }
+    };
+}
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recurse__msg,
+    code_fn = cln08_recurse__code,
+    exit_fn = cln08_recurse__exit,
+    stdout_fn = cln08_recurse__stdout,
+    fs_fn = cln08_recurse__fs,
+    json_fn = cln08_recurse__json,
+    machine_fn = cln08_recurse__machine,
+    hint_fn = cln08_recurse__hint;
+    sentinel = false,
+    argv = ["clone", "--recurse-submodules", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recurse_sentinel__msg,
+    code_fn = cln08_recurse_sentinel__code,
+    exit_fn = cln08_recurse_sentinel__exit,
+    stdout_fn = cln08_recurse_sentinel__stdout,
+    fs_fn = cln08_recurse_sentinel__fs,
+    json_fn = cln08_recurse_sentinel__json,
+    machine_fn = cln08_recurse_sentinel__machine,
+    hint_fn = cln08_recurse_sentinel__hint;
+    sentinel = true,
+    argv = ["clone", "--recurse-submodules", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recurse_pathspec__msg,
+    code_fn = cln08_recurse_pathspec__code,
+    exit_fn = cln08_recurse_pathspec__exit,
+    stdout_fn = cln08_recurse_pathspec__stdout,
+    fs_fn = cln08_recurse_pathspec__fs,
+    json_fn = cln08_recurse_pathspec__json,
+    machine_fn = cln08_recurse_pathspec__machine,
+    hint_fn = cln08_recurse_pathspec__hint;
+    sentinel = false,
+    argv = ["clone", "--recurse-submodules=sub", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recurse_pathspec_sentinel__msg,
+    code_fn = cln08_recurse_pathspec_sentinel__code,
+    exit_fn = cln08_recurse_pathspec_sentinel__exit,
+    stdout_fn = cln08_recurse_pathspec_sentinel__stdout,
+    fs_fn = cln08_recurse_pathspec_sentinel__fs,
+    json_fn = cln08_recurse_pathspec_sentinel__json,
+    machine_fn = cln08_recurse_pathspec_sentinel__machine,
+    hint_fn = cln08_recurse_pathspec_sentinel__hint;
+    sentinel = true,
+    argv = ["clone", "--recurse-submodules=sub", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recursive__msg,
+    code_fn = cln08_recursive__code,
+    exit_fn = cln08_recursive__exit,
+    stdout_fn = cln08_recursive__stdout,
+    fs_fn = cln08_recursive__fs,
+    json_fn = cln08_recursive__json,
+    machine_fn = cln08_recursive__machine,
+    hint_fn = cln08_recursive__hint;
+    sentinel = false,
+    argv = ["clone", "--recursive", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recursive_sentinel__msg,
+    code_fn = cln08_recursive_sentinel__code,
+    exit_fn = cln08_recursive_sentinel__exit,
+    stdout_fn = cln08_recursive_sentinel__stdout,
+    fs_fn = cln08_recursive_sentinel__fs,
+    json_fn = cln08_recursive_sentinel__json,
+    machine_fn = cln08_recursive_sentinel__machine,
+    hint_fn = cln08_recursive_sentinel__hint;
+    sentinel = true,
+    argv = ["clone", "--recursive", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recursive_pathspec__msg,
+    code_fn = cln08_recursive_pathspec__code,
+    exit_fn = cln08_recursive_pathspec__exit,
+    stdout_fn = cln08_recursive_pathspec__stdout,
+    fs_fn = cln08_recursive_pathspec__fs,
+    json_fn = cln08_recursive_pathspec__json,
+    machine_fn = cln08_recursive_pathspec__machine,
+    hint_fn = cln08_recursive_pathspec__hint;
+    sentinel = false,
+    argv = ["clone", "--recursive=sub", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_recursive_pathspec_sentinel__msg,
+    code_fn = cln08_recursive_pathspec_sentinel__code,
+    exit_fn = cln08_recursive_pathspec_sentinel__exit,
+    stdout_fn = cln08_recursive_pathspec_sentinel__stdout,
+    fs_fn = cln08_recursive_pathspec_sentinel__fs,
+    json_fn = cln08_recursive_pathspec_sentinel__json,
+    machine_fn = cln08_recursive_pathspec_sentinel__machine,
+    hint_fn = cln08_recursive_pathspec_sentinel__hint;
+    sentinel = true,
+    argv = ["clone", "--recursive=sub", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_last_positive_wins__msg,
+    code_fn = cln08_last_positive_wins__code,
+    exit_fn = cln08_last_positive_wins__exit,
+    stdout_fn = cln08_last_positive_wins__stdout,
+    fs_fn = cln08_last_positive_wins__fs,
+    json_fn = cln08_last_positive_wins__json,
+    machine_fn = cln08_last_positive_wins__machine,
+    hint_fn = cln08_last_positive_wins__hint;
+    sentinel = false,
+    argv = ["clone", "--no-recurse-submodules", "--recurse-submodules", "src", "d"]
+);
+
+cln08_x_refusal_gates!(
+    msg_fn = cln08_last_positive_wins_sentinel__msg,
+    code_fn = cln08_last_positive_wins_sentinel__code,
+    exit_fn = cln08_last_positive_wins_sentinel__exit,
+    stdout_fn = cln08_last_positive_wins_sentinel__stdout,
+    fs_fn = cln08_last_positive_wins_sentinel__fs,
+    json_fn = cln08_last_positive_wins_sentinel__json,
+    machine_fn = cln08_last_positive_wins_sentinel__machine,
+    hint_fn = cln08_last_positive_wins_sentinel__hint;
+    sentinel = true,
+    argv = ["clone", "--no-recurse-submodules", "--recurse-submodules", "src", "d"]
+);
+
+#[test]
+fn cln08_no_recurse_accepted() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "--no-recurse-submodules", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "cln08_no_recurse_accepted");
+}
+
+#[test]
+fn cln08_no_recursive_accepted() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "--no-recursive", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "cln08_no_recursive_accepted");
+}
+
+#[test]
+fn cln08_last_negative_wins() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--recurse-submodules",
+            "--no-recurse-submodules",
+            "src",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln08_last_negative_wins");
+}
+
+// ---------------------------------------------------------------------------
+// URM-05: clone setup remote HEAD error propagation (zero writes on corrupt)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn urm05_corrupt_remote_head_error() {
+    use libra::{
+        internal::{branch::Branch, config::RemoteConfig},
+        utils::error::StableErrorCode,
+    };
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let remote_cfg = RemoteConfig {
+        name: "origin".to_string(),
+        url: "https://example.com/repo.git".to_string(),
+    };
+    let sqlite_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    // Helper: create a committed SQLite repo and return (tempdir, commit_oid).
+    let init_sqlite_seed = || {
+        let dir = tempdir().expect("tempdir");
+        let p = dir.path();
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["init", "--vault=false"], p, &sqlite_env),
+            "init sqlite seed",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(
+                &["config", "user.name", "A U Thor"],
+                p,
+                &sqlite_env,
+            ),
+            "config name",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(
+                &["config", "user.email", "author@example.com"],
+                p,
+                &sqlite_env,
+            ),
+            "config email",
+        );
+        fs::write(p.join("f.txt"), "hello\n").expect("write f.txt");
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["add", "f.txt"], p, &sqlite_env),
+            "add f.txt",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["commit", "-m", "initial"], p, &sqlite_env),
+            "commit",
+        );
+        let oid = String::from_utf8_lossy(
+            &super::run_libra_command_with_env(&["rev-parse", "HEAD"], p, &sqlite_env).stdout,
+        )
+        .trim()
+        .to_string();
+        (dir, oid)
+    };
+
+    let exec_sql = |repo_path: &Path, sql: &str| {
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            repo_path.join(".libra").join("libra.db").display()
+        );
+        let sql_owned = sql.to_string();
+        async move {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql_owned,
+            ))
+            .await
+            .expect("exec sql");
+            db.close().await.ok();
+        }
+    };
+
+    let query_sqlite_snapshot = |repo_path: &Path| {
+        let url = format!(
+            "sqlite://{}?mode=ro",
+            repo_path.join(".libra").join("libra.db").display()
+        );
+        async move {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite ro");
+            let heads = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, COALESCE(name,''), kind, COALESCE(`commit`,''), COALESCE(remote,'') \
+                     FROM reference WHERE kind = 'Head' ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query heads");
+            let branches = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, COALESCE(name,''), kind, COALESCE(`commit`,''), COALESCE(remote,'') \
+                     FROM reference WHERE kind = 'Branch' ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query branches");
+            let reflogs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, ref_name, old_oid, new_oid, action FROM reflog ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query reflogs");
+            let fmt_refs = |rows: Vec<sea_orm::QueryResult>| -> Vec<String> {
+                rows.into_iter()
+                    .map(|r| {
+                        let id: i64 = r.try_get_by_index(0).unwrap_or_default();
+                        let n: String = r.try_get_by_index(1).unwrap_or_default();
+                        let k: String = r.try_get_by_index(2).unwrap_or_default();
+                        let c: String = r.try_get_by_index(3).unwrap_or_default();
+                        let rm: String = r.try_get_by_index(4).unwrap_or_default();
+                        format!("{id}|{n}|{k}|{c}|{rm}")
+                    })
+                    .collect()
+            };
+            let fmt_logs = |rows: Vec<sea_orm::QueryResult>| -> Vec<String> {
+                rows.into_iter()
+                    .map(|r| {
+                        let id: i64 = r.try_get_by_index(0).unwrap_or_default();
+                        let rn: String = r.try_get_by_index(1).unwrap_or_default();
+                        let oo: String = r.try_get_by_index(2).unwrap_or_default();
+                        let no: String = r.try_get_by_index(3).unwrap_or_default();
+                        let ac: String = r.try_get_by_index(4).unwrap_or_default();
+                        format!("{id}|{rn}|{oo}|{no}|{ac}")
+                    })
+                    .collect()
+            };
+            db.close().await.ok();
+            (fmt_refs(heads), fmt_refs(branches), fmt_logs(reflogs))
+        }
+    };
+
+    // --- 1. Corrupt remote HEAD on SQLite: actionable error, zero writes ---
+    {
+        let (dir, oid) = init_sqlite_seed();
+        let p = dir.path();
+        exec_sql(
+            p,
+            &format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) \
+                 VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+        )
+        .await;
+        exec_sql(
+            p,
+            &format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) \
+                 VALUES ('refs/remotes/origin/dev', 'Branch', '{oid}', 'origin')"
+            ),
+        )
+        .await;
+        exec_sql(
+            p,
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) \
+             VALUES (NULL, 'Head', 'corrupt-secret-row-value', 'origin')",
+        )
+        .await;
+
+        let (heads_before, branches_before, reflogs_before) = query_sqlite_snapshot(p).await;
+        let _guard = test::ChangeDirGuard::new(p);
+        let err = command::clone::setup_repository_default_for_test(
+            remote_cfg.clone(),
+            false,
+            false,
+            true,
+        )
+        .await
+        .expect_err("corrupt remote HEAD must return an error, not panic");
+        drop(_guard);
+
+        assert_eq!(err.stable_code(), StableErrorCode::RepoCorrupt);
+        let rendered = err.to_string();
+        assert!(rendered.contains("remote HEAD"), "error={rendered}");
+        assert!(
+            !rendered.contains("libra.db") && !rendered.contains("corrupt-secret-row-value"),
+            "error must not leak DB path or raw row content: {rendered}"
+        );
+
+        let (heads_after, branches_after, reflogs_after) = query_sqlite_snapshot(p).await;
+        assert_eq!(
+            heads_after, heads_before,
+            "corrupt remote HEAD must not write HEAD"
+        );
+        assert_eq!(
+            branches_after, branches_before,
+            "corrupt remote HEAD must not write branches"
+        );
+        assert_eq!(
+            reflogs_after, reflogs_before,
+            "corrupt remote HEAD must not write reflog"
+        );
+
+        // --- 2. Normal symbolic remote HEAD preserves clone setup behavior ---
+        exec_sql(
+            p,
+            "UPDATE reference SET `name` = 'dev', `commit` = NULL \
+             WHERE `kind` = 'Head' AND `remote` = 'origin'",
+        )
+        .await;
+        let _guard = test::ChangeDirGuard::new(p);
+        let branch_name = command::clone::setup_repository_default_for_test(
+            remote_cfg.clone(),
+            false,
+            false,
+            true,
+        )
+        .await
+        .expect("normal symbolic remote HEAD must succeed");
+        assert_eq!(branch_name.as_deref(), Some("dev"));
+        assert!(
+            matches!(Head::current().await, Head::Branch(ref name) if name == "dev"),
+            "HEAD must point to 'dev'"
+        );
+        assert!(
+            Branch::find_branch_result("dev", None)
+                .await
+                .expect("find local branch dev")
+                .is_some(),
+            "local branch 'dev' must be created"
+        );
+    }
+
+    // --- 3. Truly missing remote HEAD preserves fallback behavior ---
+    {
+        let (dir, oid) = init_sqlite_seed();
+        let p = dir.path();
+        exec_sql(
+            p,
+            &format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) \
+                 VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+        )
+        .await;
+        exec_sql(
+            p,
+            "DELETE FROM reference WHERE `kind` = 'Head' AND `remote` = 'origin'",
+        )
+        .await;
+        let _guard = test::ChangeDirGuard::new(p);
+        let branch_name = command::clone::setup_repository_default_for_test(
+            remote_cfg.clone(),
+            false,
+            false,
+            true,
+        )
+        .await
+        .expect("missing remote HEAD must fall back to default tracked branch");
+        assert_eq!(branch_name.as_deref(), Some("main"));
+        assert!(
+            matches!(Head::current().await, Head::Branch(ref name) if name == "main"),
+            "HEAD must point to 'main'"
+        );
+    }
+
+    // --- 4. Redb parity when storage-redb feature is enabled ---
+    #[cfg(feature = "storage-redb")]
+    {
+        use libra::{
+            internal::reflog::Reflog,
+            storage::{
+                git_store::{RefKey, RefTarget},
+                runtime::open_current_git_store_read_write,
+            },
+        };
+
+        let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+        let dir = tempdir().expect("redb tempdir");
+        let p = dir.path();
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["init", "--vault=false"], p, &redb_env),
+            "init redb seed",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &redb_env),
+            "redb config name",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(
+                &["config", "user.email", "author@example.com"],
+                p,
+                &redb_env,
+            ),
+            "redb config email",
+        );
+        fs::write(p.join("f.txt"), "hello\n").expect("write f.txt");
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["add", "f.txt"], p, &redb_env),
+            "redb add",
+        );
+        super::assert_cli_success(
+            &super::run_libra_command_with_env(&["commit", "-m", "initial"], p, &redb_env),
+            "redb commit",
+        );
+        let oid = String::from_utf8_lossy(
+            &super::run_libra_command_with_env(&["rev-parse", "HEAD"], p, &redb_env).stdout,
+        )
+        .trim()
+        .to_string();
+
+        let _guard = test::ChangeDirGuard::new(p);
+        {
+            let store = open_current_git_store_read_write()
+                .await
+                .expect("open redb git store");
+            let main_key = RefKey::RemoteBranch {
+                remote: "origin".to_string(),
+                name: "refs/remotes/origin/main".to_string(),
+            };
+            let dev_key = RefKey::RemoteBranch {
+                remote: "origin".to_string(),
+                name: "refs/remotes/origin/dev".to_string(),
+            };
+            let rh_key = RefKey::RemoteHead {
+                remote: "origin".to_string(),
+            };
+            store
+                .update_ref_cas(&main_key, None, Some(&RefTarget::Direct(oid.clone())), &[])
+                .await
+                .expect("seed origin/main");
+            store
+                .update_ref_cas(&dev_key, None, Some(&RefTarget::Direct(oid.clone())), &[])
+                .await
+                .expect("seed origin/dev");
+            store
+                .update_ref_cas(
+                    &rh_key,
+                    None,
+                    Some(&RefTarget::Direct("corrupt-redb-secret".to_string())),
+                    &[],
+                )
+                .await
+                .expect("seed corrupt remote HEAD");
+        }
+
+        let head_before = format!("{:?}", Head::current().await);
+        let branches_before = Branch::list_branches_result(None)
+            .await
+            .expect("list redb branches before");
+        let reflog_before = {
+            let store = libra::storage::runtime::open_current_git_store_read_only()
+                .await
+                .expect("open redb git store ro");
+            Reflog::find_all_with_store(&*store, "HEAD")
+                .await
+                .unwrap_or_default()
+        };
+
+        let err = command::clone::setup_repository_default_for_test(
+            remote_cfg.clone(),
+            false,
+            false,
+            true,
+        )
+        .await
+        .expect_err("corrupt Redb remote HEAD must return an error");
+        assert_eq!(err.stable_code(), StableErrorCode::RepoCorrupt);
+        let rendered = err.to_string();
+        assert!(rendered.contains("remote HEAD"), "error={rendered}");
+        assert!(
+            !rendered.contains("corrupt-redb-secret"),
+            "error must not leak raw row content: {rendered}"
+        );
+
+        assert_eq!(format!("{:?}", Head::current().await), head_before);
+        assert_eq!(
+            Branch::list_branches_result(None)
+                .await
+                .expect("list redb branches after")
+                .len(),
+            branches_before.len()
+        );
+        let reflog_after = {
+            let store = libra::storage::runtime::open_current_git_store_read_only()
+                .await
+                .expect("open redb git store ro");
+            Reflog::find_all_with_store(&*store, "HEAD")
+                .await
+                .unwrap_or_default()
+        };
+        assert_eq!(reflog_after.len(), reflog_before.len());
+
+        // Symbolic remote HEAD on Redb succeeds
+        {
+            let store = open_current_git_store_read_write()
+                .await
+                .expect("open redb git store");
+            let rh_key = RefKey::RemoteHead {
+                remote: "origin".to_string(),
+            };
+            let existing = store.get_ref(&rh_key).await.expect("get existing");
+            store
+                .update_ref_cas(
+                    &rh_key,
+                    existing.as_ref(),
+                    Some(&RefTarget::Symbolic("dev".to_string())),
+                    &[],
+                )
+                .await
+                .expect("seed symbolic remote HEAD");
+        }
+        let branch_name = command::clone::setup_repository_default_for_test(
+            remote_cfg.clone(),
+            false,
+            false,
+            true,
+        )
+        .await
+        .expect("symbolic Redb remote HEAD must succeed");
+        assert_eq!(branch_name.as_deref(), Some("dev"));
+        assert!(
+            matches!(Head::current().await, Head::Branch(ref name) if name == "dev"),
+            "Redb HEAD must point to 'dev'"
+        );
+    }
 }

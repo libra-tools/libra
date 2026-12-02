@@ -1743,28 +1743,38 @@ fn test_init_template_sources_matrix() {
     assert!(!repo3.join(".libra/hooks/env.sh").exists());
 }
 
-/// IN-09 (M-DEFHASH H1/H2/H4/H5): object-format sources cascade env > config;
-/// invalid env is 129, invalid config warns and falls back to sha1.
+/// IN-09 & IN-18 (M-DEFHASH H1..H5): object-format sources cascade cli > env > config;
+/// invalid env is 129 with zero writes, invalid config warns and falls back to sha1.
 #[test]
 fn test_init_default_object_format_sources_matrix() {
     let root = tempdir().unwrap();
 
-    // H2: environment source.
+    // H2: environment source (`GIT_DEFAULT_HASH=sha256`).
     let env_repo = root.path().join("env");
     fs::create_dir_all(&env_repo).unwrap();
     let out =
         super::run_libra_command_with_env(&["init"], &env_repo, &[("GIT_DEFAULT_HASH", "sha256")]);
     assert_cli_success(&out, "env hash");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &env_repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha256");
 
-    // H3 (cli wins): explicit `--object-format` overrides the environment.
+    // H3 (cli wins): explicit `--object-format=sha1` overrides `GIT_DEFAULT_HASH=sha256`.
     let cli_repo = root.path().join("cli");
     fs::create_dir_all(&cli_repo).unwrap();
     let out = super::run_libra_command_with_env(
-        &["init", "--object-format=sha256"],
+        &["init", "--object-format=sha1"],
         &cli_repo,
-        &[("GIT_DEFAULT_HASH", "sha1")],
+        &[("GIT_DEFAULT_HASH", "sha256")],
     );
     assert_cli_success(&out, "cli hash wins");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &cli_repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
 
     // H1: config source (same cwd so the isolated global DB matches).
     let cfg_repo = root.path().join("cfg");
@@ -1778,13 +1788,48 @@ fn test_init_default_object_format_sources_matrix() {
     );
     let out = run_libra_command(&["init"], &cfg_repo);
     assert_cli_success(&out, "config hash");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &cfg_repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha256");
 
-    // H5: invalid env is a usage error with zero writes.
-    let bad = root.path().join("bad");
-    fs::create_dir_all(&bad).unwrap();
-    let out = super::run_libra_command_with_env(&["init"], &bad, &[("GIT_DEFAULT_HASH", "sha999")]);
+    // H3 (env beats config): `GIT_DEFAULT_HASH=sha256` overrides global `sha1`.
+    let env_over_cfg = root.path().join("env_over_cfg");
+    fs::create_dir_all(&env_over_cfg).unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--global", "init.defaultObjectFormat", "sha1"],
+            &env_over_cfg,
+        ),
+        "set global sha1",
+    );
+    let out = super::run_libra_command_with_env(
+        &["init"],
+        &env_over_cfg,
+        &[("GIT_DEFAULT_HASH", "sha256")],
+    );
+    assert_cli_success(&out, "env beats global config");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &env_over_cfg,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha256");
+
+    // H5: invalid env is a usage error (129, LBR-CLI-002) and does not create the target directory.
+    let bad_target = root.path().join("bad_not_created");
+    let out = super::run_libra_command_with_env(
+        &["init", bad_target.to_str().unwrap()],
+        root.path(),
+        &[("GIT_DEFAULT_HASH", "sha999")],
+    );
     assert_eq!(out.status.code(), Some(129));
-    assert!(!bad.join(".libra").exists());
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+    assert!(
+        !bad_target.exists(),
+        "invalid GIT_DEFAULT_HASH must not create target directory"
+    );
 
     // H4: invalid config warns and falls back to sha1.
     let fallback = root.path().join("fallback");
@@ -1807,6 +1852,235 @@ fn test_init_default_object_format_sources_matrix() {
         &["config", "--local", "--get", "core.objectformat"],
         &fallback,
     );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
+}
+
+/// IN-08 (M-TPLSRC S3): `init.templateDir=~/tpl` expands `~` to `HOME`.
+#[test]
+fn test_init_template_home_expansion() {
+    let root = tempdir().unwrap();
+    let fake_home = root.path().join("fake_home");
+    let tpl_dir = fake_home.join("tpl");
+    fs::create_dir_all(tpl_dir.join("hooks")).unwrap();
+    fs::write(tpl_dir.join("hooks/home-hook.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    let xdg_config = fake_home.join(".config");
+    fs::create_dir_all(&xdg_config).unwrap();
+    let global_db = fake_home.join("global-config.db");
+
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let env = [
+        ("HOME", fake_home.to_str().unwrap()),
+        ("USERPROFILE", fake_home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg_config.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+    ];
+    let set_cfg = super::run_libra_command_with_env(
+        &["config", "--global", "init.templateDir", "~/tpl"],
+        &repo,
+        &env,
+    );
+    assert_cli_success(&set_cfg, "set global init.templateDir=~/tpl");
+
+    let init_out = super::run_libra_command_with_env(&["init", "--vault", "false"], &repo, &env);
+    assert_cli_success(&init_out, "init with ~/tpl");
+    assert!(
+        repo.join(".libra/hooks/home-hook.sh").is_file(),
+        "expected ~/tpl to expand to HOME and copy hooks/home-hook.sh"
+    );
+}
+
+/// IN-08 (M-TPLSRC S5): `GIT_TEMPLATE_DIR` pointing to a nonexistent path fails with `TemplateNotFound` (`LBR-IO-001`).
+#[test]
+fn test_init_template_missing_env_is_not_found() {
+    let root = tempdir().unwrap();
+    let missing_tpl = root.path().join("does-not-exist-template");
+    let repo = root.path().join("repo_missing_env_tpl");
+
+    let out = super::run_libra_command_with_env(
+        &["init", "--vault", "false", repo.to_str().unwrap()],
+        root.path(),
+        &[("GIT_TEMPLATE_DIR", missing_tpl.to_str().unwrap())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on missing GIT_TEMPLATE_DIR, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-001");
+    assert!(
+        report.message.contains("template directory") && report.message.contains("does not exist"),
+        "expected TemplateNotFound message, got: {}",
+        report.message
+    );
+    assert!(
+        !repo.join(".libra").exists(),
+        "missing GIT_TEMPLATE_DIR must not leave .libra behind"
+    );
+}
+
+/// IN-08 (M-TPLSRC S6): config read failure while resolving `init.templateDir` surfaces `LBR-IO-001`.
+#[test]
+fn test_init_template_config_read_failure() {
+    let root = tempdir().unwrap();
+    let corrupt_global_db = root.path().join("corrupt-global.db");
+    fs::write(&corrupt_global_db, b"not a valid sqlite database").unwrap();
+    let repo = root.path().join("repo_cfg_read_fail");
+
+    // Pass `-b main` so `init.defaultBranch` is bypassed and `init.templateDir` is the config key read.
+    let out = super::run_libra_command_with_env(
+        &[
+            "init",
+            "--vault",
+            "false",
+            "-b",
+            "main",
+            repo.to_str().unwrap(),
+        ],
+        root.path(),
+        &[(
+            "LIBRA_CONFIG_GLOBAL_DB",
+            corrupt_global_db.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on corrupt global config db, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-001");
+    assert!(
+        report.message.contains("init.templateDir"),
+        "expected init.templateDir config read context, got: {}",
+        report.message
+    );
+    assert!(
+        !repo.join(".libra").exists(),
+        "config read failure must not create .libra"
+    );
+}
+
+/// IN-08 (M-TPLSRC S7 / t1301:54, :202): a `config` file in a template directory is copied as a
+/// regular file and never applied to Libra's repository config database.
+#[test]
+fn test_init_template_config_file_is_not_applied() {
+    let root = tempdir().unwrap();
+    let tpl = root.path().join("tpl_with_config");
+    fs::create_dir_all(&tpl).unwrap();
+    let template_config =
+        "[core]\n\tbare = true\n\tsharedRepository = 2\n[user]\n\tname = TemplateInjected\n";
+    fs::write(tpl.join("config"), template_config).unwrap();
+
+    let repo = root.path().join("repo_tpl_cfg");
+    let out = run_libra_command(
+        &[
+            "init",
+            "--vault",
+            "false",
+            "--template",
+            tpl.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&out, "init with template containing config file");
+
+    // Copied verbatim as an ordinary file under `.libra/config`.
+    let copied = repo.join(".libra/config");
+    assert!(copied.is_file(), "template config file must be copied");
+    assert_eq!(fs::read_to_string(&copied).unwrap(), template_config);
+
+    // None of its keys are applied to Libra's repository config database.
+    let bare = run_libra_command(&["config", "--local", "--get", "core.bare"], &repo);
+    assert_eq!(String::from_utf8_lossy(&bare.stdout).trim(), "false");
+
+    let shared = run_libra_command(
+        &["config", "--local", "--get", "core.sharedRepository"],
+        &repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&shared.stdout).trim(), "");
+
+    let user = run_libra_command(&["config", "--local", "--get", "user.name"], &repo);
+    assert_eq!(String::from_utf8_lossy(&user.stdout).trim(), "");
+}
+
+/// IN-09 (M-DEFHASH H7): `GIT_DEFAULT_HASH=blake3` and `init.defaultObjectFormat=blake3`
+/// initialize fresh repositories with `core.objectformat=blake3`.
+#[test]
+fn test_init_default_hash_blake3() {
+    let root = tempdir().unwrap();
+
+    let env_repo = root.path().join("env_blake3");
+    fs::create_dir_all(&env_repo).unwrap();
+    let out = super::run_libra_command_with_env(
+        &["init", "--vault", "false"],
+        &env_repo,
+        &[("GIT_DEFAULT_HASH", "blake3")],
+    );
+    assert_cli_success(&out, "init with GIT_DEFAULT_HASH=blake3");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &env_repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "blake3");
+
+    let cfg_repo = root.path().join("cfg_blake3");
+    fs::create_dir_all(&cfg_repo).unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--global", "init.defaultObjectFormat", "blake3"],
+            &cfg_repo,
+        ),
+        "set global init.defaultObjectFormat=blake3",
+    );
+    let out = run_libra_command(&["init", "--vault", "false"], &cfg_repo);
+    assert_cli_success(&out, "init with init.defaultObjectFormat=blake3");
+    let stored = run_libra_command(
+        &["config", "--local", "--get", "core.objectformat"],
+        &cfg_repo,
+    );
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "blake3");
+}
+
+/// IN-18 (M-DEFHASH H6 / t0001:595): re-initializing an existing repository ignores
+/// `GIT_DEFAULT_HASH` and `init.defaultObjectFormat`, keeping the stored object format.
+#[test]
+fn test_init_reinit_ignores_default_hash() {
+    let root = tempdir().unwrap();
+    let repo = root.path().join("reinit_sha1");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--object-format=sha1"], &repo),
+        "initial sha1 init",
+    );
+
+    // Reinit under `GIT_DEFAULT_HASH=sha256` without `--object-format` must succeed and stay sha1.
+    let reinit_env = super::run_libra_command_with_env(
+        &["init", "--vault", "false"],
+        &repo,
+        &[("GIT_DEFAULT_HASH", "sha256")],
+    );
+    assert_cli_success(&reinit_env, "reinit ignores GIT_DEFAULT_HASH");
+    let stored = run_libra_command(&["config", "--local", "--get", "core.objectformat"], &repo);
+    assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
+
+    // Reinit under global `init.defaultObjectFormat=sha256` must also succeed and stay sha1.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--global", "init.defaultObjectFormat", "sha256"],
+            &repo,
+        ),
+        "set global sha256",
+    );
+    let reinit_cfg = run_libra_command(&["init", "--vault", "false"], &repo);
+    assert_cli_success(&reinit_cfg, "reinit ignores init.defaultObjectFormat");
+    let stored = run_libra_command(&["config", "--local", "--get", "core.objectformat"], &repo);
     assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
 }
 

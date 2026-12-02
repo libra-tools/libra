@@ -520,13 +520,23 @@ pub struct BranchArgs {
     #[clap(long = "points-at", group = "query", value_name = "object")]
     pub points_at: Option<String>,
 
-    /// Only list branches already merged into the specified commit (HEAD if not specified). Implies --list.
-    #[clap(long, group = "query", value_name = "commit", num_args = 0..=1, default_missing_value = "HEAD")]
-    pub merged: Option<String>,
+    /// Only list branches already merged into any of the specified commits (HEAD if not specified). Repeatable; implies --list.
+    #[clap(long, group = "query", value_name = "commit", num_args = 0..=1, default_missing_value = "HEAD", action = clap::ArgAction::Append)]
+    pub merged: Option<Vec<String>>,
 
-    /// Only list branches not yet merged into the specified commit (HEAD if not specified). Implies --list.
-    #[clap(long = "no-merged", group = "query", value_name = "commit", num_args = 0..=1, default_missing_value = "HEAD")]
-    pub no_merged: Option<String>,
+    /// Only list branches not yet merged into any of the specified commits (HEAD if not specified). Repeatable; implies --list.
+    #[clap(long = "no-merged", group = "query", value_name = "commit", num_args = 0..=1, default_missing_value = "HEAD", action = clap::ArgAction::Append)]
+    pub no_merged: Option<Vec<String>>,
+
+    /// Only list local branches whose configured upstream matches `<pattern>`
+    /// (a branch name or wildcard pattern). Repeatable (union); implies --list.
+    #[clap(
+        long = "forked",
+        group = "query",
+        value_name = "pattern",
+        action = clap::ArgAction::Append
+    )]
+    pub forked: Vec<String>,
 
     /// Sort the listed branches by key: `refname` (default), `version:refname` /
     /// `v:refname` (numeric-aware), `committerdate` / `creatordate` / `authordate`
@@ -538,7 +548,7 @@ pub struct BranchArgs {
     pub sort: Option<String>,
 
     /// Sorting and name comparisons ignore case where applicable.
-    #[clap(long = "ignore-case", group = "query")]
+    #[clap(short = 'i', long = "ignore-case", group = "query")]
     pub ignore_case: bool,
 
     /// Render each branch with a for-each-ref format string (e.g.
@@ -597,8 +607,9 @@ impl BranchArgs {
             || !self.contains.is_empty()
             || !self.no_contains.is_empty()
             || self.points_at.is_some()
-            || self.merged.is_some()
-            || self.no_merged.is_some()
+            || self.merged.as_ref().is_some_and(|v| !v.is_empty())
+            || self.no_merged.as_ref().is_some_and(|v| !v.is_empty())
+            || !self.forked.is_empty()
             || self.sort.is_some()
             || self.no_sort
             || self.format.is_some()
@@ -1347,6 +1358,9 @@ enum BranchError {
     #[error("not a valid object name: '{0}'")]
     InvalidCommit(String),
 
+    #[error("'{0}' is not a valid branch or pattern")]
+    InvalidForkedPattern(String),
+
     #[error("unsupported sort key '{0}'")]
     InvalidSortKey(String),
 
@@ -1543,6 +1557,11 @@ impl From<BranchError> for CliError {
                 CliError::fatal(format!("not a valid object name: '{target}'"))
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
                     .with_hint("use 'libra log --oneline' to see available commits.")
+            }
+            BranchError::InvalidForkedPattern(pattern) => {
+                CliError::fatal(format!("'{pattern}' is not a valid branch or pattern"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
             }
             BranchError::InvalidSortKey(key) => CliError::command_usage(format!(
                 "unsupported sort key '{key}'"
@@ -5054,21 +5073,29 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
         BranchListMode::Local
     };
     let list_patterns = args.positional_list_patterns();
+    let merged_specs = args.merged.as_deref().unwrap_or(&[]);
+    let no_merged_specs = args.no_merged.as_deref().unwrap_or(&[]);
     let has_commit_filters = !args.contains.is_empty()
         || !args.no_contains.is_empty()
         || args.points_at.is_some()
-        || args.merged.is_some()
-        || args.no_merged.is_some()
+        || !merged_specs.is_empty()
+        || !no_merged_specs.is_empty()
+        || !args.forked.is_empty()
         || (args.sort.is_some() && !args.no_sort)
         || !list_patterns.is_empty();
     let (head_name, mut detached_head) = match Head::current().await {
         Head::Branch(name) => (Some(name), None),
         Head::Detached(commit_hash) => (None, Some(commit_hash.to_string())),
     };
-    if !list_patterns.is_empty() {
-        // Git omits the detached HEAD pseudo-entry when filtering by pattern.
+    if !list_patterns.is_empty() || !args.forked.is_empty() {
+        // Git omits the detached HEAD pseudo-entry when filtering by pattern or
+        // `--forked` (detached HEAD has no configured upstream).
         detached_head = None;
     }
+
+    // Validate `--forked` patterns upfront so unknown literal branches always
+    // fail closed (even when other filters or repo state would yield 0 items).
+    let forked_matchers = resolve_forked_matchers(&args.forked).await?;
 
     let mut local_branches = match list_mode {
         BranchListMode::Local | BranchListMode::All => Branch::list_branches_result(None)
@@ -5076,11 +5103,18 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             .map_err(map_branch_store_error)?,
         BranchListMode::Remote => vec![],
     };
-    let mut remote_branches = if matches!(list_mode, BranchListMode::Remote | BranchListMode::All) {
+    let mut remote_branches = if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
+        && forked_matchers.is_empty()
+    {
         load_remote_branches().await?
     } else {
         vec![]
     };
+
+    if !forked_matchers.is_empty() {
+        local_branches =
+            filter_branches_by_forked(local_branches, &forked_matchers, args.ignore_case).await?;
+    }
 
     let points_at = match args.points_at.as_deref() {
         Some(points_at) => Some(
@@ -5098,10 +5132,10 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     let contains_set = resolve_commits(&args.contains).await?;
     let no_contains_set = resolve_commits(&args.no_contains).await?;
     // `--merged`/`--no-merged` keep (or drop) branches whose tip is reachable
-    // from the target commit (i.e. already merged into it) — the inverse of
-    // `--contains`. The reachable set is computed once per target.
-    let merged_set = resolve_reachable_for_merge(args.merged.as_deref()).await?;
-    let no_merged_set = resolve_reachable_for_merge(args.no_merged.as_deref()).await?;
+    // from any target commit (union semantics matching Git `for-each-ref` /
+    // `branch` docs) — the inverse of `--contains`.
+    let merged_set = resolve_reachable_for_merge(merged_specs).await?;
+    let no_merged_set = resolve_reachable_for_merge(no_merged_specs).await?;
     for branches in [&mut local_branches, &mut remote_branches] {
         filter_branches_result(branches, &contains_set, &no_contains_set)?;
         if let Some(set) = &merged_set {
@@ -5152,7 +5186,9 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
 
     // Git `branch -a`/`-r` insert `[<remotes>/]<remote>/HEAD -> <remote>/<branch>`
     // for each cached remote HEAD symref (issues/474 CL-15 / M-BRA D1–D2).
-    if matches!(list_mode, BranchListMode::Remote | BranchListMode::All) {
+    if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
+        && forked_matchers.is_empty()
+    {
         let remote_configs = ConfigKv::all_remote_configs()
             .await
             .map_err(|e| branch_config_read_error("remote configuration", e))?;
@@ -5842,13 +5878,11 @@ async fn render_branch_output(
         BranchOutput::ShowCurrent {
             name,
             detached,
-            commit,
+            commit: _,
         } => {
-            if *detached {
-                if let Some(commit) = commit {
-                    println!("HEAD detached at {}", short_display_hash(commit));
-                }
-            } else if let Some(name) = name {
+            // Git `branch --show-current` stays silent (empty stdout, exit 0) on
+            // detached HEAD; JSON output still receives `detached: true` above.
+            if !*detached && let Some(name) = name {
                 println!("{name}");
             }
         }
@@ -6186,6 +6220,7 @@ fn sort_entries_default_refname(entries: &mut [BranchListEntry], ignore_case: bo
                     a.plain_name
                         .to_lowercase()
                         .cmp(&b.plain_name.to_lowercase())
+                        .then_with(|| a.plain_name.cmp(&b.plain_name))
                 } else {
                     a.plain_name.cmp(&b.plain_name)
                 }
@@ -6340,22 +6375,210 @@ fn sort_branch_entries(
     Ok(())
 }
 
-/// For `--merged`/`--no-merged`: resolve the target spec and return the set of
-/// commits reachable from it (its history). A branch is "merged into" the
-/// target iff its tip is in this set. Returns `None` when the flag is absent.
+/// Matcher for `libra branch --forked <pattern>` (BR-17 / #696).
+enum ForkedMatcher {
+    /// Exact full upstream ref resolved from a literal branch name
+    /// (e.g. `refs/remotes/origin/one` or `refs/heads/local-base`).
+    ExactRef(String),
+    /// Wildcard pattern containing `*`, `?`, or `[`.
+    Glob {
+        pattern: String,
+        /// True when the pattern targets full `refs/...` names (e.g.
+        /// `refs/remotes/origin/*`, `refs/heads/*`, `remotes/origin/*`, `heads/*`).
+        match_full_ref: bool,
+    },
+}
+
+impl ForkedMatcher {
+    fn matches(&self, upstream_full: &str, upstream_short: &str, ignore_case: bool) -> bool {
+        match self {
+            Self::ExactRef(target) => {
+                if ignore_case {
+                    upstream_full.to_lowercase() == target.to_lowercase()
+                } else {
+                    upstream_full == target
+                }
+            }
+            Self::Glob {
+                pattern,
+                match_full_ref,
+            } => {
+                let candidate = if *match_full_ref {
+                    upstream_full
+                } else {
+                    upstream_short
+                };
+                matches_any_branch_pattern(candidate, &[pattern.as_str()], ignore_case)
+            }
+        }
+    }
+}
+
+fn is_forked_glob_pattern(spec: &str) -> bool {
+    spec.contains('*') || spec.contains('?') || spec.contains('[')
+}
+
+async fn resolve_existing_remote_tracking_ref(
+    short: &str,
+    full_candidate: Option<&str>,
+) -> Result<Option<String>, BranchError> {
+    let mut remotes = ConfigKv::all_remote_configs()
+        .await
+        .map_err(|e| branch_config_read_error("remote configuration", e))?;
+    // Prefer longer remote names first so remotes containing `/` match cleanly.
+    remotes.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
+    for remote in remotes {
+        let prefix = format!("{}/", remote.name);
+        if let Some(branch) = short.strip_prefix(&prefix)
+            && !branch.is_empty()
+            && remote_tracking_exists(&remote.name, branch).await?
+        {
+            return Ok(Some(format!("refs/remotes/{}/{branch}", remote.name)));
+        }
+    }
+    if let Some(full) = full_candidate
+        && Branch::find_branch_result(full, None)
+            .await
+            .map_err(map_branch_store_error)?
+            .is_some()
+    {
+        return Ok(Some(full.to_string()));
+    }
+    Ok(None)
+}
+
+async fn resolve_forked_literal_branch(raw: &str) -> Result<String, BranchError> {
+    if raw.is_empty() {
+        return Err(BranchError::InvalidForkedPattern(raw.to_string()));
+    }
+    if raw == "HEAD" || raw == "@" {
+        if let Head::Branch(name) = Head::current().await
+            && local_branch_exists(&name).await?
+        {
+            return Ok(format!("refs/heads/{name}"));
+        }
+        return Err(BranchError::InvalidForkedPattern(raw.to_string()));
+    }
+    if let Some(local) = raw.strip_prefix("refs/heads/") {
+        if !local.is_empty() && local_branch_exists(local).await? {
+            return Ok(raw.to_string());
+        }
+        return Err(BranchError::InvalidForkedPattern(raw.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("refs/remotes/") {
+        if let Some(full) = resolve_existing_remote_tracking_ref(rest, Some(raw)).await? {
+            return Ok(full);
+        }
+        return Err(BranchError::InvalidForkedPattern(raw.to_string()));
+    }
+    if local_branch_exists(raw).await? {
+        return Ok(format!("refs/heads/{raw}"));
+    }
+    if let Some(full) = resolve_existing_remote_tracking_ref(raw, None).await? {
+        return Ok(full);
+    }
+    if let Some(local) = raw.strip_prefix("heads/")
+        && !local.is_empty()
+        && local_branch_exists(local).await?
+    {
+        return Ok(format!("refs/heads/{local}"));
+    }
+    if let Some(rest) = raw.strip_prefix("remotes/") {
+        let full_candidate = format!("refs/{raw}");
+        if let Some(full) =
+            resolve_existing_remote_tracking_ref(rest, Some(&full_candidate)).await?
+        {
+            return Ok(full);
+        }
+    }
+    Err(BranchError::InvalidForkedPattern(raw.to_string()))
+}
+
+async fn resolve_forked_matchers(patterns: &[String]) -> Result<Vec<ForkedMatcher>, BranchError> {
+    let mut matchers = Vec::with_capacity(patterns.len());
+    for raw in patterns {
+        if is_forked_glob_pattern(raw) {
+            if raw.starts_with("refs/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: true,
+                });
+            } else if raw.starts_with("remotes/") || raw.starts_with("heads/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: format!("refs/{raw}"),
+                    match_full_ref: true,
+                });
+            } else {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: false,
+                });
+            }
+        } else {
+            let resolved = resolve_forked_literal_branch(raw).await?;
+            matchers.push(ForkedMatcher::ExactRef(resolved));
+        }
+    }
+    Ok(matchers)
+}
+
+async fn filter_branches_by_forked(
+    branches: Vec<Branch>,
+    matchers: &[ForkedMatcher],
+    ignore_case: bool,
+) -> Result<Vec<Branch>, BranchError> {
+    let mut kept = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let Some(cfg) = ConfigKv::branch_config(&branch.name).await.map_err(|e| {
+            branch_config_read_error(
+                format!("branch '{}' upstream configuration", branch.name),
+                e,
+            )
+        })?
+        else {
+            continue;
+        };
+        if cfg.remote.is_empty() || cfg.merge.is_empty() {
+            continue;
+        }
+        let (upstream_full, upstream_short) = if cfg.remote == "." {
+            (format!("refs/heads/{}", cfg.merge), cfg.merge.clone())
+        } else {
+            (
+                format!("refs/remotes/{}/{}", cfg.remote, cfg.merge),
+                format!("{}/{}", cfg.remote, cfg.merge),
+            )
+        };
+        if matchers
+            .iter()
+            .any(|matcher| matcher.matches(&upstream_full, &upstream_short, ignore_case))
+        {
+            kept.push(branch);
+        }
+    }
+    Ok(kept)
+}
+
+/// For `--merged`/`--no-merged`: resolve each target spec and return the union
+/// of commits reachable from them. A branch is "merged into" at least one
+/// target iff its tip is in this union. Returns `None` when `specs` is empty.
 async fn resolve_reachable_for_merge(
-    spec: Option<&str>,
+    specs: &[String],
 ) -> Result<Option<HashSet<ObjectHash>>, BranchError> {
-    let Some(spec) = spec else {
+    if specs.is_empty() {
         return Ok(None);
-    };
-    let target = get_target_commit(spec)
-        .await
-        .map_err(|_| BranchError::InvalidCommit(spec.to_string()))?;
-    let reachable = get_reachable_commits(target.to_string(), None)
-        .await
-        .map_err(BranchError::DelegatedCli)?;
-    Ok(Some(reachable.iter().map(|c| c.id).collect()))
+    }
+    let mut reachable_union = HashSet::new();
+    for spec in specs {
+        let target = get_target_commit(spec)
+            .await
+            .map_err(|_| BranchError::InvalidCommit(spec.clone()))?;
+        let reachable = get_reachable_commits(target.to_string(), None)
+            .await
+            .map_err(BranchError::DelegatedCli)?;
+        reachable_union.extend(reachable.into_iter().map(|c| c.id));
+    }
+    Ok(Some(reachable_union))
 }
 
 /// check if a branch contains at least one of the commits
@@ -7478,5 +7701,81 @@ mod tests {
         let untouched =
             attach_rollback_errors(BranchError::AlreadyExists("new".into()), "new", Vec::new());
         assert!(matches!(untouched, BranchError::AlreadyExists(_)));
+    }
+
+    #[test]
+    fn parse_short_ignore_case_repeated_merged_and_forked() {
+        let short_i = BranchArgs::try_parse_from(["branch", "-i", "--list", "a*"])
+            .expect("parse -i --list a*");
+        assert!(short_i.ignore_case);
+        assert!(short_i.list);
+        assert_eq!(short_i.positional_list_patterns(), vec!["a*"]);
+        assert_eq!(branch_mode_structural(&short_i), BranchMode::List);
+
+        let repeated_merged = BranchArgs::try_parse_from([
+            "branch",
+            "--merged",
+            "tipA",
+            "--merged",
+            "tipB",
+            "--no-merged",
+            "other1",
+            "--no-merged",
+            "other2",
+        ])
+        .expect("parse repeated --merged / --no-merged");
+        assert_eq!(
+            repeated_merged.merged,
+            Some(vec!["tipA".to_string(), "tipB".to_string()])
+        );
+        assert_eq!(
+            repeated_merged.no_merged,
+            Some(vec!["other1".to_string(), "other2".to_string()])
+        );
+        assert_eq!(branch_mode_structural(&repeated_merged), BranchMode::List);
+
+        let bare_merged = BranchArgs::try_parse_from(["branch", "--merged", "--no-merged"])
+            .expect("parse bare --merged --no-merged");
+        assert_eq!(bare_merged.merged, Some(vec!["HEAD".to_string()]));
+        assert_eq!(bare_merged.no_merged, Some(vec!["HEAD".to_string()]));
+
+        let forked = BranchArgs::try_parse_from([
+            "branch",
+            "--forked",
+            "local-base",
+            "--forked",
+            "other/*",
+            "local-*",
+            "--no-merged",
+            "origin/one",
+            "--format=%(refname:short)",
+        ])
+        .expect("parse repeated --forked with positional and filters");
+        assert_eq!(
+            forked.forked,
+            vec!["local-base".to_string(), "other/*".to_string()]
+        );
+        assert_eq!(forked.positional_list_patterns(), vec!["local-*"]);
+        assert_eq!(forked.no_merged, Some(vec!["origin/one".to_string()]));
+        assert_eq!(forked.format.as_deref(), Some("%(refname:short)"));
+        assert_eq!(branch_mode_structural(&forked), BranchMode::List);
+
+        let forked_missing = BranchArgs::try_parse_from(["branch", "--forked"]);
+        assert!(
+            forked_missing.is_err(),
+            "--forked requires a branch or pattern argument"
+        );
+    }
+
+    #[test]
+    fn invalid_forked_pattern_error_maps_to_exit_128() {
+        let cli_err = CliError::from(BranchError::InvalidForkedPattern("nope".to_string()));
+        assert_eq!(cli_err.exit_code(), 128);
+        assert_eq!(cli_err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(
+            cli_err.message().contains("not a valid branch or pattern"),
+            "unexpected message: {}",
+            cli_err.message()
+        );
     }
 }

@@ -1139,24 +1139,24 @@
 ### Task BR-14: 为 `--ignore-case` 添加短选项 `-i`（#693）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 在 `src/command/branch.rs` 为 `BranchArgs.ignore_case` 添加 `short = 'i'` 并在 `sort_entries_default_refname` 补齐大小写折叠并列时的稳定字典序 tie-break；新增集成测试 `tests/command/branch_test.rs::short_ignore_case_flag`（AC1–AC2）与单测 `command::branch::tests::parse_short_ignore_case_repeated_merged_and_forked`；同步 `docs/commands/branch.md`、`docs/commands/zh-CN/branch.md`、`docs/development/commands/branch.md`。验证：SQLite（`branch_test` 155/155、`command::branch::tests` 25/25）与 `--features storage-redb`（`branch_test` 159/159、`command::branch::tests` 25/25）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #693：在 `BranchArgs.ignore_case` 上添加 `short = 'i'`，支持 `libra branch -i` 进行大小写不敏感的分支排序与模式过滤。
 **Out of scope:** `--list <pattern>` 实现（已在 `BR-02` 交付）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `BranchArgs.ignore_case` 仅有 `long = "ignore-case"`，缺少 `short = 'i'` | `src/command/branch.rs:480-482` |
+| `BranchArgs.ignore_case` 已添加 `short = 'i'` | `src/command/branch.rs` (`BranchArgs.ignore_case`) |
 **Acceptance criteria:**
-- [ ] `libra branch -i --list 'a*'` 的 stdout 恰为 `"  a\n  Alpha\n"`（按忽略大小写的顺序；pinned Git 实测 `git branch -i --list 'a*'` 依次输出 `a`、`Alpha`）（执行条件：退出码 0）。
-- [ ] `libra branch -i` 的 stdout 与 `libra branch --ignore-case` 的 stdout 字节相同（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -i --list 'a*'` 的 stdout 恰为 `"  a\n  Alpha\n"`（按忽略大小写的顺序；pinned Git 实测 `git branch -i --list 'a*'` 依次输出 `a`、`Alpha`）（执行条件：退出码 0）。
+- [x] `libra branch -i` 的 stdout 与 `libra branch --ignore-case` 的 stdout 字节相同（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；分支 `main`、`a`、`Alpha`、`beta`。
 - AC1、AC2 → `command::branch_test::short_ignore_case_flag`：AC1 判据 stdout 字节相等（区分大小写的错误排序会得到 `Alpha` 在前）；AC2 判据两次 stdout 字节相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::short_ignore_case_flag)'`（卡特有用例，new；覆盖 AC1、AC2）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::short_ignore_case_flag)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1、AC2）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 25/25 & Redb 25/25 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-13, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1176,26 +1176,26 @@
 ### Task BR-15: 修复 `--show-current` 在 detached HEAD 时保持静默（#694）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 修改 `src/command/branch.rs::render_branch_output` 的 `BranchOutput::ShowCurrent` 人类输出路径，当 `detached == true` 时保持静默（空 stdout/stderr、退出 0），保留 `--json` 的 `detached: true` 结构字段；新增集成测试 `tests/command/branch_test.rs::show_current_detached_silent`（AC1–AC4）；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 155/155、`command::branch::tests` 25/25）与 `--features storage-redb`（`branch_test` 159/159、`command::branch::tests` 25/25）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #694：当 `HEAD` 处于 detached 状态时，`libra branch --show-current` 不输出任何文本（stdout 为空）并退出 0，与 Git 对齐。
 **Out of scope:** `--json` 模式下 `BranchOutput::ShowCurrent` 结构字段（保持 JSON 结构兼容）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `render_branch_output` 在 `BranchOutput::ShowCurrent { detached: true, .. }` 时打印 `HEAD detached at ...` | `src/command/branch.rs:3012-3024` |
+| `render_branch_output` 在 `BranchOutput::ShowCurrent { detached: true, .. }` 人类输出下保持静默 | `src/command/branch.rs` (`render_branch_output`) |
 **Acceptance criteria:**
-- [ ] detached HEAD 下 `libra branch --show-current` 的 stdout 为空（`#694`）（执行条件：退出码 0）。
-- [ ] 同一命令的 stderr 为空。
-- [ ] 附着分支 `main` 上 `libra branch --show-current` 的 stdout 恰为 `main\n`（执行条件：退出码 0）。
-- [ ] 未出生分支（`libra init` 后无提交，HEAD 指向 `main`）上 `libra branch --show-current` 的 stdout 恰为 `main\n`（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] detached HEAD 下 `libra branch --show-current` 的 stdout 为空（`#694`）（执行条件：退出码 0）。
+- [x] 同一命令的 stderr 为空。
+- [x] 附着分支 `main` 上 `libra branch --show-current` 的 stdout 恰为 `main\n`（执行条件：退出码 0）。
+- [x] 未出生分支（`libra init` 后无提交，HEAD 指向 `main`）上 `libra branch --show-current` 的 stdout 恰为 `main\n`（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；仓库 A 有一个提交（AC1、AC2 进入 detached HEAD，前置 `libra rev-parse --abbrev-ref HEAD` 输出 `HEAD`；AC3 在 `main` 上）；仓库 B 只 `libra init`。
 - AC1–AC4 → `command::branch_test::show_current_detached_silent`：判据 stdout/stderr 字节等于 AC 所述。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::show_current_detached_silent)'`（卡特有用例，new；覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::show_current_detached_silent)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 25/25 & Redb 25/25 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-14, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1215,24 +1215,24 @@
 ### Task BR-16: 支持重复传入 `--merged` / `--no-merged` 过滤参数（#695）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
-**Description:** 解决 Issue #695：将 `BranchArgs.merged` 与 `no_merged` 改为 `Vec<String>` + `clap::ArgAction::Append`，并按 Git 语义（重复 `--merged` 取并集、`--no-merged` 排除已合入任一指定提交的分支）过滤分支。
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 将 `src/command/branch.rs` 中 `BranchArgs.merged` / `no_merged` 升级为 `Option<Vec<String>>` + `clap::ArgAction::Append`（保持跨文件测试结构体字面量 `None` 兼容），并将 `resolve_reachable_for_merge` 扩展为多目标可达提交并集（重复 `--merged` 取并集、`--no-merged` 排除任一可达者）；新增集成测试 `tests/command/branch_test.rs::repeated_merged_filters`（AC1–AC2）与单测 `parse_short_ignore_case_repeated_merged_and_forked`；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 155/155、`command::branch::tests` 25/25）与 `--features storage-redb`（`branch_test` 159/159、`command::branch::tests` 25/25）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
+**Description:** 解决 Issue #695：将 `BranchArgs.merged` 与 `no_merged` 改为 `Option<Vec<String>>` + `clap::ArgAction::Append`，并按 Git 语义（重复 `--merged` 取并集、`--no-merged` 排除已合入任一指定提交的分支）过滤分支。
 **Out of scope:** `--contains`/`--no-contains`（已支持 `Vec<String>` + `Append`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `BranchArgs.merged` 与 `no_merged` 为 `Option<String>`，重复传入触发 clap 冲突报错 | `src/command/branch.rs:463-470,2459-2468` |
+| `BranchArgs.merged` 与 `no_merged` 已支持重复传入并经 `resolve_reachable_for_merge` 求并集过滤 | `src/command/branch.rs` (`BranchArgs`, `resolve_reachable_for_merge`) |
 **Acceptance criteria:**
-- [ ] `libra branch --merged tipA --merged tipB` 的名称集合恰为从 `tipA` 或 `tipB` 可达的分支 `{main, a1, tipA, b1, tipB}`（执行条件：退出码 0）。
-- [ ] `libra branch --no-merged tipA --no-merged tipB` 的名称集合恰为从 `tipA`、`tipB` 均不可达的分支 `{lone}`（Git `for-each-ref` 文档：多个 `--merged` 取并集，`--no-merged` 排除任一可达者）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch --merged tipA --merged tipB` 的名称集合恰为从 `tipA` 或 `tipB` 可达的分支 `{main, a1, tipA, b1, tipB}`（执行条件：退出码 0）。
+- [x] `libra branch --no-merged tipA --no-merged tipB` 的名称集合恰为从 `tipA`、`tipB` 均不可达的分支 `{lone}`（Git `for-each-ref` 文档：多个 `--merged` 取并集，`--no-merged` 排除任一可达者）（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main` 在根提交 `r`；`a1` = `r`→`x1`，`tipA` = `x1`→`x2`；`b1` = `r`→`y1`，`tipB` = `y1`→`y2`；`lone` = `r`→`z1`。
 - AC1、AC2 → `command::branch_test::repeated_merged_filters`：判据名称集合相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::repeated_merged_filters)'`（卡特有用例，new；覆盖 AC1、AC2）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::repeated_merged_filters)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1、AC2）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 25/25 & Redb 25/25 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-15, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1252,28 +1252,28 @@
 ### Task BR-17: 支持 `libra branch --forked <pattern>` 分叉分支列表（#696）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 在 `src/command/branch.rs` 新增 `BranchArgs.forked: Vec<String>`（`--forked`, `query` 组，隐含 `--list`，可重复）、`BranchError::InvalidForkedPattern`（exit 128、`LBR-CLI-002`，stderr 含 `not a valid branch or pattern`）以及 `ForkedMatcher` / `resolve_forked_matchers` / `filter_branches_by_forked`，按已配置 upstream 过滤本地分支（支持字面分支名与通配符、重复取并集、位置 `<pattern>` 收窄以及与 `--no-merged`/`--format` 组合）；新增集成测试 `tests/command/branch_test.rs::forked_branch_listing`（AC1–AC5）与单测 `parse_short_ignore_case_repeated_merged_and_forked`、`invalid_forked_pattern_error_maps_to_exit_128`；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 155/155、`command::branch::tests` 25/25）与 `--features storage-redb`（`branch_test` 159/159、`command::branch::tests` 25/25）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #696（对应 Git `6de20f6092` `t/t3200-branch.sh#179`）：在 `BranchArgs` 中新增可重复的 `--forked=<pattern>`（必填分支/远程模式参数，隐含 `--list`），按分支**已配置的 upstream**（字面量与通配符）过滤本地分支，重复取并集，并支持附加位置 `<pattern>` 收窄及与 `--no-merged`、`--format` 组合；`--forked <remote>`（经 `<remote>/HEAD`）不在本卡（`DEFER-BR-07`）。
 **Out of scope:** 全局 `-C` 标志（由 `DEP-BR-03` / `#686` 承接）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `BranchArgs` 未定义 `--forked` 选项 | `src/command/branch.rs:331-508` |
+| `BranchArgs.forked`、`resolve_forked_matchers` 与 `filter_branches_by_forked` 已实现 | `src/command/branch.rs` (`BranchArgs.forked`, `ForkedMatcher`) |
 | Git `6de20f6092` `t/t3200-branch.sh#179`：`--forked` 参数必填可重复，按 configured upstream 过滤，未知分支/模式报错 | `gh issue view 696` |
 **Acceptance criteria:**
-- [ ] `libra branch --forked origin/one --format='%(refname:short)'` 的 stdout 恰为 `local-one\n`（执行条件：退出码 0）。
-- [ ] `libra branch --forked local-base --forked 'other/*' --format='%(refname:short)'` 的 stdout 恰为 `local-foreign\nlocal-onbase\n`（重复 `--forked` 取并集，字面量与 glob 混用）（执行条件：退出码 0）。
-- [ ] `libra branch --forked 'origin/*' --no-merged origin/one --format='%(refname:short)'` 的 stdout 恰为 `local-one\n`（`#696` Acceptance 2、4）（执行条件：退出码 0）。
-- [ ] `libra branch --forked 'origin/*' 'local-*' --format='%(refname:short)'` 的 stdout 恰为 `local-one\nlocal-two\n`（位置 `<pattern>` 收窄）（执行条件：退出码 0）。
-- [ ] `libra branch --forked nope` 的 stderr 含 `not a valid branch or pattern`（执行条件：以非零状态退出）（pinned Git `builtin/branch.c:716-717`）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch --forked origin/one --format='%(refname:short)'` 的 stdout 恰为 `local-one\n`（执行条件：退出码 0）。
+- [x] `libra branch --forked local-base --forked 'other/*' --format='%(refname:short)'` 的 stdout 恰为 `local-foreign\nlocal-onbase\n`（重复 `--forked` 取并集，字面量与 glob 混用）（执行条件：退出码 0）。
+- [x] `libra branch --forked 'origin/*' --no-merged origin/one --format='%(refname:short)'` 的 stdout 恰为 `local-one\n`（`#696` Acceptance 2、4）（执行条件：退出码 0）。
+- [x] `libra branch --forked 'origin/*' 'local-*' --format='%(refname:short)'` 的 stdout 恰为 `local-one\nlocal-two\n`（位置 `<pattern>` 收窄）（执行条件：退出码 0）。
+- [x] `libra branch --forked nope` 的 stderr 含 `not a valid branch or pattern`（执行条件：以非零状态退出）（pinned Git `builtin/branch.c:716-717`）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
-- 夹具：按 pinned Git `t/t3200-branch.sh:1760-1791` 的 `--forked: setup` 以 Libra 命令重建：远端仓库 `forked-upstream`（分支 `main`、`one`、`two` 均在 `base`）与 `forked-other`（`foreign`）；被测仓库以 `libra remote add origin`/`other` + `libra fetch` 取得追踪 ref，建 `local-base`，以 `libra branch --track` 建 `local-one`（追 `origin/one`）、`local-two`、`local-foreign`（追 `other/foreign`）、`local-onbase`（追 `local-base`），再在 `local-one`、`local-foreign` 上各提交一次；`main` 追 `origin/main`。
+- 夹具：按 pinned Git `t/t3200-branch.sh:1760-1791` 的 `--forked: setup` 以 Libra 命令重建：远端仓库 `forked-upstream`（分支 `main`、`one`、`two` 均在 `base`）与 `forked-other`（`foreign`）；被测仓库以 `libra clone` + `libra remote add other` + `libra fetch other` 取得追踪 ref，建 `local-base`，以 `libra branch --track` 建 `local-one`（追 `origin/one`）、`local-two`、`local-foreign`（追 `other/foreign`）、`local-onbase`（追 `local-base`），再在 `local-one`、`local-foreign` 上各提交一次；`main` 追 `origin/main`。
 - AC1–AC5 → `command::branch_test::forked_branch_listing`：AC1–AC4 判据 stdout 字节等于 AC 所述（pinned Git `t/t3200-branch.sh:1793-1875` 同期望）；AC5 判据 stderr 含该片段。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::forked_branch_listing)'`（卡特有用例，new；覆盖 AC1–AC5）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::forked_branch_listing)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC5）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 25/25 & Redb 25/25 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-16, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1712,31 +1712,31 @@
 ### Task BR-27: 支持 `@{push}` `simple` 校验与 `tracking_for_push_dest`（#684 部分 6/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 在 `crates/libra-core/src/utils/util.rs` 移除 `BR-40` 对未配置 `push.default` 及 `push.default=simple` 的过渡守卫（合并 `resolve_push_ref_for_branch_inner` 至 `resolve_push_ref_for_branch`，与 `for-each-ref %(push)` 与 `branch` 分支名解释统一单源），并在 `resolve_push_tracking_atom_typed` 增加对未配置远端命名空间 `refs/remotes/<alias>/*`（如 `remote.origin.fetch=+refs/heads/*:refs/remotes/o2/*`）的 `remote = None` 回退查找；在 `tests/command/rev_parse_test.rs` 新增 `push_simple_and_tracking`（AC1–AC7）并清理 `push_transition_fail_closed_guards` 中 `BR-40` AC3/AC4 分支（保留非法 `push.default=bogus` fail-closed 断言）；同步 `branch` 与 `rev-parse` 各三份仓内文档并清除 `BR-40` 过渡说明。验证：SQLite（`rev_parse_test` 150/150、`branch_test` 155/155、`libra-core utils::util::test` 68/68、`for_each_ref_test` push 回归 2/2）与 `--features storage-redb`（`rev_parse_test` 150/150、`branch_test` 159/159、`libra-core utils::util::test` 69/69）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站页交协调者统一收口。）
 **Description:** 解决 Issue #684 中 `push.default=simple`（含未显式配置时的默认）与 `tracking_for_push_dest` fetch refspec 追踪映射轴（自 `BR-25` 拆出）：对齐 Git `remote.c:1963-2025`（`branch_get_push_1`），先检查 upstream 与 `tracking_for_push_dest(remote, branch)`（缺失分别报 upstream 缺失或 `has no local tracking branch`），仅当两者均存在且相等时成功，两者均存在但不同时报错 `cannot resolve 'simple' push to a single destination`。
 **Out of scope:** remote 选择与 `upstream`（已在 `BR-25` 交付）；detached HEAD 规则（拆出 `BR-30`）；`nothing`/`matching`/`current`/自定义 refspec/`mirror`（拆出 `BR-26`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `util.rs` 尚未实现 `simple` 与 `tracking_for_push_dest` 追踪映射 | `src/utils/util.rs:2649` |
+| `util.rs` 已统一由 `resolve_push_ref_for_branch` 提供完整 `simple` + `tracking_for_push_dest` 语义（含 `refs/remotes/<alias>/*` 回退） | `crates/libra-core/src/utils/util.rs` (`resolve_push_ref_for_branch`, `resolve_push_tracking_atom_typed`) |
 **Acceptance criteria:**
-- [ ] 未配置 `push.default` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（upstream 与 `tracking_for_push_dest` 相同）。
-- [ ] `push.default=simple` 时同一命令的 stdout 为 `refs/remotes/origin/main` 的提交 ID。
-- [ ] `remote.origin.fetch=+refs/heads/*:refs/remotes/o2/*` 且 `refs/remotes/o2/main` 已由 `libra fetch origin` 生成（`refs/remotes/origin/main` 不存在）时，`libra rev-parse @{push}` 的 stdout 为 `refs/remotes/o2/main` 的提交 ID（push 目标经 fetch refspec 映射）（执行条件：退出码 0）。
-- [ ] `main` 无上游配置时 `libra rev-parse @{push}` 的 stderr 含 `no upstream configured for branch 'main'`（先于 `simple` 比较，Git `remote.c:2012-2014`）。
-- [ ] 分支 `feature` 追 `origin/main` 且 `remote.origin.fetch` 只含 `+refs/heads/main:refs/remotes/origin/main` 时，`libra rev-parse feature@{push}` 的 stderr 含 `push destination 'refs/heads/feature' on remote 'origin' has no local tracking branch`（Git `remote.c:1956-1959`）。
-- [ ] 分支 `feature` 追 `origin/main`（默认 fetch refspec）时，`libra rev-parse feature@{push}` 的 stderr 含 `cannot resolve 'simple' push to a single destination`（同远端不同名；pinned Git 实测）。
-- [ ] `branch.main.pushRemote=other` 时，`libra rev-parse @{push}` 的 stderr 含 `cannot resolve 'simple' push to a single destination`（三角配置；pinned Git 实测）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 未配置 `push.default` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（upstream 与 `tracking_for_push_dest` 相同）。
+- [x] `push.default=simple` 时同一命令的 stdout 为 `refs/remotes/origin/main` 的提交 ID。
+- [x] `remote.origin.fetch=+refs/heads/*:refs/remotes/o2/*` 且 `refs/remotes/o2/main` 已由 `libra fetch origin` 生成（`refs/remotes/origin/main` 不存在）时，`libra rev-parse @{push}` 的 stdout 为 `refs/remotes/o2/main` 的提交 ID（push 目标经 fetch refspec 映射）（执行条件：退出码 0）。
+- [x] `main` 无上游配置时 `libra rev-parse @{push}` 的 stderr 含 `no upstream configured for branch 'main'`（先于 `simple` 比较，Git `remote.c:2012-2014`）。
+- [x] 分支 `feature` 追 `origin/main` 且 `remote.origin.fetch` 只含 `+refs/heads/main:refs/remotes/origin/main` 时，`libra rev-parse feature@{push}` 的 stderr 含 `push destination 'refs/heads/feature' on remote 'origin' has no local tracking branch`（Git `remote.c:1956-1959`）。
+- [x] 分支 `feature` 追 `origin/main`（默认 fetch refspec）时，`libra rev-parse feature@{push}` 的 stderr 含 `cannot resolve 'simple' push to a single destination`（同远端不同名；pinned Git 实测）。
+- [x] `branch.main.pushRemote=other` 时，`libra rev-parse @{push}` 的 stderr 含 `cannot resolve 'simple' push to a single destination`（三角配置；pinned Git 实测）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站页交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具 FP：F0 + FR（远端 `origin` 含 `main`、`topic`、`feature`、`published`；另一远端 `other` 含 `main`，均 `libra fetch` 生成追踪 ref，远端各分支提交互不相同且与本地 `main` 不同）；本地 `main` 追 `origin/main`（`branch.main.remote=origin`、`branch.main.merge=refs/heads/main`），`remote.origin.fetch`/`remote.other.fetch` 为默认 `+refs/heads/*:refs/remotes/<r>/*`。
 - AC1–AC7 → `command::rev_parse_test::push_simple_and_tracking`：每条在只含该 AC 所述配置的新夹具上运行；AC1–AC3 判据 stdout 等于所述值；AC4–AC7 判据 stderr 含所列文案。
 - 同卡删除 `command::rev_parse_test::push_transition_fail_closed_guards` 中未配置 `push.default` 与 `push.default=simple` 两个分支（`BR-40` AC3、AC4）。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_simple_and_tracking)'`（卡特有用例，new；覆盖 AC1–AC7）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_transition_fail_closed_guards)'`（共享回归组，不计入 G-03 VER；本卡已删除其 `simple` 分支）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::util::test::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_simple_and_tracking)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC7）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_transition_fail_closed_guards)'`（共享回归组，SQLite & Redb PASS；已移除 `simple`/unset 分支）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^utils::util::test::/)'`（共享回归组，SQLite 68/68 & Redb 69/69 PASS）
 **Full-suite trigger:** T-1: 修改共享修订解析 `src/utils/util.rs`
 **Dependencies:** BR-29, DEP-BR-08, DEP-BR-09, DEP-BR-14
 **Deliverables:** N/A
@@ -1756,24 +1756,24 @@
 ### Task BR-30: 完善 `@{push}` detached HEAD 规则（#684 部分 7/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC：Wave-P `P2` 在 `crates/libra-core/src/utils/util.rs` 配合 `BR-27` 解除默认 `simple` 过渡守卫，使 detached HEAD 下隐式 `@{push}` 经 `resolve_current_head_branch_name` fail-closed 报错 `HEAD does not point to a branch`，而显式 `main@{push}` 在未配置 `push.default` 时按 `main` 的配置正常解析到 `refs/remotes/origin/main` 提交 ID（`#684` 9/9 卡全部达成 `done / locally-accepted`）；在 `tests/command/rev_parse_test.rs` 新增 `push_detached_head`（AC1–AC2）；同步 `branch` 与 `rev-parse` 各三份仓内文档。验证：SQLite（`rev_parse_test` 150/150、`libra-core utils::util::test` 68/68）与 `--features storage-redb`（`rev_parse_test` 150/150、`libra-core utils::util::test` 69/69）双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站页交协调者统一收口。）
 **Description:** 解决 Issue #684 中 `@{push}` detached HEAD 规则轴（自 `BR-27` 拆出）：区分从 `HEAD` 推断分支的隐式 `@{push}`（detached HEAD 下 fail-closed 报错）与显式 `<branch>@{push}`（detached HEAD 下按 `<branch>` 配置正常解析）。
 **Out of scope:** `simple` 与 `tracking_for_push_dest`（已在 `BR-27` 交付）；`nothing`/`matching`/`current`/自定义 refspec/`mirror`（拆出 `BR-26`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `util.rs` 尚未实现 detached HEAD 下隐式 `@{push}` 报错与显式 `<branch>@{push}` 区分 | `src/utils/util.rs:2649` |
+| `util.rs` 已区分 detached HEAD 下隐式 `@{push}`（`HEAD does not point to a branch`）与显式 `<branch>@{push}` | `crates/libra-core/src/utils/util.rs` (`resolve_revision_expression_typed`, `resolve_push_spec`, `resolve_current_head_branch_name`) |
 **Acceptance criteria:**
-- [ ] detached HEAD 下 `libra rev-parse @{push}` 的 stderr 含 `HEAD does not point to a branch`（执行条件：以非零状态退出）（Git `remote.c:2035-2036`）。
-- [ ] detached HEAD 下 `libra rev-parse main@{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（未配置 `push.default`）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] detached HEAD 下 `libra rev-parse @{push}` 的 stderr 含 `HEAD does not point to a branch`（执行条件：以非零状态退出）（Git `remote.c:2035-2036`）。
+- [x] detached HEAD 下 `libra rev-parse main@{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（未配置 `push.default`）（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站页交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具 FP：F0 + FR（远端 `origin` 含 `main`、`topic`、`feature`、`published`；另一远端 `other` 含 `main`，均 `libra fetch` 生成追踪 ref，远端各分支提交互不相同且与本地 `main` 不同）；本地 `main` 追 `origin/main`（`branch.main.remote=origin`、`branch.main.merge=refs/heads/main`），`remote.origin.fetch`/`remote.other.fetch` 为默认 `+refs/heads/*:refs/remotes/<r>/*`。进入 detached HEAD 后前置 `libra rev-parse --abbrev-ref HEAD` 输出 `HEAD`。
 - AC1、AC2 → `command::rev_parse_test::push_detached_head`：AC1 判据 stderr 含该文案；AC2 判据 stdout 等于所述值。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_detached_head)'`（卡特有用例，new；覆盖 AC1、AC2）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::util::test::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_detached_head)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1、AC2）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^utils::util::test::/)'`（共享回归组，SQLite 68/68 & Redb 69/69 PASS）
 **Full-suite trigger:** T-1: 修改共享修订解析 `src/utils/util.rs`
 **Dependencies:** BR-27, DEP-BR-08, DEP-BR-09, DEP-BR-14
 **Deliverables:** N/A

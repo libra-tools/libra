@@ -8817,3 +8817,875 @@ fn stash_routes_index_publish() {
         "stash pop --index must publish through index_tx::publish (before={before_pop}, after={after_pop})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// I660-05 (issues/660.md): `reset -- <pathspec>` success-path stat refresh,
+// TC-2561, and unselected OID preservation
+// ---------------------------------------------------------------------------
+
+fn ls_files_stage_line(root: &Path, rel_path: &str) -> (String, String) {
+    let out = run_libra_command(&["ls-files", "-s", "--", rel_path], root);
+    assert_cli_success(&out, &format!("ls-files -s -- {rel_path}"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("empty ls-files -s output for {rel_path}"));
+    let mut parts = line.split_whitespace();
+    let mode = parts
+        .next()
+        .unwrap_or_else(|| panic!("missing mode in ls-files -s line: {line}"))
+        .to_string();
+    let oid = parts
+        .next()
+        .unwrap_or_else(|| panic!("missing oid in ls-files -s line: {line}"))
+        .to_string();
+    (mode, oid)
+}
+
+#[test]
+fn reset_stat_pathspec_content_match_hides_path() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Replace file1 with identical content at a new inode so its stat is stale.
+    let contents = fs::read(root.join("file1")).unwrap();
+    fs::write(root.join("file1.tmp"), &contents).unwrap();
+    fs::rename(root.join("file1.tmp"), root.join("file1")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1",
+    );
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after reset -- file1");
+    let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+    assert!(
+        !reported.contains(&"file1"),
+        "selected matching content path must not appear in diff-files, got: {reported:?}"
+    );
+}
+
+#[test]
+fn reset_stat_pathspec_type_match_hides_path() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("target.txt"), "target\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target.txt", root.join("sym")).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "target.txt", "sym"], root),
+            "add target.txt and sym",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "commit symlink", "--no-verify"], root),
+            "commit symlink",
+        );
+
+        // Recreate symlink with identical target at a new inode.
+        fs::remove_file(root.join("sym")).unwrap();
+        std::os::unix::fs::symlink("target.txt", root.join("sym")).unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--", "sym"], root),
+            "reset -- sym",
+        );
+        let (mode, _) = ls_files_stage_line(root, "sym");
+        assert_eq!(mode, "120000", "symlink mode must be preserved");
+        let diff = run_libra_command(&["diff-files", "--name-only"], root);
+        assert_cli_success(&diff, "diff-files --name-only after reset -- sym");
+        let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+        assert!(
+            !reported.contains(&"sym"),
+            "selected matching symlink type must not appear in diff-files, got: {reported:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_cli_success(
+            &run_libra_command(&["add", "target.txt"], root),
+            "add target.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "commit target", "--no-verify"], root),
+            "commit target",
+        );
+        assert_cli_success(
+            &run_libra_command(&["reset", "--", "target.txt"], root),
+            "reset -- target.txt",
+        );
+        let diff = run_libra_command(&["diff-files", "--name-only"], root);
+        assert_cli_success(&diff, "diff-files --name-only");
+        assert!(diff.stdout.is_empty());
+    }
+}
+
+#[test]
+fn reset_stat_pathspec_mode_match_hides_path() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    let script = root.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "run.sh"], root), "add run.sh");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit executable", "--no-verify"], root),
+        "commit executable",
+    );
+
+    // Replace run.sh with identical content and mode at a new inode.
+    let tmp = root.join("run.sh.tmp");
+    fs::write(&tmp, "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::rename(&tmp, &script).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "run.sh"], root),
+        "reset -- run.sh",
+    );
+    #[cfg(unix)]
+    {
+        let (mode, _) = ls_files_stage_line(root, "run.sh");
+        assert_eq!(mode, "100755", "executable mode must be preserved");
+    }
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after reset -- run.sh");
+    let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+    assert!(
+        !reported.contains(&"run.sh"),
+        "selected matching executable mode path must not appear in diff-files, got: {reported:?}"
+    );
+}
+
+#[test]
+fn reset_stat_mixed_pathspec_tc2561_diff_files_empty() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "reset --hard (TC-2561 setup)",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1 (TC-2561)",
+    );
+    let diff = run_libra_command(&["diff-files", "--exit-code"], root);
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "TC-2561 diff-files --exit-code must exit 0, stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(diff.stdout.is_empty());
+}
+
+#[test]
+fn reset_stat_mixed_pathspec_tc2561_diff_index_cached_empty() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "reset --hard (TC-2561 setup)",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1 (TC-2561)",
+    );
+    let diff = run_libra_command(&["diff-index", "--cached", "--exit-code", "HEAD"], root);
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "TC-2561 diff-index --cached --exit-code HEAD must exit 0, stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(diff.stdout.is_empty());
+}
+
+#[test]
+fn reset_stat_mixed_pathspec_preserves_selected_real_diff() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    fs::write(root.join("file1"), "real worktree modification\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1",
+    );
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after dirty pathspec reset");
+    let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+    assert!(
+        reported.contains(&"file1"),
+        "real content difference on selected path must stay visible, got: {reported:?}"
+    );
+}
+
+#[test]
+fn reset_stat_pathspec_preserves_unselected_oid() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    fs::write(root.join("file1"), "staged file1 edit\n").unwrap();
+    fs::write(root.join("file2"), "staged file2 edit\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], root),
+        "add file1 file2",
+    );
+    let (_, file2_oid_before) = ls_files_stage_line(root, "file2");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1",
+    );
+    let (_, file2_oid_after) = ls_files_stage_line(root, "file2");
+    assert_eq!(
+        file2_oid_after, file2_oid_before,
+        "unselected staged entry OID must stay unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I660-22 & I660-23 (issues/660.md): pathspec stat/content/racy refresh
+// failures, index preservation, and unselected mode/cached visibility
+// ---------------------------------------------------------------------------
+
+fn run_pathspec_refresh_failure_fixture(
+    fail_mode: &str,
+) -> (tempfile::TempDir, std::process::Output, Vec<u8>) {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Stage an edit on file1 so pre-command index differs from HEAD.
+    fs::write(root.join("file1"), "staged before failed pathspec reset\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    let out = run_libra_command_with_env(
+        &["reset", "--", "file1"],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", fail_mode)],
+    );
+    (repo, out, index_before)
+}
+
+#[test]
+fn reset_stat_error_pathspec_stat_code() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("stat");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "pathspec stat failure must return LBR-IO-001, got stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_stat_exit() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("stat");
+    assert!(
+        !out.status.success(),
+        "pathspec stat failure must exit non-zero, status={:?}",
+        out.status
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_stat_preserves_index() {
+    let (repo, out, index_before) = run_pathspec_refresh_failure_fixture("stat");
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read(repo.path().join(".libra/index")).unwrap(),
+        index_before,
+        "pathspec stat failure must leave pre-command index bytes unchanged"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_content_code() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("content");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "pathspec content failure must return LBR-IO-001, got stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_content_exit() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("content");
+    assert!(
+        !out.status.success(),
+        "pathspec content failure must exit non-zero, status={:?}",
+        out.status
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_content_preserves_index() {
+    let (repo, out, index_before) = run_pathspec_refresh_failure_fixture("content");
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read(repo.path().join(".libra/index")).unwrap(),
+        index_before,
+        "pathspec content failure must leave pre-command index bytes unchanged"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_racy_code() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("racy");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "pathspec racy failure must return LBR-IO-001, got stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_racy_exit() {
+    let (_repo, out, _index_before) = run_pathspec_refresh_failure_fixture("racy");
+    assert!(
+        !out.status.success(),
+        "pathspec racy failure must exit non-zero, status={:?}",
+        out.status
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_racy_preserves_index() {
+    let (repo, out, index_before) = run_pathspec_refresh_failure_fixture("racy");
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read(repo.path().join(".libra/index")).unwrap(),
+        index_before,
+        "pathspec racy failure must leave pre-command index bytes unchanged"
+    );
+}
+
+#[test]
+fn reset_stat_pathspec_preserves_unselected_mode() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--chmod=+x", "file2"], root),
+        "chmod +x file2 in index",
+    );
+    fs::write(root.join("file1"), "staged change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1",
+    );
+    let (mode, _) = ls_files_stage_line(root, "file2");
+    assert_eq!(
+        mode, "100755",
+        "unselected entry mode must stay 100755 after pathspec reset"
+    );
+}
+
+#[test]
+fn reset_stat_pathspec_reports_unselected_cached() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--chmod=+x", "file2"], root),
+        "chmod +x file2 in index",
+    );
+    fs::write(root.join("file1"), "staged change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], root),
+        "reset -- file1",
+    );
+    let diff = run_libra_command(&["diff", "--cached", "--name-only"], root);
+    assert_cli_success(&diff, "diff --cached --name-only");
+    let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+    assert!(
+        reported.contains(&"file2"),
+        "diff --cached must still report unselected mode-changed file2, got: {reported:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I660-19 (issues/660.md): `mixed` and pathspec refresh failure keeps HEAD
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reset_stat_error_mixed_stat_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--mixed", "stat");
+}
+
+#[test]
+fn reset_stat_error_mixed_content_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--mixed", "content");
+}
+
+#[test]
+fn reset_stat_error_mixed_racy_keeps_head() {
+    assert_reset_stat_refresh_failure_keeps_head("--mixed", "racy");
+}
+
+fn assert_pathspec_stat_refresh_failure_keeps_head(fail_mode: &str) {
+    let (repo, one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    let out = run_libra_command_with_env(
+        &["reset", &one, "--", "file1"],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", fail_mode)],
+    );
+    assert!(
+        !out.status.success(),
+        "reset <one> -- file1 must fail when stat refresh injects '{fail_mode}' error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "expected LBR-IO-001 on pathspec ({fail_mode}), got stderr:\n{stderr}"
+    );
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        head_after, two,
+        "HEAD must stay at {two} on pathspec ({fail_mode}) failure"
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_before,
+        "index must remain unchanged on pathspec ({fail_mode}) failure"
+    );
+}
+
+#[test]
+fn reset_stat_error_pathspec_stat_keeps_head() {
+    assert_pathspec_stat_refresh_failure_keeps_head("stat");
+}
+
+#[test]
+fn reset_stat_error_pathspec_content_keeps_head() {
+    assert_pathspec_stat_refresh_failure_keeps_head("content");
+}
+
+#[test]
+fn reset_stat_error_pathspec_racy_keeps_head() {
+    assert_pathspec_stat_refresh_failure_keeps_head("racy");
+}
+
+// ---------------------------------------------------------------------------
+// I660-10 (issues/660.md): pathspec full-index refresh, assume_valid,
+// symlinked parent protection, and type-change visibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reset_stat_mixed_pathspec_refreshes_unselected_dirty_stat_like_git() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Dirty the stat of UNSELECTED `file2` while keeping identical content.
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root),
+        "reset --mixed HEAD -- file1",
+    );
+
+    let actual = parse_ls_files_debug_stat(root, "file2");
+    let expected = expected_git_index_stat(&root.join("file2"));
+    assert_eq!(actual.ctime, expected.ctime);
+    assert_eq!(actual.mtime, expected.mtime);
+    assert_eq!(actual.dev, expected.dev);
+    assert_eq!(actual.ino, expected.ino);
+    assert_eq!(actual.size, expected.size);
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only");
+    assert!(
+        diff.stdout.is_empty(),
+        "unselected unchanged file2 must have refreshed stat, got diff-files:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[test]
+fn reset_stat_mixed_pathspec_preserves_assume_valid() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Mark unselected `file2` with CE_VALID (`assume_valid = true`).
+    let index_path = root.join(".libra/index");
+    let mut index = git_internal::internal::index::Index::load(&index_path).expect("load index");
+    let mut entry = index.remove("file2", 0).expect("file2 in index");
+    entry.flags.assume_valid = true;
+    index.update(entry);
+    libra::utils::index_tx::publish(&index, &index_path).expect("publish index");
+
+    fs::write(root.join("file1"), "staged edit\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root),
+        "reset --mixed HEAD -- file1",
+    );
+
+    let reloaded = git_internal::internal::index::Index::load(&index_path).expect("reload index");
+    let file2 = reloaded.get("file2", 0).expect("file2 still tracked");
+    assert!(
+        file2.flags.assume_valid,
+        "reset pathspec refresh must preserve assume_valid (CE_VALID) on unselected entries"
+    );
+}
+
+#[test]
+fn reset_stat_mixed_pathspec_reports_type_change() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    #[cfg(unix)]
+    {
+        // Replace tracked regular file `file2` with a symlink pointing to an
+        // outside file containing identical bytes so only a real type check
+        // catches the replacement.
+        let outside = tempdir().unwrap();
+        let contents = fs::read(root.join("file2")).unwrap();
+        let outside_file = outside.path().join("same.txt");
+        fs::write(&outside_file, &contents).unwrap();
+        fs::remove_file(root.join("file2")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, root.join("file2")).unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root),
+            "reset --mixed HEAD -- file1",
+        );
+
+        let diff = run_libra_command(&["diff-files", "--name-only"], root);
+        assert_cli_success(&diff, "diff-files --name-only after type change");
+        let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+        assert!(
+            reported.contains(&"file2"),
+            "symlink<->regular type change must stay reported in diff-files, got: {reported:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        // On non-Unix, replace `file2` with a directory (type change).
+        fs::remove_file(root.join("file2")).unwrap();
+        fs::create_dir(root.join("file2")).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root),
+            "reset --mixed HEAD -- file1",
+        );
+        let diff = run_libra_command(&["diff-files", "--name-only"], root);
+        assert_cli_success(&diff, "diff-files --name-only");
+        let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+        assert!(reported.contains(&"file2"));
+    }
+}
+
+#[test]
+fn reset_stat_mixed_symlinked_parent_does_not_follow_outside_worktree() {
+    #[cfg(unix)]
+    {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+
+        fs::write(root.join("file1"), "one\n").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/tracked.txt"), "same\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "file1", "sub/tracked.txt"], root),
+            "add initial files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+            "commit init",
+        );
+
+        let before = parse_ls_files_debug_stat(root, "sub/tracked.txt");
+
+        // Replace `sub/` with a symlink pointing outside the worktree to a
+        // directory containing an identical `tracked.txt`.
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("tracked.txt");
+        fs::write(&outside_file, "same\n").unwrap();
+        let outside_stat = expected_git_index_stat(&outside_file);
+
+        fs::remove_file(root.join("sub/tracked.txt")).unwrap();
+        fs::remove_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root),
+            "reset --mixed HEAD -- file1 with symlinked parent",
+        );
+
+        let after = parse_ls_files_debug_stat(root, "sub/tracked.txt");
+        assert_eq!(
+            after.ino, before.ino,
+            "symlinked parent entry must not be refreshed with outside inode"
+        );
+        assert_eq!(
+            after.mtime, before.mtime,
+            "symlinked parent entry must keep its previous mtime"
+        );
+        assert_ne!(
+            after.ino, outside_stat.ino,
+            "must never write outside target inode into the index"
+        );
+    }
+}
+
+#[test]
+fn reset_stat_mixed_symlinked_parent_non_unix_returns_err() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("file1"), "one\n").unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("sub/tracked.txt"), "same\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "sub/tracked.txt"], root),
+        "add initial files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+
+    let outside = tempdir().unwrap();
+    fs::write(outside.path().join("tracked.txt"), "same\n").unwrap();
+    fs::remove_file(root.join("sub/tracked.txt")).unwrap();
+    fs::remove_dir(root.join("sub")).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(outside.path(), root.join("sub")).is_err() {
+        return;
+    }
+
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    #[cfg(unix)]
+    let out = run_libra_command_with_env(
+        &["reset", "--mixed", "HEAD", "--", "file1"],
+        root,
+        &[("LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX", "1")],
+    );
+    #[cfg(not(unix))]
+    let out = run_libra_command(&["reset", "--mixed", "HEAD", "--", "file1"], root);
+
+    assert!(
+        !out.status.success(),
+        "non-Unix symlinked parent must fail closed with Err"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001") && stderr.contains("symlink"),
+        "expected LBR-IO-001 symlink rejection diagnostic, got stderr:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_before,
+        "failed non-Unix symlink rejection must leave index bytes unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I660-06 (issues/660.md): `reset --no-refresh` mode-level gating (including
+// pathspec)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reset_no_refresh_mixed_unreplaced_keeps_dirty_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // `file2` has identical OID/mode in `one` and `two`; make its stat stale.
+    let before = parse_ls_files_debug_stat(root, "file2");
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+    let disk = expected_git_index_stat(&root.join("file2"));
+    #[cfg(unix)]
+    assert_ne!(before.ino, disk.ino, "fixture must produce a new inode");
+    #[cfg(not(unix))]
+    let _ = disk;
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "--no-refresh", &one], root),
+        "reset --mixed --no-refresh <one>",
+    );
+
+    let after = parse_ls_files_debug_stat(root, "file2");
+    assert_eq!(
+        after.ctime, before.ctime,
+        "unreplaced entry must keep pre-reset dirty ctime"
+    );
+    assert_eq!(
+        after.mtime, before.mtime,
+        "unreplaced entry must keep pre-reset dirty mtime"
+    );
+    assert_eq!(
+        after.dev, before.dev,
+        "unreplaced entry must keep pre-reset dirty dev"
+    );
+    assert_eq!(
+        after.ino, before.ino,
+        "unreplaced entry must keep pre-reset dirty ino"
+    );
+    assert_eq!(
+        after.size, before.size,
+        "unreplaced entry must keep pre-reset size"
+    );
+}
+
+#[test]
+fn reset_no_refresh_mixed_replaced_writes_zero_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // `file1` differs between `two` and `one`, so reset replaces it from tree `one`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "--no-refresh", &one], root),
+        "reset --mixed --no-refresh <one>",
+    );
+
+    let after = parse_ls_files_debug_stat(root, "file1");
+    assert_eq!(after.ctime, "0:0", "replaced entry must write zero ctime");
+    assert_eq!(after.mtime, "0:0", "replaced entry must write zero mtime");
+    assert_eq!(after.dev, 0, "replaced entry must write zero dev");
+    assert_eq!(after.ino, 0, "replaced entry must write zero ino");
+}
+
+#[test]
+fn reset_no_refresh_mixed_pathspec_unreplaced_keeps_dirty_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    let before = parse_ls_files_debug_stat(root, "file2");
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["reset", "--mixed", "--no-refresh", &one, "--", "file1"],
+            root,
+        ),
+        "reset --mixed --no-refresh <one> -- file1",
+    );
+
+    let after = parse_ls_files_debug_stat(root, "file2");
+    assert_eq!(after.ctime, before.ctime);
+    assert_eq!(after.mtime, before.mtime);
+    assert_eq!(after.dev, before.dev);
+    assert_eq!(after.ino, before.ino);
+    assert_eq!(after.size, before.size);
+}
+
+#[test]
+fn reset_no_refresh_mixed_pathspec_replaced_writes_zero_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["reset", "--mixed", "--no-refresh", &one, "--", "file1"],
+            root,
+        ),
+        "reset --mixed --no-refresh <one> -- file1",
+    );
+
+    let after = parse_ls_files_debug_stat(root, "file1");
+    assert_eq!(
+        after.ctime, "0:0",
+        "pathspec-replaced entry must write zero ctime under --no-refresh"
+    );
+    assert_eq!(
+        after.mtime, "0:0",
+        "pathspec-replaced entry must write zero mtime under --no-refresh"
+    );
+    assert_eq!(after.dev, 0);
+    assert_eq!(after.ino, 0);
+}
+
+#[test]
+fn reset_no_refresh_hard_still_refreshes_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "--no-refresh", &one], root),
+        "reset --hard --no-refresh <one>",
+    );
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(
+        &diff,
+        "diff-files --name-only after reset --hard --no-refresh",
+    );
+    assert!(
+        diff.stdout.is_empty(),
+        "reset --hard --no-refresh must still refresh stat, got diff-files:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[test]
+fn reset_no_refresh_merge_still_refreshes_stat() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "--no-refresh", &one], root),
+        "reset --merge --no-refresh <one>",
+    );
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(
+        &diff,
+        "diff-files --name-only after reset --merge --no-refresh",
+    );
+    assert!(
+        diff.stdout.is_empty(),
+        "reset --merge --no-refresh must still refresh stat, got diff-files:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}

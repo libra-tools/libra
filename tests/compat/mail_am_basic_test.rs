@@ -2060,7 +2060,7 @@ fn fix_fp_am_detached_apply_advances_head_without_touching_branches() {
     );
     let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
     assert!(
-        show_current.starts_with("HEAD detached at "),
+        show_current.is_empty(),
         "HEAD must stay detached, got: {show_current}"
     );
     assert!(
@@ -2115,7 +2115,7 @@ fn fix_fp_am_detached_conflict_continue() {
     );
     let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
     assert!(
-        show_current.starts_with("HEAD detached at "),
+        show_current.is_empty(),
         "HEAD must remain detached after continue, got: {show_current}"
     );
     assert!(
@@ -2182,7 +2182,7 @@ fn fix_fp_am_detached_skip() {
     );
     let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
     assert!(
-        show_current.starts_with("HEAD detached at "),
+        show_current.is_empty(),
         "HEAD must remain detached after skip, got: {show_current}"
     );
     assert!(
@@ -2239,7 +2239,7 @@ fn fix_fp_am_detached_abort() {
     assert_eq!(fixture.rev_parse("refs/heads/main"), diverged);
     let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
     assert!(
-        show_current.starts_with("HEAD detached at "),
+        show_current.is_empty(),
         "HEAD must remain detached after abort, got: {show_current}"
     );
     assert!(
@@ -2379,5 +2379,67 @@ fn fix_fp_am_linked_worktree_detached_isolated() {
         fixture.rev_parse("refs/heads/main"),
         main_tip,
         "main branch ref must remain untouched"
+    );
+}
+
+/// LG-25 (M-INTEROP I3): a non-applicable patch fails consistently with exit
+/// 128 (`LBR-CONFLICT-001`) across three consecutive `am` / `am --abort`
+/// attempts, and a dirty working tree refuses to start with `LBR-CONFLICT-002`.
+#[test]
+fn failed_apply_exits_128_consistently() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("conflict.txt", "line1\nbase\nline3\n", "base");
+    fixture.commit_file(
+        "conflict.txt",
+        "line1\npatch-change\nline3\n",
+        "patch change",
+    );
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file(
+        "conflict.txt",
+        "line1\ndiverged-change\nline3\n",
+        "diverged change",
+    );
+    let patch_path = patches[0].to_str().expect("utf8 patch path");
+
+    for attempt in 1..=3 {
+        let out = fixture.run(&fixture.repo, &["am", patch_path]);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "attempt {attempt}: non-applicable `am` must exit 128, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CONFLICT-001"),
+            "attempt {attempt}: expected LBR-CONFLICT-001, got:\n{stderr}"
+        );
+        fixture.success(&fixture.repo, &["am", "--abort"]);
+        assert_eq!(
+            fixture.rev_parse("HEAD"),
+            diverged,
+            "attempt {attempt}: abort must restore HEAD"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.repo.join("conflict.txt")).expect("read conflict.txt"),
+            "line1\ndiverged-change\nline3\n"
+        );
+    }
+
+    // Dirty working tree must refuse to start with LBR-CONFLICT-002.
+    fs::write(fixture.repo.join("conflict.txt"), "dirty-uncommitted\n").expect("dirty file");
+    let dirty_out = fixture.run(&fixture.repo, &["am", patch_path]);
+    assert_eq!(
+        dirty_out.status.code(),
+        Some(128),
+        "dirty worktree `am` must exit 128"
+    );
+    let dirty_stderr = String::from_utf8_lossy(&dirty_out.stderr);
+    assert!(
+        dirty_stderr.contains("LBR-CONFLICT-002"),
+        "dirty worktree must report LBR-CONFLICT-002, got:\n{dirty_stderr}"
     );
 }

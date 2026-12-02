@@ -398,7 +398,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 
 ### `--recurse-submodules` 被有意不支持
 
-按照更广泛的产品边界（没有 submodule 子命令表面），`clone --recurse-submodules` 也不受支持。重启条件见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D1**（submodule）和 **D4**（clone --recurse-submodules）。
+按照更广泛的产品边界（没有 submodule 子命令表面），`--recurse-submodules[=<pathspec>]` 及其别名 `--recursive[=<pathspec>]` 会在发现远端与创建目标目录前被显式拒绝（`LBR-UNSUPPORTED-001`，退出 `128`），提示 Libra 不实现 submodule。`--no-recurse-submodules` 与 `--no-recursive` 作为 Git 默认值被接受（正反向选项同时出现时以最后出现者生效）。重启条件见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D1**（submodule）和 **D4**（clone --recurse-submodules）。
 
 ### `--single-branch` 标志
 
@@ -422,7 +422,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | 共享对象库 | `--shared` / `-s` | N/A | 本地 Libra 源可注册受保护 alternate；v1 仍拷贝对象；其它源显式使用时告警 |
 | 从引用仓库脱离 | `--dissociate` | N/A | 禁止注册共享 alternate；获取的对象已拷贝 |
 | 禁用硬链接 | `--no-hardlinks` | N/A | N/A |
-| 递归 submodule | `--recurse-submodules` | N/A | N/A（无 submodule） |
+| 递归 submodule | `--recurse-submodules` | N/A | 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128）；`--no-recurse-submodules` / `--no-recursive` 按默认接受 |
 | 浅 submodule | `--shallow-submodules` | N/A | N/A |
 | 独立 git dir | `--separate-git-dir=<dir>` | N/A | N/A（已移除） |
 | 模板目录 | `--template=<dir>` | N/A | N/A（由 init 内部处理） |
@@ -447,6 +447,8 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 |------|--------|------|------|
 | 无法推断目标路径 | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
 | `--bundle-uri` 与 `--depth` / `--shallow-since` / `--shallow-exclude` 同用 | `LBR-CLI-002` | 129（Git 退出 128） | 无（`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`） |
+| 指定 `--recurse-submodules` / `--recursive` | `LBR-UNSUPPORTED-001` | 128 | "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules" |
+| 克隆初始化阶段遇到损坏的远端 HEAD | `LBR-REPO-002` | 128 | "run 'libra remote set-head <remote> --auto' or verify the local repository state"（fail-closed，不写入 HEAD、分支或 reflog，不输出数据库私有路径或行内容） |
 | 目标已存在且非空 | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | 目标已包含仓库 | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
 | 无法创建目标目录 | `LBR-IO-002` | 128 | "check directory permissions and disk space" |
@@ -480,6 +482,7 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 - bundle list 与 Git 的差异及上限：`any` 模式按列表顺序尝试并跳过前置条件不满足的条目（Git 的顺序未定义且在首个下载成功条目处停止）；不持久化 `fetch.bundleURI`/`fetch.bundleCreationToken`；不支持嵌套 bundle list 与依赖外部 delta base 的 thin bundle（安装失败即发警告并跳过）。列表上限 1 MiB、去重后 ≤ 1024 条，单次 `--bundle-uri` 累计读取上限 4 GiB（超限时停止并警告 `bundle URI processing stopped: read budget exhausted`）。
 - 任何 bundle 或列表读取、格式、解包或闭包完整性失败均降级为脱敏警告（凭据经 `redact_url_credentials` 脱敏，在克隆结束时随 `warnings` 输出），继续从远端克隆；前置条件缺失的 bundle 静默跳过。
 - 安装后的 pack 在同一把 `PackInstallLock` 内逐对象校验直接引用及对象类型，不完整即立即删除新安装的 pack/idx，保证 `libra fsck` 通过。
+- 已校验完整的 bundle head 作为 `have` 参与 fetch 协商，已位于其保留对象集合中的提交 want 会经集合查询直接剪枝而不重新遍历对象库，已覆盖的历史不再重复传输（全部 want 均已满足时跳过对象传输、`objects_fetched` 为 `0`，同时正常更新引用与自动跟随 tag；不在 bundle 中的附注 tag 对象在启用 tag 时仍会拉取）；不完整的 bundle 已被移除，不参与协商。`GIT_TRACE_PACKET` 暂不支持。
 - 暂不写入 `refs/bundles/*`，改为在 `--json`/`--machine` 中输出可选字段 `data.bundle_uri`（`{"uri":"<脱敏值>","applied":[{"name":"...","oid":"..."}]}`；未给出、已取消或为空值时省略）。
 
 **云备份恢复 kind（B3-14）：** `libra cloud restore` 只使用 D1 `repositories.object_format` 元数据（绝不按 `o_id` 长度推断）。见 [`cloud.md`](cloud.md#对象格式b3-09--b3-14)。

@@ -2384,3 +2384,106 @@ fn rev_list_missing_on_partial_clone_fixture() {
         "AC6 failure-path invariant: local object inventory unchanged"
     );
 }
+
+/// LG-25 (M-INTEROP I6): regression guard for `rev-list --objects HEAD` and
+/// `rev-list --objects HEAD~1..HEAD` object ordering and path annotations.
+#[test]
+fn test_rev_list_objects_order_matches_git() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::create_dir_all(p.join("dir")).expect("create dir");
+    std::fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    std::fs::write(p.join("dir/b.txt"), "two\n").expect("write dir/b.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "dir/b.txt"], p),
+        "add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("a.txt"), "one-v2\n").expect("modify a.txt");
+    std::fs::write(p.join("c.txt"), "three\n").expect("write c.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt", "c.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let c2_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], p).stdout)
+            .trim()
+            .to_string();
+    let c2_a_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a.txt"], p).stdout)
+            .trim()
+            .to_string();
+    let c2_c_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:c.txt"], p).stdout)
+            .trim()
+            .to_string();
+    let dir_b_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:dir/b.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    // 1. Full history `rev-list --objects HEAD`: commits newest-first, followed
+    // by unique trees and blobs with relative paths.
+    let all_out = run_libra_command(&["rev-list", "--objects", "HEAD"], p);
+    assert_cli_success(&all_out, "rev-list --objects HEAD");
+    let all_lines: Vec<&str> = std::str::from_utf8(&all_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(all_lines[0], c2, "newest commit must come first");
+    assert_eq!(all_lines[1], c1, "parent commit must come second");
+    let mut seen_oids = std::collections::HashSet::new();
+    for line in &all_lines {
+        let oid = line.split_whitespace().next().expect("oid column");
+        assert!(
+            oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected 40-hex oid in `{line}`"
+        );
+        assert!(seen_oids.insert(oid), "duplicate oid `{oid}` in --objects");
+    }
+    assert!(
+        all_lines.contains(&format!("{c2_a_blob} a.txt").as_str()),
+        "HEAD --objects must list a.txt: {all_lines:?}"
+    );
+    assert!(
+        all_lines.contains(&format!("{c2_c_blob} c.txt").as_str()),
+        "HEAD --objects must list c.txt: {all_lines:?}"
+    );
+    assert!(
+        all_lines.contains(&format!("{dir_b_blob} dir/b.txt").as_str()),
+        "HEAD --objects must list dir/b.txt: {all_lines:?}"
+    );
+
+    // 2. Range `rev-list --objects HEAD~1..HEAD`: only objects introduced by c2
+    // in Git traversal order (commit -> root tree -> sorted newly introduced entries).
+    let range_out = run_libra_command(&["rev-list", "--objects", "HEAD~1..HEAD"], p);
+    assert_cli_success(&range_out, "rev-list --objects HEAD~1..HEAD");
+    let range_lines: Vec<&str> = std::str::from_utf8(&range_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        range_lines,
+        vec![
+            c2.as_str(),
+            &format!("{c2_tree} "),
+            &format!("{c2_a_blob} a.txt"),
+            &format!("{c2_c_blob} c.txt"),
+        ],
+        "HEAD~1..HEAD --objects must exclude parent objects and match Git order"
+    );
+}

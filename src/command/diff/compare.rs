@@ -589,21 +589,26 @@ pub(crate) async fn run_diff(
         files.retain(|file| file.path.starts_with(&strip));
     }
 
-    // `-M`/`--find-renames`: fold matched delete+add pairs into single rename
-    // entries. Done here (after the whitespace/context selection, before the
-    // post-passes) so the rename's own content diff honors `-U<n>`/`-w`/blank
-    // rules and the post-passes then leave rename entries alone.
-    if let Some(threshold) = config.rename_threshold {
+    // `-B`/`--break-rewrites` + `-M`/`--find-renames`: break complete rewrites
+    // into delete+create halves (Git defaults: 50% break, 60% merge, 400-byte
+    // minimum), fold matched delete+add (and broken) pairs into rename/copy
+    // entries, and render surviving broken rewrites above the merge threshold
+    // with `dissimilarity index N%`. Done here (after whitespace/context
+    // selection, before the post-passes) so rename/copy bodies honor `-U<n>`/
+    // `-w`/blank rules and post-passes leave rename/copy/rewrite entries alone.
+    let break_rewrites = args.break_rewrites.is_some();
+    if break_rewrites || config.rename_threshold.is_some() {
         // `--check` scans added lines for whitespace errors and ignores the
         // whitespace-ignore flags, so the rename body must stay unfiltered.
-        let rename_skips = apply_rename_detection(
+        let rename_skips = apply_break_and_rename_detection(
             &mut files,
             &first_map,
             &second_map,
             &first_modes,
             &second_modes,
             &ext_worktree_entries,
-            threshold,
+            break_rewrites,
+            config.rename_threshold,
             config.rename_limit,
             config.rename_comparison_budget,
             regen_context,
@@ -789,7 +794,11 @@ pub(crate) async fn run_diff(
                 // Rename and textconv entries already carry their final rendered
                 // body (textconv re-diffs the converted content at this context),
                 // so leave them untouched by the whitespace/context re-diff.
-                if file.status == "renamed" || textconv_paths.contains(&file.path) {
+                if file.status == "renamed"
+                    || file.status == "copied"
+                    || file.raw_diff.contains("\ndissimilarity index ")
+                    || textconv_paths.contains(&file.path)
+                {
                     return true;
                 }
                 // Binary / no-hunk diffs have no body to re-diff: keep as-is.
@@ -850,6 +859,8 @@ pub(crate) async fn run_diff(
                 // files were likewise already re-diffed at this context, and binary
                 // files have no text body.
                 if file.status == "renamed"
+                    || file.status == "copied"
+                    || file.raw_diff.contains("\ndissimilarity index ")
                     || textconv_paths.contains(&file.path)
                     || file.binary.is_some()
                 {
@@ -1038,7 +1049,10 @@ pub(crate) fn populate_diff_metadata(
 /// metadata keep the text-derived status.
 pub(crate) fn refresh_status_from_modes(files: &mut [DiffFileStat]) {
     for file in files.iter_mut() {
-        if file.status == "renamed" || file.raw_diff.starts_with("diff --cc ") {
+        if file.status == "renamed"
+            || file.status == "copied"
+            || file.raw_diff.starts_with("diff --cc ")
+        {
             continue;
         }
         let derived = match (file.old_mode, file.new_mode) {
@@ -1445,6 +1459,389 @@ pub(crate) async fn diff_stat_between_commits(
     Ok(format_diff_stat_output(&output))
 }
 
+/// Git's `diffcore.h` default break-rewrites thresholds (`MAX_SCORE = 60000`).
+const BREAK_MAX_SCORE: u32 = 60_000;
+const DEFAULT_BREAK_SCORE: u32 = 30_000; // 50%
+const DEFAULT_MERGE_SCORE: u32 = 36_000; // 60%
+const MINIMUM_BREAK_SIZE: u64 = 400;
+
+/// Compute Git's `diffcore-break` dissimilarity score (`0..=60000`) with
+/// default thresholds (`DEFAULT_BREAK_SCORE = 50%`, `MINIMUM_BREAK_SIZE = 400`).
+/// Returns `Some(dissimilarity_score)` when the filepair qualifies to be broken.
+fn compute_break_dissimilarity(old: &[u8], new: &[u8]) -> Option<u32> {
+    let src_size = old.len() as u64;
+    let dst_size = new.len() as u64;
+    let max_size = src_size.max(dst_size);
+    if max_size < MINIMUM_BREAK_SIZE || src_size == 0 {
+        return None;
+    }
+    let old_counts = rename_detect::spanhash_counts(old);
+    let new_counts = rename_detect::spanhash_counts(new);
+    let mut src_copied: u64 = 0;
+    for (hash, &old_bytes) in &old_counts {
+        if let Some(&new_bytes) = new_counts.get(hash) {
+            src_copied += old_bytes.min(new_bytes);
+        }
+    }
+    src_copied = src_copied.min(src_size);
+    let src_removed = src_size.saturating_sub(src_copied);
+    let removed_score = (src_removed * u64::from(BREAK_MAX_SCORE)) / src_size;
+    if removed_score < u64::from(DEFAULT_BREAK_SCORE) {
+        return None;
+    }
+    let dissimilarity =
+        ((max_size.saturating_sub(src_copied)) * u64::from(BREAK_MAX_SCORE)) / max_size;
+    Some((dissimilarity as u32).min(BREAK_MAX_SCORE))
+}
+
+struct BrokenRewriteCandidate {
+    path: String,
+    dissimilarity_score: u32,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_break_and_rename_detection(
+    files: &mut Vec<DiffFileStat>,
+    first_map: &HashMap<PathBuf, ObjectHash>,
+    second_map: &HashMap<PathBuf, ObjectHash>,
+    first_modes: &HashMap<PathBuf, u32>,
+    second_modes: &HashMap<PathBuf, u32>,
+    worktree_entries: &WorktreeContents,
+    break_rewrites: bool,
+    rename_threshold: Option<u32>,
+    rename_limit: usize,
+    comparison_budget: Option<u64>,
+    context: usize,
+    ws_normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    function_context: bool,
+    inter_hunk_context: usize,
+    diff_algorithm: &DiffAlgorithm,
+) -> Result<RenameDetectionSkips, DiffError> {
+    if !break_rewrites {
+        if let Some(threshold) = rename_threshold {
+            return apply_rename_detection(
+                files,
+                first_map,
+                second_map,
+                first_modes,
+                second_modes,
+                worktree_entries,
+                threshold,
+                rename_limit,
+                comparison_budget,
+                context,
+                ws_normalize,
+                ignore_blank,
+                function_context,
+                inter_hunk_context,
+                diff_algorithm,
+            );
+        }
+        return Ok(RenameDetectionSkips::default());
+    }
+
+    // Helper to load blob content for break analysis and rewrite rendering.
+    let load_side =
+        |path: &Path, map: &HashMap<PathBuf, ObjectHash>| -> Result<Option<Vec<u8>>, DiffError> {
+            let Some(hash) = map.get(path) else {
+                return Ok(None);
+            };
+            if worktree_entries.get(path) == Some(hash) {
+                return worktree_entries.read(path, hash).map(Some);
+            }
+            if let Ok(Some(content)) = preview_object::read(hash) {
+                return Ok(Some(content));
+            }
+            Ok(load_repo_blob_content(hash).ok())
+        };
+
+    // Phase 1 (`diffcore-break`): identify modified regular files that exceed
+    // `DEFAULT_BREAK_SCORE` (50%) and `MINIMUM_BREAK_SIZE` (400 bytes).
+    let mut broken: HashMap<usize, BrokenRewriteCandidate> = HashMap::new();
+    for (idx, file) in files.iter().enumerate() {
+        if file.status != "modified"
+            || file.binary.is_some()
+            || file.raw_diff.starts_with("diff --cc ")
+        {
+            continue;
+        }
+        let pb = PathBuf::from(&file.path);
+        let old_mode = first_modes.get(&pb).copied().unwrap_or(0o100644);
+        let new_mode = second_modes.get(&pb).copied().unwrap_or(0o100644);
+        if (old_mode & 0o170000) != 0o100000 || (new_mode & 0o170000) != 0o100000 {
+            continue;
+        }
+        let Some(old_bytes) = load_side(&pb, first_map)? else {
+            continue;
+        };
+        let Some(new_bytes) = load_side(&pb, second_map)? else {
+            continue;
+        };
+        if old_bytes.contains(&0) || new_bytes.contains(&0) {
+            continue;
+        }
+        if let Some(score) = compute_break_dissimilarity(&old_bytes, &new_bytes) {
+            broken.insert(
+                idx,
+                BrokenRewriteCandidate {
+                    path: file.path.clone(),
+                    dissimilarity_score: score,
+                    old_bytes,
+                    new_bytes,
+                },
+            );
+        }
+    }
+
+    // Phase 2 (`diffcore-rename` with broken halves as candidates, when `-M` is on).
+    let mut skips = RenameDetectionSkips::default();
+    let mut replaced: HashMap<usize, DiffFileStat> = HashMap::new();
+    let mut dropped_deletes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    if let Some(threshold) = rename_threshold {
+        let deleted: Vec<usize> = (0..files.len())
+            .filter(|&i| files[i].status == "deleted" || broken.contains_key(&i))
+            .collect();
+        let added: Vec<usize> = (0..files.len())
+            .filter(|&i| files[i].status == "added" || broken.contains_key(&i))
+            .collect();
+
+        if !deleted.is_empty() && !added.is_empty() {
+            let old_path_index: HashMap<PathBuf, usize> = deleted
+                .iter()
+                .map(|&i| (PathBuf::from(&files[i].path), i))
+                .collect();
+            let new_path_index: HashMap<PathBuf, usize> = added
+                .iter()
+                .map(|&i| (PathBuf::from(&files[i].path), i))
+                .collect();
+            let empty_oid =
+                git_internal::internal::object::blob::Blob::from_content_bytes(Vec::new()).id;
+            let blob_for = |path: &str,
+                            map: &HashMap<PathBuf, ObjectHash>,
+                            modes: &HashMap<PathBuf, u32>|
+             -> Option<rename_detect::BlobRef> {
+                let pb = PathBuf::from(path);
+                let oid = *map.get(&pb)?;
+                let mode = modes.get(&pb).copied().unwrap_or(0o100644);
+                Some(rename_detect::BlobRef {
+                    kind: rename_detect::BlobKind::from_mode(mode),
+                    mode,
+                    size: (oid == empty_oid).then_some(0),
+                    evidence: rename_detect::BlobEvidence::KnownObjectId { oid },
+                })
+            };
+
+            let mut snapshot = rename_detect::RenameSnapshot::default();
+            for &di in &deleted {
+                if let Some(blob) = blob_for(&files[di].path, first_map, first_modes) {
+                    snapshot
+                        .old_map
+                        .insert(PathBuf::from(&files[di].path), blob);
+                }
+            }
+            for &ai in &added {
+                if let Some(blob) = blob_for(&files[ai].path, second_map, second_modes) {
+                    snapshot
+                        .new_map
+                        .insert(PathBuf::from(&files[ai].path), blob);
+                }
+            }
+
+            struct BreakContentSource<'a> {
+                first_map: &'a HashMap<PathBuf, ObjectHash>,
+                second_map: &'a HashMap<PathBuf, ObjectHash>,
+                worktree_entries: &'a WorktreeContents,
+                objects: rename_detect::ObjectReadBudget,
+                worktree_error: Option<DiffError>,
+            }
+            impl BreakContentSource<'_> {
+                fn read(
+                    &mut self,
+                    path: &Path,
+                    map: &HashMap<PathBuf, ObjectHash>,
+                ) -> rename_detect::ContentOutcome {
+                    let Some(hash) = map.get(path) else {
+                        return rename_detect::ContentOutcome::Skipped(
+                            rename_detect::SkipReason::ObjectMissing,
+                        );
+                    };
+                    if self.worktree_entries.get(path) == Some(hash) {
+                        return match self.worktree_entries.read(path, hash) {
+                            Ok(bytes) => {
+                                rename_detect::ContentOutcome::Content(std::rc::Rc::new(bytes))
+                            }
+                            Err(error) => {
+                                self.worktree_error = Some(error);
+                                rename_detect::ContentOutcome::Skipped(
+                                    rename_detect::SkipReason::ObjectUnavailable,
+                                )
+                            }
+                        };
+                    }
+                    if let Ok(Some(content)) = preview_object::read(hash) {
+                        return rename_detect::ContentOutcome::Content(std::rc::Rc::new(content));
+                    }
+                    match self.objects.read_blob_tracked(hash) {
+                        (rename_detect::ContentOutcome::Content(bytes), _) => {
+                            rename_detect::ContentOutcome::Content(bytes)
+                        }
+                        (
+                            rename_detect::ContentOutcome::Skipped(reason),
+                            rename_detect::ObjectReadProvenance::Completed,
+                        ) => match load_repo_blob_content(hash) {
+                            Ok(bytes) => {
+                                rename_detect::ContentOutcome::Content(std::rc::Rc::new(bytes))
+                            }
+                            Err(_) => rename_detect::ContentOutcome::Skipped(reason),
+                        },
+                        (
+                            skip @ rename_detect::ContentOutcome::Skipped(_),
+                            rename_detect::ObjectReadProvenance::Transport,
+                        ) => skip,
+                    }
+                }
+            }
+            impl rename_detect::RenameContentSource for BreakContentSource<'_> {
+                fn old_content(
+                    &mut self,
+                    path: &Path,
+                    _blob: &rename_detect::BlobRef,
+                ) -> rename_detect::ContentOutcome {
+                    self.read(path, self.first_map)
+                }
+                fn new_content(
+                    &mut self,
+                    path: &Path,
+                    _blob: &rename_detect::BlobRef,
+                ) -> rename_detect::ContentOutcome {
+                    self.read(path, self.second_map)
+                }
+            }
+
+            let mut source = BreakContentSource {
+                first_map,
+                second_map,
+                worktree_entries,
+                worktree_error: None,
+                objects: rename_detect::ObjectReadBudget::new(
+                    u64::MAX,
+                    u64::MAX,
+                    u32::MAX,
+                    rename_detect::OBJECT_READ_DEADLINE,
+                ),
+            };
+            let config = rename_detect::RenameDetectConfig {
+                threshold,
+                rename_limit,
+                comparison_budget,
+            };
+            let outcome = rename_detect::match_pairs(&snapshot, &config, &mut source);
+            if let Some(error) = source.worktree_error {
+                return Err(error);
+            }
+            skips = RenameDetectionSkips {
+                inexact_skipped_by_limit: outcome.stats.skipped_by_limit,
+                inexact_discarded_by_budget: outcome.stats.exhaustive_discarded,
+            };
+
+            let mut pairs: Vec<(usize, usize, u32)> = Vec::new();
+            for matched in &outcome.matches {
+                if matched.old == matched.new {
+                    continue;
+                }
+                let (Some(&di), Some(&ai)) = (
+                    old_path_index.get(&matched.old),
+                    new_path_index.get(&matched.new),
+                ) else {
+                    continue;
+                };
+                pairs.push((di, ai, matched.internal_score));
+            }
+
+            let consumed_broken_creates: std::collections::HashSet<usize> = pairs
+                .iter()
+                .filter_map(|&(_, ai, _)| broken.contains_key(&ai).then_some(ai))
+                .collect();
+
+            for &(di, ai, score) in &pairs {
+                let old_path = files[di].path.clone();
+                let new_path = files[ai].path.clone();
+                let percent = score / 600;
+                // Git `diffcore-rename`: when a broken rewrite's old half is
+                // matched to another path while its creation half stays
+                // unmatched at the same path, emit a copy (`copy from`/`to`)
+                // and leave the rewritten path to Phase 3 (`dissimilarity index`).
+                let is_copy = broken.contains_key(&di) && !consumed_broken_creates.contains(&di);
+                let old_content =
+                    load_side(&PathBuf::from(&old_path), first_map)?.unwrap_or_default();
+                let new_content =
+                    load_side(&PathBuf::from(&new_path), second_map)?.unwrap_or_default();
+                let entry = build_rename_or_copy_entry(
+                    &old_path,
+                    &new_path,
+                    percent,
+                    is_copy,
+                    first_map.get(&PathBuf::from(&old_path)),
+                    second_map.get(&PathBuf::from(&new_path)),
+                    &old_content,
+                    &new_content,
+                    context,
+                    ws_normalize,
+                    ignore_blank,
+                    function_context,
+                    inter_hunk_context,
+                    diff_algorithm,
+                );
+                replaced.insert(ai, entry);
+                if !broken.contains_key(&di) {
+                    dropped_deletes.insert(di);
+                }
+            }
+        }
+    }
+
+    // Phase 3 (`diffcore-merge-broken`): render surviving broken rewrites that
+    // meet `DEFAULT_MERGE_SCORE` (60%) as complete rewrites with
+    // `dissimilarity index N%`; entries below 60% revert to normal diffs.
+    for (idx, br) in broken {
+        if replaced.contains_key(&idx) {
+            continue;
+        }
+        if br.dissimilarity_score >= DEFAULT_MERGE_SCORE {
+            let pb = PathBuf::from(&br.path);
+            let entry = build_rewrite_entry(
+                &br.path,
+                br.dissimilarity_score / 600,
+                first_map.get(&pb),
+                second_map.get(&pb),
+                first_modes.get(&pb).copied(),
+                second_modes.get(&pb).copied(),
+                &br.old_bytes,
+                &br.new_bytes,
+            );
+            replaced.insert(idx, entry);
+        }
+    }
+
+    if !replaced.is_empty() || !dropped_deletes.is_empty() {
+        let mut rebuilt: Vec<DiffFileStat> = Vec::with_capacity(files.len());
+        for (idx, file) in files.drain(..).enumerate() {
+            if let Some(entry) = replaced.remove(&idx) {
+                rebuilt.push(entry);
+            } else if !dropped_deletes.contains(&idx) {
+                rebuilt.push(file);
+            }
+        }
+        *files = rebuilt;
+    }
+
+    Ok(skips)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rename_detection(
     files: &mut Vec<DiffFileStat>,
@@ -1709,10 +2106,11 @@ pub(crate) fn apply_rename_detection(
         let percent = score / 600;
         let old_content = load(&old_path, first_map)?.unwrap_or_default();
         let new_content = load(&new_path, second_map)?.unwrap_or_default();
-        let entry = build_rename_entry(
+        let entry = build_rename_or_copy_entry(
             &old_path,
             &new_path,
             percent,
+            false,
             first_map.get(&PathBuf::from(&old_path)),
             second_map.get(&PathBuf::from(&new_path)),
             &old_content,

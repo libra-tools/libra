@@ -329,7 +329,11 @@ pub struct DiffArgs {
     )]
     pub ignore_matching_lines: Option<String>,
 
-    #[clap(short = 'B', long = "break-rewrites", value_name = "N[/M]", num_args = 0..=1, default_missing_value = "", hide = true)]
+    /// Break complete rewrite changes into pairs of delete and create (`-B`,
+    /// `--break-rewrites`), using Git's default thresholds (50% break, 60% merge,
+    /// 400-byte minimum). Explicit thresholds (`-B<n>[/<m>]`,
+    /// `--break-rewrites=<n>[/<m>]`) remain unsupported (`LBR-UNSUPPORTED-001`).
+    #[clap(short = 'B', long = "break-rewrites", value_name = "N[/M]", num_args = 0..=1, default_missing_value = "")]
     pub break_rewrites: Option<String>,
 
     /// Emit combined raw output for multi-revision comparisons (3+ revisions with
@@ -903,13 +907,16 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         ),
         (
             "--break-rewrites/-B",
-            "diffcore-break (rewrite detection) is not implemented",
+            "explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
         ),
     ] {
         let requested = match flag {
             "--stat-name-width" => args.stat_name_width.is_some(),
             "--ignore-matching-lines/-I" => args.ignore_matching_lines.is_some(),
-            _ => args.break_rewrites.is_some(),
+            _ => args
+                .break_rewrites
+                .as_deref()
+                .is_some_and(|val| !val.is_empty()),
         };
         if requested {
             return Err(
@@ -2436,6 +2443,145 @@ pub(crate) fn record_algorithm_selector_events(args: &mut DiffArgs, argv: &[Stri
         }
         idx += 1;
     }
+    restore_optional_value_flags(args, &argv[diff_idx + 1..]);
+}
+
+/// Undo clap's greedy consumption of a separate non-flag token after bare
+/// `-M`/`--find-renames` or bare `-B`/`--break-rewrites` (DIFF-14, DIFF-15).
+///
+/// Git only parses a threshold for `-M`/`--find-renames` and `-B`/`--break-rewrites`
+/// when attached directly (`-M90%`, `-B50%`) or with `=` (`--find-renames=90%`,
+/// `--break-rewrites=50%/70%`). A separate following token like `HEAD`, `HEAD~1`,
+/// or a numeric filename `50` must remain a positional revision/pathspec.
+fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
+    use clap::CommandFactory as _;
+
+    let cmd = DiffArgs::command();
+    let takes_separate_value = |token: &str| -> bool {
+        if let Some(long_name) = token.strip_prefix("--") {
+            if long_name.is_empty() || long_name.contains('=') {
+                return false;
+            }
+            return cmd.get_arguments().any(|arg| {
+                (arg.get_long() == Some(long_name)
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&long_name)))
+                    && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+            });
+        }
+        if let Some(short_rest) = token.strip_prefix('-')
+            && short_rest.len() == 1
+            && let Some(short_ch) = short_rest.chars().next()
+        {
+            return cmd.get_arguments().any(|arg| {
+                (arg.get_short() == Some(short_ch)
+                    || arg
+                        .get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.contains(&short_ch)))
+                    && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+            });
+        }
+        false
+    };
+
+    let mut pos_cursor: usize = 0;
+    let mut saw_rename_flag = false;
+    let mut last_rename_value: Option<String> = None;
+    let mut saw_break_flag = false;
+    let mut last_break_value: Option<String> = None;
+    let mut idx = 0usize;
+
+    while idx < diff_argv.len() {
+        let arg = &diff_argv[idx];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-M" || arg == "--find-renames" {
+            saw_rename_flag = true;
+            last_rename_value = Some("50".to_string());
+            if let Some(next) = diff_argv.get(idx + 1)
+                && next != "--"
+                && !next.starts_with('-')
+            {
+                let insert_at = pos_cursor.min(args.pathspec.len());
+                args.pathspec.insert(insert_at, next.clone());
+                pos_cursor += 1;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if arg == "--no-renames" {
+            saw_rename_flag = true;
+            last_rename_value = None;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--find-renames=") {
+            saw_rename_flag = true;
+            last_rename_value = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-M")
+            && !val.is_empty()
+        {
+            saw_rename_flag = true;
+            last_rename_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "-B" || arg == "--break-rewrites" {
+            saw_break_flag = true;
+            last_break_value = Some(String::new());
+            if let Some(next) = diff_argv.get(idx + 1)
+                && next != "--"
+                && !next.starts_with('-')
+            {
+                let insert_at = pos_cursor.min(args.pathspec.len());
+                args.pathspec.insert(insert_at, next.clone());
+                pos_cursor += 1;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--break-rewrites=") {
+            saw_break_flag = true;
+            last_break_value = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-B")
+            && !val.is_empty()
+        {
+            saw_break_flag = true;
+            last_break_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if takes_separate_value(arg) {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        pos_cursor += 1;
+        idx += 1;
+    }
+
+    if saw_rename_flag {
+        args.no_renames = last_rename_value.is_none();
+        args.find_renames = last_rename_value;
+    }
+    if saw_break_flag {
+        args.break_rewrites = last_break_value;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3652,15 +3798,16 @@ pub(crate) struct RenameDetectionSkips {
 
 pub(super) const DEFAULT_RENAME_LIMIT: usize = 1000;
 
-/// Render one rename entry (patch + metadata). A byte-identical rename emits only
-/// the rename headers; any rename whose blobs differ — even at 100% similarity
-/// (e.g. reordered lines) — also carries the content diff (`index`/`---`/`+++`/
-/// hunks) between the old and new blobs.
+/// Render one rename or copy entry (patch + metadata). A byte-identical rename
+/// or copy emits only the headers; any pair whose blobs differ — even at 100%
+/// similarity (e.g. reordered lines) — also carries the content diff
+/// (`index`/`---`/`+++`/hunks) between the old and new blobs.
 #[allow(clippy::too_many_arguments)]
-fn build_rename_entry(
+fn build_rename_or_copy_entry(
     old_path: &str,
     new_path: &str,
     percent: u32,
+    is_copy: bool,
     old_hash: Option<&ObjectHash>,
     new_hash: Option<&ObjectHash>,
     old_content: &[u8],
@@ -3672,13 +3819,18 @@ fn build_rename_entry(
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> DiffFileStat {
+    let (verb, status) = if is_copy {
+        ("copy", "copied")
+    } else {
+        ("rename", "renamed")
+    };
     let mut raw = format!(
-        "diff --git a/{old_path} b/{new_path}\nsimilarity index {percent}%\nrename from {old_path}\nrename to {new_path}\n"
+        "diff --git a/{old_path} b/{new_path}\nsimilarity index {percent}%\n{verb} from {old_path}\n{verb} to {new_path}\n"
     );
     let (mut insertions, mut deletions) = (0usize, 0usize);
     // Emit the content diff whenever the blobs actually differ — even at 100%
     // similarity (e.g. reordered lines), matching Git, which shows the body for a
-    // non-identical rename. Only a byte-identical rename has no body.
+    // non-identical rename/copy. Only a byte-identical pair has no body.
     if old_content != new_content {
         let old_text = String::from_utf8_lossy(old_content);
         let new_text = String::from_utf8_lossy(new_content);
@@ -3713,7 +3865,7 @@ fn build_rename_entry(
     }
     DiffFileStat {
         path: new_path.to_string(),
-        status: "renamed".to_string(),
+        status: status.to_string(),
         insertions,
         deletions,
         hunks: parse_diff_hunks(&raw),
@@ -3726,6 +3878,97 @@ fn build_rename_entry(
         new_id: None,
         old_mode: None,
         new_mode: None,
+        patch_omitted: false,
+        omitted_reason: None,
+        combined_parents: None,
+    }
+}
+
+/// Render a complete-rewrite single-file patch (`-B` / `--break-rewrites`):
+/// `dissimilarity index N%` followed by one hunk deleting every old line and
+/// adding every new line (matching Git's `diffcore-break` output).
+#[allow(clippy::too_many_arguments)]
+fn build_rewrite_entry(
+    path: &str,
+    dissimilarity_percent: u32,
+    old_hash: Option<&ObjectHash>,
+    new_hash: Option<&ObjectHash>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    old_content: &[u8],
+    new_content: &[u8],
+) -> DiffFileStat {
+    let old_text = String::from_utf8_lossy(old_content);
+    let new_text = String::from_utf8_lossy(new_content);
+    fn split_lines(text: &str) -> (Vec<&str>, bool) {
+        if text.is_empty() {
+            return (Vec::new(), true);
+        }
+        let ends_nl = text.ends_with('\n');
+        let trimmed = text.strip_suffix('\n').unwrap_or(text);
+        (trimmed.split('\n').collect(), ends_nl)
+    }
+    let format_range = |count: usize| -> String {
+        match count {
+            0 => "0,0".to_string(),
+            1 => "1".to_string(),
+            n => format!("1,{n}"),
+        }
+    };
+    let (old_lines, old_ends_nl) = split_lines(&old_text);
+    let (new_lines, new_ends_nl) = split_lines(&new_text);
+
+    let old_abbrev = old_hash
+        .map(|h| h.to_string()[..7].to_string())
+        .unwrap_or_else(|| "0000000".to_string());
+    let new_abbrev = new_hash
+        .map(|h| h.to_string()[..7].to_string())
+        .unwrap_or_else(|| "0000000".to_string());
+    let mode_suffix = match (old_mode, new_mode) {
+        (Some(o), Some(n)) if o == n => format!(" {n:06o}"),
+        _ => String::new(),
+    };
+
+    let mut raw = format!(
+        "diff --git a/{path} b/{path}\ndissimilarity index {dissimilarity_percent}%\nindex {old_abbrev}..{new_abbrev}{mode_suffix}\n--- a/{path}\n+++ b/{path}\n"
+    );
+    raw.push_str(&format!(
+        "@@ -{} +{} @@\n",
+        format_range(old_lines.len()),
+        format_range(new_lines.len()),
+    ));
+    for line in &old_lines {
+        raw.push('-');
+        raw.push_str(line);
+        raw.push('\n');
+    }
+    if !old_ends_nl && !old_lines.is_empty() {
+        raw.push_str("\\ No newline at end of file\n");
+    }
+    for line in &new_lines {
+        raw.push('+');
+        raw.push_str(line);
+        raw.push('\n');
+    }
+    if !new_ends_nl && !new_lines.is_empty() {
+        raw.push_str("\\ No newline at end of file\n");
+    }
+
+    DiffFileStat {
+        path: path.to_string(),
+        status: "modified".to_string(),
+        insertions: new_lines.len(),
+        deletions: old_lines.len(),
+        hunks: parse_diff_hunks(&raw),
+        raw_diff: raw,
+        rename_from: None,
+        similarity: None,
+        binary: None,
+        check_trailing_blank_start: None,
+        old_id: old_hash.copied(),
+        new_id: new_hash.copied(),
+        old_mode,
+        new_mode,
         patch_omitted: false,
         omitted_reason: None,
         combined_parents: None,
@@ -3937,8 +4180,10 @@ fn apply_textconv(
                 (file.old_mode, file.new_mode),
                 (Some(old), Some(new)) if old != new
             );
-            let keep_header =
-                matches!(file.status.as_str(), "added" | "deleted" | "renamed") || mode_changed;
+            let keep_header = matches!(
+                file.status.as_str(),
+                "added" | "deleted" | "renamed" | "copied"
+            ) || mode_changed;
             if !keep_header {
                 return false;
             }
@@ -3953,7 +4198,7 @@ fn apply_textconv(
         file.deletions = deletions;
         if has_body {
             file.raw_diff = splice_unified_body(&file.raw_diff, &body);
-        } else if file.status != "renamed" {
+        } else if file.status != "renamed" && file.status != "copied" {
             // The only no-hunk entry that can reach here is an exact rename (large
             // files were skipped in pass 1). Anything else: leave it untouched.
             return true;
@@ -4183,7 +4428,7 @@ fn apply_binary_detection(
                 load(&file.path, second_map)?,
                 true,
             )
-        } else if file.status == "renamed" {
+        } else if file.status == "renamed" || file.status == "copied" {
             let is_binary_bytes = |b: &[u8]| b.contains(&0) || std::str::from_utf8(b).is_err();
             let old = load(old_path, first_map)?;
             let new = load(&file.path, second_map)?;

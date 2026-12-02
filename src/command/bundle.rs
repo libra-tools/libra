@@ -1948,9 +1948,8 @@ pub(crate) mod bundle_uri {
     }
 
     /// Verified bundle heads and objects retained in the clone (passed to
-    /// future negotiation / CLN-07).
+    /// fetch negotiation / CLN-07).
     #[derive(Debug, Default, Clone)]
-    #[allow(dead_code)]
     pub(crate) struct BundleVerification {
         pub(crate) heads: Vec<(String, String)>,
         pub(crate) objects: HashSet<ObjectHash>,
@@ -1967,7 +1966,6 @@ pub(crate) mod bundle_uri {
         /// Non-fatal warnings emitted during bundle URI handling.
         pub(crate) warnings: Vec<String>,
         /// Verified heads and retained pack objects.
-        #[allow(dead_code)]
         pub(crate) verification: BundleVerification,
     }
 
