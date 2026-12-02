@@ -7164,3 +7164,122 @@ fn cln01_clobber_keeps_reflog() {
     assert_cli_success(&reflog_after, "reflog after");
     assert_eq!(reflog_after.stdout, reflog_before.stdout);
 }
+
+/// BR-24 (plan-20261117-branch.md / #866 2/2): `libra fetch --all` skips
+/// remotes with `remote.<name>.skipFetchAll = true`, while explicit
+/// `libra fetch <remote>` still fetches them.
+#[test]
+fn skip_fetch_all() {
+    let root = tempdir().expect("tempdir");
+
+    let make_remote = |name: &str, content: &str| -> (std::path::PathBuf, String) {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).expect("mkdir remote");
+        assert_cli_success(&run_libra_command(&["init"], &dir), "init remote");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Test User"], &dir),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "test@example.com"], &dir),
+            "config user.email",
+        );
+        std::fs::write(dir.join("file.txt"), content).expect("write remote file");
+        assert_cli_success(&run_libra_command(&["add", "file.txt"], &dir), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", name, "--no-verify"], &dir),
+            "commit",
+        );
+        let tip = run_libra_command(&["rev-parse", "refs/heads/main"], &dir);
+        assert_cli_success(&tip, "rev-parse remote main");
+        let oid = String::from_utf8_lossy(&tip.stdout).trim().to_string();
+        (dir, oid)
+    };
+
+    let (one_dir, one_tip) = make_remote("one", "one-content\n");
+    let (two_dir, two_tip) = make_remote("two", "two-content\n");
+    let (three_dir, three_tip) = make_remote("three", "three-content\n");
+    assert_ne!(one_tip, two_tip);
+    assert_ne!(two_tip, three_tip);
+    assert_ne!(one_tip, three_tip);
+
+    let local = root.path().join("local");
+    std::fs::create_dir_all(&local).expect("mkdir local");
+    assert_cli_success(&run_libra_command(&["init"], &local), "init local");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "one",
+                one_dir.to_str().expect("utf-8 path"),
+            ],
+            &local,
+        ),
+        "remote add one",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "two",
+                two_dir.to_str().expect("utf-8 path"),
+            ],
+            &local,
+        ),
+        "remote add two",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "three",
+                three_dir.to_str().expect("utf-8 path"),
+            ],
+            &local,
+        ),
+        "remote add three",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "remote.three.skipFetchAll", "true"], &local),
+        "config remote.three.skipFetchAll true",
+    );
+
+    // AC1–AC3: `libra fetch --all` updates `one` & `two`, skips `three`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--all"], &local),
+        "fetch --all",
+    );
+
+    let r1 = run_libra_command(&["rev-parse", "refs/remotes/one/main"], &local);
+    assert_cli_success(&r1, "AC1 rev-parse refs/remotes/one/main");
+    assert_eq!(String::from_utf8_lossy(&r1.stdout).trim(), one_tip, "AC1");
+
+    let r2 = run_libra_command(&["rev-parse", "refs/remotes/two/main"], &local);
+    assert_cli_success(&r2, "AC2 rev-parse refs/remotes/two/main");
+    assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), two_tip, "AC2");
+
+    let r3_before = run_libra_command(
+        &["rev-parse", "--verify", "refs/remotes/three/main"],
+        &local,
+    );
+    assert!(
+        !r3_before.status.success(),
+        "AC3 expected refs/remotes/three/main to be skipped by fetch --all"
+    );
+
+    // AC4: explicit `libra fetch three` still fetches `three`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "three"], &local),
+        "AC4 explicit fetch three",
+    );
+    let r3_after = run_libra_command(&["rev-parse", "refs/remotes/three/main"], &local);
+    assert_cli_success(&r3_after, "AC4 rev-parse refs/remotes/three/main");
+    assert_eq!(
+        String::from_utf8_lossy(&r3_after.stdout).trim(),
+        three_tip,
+        "AC4"
+    );
+}

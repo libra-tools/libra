@@ -154,6 +154,11 @@ pub struct RefEntry {
     /// render pipeline is synchronous; absent from the `--json` schema.
     #[serde(skip)]
     describe: HashMap<String, String>,
+    /// Precomputed `%(ahead-behind:<committish>)` values, keyed by the verbatim
+    /// `<committish>` string. Populated before the sync render pass; absent
+    /// from the `--json` schema.
+    #[serde(skip)]
+    ahead_behind: HashMap<String, String>,
 }
 
 pub async fn execute(args: ForEachRefArgs) -> CliResult<()> {
@@ -171,6 +176,7 @@ pub async fn execute_safe(args: ForEachRefArgs, output: &OutputConfig) -> CliRes
         && !output.quiet
     {
         populate_describe_cache(&mut result, format).await?;
+        populate_ahead_behind_cache(&mut result, format).await?;
     }
     // Resolve the current HEAD branch so `%(HEAD)` can mark it with `*`.
     let head_refname = match Head::current().await {
@@ -564,6 +570,7 @@ fn direct_ref_entry(refname: String, objectname: String, objecttype: &str) -> Re
         objecttype: objecttype.to_string(),
         symref: None,
         describe: HashMap::new(),
+        ahead_behind: HashMap::new(),
     }
 }
 
@@ -577,6 +584,7 @@ fn symbolic_ref_entry(refname: String, target: String, objectname: String) -> Re
         objecttype: "commit".to_string(),
         symref: Some(target),
         describe: HashMap::new(),
+        ahead_behind: HashMap::new(),
     }
 }
 
@@ -589,6 +597,7 @@ fn tag_ref_entry(tag: &tag::Tag) -> RefEntry {
         symref: None,
         points_at,
         describe: HashMap::new(),
+        ahead_behind: HashMap::new(),
     }
 }
 
@@ -1323,6 +1332,103 @@ async fn populate_describe_cache(entries: &mut [RefEntry], format: &str) -> CliR
     Ok(())
 }
 
+/// Error returned when `%(ahead-behind)` or `%(ahead-behind:)` (or the
+/// corresponding `--sort=ahead-behind` key) omits `<committish>`.
+pub(crate) fn ahead_behind_format_error() -> CliError {
+    CliError::fatal("expected format: %(ahead-behind:<committish>)")
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+}
+
+/// Resolve the `<committish>` base argument of `%(ahead-behind:<committish>)`
+/// and `--sort=[-]ahead-behind:<committish>` to a commit OID. Missing or
+/// non-commit targets fail with Git's `failed to find '<committish>'` (exit 128).
+pub(crate) async fn resolve_ahead_behind_base_commit(committish: &str) -> CliResult<ObjectHash> {
+    let oid_str = match resolve_commit_target(committish).await {
+        Ok(oid) => oid,
+        Err(err) if err.stable_code() == StableErrorCode::CliInvalidTarget => {
+            return Err(CliError::fatal(format!("failed to find '{committish}'"))
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128));
+        }
+        Err(err) => return Err(err),
+    };
+    let hash = crate::internal::object_format::parse_repo_oid(&oid_str).map_err(|_| {
+        CliError::fatal(format!("failed to find '{committish}'"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(128)
+    })?;
+    peel_to_commit(hash).map(|commit| commit.id).ok_or_else(|| {
+        CliError::fatal(format!("failed to find '{committish}'"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(128)
+    })
+}
+
+/// Collect the distinct `<committish>` targets of `%(ahead-behind:<committish>)`
+/// atoms present in `format`, rejecting bare `%(ahead-behind)` or empty
+/// `%(ahead-behind:)` up front.
+fn ahead_behind_specs_in_format(format: &str) -> CliResult<Vec<String>> {
+    let mut specs: Vec<String> = Vec::new();
+    let mut rest = format;
+    while let Some(idx) = rest.find("%(ahead-behind") {
+        let after = &rest[idx + "%(ahead-behind".len()..];
+        let Some(end) = after.find(')') else { break };
+        let inner = &after[..end];
+        if inner.is_empty() || inner == ":" {
+            return Err(ahead_behind_format_error());
+        }
+        if let Some(committish) = inner.strip_prefix(':') {
+            let spec = committish.to_string();
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(specs)
+}
+
+/// Precompute every `%(ahead-behind:<committish>)` value (`"<ahead> <behind>"`)
+/// for each ref before the synchronous render pass. Target committishes are
+/// validated and resolved up front so an invalid/missing committish fails even
+/// when no ref matches, matching Git.
+async fn populate_ahead_behind_cache(entries: &mut [RefEntry], format: &str) -> CliResult<()> {
+    let specs = ahead_behind_specs_in_format(format)?;
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let mut bases: Vec<(String, ObjectHash)> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let base_oid = resolve_ahead_behind_base_commit(&spec).await?;
+        bases.push((spec, base_oid));
+    }
+
+    for entry in entries.iter_mut() {
+        let entry_commit = ref_commit(entry);
+        for (spec, base_oid) in &bases {
+            let value = match &entry_commit {
+                Some(commit) => {
+                    let (ahead, behind) = super::status::upstream_ahead_behind(
+                        &commit.id, base_oid,
+                    )
+                    .map_err(|reason| {
+                        CliError::fatal(format!(
+                            "failed to compute ahead-behind for '{}': {reason}",
+                            entry.refname
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                    format!("{ahead} {behind}")
+                }
+                None => String::new(),
+            };
+            entry.ahead_behind.insert(spec.clone(), value);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_output(
     entries: &[RefEntry],
@@ -1483,12 +1589,15 @@ async fn render_ref_entries_format_lines(
     entries: &mut [RefEntry],
     format: &str,
     color_enabled: bool,
+    detached_head_refname: Option<&str>,
 ) -> CliResult<Vec<String>> {
-    // Precompute `%(describe[:opts])` values (async) before the sync render pass.
+    // Precompute `%(describe[:opts])` and `%(ahead-behind:<committish>)` values
+    // (async) before the sync render pass.
     populate_describe_cache(entries, format).await?;
+    populate_ahead_behind_cache(entries, format).await?;
     let head_refname = match Head::current().await {
         Head::Branch(name) => Some(format!("refs/heads/{name}")),
-        Head::Detached(_) => None,
+        Head::Detached(_) => detached_head_refname.map(str::to_string),
     };
     let upstreams = resolve_upstreams(entries).await;
     let pushes = if format_uses_push_atom(Some(format)) {
@@ -1530,10 +1639,14 @@ async fn render_ref_entries_format_lines(
 /// commit/tag field loading, `%(align)`/`%(if)` blocks, `%(color)` support, and
 /// the trailing-`GIT_COLOR_RESET` behavior. All refs are treated as commit
 /// objects (branch tips); no `--shell`-style quoting is applied.
+///
+/// When `detached_head_refname` is `Some(label)` and HEAD is detached, `%(HEAD)`
+/// marks the pseudo-entry whose `refname` equals `label` with `*` (BR-21).
 pub(crate) async fn render_ref_format_lines(
     refs: &[(String, String)],
     format: &str,
     color_enabled: bool,
+    detached_head_refname: Option<&str>,
 ) -> CliResult<Vec<String>> {
     validate_ref_format(format)?;
     let mut entries: Vec<RefEntry> = refs
@@ -1542,7 +1655,8 @@ pub(crate) async fn render_ref_format_lines(
             direct_ref_entry(refname.clone(), objectname.clone(), "commit")
         })
         .collect();
-    render_ref_entries_format_lines(&mut entries, format, color_enabled).await
+    render_ref_entries_format_lines(&mut entries, format, color_enabled, detached_head_refname)
+        .await
 }
 
 /// Render `format` (for-each-ref atom syntax) for each [`tag::Tag`] using
@@ -1555,7 +1669,7 @@ pub(crate) async fn render_tag_format_lines(
 ) -> CliResult<Vec<String>> {
     validate_ref_format(format)?;
     let mut entries: Vec<RefEntry> = tags.iter().map(tag_ref_entry).collect();
-    render_ref_entries_format_lines(&mut entries, format, color_enabled).await
+    render_ref_entries_format_lines(&mut entries, format, color_enabled, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1968,6 +2082,17 @@ fn render_fragment_inner(
             push_field(&mut out, &value, quote);
         } else if let Some(value) = date_atom_value(token, date_ctx) {
             push_field(&mut out, &value, quote);
+        } else if token == "ahead-behind" || token.starts_with("ahead-behind:") {
+            let key = token.strip_prefix("ahead-behind:").unwrap_or("");
+            if key.is_empty() {
+                return Err(ahead_behind_format_error());
+            }
+            let value = entry
+                .ahead_behind
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or("");
+            push_field(&mut out, value, quote);
         } else if token == "describe" || token.starts_with("describe:") {
             // `%(describe[:opts])`: the value was precomputed per ref (git describe
             // is async, this render path is not), keyed by the verbatim option

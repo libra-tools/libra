@@ -43,6 +43,11 @@ const CLASSIFIED: &[(&str, &str, &str)] = &[
         "\"mv\", \"-n\"",
     ),
     (
+        "read_tree.rs::ReadTreeArgs",
+        "command::read_tree::ReadTreeArgs { dry_run: true",
+        "\"read-tree\", \"-n\"",
+    ),
+    (
         "reflog.rs::Subcommands::Expire",
         "command::reflog::reflog_is_read_only_query",
         "\"reflog\", \"expire\", \"--dry-run\"",

@@ -10,9 +10,10 @@
 libra branch [<new_branch>] [<commit_hash>]
 libra branch [--create-reflog] -f <name> [<start-point>]
 libra branch [-t | --track[=direct|inherit] | --no-track] <new_branch> [<start-point>]
-libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]]... [--no-merged [<commit>]]... [--forked <pattern>]... [--sort <key>] [--no-sort] [-i | --ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [--abbrev[=<n>] | --no-abbrev] [<pattern>...]
+libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]]... [--no-merged [<commit>]]... [--forked <pattern>]... [--sort <key>]... [--no-sort] [-i | --ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [--abbrev[=<n>] | --no-abbrev] [<pattern>...]
 libra branch -d <name>
 libra branch -D <name>
+libra branch -r (-d | -D) <remote>/<branch>
 libra branch (-m | -M) [<old>] <new>
 libra branch --git-compat -m [<old>] <new>
 libra branch -m -f [<old>] <new>
@@ -25,9 +26,9 @@ libra branch --show-current
 
 ## 说明
 
-`libra branch` 管理存储在 SQLite 数据库中的本地和远程跟踪分支引用。不带参数时，它按 refname 列出本地分支，并用 `*` 标记当前分支（不再置顶）。`-v` / `-vv` 按本次最长显示名对齐名称列，分离 HEAD 时首行为 `* (HEAD detached at <abbrev7>)`。`-a` 将远程跟踪名显示为 `remotes/<remote>/<branch>`，`-r` 省略 `remotes/` 前缀。已缓存的远程 HEAD 在 `-a` 下显示为 `remotes/<remote>/HEAD -> <remote>/<branch>`，在 `-r` 下为 `<remote>/HEAD -> <remote>/<branch>`（JSON 仍使用完整名 `refs/remotes/<remote>/HEAD`）。给出位置参数 `<new_branch>` 时，它会创建一个指向 HEAD 的新分支；如果同时提供 `<commit_hash>`，则指向该提交。若新分支名与已有分支构成目录/文件命名空间冲突（D/F 冲突，例如 `o` 与 `o/p`），命令以退出码 128 失败并点名冲突引用 `'refs/heads/<conflicting>' exists`。
+`libra branch` 管理存储在 SQLite 数据库中的本地和远程跟踪分支引用。不带参数时，它按 refname 列出本地分支，并用 `*` 标记当前分支（不再置顶）。`-v` / `-vv` 按本次最长显示名对齐名称列，分离 HEAD 时首行为 `* (HEAD detached at <abbrev7>)`（分离后继续移动 HEAD 时为 `* (HEAD detached from <abbrev7>)`）。`-a` 将远程跟踪名显示为 `remotes/<remote>/<branch>`，`-r` 省略 `remotes/` 前缀。已缓存的远程 HEAD 在 `-a` 下显示为 `remotes/<remote>/HEAD -> <remote>/<branch>`，在 `-r` 下为 `<remote>/HEAD -> <remote>/<branch>`（JSON 仍使用完整名 `refs/remotes/<remote>/HEAD`）。给出位置参数 `<new_branch>` 时，它会创建一个指向 HEAD 的新分支；如果同时提供 `<commit_hash>`，则指向该提交。若新分支名与已有分支构成目录/文件命名空间冲突（D/F 冲突，例如 `o` 与 `o/p`），命令以退出码 128 失败并点名冲突引用 `'refs/heads/<conflicting>' exists`。
 
-删除有两种形式：`-d` 执行安全删除，移除前会检查该分支是否已完全合并到当前分支；`-D` 无论合并状态如何都会强制删除。两者都拒绝删除你当前所在的分支。
+删除有两种形式：`-d` 执行安全删除，移除前会检查该分支是否已完全合并到当前分支；`-D` 无论合并状态如何都会强制删除。两者都拒绝删除你当前所在的分支。将 `-r` 与 `-d`/`-D` 组合（`libra branch -r -d <remote>/<branch>` / `-r -D <remote>/<branch>`）可原子删除对应的远程跟踪分支及其 reflog（与 Git 一致不做合并检查，且不触碰同名本地分支、`branch.<name>.*` 配置和分支元数据）；传入 `refs/remotes/...` 全名或不存在的名称以退出码 1 报 `remote-tracking branch '<name>' not found` 且无任何写入副作用。
 
 `branch -f <名称> [<起点>]` 可创建新分支或重置已有分支（当上游或推送目标解析为本地分支时，支持将大小写不敏感的 `@{upstream}` / `@{u}` / `<branch>@{upstream}` / `<branch>@{u}` 与 `@{push}` / `<branch>@{push}` 解释为该本地分支名——分离 HEAD 下显式 `<branch>@{upstream}`/`<branch>@{u}`/`<branch>@{push}` 仍可按指定分支解析，而隐式 `@{upstream}`/`@{u}`/`@{push}` 报 `HEAD does not point to a branch` 失败；解析为远程跟踪分支时 fail-closed 拒绝且不改写任何引用）。单独使用 `branch -f` 或 `branch --list -f` 会列出分支（对齐 Git）。已有分支若在当前或其他 worktree 中检出，则拒绝重置；protect/archive 元数据也会以 `LBR-POLICY-001` 拒绝，`--force` 不会绕过策略。请先将相关 worktree 切到其他分支，或显式解除策略后再重试。重置会输出 `Reset branch`（`--json` 为 `data.action = "reset"`），并在分支 reflog 中记录旧、新指针。
 
@@ -38,7 +39,7 @@ branch --git-compat refuses reserved names, other worktrees, and forced renames�
 
 显式 --list 时，一个位置值是精确分支选择器。--abbrev、--abbrev=<n>、--no-abbrev 与 core.abbrev 只改变人类 -v/-vv 的对象 ID 宽度，且 CLI 优先于 core.abbrev。JSON 与 machine 保持完整对象 ID。非法或不可读的值在 stdout 之前 fail-closed。
 
-`--contains` 和 `--no-contains` 过滤器（别名为 `--with` 和 `--without`）可将分支列表缩小到历史中包含或不包含某个提交的分支；省略提交参数时默认为 HEAD。`--points-at <object>` 只列出 tip 等于解析后提交的分支；附注标签名和完整 `refs/tags/...` 名会递归剥离到目标提交。`--merged [<commit>]` / `--no-merged [<commit>]` 列出已合并（或尚未合并）入某提交的分支——即 tip 是否可从该提交到达，缺省 HEAD；两者均可重复传入（重复 `--merged` 取已合并入任一目标的并集，重复 `--no-merged` 排除已合并入任一目标的分支），是 `--contains` 的反方向。`--forked <pattern>`（可重复、取并集、隐含 `--list`）按分支已配置的 upstream（字面分支名或通配符模式）过滤本地分支，可与位置 `<pattern>`、`--no-merged` 和 `--format` 组合；未知字面分支名以退出码 128 报错 `not a valid branch or pattern`。`--sort <key>` 按 `refname`、`version:refname`（数值感知）、`committerdate`/`creatordate`/`authordate`（tip 提交的 committer 日期，`authordate` 为 author 日期）、`objectsize`（tip 对象字节大小）或 `objectname`（tip 提交的对象 id）排序，前导 `-` 反转。未传该标志时，Git 兼容的 `branch.sort` 配置默认生效（严格 local → global → system 级联；无效值在任何列表输出前以 `LBR-CLI-002` fail-closed，local/global 读取失败为 `LBR-IO-001`——例外：schema 比二进制新的全局配置库会在一次性警告后被跳过，见 `LBR-CONFIG-001`）。与标志不同，配置默认既不隐含 `--list` 也不抑制 unborn-HEAD 行，与 Git 一致。已记录收窄：Git 会把重复的 `branch.sort` 值叠成多键排序；Libra 只应用胜出 scope 的最后一个值。`-i` / `--ignore-case` 使列表排序与模式匹配忽略大小写。
+`--contains` 和 `--no-contains` 过滤器（别名为 `--with` 和 `--without`）可将分支列表缩小到历史中包含或不包含某个提交的分支；省略提交参数时默认为 HEAD。`--points-at <object>` 只列出 tip 等于解析后提交的分支；附注标签名和完整 `refs/tags/...` 名会递归剥离到目标提交。`--merged [<commit>]` / `--no-merged [<commit>]` 列出已合并（或尚未合并）入某提交的分支——即 tip 是否可从该提交到达，缺省 HEAD；两者均可重复传入（重复 `--merged` 取已合并入任一目标的并集，重复 `--no-merged` 排除已合并入任一目标的分支），是 `--contains` 的反方向。`--forked <pattern>`（可重复、取并集、隐含 `--list`）按分支已配置的 upstream（字面分支名或通配符模式）过滤本地分支，可与位置 `<pattern>`、`--no-merged` 和 `--format` 组合；未知字面分支名以退出码 128 报错 `not a valid branch or pattern`。`--sort <key>`（可重复）按 `refname`、`version:refname`（`v:refname`）、`committerdate`/`creatordate`/`authordate`、`objecttype`、`objectsize`、`objectname` 或 `ahead-behind:<committish>` 排序，前导 `-` 反转该键；后给出的键优先级更高，先给出的键用于破平，最终兜底始终为升序 `refname`（即使主键带 `-`）。未传 `--no-sort` 时，Git 兼容的 `branch.sort` 配置默认作为最低优先级破平键生效（严格 local → global → system 级联；无效值在任何列表输出前以 `LBR-CLI-002` fail-closed，local/global 读取失败为 `LBR-IO-001`——例外：schema 比二进制新的全局配置库会在一次性警告后被跳过，见 `LBR-CONFIG-001`）；传入 `--no-sort` 会同时清除先前的 CLI `--sort` 键和配置的 `branch.sort`，其后再给 `--sort` 仅应用新键且不重新启用 `branch.sort`。与标志不同，配置默认既不隐含 `--list` 也不抑制 unborn-HEAD 行，与 Git 一致。已记录收窄：Git 会把重复的 `branch.sort` 值叠成多键排序；Libra 只应用胜出 scope 的最后一个值。`-i` / `--ignore-case` 使列表排序与模式匹配忽略大小写。
 
 branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v`、`--contains`/`--merged`/`--sort`/`--format`/`--column` 等列表过滤，以及已配置且幂等的 `-u`）**不会**写入 Operation v2 记录，因此不再出现在 `libra op log` 中。写入形态（创建、删除、重命名、复制、非幂等 `-u`、`--unset-upstream`、`--edit-description`、`branch reset` 等）仍各记录一笔 operation。
 
@@ -64,9 +65,9 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | `-c` | `--copy` | `<old> <new>` 或 `<new>` | 原子复制分支到新名称并保留源分支，同时复制源分支的 reflog（并追加 `Branch: copied refs/heads/<old> to refs/heads/<new>`）、分支元数据与全部非加密 `branch.<old>.*` 配置项（保留顺序与同键多值重复）。同名复制（`libra branch -c <name> <name>` 或在 `<name>` 上执行 `libra branch -c <name>`）直接成功，保持 ref、配置与元数据不变并追加 `Branch: copied refs/heads/<name> to refs/heads/<name>` reflog 记录。配合 `-f`/`--force`（`branch -c -f` / `--copy --force`，等价于 `-C`）可覆盖已有目标。若不同名的目标已存在（未带 `-f`）或与已有分支构成层级 ref 命名空间（D/F）冲突则失败（D/F 冲突退出 128 并点名 `'refs/heads/<conflicting>' exists`），任一写入失败整批回滚。 |
 | `-f` | `--force` | `[<name> [<start-point>]]` | 创建分支或重置未检出且未受 protect/archive 策略保护的已有分支（本地上游/推送目标支持 `@{upstream}` / `@{push}` 解释），配合 `-m`/`--move` 强制重命名或配合 `-c`/`--copy` 强制复制（`-c -f` 等价于 `-C`），或单独 / 配合 `--list` 列出分支；不带 `-f` 时同名分支以 `fatal: a branch named '<name>' already exists` 拒绝 |
 | | `--create-reflog` | | 为兼容而接受：`branch <名称>` 和 `branch -f` 默认已记录分支 reflog，因此该标志只是选择既有默认行为 |
-| | `--no-sort` | | 清除命令行排序键**与**已配置的 `branch.sort`，回退到 refname 顺序；其后再给 `--sort` 会重新生效（两个方向都是「后者胜」） |
+| | `--no-sort` | | 清除此前所有命令行 `--sort` 键**与**已配置的 `branch.sort`，回退到 refname 顺序；其后再给 `--sort` 仅应用新键且不重新启用 `branch.sort` |
 | `-C` | `--copy-force` | `<old> <new>` 或 `<new>` | 同 `-c`，但目标已存在时覆盖；与已有分支构成 D/F 命名空间冲突时仍以退出码 128 拒绝并点名 `'refs/heads/<conflicting>' exists` |
-| `-r` | `--remotes` | | 只显示远程跟踪分支 |
+| `-r` | `--remotes` | | 只显示远程跟踪分支，或配合 `-d` / `-D` 原子删除远程跟踪分支（`<remote>/<branch>`）及其 reflog（传入 `refs/remotes/...` 全名以退出码 1 拒绝） |
 | `-a` | `--all` | | 显示本地和远程跟踪分支 |
 | | `--contains` | `[commit]`（默认 HEAD） | 只列出包含该提交的分支。别名：`--with` |
 | | `--no-contains` | `[commit]`（默认 HEAD） | 只列出不包含该提交的分支。别名：`--without` |
@@ -74,9 +75,9 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--merged` | `[commit]`（默认 HEAD） | 只列出已合并入任一指定提交的分支（可重复，取并集；tip 可从任一目标到达） |
 | | `--no-merged` | `[commit]`（默认 HEAD） | 只列出尚未合并入任一指定提交的分支（可重复；排除可从任一目标到达的分支） |
 | | `--forked` | `<pattern>` | 只列出已配置 upstream 匹配 `<pattern>`（字面分支名或通配符模式）的本地分支；可重复（并集）、隐含 `--list`，可与位置 `<pattern>`、`--no-merged` 和 `--format` 组合；未知字面分支名退出 128 并报 `not a valid branch or pattern` |
-| | `--sort` | `<key>` | 按 `refname`、`version:refname`（`v:refname`）、`committerdate`/`creatordate`/`authordate`（tip 提交的 committer 日期，`authordate` 为 author 日期）、`objectsize`（tip 对象字节大小）或 `objectname`（tip 提交的对象 id）排序；前导 `-` 反转（dash 形式用 `--sort=-committerdate`）。优先于 `branch.sort` 配置默认 |
+| | `--sort` | `<key>` | 可重复排序键：`refname`、`version:refname`（`v:refname`）、`committerdate`/`creatordate`/`authordate`、`objecttype`、`objectsize`、`objectname` 或 `ahead-behind:<committish>`（按相对 `<committish>` 的 `(ahead, behind)` 排序）；前导 `-` 反转该键（dash 形式用 `--sort=-committerdate`）。后给出的键优先级更高、先给出的键破平、最终回退升序 `refname`。缺失或空 `<committish>` 以退出码 128 失败（`failed to find '<rev>'` / `expected format: %(ahead-behind:<committish>)`） |
 | `-i` | `--ignore-case` | | 排序与列表模式匹配时忽略大小写 |
-| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(contents:lines=N)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎，支持 `%(contents:lines=N)` 的 Git `strtoul_ui` `u32` 解析（`0..=4294967295`，接受 `+1` 与前导空白如 `lines= 1`，`0` 与 `>= 2^31` 输出空串）、同一格式内多个不同 `N` 独立截取、空行与无末尾 LF 逐字节保留、嵌套 `%(if)`/`%(align)`，以及输出前非法 `lines=<raw>`（`lines=`、`-1`、`abc`、`4294967296`、尾随空白 `lines=1 `）预检（有分支与零分支空列表均以退出码 128、零 stdout 拒绝）和条件块语法预检（在有分支、零分支空列表与未选分支下均以退出码 129、`LBR-CLI-002`、零 stdout 拒绝重复 `%(then)` / `%(else)`） |
+| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(ahead-behind:<committish>)`、`%(contents:lines=N)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`）。处于 detached HEAD（且未被 `-r`/通配模式/`--forked` 过滤）时在首行注入分离 HEAD 伪条目：`%(HEAD)`=`*`，`%(refname)`/`%(refname:short)`=`(HEAD detached at <7-hex>)`（分离后移动时为 `(HEAD detached from <7-hex>)`），即使指定 `--sort` 也保持在首行。复用 for-each-ref atom 引擎，支持 `%(ahead-behind:<committish>)`、`%(contents:lines=N)` 的 Git `strtoul_ui` `u32` 解析（`0..=4294967295`，接受 `+1` 与前导空白如 `lines= 1`，`0` 与 `>= 2^31` 输出空串）、同一格式内多个不同 `N` 独立截取、空行与无末尾 LF 逐字节保留、嵌套 `%(if)`/`%(align)`，以及输出前非法 `lines=<raw>`（`lines=`、`-1`、`abc`、`4294967296`、尾随空白 `lines=1 `）预检（有分支与零分支空列表均以退出码 128、零 stdout 拒绝）和条件块语法预检（在有分支、零分支空列表与未选分支下均以退出码 129、`LBR-CLI-002`、零 stdout 拒绝重复 `%(then)` / `%(else)`） |
 | | `--column[=<mode>]` | `always` / `auto` / `never` | 将分支列表按列布局而非每行一个（bare `--column` 即 `always`；`auto` 仅在 stdout 为终端时）。列模式显示纯文本无颜色的名称。列布局按 Git 语义：槽宽为最宽渲染条目 + 1 个填充空格（按终端显示宽度计算，CJK/组合字符对齐），列数受 `COLUMNS`（默认 80）与条目数约束；单条目宽于 `COLUMNS` 时退化为每行一个完整名称，不截断。列模式实际启用时与 `-v`/`--verbose` 同时使用会以 exit 128 拒绝，并输出 `options '--column' and '--verbose' cannot be used together`；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 不触发。 |
 | | `--no-column` | | 不按列布局列出分支（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。分支默认每行一个，故单独使用时为 no-op。 |
 | `-v` | `--verbose` | | 每个分支附带其 tip 的缩写对象 ID、非零时的 `[ahead N]`/`[behind M]` 计数与提交 subject。重复（`-vv`）时额外显示上游 tracking 段 `[<upstream>: ahead N, behind M]`（计数与 `status` 相同；remote-tracking ref 未 fetch 或计数无法计算时省略计数，后者会发出 warning；无配置上游的分支不显示）。与真正启用的 `--column` 同时使用会以 exit 128 拒绝；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 仍有效。 |
@@ -163,6 +164,7 @@ libra branch --json --show-current      # 面向代理的结构化 JSON 输出
 
 - List：按 refname 打印分支列表，用 `*` 标记当前分支；`-v`/`-vv` 按最长名对齐名称列。颜色启用时（`--color`/`--color=always`，或缺省 `auto` 且 stdout 为终端），普通与 `-v`/`-vv` 列表读取 `color.branch.current`（默认 `green`）、`color.branch.local`（默认无起始序列，仍带复位 `\x1b[m`）与 `color.branch.remote`（默认 `red`），按 Git 颜色名解析并在复位 `\x1b[m` 之前完成 `-v` 名称列填充（`color.branch`/`color.ui` 级联、`upstream`/`plain` 槽及 unborn/detached/`--column` 着色暂未实现）。
 - 安全删除：`Deleted branch feature (was abc123...)`
+- 远程跟踪分支删除（`-r -d` / `-r -D`）：`Deleted remote-tracking branch origin/feat (was abc1234).`
 - 重命名：`Renamed branch 'old' to 'new'`
 - 复制：`Copied branch 'old' to 'new'`
 - `--show-current`：打印当前分支名（含未出生分支）；detached HEAD 时保持静默（空 stdout/stderr、退出 0，`--json` 仍保留 `detached: true`）
@@ -257,8 +259,8 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 | 所有分支 | `git branch -a` | `libra branch -a` | `jj branch list --all` |
 | Contains 过滤器 | `git branch --contains <commit>` | `libra branch --contains <commit>` | `jj log -r 'branches() & ancestors(<rev>)'` |
 | Merged 过滤器 | `git branch --merged [<commit>]` / `--no-merged` | `libra branch --merged [<commit>]` / `--no-merged` | `jj log -r 'branches() & ::<rev>'` |
-| 列表排序 | `git branch --sort <key>` | `libra branch --sort <key>`（refname / version:refname / committerdate / creatordate / authordate / objectsize / objectname） | `jj branch list`（revset 顺序） |
-| 自定义格式 | `git branch --format <format>` | `libra branch --format <format>`（for-each-ref atom；取代 `* name`/`-v`/`--column`） | N/A |
+| 列表排序 | `git branch --sort <key>` | `libra branch --sort <key>`（可重复；refname / version:refname / committerdate / creatordate / authordate / objecttype / objectsize / objectname / ahead-behind:\<committish\>） | `jj branch list`（revset 顺序） |
+| 自定义格式 | `git branch --format <format>` | `libra branch --format <format>`（for-each-ref atom，含 `%(ahead-behind:<rev>)` 与 detached HEAD 伪条目；取代 `* name`/`-v`/`--column`） | N/A |
 | 列布局 | `git branch --column[=<mode>]` | `libra branch --column[=<mode>]`（`--no-column` 撤销） | N/A |
 | 详细列表 | `git branch -v` / `-vv` | `libra branch -v`（sha + subject）/ `-vv`（+ 上游 tracking） | N/A |
 | 自动 tracking | `git branch --track[=direct\|inherit]` / `--no-track` | `libra branch --track[=direct\|inherit]` / `--no-track`（哈希起点为 129 / `LBR-CLI-003`；Git 为 128） | N/A |
@@ -277,6 +279,8 @@ Git 将分支引用存储为 `.git/refs/heads/` 下的单独文件。这在规�
 | 分支已存在 | `LBR-CONFLICT-002` | "delete it first or choose a different name." |
 | 不能删除当前分支 | `LBR-REPO-003` | "switch to a different branch first." `-d` 三类拒绝（未完全合并、不存在、当前检出）退出码为 **1**；`LIBRA_FINE_EXIT_CODES=1` 不能覆盖。 |
 | 分支未完全合并（安全删除） | `LBR-REPO-003` | `the branch '…' is not fully merged` 与 `libra branch -D …`（退出码 **1**） |
+| 远程跟踪分支不存在（`-r -d` / `-r -D`） | `LBR-CLI-003` | `remote-tracking branch '<name>' not found`（退出码 **1**；`refs/remotes/...` 全名同样拒绝且零写入） |
+| 缺失或空的 `ahead-behind:<committish>` | `LBR-CLI-003` / `LBR-CLI-002` | `failed to find '<rev>'` / `expected format: %(ahead-behind:<committish>)`（退出码 **128**） |
 | 锁定/内部分支 | `LBR-CLI-003` | -- |
 | HEAD detached（rename/upstream） | `LBR-REPO-003` | -- |
 | 无法写入 refs | `LBR-IO-002` | -- |

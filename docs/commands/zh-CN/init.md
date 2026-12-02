@@ -22,6 +22,8 @@ Libra 专有 ignore 规则时请自行创建（或转换现有 `.gitignore`）�
 
 在已初始化的仓库中再次运行 `libra init` 是安全的：与 `git init` 一致，它会就地重新初始化，打印 `Reinitialized existing Libra repository in <path>`，补齐缺失的标准布局（模板、目录）并重新应用 `--shared`，同时保留现有仓库数据——配置、`HEAD`、refs、对象、vault 与仓库 id 均不受影响。打开数据库仍可能应用 schema 迁移；保留数据不等于保留旧数据库结构。当 `--initial-branch` 与现有 HEAD 不一致时会被忽略（并给出警告）；若 `--object-format` 与已存值不同，则在任何布局/数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 后端经 `mode=ro` 只读无迁移连接读取已存格式）；若已有仓库持久化了未知的 `core.objectformat`，也会经同一只读无迁移检查以 `LBR-REPO-002`（退出码 128）fail-closed 拒绝，绝不回落为 `sha1` 或执行布局 top-up。`--from-git-repository` 在已初始化的仓库上会被拒绝。
 
+在 Unix 上，重新初始化可正常处理静态互指符号链接对（如 `loop1 -> loop2`、`loop2 -> loop1`）。共享工作区快照扫描在散列阶段使用不跟随末级链接的 `symlink_metadata`，对静态互指环、自环与悬空链接直接按链接目标文本散列而不触发 `ELOOP`；既有的 `init` 路径与布局守卫不变，该契约仅限定静态工作区夹具与扫描后持久化前的 OID 失配窗口，不承诺任意并发替换安全或 Windows reparse point 行为。
+
 不能把用户级 Libra home（`LIBRA_HOME`，默认 `~/.libra`）或全局配置目录（`<XDG_CONFIG_HOME 或 ~/.config>/libra`）内的路径作为仓库存储根。该目录保存用户状态；全局配置保存在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`（legacy `~/.libra/config.db` 在自动迁移前仍是回退，或 `LIBRA_CONFIG_GLOBAL_DB` 指定的位置）。检查同样适用于尚不存在的目录、路径别名和 linked worktree 的 `commondir` 目标。
 
 仓库发现会忽略 home 中遗留的 `libra.db`，因此从用户主目录初始化项目时会读取真正的全局配置。打开旧仓库或全局配置数据库时，迁移会自动补建缺失的旧版 `config` 表，保留已有配置；被忽略的 home `libra.db` 文件保持原样。

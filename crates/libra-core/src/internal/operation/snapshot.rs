@@ -752,24 +752,11 @@ impl WorkspaceSnapshotter {
 
     fn hash_file(&self, relative: &Path, deadline: Instant) -> Result<ObjectHash, ScanError> {
         let absolute = self.scope.worktree_root.join(relative);
+        // ADR-IN-01 (issue #550): inspect final-component metadata without
+        // following symlinks so static mutual loops, self-loops, and dangling
+        // links do not fail with ELOOP, while keeping worker hashing and
+        // deadline enforcement intact.
         let before = fs::symlink_metadata(&absolute)?;
-        if before.file_type().is_symlink() {
-            // A symlink's blob is its target bytes; following it could loop or
-            // capture content outside the repository.
-            let bytes = fs::read_link(&absolute)?
-                .as_os_str()
-                .to_string_lossy()
-                .into_owned()
-                .into_bytes();
-            let after = fs::symlink_metadata(&absolute)?;
-            if after.file_type().is_symlink() != before.file_type().is_symlink()
-                || after.len() != before.len()
-                || after.modified().ok() != before.modified().ok()
-            {
-                return Err(ScanError::Unstable(relative.to_path_buf()));
-            }
-            return Ok(ObjectHash::from_type_and_data(ObjectType::Blob, &bytes));
-        }
         let request = || IoRequest::FileBlobHash {
             path: path_to_bytes(relative),
             root: path_to_bytes(&self.scope.worktree_root),
@@ -801,8 +788,11 @@ impl WorkspaceSnapshotter {
                 _ => None,
             })
             .ok_or_else(|| ScanError::Worker("hash worker returned no result".to_string()))??;
-        let after = fs::symlink_metadata(self.scope.worktree_root.join(relative))?;
-        if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        let after = fs::symlink_metadata(&absolute)?;
+        if before.file_type().is_symlink() != after.file_type().is_symlink()
+            || before.len() != after.len()
+            || before.modified().ok() != after.modified().ok()
+        {
             return Err(ScanError::Unstable(relative.to_path_buf()));
         }
         crate::internal::object_format::parse_repo_oid(&hex)
@@ -1593,5 +1583,136 @@ mod tests {
         let bytes = serde_json::to_vec(&manifest).expect("manifest serializes");
         let again = serde_json::to_vec(&manifest).expect("manifest serializes twice");
         assert_eq!(bytes, again);
+    }
+
+    #[cfg(unix)]
+    async fn in01_snapshot_fixture() -> (tempfile::TempDir, WorkspaceSnapshotter, ClientStorage) {
+        let dir = tempfile::tempdir().expect("create IN-01 tempdir");
+        let root = dir.path().canonicalize().expect("canonical IN-01 root");
+        let worktree = root.join("repo");
+        let storage_path = worktree.join(".libra");
+        fs::create_dir_all(&storage_path).expect("create .libra");
+        let db_path = storage_path.join(util::DATABASE);
+        let conn = crate::internal::db::create_database(
+            db_path.to_str().expect("UTF-8 IN-01 database path"),
+        )
+        .await
+        .expect("create IN-01 database");
+        conn.close().await.expect("close IN-01 database");
+        let scope = PinnedRequestScope {
+            scope: crate::internal::worktree_scope::WorktreeScope::Main,
+            workdir: worktree.clone(),
+            worktree_root: worktree,
+            gitdir: storage_path.clone(),
+            storage: storage_path.clone(),
+        };
+        let seed = ObjectHash::from_type_and_data(ObjectType::Blob, b"in01-seed");
+        let snapshotter =
+            WorkspaceSnapshotter::new(scope, WorkspaceStatePointer::new("in01", seed, 0));
+        let storage =
+            ClientStorage::try_init_local(storage_path.join("objects")).expect("IN-01 storage");
+        (dir, snapshotter, storage)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in01_dangling_hash() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter, _storage) = in01_snapshot_fixture().await;
+        symlink("missing", snapshotter.scope.worktree_root.join("dangle"))
+            .expect("create dangling symlink");
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan dangling symlink without ELOOP");
+        let expected = ObjectHash::from_type_and_data(ObjectType::Blob, b"missing");
+        assert_eq!(
+            scan.untracked.get("dangle"),
+            Some(&expected),
+            "dangling symlink must hash target text 'missing'"
+        );
+        println!("IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_dangling_hash");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in01_self_hash() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter, _storage) = in01_snapshot_fixture().await;
+        symlink("self", snapshotter.scope.worktree_root.join("self"))
+            .expect("create self-loop symlink");
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan self-loop symlink without ELOOP");
+        let expected = ObjectHash::from_type_and_data(ObjectType::Blob, b"self");
+        assert_eq!(
+            scan.untracked.get("self"),
+            Some(&expected),
+            "self-loop symlink must hash target text 'self'"
+        );
+        println!("IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_self_hash");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in01_changed_link_partial() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter, storage) = in01_snapshot_fixture().await;
+        let link = snapshotter.scope.worktree_root.join("link");
+        symlink("old", &link).expect("create initial symlink -> old");
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan initial symlink");
+        assert!(scan.untracked.contains_key("link"));
+
+        fs::remove_file(&link).expect("remove initial symlink");
+        symlink("new", &link).expect("replace symlink -> new");
+
+        let deadline = Instant::now() + snapshotter.timeout;
+        let (_persisted, complete) = snapshotter
+            .persist_files(&storage, &scan.untracked, &BTreeSet::new(), deadline)
+            .expect("persist_files after link replacement");
+        assert!(
+            !complete,
+            "replacing symlink target between scan and persist_files must mark persistence partial"
+        );
+        println!(
+            "IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_changed_link_partial"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn in01_changed_link_excluded() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, snapshotter, storage) = in01_snapshot_fixture().await;
+        let link = snapshotter.scope.worktree_root.join("link");
+        symlink("old", &link).expect("create initial symlink -> old");
+        let scan = snapshotter
+            .scan_working_copy()
+            .await
+            .expect("scan initial symlink");
+        assert!(scan.untracked.contains_key("link"));
+
+        fs::remove_file(&link).expect("remove initial symlink");
+        symlink("new", &link).expect("replace symlink -> new");
+
+        let deadline = Instant::now() + snapshotter.timeout;
+        let (persisted, _complete) = snapshotter
+            .persist_files(&storage, &scan.untracked, &BTreeSet::new(), deadline)
+            .expect("persist_files after link replacement");
+        assert!(
+            !persisted.contains_key("link"),
+            "replaced symlink must be excluded from persisted files"
+        );
+        println!(
+            "IN01_BODY_REACHED=internal::operation::snapshot::tests::in01_changed_link_excluded"
+        );
     }
 }

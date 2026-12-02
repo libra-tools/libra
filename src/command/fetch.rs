@@ -1825,10 +1825,20 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
     };
 
     if all {
-        let remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
+        let all_remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
             CliError::fatal(format!("failed to read remote configuration: {error}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
+
+        // Respect `remote.<name>.skipFetchAll` (BR-24 / #866): fail closed on
+        // invalid booleans/read errors before any network transfer, and skip
+        // remotes with `skipFetchAll = true`.
+        let mut remotes = Vec::with_capacity(all_remotes.len());
+        for remote in all_remotes {
+            if !configured_remote_skip_fetch_all(&remote.name).await? {
+                remotes.push(remote);
+            }
+        }
 
         // Fail closed BEFORE the first network fetch: resolve every remote's
         // effective prune mode up front so an invalid `fetch.prune` /
@@ -7164,6 +7174,35 @@ async fn configured_fetch_all() -> CliResult<bool> {
             "bad config value '{value}' for 'fetch.all' (expected a Git boolean)"
         ))
         .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+/// `remote.<name>.skipFetchAll`: strict Git boolean controlling whether
+/// `libra fetch --all` (and `fetch.all=true`) skips `remote_name` (BR-24 / #866).
+/// Explicit `libra fetch <remote>` still fetches the remote.
+async fn configured_remote_skip_fetch_all(remote_name: &str) -> CliResult<bool> {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict,
+    };
+
+    let key = format!("remote.{remote_name}.skipFetchAll");
+    let value = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, &key)
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("failed to read config '{key}': {error:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    parse_git_config_bool(&value).ok_or_else(|| {
+        CliError::command_usage(format!(
+            "bad config value '{value}' for '{key}' (expected a Git boolean)"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(format!(
+            "fix the offending value with 'libra config {key} <true|false>'"
+        ))
     })
 }
 

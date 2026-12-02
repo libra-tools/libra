@@ -133,12 +133,16 @@ pub enum BranchOutput {
     #[serde(rename = "create")]
     Create { name: String, commit: String },
     /// `-d` / `-D` succeeded. `force = true` corresponds to `-D` (the merged
-    /// check was bypassed).
+    /// check was bypassed). `remote = true` corresponds to `-r -d` / `-r -D`
+    /// (deleting a remote-tracking branch) and is omitted from JSON so the
+    /// envelope stays `{name, commit, force}`.
     #[serde(rename = "delete")]
     Delete {
         name: String,
         commit: String,
         force: bool,
+        #[serde(skip_serializing)]
+        remote: bool,
     },
     /// `-m` succeeded. Both names are recorded so callers can update local
     /// state references.
@@ -331,6 +335,85 @@ enum BranchVerboseAbbrev {
     Full,
 }
 
+/// Parsed `--sort` / `--no-sort` CLI sequence preserving exact left-to-right
+/// precedence (BR-18 / BR-19): every `--no-sort` clears all earlier `--sort`
+/// keys AND marks configured `branch.sort` as cancelled, while subsequent
+/// `--sort <key>` flags append new keys without re-enabling `branch.sort`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BranchSortCliArgs {
+    /// True if `--no-sort` appeared anywhere on the command line (cancelling
+    /// configured `branch.sort`).
+    pub cleared_config: bool,
+    /// `--sort` keys that appeared after the last `--no-sort` (in CLI order).
+    pub keys: Vec<String>,
+}
+
+impl clap::FromArgMatches for BranchSortCliArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut out = Self::default();
+        out.update_from_arg_matches(matches)?;
+        Ok(out)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let no_sort_from_cli = matches.value_source("no_sort")
+            == Some(clap::parser::ValueSource::CommandLine)
+            && matches.get_count("no_sort") > 0;
+        let last_no_sort_idx = if no_sort_from_cli {
+            matches.indices_of("no_sort").and_then(Iterator::max)
+        } else {
+            None
+        };
+        self.cleared_config = no_sort_from_cli;
+        self.keys.clear();
+        if let (Some(indices), Some(values)) = (
+            matches.indices_of("sort"),
+            matches.get_many::<String>("sort"),
+        ) {
+            for (idx, val) in indices.zip(values) {
+                if last_no_sort_idx.is_none_or(|clear_idx| idx > clear_idx) {
+                    self.keys.push(val.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl clap::Args for BranchSortCliArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            clap::Arg::new("no_sort")
+                .long("no-sort")
+                .group("query")
+                .action(clap::ArgAction::Count)
+                .help(
+                    "Cancel the sort keys given so far and configured `branch.sort` \
+                     (Git's `--no-sort`): listing falls back to refname order. A later \
+                     `--sort` re-enables sorting.",
+                ),
+        )
+        .arg(
+            clap::Arg::new("sort")
+                .long("sort")
+                .group("query")
+                .value_name("key")
+                .action(clap::ArgAction::Append)
+                .help(
+                    "Sort the listed branches by key: `refname` (default), `version:refname` / \
+                     `v:refname` (numeric-aware), `committerdate` / `creatordate` / `authordate`, \
+                     `objecttype`, `objectsize`, `objectname`, or `ahead-behind:<committish>`. \
+                     A leading `-` reverses. Repeatable: later keys have higher priority and \
+                     earlier keys break ties. Implies --list.",
+                ),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
 #[derive(Parser, Debug, Default)]
 #[command(after_help = BRANCH_AFTER_HELP)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -380,11 +463,14 @@ pub struct BranchArgs {
     #[clap(long = "create-reflog")]
     pub create_reflog: bool,
 
-    /// Cancel the sort keys given so far and configured `branch.sort`
-    /// (Git's `--no-sort`): listing falls back to refname order. A later
-    /// `--sort` re-enables sorting (last one wins).
-    #[clap(long = "no-sort", group = "query", overrides_with = "sort")]
+    /// Programmatic compatibility field for callers constructing `BranchArgs`
+    /// directly; CLI `--no-sort` is parsed via `sort_cli`.
+    #[clap(skip)]
     pub no_sort: bool,
+
+    /// CLI `--sort` / `--no-sort` parser preserving left-to-right reset order.
+    #[command(flatten)]
+    pub sort_cli: BranchSortCliArgs,
 
     /// list all branches, don't include remote branches
     #[clap(short, long, group = "query")]
@@ -499,9 +585,22 @@ pub struct BranchArgs {
     )]
     pub copy_force: Vec<String>,
 
-    /// show remote branches
-    #[clap(short, long, group = "query")]
-    // TODO limit to required `list` option, even in default
+    /// List remote-tracking branches, or combine with `-d`/`-D` to delete a
+    /// remote-tracking branch (`<remote>/<branch>`).
+    #[clap(
+        short,
+        long,
+        conflicts_with_all = [
+            "unset_upstream",
+            "edit_description",
+            "show_current",
+            "rename",
+            "rename_force",
+            "copy",
+            "copy_force",
+            "set_upstream_to"
+        ]
+    )]
     pub remotes: bool,
 
     /// show all branches (includes local and remote)
@@ -538,14 +637,10 @@ pub struct BranchArgs {
     )]
     pub forked: Vec<String>,
 
-    /// Sort the listed branches by key: `refname` (default), `version:refname` /
-    /// `v:refname` (numeric-aware), `committerdate` / `creatordate` / `authordate`
-    /// (the tip commit's committer / author date), `objectsize` (the tip
-    /// object's byte size), or `objectname` (the tip commit's object id). A
-    /// leading `-` reverses (e.g. `-committerdate` lists newest first). Implies
-    /// --list.
-    #[clap(long, group = "query", value_name = "key", overrides_with = "no_sort")]
-    pub sort: Option<String>,
+    /// Programmatic compatibility field for callers constructing `BranchArgs`
+    /// directly; CLI `--sort` is parsed via `sort_cli`.
+    #[clap(skip)]
+    pub sort: Option<Vec<String>>,
 
     /// Sorting and name comparisons ignore case where applicable.
     #[clap(short = 'i', long = "ignore-case", group = "query")]
@@ -601,6 +696,21 @@ pub struct BranchArgs {
 }
 
 impl BranchArgs {
+    /// True when `--no-sort` was passed (cancelling configured `branch.sort`).
+    fn effective_no_sort(&self) -> bool {
+        self.no_sort || self.sort_cli.cleared_config
+    }
+
+    /// Effective CLI `--sort` keys in CLI order (after the last `--no-sort`).
+    fn effective_cli_sort_keys(&self) -> Vec<&str> {
+        let mut keys = Vec::new();
+        if let Some(direct) = &self.sort {
+            keys.extend(direct.iter().map(String::as_str));
+        }
+        keys.extend(self.sort_cli.keys.iter().map(String::as_str));
+        keys
+    }
+
     /// True when flags explicitly or implicitly request branch listing.
     fn implies_list_mode(&self) -> bool {
         self.list
@@ -610,8 +720,8 @@ impl BranchArgs {
             || self.merged.as_ref().is_some_and(|v| !v.is_empty())
             || self.no_merged.as_ref().is_some_and(|v| !v.is_empty())
             || !self.forked.is_empty()
-            || self.sort.is_some()
-            || self.no_sort
+            || !self.effective_cli_sort_keys().is_empty()
+            || self.effective_no_sort()
             || self.format.is_some()
     }
 
@@ -1310,6 +1420,11 @@ enum BranchError {
     #[error("branch '{name}' not found")]
     DeleteNotFound { name: String, similar: Vec<String> },
 
+    /// `-r -d` / `-r -D` missing remote-tracking branch refusal (BR-22 / #866).
+    /// Matches Git's `remote-tracking branch '<name>' not found` (exit 1).
+    #[error("remote-tracking branch '{0}' not found")]
+    RemoteDeleteNotFound(String),
+
     #[error("branch '{0}' is protected; refusing to reset it")]
     Protected(String),
 
@@ -1496,6 +1611,11 @@ impl From<BranchError> for CliError {
                 }
                 err
             }
+            BranchError::RemoteDeleteNotFound(name) => {
+                CliError::failure(format!("remote-tracking branch '{name}' not found"))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .with_exit_code(1)
+            }
             BranchError::DeleteCurrent(name) => CliError::failure(format!(
                 "Cannot delete the branch '{name}' which you are currently on"
             ))
@@ -1568,7 +1688,7 @@ impl From<BranchError> for CliError {
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments)
             .with_hint(
-                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objectsize, objectname, each reversible with a leading '-'",
+                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objecttype, objectsize, objectname, ahead-behind:<committish>, each reversible with a leading '-'",
             ),
             BranchError::InvalidSortConfig { key, value } => {
                 CliError::command_usage(format!(
@@ -2064,17 +2184,17 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
             BranchMode::Copy
         };
     }
-    if args.implies_list_mode() || args.remotes || args.all {
-        return BranchMode::List;
-    }
-    if args.new_branch.is_some() {
-        return BranchMode::Create;
-    }
     if args.delete.is_some() {
         return BranchMode::DeleteForce;
     }
     if args.delete_safe.is_some() {
         return BranchMode::DeleteSafe;
+    }
+    if args.implies_list_mode() || args.remotes || args.all {
+        return BranchMode::List;
+    }
+    if args.new_branch.is_some() {
+        return BranchMode::Create;
     }
     if args.show_current {
         return BranchMode::ShowCurrent;
@@ -3018,6 +3138,114 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
         name: branch_name,
         commit: branch.commit.to_string(),
         force,
+        remote: false,
+    })
+}
+
+/// Body of `libra branch -r -d <remote>/<branch>` / `-r -D <remote>/<branch>`
+/// (BR-22 / #866).
+///
+/// Functional scope:
+/// - Rejects full `refs/remotes/...` names and missing specs with Git's
+///   `remote-tracking branch '<spec>' not found` (exit 1) and zero writes.
+/// - Matches Git by deleting the remote-tracking branch without a merged check
+///   for both `-r -d` and `-r -D`, atomically removing the `reference` row and
+///   all associated `reflog` rows (`ref_name = 'refs/remotes/<spec>'`) while
+///   leaving any same-named local branch, `branch.<name>.*` config, and
+///   `metadata_kv` untouched.
+async fn delete_remote_branch_impl(spec: String, force: bool) -> Result<BranchOutput, BranchError> {
+    if spec.is_empty() || spec.starts_with("refs/remotes/") || !spec.contains('/') {
+        return Err(BranchError::RemoteDeleteNotFound(spec));
+    }
+
+    let full_ref = format!("refs/remotes/{spec}");
+    let mut remote_configs = ConfigKv::all_remote_configs()
+        .await
+        .map_err(|e| branch_config_read_error("remote configuration", e))?;
+    // Match longer remote names first so multi-segment remote names like `a/b`
+    // take precedence over a prefix remote `a`.
+    remote_configs.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
+
+    let mut found: Option<(String, Option<String>, ObjectHash)> = None;
+    for remote in &remote_configs {
+        let prefix = format!("{}/", remote.name);
+        let Some(branch_short) = spec.strip_prefix(&prefix) else {
+            continue;
+        };
+        if branch_short.is_empty() {
+            continue;
+        }
+        if let Some(branch) = Branch::find_branch_result(&full_ref, Some(&remote.name))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            found = Some((full_ref.clone(), Some(remote.name.clone()), branch.commit));
+            break;
+        }
+        if let Some(branch) = Branch::find_branch_result(branch_short, Some(&remote.name))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            found = Some((
+                branch_short.to_string(),
+                Some(remote.name.clone()),
+                branch.commit,
+            ));
+            break;
+        }
+    }
+
+    if found.is_none() {
+        for (remote, branch_short) in crate::utils::util::remote_tracking_candidates(&spec) {
+            if let Some(branch) = Branch::find_branch_result(&full_ref, Some(remote))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                found = Some((full_ref.clone(), Some(remote.to_string()), branch.commit));
+                break;
+            }
+            if let Some(branch) = Branch::find_branch_result(branch_short, Some(remote))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                found = Some((
+                    branch_short.to_string(),
+                    Some(remote.to_string()),
+                    branch.commit,
+                ));
+                break;
+            }
+        }
+    }
+
+    if found.is_none()
+        && let Some(branch) = Branch::find_branch_result(&full_ref, None)
+            .await
+            .map_err(map_branch_store_error)?
+    {
+        found = Some((full_ref.clone(), None, branch.commit));
+    }
+
+    let Some((storage_name, remote_opt, commit)) = found else {
+        return Err(BranchError::RemoteDeleteNotFound(spec));
+    };
+
+    Branch::delete_remote_branch_with_reflog_result(
+        &storage_name,
+        remote_opt.as_deref(),
+        &full_ref,
+    )
+    .await
+    .map_err(|err| match err {
+        branch::BranchStoreError::NotFound(_) => BranchError::RemoteDeleteNotFound(spec.clone()),
+        other => map_branch_store_error(other),
+    })?;
+
+    Ok(BranchOutput::Delete {
+        name: spec,
+        commit: commit.to_string(),
+        force,
+        remote: true,
     })
 }
 
@@ -5075,21 +5303,27 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     let list_patterns = args.positional_list_patterns();
     let merged_specs = args.merged.as_deref().unwrap_or(&[]);
     let no_merged_specs = args.no_merged.as_deref().unwrap_or(&[]);
+    let cli_sort_keys = args.effective_cli_sort_keys();
+    let effective_no_sort = args.effective_no_sort();
     let has_commit_filters = !args.contains.is_empty()
         || !args.no_contains.is_empty()
         || args.points_at.is_some()
         || !merged_specs.is_empty()
         || !no_merged_specs.is_empty()
         || !args.forked.is_empty()
-        || (args.sort.is_some() && !args.no_sort)
+        || !cli_sort_keys.is_empty()
         || !list_patterns.is_empty();
     let (head_name, mut detached_head) = match Head::current().await {
         Head::Branch(name) => (Some(name), None),
         Head::Detached(commit_hash) => (None, Some(commit_hash.to_string())),
     };
-    if !list_patterns.is_empty() || !args.forked.is_empty() {
-        // Git omits the detached HEAD pseudo-entry when filtering by pattern or
-        // `--forked` (detached HEAD has no configured upstream).
+    if matches!(list_mode, BranchListMode::Remote)
+        || !list_patterns.is_empty()
+        || !args.forked.is_empty()
+    {
+        // Git omits the detached HEAD pseudo-entry on `-r` (remote-tracking
+        // only), when filtering by pattern, or with `--forked` (detached HEAD
+        // has no configured upstream).
         detached_head = None;
     }
 
@@ -5127,6 +5361,12 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     if let Some(points_at) = points_at {
         local_branches.retain(|branch| branch.commit == points_at);
         remote_branches.retain(|branch| branch.commit == points_at);
+        if detached_head
+            .as_deref()
+            .is_some_and(|oid| oid != points_at.to_string())
+        {
+            detached_head = None;
+        }
     }
 
     let contains_set = resolve_commits(&args.contains).await?;
@@ -5143,6 +5383,25 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
         }
         if let Some(set) = &no_merged_set {
             branches.retain(|branch| !set.contains(&branch.commit));
+        }
+    }
+    if let Some(detached_oid_str) = detached_head.as_deref()
+        && let Ok(detached_oid) = crate::internal::object_format::parse_repo_oid(detached_oid_str)
+    {
+        let mut synthetic = vec![Branch {
+            name: "HEAD".to_string(),
+            commit: detached_oid,
+            remote: None,
+        }];
+        filter_branches_result(&mut synthetic, &contains_set, &no_contains_set)?;
+        if let Some(set) = &merged_set {
+            synthetic.retain(|branch| set.contains(&branch.commit));
+        }
+        if let Some(set) = &no_merged_set {
+            synthetic.retain(|branch| !set.contains(&branch.commit));
+        }
+        if synthetic.is_empty() {
+            detached_head = None;
         }
     }
     if !list_patterns.is_empty() {
@@ -5255,42 +5514,32 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
 
     // `--sort` / `branch.sort` / the default refname order are applied here
     // (human and JSON share the same sequence). The renderer must not
-    // re-promote the current branch. Without `--sort`, the Git-compatible
-    // `branch.sort` config default applies (strict local→global→system
-    // cascade); when that is also unset, locals then remotes are ordered by
-    // `plain_name`. The config is resolved here — after `has_commit_filters`
-    // and `show_unborn_head` — so a configured sort, unlike the flag, neither
-    // implies `--list` nor suppresses the unborn-HEAD line (Git behavior).
-    // `--no-sort` cancels the keys given so far AND the configured default:
-    // listing falls back to refname order (Git's `--no-sort`). A later
-    // `--sort` wins, which is why the flag pair is resolved as "sort present and
-    // no-sort absent".
-    let sort_key = args.sort.as_deref();
-    let config_sort = if sort_key.is_none() && !args.no_sort {
+    // re-promote the current branch. Unless `--no-sort` was passed, the
+    // Git-compatible `branch.sort` config default (strict local→global→system
+    // cascade) acts as the lowest-priority sort key, followed by CLI `--sort`
+    // keys in order (later keys have higher priority; earlier keys break ties;
+    // final fallback is ascending `refname`). The config is resolved here —
+    // after `has_commit_filters` and `show_unborn_head` — so a configured
+    // sort, unlike `--sort`, neither implies `--list` nor suppresses the
+    // unborn-HEAD line (Git behavior).
+    let config_sort = if !effective_no_sort {
         configured_branch_sort().await?
     } else {
         None
     };
-    let sorted = match sort_key {
-        Some(key) => {
-            sort_branch_entries(&mut entries, key, args.ignore_case)?;
-            true
-        }
-        None => match config_sort.as_deref() {
-            Some(key) => {
-                sort_branch_entries(&mut entries, key, args.ignore_case).map_err(|_| {
-                    BranchError::InvalidSortConfig {
-                        key: "branch.sort",
-                        value: key.to_string(),
-                    }
-                })?;
-                true
-            }
-            None => {
-                sort_entries_default_refname(&mut entries, args.ignore_case);
-                true
-            }
-        },
+    let mut sort_specs: Vec<(&str, bool)> = Vec::new();
+    if let Some(cfg_key) = config_sort.as_deref() {
+        sort_specs.push((cfg_key, true));
+    }
+    for key in cli_sort_keys {
+        sort_specs.push((key, false));
+    }
+    let sorted = if sort_specs.is_empty() {
+        sort_entries_default_refname(&mut entries, args.ignore_case);
+        true
+    } else {
+        sort_branch_entries_multi(&mut entries, &sort_specs, args.ignore_case).await?;
+        true
     };
 
     Ok(BranchOutput::List {
@@ -5364,18 +5613,24 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             create_branch_with_optional_track(new_branch, args).await
         }
         BranchMode::DeleteForce => {
-            let branch_to_delete = args
-                .delete
-                .clone()
-                .expect("DeleteForce mode requires delete");
-            delete_branch_impl(branch_to_delete, true).await
+            let Some(branch_to_delete) = args.delete.clone() else {
+                return Err(BranchError::RenameMissingName);
+            };
+            if args.remotes {
+                delete_remote_branch_impl(branch_to_delete, true).await
+            } else {
+                delete_branch_impl(branch_to_delete, true).await
+            }
         }
         BranchMode::DeleteSafe => {
-            let branch_to_delete = args
-                .delete_safe
-                .clone()
-                .expect("DeleteSafe mode requires delete_safe");
-            delete_branch_impl(branch_to_delete, false).await
+            let Some(branch_to_delete) = args.delete_safe.clone() else {
+                return Err(BranchError::RenameMissingName);
+            };
+            if args.remotes {
+                delete_remote_branch_impl(branch_to_delete, false).await
+            } else {
+                delete_branch_impl(branch_to_delete, false).await
+            }
         }
         BranchMode::ShowCurrent => {
             let head = Head::current().await;
@@ -5731,33 +5986,45 @@ async fn render_branch_output(
                 crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
             };
 
+            let detached_label = match detached_head.as_deref() {
+                Some(oid) => Some(detached_head_label(oid).await),
+                None => None,
+            };
+
             // `--format`: render each branch via the for-each-ref atom engine,
             // replacing the default `* name` listing, `-v`, and `--column`. A
             // remote entry's `plain_name` carries the `<remote>/<branch>` form
             // (so `plain_name != name`); a local entry's matches its `name`.
+            // When HEAD is detached (and not suppressed by `-r`/patterns),
+            // prepend Git's detached HEAD pseudo-entry first (BR-21 / BR-23).
             if let Some(fmt) = format {
-                let refs: Vec<(String, String)> = sorted
-                    .iter()
-                    .map(|b| {
-                        let refname = if b.name.starts_with("refs/") {
-                            b.name.clone()
-                        } else {
-                            format!("refs/heads/{}", b.name)
-                        };
-                        (refname, b.commit.clone())
-                    })
-                    .collect();
-                let lines =
-                    super::for_each_ref::render_ref_format_lines(&refs, fmt, color_enabled).await?;
+                let mut refs: Vec<(String, String)> =
+                    Vec::with_capacity(sorted.len() + usize::from(detached_label.is_some()));
+                if let (Some(oid), Some(label)) = (detached_head.as_ref(), detached_label.as_ref())
+                {
+                    refs.push((label.clone(), oid.clone()));
+                }
+                for b in &sorted {
+                    let refname = if b.name.starts_with("refs/") {
+                        b.name.clone()
+                    } else {
+                        format!("refs/heads/{}", b.name)
+                    };
+                    refs.push((refname, b.commit.clone()));
+                }
+                let lines = super::for_each_ref::render_ref_format_lines(
+                    &refs,
+                    fmt,
+                    color_enabled,
+                    detached_label.as_deref(),
+                )
+                .await?;
                 for line in lines {
                     println!("{line}");
                 }
                 return Ok(());
             }
 
-            let detached_label = detached_head
-                .as_ref()
-                .map(|oid| format!("(HEAD detached at {})", short_display_hash(oid)));
             if *show_unborn_head && let Some(head_name) = head_name {
                 println!("* {}", head_name.green());
             }
@@ -5841,11 +6108,19 @@ async fn render_branch_output(
             name,
             commit,
             force: _,
+            remote,
         } => {
-            println!(
-                "Deleted branch {name} (was {}).",
-                short_display_hash(commit)
-            );
+            if *remote {
+                println!(
+                    "Deleted remote-tracking branch {name} (was {}).",
+                    short_display_hash(commit)
+                );
+            } else {
+                println!(
+                    "Deleted branch {name} (was {}).",
+                    short_display_hash(commit)
+                );
+            }
         }
         BranchOutput::Rename { old_name, new_name } => {
             println!("Renamed branch '{old_name}' to '{new_name}'");
@@ -6246,55 +6521,233 @@ fn format_list_name_column(name: &str, width: usize, pad: bool) -> String {
     }
 }
 
-fn sort_branch_entries(
+/// Build Git's `(HEAD detached at <7-hex>)` or `(HEAD detached from <7-hex>)`
+/// label for a detached HEAD at `oid` by inspecting the newest switch/checkout
+/// entry in the current worktree's HEAD reflog (BR-21 / #701).
+async fn detached_head_label(oid: &str) -> String {
+    let nav = match crate::storage::runtime::detect_current_repo_backend() {
+        Ok(crate::storage::StorageBackendKind::Redb) => {
+            match crate::storage::runtime::open_current_git_store_read_only().await {
+                Ok(store) => crate::internal::reflog::Reflog::find_latest_navigation_with_store(
+                    store.as_ref(),
+                )
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            }
+        }
+        Ok(crate::storage::StorageBackendKind::Sqlite) => {
+            let db = get_db_conn_instance().await;
+            crate::internal::reflog::Reflog::find_latest_navigation(&db)
+                .await
+                .ok()
+                .flatten()
+        }
+        Err(_) => None,
+    };
+    if let Some(entry) = nav {
+        let origin_short = short_display_hash(&entry.new_oid);
+        if entry.new_oid == oid {
+            format!("(HEAD detached at {origin_short})")
+        } else {
+            format!("(HEAD detached from {origin_short})")
+        }
+    } else {
+        format!("(HEAD detached at {})", short_display_hash(oid))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BranchSortField {
+    Refname,
+    VersionRefname,
+    CommitterDate,
+    AuthorDate,
+    ObjectType,
+    ObjectSize,
+    ObjectName,
+    AheadBehind(ObjectHash),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBranchSortKey {
+    field: BranchSortField,
+    reverse: bool,
+}
+
+async fn parse_branch_sort_key(
+    raw: &str,
+    from_config: bool,
+) -> Result<ParsedBranchSortKey, BranchError> {
+    let (base, reverse) = match raw.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (raw, false),
+    };
+    let field = if base == "ahead-behind" || base.starts_with("ahead-behind:") {
+        let committish = base.strip_prefix("ahead-behind:").unwrap_or("");
+        if committish.is_empty() {
+            return Err(BranchError::DelegatedCli(
+                super::for_each_ref::ahead_behind_format_error(),
+            ));
+        }
+        let base_oid = super::for_each_ref::resolve_ahead_behind_base_commit(committish)
+            .await
+            .map_err(BranchError::DelegatedCli)?;
+        BranchSortField::AheadBehind(base_oid)
+    } else {
+        match base {
+            "refname" => BranchSortField::Refname,
+            "version:refname" | "v:refname" => BranchSortField::VersionRefname,
+            "committerdate" | "creatordate" => BranchSortField::CommitterDate,
+            "authordate" => BranchSortField::AuthorDate,
+            "objecttype" => BranchSortField::ObjectType,
+            "objectsize" => BranchSortField::ObjectSize,
+            "objectname" => BranchSortField::ObjectName,
+            _ => {
+                return Err(if from_config {
+                    BranchError::InvalidSortConfig {
+                        key: "branch.sort",
+                        value: raw.to_string(),
+                    }
+                } else {
+                    BranchError::InvalidSortKey(base.to_string())
+                });
+            }
+        }
+    };
+    Ok(ParsedBranchSortKey { field, reverse })
+}
+
+fn entry_full_refname(entry: &BranchListEntry) -> std::borrow::Cow<'_, str> {
+    if entry.name.starts_with("refs/") {
+        std::borrow::Cow::Borrowed(entry.name.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("refs/heads/{}", entry.name))
+    }
+}
+
+fn cmp_branch_refnames(
+    a: &BranchListEntry,
+    b: &BranchListEntry,
+    ignore_case: bool,
+) -> std::cmp::Ordering {
+    let ra = entry_full_refname(a);
+    let rb = entry_full_refname(b);
+    if ignore_case {
+        ra.to_lowercase()
+            .cmp(&rb.to_lowercase())
+            .then_with(|| ra.as_ref().cmp(rb.as_ref()))
+    } else {
+        ra.as_ref().cmp(rb.as_ref())
+    }
+}
+
+fn cmp_branch_version_refnames(
+    a: &BranchListEntry,
+    b: &BranchListEntry,
+    ignore_case: bool,
+) -> std::cmp::Ordering {
+    let ra = entry_full_refname(a);
+    let rb = entry_full_refname(b);
+    if ignore_case {
+        crate::utils::util::version_refname_cmp(&ra.to_lowercase(), &rb.to_lowercase())
+            .then_with(|| crate::utils::util::version_refname_cmp(ra.as_ref(), rb.as_ref()))
+    } else {
+        crate::utils::util::version_refname_cmp(ra.as_ref(), rb.as_ref())
+    }
+}
+
+fn object_type_label(
+    object_type: git_internal::internal::object::types::ObjectType,
+) -> &'static str {
+    use git_internal::internal::object::types::ObjectType;
+    match object_type {
+        ObjectType::Commit => "commit",
+        ObjectType::Tree => "tree",
+        ObjectType::Blob => "blob",
+        ObjectType::Tag => "tag",
+        _ => "commit",
+    }
+}
+
+async fn sort_branch_entries_multi(
     entries: &mut [BranchListEntry],
-    key: &str,
+    specs: &[(&str, bool)],
     ignore_case: bool,
 ) -> Result<(), BranchError> {
-    let (base, reverse) = match key.strip_prefix('-') {
-        Some(rest) => (rest, true),
-        None => (key, false),
-    };
+    let mut parsed_keys = Vec::with_capacity(specs.len());
+    for &(raw, from_config) in specs {
+        parsed_keys.push(parse_branch_sort_key(raw, from_config).await?);
+    }
 
-    // Date keys sort by the tip commit's date: `committerdate`/`creatordate` use
-    // its committer date (for a branch ref to a commit, Git's creatordate is the
-    // committer date), `authordate` its author date. Pre-load the timestamps once
-    // (keyed by tip-commit hash) so the comparator is a cheap lookup; a commit
-    // that fails to load contributes timestamp 0 (sorts oldest) rather than
-    // aborting the listing.
-    let is_date_key = matches!(base, "committerdate" | "creatordate" | "authordate");
-    let use_author_date = base == "authordate";
-    let timestamps: HashMap<String, i64> = if is_date_key {
-        let mut map = HashMap::new();
+    let need_committer_date = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::CommitterDate));
+    let need_author_date = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::AuthorDate));
+    let need_object_type = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::ObjectType));
+    let need_object_size = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::ObjectSize));
+    let ahead_behind_bases: Vec<ObjectHash> = parsed_keys
+        .iter()
+        .filter_map(|k| match k.field {
+            BranchSortField::AheadBehind(base_oid) => Some(base_oid),
+            _ => None,
+        })
+        .collect();
+
+    let mut committer_timestamps: HashMap<String, i64> = HashMap::new();
+    let mut author_timestamps: HashMap<String, i64> = HashMap::new();
+    if need_committer_date || need_author_date {
         for entry in entries.iter() {
-            if map.contains_key(&entry.commit) {
+            if committer_timestamps.contains_key(&entry.commit) {
                 continue;
             }
-            let ts = crate::internal::object_format::parse_repo_oid(&entry.commit)
-                .ok()
-                .and_then(|hash| load_object::<Commit>(&hash).ok())
-                .map(|commit| {
-                    if use_author_date {
-                        commit.author.timestamp as i64
-                    } else {
-                        commit.committer.timestamp as i64
-                    }
-                })
-                .unwrap_or(0);
-            map.insert(entry.commit.clone(), ts);
+            let (committer_ts, author_ts) =
+                crate::internal::object_format::parse_repo_oid(&entry.commit)
+                    .ok()
+                    .and_then(|hash| load_object::<Commit>(&hash).ok())
+                    .map(|commit| {
+                        (
+                            commit.committer.timestamp as i64,
+                            commit.author.timestamp as i64,
+                        )
+                    })
+                    .unwrap_or((0, 0));
+            committer_timestamps.insert(entry.commit.clone(), committer_ts);
+            author_timestamps.insert(entry.commit.clone(), author_ts);
         }
-        map
-    } else {
-        HashMap::new()
-    };
+    }
 
-    // `objectsize` sorts by the tip object's decompressed byte size (Git's
-    // for-each-ref `objectsize`). Pre-loaded like the date keys; an unreadable
-    // object contributes size 0.
-    let sizes: HashMap<String, i64> = if base == "objectsize" {
-        let mut map = HashMap::new();
+    let mut object_types: HashMap<String, &'static str> = HashMap::new();
+    if need_object_type {
         for entry in entries.iter() {
-            if map.contains_key(&entry.commit) {
+            if object_types.contains_key(&entry.commit) {
+                continue;
+            }
+            let ty = crate::internal::object_format::parse_repo_oid(&entry.commit)
+                .ok()
+                .and_then(|hash| {
+                    crate::utils::util::objects_storage()
+                        .ok()?
+                        .get_object_type(&hash)
+                        .ok()
+                })
+                .map(object_type_label)
+                .unwrap_or("commit");
+            object_types.insert(entry.commit.clone(), ty);
+        }
+    }
+
+    let mut object_sizes: HashMap<String, i64> = HashMap::new();
+    if need_object_size {
+        for entry in entries.iter() {
+            if object_sizes.contains_key(&entry.commit) {
                 continue;
             }
             let size = crate::internal::object_format::parse_repo_oid(&entry.commit)
@@ -6302,75 +6755,85 @@ fn sort_branch_entries(
                 .and_then(|hash| crate::utils::util::objects_storage().ok()?.get(&hash).ok())
                 .map(|data| data.len() as i64)
                 .unwrap_or(0);
-            map.insert(entry.commit.clone(), size);
+            object_sizes.insert(entry.commit.clone(), size);
         }
-        map
-    } else {
-        HashMap::new()
-    };
-
-    if !matches!(
-        base,
-        "refname"
-            | "version:refname"
-            | "v:refname"
-            | "committerdate"
-            | "creatordate"
-            | "authordate"
-            | "objectsize"
-            | "objectname"
-    ) {
-        return Err(BranchError::InvalidSortKey(base.to_string()));
     }
 
-    // The PRIMARY key comparison; the refname tie-break is appended afterward so
-    // that `-` reverses only the primary key (Git keeps the refname tie-break
-    // ascending under a reversed sort).
-    let primary = |a: &BranchListEntry, b: &BranchListEntry| -> std::cmp::Ordering {
-        match base {
-            "refname" => {
-                if ignore_case {
-                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                } else {
-                    a.name.cmp(&b.name)
+    let mut ahead_behind_counts: HashMap<(ObjectHash, String), (usize, usize)> = HashMap::new();
+    if !ahead_behind_bases.is_empty() {
+        for base_oid in &ahead_behind_bases {
+            for entry in entries.iter() {
+                let cache_key = (*base_oid, entry.commit.clone());
+                if ahead_behind_counts.contains_key(&cache_key) {
+                    continue;
                 }
+                let counts = match crate::internal::object_format::parse_repo_oid(&entry.commit) {
+                    Ok(branch_oid) => super::status::upstream_ahead_behind(&branch_oid, base_oid)
+                        .map_err(|reason| {
+                        BranchError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to compute ahead-behind for '{}': {reason}",
+                                entry.name
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    })?,
+                    Err(_) => (0, 0),
+                };
+                ahead_behind_counts.insert(cache_key, counts);
             }
-            "version:refname" | "v:refname" => {
-                crate::utils::util::version_refname_cmp(&a.name, &b.name)
-            }
-            // Date keys compare the tip commit's committer/author timestamp.
-            "committerdate" | "creatordate" | "authordate" => {
-                let ta = timestamps.get(&a.commit).copied().unwrap_or(0);
-                let tb = timestamps.get(&b.commit).copied().unwrap_or(0);
-                ta.cmp(&tb)
-            }
-            // Object size compares the tip object's byte size.
-            "objectsize" => {
-                let sa = sizes.get(&a.commit).copied().unwrap_or(0);
-                let sb = sizes.get(&b.commit).copied().unwrap_or(0);
-                sa.cmp(&sb)
-            }
-            // `objectname` compares the tip commit's object id. Branch hashes are
-            // equal-length hex, so a lexicographic string compare matches Git's
-            // binary-oid ordering; equal ids fall through to the refname tie-break.
-            "objectname" => a.commit.cmp(&b.commit),
-            _ => std::cmp::Ordering::Equal,
         }
-    };
-    // `refname`/`version:refname` ARE the name, so reversing them flips the whole
-    // order; the date/size keys reverse only the primary and keep the refname
-    // tie-break ascending (matching Git's for-each-ref).
-    let name_is_primary = matches!(base, "refname" | "version:refname" | "v:refname");
+    }
+
+    // Git evaluates sort keys from LAST to FIRST: the last `--sort` key has
+    // highest priority, earlier keys break ties, and the final fallback is
+    // ascending refname (never reversed by an explicit `-key`).
     entries.sort_by(|a, b| {
-        let mut ord = primary(a, b);
-        if reverse {
-            ord = ord.reverse();
+        for key in parsed_keys.iter().rev() {
+            let mut ord = match &key.field {
+                BranchSortField::Refname => cmp_branch_refnames(a, b, ignore_case),
+                BranchSortField::VersionRefname => cmp_branch_version_refnames(a, b, ignore_case),
+                BranchSortField::CommitterDate => {
+                    let ta = committer_timestamps.get(&a.commit).copied().unwrap_or(0);
+                    let tb = committer_timestamps.get(&b.commit).copied().unwrap_or(0);
+                    ta.cmp(&tb)
+                }
+                BranchSortField::AuthorDate => {
+                    let ta = author_timestamps.get(&a.commit).copied().unwrap_or(0);
+                    let tb = author_timestamps.get(&b.commit).copied().unwrap_or(0);
+                    ta.cmp(&tb)
+                }
+                BranchSortField::ObjectType => {
+                    let ta = object_types.get(&a.commit).copied().unwrap_or("commit");
+                    let tb = object_types.get(&b.commit).copied().unwrap_or("commit");
+                    ta.cmp(tb)
+                }
+                BranchSortField::ObjectSize => {
+                    let sa = object_sizes.get(&a.commit).copied().unwrap_or(0);
+                    let sb = object_sizes.get(&b.commit).copied().unwrap_or(0);
+                    sa.cmp(&sb)
+                }
+                BranchSortField::ObjectName => a.commit.cmp(&b.commit),
+                BranchSortField::AheadBehind(base_oid) => {
+                    let ka = ahead_behind_counts
+                        .get(&(*base_oid, a.commit.clone()))
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let kb = ahead_behind_counts
+                        .get(&(*base_oid, b.commit.clone()))
+                        .copied()
+                        .unwrap_or((0, 0));
+                    ka.cmp(&kb)
+                }
+            };
+            if key.reverse {
+                ord = ord.reverse();
+            }
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
         }
-        if name_is_primary {
-            ord
-        } else {
-            ord.then_with(|| a.name.cmp(&b.name))
-        }
+        cmp_branch_refnames(a, b, ignore_case)
     });
     Ok(())
 }
@@ -6708,6 +7171,16 @@ mod tests {
             (&["branch", "-l", "-r", "origin/*"], BranchMode::List, true),
             (&["branch", "-d", "feature"], BranchMode::DeleteSafe, false),
             (&["branch", "-D", "feature"], BranchMode::DeleteForce, false),
+            (
+                &["branch", "-r", "-d", "origin/feature"],
+                BranchMode::DeleteSafe,
+                false,
+            ),
+            (
+                &["branch", "-r", "-D", "origin/feature"],
+                BranchMode::DeleteForce,
+                false,
+            ),
             (&["branch", "-m", "old", "new"], BranchMode::Rename, false),
             (&["branch", "-c", "old", "new"], BranchMode::Copy, false),
             (
@@ -7777,5 +8250,75 @@ mod tests {
             "unexpected message: {}",
             cli_err.message()
         );
+    }
+
+    #[test]
+    fn parse_repeated_sort_and_no_sort_precedence() {
+        let bare = BranchArgs::try_parse_from(["branch"]).expect("parse bare branch");
+        assert!(!bare.effective_no_sort());
+        assert!(bare.effective_cli_sort_keys().is_empty());
+        assert!(!bare.implies_list_mode());
+
+        // Ensure `--no-sort` (Count action in `query` group) does NOT conflict
+        // with `action` group when absent.
+        let del = BranchArgs::try_parse_from(["branch", "-d", "feat"]).expect("parse -d feat");
+        assert_eq!(del.delete_safe.as_deref(), Some("feat"));
+
+        let repeated = BranchArgs::try_parse_from([
+            "branch",
+            "--sort=-refname",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+        ])
+        .expect("parse repeated --sort");
+        assert!(!repeated.effective_no_sort());
+        assert_eq!(
+            repeated.effective_cli_sort_keys(),
+            vec!["-refname", "-committerdate"]
+        );
+        assert!(repeated.implies_list_mode());
+
+        let reset_then_sort = BranchArgs::try_parse_from([
+            "branch",
+            "--sort=-refname",
+            "--no-sort",
+            "--sort=committerdate",
+        ])
+        .expect("parse --sort --no-sort --sort");
+        assert!(reset_then_sort.effective_no_sort());
+        assert_eq!(
+            reset_then_sort.effective_cli_sort_keys(),
+            vec!["committerdate"]
+        );
+
+        let reset_only = BranchArgs::try_parse_from(["branch", "--sort=-refname", "--no-sort"])
+            .expect("parse --sort --no-sort");
+        assert!(reset_only.effective_no_sort());
+        assert!(reset_only.effective_cli_sort_keys().is_empty());
+
+        let no_sort_then_objecttype =
+            BranchArgs::try_parse_from(["branch", "--no-sort", "--sort=objecttype"])
+                .expect("parse --no-sort --sort=objecttype");
+        assert!(no_sort_then_objecttype.effective_no_sort());
+        assert_eq!(
+            no_sort_then_objecttype.effective_cli_sort_keys(),
+            vec!["objecttype"]
+        );
+
+        let double_reset = BranchArgs::try_parse_from([
+            "branch",
+            "--no-sort",
+            "--sort=refname",
+            "--no-sort",
+            "--sort=objecttype",
+        ])
+        .expect("parse repeated --no-sort with --sort");
+        assert!(double_reset.effective_no_sort());
+        assert_eq!(double_reset.effective_cli_sort_keys(), vec!["objecttype"]);
+
+        let double_no_sort = BranchArgs::try_parse_from(["branch", "--no-sort", "--no-sort"])
+            .expect("parse --no-sort --no-sort");
+        assert!(double_no_sort.effective_no_sort());
+        assert!(double_no_sort.effective_cli_sort_keys().is_empty());
     }
 }

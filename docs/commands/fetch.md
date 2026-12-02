@@ -16,7 +16,7 @@ remote-tracking refs (e.g. `refs/remotes/origin/main`). It never modifies the wo
 tree or the current branch -- use `libra pull` or `libra merge` for that.
 
 When invoked with no arguments, it fetches from the current branch's configured upstream. A configured local upstream (`branch.<name>.remote=.`) is refused before any network or `FETCH_HEAD` write (`LBR-CLI-003`, exit 129); Git 2.54 `fetch` can operate on a local upstream — that support is deferred to [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480). An explicit repository argument `.` keeps the existing `remote '.' not found` path.
-When `--all` is given, every configured remote is fetched in sequence. When a specific
+When `--all` is given, every configured remote is fetched in sequence, except remotes with `remote.<name>.skipFetchAll = true` (which are skipped by `--all` / `fetch.all=true` while remaining fetchable when explicitly named via `libra fetch <remote>`). When a specific
 `<repository>` is named, only that remote is contacted. An optional `<refspec>` selects
 one source ref and may map it to an exact local destination (`<src>:<dst>`). When no
 explicit refspec is given, `remote.<name>.fetch` entries are honored; if none exist,
@@ -248,7 +248,7 @@ auto-follow never overwrites an existing local tag and never fails for it.
 |-----------------|-------------|---------|
 | `<repository>` | Remote name or URL to fetch from. When omitted, uses the current branch's upstream remote. | `libra fetch origin` |
 | `<refspec>` | Source ref or exact `<src>:<dst>` mapping. Requires `<repository>`. When omitted, `remote.<name>.fetch` mappings are used, falling back to all remote branches. | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
-| `-a`, `--all` | Fetch from every configured remote. Conflicts with `<repository>`. | `libra fetch --all` |
+| `-a`, `--all` | Fetch from every configured remote (skipping remotes with `remote.<name>.skipFetchAll = true`; explicit `libra fetch <remote>` still fetches them). Conflicts with `<repository>`. | `libra fetch --all` |
 | `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; an in-process local Git path supports `--depth` without such an advertisement. Local Libra remotes fail closed with `LBR-REPO-002` — the accepted end state (decision D20), since that transport cannot provide shallow metadata. | `libra fetch origin --depth 1` |
 | `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. A repository without shallow history errors, and a local Libra source is refused (D20). | `libra fetch --unshallow origin main` |
 | `--negotiation-tip <commit>` | Restrict the negotiation `have` set to commits reachable from the given commit or ref (repeatable). Accepted by the local transport, which computes the object difference from the narrowed set. A missing/unresolvable tip errors. | `libra fetch --negotiation-tip <oid> origin main` |

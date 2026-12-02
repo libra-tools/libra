@@ -19,6 +19,8 @@ libra diff [--compact-summary] [--diff-filter=<FILTER>] [--full-index]
            [--color-words[=<REGEX>]]
            [--algorithm <name>] [--minimal | --patience | --histogram]
            [--anchored=<text>...]
+           [-M[<n>] | --find-renames[=<n>]] [-l <n>] [-O <orderfile>]
+           [--rotate-to=<file> | --skip-to=<file>]
            [--output <file>]
 ```
 
@@ -93,7 +95,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 上下文行数 | `-U<n>` | `--unified=<n>` | patch 中每处变更周围的上下文行数（默认 3；未传该标志时 `diff.context` 配置默认生效——严格 local → global → system 级联、非负 Git 整数、可带 `k`/`m`/`g` 的 1024 倍后缀；无效或溢出值在进度与 diff 输出前以 `LBR-CLI-002` fail-closed）。`-U0` 下 hunk 头仅覆盖变更行（单行跨度省略 `,1`），并在文件末尾无换行时保留 `\ No newline at end of file` 标记，生成的补丁可被 `git apply --unidiff-zero --check` 接受。只改变周围上下文、不改变 `+`/`-` 行，故 `--stat`/`--name-only`/`--numstat` 计数不受影响；`--json` 的 hunk 范围与行数组随 `<n>` 变化。 |
 | 函数上下文 | `-W` | `--function-context` | 将 hunk 扩展到所在函数的完整区域，合并同一函数内的多处变更；若文件无默认函数头匹配则扩展到整个文件。同时支持仓库模式与 `--no-index`，并与 `--ignore-blank-lines` 及空白忽略标志复合。 |
 | 块间上下文 | | `--inter-hunk-context=<n>` | 在按 `-U<n>` 扩展普通上下文后，当相邻 hunk 之间剩余的未变更行数不超过 `<n>` 时将其合并为一个 hunk 并保留中间上下文行。支持 `-U<n>`（含 `-U0`）、`-W`、`--ignore-blank-lines`、空白忽略标志及 `--no-index`。 |
-| 忽略空白 | `-w` | `--ignore-all-space` | 比较行时忽略所有空白。仅空白的变更不再报告（若这是文件唯一的变更则该文件不出现）；上下文行取新一侧。受影响文件会重新 diff，故 `--stat`/`--name-only`/`--numstat`/JSON 都反映忽略空白后的结果。遵循 `-U<n>`。 |
+| 忽略空白 | `-w` | `--ignore-all-space` | 比较行时忽略所有空白。仅空白的变更不再报告（若这是文件唯一的变更则该文件不出现）；上下文行取新一侧。受影响文件会重新 diff，故 `--stat`/`--name-only`/`--numstat`/JSON 都反映忽略空白后的结果。遵循 `-U<n>`。对于仅存在被忽略空白差异的重命名文件（在 `-w`、`-b` 或 `--ignore-space-at-eol` 下），补丁仍保留 `similarity index`、`rename from`/`rename to` 与 `index <old>..<new> <mode>` 行（配合 `--full-index` 使用完整对象 ID），且不输出 hunk 主体。 |
 | 忽略空白数量 | `-b` | `--ignore-space-change` | 只忽略空白*数量*的变化：连续空白视为单个空格、忽略行尾空白，但空白的有无仍然重要（`a  b` 等于 `a b`；`a b` 仍不同于 `ab`）。重新 diff/丢弃行为同 `-w`。二者同时给出时 `-w` 优先。 |
 | 忽略行尾空白 | | `--ignore-space-at-eol` | 只忽略行尾空白变化；前导与内部空白精确比较。重新 diff/丢弃行为同 `-w`。与 `-w`/`-b` 组合时后者优先。 |
 | 忽略行尾回车 | | `--ignore-cr-at-eol` | 忽略行尾回车：CRLF↔LF-only 的变更被丢弃；行尾空格或行中 `\r` 的变更仍显示。最弱空白标志——被 `-w`/`-b`/`--ignore-space-at-eol` 各自涵盖且组合时后者优先。（对 Git 的近似：比较前剥除全部尾部 CR，而非 Git 非传递的「允许各留一个 CR」规则——仅病态多 CR 结尾有别，日常 CRLF 场景与 Git 一致。） |
@@ -118,6 +120,10 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 拆解完全重写 | `-B` | `--break-rewrites` | 使用 Git 默认阈值（50% 拆解、60% 合并、400 字节下限）将完全重写拆解为删除+新增：未配对的重写输出 `dissimilarity index N%`、完整增删 hunk 与重写 `--stat` 计数；`-B -M` 允许拆解片段参与重命名/拷贝配对。带显式阈值的形式（`-B<n>[/<m>]`、`--break-rewrites=<n>[/<m>]`）继续以 `LBR-UNSUPPORTED-001` 拒绝。 |
 | 检测重命名 | `-M[<n>]` | `--find-renames[=<n>]` | 检测重命名：内容足够相似的 删除+新增 文件对会合并为一条重命名（`similarity index N%` / `rename from`/`rename to`，name-status/numstat/stat/summary 表面显示 `R<score>` / `old => new`，并在 `/` 边界提取公共前后缀，例如 `d/{ => f}/e` 与 `d/f/{ => f}/e`）。与 Git 一致，默认按 50% 阈值开启。裸 `-M` / `--find-renames` 使用 50% 且不会吞并其后的独立修订或数字 pathspec（如 `libra diff --numstat -M HEAD`、`libra diff -M HEAD~1 HEAD`、`libra diff -M 50`）；仅粘连的 `-M<n>` / `-M<n>%` 或 `--find-renames=<n>` 解析为显式阈值（裸整数与 Git 一样读作 `0.<digits>`，故 `-M5` 为 50%、`-M100%` 仅精确匹配）。精确阶段按 blob id 建索引；任一剩余侧超过 1000 个文件时保留精确**与已评分的唯一 basename** 重命名、仅跳过二次方穷举阶段并告警（见*重命名检测预算*）。相似度对真实内容与 Git 一致（分块哈希不同，故专门构造的哈希碰撞输入可能不同）；同时重命名多个文件时，所选的 old/new 配对可能与 Git 不同。`diff.renames=true|false|copies` 通过严格 local → global → system 级联生效；真值或未设置时使用 50%，`copies`/`copy` 退化为普通重命名检测（Libra 无 `-C`），`--no-renames`/`-M` 恒胜。无效值在进度或 diff 输出前以 `LBR-CLI-002` fail-closed；该 porcelain-only 配置被 `diff-tree`、`diff-index`、`diff-files` 忽略。 |
 | 不检测重命名 | | `--no-renames` | 关闭重命名检测，覆盖默认行为、`diff.renames` 与先前的 `-M`/`--find-renames`。 |
+| 重命名候选上限 | `-l <n>` | | 覆盖本次运行的 `diff.renameLimit` 配置（支持带可选 `k`/`m`/`g` 后缀的 Git 整数；`0` 与负数均表示不设上限；重复 `-l` 后者生效）。非整数值以 `LBR-CLI-002` fail-closed。当上限跳过穷举 inexact 阶段时，Libra 在 stderr 打印包含 `warning:` 与 `diff.renameLimit` 的告警（具体文案与 Git 的两行告警略有不同）。 |
+| 输出排序文件 | `-O <orderfile>` | | 按 `<orderfile>` 中的逐行 glob 模式对差异文件列表排序（支持粘连 `-O<orderfile>` 与分写 `-O <orderfile>`；重复 `-O` 后者生效；未命中任何模式的文件按原顺序置于末尾）。空行与 `#` 注释行会被忽略，`\#` 转义字面 `#`，模式同时尝试完整路径与父目录前缀（`-O /dev/null` 清空排序）。文件缺失、不可读、超限或非普通文件（如目录、FIFO）以 `LBR-IO-001` 立即 fail-closed 且不阻塞。`diff.orderFile` 配置回退尚未实现。 |
+| 旋转输出起点 | | `--rotate-to=<file>` | 将差异文件顺序旋转至仓库根相对路径 `<file>` 起始，此前文件移至末尾（在 `-O` 之后、`--relative` 之前生效）。适用于 `--name-only`、`--stat`、补丁等所有输出格式；与 `--skip-to` 互为最后出现者生效。当差异非空且 `<file>` 不在差异列表时以 `LBR-CLI-002` 拒绝（Git 退出 128 并输出 `fatal: No such path '<file>' in the diff`）。 |
+| 跳过前导文件 | | `--skip-to=<file>` | 丢弃仓库根相对路径 `<file>` 之前的差异文件，仅从 `<file>` 起输出后续差异（在 `-O` 之后、`--relative` 之前生效，并同步更新 `--stat`/`--shortstat`/JSON 统计总数）。适用于 `--name-only`、`--stat`、补丁等所有输出格式；与 `--rotate-to` 互为最后出现者生效。当差异非空且 `<file>` 不在差异列表时以 `LBR-CLI-002` 拒绝（Git 退出 128 并输出 `fatal: No such path '<file>' in the diff`）。 |
 | 相对路径 | | `--relative[=<path>]` | 将 diff 限定到某个目录并显示相对该目录的路径：带值时 `<path>` 相对当前目录解析，裸 `--relative` 用当前目录。该目录之外的文件被排除，显示路径剥离该前缀（`--stat` 与 JSON 同样如此）。配合外部 `diff.external` 驱动时，文件集仍按前缀过滤，但不对驱动的 verbatim 输出剥离前缀。 |
 | 不用相对路径 | | `--no-relative` | 显示完整的仓库根相对路径。这是 Libra 的默认行为；为 Git 兼容而接受，并优先于 `--relative`（两者同时给出时关闭相对输出）。 |
 | Indent 启发式 | | `--indent-heuristic` | 启用基于缩进评分的 hunk 边界微调（对齐 Git `--indent-heuristic`，可与 `--patience` 等算法组合）。Libra 默认关闭（与 Git 默认开启不同）；与 `--no-indent-heuristic` 互为最后出现者生效。 |
@@ -280,7 +286,9 @@ diff 驱动的 verbatim 输出。与 Git 一样，`commit -v` 始终使用内建
 廉价阶段仍然生效——exact（blob id）重命名**以及**已评分的唯一 basename 配对
 （两侧各只有一个 `foo.rs`，且相似度仍达到阈值时才配对）。取值为非负整数，
 经严格 local → global → system 级联；`0` 表示“无 per-side
-限制”；默认 1000。`diff.renameComparisonBudget` 限制相似度比较总数，按次
+限制”；默认 1000。命令行 `-l <n>` 可单次覆盖 `diff.renameLimit`（`0` 与负数均表示
+无上限，非整数以 `LBR-CLI-002` 拒绝；超限告警在 stderr 含 `warning:` 与
+`diff.renameLimit`，具体措辞与 Git 略有不同）。`diff.renameComparisonBudget` 限制相似度比较总数，按次
 计费并同时作用于唯一 basename 与穷举两个阶段：非负整数，`0` 表示“无上限”
 （默认）。预算耗尽时正在执行的阶段停止，不再进行任何比较——已评分的配对
 （exact 及届时已配对的唯一 basename 配对）保留，穷举阶段结果被整体丢弃
@@ -444,7 +452,8 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | Quiet（仅退出码） | `--quiet` | `--quiet` | N/A |
 | JSON 输出 | `--json` | 不支持 | N/A |
 | 拆解完全重写 | `-B` / `--break-rewrites`（Git 默认阈值；显式 `-B<n>[/<m>]` 返回 `LBR-UNSUPPORTED-001`） | `-B[<n>][/<m>]` / `--break-rewrites[=<n>][/<m>]` | N/A |
-| Rename 检测 | `-M[<n>]` / `--find-renames[=<n>]` 加 `diff.renames`（默认 true；裸 `-M`/`--find-renames` 不吞后续修订/pathspec；`=>` 花括号压缩在 `/` 处提取公共前后缀） | `-M` / `--find-renames`、`diff.renames` 默认 true | 自动 |
+| Rename 检测 | `-M[<n>]` / `--find-renames[=<n>]` 加 `-l <n>` 与 `diff.renames` / `diff.renameLimit`（默认 true；裸 `-M`/`--find-renames` 不吞后续修订/pathspec；`=>` 花括号压缩在 `/` 处提取公共前后缀；`-w`/`-b`/`--ignore-space-at-eol` 下仅空白差异重命名保留 `index` 行） | `-M` / `--find-renames`、`-l <n>`、`diff.renames` 默认 true | 自动 |
+| 输出排序 | `-O <orderfile>`、`--rotate-to=<file>`、`--skip-to=<file>`（`diff.orderFile` 暂未实现；rotate/skip 目标缺失返回 `LBR-CLI-002`） | `-O <orderfile>`、`diff.orderFile`、`--rotate-to=<file>`、`--skip-to=<file>` | N/A |
 | 移动行着色 | `--color-moved[=<mode>]` / `--no-color-moved`（plain 语义；块模式以 plain 近似） | `--color-moved[=<mode>]` | N/A |
 | Textconv | `--textconv` / `--no-textconv`（默认开启；Git/Libra attributes 的 `diff=<driver>` + `diff.<driver>.textconv`） | `--textconv` / `--no-textconv` | N/A |
 | Copy 检测 | 不支持 | `-C` / `--find-copies` | N/A |

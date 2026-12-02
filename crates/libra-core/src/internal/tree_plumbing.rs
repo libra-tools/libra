@@ -9,7 +9,7 @@
 //! earlier per-command builders mishandled.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -26,7 +26,27 @@ use git_internal::{
     },
 };
 
-use crate::utils::{tree::sort_tree_items_for_git, util};
+use crate::utils::{client_storage::ClientStorage, tree::sort_tree_items_for_git, util};
+
+/// Maximum tree nesting depth permitted during tree expansion and building.
+pub const MAX_TREE_DEPTH: usize = 4096;
+
+/// Maximum total tree entries visited during a single tree expansion.
+pub const MAX_TREE_ENTRIES: usize = 1_000_000;
+
+/// Read-only object lookup needed by tree-flattening helpers.
+///
+/// Implemented for [`ClientStorage`] and custom read-only dry-run adapters
+/// (such as ephemeral-cache remote storage for `read-tree -n`).
+pub trait TreeObjectReader {
+    fn get_tree_object(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError>;
+}
+
+impl TreeObjectReader for ClientStorage {
+    fn get_tree_object(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError> {
+        self.get_typed(object_id)
+    }
+}
 
 /// Errors from the index ↔ tree plumbing. Domain-specific so callers can map to
 /// their own error type with `.to_string()` without parsing strings.
@@ -64,6 +84,28 @@ pub enum TreePlumbingError {
     /// The object store rejected a read or write.
     #[error("object store error: {0}")]
     Storage(String),
+}
+
+/// Errors specific to single-tree `read-tree --prefix=<prefix>` mapping
+/// (issues/543 RT-04). Kept distinct from [`TreePlumbingError`] so existing
+/// exhaustive `write-tree` callers remain unaffected.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadTreePrefixError {
+    /// The `--prefix` value is outside the repository index path space.
+    #[error("{0}")]
+    InvalidPrefix(String),
+    /// A prefixed tree entry overlaps an existing entry in the index.
+    #[error("Entry '{new_path}' overlaps with '{existing_path}'.  Cannot bind.")]
+    PrefixOverlap {
+        new_path: String,
+        existing_path: String,
+    },
+    /// The current index contains unmerged stages (1–3).
+    #[error("You need to resolve your current index first")]
+    UnmergedIndex,
+    /// Underlying tree-plumbing error while flattening the tree.
+    #[error(transparent)]
+    Plumbing(#[from] TreePlumbingError),
 }
 
 impl From<std::io::Error> for TreePlumbingError {
@@ -232,7 +274,32 @@ fn expected_object_type(mode: TreeItemMode) -> Option<ObjectType> {
 pub fn write_tree_from_leaves(
     leaves: impl IntoIterator<Item = (PathBuf, TreeItemMode, ObjectHash)>,
 ) -> Result<ObjectHash, TreePlumbingError> {
+    write_tree_from_leaves_with_limits(leaves, MAX_TREE_DEPTH, MAX_TREE_ENTRIES)
+}
+
+/// [`write_tree_from_leaves`] with explicit `max_depth` and `max_entries` caps.
+///
+/// Counts both input leaf entries and every generated intermediate directory
+/// entry before opening object storage or persisting any tree object.
+pub fn write_tree_from_leaves_with_limits(
+    leaves: impl IntoIterator<Item = (PathBuf, TreeItemMode, ObjectHash)>,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<ObjectHash, TreePlumbingError> {
+    write_tree_from_leaves_with_storage_and_limits(leaves, max_depth, max_entries, || {
+        util::objects_storage().map_err(TreePlumbingError::from)
+    })
+}
+
+fn write_tree_from_leaves_with_storage_and_limits(
+    leaves: impl IntoIterator<Item = (PathBuf, TreeItemMode, ObjectHash)>,
+    max_depth: usize,
+    max_entries: usize,
+    open_storage: impl FnOnce() -> Result<ClientStorage, TreePlumbingError>,
+) -> Result<ObjectHash, TreePlumbingError> {
     let mut entries_map: HashMap<PathBuf, Vec<TreeItem>> = HashMap::new();
+    let mut total_entries: usize = 0;
+
     for (path, mode, id) in leaves {
         let name = path
             .file_name()
@@ -240,16 +307,39 @@ pub fn write_tree_from_leaves(
             .ok_or_else(|| TreePlumbingError::NonUtf8Path(path.display().to_string()))?
             .to_string();
         let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        // Register every ancestor directory so the recursion reaches a subtree
-        // even when no file lives directly in an intermediate directory.
-        ensure_ancestor_dirs(&mut entries_map, &parent);
+        if parent.components().count() > max_depth {
+            return Err(TreePlumbingError::Tree(format!(
+                "path '{}' exceeds maximum tree depth ({max_depth})",
+                path.display()
+            )));
+        }
+        // Charge the leaf entry itself before mutating `entries_map`.
+        charge_tree_build_entry(&mut total_entries, max_entries)?;
+        // Register every ancestor directory and charge each newly generated
+        // intermediate directory entry (one subtree entry will be inserted into
+        // its parent directory during bottom-up tree construction).
+        ensure_ancestor_dirs_bounded(&mut entries_map, &parent, &mut total_entries, max_entries)?;
         entries_map
             .entry(parent)
             .or_default()
             .push(TreeItem::new(mode, id, name));
     }
 
-    build_tree_recursively(Path::new(""), &mut entries_map)
+    let storage = open_storage()?;
+    build_tree_iteratively(&mut entries_map, &storage)
+}
+
+fn charge_tree_build_entry(
+    total_entries: &mut usize,
+    max_entries: usize,
+) -> Result<(), TreePlumbingError> {
+    *total_entries = total_entries.saturating_add(1);
+    if *total_entries > max_entries {
+        return Err(TreePlumbingError::Tree(format!(
+            "tree construction exceeds maximum entry count ({max_entries})"
+        )));
+    }
+    Ok(())
 }
 
 /// Read a tree (by object id) into a fresh [`Index`], flattening nested subtrees
@@ -265,8 +355,29 @@ pub fn merge_tree_into_index(
     tree_id: &ObjectHash,
     index: &mut Index,
 ) -> Result<(), TreePlumbingError> {
+    let storage = util::objects_storage()?;
+    merge_tree_into_index_with_storage(tree_id, index, &storage)
+}
+
+/// [`merge_tree_into_index`] backed by a caller-provided [`ClientStorage`]
+/// handle (used by read-only dry-run paths that must not trigger SQLite
+/// connection setup or schema upgrades).
+pub fn merge_tree_into_index_with_storage(
+    tree_id: &ObjectHash,
+    index: &mut Index,
+    storage: &ClientStorage,
+) -> Result<(), TreePlumbingError> {
+    merge_tree_into_index_with_reader(tree_id, index, storage)
+}
+
+/// [`merge_tree_into_index`] backed by any [`TreeObjectReader`].
+pub fn merge_tree_into_index_with_reader<R: TreeObjectReader>(
+    tree_id: &ObjectHash,
+    index: &mut Index,
+    reader: &R,
+) -> Result<(), TreePlumbingError> {
     let mut files: Vec<(String, TreeItem)> = Vec::new();
-    collect_tree_leaves(tree_id, "", &mut files)?;
+    collect_tree_leaves_with_reader(tree_id, "", reader, &mut files)?;
     for (path, item) in files {
         let mut entry = IndexEntry::new_from_blob(path, item.id, 0);
         entry.mode = tree_mode_to_index_mode(item.mode);
@@ -276,8 +387,26 @@ pub fn merge_tree_into_index(
 }
 
 pub fn read_tree_into_index(tree_id: &ObjectHash) -> Result<Index, TreePlumbingError> {
+    let storage = util::objects_storage()?;
+    read_tree_into_index_with_storage(tree_id, &storage)
+}
+
+/// [`read_tree_into_index`] backed by a caller-provided [`ClientStorage`]
+/// handle.
+pub fn read_tree_into_index_with_storage(
+    tree_id: &ObjectHash,
+    storage: &ClientStorage,
+) -> Result<Index, TreePlumbingError> {
+    read_tree_into_index_with_reader(tree_id, storage)
+}
+
+/// [`read_tree_into_index`] backed by any [`TreeObjectReader`].
+pub fn read_tree_into_index_with_reader<R: TreeObjectReader>(
+    tree_id: &ObjectHash,
+    reader: &R,
+) -> Result<Index, TreePlumbingError> {
     let mut files: Vec<(String, TreeItem)> = Vec::new();
-    collect_tree_leaves(tree_id, "", &mut files)?;
+    collect_tree_leaves_with_reader(tree_id, "", reader, &mut files)?;
 
     let mut index = Index::new();
     for (path, item) in files {
@@ -288,45 +417,232 @@ pub fn read_tree_into_index(tree_id: &ObjectHash) -> Result<Index, TreePlumbingE
     Ok(index)
 }
 
-/// Register `dir` and all of its ancestors as (initially empty) directory keys.
-fn ensure_ancestor_dirs(entries_map: &mut HashMap<PathBuf, Vec<TreeItem>>, dir: &Path) {
+/// Normalize and validate a single-tree `read-tree --prefix=<prefix>` argument
+/// (issues/543 RT-04). Rejects leading `/`, `..`, `.`, empty path segments,
+/// backslashes/NUL, and repository metadata roots (`.libra`/`.git`).
+///
+/// Both `sub/` and `sub` normalize to `"sub"`; an empty `""` normalizes to
+/// `""` (root insertion, subject to overlap checking against existing entries).
+pub fn normalize_read_tree_prefix(raw: &str) -> Result<String, ReadTreePrefixError> {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(ReadTreePrefixError::InvalidPrefix(
+            "Invalid prefix, prefix cannot start with '/'".to_string(),
+        ));
+    }
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(ReadTreePrefixError::InvalidPrefix(
+            "Invalid prefix, prefix cannot start with '/'".to_string(),
+        ));
+    }
+    for (idx, segment) in trimmed.split('/').enumerate() {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('\\')
+            || segment.contains('\0')
+            || (idx == 0
+                && (segment.eq_ignore_ascii_case(".libra") || segment.eq_ignore_ascii_case(".git")))
+        {
+            return Err(ReadTreePrefixError::InvalidPrefix(format!(
+                "invalid path '{raw}'"
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clone_index_entry(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: entry.ctime.clone(),
+        mtime: entry.mtime.clone(),
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        size: entry.size,
+        hash: entry.hash,
+        flags: git_internal::internal::index::Flags {
+            assume_valid: entry.flags.assume_valid,
+            extended: entry.flags.extended,
+            stage: entry.flags.stage,
+            name_length: entry.flags.name_length,
+            skip_worktree: entry.flags.skip_worktree,
+            intent_to_add: entry.flags.intent_to_add,
+        },
+        name: entry.name.clone(),
+    }
+}
+
+/// Read a single tree into a clone of `current` under `prefix` without
+/// mutating `current` on error (issues/543 RT-04).
+///
+/// Reuses `collect_tree_leaves_with_storage` as the single tree-flattening source of
+/// truth. Rejects unmerged indices (stages 1–3), invalid prefixes, and any
+/// exact or file/directory overlap with existing stage-0 index entries.
+/// Returns the resulting [`Index`] and the list of newly inserted paths.
+pub fn read_tree_into_index_with_prefix(
+    tree_id: &ObjectHash,
+    prefix: &str,
+    current: &Index,
+) -> Result<(Index, Vec<String>), ReadTreePrefixError> {
+    let storage = util::objects_storage().map_err(TreePlumbingError::from)?;
+    read_tree_into_index_with_prefix_and_storage(tree_id, prefix, current, &storage)
+}
+
+/// [`read_tree_into_index_with_prefix`] backed by a caller-provided
+/// [`ClientStorage`] handle.
+pub fn read_tree_into_index_with_prefix_and_storage(
+    tree_id: &ObjectHash,
+    prefix: &str,
+    current: &Index,
+    storage: &ClientStorage,
+) -> Result<(Index, Vec<String>), ReadTreePrefixError> {
+    read_tree_into_index_with_prefix_and_reader(tree_id, prefix, current, storage)
+}
+
+/// [`read_tree_into_index_with_prefix`] backed by any [`TreeObjectReader`].
+pub fn read_tree_into_index_with_prefix_and_reader<R: TreeObjectReader>(
+    tree_id: &ObjectHash,
+    prefix: &str,
+    current: &Index,
+    reader: &R,
+) -> Result<(Index, Vec<String>), ReadTreePrefixError> {
+    let normalized = normalize_read_tree_prefix(prefix)?;
+    if (1..=3).any(|stage| !current.tracked_entries(stage).is_empty()) {
+        return Err(ReadTreePrefixError::UnmergedIndex);
+    }
+
+    let mut files: Vec<(String, TreeItem)> = Vec::new();
+    collect_tree_leaves_with_reader(tree_id, &normalized, reader, &mut files)?;
+
+    let existing_paths: Vec<String> = current
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+
+    for (new_path, _) in &files {
+        for segment in new_path.split('/') {
+            if segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || segment.contains('\\')
+                || segment.contains('\0')
+            {
+                return Err(ReadTreePrefixError::InvalidPrefix(format!(
+                    "invalid path '{new_path}'"
+                )));
+            }
+        }
+        let new_rel = Path::new(new_path);
+        for existing in &existing_paths {
+            if crate::utils::worktree::paths_conflict(new_rel, Path::new(existing)) {
+                return Err(ReadTreePrefixError::PrefixOverlap {
+                    new_path: new_path.clone(),
+                    existing_path: existing.clone(),
+                });
+            }
+        }
+    }
+
+    let mut next = Index::new();
+    for entry in current.tracked_entries(0) {
+        next.add(clone_index_entry(entry));
+    }
+    let mut added_paths = Vec::with_capacity(files.len());
+    for (path, item) in files {
+        let mut entry = IndexEntry::new_from_blob(path.clone(), item.id, 0);
+        entry.mode = tree_mode_to_index_mode(item.mode);
+        next.add(entry);
+        added_paths.push(path);
+    }
+    Ok((next, added_paths))
+}
+
+/// Register `dir` and all of its ancestors as (initially empty) directory keys,
+/// charging each newly created intermediate directory entry against `max_entries`.
+fn ensure_ancestor_dirs_bounded(
+    entries_map: &mut HashMap<PathBuf, Vec<TreeItem>>,
+    dir: &Path,
+    total_entries: &mut usize,
+    max_entries: usize,
+) -> Result<(), TreePlumbingError> {
     let mut current = Some(dir);
     while let Some(path) = current {
         if path.as_os_str().is_empty() {
             break;
         }
-        entries_map.entry(path.to_path_buf()).or_default();
+        if entries_map.contains_key(path) {
+            break;
+        }
+        charge_tree_build_entry(total_entries, max_entries)?;
+        entries_map.insert(path.to_path_buf(), Vec::new());
         current = path.parent();
     }
+    Ok(())
 }
 
-/// Recursively assemble and persist the tree rooted at `current_path`.
-fn build_tree_recursively(
-    current_path: &Path,
-    entries_map: &mut HashMap<PathBuf, Vec<TreeItem>>,
-) -> Result<ObjectHash, TreePlumbingError> {
-    let mut current_items = entries_map.remove(current_path).unwrap_or_default();
+/// Register `dir` and all of its ancestors as (initially empty) directory keys.
+#[cfg(test)]
+fn ensure_ancestor_dirs(entries_map: &mut HashMap<PathBuf, Vec<TreeItem>>, dir: &Path) {
+    let mut total = 0usize;
+    let _ = ensure_ancestor_dirs_bounded(entries_map, dir, &mut total, usize::MAX);
+}
 
+/// Iteratively assemble and persist the nested tree bottom-up (deepest
+/// directories first), avoiding call-stack recursion and quadratic scans.
+fn build_tree_iteratively(
+    entries_map: &mut HashMap<PathBuf, Vec<TreeItem>>,
+    storage: &ClientStorage,
+) -> Result<ObjectHash, TreePlumbingError> {
     let mut subdirs: Vec<PathBuf> = entries_map
         .keys()
-        .filter(|path| path.parent() == Some(current_path))
+        .filter(|path| !path.as_os_str().is_empty())
         .cloned()
         .collect();
-    // Deterministic recursion order (the final tree is sorted regardless).
-    subdirs.sort();
+    // Deepest directories first so every child subtree is finalized and inserted
+    // into its parent before that parent is built.
+    subdirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
 
     for subdir in subdirs {
+        let items = entries_map.remove(&subdir).unwrap_or_default();
+        let subtree_id = build_and_save_tree(items, storage)?;
         let name = subdir
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| TreePlumbingError::NonUtf8Path(subdir.display().to_string()))?
             .to_string();
-        let subtree_id = build_tree_recursively(&subdir, entries_map)?;
-        current_items.push(TreeItem::new(TreeItemMode::Tree, subtree_id, name));
+        let parent = subdir
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        entries_map.entry(parent).or_default().push(TreeItem::new(
+            TreeItemMode::Tree,
+            subtree_id,
+            name,
+        ));
     }
 
-    sort_tree_items_for_git(&mut current_items);
-    let tree = if current_items.is_empty() {
+    let root_items = entries_map.remove(Path::new("")).unwrap_or_default();
+    build_and_save_tree(root_items, storage)
+}
+
+fn build_and_save_tree(
+    mut items: Vec<TreeItem>,
+    storage: &ClientStorage,
+) -> Result<ObjectHash, TreePlumbingError> {
+    sort_tree_items_for_git(&mut items);
+    let tree = if items.is_empty() {
         // `Tree::from_tree_items` rejects an empty item list, but an empty
         // directory — most importantly an empty index at the root — must
         // serialize to the canonical empty tree object (`4b825dc…` for SHA-1),
@@ -335,16 +651,14 @@ fn build_tree_recursively(
         Tree::from_bytes(&[], empty_id)
             .map_err(|error| TreePlumbingError::Tree(error.to_string()))?
     } else {
-        Tree::from_tree_items(current_items)
-            .map_err(|error| TreePlumbingError::Tree(error.to_string()))?
+        Tree::from_tree_items(items).map_err(|error| TreePlumbingError::Tree(error.to_string()))?
     };
-    save_tree_object(&tree)?;
+    save_tree_object(&tree, storage)?;
     Ok(tree.id)
 }
 
 /// Persist a tree object to the local object store.
-fn save_tree_object(tree: &Tree) -> Result<(), TreePlumbingError> {
-    let storage = util::objects_storage()?;
+fn save_tree_object(tree: &Tree, storage: &ClientStorage) -> Result<(), TreePlumbingError> {
     let data = tree
         .to_data()
         .map_err(|error| TreePlumbingError::Tree(error.to_string()))?;
@@ -354,31 +668,119 @@ fn save_tree_object(tree: &Tree) -> Result<(), TreePlumbingError> {
     Ok(())
 }
 
-/// Depth-first flatten of a tree's leaf entries into `(path, item)` pairs.
-fn collect_tree_leaves(
+/// Iterative depth-first flatten of a tree's leaf entries into `(path, item)`
+/// pairs using a caller-supplied [`TreeObjectReader`], with explicit depth,
+/// entry-count, and ancestor-path cycle protection.
+fn collect_tree_leaves_with_reader<R: TreeObjectReader>(
     tree_id: &ObjectHash,
     prefix: &str,
+    reader: &R,
     out: &mut Vec<(String, TreeItem)>,
 ) -> Result<(), TreePlumbingError> {
-    let storage = util::objects_storage()?;
-    let data = storage
-        .get(tree_id)
-        .map_err(|error| TreePlumbingError::Storage(error.to_string()))?;
-    let tree = Tree::from_bytes(&data.to_vec(), *tree_id)
-        .map_err(|error| TreePlumbingError::Tree(error.to_string()))?;
+    collect_tree_leaves_with_limits(
+        tree_id,
+        prefix,
+        reader,
+        MAX_TREE_DEPTH,
+        MAX_TREE_ENTRIES,
+        out,
+    )
+}
 
-    for item in &tree.tree_items {
-        let path = if prefix.is_empty() {
+fn collect_tree_leaves_with_limits<R: TreeObjectReader>(
+    root_tree_id: &ObjectHash,
+    root_prefix: &str,
+    reader: &R,
+    max_depth: usize,
+    max_entries: usize,
+    out: &mut Vec<(String, TreeItem)>,
+) -> Result<(), TreePlumbingError> {
+    struct WalkFrame {
+        tree_id: ObjectHash,
+        prefix: String,
+        items: Vec<TreeItem>,
+        next_idx: usize,
+    }
+
+    let load_tree = |id: &ObjectHash, path: &str| -> Result<Tree, TreePlumbingError> {
+        let (data, obj_type) = reader
+            .get_tree_object(id)
+            .map_err(|error| TreePlumbingError::Storage(error.to_string()))?;
+        if obj_type != ObjectType::Tree {
+            return Err(TreePlumbingError::WrongObjectType {
+                path: path.to_string(),
+                object: *id,
+                expected: ObjectType::Tree,
+                actual: obj_type,
+            });
+        }
+        Tree::from_bytes(&data, *id).map_err(|error| TreePlumbingError::Tree(error.to_string()))
+    };
+
+    let root_tree = load_tree(root_tree_id, root_prefix)?;
+    // Track only the active ancestor path along the DFS stack so legitimate
+    // DAG reuse across sibling subtrees succeeds while any cycle A -> ... -> A
+    // fails immediately.
+    let mut active_ancestors: HashSet<ObjectHash> = HashSet::new();
+    active_ancestors.insert(*root_tree_id);
+
+    let mut stack: Vec<WalkFrame> = vec![WalkFrame {
+        tree_id: *root_tree_id,
+        prefix: root_prefix.to_string(),
+        items: root_tree.tree_items,
+        next_idx: 0,
+    }];
+    let mut visited_entries: usize = 0;
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx >= frame.items.len() {
+            if let Some(finished) = stack.pop() {
+                active_ancestors.remove(&finished.tree_id);
+            }
+            continue;
+        }
+
+        let item = frame.items[frame.next_idx].clone();
+        frame.next_idx += 1;
+
+        visited_entries = visited_entries.saturating_add(1);
+        if visited_entries > max_entries {
+            return Err(TreePlumbingError::Tree(format!(
+                "tree expansion exceeded maximum entry limit ({max_entries})"
+            )));
+        }
+
+        let path = if frame.prefix.is_empty() {
             item.name.clone()
         } else {
-            format!("{prefix}/{}", item.name)
+            format!("{}/{}", frame.prefix, item.name)
         };
+
         if item.mode == TreeItemMode::Tree {
-            collect_tree_leaves(&item.id, &path, out)?;
+            let next_depth = stack.len();
+            if next_depth > max_depth {
+                return Err(TreePlumbingError::Tree(format!(
+                    "tree nesting depth at '{path}' exceeds maximum allowed depth ({max_depth})"
+                )));
+            }
+            if !active_ancestors.insert(item.id) {
+                return Err(TreePlumbingError::Tree(format!(
+                    "cycle detected in tree object {} at '{path}'",
+                    item.id
+                )));
+            }
+            let subtree = load_tree(&item.id, &path)?;
+            stack.push(WalkFrame {
+                tree_id: item.id,
+                prefix: path,
+                items: subtree.tree_items,
+                next_idx: 0,
+            });
         } else {
-            out.push((path, item.clone()));
+            out.push((path, item));
         }
     }
+
     Ok(())
 }
 
@@ -476,6 +878,310 @@ mod tests {
         assert!(
             !map.contains_key(Path::new("")),
             "root is not a directory key"
+        );
+    }
+
+    #[test]
+    fn normalize_read_tree_prefix_valid_and_invalid() {
+        assert_eq!(normalize_read_tree_prefix("sub/").unwrap(), "sub");
+        assert_eq!(normalize_read_tree_prefix("sub").unwrap(), "sub");
+        assert_eq!(normalize_read_tree_prefix("a/b/c/").unwrap(), "a/b/c");
+        assert_eq!(normalize_read_tree_prefix("").unwrap(), "");
+
+        for bad in [
+            "/absolute",
+            "/",
+            "../escape",
+            "a/../b",
+            "./sub",
+            "a//b",
+            ".libra/sub",
+            ".git/sub",
+            "sub\\win",
+        ] {
+            assert!(
+                normalize_read_tree_prefix(bad).is_err(),
+                "prefix '{bad}' must be rejected"
+            );
+        }
+    }
+
+    struct InMemoryTreeReader {
+        objects: HashMap<ObjectHash, (Vec<u8>, ObjectType)>,
+    }
+
+    impl InMemoryTreeReader {
+        fn new() -> Self {
+            Self {
+                objects: HashMap::new(),
+            }
+        }
+
+        fn insert_tree(&mut self, items: Vec<TreeItem>) -> ObjectHash {
+            let tree = Tree::from_tree_items(items).expect("valid tree items");
+            let data = tree.to_data().expect("serialize tree");
+            let id = tree.id;
+            self.objects.insert(id, (data, ObjectType::Tree));
+            id
+        }
+
+        fn insert_raw_tree(&mut self, id: ObjectHash, items: Vec<TreeItem>) {
+            let tree = Tree::from_tree_items(items).expect("valid tree items");
+            let data = tree.to_data().expect("serialize tree");
+            self.objects.insert(id, (data, ObjectType::Tree));
+        }
+
+        fn insert_blob(&mut self, body: &[u8]) -> ObjectHash {
+            let id = ObjectHash::from_type_and_data(ObjectType::Blob, body);
+            self.objects.insert(id, (body.to_vec(), ObjectType::Blob));
+            id
+        }
+    }
+
+    impl TreeObjectReader for InMemoryTreeReader {
+        fn get_tree_object(
+            &self,
+            object_id: &ObjectHash,
+        ) -> Result<(Vec<u8>, ObjectType), GitError> {
+            self.objects
+                .get(object_id)
+                .cloned()
+                .ok_or_else(|| GitError::ObjectNotFound(object_id.to_string()))
+        }
+    }
+
+    #[test]
+    fn shared_dag_subtrees_expand_cleanly_across_siblings() {
+        let mut reader = InMemoryTreeReader::new();
+        let blob_a = reader.insert_blob(b"alpha\n");
+        let blob_b = reader.insert_blob(b"beta\n");
+
+        let shared_leaf = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, blob_a, "a.txt".to_string()),
+            TreeItem::new(TreeItemMode::BlobExecutable, blob_b, "b.sh".to_string()),
+        ]);
+        let root = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Tree, shared_leaf, "left".to_string()),
+            TreeItem::new(TreeItemMode::Tree, shared_leaf, "right".to_string()),
+        ]);
+
+        let index = read_tree_into_index_with_reader(&root, &reader)
+            .expect("valid DAG reuse across sibling subtrees must succeed");
+        let mut paths: Vec<String> = index
+            .tracked_entries(0)
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec!["left/a.txt", "left/b.sh", "right/a.txt", "right/b.sh"]
+        );
+        assert_eq!(index.get("left/a.txt", 0).unwrap().hash, blob_a);
+        assert_eq!(index.get("right/b.sh", 0).unwrap().mode, 0o100755);
+    }
+
+    #[test]
+    fn cyclic_tree_a_to_b_to_a_and_self_cycle_return_error() {
+        let mut reader = InMemoryTreeReader::new();
+        let id_a = ObjectHash::from_type_and_data(ObjectType::Tree, b"synthetic-cycle-a");
+        let id_b = ObjectHash::from_type_and_data(ObjectType::Tree, b"synthetic-cycle-b");
+        reader.insert_raw_tree(
+            id_a,
+            vec![TreeItem::new(TreeItemMode::Tree, id_b, "b".to_string())],
+        );
+        reader.insert_raw_tree(
+            id_b,
+            vec![TreeItem::new(TreeItemMode::Tree, id_a, "a".to_string())],
+        );
+
+        let err = read_tree_into_index_with_reader(&id_a, &reader)
+            .err()
+            .expect("cyclic tree A -> B -> A must return an error");
+        assert!(
+            matches!(err, TreePlumbingError::Tree(ref msg) if msg.contains("cycle")),
+            "expected cycle error, got: {err:?}"
+        );
+
+        // Direct self-cycle A -> A must also return an error immediately.
+        let id_self = ObjectHash::from_type_and_data(ObjectType::Tree, b"synthetic-self-cycle");
+        reader.insert_raw_tree(
+            id_self,
+            vec![TreeItem::new(
+                TreeItemMode::Tree,
+                id_self,
+                "loop".to_string(),
+            )],
+        );
+        let self_err = read_tree_into_index_with_reader(&id_self, &reader)
+            .err()
+            .expect("self-cyclic tree must return an error");
+        assert!(
+            matches!(self_err, TreePlumbingError::Tree(ref msg) if msg.contains("cycle")),
+            "expected cycle error, got: {self_err:?}"
+        );
+    }
+
+    #[test]
+    fn over_deep_tree_exceeding_max_depth_fails_without_stack_overflow() {
+        let mut reader = InMemoryTreeReader::new();
+        let leaf_blob = reader.insert_blob(b"deep\n");
+        let mut current = reader.insert_tree(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            leaf_blob,
+            "leaf.txt".to_string(),
+        )]);
+
+        // Build a chain of MAX_TREE_DEPTH + 2 nested trees (4098 levels deep).
+        for i in 0..=(MAX_TREE_DEPTH + 1) {
+            current = reader.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Tree,
+                current,
+                format!("d{i}"),
+            )]);
+        }
+
+        let err = read_tree_into_index_with_reader(&current, &reader)
+            .err()
+            .expect("over-deep tree must return depth limit error");
+        assert!(
+            matches!(err, TreePlumbingError::Tree(ref msg) if msg.contains("depth")),
+            "expected depth limit error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn dag_entry_explosion_is_capped_by_max_entries() {
+        let mut reader = InMemoryTreeReader::new();
+        let blob = reader.insert_blob(b"x");
+        let mut current = reader.insert_tree(vec![
+            TreeItem::new(TreeItemMode::Blob, blob, "0".to_string()),
+            TreeItem::new(TreeItemMode::Blob, blob, "1".to_string()),
+        ]);
+        // Binary diamond DAG of depth 10 => 2^11 = 2048 leaves; test custom low cap cleanly.
+        for _ in 0..10 {
+            current = reader.insert_tree(vec![
+                TreeItem::new(TreeItemMode::Tree, current, "l".to_string()),
+                TreeItem::new(TreeItemMode::Tree, current, "r".to_string()),
+            ]);
+        }
+
+        let mut out = Vec::new();
+        let err =
+            collect_tree_leaves_with_limits(&current, "", &reader, MAX_TREE_DEPTH, 256, &mut out)
+                .expect_err("DAG exceeding max_entries must fail");
+        assert!(
+            matches!(err, TreePlumbingError::Tree(ref msg) if msg.contains("entry limit")),
+            "expected entry limit error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn mistyped_subtree_object_returns_wrong_object_type() {
+        let mut reader = InMemoryTreeReader::new();
+        let blob = reader.insert_blob(b"not a tree");
+        let root = reader.insert_tree(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            blob,
+            "bogus_dir".to_string(),
+        )]);
+
+        let err = read_tree_into_index_with_reader(&root, &reader)
+            .err()
+            .expect("blob referenced as subtree must fail");
+        assert!(
+            matches!(
+                err,
+                TreePlumbingError::WrongObjectType {
+                    expected: ObjectType::Tree,
+                    actual: ObjectType::Blob,
+                    ..
+                }
+            ),
+            "expected WrongObjectType, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn write_tree_from_leaves_with_limits_rejects_excess_entries_before_persisting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().expect("create temp object dir");
+        let objects_dir = temp.path().join("objects");
+        let storage =
+            ClientStorage::try_init_local(objects_dir.clone()).expect("init local storage");
+        let blob_id = ObjectHash::from_type_and_data(ObjectType::Blob, b"payload");
+        storage
+            .put(&blob_id, b"payload", ObjectType::Blob)
+            .expect("write fixture blob");
+
+        // 2 leaves + 5 generated intermediate directories (`a`, `a/b`, `a/b/c`,
+        // `x`, `x/y`) = 7 total tree entries.
+        let leaves = vec![
+            (PathBuf::from("a/b/c/f1.txt"), TreeItemMode::Blob, blob_id),
+            (PathBuf::from("x/y/f2.txt"), TreeItemMode::Blob, blob_id),
+        ];
+
+        // Cap of 6 must fail BEFORE opening storage or persisting any tree object.
+        let opened = AtomicBool::new(false);
+        let err = write_tree_from_leaves_with_storage_and_limits(
+            leaves.clone(),
+            MAX_TREE_DEPTH,
+            6,
+            || {
+                opened.store(true, Ordering::SeqCst);
+                ClientStorage::try_init_local(objects_dir.clone()).map_err(TreePlumbingError::from)
+            },
+        )
+        .expect_err("leaves + generated parent dirs exceeding max_entries must fail");
+        assert!(
+            matches!(err, TreePlumbingError::Tree(ref msg) if msg.contains("maximum entry count")),
+            "expected maximum entry count error, got: {err:?}"
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "storage must not even be opened when entry cap is exceeded"
+        );
+
+        // Verify the public `write_tree_from_leaves_with_limits` also fails closed
+        // before touching any repository/storage state.
+        let pub_err = write_tree_from_leaves_with_limits(leaves.clone(), MAX_TREE_DEPTH, 6)
+            .expect_err("public write_tree_from_leaves_with_limits must enforce entry cap");
+        assert!(
+            matches!(pub_err, TreePlumbingError::Tree(ref msg) if msg.contains("maximum entry count")),
+            "expected maximum entry count error, got: {pub_err:?}"
+        );
+
+        // Count loose object files: only the 1 fixture blob should exist (zero trees persisted).
+        let count_loose_objects = |dir: &Path| -> usize {
+            let mut count = 0usize;
+            for entry in std::fs::read_dir(dir).expect("read objects dir").flatten() {
+                if entry.path().is_dir()
+                    && entry.file_name().len() == 2
+                    && let Ok(sub) = std::fs::read_dir(entry.path())
+                {
+                    count += sub.flatten().filter(|e| e.path().is_file()).count();
+                }
+            }
+            count
+        };
+        assert_eq!(
+            count_loose_objects(&objects_dir),
+            1,
+            "zero tree objects may be persisted when entry cap fails"
+        );
+
+        // Exact cap of 7 must succeed and persist all 6 tree objects (root + 5 subdirs).
+        let root_id =
+            write_tree_from_leaves_with_storage_and_limits(leaves, MAX_TREE_DEPTH, 7, || {
+                ClientStorage::try_init_local(objects_dir.clone()).map_err(TreePlumbingError::from)
+            })
+            .expect("exact cap of 7 entries must succeed");
+        assert!(storage.exist(&root_id), "persisted root tree must exist");
+        assert_eq!(
+            count_loose_objects(&objects_dir),
+            7,
+            "expected 1 blob + 6 tree objects after successful build"
         );
     }
 }

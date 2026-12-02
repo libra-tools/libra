@@ -3899,3 +3899,23 @@ fn test_shared_repo_repack_pack_mode() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn in01_reinit_loop() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().expect("create IN-01 reinit tempdir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repo dir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], &repo),
+        "initial init",
+    );
+    symlink("loop2", repo.join("loop1")).expect("create loop1 -> loop2");
+    symlink("loop1", repo.join("loop2")).expect("create loop2 -> loop1");
+
+    let reinit = run_libra_command(&["init", "--vault=false"], &repo);
+    assert_cli_success(&reinit, "reinit with static mutual symlink loop");
+    println!("IN01_BODY_REACHED=command::init_test::in01_reinit_loop");
+}

@@ -7,21 +7,23 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`merge-file [-p|--stdout] [--diff3] [-q|--quiet] <current> <base> <other>`、`--json`/`--machine`、仓库内 `merge` gitattribute / `merge.default` 的 text/binary/union 分派、二进制输入检测、空文件、就地写入 + worktree-local gitdir 的 `merge-file-backup/` 备份（W2 §C.4.3）。仓库外恒按 text，忽略同目录 attributes 与 repo config。
-- 退出码：0 干净 / 1 冲突（无论冲突数固定 1）/ 128 错误。
-- **差异**：冲突标记标签为 `ours`/`theirs`（与 `merge.rs` 的 diffy 输出一致），非文件名；冲突退出码固定 1（Git 报告冲突数量——本实现按 grit-gap 计划固定 1）。
-- 未公开（延后，`diffy` 0.4 不支持自定义标签/择边）：`-L <label>`、`--ours`/`--theirs`/`--union`、`--marker-size`。
+- 已支持：`merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] [--diff-algorithm=<myers|histogram>] <current> <base> <other>`、`merge.conflictStyle` 配置层叠（`merge`/`diff3`；拒绝非法值与 `zdiff3`）、`XDL_MERGE_ZEALOUS_ALNUM` 冲突块化简、`--json`/`--machine`（含 `--object-id` 全部 `-p`/非 `-p` 与干净/冲突路径）、仓库内 `merge` gitattribute / `merge.default` 的 text/binary/union 分派、二进制输入检测、空文件、就地写入 + worktree-local gitdir 的 `merge-file-backup/` 备份（W2 §C.4.3）。仓库外文件模式恒按 text，忽略同目录 attributes 与 repo config（但仍应用 global/system `merge.conflictStyle`）。
+- 退出码：0 干净 / 1 冲突（无论冲突数固定 1，stderr 静默）/ 128 错误 / 129 用法错误。
+- **差异**：冲突退出码固定 1（Git 报告冲突数量——本实现按 grit-gap 计划固定 1）；默认标签为文件名或 `--object-id` 原始参数（与 Git 一致，可用 `-L` 覆盖）。
+- 延后项：`--diff-algorithm=minimal|patience`、`merge.conflictStyle=zdiff3`、`--object-id` 的 stage `:0:`–`:3:` 与相对 cwd `:./`/`:../` 语法、外部 merge driver。
 
 ## 设计方案
 
-- 入口与分发：`src/cli.rs::Commands::MergeFile` → `command::merge_file::execute_safe`。
-- 源码分层：`src/command/merge_file.rs`：`MergeFileArgs`（`stdout`/`diff3`/`quiet`/`current`/`base`/`other`）、`execute`/`execute_safe`、`MergeFileOutput`（`--json`：`conflict`/`written`/`merged?`）、`read_input`/`write_with_backup`/`backup_path`。
-- 合并核心：仓库内先用 `merge::read_merge_default_driver` + `builtin_merge_driver_for_path(<current>)` 选择内建 driver，再调共享 `merge_bytes_with_driver(base,current,other)`；仓库外直接固定 `BuiltinMergeDriver::Text` 且不读取 attributes/config。`--diff3` 只控制 text 冲突样式。**注意底层参数序为 (ancestor, ours, theirs)**。
-- 二进制检测：三方任一含 NUL 字节 → 128 `cannot merge binary files: <file>`（`StableErrorCode::Unsupported`）。
-- 输出：`-p` 非 json → 原始字节写 stdout；`-p` + json → merged 文本放进 JSON `merged` 字段（避免与 envelope 混在 stdout）；无 `-p` → `write_with_backup` 覆盖 `<current>`。
-- 备份：仅在仓库内（`util::try_get_worktree_gitdir(None).ok()`）时，把原 `<current>` 备份到**当前 worktree local gitdir** 的 `merge-file-backup/<sanitized-path>`（W2 §C.4.3：备份对象属于本 worktree，两个 worktree 合并同名文件互不覆盖/清理对方备份；main 的 local gitdir 即 `.libra`，单 worktree 行为不变）；干净合并删备份，冲突保留 + （非 `-q`）提示。仓库外不备份（合并照常）。
-- 退出码：冲突 → `CliError::silent_exit(1)`（标记已写出，冲突非错误）；错误 → 128。
-- 底层操作对象：三个磁盘文件 + （写模式）worktree-local `merge-file-backup/`。无对象库/refs/网络写入；不校验内容对应 blob。
+- 入口与分发：`src/cli.rs::Commands::MergeFile` → `command::merge_file::execute_safe`（文件模式 `CommandPreflight::none()`；`--object-id` 模式 `CommandPreflight::repo_hash_kind_without_schema_guard` + `MutationClass::ReadOnly`）。
+- 源码分层：`src/command/merge_file.rs`：`MergeFileArgs`、`execute`/`execute_safe`/`execute_object_id`、`MergeFileOutput`（`--json`/`--machine`：`conflict`/`written`/`merged?`/`oid?`）、`parse_object_id_spec`/`read_blob_object`/`resolve_index_blob_oid`/`resolve_merge_file_conflict_style`/`resolve_merge_diff_algorithm`、`read_input`/`write_with_backup`/`backup_path`。
+- 合并核心：仓库内文件模式先用 `merge::read_merge_default_driver` + `builtin_merge_driver_for_path(<current>)` 选择内建 driver，再调共享 `merge_bytes_with_driver_and_algorithm(base,current,other, ...)`；仓库外文件模式固定 `BuiltinMergeDriver::Text`。`--diff3` / `merge.conflictStyle=diff3` 控制 text 冲突样式。**注意底层参数序为 (ancestor, ours, theirs)**。
+- 二进制检测：三方任一含 NUL 字节 → 128（`StableErrorCode::Unsupported`）。
+- 输出：
+  - 文件模式：`-p` 非 json → 原始字节写 stdout；`-p` + json/machine → `{ conflict, written: false, merged }`；无 `-p` → `write_with_backup` 覆盖 `<current>`，json/machine 输出 `{ conflict, written: true }`。
+  - `--object-id` 模式：`-p` 非 json → 原始字节写 stdout（只读）；`-p` + json/machine → `{ conflict, written: false, merged }`（只读，不混入原始正文）；无 `-p` → 先按激活 `hash_kind` 将结果（干净或默认/`-L` 冲突）经 `ClientStorage::put` 持久化为不可变 blob，人读输出 `<oid>\n`，json/machine 输出 `{ conflict, written: true, oid }`（省略 `merged`，不混入裸 oid）；写入成功后的 stdout 故障不删除已持久化 blob（forward-only）。
+- 备份：仅在仓库内文件写入模式（`util::request_worktree_gitdir().ok()`）时，把原 `<current>` 备份到**当前 worktree local gitdir** 的 `merge-file-backup/<sanitized-path>`（W2 §C.4.3）；干净合并删备份，冲突保留。仓库外不备份。
+- 退出码：冲突 → `CliError::silent_exit(1)`（标记/oid/envelope 已写出，冲突非错误，stderr 静默）；错误 → 128；用法错误 → 129。
+- 底层操作对象：文件模式操作三个磁盘文件 + （写模式）worktree-local `merge-file-backup/`；`--object-id` 模式只读当前 worktree `path::index()` 与共享 `path::objects()`，仅无 `-p` 时向 `path::objects()` 追加结果 blob，绝不改写 index、refs 或工作树。
 
 ## 实现历史
 
@@ -37,8 +39,9 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 标签/择边 | `-L <label>`、`--ours`/`--theirs`/`--union`、`--marker-size` | 延后；`diffy` 0.4 不支持自定义标签/择边。 |
-| 退出码精度 | 冲突退出码固定 1（非冲突计数） | 按 grit-gap 计划固定 1（稳定、不随 `-p` 变化）。 |
+| 算法与冲突样式 | `--diff-algorithm=minimal|patience`、`merge.conflictStyle=zdiff3` | 延后（DEFER-554-01）；显式返回 128/`LBR-UNSUPPORTED-001`。 |
+| 对象扩展语法 | `--object-id` stage `:0:`–`:3:`、相对 cwd `:./`/`:../`、revision/tree/search | 延后（DEFER-554-02）；解析前白名单明确拒绝。 |
+| 退出码精度与外部 driver | 冲突退出码固定 1（非冲突计数）、外部 merge driver | 按 grit-gap 与 DEFER-554-03 延后。 |
 | EOL | 完整 CRLF/`text=auto` 归一化 | 暂按字节处理（D5 textconv 有意差异）。 |
 
 ## 维护要求
@@ -64,4 +67,11 @@
 ## 2026-12-02（M554-17, M554-19 & M554-09 / #554）
 
 - M554-17 & M554-19：解除 `execute_object_id` 的 linked worktree 守卫，使 SHA-1 与 SHA-256 linked worktree 均通过 `path::index()` 读取本工作树专属 index（`main/.libra/worktrees/<name>/index`，不借用主工作树 index）并通过 `path::objects()` 读取共享对象库，保持四类只读快照不变。回归：`merge_file_test::issue_554_linked_objects`、`merge_file_test::issue_554_linked_objects_sha256`。
-- M554-09：在 `execute_object_id` 开放无 `-p`/`--stdout` 的干净合并结果持久化：完成全部输入校验、对象读取与合并后，仅对无冲突结果按激活 `hash_kind` 计算 `ObjectHash::from_type_and_data(ObjectType::Blob, &merged)`、经 `ClientStorage::put` 写入当前所选仓库对象库并在 stdout 打印 `<oid>\n`（退出 0，不改 index/refs/工作树；对象不可变/forward-only，不在输出失败时删除已写 blob）；无 `-p` 冲突结果在写入前以 128 (`LBR-UNSUPPORTED-001`) 明确拒绝（留待 M554-10/M554-11）；`--json`/`--machine` 与 `--object-id` 组合继续明确拒绝（留待 M554-14/15/20/21）。回归：`merge_file_test::issue_554_object_write_clean`。
+- M554-09：在 `execute_object_id` 开放无 `-p`/`--stdout` 的干净合并结果持久化：完成全部输入校验、对象读取与合并后，仅对无冲突结果按激活 `hash_kind` 计算 `ObjectHash::from_type_and_data(ObjectType::Blob, &merged)`、经 `ClientStorage::put` 写入当前所选仓库对象库并在 stdout 打印 `<oid>\n`（退出 0，不改 index/refs/工作树；对象不可变/forward-only，不在输出失败时删除已写 blob）。回归：`merge_file_test::issue_554_object_write_clean`。
+
+## 2026-12-02（M554-14/20/15/21/10/22/24/11/23/25 / #554 23/23 闭环）
+
+- M554-14 & M554-15：移除 `execute_object_id` 的 `--json`/`--machine` 守卫，`-p` 结构化模式复用 `emit_json_data("merge-file", ...)` 输出 `{ conflict, written: false, merged }`（省略 `oid`），clean 退出 0、conflict 静默退出 1，`--machine` 输出单行可解析 NDJSON 且不混入原始正文，保持四类只读快照不变。回归：`merge_file_test::issue_554_object_json`、`merge_file_test::issue_554_object_machine`。
+- M554-20 & M554-21：扩展 `MergeFileOutput` 增加可选字段 `oid`（`#[serde(skip_serializing_if = "Option::is_none")]`），clean 非 `-p` 对象持久化在 `--json`/`--machine` 模式下输出 `{ conflict: false, written: true, oid }`（省略 `merged`，不混入裸 OID），退出 0，支持 SHA-1/SHA-256 与 linked worktree，按返回 OID 读回预期 blob 且 index/refs/工作树不变。回归：`merge_file_test::issue_554_object_json_write`、`merge_file_test::issue_554_object_machine_write`。
+- M554-10 / M554-22 / M554-24：移除 `execute_object_id` 非 `-p` 冲突守卫，开放默认标签（TC-3141）冲突结果 blob 持久化（SHA-1/SHA-256 及 linked worktree，逐字节与真实 `git merge-file --object-id` 产物和 OID 一致），人读输出 `<oid>\n`、`--json`/`--machine` 输出 `{ conflict: true, written: true, oid }`（省略 `merged`，单行 NDJSON 无裸 OID 混写），均静默退出 1 且 index/refs/工作树不变；遵循 forward-only 恢复，stdout 写入失败时不删除已持久化 blob。回归：`merge_file_test::issue_554_object_write_conflict`、`merge_file_test::issue_554_object_write_conflict_structured`、`merge_file_test::issue_554_object_write_conflict_machine`。
+- M554-11 / M554-23 / M554-25：覆盖自定义 `-L` 标签（TC-3142，含三标签 `--diff3`）的非 `-p` 冲突结果 blob 持久化及人读 / `--json` / `--machine` 输出合同（SHA-1/SHA-256 及 linked worktree，逐字节与真实 Git 产物与 OID 一致），静默退出 1 且 index/refs/工作树不变、stdout 故障后 blob 留存不删除。回归：`merge_file_test::issue_554_object_write_labels`、`merge_file_test::issue_554_object_write_labels_structured`、`merge_file_test::issue_554_object_write_labels_machine`。

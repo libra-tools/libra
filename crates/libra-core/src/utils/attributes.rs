@@ -21,6 +21,11 @@ const LIBRA_ATTRIBUTES_FILE: &str = ".libra_attributes";
 const GIT_ATTRIBUTES_FILE: &str = ".gitattributes";
 const CORE_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
 const BENEATH_ATTRIBUTE_CACHE_CAP: usize = 512;
+/// Maximum byte size accepted for a single attributes file (4 MiB), bounding
+/// memory and preventing unbounded reads from adversarial or special files.
+const MAX_ATTRIBUTE_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum compiled rules accepted from a single attributes file.
+const MAX_ATTRIBUTE_RULES_PER_FILE: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeState {
@@ -562,6 +567,208 @@ pub fn all_attribute_states_for_path(path: &Path) -> Vec<(String, AttributeState
     };
     let sources = attribute_sources_for_path(&workdir, &absolute);
     evaluate_sources(&sources, &workdir, &absolute)
+}
+
+/// Format the Git `ls-files --eol` / `%(eolattr)` line-ending attribute summary
+/// (`text`, `-text`, `text=auto`, `text eol=lf`, `text eol=crlf`,
+/// `text=auto eol=lf`, `text=auto eol=crlf`, or empty) from evaluated
+/// attribute states, matching Git's `convert.c::get_convert_attr_ascii`.
+pub fn format_eol_attr(states: &[(String, AttributeState)]) -> String {
+    let find = |key: &str| -> Option<&AttributeState> {
+        states
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, state)| state)
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CrlfAction {
+        Unspecified,
+        Binary,
+        Text,
+        TextInput,
+        Auto,
+    }
+
+    let crlf_action = match find("text") {
+        Some(AttributeState::Set) => CrlfAction::Text,
+        Some(AttributeState::Unset) => CrlfAction::Binary,
+        Some(AttributeState::Value(v)) if v == "auto" => CrlfAction::Auto,
+        Some(AttributeState::Value(_)) => CrlfAction::Unspecified,
+        Some(AttributeState::Unspecified) | None => match find("crlf") {
+            Some(AttributeState::Set) => CrlfAction::Text,
+            Some(AttributeState::Unset) => CrlfAction::Binary,
+            Some(AttributeState::Value(v)) if v == "input" => CrlfAction::TextInput,
+            _ => CrlfAction::Unspecified,
+        },
+    };
+
+    let eol = match find("eol") {
+        Some(AttributeState::Value(v)) if v == "lf" => Some("lf"),
+        Some(AttributeState::Value(v)) if v == "crlf" => Some("crlf"),
+        _ => None,
+    };
+
+    match crlf_action {
+        CrlfAction::Binary => "-text".to_string(),
+        CrlfAction::TextInput => "text eol=lf".to_string(),
+        CrlfAction::Text => match eol {
+            Some(e) => format!("text eol={e}"),
+            None => "text".to_string(),
+        },
+        CrlfAction::Auto => match eol {
+            Some(e) => format!("text=auto eol={e}"),
+            None => "text=auto".to_string(),
+        },
+        CrlfAction::Unspecified => match eol {
+            Some(e) => format!("text eol={e}"),
+            None => String::new(),
+        },
+    }
+}
+
+/// Reusable read-only attribute evaluator for a fixed working tree root.
+///
+/// Pins the working tree root descriptor via `beneath::open_root` so worktree
+/// `.gitattributes`/`.libra_attributes` and worktree-local `info/attributes`
+/// reads never follow symlinks outside the worktree, never block on special
+/// files (such as FIFOs), and enforce a hard size cap (`MAX_ATTRIBUTE_FILE_BYTES`).
+pub struct WorktreeAttributeResolver {
+    workdir: PathBuf,
+    worktree_root: Option<fs::File>,
+    configured: Option<PathBuf>,
+    info: Vec<PathBuf>,
+    max_file_bytes: usize,
+    cache: Mutex<HashMap<AttributeCacheKey, Arc<Vec<AttributeRule>>>>,
+}
+
+impl WorktreeAttributeResolver {
+    pub fn new(workdir: &Path) -> Self {
+        Self::with_worktree_root(workdir, crate::utils::beneath::open_root(workdir).ok())
+    }
+
+    pub fn with_worktree_root(workdir: &Path, worktree_root: Option<fs::File>) -> Self {
+        Self::with_worktree_root_and_limit(workdir, worktree_root, MAX_ATTRIBUTE_FILE_BYTES)
+    }
+
+    fn with_worktree_root_and_limit(
+        workdir: &Path,
+        worktree_root: Option<fs::File>,
+        max_file_bytes: usize,
+    ) -> Self {
+        Self {
+            workdir: workdir.to_path_buf(),
+            worktree_root,
+            configured: global_attributes_path(workdir),
+            info: util::worktree_info_file_paths(workdir, "attributes"),
+            max_file_bytes,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached_rules(
+        &self,
+        source: &Path,
+        base: &Path,
+        load: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> Arc<Vec<AttributeRule>> {
+        let key = AttributeCacheKey {
+            source: source.to_path_buf(),
+            base: base.to_path_buf(),
+        };
+        {
+            let cache = match self.cache.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(rules) = cache.get(&key) {
+                return Arc::clone(rules);
+            }
+        }
+
+        let rules = match load() {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                Arc::new(parse_attribute_contents(&text, base))
+            }
+            Err(_) => Arc::new(Vec::new()),
+        };
+
+        let mut cache = match self.cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if cache.len() < BENEATH_ATTRIBUTE_CACHE_CAP {
+            cache.insert(key, Arc::clone(&rules));
+        }
+        rules
+    }
+
+    pub fn all_states_for_path(&self, path: &Path) -> Vec<(String, AttributeState)> {
+        let Some(absolute) = absolute_in_workdir(path, &self.workdir) else {
+            return Vec::new();
+        };
+        let mut rule_sets: Vec<RuleSet> = Vec::new();
+
+        if let Some(configured) = &self.configured {
+            let max_bytes = self.max_file_bytes;
+            let rules = self.cached_rules(configured, &self.workdir, || {
+                read_regular_file_bounded(configured, max_bytes)
+            });
+            if !rules.is_empty() {
+                rule_sets.push((configured.clone(), self.workdir.clone(), rules));
+            }
+        }
+
+        if let Some(root) = self.worktree_root.as_ref() {
+            for dir in attribute_dirs(&self.workdir, &absolute) {
+                let Ok(rel_dir) = dir.strip_prefix(&self.workdir) else {
+                    continue;
+                };
+                for name in [GIT_ATTRIBUTES_FILE, LIBRA_ATTRIBUTES_FILE] {
+                    let rel_source = if rel_dir.as_os_str().is_empty() {
+                        PathBuf::from(name)
+                    } else {
+                        rel_dir.join(name)
+                    };
+                    let source_path = dir.join(name);
+                    let max_bytes = self.max_file_bytes;
+                    let rules = self.cached_rules(&source_path, &dir, || {
+                        crate::utils::beneath::read_file_beneath_bounded(
+                            root,
+                            &rel_source,
+                            max_bytes,
+                        )
+                    });
+                    if !rules.is_empty() {
+                        rule_sets.push((source_path, dir.clone(), rules));
+                    }
+                }
+            }
+        }
+
+        for info_attributes in &self.info {
+            let max_bytes = self.max_file_bytes;
+            let rules = self.cached_rules(info_attributes, &self.workdir, || {
+                read_info_attribute_file_bounded(
+                    &self.workdir,
+                    self.worktree_root.as_ref(),
+                    info_attributes,
+                    max_bytes,
+                )
+            });
+            if !rules.is_empty() {
+                rule_sets.push((info_attributes.clone(), self.workdir.clone(), rules));
+            }
+        }
+
+        evaluate_rule_sets(&rule_sets, &self.workdir, &absolute)
+    }
+
+    pub fn eol_attr_for_path(&self, path: &Path) -> String {
+        let states = self.all_states_for_path(path);
+        format_eol_attr(&states)
+    }
 }
 
 /// Resolve attributes for a blob write without treating a failed source read
@@ -1159,6 +1366,9 @@ fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
     let Ok(metadata) = fs::metadata(path) else {
         return Arc::new(Vec::new());
     };
+    if !metadata.is_file() || metadata.len() > MAX_ATTRIBUTE_FILE_BYTES as u64 {
+        return Arc::new(Vec::new());
+    }
     let Ok(modified) = metadata.modified() else {
         return Arc::new(parse_attribute_file(path, base));
     };
@@ -1190,6 +1400,110 @@ fn cached_attribute_file(path: &Path, base: &Path) -> Arc<Vec<AttributeRule>> {
     rules
 }
 
+/// Read an external (e.g. `core.attributesFile` / XDG) regular attributes file
+/// without blocking on special files (FIFOs) or allocating beyond `max_bytes`.
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attributes path is not a regular file",
+            ));
+        }
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "attributes path is not a regular file",
+        ));
+    }
+    let declared_len = meta.len();
+    if declared_len > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "attributes file size {declared_len} exceeds maximum allowed {max_bytes} bytes"
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is a valid, verified regular-file descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK != 0 {
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    let cap = usize::try_from(declared_len)
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("attributes file size exceeds maximum allowed {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read `.git/info/attributes` or `.libra/info/attributes` using pinned
+/// beneath-root no-follow, non-blocking regular-file I/O bounded by `max_bytes`.
+fn read_info_attribute_file_bounded(
+    workdir: &Path,
+    worktree_root: Option<&fs::File>,
+    info_path: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    if let Ok(rel) = info_path.strip_prefix(workdir) {
+        let Some(root) = worktree_root else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worktree root descriptor unavailable",
+            ));
+        };
+        return crate::utils::beneath::read_file_beneath_bounded(root, rel, max_bytes);
+    }
+    let parent = info_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "info attributes path has no parent directory",
+        )
+    })?;
+    let name = info_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "info attributes path has no file name",
+        )
+    })?;
+    let parent_root = crate::utils::beneath::open_root(parent)?;
+    crate::utils::beneath::read_file_beneath_bounded(&parent_root, Path::new(name), max_bytes)
+}
+
 /// Does this attributes file contribute at least one rule the ENGINE would
 /// actually apply? Parser-backed on purpose (W0 §C.4.1.1 origin inventory):
 /// a hand-rolled "non-comment line" heuristic both over- and under-reports —
@@ -1200,15 +1514,19 @@ pub fn file_defines_any_rule(path: &Path, base: &Path) -> bool {
 }
 
 fn parse_attribute_file(path: &Path, base: &Path) -> Vec<AttributeRule> {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(bytes) = read_regular_file_bounded(path, MAX_ATTRIBUTE_FILE_BYTES) else {
         return Vec::new();
     };
+    let contents = String::from_utf8_lossy(&bytes);
     parse_attribute_contents(&contents, base)
 }
 
 fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
     let mut rules = Vec::new();
     for line in contents.lines() {
+        if rules.len() >= MAX_ATTRIBUTE_RULES_PER_FILE {
+            break;
+        }
         let Some(tokens) = split_attribute_line(line) else {
             continue;
         };
@@ -1230,7 +1548,10 @@ fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
             .filter(|name| !name.is_empty())
             .map(str::to_string);
         let matcher = if macro_def.is_some() {
-            compile_attribute_pattern("\u{0}never-match", base).expect("placeholder macro matcher")
+            match compile_attribute_pattern("\u{0}never-match", base) {
+                Some(matcher) => matcher,
+                None => continue,
+            }
         } else {
             match compile_attribute_pattern(pattern, base) {
                 Some(matcher) => matcher,
@@ -1480,6 +1801,216 @@ mod tests {
             cache.missing_sources.len(),
             BENEATH_ATTRIBUTE_CACHE_CAP,
             "attribute cache entries must remain bounded"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn format_eol_attr_matches_git_matrix() {
+        let case = |items: &[(&str, AttributeState)]| -> String {
+            let owned: Vec<(String, AttributeState)> = items
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect();
+            format_eol_attr(&owned)
+        };
+
+        assert_eq!(case(&[]), "");
+        assert_eq!(case(&[("diff", AttributeState::Set)]), "");
+        assert_eq!(case(&[("text", AttributeState::Set)]), "text");
+        assert_eq!(case(&[("text", AttributeState::Unset)]), "-text");
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Set),
+                ("eol", AttributeState::Value("lf".into())),
+            ]),
+            "text eol=lf"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Set),
+                ("eol", AttributeState::Value("crlf".into())),
+            ]),
+            "text eol=crlf"
+        );
+        assert_eq!(
+            case(&[("text", AttributeState::Value("auto".into()))]),
+            "text=auto"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Value("auto".into())),
+                ("eol", AttributeState::Value("lf".into())),
+            ]),
+            "text=auto eol=lf"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Value("auto".into())),
+                ("eol", AttributeState::Value("crlf".into())),
+            ]),
+            "text=auto eol=crlf"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Unset),
+                ("eol", AttributeState::Value("lf".into())),
+            ]),
+            "-text"
+        );
+        assert_eq!(
+            case(&[("eol", AttributeState::Value("lf".into()))]),
+            "text eol=lf"
+        );
+        assert_eq!(
+            case(&[("eol", AttributeState::Value("crlf".into()))]),
+            "text eol=crlf"
+        );
+        assert_eq!(case(&[("crlf", AttributeState::Set)]), "text");
+        assert_eq!(case(&[("crlf", AttributeState::Unset)]), "-text");
+        assert_eq!(
+            case(&[("crlf", AttributeState::Value("input".into()))]),
+            "text eol=lf"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Unset),
+                ("crlf", AttributeState::Set),
+            ]),
+            "-text"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Set),
+                ("crlf", AttributeState::Unset),
+            ]),
+            "text"
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Set),
+                ("eol", AttributeState::Value("weird".into())),
+            ]),
+            "text"
+        );
+        assert_eq!(
+            case(&[("text", AttributeState::Value("custom".into()))]),
+            ""
+        );
+        assert_eq!(
+            case(&[
+                ("text", AttributeState::Value("custom".into())),
+                ("eol", AttributeState::Value("lf".into())),
+            ]),
+            "text eol=lf"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_attribute_resolver_blocks_symlinks_outside_root() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir()?;
+        let outside = scratch.path().join("outside");
+        let workdir = scratch.path().join("worktree");
+        fs::create_dir_all(&outside)?;
+        fs::create_dir_all(workdir.join(".libra/info"))?;
+
+        let outside_attrs = outside.join("secret_attrs");
+        fs::write(&outside_attrs, "*.txt text eol=crlf\n")?;
+
+        // Symlinked root .gitattributes pointing outside must NOT be followed.
+        symlink(&outside_attrs, workdir.join(GIT_ATTRIBUTES_FILE))?;
+        // Symlinked subdirectory pointing outside containing .gitattributes must NOT be followed.
+        fs::write(outside.join(GIT_ATTRIBUTES_FILE), "*.rs text eol=lf\n")?;
+        symlink(&outside, workdir.join("escaped_dir"))?;
+        // Symlinked .libra/info/attributes pointing outside must NOT be followed.
+        symlink(&outside_attrs, workdir.join(".libra/info/attributes"))?;
+
+        let resolver = WorktreeAttributeResolver::new(&workdir);
+        assert_eq!(
+            resolver.eol_attr_for_path(Path::new("foo.txt")),
+            "",
+            "symlinked .gitattributes and info/attributes must not be followed"
+        );
+        assert_eq!(
+            resolver.eol_attr_for_path(Path::new("escaped_dir/bar.rs")),
+            "",
+            "symlinked ancestor directory .gitattributes must not be followed"
+        );
+
+        // Replacing root .gitattributes with a genuine regular file applies normally.
+        fs::remove_file(workdir.join(GIT_ATTRIBUTES_FILE))?;
+        fs::write(workdir.join(GIT_ATTRIBUTES_FILE), "*.txt text eol=lf\n")?;
+        let fresh_resolver = WorktreeAttributeResolver::new(&workdir);
+        assert_eq!(
+            fresh_resolver.eol_attr_for_path(Path::new("foo.txt")),
+            "text eol=lf"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_attribute_resolver_bounds_oversized_attribute_files() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let workdir = scratch.path().join("worktree");
+        fs::create_dir_all(workdir.join(".libra/info"))?;
+
+        // Oversized worktree .gitattributes exceeding the cap (64 bytes) is rejected.
+        let mut oversized = String::from("*.txt text eol=crlf\n");
+        oversized.push_str(&"# padding\n".repeat(16));
+        assert!(oversized.len() > 64);
+        fs::write(workdir.join(GIT_ATTRIBUTES_FILE), &oversized)?;
+        fs::write(workdir.join(".libra/info/attributes"), &oversized)?;
+
+        let bounded = WorktreeAttributeResolver::with_worktree_root_and_limit(
+            &workdir,
+            crate::utils::beneath::open_root(&workdir).ok(),
+            64,
+        );
+        assert_eq!(
+            bounded.eol_attr_for_path(Path::new("file.txt")),
+            "",
+            "oversized .gitattributes and info/attributes must be skipped without OOM"
+        );
+
+        // With a cap large enough for the file, rules apply normally.
+        let allowed = WorktreeAttributeResolver::with_worktree_root_and_limit(
+            &workdir,
+            crate::utils::beneath::open_root(&workdir).ok(),
+            oversized.len(),
+        );
+        assert_eq!(
+            allowed.eol_attr_for_path(Path::new("file.txt")),
+            "text eol=crlf"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_attribute_resolver_skips_fifo_without_blocking() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let workdir = scratch.path().join("worktree");
+        fs::create_dir_all(workdir.join(".libra/info"))?;
+
+        for fifo in [
+            workdir.join(GIT_ATTRIBUTES_FILE),
+            workdir.join(".libra/info/attributes"),
+        ] {
+            let c_path =
+                std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("valid fifo path");
+            // SAFETY: valid NUL-terminated path with mode 0600.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed for {}", fifo.display());
+        }
+
+        let resolver = WorktreeAttributeResolver::new(&workdir);
+        assert_eq!(
+            resolver.eol_attr_for_path(Path::new("any.txt")),
+            "",
+            "FIFO .gitattributes and info/attributes must fail closed without blocking"
         );
         Ok(())
     }

@@ -1066,51 +1066,82 @@ fn issue_554_object_spec_rejections() {
         );
     }
 
-    // AC6: `--json` object mode rejected.
-    assert_rejected(
-        &[
-            "--json",
-            "merge-file",
-            "--object-id",
-            "-p",
-            &valid_oid,
-            &valid_oid,
-            &valid_oid,
-        ],
-        "LBR-UNSUPPORTED-001",
-        "AC6 --json object mode",
-    );
+    // AC6: `--json` object mode rejects invalid/unsupported specs cleanly with structured
+    // error JSON on stderr and empty stdout (valid `--json` object merges landed in M554-14/20/22/23).
+    {
+        let out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":../escape.txt",
+                &valid_oid,
+                &valid_oid,
+            ],
+            root,
+        );
+        assert_eq!(out.status.code(), Some(128));
+        assert!(out.stdout.is_empty());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stderr)
+            .expect("AC6: --json rejection must emit valid JSON error on stderr");
+        assert_eq!(parsed["error_code"], "LBR-CLI-002");
+    }
 
-    // AC7: `--machine` object mode rejected.
-    assert_rejected(
-        &[
-            "--machine",
-            "merge-file",
-            "--object-id",
-            "-p",
-            &valid_oid,
-            &valid_oid,
-            &valid_oid,
-        ],
-        "LBR-UNSUPPORTED-001",
-        "AC7 --machine object mode",
-    );
+    // AC7: `--machine` object mode rejects invalid/unsupported specs cleanly with single-line
+    // NDJSON error on stderr and empty stdout (valid `--machine` object merges landed in M554-15/21/24/25).
+    {
+        let out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":0:orig.txt",
+                &valid_oid,
+                &valid_oid,
+            ],
+            root,
+        );
+        assert_eq!(out.status.code(), Some(128));
+        assert!(out.stdout.is_empty());
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr_text.lines().count(),
+            1,
+            "AC7: --machine rejection must emit a single NDJSON error line on stderr: {stderr_text:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stderr_text.trim())
+            .expect("AC7: --machine rejection must emit valid NDJSON error on stderr");
+        assert_eq!(parsed["error_code"], "LBR-UNSUPPORTED-001");
+    }
 
-    // AC8: compliant object spec combination without `-p` on a conflict still gives
-    // an explicit not-yet-implemented diagnostic (clean persistence landed in M554-09;
-    // conflict persistence is scheduled for M554-10/M554-11).
-    let ours_conflict_oid = hash_object_stdin(root, "ours-conflict\n");
-    let theirs_conflict_oid = hash_object_stdin(root, "theirs-conflict\n");
+    // AC8: deferred `--object-id` combinations (binary blob inputs and deferred diff
+    // algorithms such as `patience`) still fail explicitly with LBR-UNSUPPORTED-001
+    // before merging or writing (clean and conflict persistence landed in M554-09/10/11).
+    let bin_oid = hash_object_stdin(root, "abc\0def");
     assert_rejected(
         &[
             "merge-file",
             "--object-id",
-            &ours_conflict_oid,
+            &bin_oid,
             &valid_oid,
-            &theirs_conflict_oid,
+            &valid_oid,
         ],
         "LBR-UNSUPPORTED-001",
-        "AC8 compliant conflict object spec without -p not yet implemented",
+        "AC8 binary blob rejected with --object-id",
+    );
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "--diff-algorithm=patience",
+            &valid_oid,
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-UNSUPPORTED-001",
+        "AC8 deferred diff-algorithm rejected with --object-id",
     );
 }
 
@@ -1227,21 +1258,8 @@ fn issue_554_sha1_oid_clean() {
         );
     }
 
-    // M554-09 boundary: non-`-p` persistence on conflicts is still rejected without writes.
-    let no_p_conflict = run_libra_command(
-        &[
-            "merge-file",
-            "--object-id",
-            &conflict_ours_oid,
-            &base_oid,
-            &conflict_theirs_oid,
-        ],
-        root,
-    );
-    assert_eq!(no_p_conflict.status.code(), Some(128));
-    assert!(no_p_conflict.stdout.is_empty());
-
-    // M554-08: `-p` conflict writes conflict markers to stdout and exits 1 without mutations.
+    // M554-08: `-p` conflict writes conflict markers to stdout and exits 1 without mutations
+    // (non-`-p` conflict persistence landed in M554-10/M554-11 and is covered by its own tests).
     let conflict_out = run_libra_command(
         &[
             "merge-file",
@@ -3190,4 +3208,1687 @@ fn issue_554_object_write_clean() {
     let rb256 = run_libra_command(&["cat-file", "-p", &oid256], root_256);
     assert_cli_success(&rb256, "cat-file -p sha256 persisted clean blob");
     assert_eq!(rb256.stdout, b"line1-ours\nline2\nline3-theirs\n");
+}
+
+// ===========================================================================
+// Shared helpers for Issue #554 M554-14/20/15/21/10/22/24/11/23/25
+// ===========================================================================
+
+const TC3141_EXPECTED_CONFLICT: &str = "\
+line1
+<<<<<<< :new2.txt
+ours
+=======
+theirs
+>>>>>>> :new3.txt
+line3
+";
+const TC3141_SHA1_OID: &str = "4790a22495bb32a144642b2a338dbb7f1811778b";
+const TC3141_SHA256_OID: &str = "8798899334ec0cb579223a6ff3b1627f1a6d9e34a7c549c5fbfcf4216b13b7f5";
+
+const TC3142_EXPECTED_CONFLICT: &str = "\
+line1
+<<<<<<< label1
+ours
+=======
+theirs
+>>>>>>> label3
+line3
+";
+const TC3142_SHA1_OID: &str = "faa65a2c2d24c3cb9f2d279d91effd499602b2e2";
+const TC3142_SHA256_OID: &str = "0f2d8c8454d5696ad14f3efcd540be171518456b3c4a01e91aa10c873ff37738";
+
+const TC3142_EXPECTED_DIFF3_CONFLICT: &str = "\
+line1
+<<<<<<< label1
+ours
+||||||| label2
+orig
+=======
+theirs
+>>>>>>> label3
+line3
+";
+const TC3142_DIFF3_SHA1_OID: &str = "249728713122c8fed2a8cd912e5c941b555a28e4";
+
+const CLEAN_EXPECTED_TEXT: &str = "line1-ours\nline2\nline3-theirs\n";
+const CLEAN_SHA1_OID: &str = "30df378a1263d357885769529df4c3b503b3bb5d";
+
+/// Initialize a committed repository (SHA-1 or SHA-256) with staged clean inputs
+/// (`clean_orig.txt`, `clean_ours.txt`, `clean_theirs.txt`) and TC-3141/3142
+/// conflict inputs (`orig.txt`, `new2.txt`, `new3.txt`), then dirty worktree
+/// copies to prove `--object-id` reads index blobs rather than disk files.
+fn init_object_merge_fixture_repo(sha256: bool) -> TempDir {
+    let repo = tempfile::tempdir().expect("tempdir object merge fixture");
+    let root = repo.path();
+    let init_args: &[&str] = if sha256 {
+        &["init", "--object-format=sha256"]
+    } else {
+        &["init"]
+    };
+    assert_cli_success(&run_libra_command(init_args, root), "init fixture repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("clean_orig.txt"), b"line1\nline2\nline3\n").expect("write clean_orig");
+    fs::write(root.join("clean_ours.txt"), b"line1-ours\nline2\nline3\n")
+        .expect("write clean_ours");
+    fs::write(
+        root.join("clean_theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write clean_theirs");
+
+    fs::write(root.join("orig.txt"), b"line1\norig\nline3\n").expect("write orig.txt");
+    fs::write(root.join("new2.txt"), b"line1\nours\nline3\n").expect("write new2.txt");
+    fs::write(root.join("new3.txt"), b"line1\ntheirs\nline3\n").expect("write new3.txt");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "add",
+                "clean_orig.txt",
+                "clean_ours.txt",
+                "clean_theirs.txt",
+                "orig.txt",
+                "new2.txt",
+                "new3.txt",
+            ],
+            root,
+        ),
+        "stage fixture files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "fixture commit", "--no-verify"], root),
+        "commit fixture files",
+    );
+
+    // Dirty working-tree copies without re-staging.
+    fs::write(root.join("clean_ours.txt"), b"DIRTY-CLEAN-OURS\n").expect("dirty clean_ours");
+    fs::write(root.join("new2.txt"), b"DIRTY-CONFLICT-OURS\n").expect("dirty new2");
+    repo
+}
+
+/// Strictly parse `--machine` NDJSON stdout: must end with `\n`, contain
+/// exactly one JSON line (proving zero raw merged text or bare OID leakage),
+/// and carry a valid `merge-file` envelope object.
+fn parse_ndjson_single_line(output: &Output, label: &str) -> serde_json::Value {
+    let stdout = stdout_str(output);
+    assert!(
+        stdout.ends_with('\n'),
+        "{label}: NDJSON stdout must end with newline, got: {stdout:?}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "{label}: NDJSON stdout must be exactly 1 line (no raw text or bare OID mixed in), got: {stdout:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap_or_else(|err| {
+        panic!(
+            "{label}: NDJSON line must be valid JSON ({err}): {:?}",
+            lines[0]
+        )
+    });
+    assert!(
+        parsed.is_object(),
+        "{label}: NDJSON payload must be a JSON object: {parsed}"
+    );
+    assert_eq!(parsed["ok"], serde_json::json!(true), "{label}: ok");
+    assert_eq!(
+        parsed["command"],
+        serde_json::json!("merge-file"),
+        "{label}: command"
+    );
+    parsed
+}
+
+// ===========================================================================
+// Issue #554 M554-14: `--object-id -p` `--json` output (clean & conflict)
+// ===========================================================================
+
+#[test]
+fn issue_554_object_json() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let repo = init_object_merge_fixture_repo(sha256);
+        let root = repo.path();
+
+        // Snapshot all four surfaces before read-only `-p` JSON operations.
+        let objects_before = snapshot_dir_files(&root.join(".libra/objects"));
+        let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+        let worktree_before = snapshot_worktree_files(root);
+
+        // AC1..AC4: clean `-p` JSON output -> merged text, conflict=false, written=false, exit 0.
+        let clean = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":clean_ours.txt",
+                ":clean_orig.txt",
+                ":clean_theirs.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            clean.status.code(),
+            Some(0),
+            "{fmt_tag} AC4: clean -p --json must exit 0, stderr={}",
+            String::from_utf8_lossy(&clean.stderr)
+        );
+        assert!(
+            clean.stderr.is_empty(),
+            "{fmt_tag} AC4: clean -p --json stderr must be empty"
+        );
+        let clean_json = parse_json_stdout(&clean);
+        assert_eq!(clean_json["ok"], serde_json::json!(true));
+        assert_eq!(clean_json["command"], serde_json::json!("merge-file"));
+        assert_eq!(
+            clean_json["data"]["merged"].as_str(),
+            Some(CLEAN_EXPECTED_TEXT),
+            "{fmt_tag} AC1: clean -p JSON merged must equal expected text"
+        );
+        assert_eq!(
+            clean_json["data"]["conflict"].as_bool(),
+            Some(false),
+            "{fmt_tag} AC2: clean -p JSON conflict must be false"
+        );
+        assert_eq!(
+            clean_json["data"]["written"].as_bool(),
+            Some(false),
+            "{fmt_tag} AC3: clean -p JSON written must be false"
+        );
+        assert!(
+            clean_json["data"].get("oid").is_none(),
+            "{fmt_tag}: -p JSON must omit oid"
+        );
+
+        // AC5..AC8: conflict `-p` JSON output -> merged conflict text, conflict=true, written=false, exit 1.
+        let conflict = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            conflict.status.code(),
+            Some(1),
+            "{fmt_tag} AC8: conflict -p --json must exit 1, stderr={}",
+            String::from_utf8_lossy(&conflict.stderr)
+        );
+        assert!(
+            conflict.stderr.is_empty(),
+            "{fmt_tag} AC8: conflict -p --json stderr must be empty"
+        );
+        let conflict_json = parse_json_stdout(&conflict);
+        assert_eq!(conflict_json["ok"], serde_json::json!(true));
+        assert_eq!(conflict_json["command"], serde_json::json!("merge-file"));
+        assert_eq!(
+            conflict_json["data"]["merged"].as_str(),
+            Some(TC3141_EXPECTED_CONFLICT),
+            "{fmt_tag} AC5: conflict -p JSON merged must equal expected conflict text"
+        );
+        assert_eq!(
+            conflict_json["data"]["conflict"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC6: conflict -p JSON conflict must be true"
+        );
+        assert_eq!(
+            conflict_json["data"]["written"].as_bool(),
+            Some(false),
+            "{fmt_tag} AC7: conflict -p JSON written must be false"
+        );
+        assert!(
+            conflict_json["data"].get("oid").is_none(),
+            "{fmt_tag}: -p JSON must omit oid on conflict"
+        );
+
+        // Read-only invariant: all four snapshots remain untouched.
+        assert_eq!(
+            objects_before,
+            snapshot_dir_files(&root.join(".libra/objects")),
+            "{fmt_tag}: object store unchanged for -p --json"
+        );
+        assert_eq!(
+            index_before,
+            fs::read(root.join(".libra/index")).expect("read index after"),
+            "{fmt_tag}: index unchanged for -p --json"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root).stdout,
+            "{fmt_tag}: refs unchanged for -p --json"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+            "{fmt_tag}: HEAD unchanged for -p --json"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root),
+            "{fmt_tag}: worktree unchanged for -p --json"
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-20: clean non-`-p` `--object-id` `--json` output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_json_write() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_len = if sha256 { 64 } else { 40 };
+        let repo = init_object_merge_fixture_repo(sha256);
+        let root = repo.path();
+
+        let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+        let worktree_before = snapshot_worktree_files(root);
+
+        // AC1..AC6: clean non-`-p` --json persists blob, returns oid/conflict=false/written=true,
+        // omits merged, reads back expected bytes, exits 0, zero bare OID mixed into stdout.
+        let out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                ":clean_ours.txt",
+                ":clean_orig.txt",
+                ":clean_theirs.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{fmt_tag} AC6: clean non-p --json must exit 0, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{fmt_tag}: clean non-p --json stderr must be empty"
+        );
+        let json = parse_json_stdout(&out);
+        assert_eq!(json["ok"], serde_json::json!(true));
+        assert_eq!(json["command"], serde_json::json!("merge-file"));
+        let oid = json["data"]["oid"]
+            .as_str()
+            .expect("AC1: clean non-p --json must include data.oid");
+        assert_eq!(oid.len(), expected_len, "{fmt_tag} AC1: expected hash len");
+        if !sha256 {
+            assert_eq!(
+                oid, CLEAN_SHA1_OID,
+                "AC1: SHA-1 clean persisted oid must match Git"
+            );
+        }
+        assert_eq!(
+            json["data"]["conflict"].as_bool(),
+            Some(false),
+            "{fmt_tag} AC2: conflict must be false"
+        );
+        assert_eq!(
+            json["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: written must be true"
+        );
+        assert!(
+            json["data"].get("merged").is_none(),
+            "{fmt_tag} AC4: clean non-p --json must omit merged"
+        );
+
+        // AC5: reading back the returned OID produces the exact clean merged bytes.
+        let readback = run_libra_command(&["cat-file", "-p", oid], root);
+        assert_cli_success(&readback, "cat-file -p persisted clean json blob");
+        assert_eq!(
+            readback.stdout,
+            CLEAN_EXPECTED_TEXT.as_bytes(),
+            "{fmt_tag} AC5: readback blob must match expected clean text"
+        );
+
+        // Index, refs, HEAD, and worktree must remain untouched.
+        assert_eq!(
+            index_before,
+            fs::read(root.join(".libra/index")).expect("read index after"),
+            "{fmt_tag}: index unchanged"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root).stdout,
+            "{fmt_tag}: refs unchanged"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+            "{fmt_tag}: HEAD unchanged"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root),
+            "{fmt_tag}: worktree unchanged"
+        );
+    }
+
+    // Linked worktree parity for clean non-`-p` --json persistence.
+    let base_dir = tempfile::tempdir().expect("tempdir linked json write");
+    let main_root = base_dir.path().join("main");
+    let linked_root = base_dir.path().join("wt_json");
+    fs::create_dir_all(&main_root).expect("create main_root");
+    assert_cli_success(&run_libra_command(&["init"], &main_root), "init main");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], &main_root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], &main_root),
+        "config user.email",
+    );
+    fs::write(main_root.join("clean_orig.txt"), b"line1\nline2\nline3\n").expect("write orig");
+    fs::write(
+        main_root.join("clean_ours.txt"),
+        b"line1-ours\nline2\nline3\n",
+    )
+    .expect("write ours");
+    fs::write(
+        main_root.join("clean_theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write theirs");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "add",
+                "clean_orig.txt",
+                "clean_ours.txt",
+                "clean_theirs.txt",
+            ],
+            &main_root,
+        ),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &main_root),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt_json",
+                "--path",
+                linked_root.to_str().expect("utf8 path"),
+            ],
+            &main_root,
+        ),
+        "worktree add",
+    );
+    let wt_index_before = fs::read(linked_root.join(".libra/index")).expect("wt index before");
+    let wt_out = run_libra_command(
+        &[
+            "--json",
+            "merge-file",
+            "--object-id",
+            ":clean_ours.txt",
+            ":clean_orig.txt",
+            ":clean_theirs.txt",
+        ],
+        &linked_root,
+    );
+    assert_eq!(wt_out.status.code(), Some(0));
+    let wt_json = parse_json_stdout(&wt_out);
+    assert_eq!(wt_json["data"]["oid"].as_str(), Some(CLEAN_SHA1_OID));
+    assert_eq!(wt_json["data"]["conflict"].as_bool(), Some(false));
+    assert_eq!(wt_json["data"]["written"].as_bool(), Some(true));
+    assert!(wt_json["data"].get("merged").is_none());
+    let wt_rb = run_libra_command(&["cat-file", "-p", CLEAN_SHA1_OID], &linked_root);
+    assert_cli_success(&wt_rb, "cat-file in linked worktree");
+    assert_eq!(wt_rb.stdout, CLEAN_EXPECTED_TEXT.as_bytes());
+    assert_eq!(
+        wt_index_before,
+        fs::read(linked_root.join(".libra/index")).expect("wt index after")
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-15: `--object-id -p` `--machine` NDJSON output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_machine() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let repo = init_object_merge_fixture_repo(sha256);
+        let root = repo.path();
+
+        let objects_before = snapshot_dir_files(&root.join(".libra/objects"));
+        let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+        let worktree_before = snapshot_worktree_files(root);
+
+        // AC1, AC3, AC4, AC5: clean `-p` machine matches JSON data, single-line NDJSON,
+        // no raw text leakage, exit 0.
+        let clean_json_out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":clean_ours.txt",
+                ":clean_orig.txt",
+                ":clean_theirs.txt",
+            ],
+            root,
+        );
+        assert_eq!(clean_json_out.status.code(), Some(0));
+        let clean_json = parse_json_stdout(&clean_json_out);
+
+        let clean_machine_out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":clean_ours.txt",
+                ":clean_orig.txt",
+                ":clean_theirs.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            clean_machine_out.status.code(),
+            Some(0),
+            "{fmt_tag} AC5: clean -p --machine must exit 0, stderr={}",
+            String::from_utf8_lossy(&clean_machine_out.stderr)
+        );
+        assert!(
+            clean_machine_out.stderr.is_empty(),
+            "{fmt_tag}: clean -p --machine stderr must be empty"
+        );
+        let clean_machine = parse_ndjson_single_line(&clean_machine_out, "M554-15 clean -p");
+        assert_eq!(
+            clean_machine["data"], clean_json["data"],
+            "{fmt_tag} AC1: clean -p machine data must match JSON"
+        );
+        assert_eq!(
+            clean_machine["data"]["merged"].as_str(),
+            Some(CLEAN_EXPECTED_TEXT)
+        );
+        assert_eq!(clean_machine["data"]["conflict"].as_bool(), Some(false));
+        assert_eq!(clean_machine["data"]["written"].as_bool(), Some(false));
+        assert!(clean_machine["data"].get("oid").is_none());
+
+        // AC2, AC3, AC4, AC6: conflict `-p` machine matches JSON data, single-line NDJSON,
+        // no raw markers leaked, exit 1.
+        let conflict_json_out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root,
+        );
+        assert_eq!(conflict_json_out.status.code(), Some(1));
+        let conflict_json = parse_json_stdout(&conflict_json_out);
+
+        let conflict_machine_out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            conflict_machine_out.status.code(),
+            Some(1),
+            "{fmt_tag} AC6: conflict -p --machine must exit 1, stderr={}",
+            String::from_utf8_lossy(&conflict_machine_out.stderr)
+        );
+        assert!(
+            conflict_machine_out.stderr.is_empty(),
+            "{fmt_tag}: conflict -p --machine stderr must be empty"
+        );
+        let conflict_machine =
+            parse_ndjson_single_line(&conflict_machine_out, "M554-15 conflict -p");
+        assert_eq!(
+            conflict_machine["data"], conflict_json["data"],
+            "{fmt_tag} AC2: conflict -p machine data must match JSON"
+        );
+        assert_eq!(
+            conflict_machine["data"]["merged"].as_str(),
+            Some(TC3141_EXPECTED_CONFLICT)
+        );
+        assert_eq!(conflict_machine["data"]["conflict"].as_bool(), Some(true));
+        assert_eq!(conflict_machine["data"]["written"].as_bool(), Some(false));
+        assert!(conflict_machine["data"].get("oid").is_none());
+
+        // Read-only invariant: all four snapshots remain untouched.
+        assert_eq!(
+            objects_before,
+            snapshot_dir_files(&root.join(".libra/objects")),
+            "{fmt_tag}: object store unchanged for -p --machine"
+        );
+        assert_eq!(
+            index_before,
+            fs::read(root.join(".libra/index")).expect("read index after"),
+            "{fmt_tag}: index unchanged for -p --machine"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root).stdout,
+            "{fmt_tag}: refs unchanged for -p --machine"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+            "{fmt_tag}: HEAD unchanged for -p --machine"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root),
+            "{fmt_tag}: worktree unchanged for -p --machine"
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-21: clean non-`-p` `--object-id` `--machine` NDJSON output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_machine_write() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_len = if sha256 { 64 } else { 40 };
+        let repo = init_object_merge_fixture_repo(sha256);
+        let root = repo.path();
+
+        let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+        let worktree_before = snapshot_worktree_files(root);
+
+        // AC1..AC8: clean non-`-p` --machine returns oid, conflict=false, written=true,
+        // omits merged, single-line NDJSON with no bare OID mixed in, reads back expected
+        // blob, exits 0.
+        let out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                ":clean_ours.txt",
+                ":clean_orig.txt",
+                ":clean_theirs.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{fmt_tag} AC8: clean non-p --machine must exit 0, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{fmt_tag}: clean non-p --machine stderr must be empty"
+        );
+        let ndjson = parse_ndjson_single_line(&out, "M554-21 clean non-p");
+        let oid = ndjson["data"]["oid"]
+            .as_str()
+            .expect("AC1: clean non-p --machine must include data.oid");
+        assert_eq!(oid.len(), expected_len, "{fmt_tag} AC1: expected hash len");
+        if !sha256 {
+            assert_eq!(
+                oid, CLEAN_SHA1_OID,
+                "AC1: SHA-1 clean persisted oid must match Git"
+            );
+        }
+        assert_eq!(
+            ndjson["data"]["conflict"].as_bool(),
+            Some(false),
+            "{fmt_tag} AC2: conflict must be false"
+        );
+        assert_eq!(
+            ndjson["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: written must be true"
+        );
+        assert!(
+            ndjson["data"].get("merged").is_none(),
+            "{fmt_tag} AC4: clean non-p --machine must omit merged"
+        );
+
+        // AC7: reading back the machine-returned OID yields exact expected blob bytes.
+        let readback = run_libra_command(&["cat-file", "-p", oid], root);
+        assert_cli_success(&readback, "cat-file -p persisted clean machine blob");
+        assert_eq!(
+            readback.stdout,
+            CLEAN_EXPECTED_TEXT.as_bytes(),
+            "{fmt_tag} AC7: readback blob must match expected clean text"
+        );
+
+        assert_eq!(
+            index_before,
+            fs::read(root.join(".libra/index")).expect("read index after"),
+            "{fmt_tag}: index unchanged"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root).stdout,
+            "{fmt_tag}: refs unchanged"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+            "{fmt_tag}: HEAD unchanged"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root),
+            "{fmt_tag}: worktree unchanged"
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-10: default-label conflict non-`-p` persistence (TC-3141)
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_conflict() {
+    // SHA-1 + isolated repo B + SHA-256 parity.
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3141_SHA256_OID
+        } else {
+            TC3141_SHA1_OID
+        };
+        let repo_a = init_object_merge_fixture_repo(sha256);
+        let root_a = repo_a.path();
+
+        let repo_b = tempfile::tempdir().expect("tempdir isolated repo_b");
+        let root_b = repo_b.path();
+        let init_b: &[&str] = if sha256 {
+            &["init", "--object-format=sha256"]
+        } else {
+            &["init"]
+        };
+        assert_cli_success(&run_libra_command(init_b, root_b), "init repo_b");
+        let repo_b_objects_before = snapshot_dir_files(&root_b.join(".libra/objects"));
+
+        let index_before = fs::read(root_a.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root_a).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root_a).stdout;
+        let worktree_before = snapshot_worktree_files(root_a);
+
+        // AC1, AC2, AC3: TC-3141 default-label conflict persists blob, prints `<oid>\n`, exits 1.
+        let out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root_a,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{fmt_tag} AC3: TC-3141 conflict persistence must exit 1, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{fmt_tag} AC3: TC-3141 conflict persistence stderr must stay silent, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_text = stdout_str(&out);
+        assert_eq!(
+            stdout_text,
+            format!("{expected_oid}\n"),
+            "{fmt_tag} AC1: TC-3141 persisted OID must match real Git"
+        );
+        let result_oid = stdout_text.trim_end_matches('\n');
+
+        // AC2: reading back the persisted blob via `cat-file blob` matches real Git byte-for-byte.
+        let readback = run_libra_command(&["cat-file", "blob", result_oid], root_a);
+        assert_cli_success(&readback, "cat-file blob TC-3141 conflict result");
+        assert_eq!(
+            readback.stdout,
+            TC3141_EXPECTED_CONFLICT.as_bytes(),
+            "{fmt_tag} AC2: TC-3141 readback blob must match Git byte-for-byte"
+        );
+
+        // Isolated repo_b remains untouched.
+        assert_eq!(
+            repo_b_objects_before,
+            snapshot_dir_files(&root_b.join(".libra/objects")),
+            "{fmt_tag}: isolated repo_b object store must be untouched"
+        );
+        assert_ne!(
+            run_libra_command(&["cat-file", "-e", result_oid], root_b)
+                .status
+                .code(),
+            Some(0),
+            "{fmt_tag}: persisted conflict blob must not leak into repo_b"
+        );
+
+        // AC4, AC5, AC6: index, refs, HEAD, and worktree snapshots remain unchanged.
+        assert_eq!(
+            index_before,
+            fs::read(root_a.join(".libra/index")).expect("read index after"),
+            "{fmt_tag} AC4: index unchanged"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root_a).stdout,
+            "{fmt_tag} AC5: refs unchanged"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root_a).stdout,
+            "{fmt_tag} AC5: HEAD unchanged"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root_a),
+            "{fmt_tag} AC6: worktree unchanged"
+        );
+    }
+
+    // Linked worktree parity (SHA-1): conflict persistence writes to shared objects
+    // without touching linked worktree index, refs, or working tree files.
+    let base_dir = tempfile::tempdir().expect("tempdir linked conflict write");
+    let main_root = base_dir.path().join("main");
+    let linked_root = base_dir.path().join("wt_conflict");
+    fs::create_dir_all(&main_root).expect("create main_root");
+    assert_cli_success(&run_libra_command(&["init"], &main_root), "init main");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], &main_root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], &main_root),
+        "config user.email",
+    );
+    fs::write(main_root.join("orig.txt"), b"line1\norig\nline3\n").expect("write orig");
+    fs::write(main_root.join("new2.txt"), b"line1\nours\nline3\n").expect("write new2");
+    fs::write(main_root.join("new3.txt"), b"line1\ntheirs\nline3\n").expect("write new3");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "new2.txt", "new3.txt"], &main_root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &main_root),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt_conflict",
+                "--path",
+                linked_root.to_str().expect("utf8 path"),
+            ],
+            &main_root,
+        ),
+        "worktree add",
+    );
+    let wt_index_before = fs::read(linked_root.join(".libra/index")).expect("wt index before");
+    let wt_worktree_before = snapshot_worktree_files(&linked_root);
+    let wt_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            ":new2.txt",
+            ":orig.txt",
+            ":new3.txt",
+        ],
+        &linked_root,
+    );
+    assert_eq!(wt_out.status.code(), Some(1));
+    assert!(wt_out.stderr.is_empty());
+    assert_eq!(stdout_str(&wt_out), format!("{TC3141_SHA1_OID}\n"));
+    let wt_rb = run_libra_command(&["cat-file", "blob", TC3141_SHA1_OID], &linked_root);
+    assert_cli_success(&wt_rb, "cat-file blob in linked worktree");
+    assert_eq!(wt_rb.stdout, TC3141_EXPECTED_CONFLICT.as_bytes());
+    assert_eq!(
+        wt_index_before,
+        fs::read(linked_root.join(".libra/index")).expect("wt index after")
+    );
+    assert_eq!(wt_worktree_before, snapshot_worktree_files(&linked_root));
+
+    // Forward-only recovery contract: if stdout fails AFTER `storage.put` persists the
+    // conflict blob, the persisted blob MUST remain in the object store (never auto-deleted).
+    {
+        let fault_repo = init_object_merge_fixture_repo(false);
+        let fault_root = fault_repo.path();
+        assert_ne!(
+            run_libra_command(&["cat-file", "-e", TC3141_SHA1_OID], fault_root)
+                .status
+                .code(),
+            Some(0),
+            "conflict blob must not pre-exist before fault test"
+        );
+        let (pipe_reader, pipe_writer) = std::io::pipe().expect("create stdout fault pipe");
+        drop(pipe_reader);
+        let mut cmd = super::base_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            fault_root,
+        );
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::from(pipe_writer));
+        cmd.stderr(std::process::Stdio::piped());
+        let fault_out = cmd
+            .spawn()
+            .expect("spawn with broken stdout pipe")
+            .wait_with_output()
+            .expect("wait with broken stdout pipe");
+        assert_eq!(
+            fault_out.status.code(),
+            Some(128),
+            "stdout write failure after blob put must exit 128, stderr={}",
+            String::from_utf8_lossy(&fault_out.stderr)
+        );
+        let readback_after_fault =
+            run_libra_command(&["cat-file", "blob", TC3141_SHA1_OID], fault_root);
+        assert_cli_success(
+            &readback_after_fault,
+            "persisted conflict blob must survive stdout write failure without auto-deletion",
+        );
+        assert_eq!(
+            readback_after_fault.stdout,
+            TC3141_EXPECTED_CONFLICT.as_bytes()
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-22: default-label conflict non-`-p` `--json` output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_conflict_structured() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3141_SHA256_OID
+        } else {
+            TC3141_SHA1_OID
+        };
+
+        // Human run on repo_human to get reference OID.
+        let repo_human = init_object_merge_fixture_repo(sha256);
+        let human_out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            repo_human.path(),
+        );
+        assert_eq!(human_out.status.code(), Some(1));
+        let human_oid = stdout_str(&human_out).trim().to_string();
+        assert_eq!(human_oid, expected_oid);
+
+        // Fresh repo for `--json` so `--json` itself performs the blob persistence.
+        let repo_json = init_object_merge_fixture_repo(sha256);
+        let root_json = repo_json.path();
+        let index_before = fs::read(root_json.join(".libra/index")).expect("index before");
+        let refs_before = run_libra_command(&["show-ref"], root_json).stdout;
+        let worktree_before = snapshot_worktree_files(root_json);
+
+        // AC1..AC5: --json returns oid matching human oid, conflict=true, written=true, exit 1.
+        let json_out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root_json,
+        );
+        assert_eq!(
+            json_out.status.code(),
+            Some(1),
+            "{fmt_tag} AC5: default-label conflict --json must exit 1, stderr={}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        assert!(
+            json_out.stderr.is_empty(),
+            "{fmt_tag}: conflict --json stderr must stay empty"
+        );
+        let parsed = parse_json_stdout(&json_out);
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["command"], serde_json::json!("merge-file"));
+        let oid = parsed["data"]["oid"]
+            .as_str()
+            .expect("AC1: --json must return data.oid");
+        assert_eq!(
+            oid, human_oid,
+            "{fmt_tag} AC2: --json oid must match human oid"
+        );
+        assert_eq!(
+            parsed["data"]["conflict"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: conflict must be true"
+        );
+        assert_eq!(
+            parsed["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC4: written must be true"
+        );
+        assert!(
+            parsed["data"].get("merged").is_none(),
+            "{fmt_tag}: non-p conflict --json must omit merged"
+        );
+
+        let rb = run_libra_command(&["cat-file", "blob", oid], root_json);
+        assert_cli_success(&rb, "cat-file blob from --json conflict oid");
+        assert_eq!(rb.stdout, TC3141_EXPECTED_CONFLICT.as_bytes());
+        assert_eq!(
+            index_before,
+            fs::read(root_json.join(".libra/index")).expect("index after")
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root_json).stdout
+        );
+        assert_eq!(worktree_before, snapshot_worktree_files(root_json));
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-24: default-label conflict non-`-p` `--machine` output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_conflict_machine() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3141_SHA256_OID
+        } else {
+            TC3141_SHA1_OID
+        };
+
+        let repo_human = init_object_merge_fixture_repo(sha256);
+        let human_out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            repo_human.path(),
+        );
+        assert_eq!(human_out.status.code(), Some(1));
+        let human_oid = stdout_str(&human_out).trim().to_string();
+        assert_eq!(human_oid, expected_oid);
+
+        let repo_machine = init_object_merge_fixture_repo(sha256);
+        let root_machine = repo_machine.path();
+        let index_before = fs::read(root_machine.join(".libra/index")).expect("index before");
+
+        // AC1..AC7: --machine returns oid matching human oid, conflict=true, written=true,
+        // single-line parseable NDJSON with no bare oid mixed in, exit 1.
+        let machine_out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root_machine,
+        );
+        assert_eq!(
+            machine_out.status.code(),
+            Some(1),
+            "{fmt_tag} AC7: default-label conflict --machine must exit 1, stderr={}",
+            String::from_utf8_lossy(&machine_out.stderr)
+        );
+        assert!(
+            machine_out.stderr.is_empty(),
+            "{fmt_tag}: conflict --machine stderr must stay empty"
+        );
+        let ndjson = parse_ndjson_single_line(&machine_out, "M554-24 default conflict");
+        let oid = ndjson["data"]["oid"]
+            .as_str()
+            .expect("AC1: --machine must return data.oid");
+        assert_eq!(
+            oid, human_oid,
+            "{fmt_tag} AC2: --machine oid must match human oid"
+        );
+        assert_eq!(
+            ndjson["data"]["conflict"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: conflict must be true"
+        );
+        assert_eq!(
+            ndjson["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC4: written must be true"
+        );
+        assert!(
+            ndjson["data"].get("merged").is_none(),
+            "{fmt_tag}: non-p conflict --machine must omit merged"
+        );
+
+        let rb = run_libra_command(&["cat-file", "blob", oid], root_machine);
+        assert_cli_success(&rb, "cat-file blob from --machine conflict oid");
+        assert_eq!(rb.stdout, TC3141_EXPECTED_CONFLICT.as_bytes());
+        assert_eq!(
+            index_before,
+            fs::read(root_machine.join(".libra/index")).expect("index after")
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-11: custom `-L` label conflict non-`-p` persistence (TC-3142)
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_labels() {
+    // SHA-1 + SHA-256 parity.
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3142_SHA256_OID
+        } else {
+            TC3142_SHA1_OID
+        };
+        let repo = init_object_merge_fixture_repo(sha256);
+        let root = repo.path();
+
+        let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+        let refs_before = run_libra_command(&["show-ref"], root).stdout;
+        let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+        let worktree_before = snapshot_worktree_files(root);
+
+        // AC1, AC2, AC3: TC-3142 custom `-L` labels persist conflict blob, print `<oid>\n`, exit 1.
+        let out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{fmt_tag} AC3: TC-3142 conflict persistence must exit 1, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{fmt_tag} AC3: TC-3142 stderr must stay silent"
+        );
+        let stdout_text = stdout_str(&out);
+        assert_eq!(
+            stdout_text,
+            format!("{expected_oid}\n"),
+            "{fmt_tag} AC1: TC-3142 persisted OID must match real Git"
+        );
+        let result_oid = stdout_text.trim_end_matches('\n');
+
+        let readback = run_libra_command(&["cat-file", "blob", result_oid], root);
+        assert_cli_success(&readback, "cat-file blob TC-3142 conflict result");
+        assert_eq!(
+            readback.stdout,
+            TC3142_EXPECTED_CONFLICT.as_bytes(),
+            "{fmt_tag} AC2: TC-3142 readback blob must match real Git byte-for-byte"
+        );
+
+        // Also verify `--diff3` with all three `-L` labels persists the base label (`label2`).
+        if !sha256 {
+            let diff3_out = run_libra_command(
+                &[
+                    "merge-file",
+                    "--object-id",
+                    "--diff3",
+                    "-L",
+                    "label1",
+                    "-L",
+                    "label2",
+                    "-L",
+                    "label3",
+                    ":new2.txt",
+                    ":orig.txt",
+                    ":new3.txt",
+                ],
+                root,
+            );
+            assert_eq!(diff3_out.status.code(), Some(1));
+            assert!(diff3_out.stderr.is_empty());
+            assert_eq!(stdout_str(&diff3_out), format!("{TC3142_DIFF3_SHA1_OID}\n"));
+            let diff3_rb = run_libra_command(&["cat-file", "blob", TC3142_DIFF3_SHA1_OID], root);
+            assert_cli_success(&diff3_rb, "cat-file blob TC-3142 diff3 result");
+            assert_eq!(diff3_rb.stdout, TC3142_EXPECTED_DIFF3_CONFLICT.as_bytes());
+        }
+
+        // AC4, AC5, AC6: index, refs, HEAD, and worktree snapshots remain unchanged.
+        assert_eq!(
+            index_before,
+            fs::read(root.join(".libra/index")).expect("read index after"),
+            "{fmt_tag} AC4: index unchanged"
+        );
+        assert_eq!(
+            refs_before,
+            run_libra_command(&["show-ref"], root).stdout,
+            "{fmt_tag} AC5: refs unchanged"
+        );
+        assert_eq!(
+            head_before,
+            run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+            "{fmt_tag} AC5: HEAD unchanged"
+        );
+        assert_eq!(
+            worktree_before,
+            snapshot_worktree_files(root),
+            "{fmt_tag} AC6: worktree unchanged"
+        );
+    }
+
+    // Linked worktree parity (SHA-256): custom `-L` conflict persists into shared SHA-256
+    // object store without modifying linked index, refs, or working tree.
+    let base_dir = tempfile::tempdir().expect("tempdir sha256 linked label write");
+    let main_root = base_dir.path().join("main");
+    let linked_root = base_dir.path().join("wt256_labels");
+    fs::create_dir_all(&main_root).expect("create main_root");
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256"], &main_root),
+        "init sha256 main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], &main_root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], &main_root),
+        "config user.email",
+    );
+    fs::write(main_root.join("orig.txt"), b"line1\norig\nline3\n").expect("write orig");
+    fs::write(main_root.join("new2.txt"), b"line1\nours\nline3\n").expect("write new2");
+    fs::write(main_root.join("new3.txt"), b"line1\ntheirs\nline3\n").expect("write new3");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "new2.txt", "new3.txt"], &main_root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init sha256", "--no-verify"], &main_root),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt256_labels",
+                "--path",
+                linked_root.to_str().expect("utf8 path"),
+            ],
+            &main_root,
+        ),
+        "worktree add sha256",
+    );
+    let wt_index_before = fs::read(linked_root.join(".libra/index")).expect("wt index before");
+    let wt_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-L",
+            "label1",
+            "-L",
+            "label2",
+            "-L",
+            "label3",
+            ":new2.txt",
+            ":orig.txt",
+            ":new3.txt",
+        ],
+        &linked_root,
+    );
+    assert_eq!(wt_out.status.code(), Some(1));
+    assert!(wt_out.stderr.is_empty());
+    assert_eq!(stdout_str(&wt_out), format!("{TC3142_SHA256_OID}\n"));
+    let wt_rb = run_libra_command(&["cat-file", "blob", TC3142_SHA256_OID], &linked_root);
+    assert_cli_success(&wt_rb, "cat-file blob sha256 linked worktree");
+    assert_eq!(wt_rb.stdout, TC3142_EXPECTED_CONFLICT.as_bytes());
+    assert_eq!(
+        wt_index_before,
+        fs::read(linked_root.join(".libra/index")).expect("wt index after")
+    );
+
+    // Forward-only recovery contract on stdout write fault: persisted blob stays intact.
+    {
+        let fault_repo = init_object_merge_fixture_repo(false);
+        let fault_root = fault_repo.path();
+        assert_ne!(
+            run_libra_command(&["cat-file", "-e", TC3142_SHA1_OID], fault_root)
+                .status
+                .code(),
+            Some(0),
+            "custom-label blob must not pre-exist before fault test"
+        );
+        let (pipe_reader, pipe_writer) = std::io::pipe().expect("create stdout fault pipe");
+        drop(pipe_reader);
+        let mut cmd = super::base_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            fault_root,
+        );
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::from(pipe_writer));
+        cmd.stderr(std::process::Stdio::piped());
+        let fault_out = cmd
+            .spawn()
+            .expect("spawn with broken stdout pipe")
+            .wait_with_output()
+            .expect("wait with broken stdout pipe");
+        assert_eq!(
+            fault_out.status.code(),
+            Some(128),
+            "stdout write failure after custom-label blob put must exit 128, stderr={}",
+            String::from_utf8_lossy(&fault_out.stderr)
+        );
+        let readback_after_fault =
+            run_libra_command(&["cat-file", "blob", TC3142_SHA1_OID], fault_root);
+        assert_cli_success(
+            &readback_after_fault,
+            "persisted custom-label blob must survive stdout write failure without auto-deletion",
+        );
+        assert_eq!(
+            readback_after_fault.stdout,
+            TC3142_EXPECTED_CONFLICT.as_bytes()
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-23: custom `-L` label conflict non-`-p` `--json` output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_labels_structured() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3142_SHA256_OID
+        } else {
+            TC3142_SHA1_OID
+        };
+
+        let repo_human = init_object_merge_fixture_repo(sha256);
+        let human_out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            repo_human.path(),
+        );
+        assert_eq!(human_out.status.code(), Some(1));
+        let human_oid = stdout_str(&human_out).trim().to_string();
+        assert_eq!(human_oid, expected_oid);
+
+        let repo_json = init_object_merge_fixture_repo(sha256);
+        let root_json = repo_json.path();
+        let index_before = fs::read(root_json.join(".libra/index")).expect("index before");
+
+        // AC1..AC5: --json returns oid matching human oid, conflict=true, written=true, exit 1.
+        let json_out = run_libra_command(
+            &[
+                "--json",
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root_json,
+        );
+        assert_eq!(
+            json_out.status.code(),
+            Some(1),
+            "{fmt_tag} AC5: custom-label conflict --json must exit 1, stderr={}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        assert!(
+            json_out.stderr.is_empty(),
+            "{fmt_tag}: custom-label conflict --json stderr must stay empty"
+        );
+        let parsed = parse_json_stdout(&json_out);
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["command"], serde_json::json!("merge-file"));
+        let oid = parsed["data"]["oid"]
+            .as_str()
+            .expect("AC1: --json must return data.oid");
+        assert_eq!(
+            oid, human_oid,
+            "{fmt_tag} AC2: --json oid must match human oid"
+        );
+        assert_eq!(
+            parsed["data"]["conflict"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: conflict must be true"
+        );
+        assert_eq!(
+            parsed["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC4: written must be true"
+        );
+        assert!(
+            parsed["data"].get("merged").is_none(),
+            "{fmt_tag}: non-p custom-label conflict --json must omit merged"
+        );
+
+        let rb = run_libra_command(&["cat-file", "blob", oid], root_json);
+        assert_cli_success(&rb, "cat-file blob from --json custom-label conflict oid");
+        assert_eq!(rb.stdout, TC3142_EXPECTED_CONFLICT.as_bytes());
+        assert_eq!(
+            index_before,
+            fs::read(root_json.join(".libra/index")).expect("index after")
+        );
+    }
+}
+
+// ===========================================================================
+// Issue #554 M554-25: custom `-L` label conflict non-`-p` `--machine` output
+// ===========================================================================
+
+#[test]
+fn issue_554_object_write_labels_machine() {
+    for sha256 in [false, true] {
+        let fmt_tag = if sha256 { "sha256" } else { "sha1" };
+        let expected_oid = if sha256 {
+            TC3142_SHA256_OID
+        } else {
+            TC3142_SHA1_OID
+        };
+
+        let repo_human = init_object_merge_fixture_repo(sha256);
+        let human_out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            repo_human.path(),
+        );
+        assert_eq!(human_out.status.code(), Some(1));
+        let human_oid = stdout_str(&human_out).trim().to_string();
+        assert_eq!(human_oid, expected_oid);
+
+        let repo_machine = init_object_merge_fixture_repo(sha256);
+        let root_machine = repo_machine.path();
+        let index_before = fs::read(root_machine.join(".libra/index")).expect("index before");
+
+        // AC1..AC7: --machine returns oid matching human oid, conflict=true, written=true,
+        // single-line parseable NDJSON with no bare oid mixed in, exit 1.
+        let machine_out = run_libra_command(
+            &[
+                "--machine",
+                "merge-file",
+                "--object-id",
+                "-L",
+                "label1",
+                "-L",
+                "label2",
+                "-L",
+                "label3",
+                ":new2.txt",
+                ":orig.txt",
+                ":new3.txt",
+            ],
+            root_machine,
+        );
+        assert_eq!(
+            machine_out.status.code(),
+            Some(1),
+            "{fmt_tag} AC7: custom-label conflict --machine must exit 1, stderr={}",
+            String::from_utf8_lossy(&machine_out.stderr)
+        );
+        assert!(
+            machine_out.stderr.is_empty(),
+            "{fmt_tag}: custom-label conflict --machine stderr must stay empty"
+        );
+        let ndjson = parse_ndjson_single_line(&machine_out, "M554-25 custom-label conflict");
+        let oid = ndjson["data"]["oid"]
+            .as_str()
+            .expect("AC1: --machine must return data.oid");
+        assert_eq!(
+            oid, human_oid,
+            "{fmt_tag} AC2: --machine oid must match human oid"
+        );
+        assert_eq!(
+            ndjson["data"]["conflict"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC3: conflict must be true"
+        );
+        assert_eq!(
+            ndjson["data"]["written"].as_bool(),
+            Some(true),
+            "{fmt_tag} AC4: written must be true"
+        );
+        assert!(
+            ndjson["data"].get("merged").is_none(),
+            "{fmt_tag}: non-p custom-label conflict --machine must omit merged"
+        );
+
+        let rb = run_libra_command(&["cat-file", "blob", oid], root_machine);
+        assert_cli_success(
+            &rb,
+            "cat-file blob from --machine custom-label conflict oid",
+        );
+        assert_eq!(rb.stdout, TC3142_EXPECTED_CONFLICT.as_bytes());
+        assert_eq!(
+            index_before,
+            fs::read(root_machine.join(".libra/index")).expect("index after")
+        );
+    }
+}
+
+#[test]
+fn merge_file_structured_stdout_rejects_non_utf8_losslessly() {
+    let repo = init_repo();
+    let root = repo.path();
+
+    let base = b"line1\n\xff\xfe\nline3\n";
+    let ours = b"line1-ours\n\xff\xfe\nline3\n";
+    let theirs = b"line1\n\xff\xfe\nline3-theirs\n";
+    let expected = b"line1-ours\n\xff\xfe\nline3-theirs\n";
+
+    fs::write(root.join("base.bin"), base).expect("write base.bin");
+    fs::write(root.join("ours.bin"), ours).expect("write ours.bin");
+    fs::write(root.join("theirs.bin"), theirs).expect("write theirs.bin");
+    assert_cli_success(
+        &run_libra_command(&["add", "base.bin", "ours.bin", "theirs.bin"], root),
+        "stage non-utf8 blobs",
+    );
+
+    // 1. Raw `-p` preserves exact non-UTF-8 bytes in both file mode and `--object-id` mode.
+    let raw_file = run_libra_command(
+        &["merge-file", "-p", "ours.bin", "base.bin", "theirs.bin"],
+        root,
+    );
+    assert_cli_success(&raw_file, "raw file -p non-utf8");
+    assert_eq!(raw_file.stdout, expected);
+
+    let raw_oid = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.bin",
+            ":base.bin",
+            ":theirs.bin",
+        ],
+        root,
+    );
+    assert_cli_success(&raw_oid, "raw --object-id -p non-utf8");
+    assert_eq!(raw_oid.stdout, expected);
+
+    // 2. Structured `-p` (`--json` / `--machine`) rejects non-UTF-8 explicitly
+    //    without emitting U+FFFD replacement characters in either mode.
+    for (mode_flag, extra_args) in [
+        ("--json", vec!["ours.bin", "base.bin", "theirs.bin"]),
+        ("--machine", vec!["ours.bin", "base.bin", "theirs.bin"]),
+        (
+            "--json",
+            vec!["--object-id", ":ours.bin", ":base.bin", ":theirs.bin"],
+        ),
+        (
+            "--machine",
+            vec!["--object-id", ":ours.bin", ":base.bin", ":theirs.bin"],
+        ),
+    ] {
+        let mut argv = vec![mode_flag, "merge-file", "-p"];
+        argv.extend_from_slice(&extra_args);
+        let out = run_libra_command(&argv, root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{argv:?}: expected exit 128 for non-UTF-8 structured -p, stdout={:?}, stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{argv:?}: stdout must be empty on non-UTF-8 rejection, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out.stdout.windows(3).any(|w| w == "\u{fffd}".as_bytes())
+                && !out.stderr.windows(3).any(|w| w == "\u{fffd}".as_bytes()),
+            "{argv:?}: output must not contain U+FFFD replacement characters"
+        );
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr_text.contains("non-UTF-8"),
+            "{argv:?}: expected non-UTF-8 error detail, got: {stderr_text}"
+        );
+    }
+
+    // 3. Non-`-p` `--object-id` with `--json` / `--machine` persists the exact
+    //    non-UTF-8 bytes losslessly and reports the resulting blob OID.
+    for mode_flag in ["--json", "--machine"] {
+        let out = run_libra_command(
+            &[
+                mode_flag,
+                "merge-file",
+                "--object-id",
+                ":ours.bin",
+                ":base.bin",
+                ":theirs.bin",
+            ],
+            root,
+        );
+        assert_cli_success(&out, &format!("{mode_flag} --object-id non-p non-utf8"));
+        let parsed = if mode_flag == "--json" {
+            parse_json_stdout(&out)
+        } else {
+            parse_ndjson_single_line(&out, "non-utf8 --object-id --machine")
+        };
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["data"]["conflict"], serde_json::json!(false));
+        assert_eq!(parsed["data"]["written"], serde_json::json!(true));
+        assert!(parsed["data"].get("merged").is_none());
+        let oid = parsed["data"]["oid"]
+            .as_str()
+            .expect("data.oid must be present");
+        let cat = run_libra_command(&["cat-file", "blob", oid], root);
+        assert_cli_success(&cat, "cat-file non-utf8 merged blob");
+        assert_eq!(
+            cat.stdout, expected,
+            "{mode_flag}: stored blob must match exact non-UTF-8 bytes losslessly"
+        );
+    }
 }

@@ -28,18 +28,9 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Preserve Rust toolchain cache paths
+      - name: Ensure Rust toolchain is available
         shell: bash
-        run: |
-          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          for dir in "$CARGO_HOME/bin" "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "$GITHUB_PATH"
-            fi
-          done
+        run: bash .github/scripts/ensure-rust-toolchain.sh
 
       - name: Install nightly toolchain
         run: |
@@ -69,18 +60,9 @@ jobs:
         shell: bash
         run: bash .github/scripts/ensure-gpui-build-deps.sh
 
-      - name: Preserve Rust toolchain cache paths
+      - name: Ensure Rust toolchain is available
         shell: bash
-        run: |
-          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          for dir in "$CARGO_HOME/bin" "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "$GITHUB_PATH"
-            fi
-          done
+        run: bash .github/scripts/ensure-rust-toolchain.sh
 
       - name: Run cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -180,22 +162,9 @@ jobs:
           command -v rg
           rg --version
 
-      - name: Preserve Rust toolchain cache paths
+      - name: Ensure Rust toolchain is available
         shell: bash
-        run: |
-          # The test steps below use an isolated HOME for Libra's config, and
-          # systemd-managed self-hosted runners may omit ~/.cargo/bin from PATH.
-          # Ensure rustup and Cargo use the runner's installed toolchains and
-          # remain discoverable in PATH across all subsequent steps.
-          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          for dir in "$CARGO_HOME/bin" "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "$GITHUB_PATH"
-            fi
-          done
+        run: bash .github/scripts/ensure-rust-toolchain.sh
 
       - name: Prepare isolated test home
         shell: bash
@@ -365,18 +334,9 @@ jobs:
         shell: bash
         run: bash .github/scripts/ensure-gpui-build-deps.sh
 
-      - name: Preserve Rust toolchain cache paths
+      - name: Ensure Rust toolchain is available
         shell: bash
-        run: |
-          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          for dir in "$CARGO_HOME/bin" "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "$GITHUB_PATH"
-            fi
-          done
+        run: bash .github/scripts/ensure-rust-toolchain.sh
 
       - name: Prepare isolated test home
         shell: bash

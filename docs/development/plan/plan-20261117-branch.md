@@ -1293,25 +1293,25 @@
 ### Task BR-18: 支持 `libra branch --sort=objecttype` 排序键（#699）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/branch.rs` 新增 `BranchSortField::ObjectType` 与 `BranchSortCliArgs`（基于 clap `ArgMatches::indices_of` 严格保持 `--no-sort` / `--sort` 左到右重置顺序，使 `--no-sort --sort=objecttype` 清除已配置 `branch.sort=-refname`），同类型分支按升序 `refname` 破平（即使 `-objecttype`）；新增集成测试 `tests/command/branch_test.rs::sort_objecttype`（AC1–AC3）与单测 `parse_repeated_sort_and_no_sort_precedence`；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 162/162、`command::branch::tests` 26/26、`compat_config_defaults_semantics` `branch_sort` 2/2）与 `--features storage-redb`（`branch_test` 166/166）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #699：在 `sort_branch_entries` 中支持 `objecttype` 与 `-objecttype` 排序键（并列时按 refname 升序 tie-break）。
 **Out of scope:** 重复 `--sort` 多键排序（由 `BR-19` 承接）；`ahead-behind` 原子与排序（由 `BR-20`、`BR-23` 承接）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `sort_branch_entries` 允许表未包含 `objecttype` | `src/command/branch.rs:3404-3416` |
+| `BranchSortField::ObjectType` 与 `BranchSortCliArgs` 已在 `src/command/branch.rs` 实现并通过 AC1–AC3 | `src/command/branch.rs` (`BranchSortCliArgs`, `BranchSortField::ObjectType`, `sort_branch_entries_multi`)、`tests/command/branch_test.rs` (`sort_objecttype`) |
 **Acceptance criteria:**
-- [ ] `libra branch --sort=objecttype --format='%(refname:short)'` 的 stdout 恰为 `a\nb\nc\nmain\n`（全部指向 commit，同类型按 refname 升序）（执行条件：退出码 0）。
-- [ ] `libra branch --sort=-objecttype --format='%(refname:short)'` 的 stdout 恰为 `a\nb\nc\nmain\n`（pinned Git 实测反向时并列仍按 refname 升序）（执行条件：退出码 0）。
-- [ ] 配置 `branch.sort=-refname` 且当前分支为 `b` 时，`libra branch --no-sort --sort=objecttype` 的 stdout 恰为 `"  a\n* b\n  c\n  main\n"`（`--no-sort` 取消配置键，并列回退 refname 升序；`#699` Acceptance 2、3，pinned Git `t/t3200-branch.sh:1639-1657`）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch --sort=objecttype --format='%(refname:short)'` 的 stdout 恰为 `a\nb\nc\nmain\n`（全部指向 commit，同类型按 refname 升序）（执行条件：退出码 0）。
+- [x] `libra branch --sort=-objecttype --format='%(refname:short)'` 的 stdout 恰为 `a\nb\nc\nmain\n`（pinned Git 实测反向时并列仍按 refname 升序）（执行条件：退出码 0）。
+- [x] 配置 `branch.sort=-refname` 且当前分支为 `b` 时，`libra branch --no-sort --sort=objecttype` 的 stdout 恰为 `"  a\n* b\n  c\n  main\n"`（`--no-sort` 取消配置键，并列回退 refname 升序；`#699` Acceptance 2、3，pinned Git `t/t3200-branch.sh:1639-1657`）（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main` 上一个提交，另按 `b`、`a`、`c` 顺序建分支。
 - AC1–AC3 → `command::branch_test::sort_objecttype`：AC3 先 `libra config branch.sort -- -refname`（值以 `-` 开头须用 `--` 分隔，实测 `libra config branch.sort -refname` 以 exit 129 `unexpected argument '-r'` 失败）与 `libra switch b`；判据 stdout 字节等于 AC 所述。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::sort_objecttype)'`（卡特有用例，new；覆盖 AC1–AC3）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::sort_objecttype)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC3）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 26/26 & Redb 26/26 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-17, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1331,25 +1331,25 @@
 ### Task BR-19: 支持重复 `--sort` 多键排序（#700 部分 1/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 将 `BranchArgs.sort` 升级为 `Option<Vec<String>>` 并引入扁平化的 `BranchSortCliArgs`（`ArgAction::Append` + `indices_of` 保持 `--no-sort` / `--sort` 左到右重置语义，同时兼容外部测试 `BranchArgs { sort: None, ..Default::default() }` 字面量），在 `sort_branch_entries_multi` 按后给优先、先给破平、最终升序 `refname` 实现多键排序；新增集成测试 `tests/command/branch_test.rs::repeated_sort_keys`（AC1–AC3）与单测 `parse_repeated_sort_and_no_sort_precedence`；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 162/162、`command::branch::tests` 26/26）与 `--features storage-redb`（`branch_test` 166/166）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #700 中「重复 `--sort` 键被拒绝」轴：将 `BranchArgs.sort` 改为 `Vec<String>` + `ArgAction::Append`，按 Git 优先级规则（后指定的 `--sort` 为更高优先级主键，先前键依次作为次级 tie-break，最终回退 `refname`）执行多键排序；`--no-sort` 清除此前所有键。
 **Out of scope:** `%(ahead-behind:<committish>)` 格式原子（由 `BR-20` 承接）；`--sort=ahead-behind:<rev>`（由 `BR-23` 承接）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `BranchArgs.sort` 为单值 `Option<String>`，重复 `--sort` 触发 clap 冲突 | `src/command/branch.rs:477-478,2552-2578` |
+| `BranchSortCliArgs` 与 `sort_branch_entries_multi` 已实现可重复 `--sort` 多键排序与 `--no-sort` 重置 | `src/command/branch.rs` (`BranchSortCliArgs`, `sort_branch_entries_multi`)、`tests/command/branch_test.rs` (`repeated_sort_keys`) |
 **Acceptance criteria:**
-- [ ] `libra branch --sort=-refname --sort=-committerdate --format='%(refname:short)'` 的 stdout 恰为 `z2\ny2\nmain\nb1\na1\n`（后给出的键为主键，同日期时按先给出的 `-refname` 降序；pinned Git 实测）（执行条件：退出码 0）。
-- [ ] `libra branch --sort=-refname --no-sort --sort=committerdate --format='%(refname:short)'` 的 stdout 与 `libra branch --sort=committerdate --format='%(refname:short)'` 字节相同（`--no-sort` 清除此前键）（执行条件：退出码 0）。
-- [ ] `libra branch --sort=-refname --no-sort --format='%(refname:short)'` 的 stdout 与 `libra branch --format='%(refname:short)'` 字节相同（回退默认 refname 排序）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch --sort=-refname --sort=-committerdate --format='%(refname:short)'` 的 stdout 恰为 `z2\ny2\nmain\nb1\na1\n`（后给出的键为主键，同日期时按先给出的 `-refname` 降序；pinned Git 实测）（执行条件：退出码 0）。
+- [x] `libra branch --sort=-refname --no-sort --sort=committerdate --format='%(refname:short)'` 的 stdout 与 `libra branch --sort=committerdate --format='%(refname:short)'` 字节相同（`--no-sort` 清除此前键）（执行条件：退出码 0）。
+- [x] `libra branch --sort=-refname --no-sort --format='%(refname:short)'` 的 stdout 与 `libra branch --format='%(refname:short)'` 字节相同（回退默认 refname 排序）（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；提交 `one` 的提交者时间 `2020-01-01T00:00:00Z`，其上建 `b1`、`a1`；提交 `two` 的提交者时间 `2021-01-01T00:00:00Z`（`main` 所在），其上建 `z2`、`y2`（提交者时间经 `run_libra_command_with_env` 注入 `GIT_COMMITTER_DATE`，Libra 读取该变量见 `src/command/commit.rs:919-920`）。
 - AC1–AC3 → `command::branch_test::repeated_sort_keys`：AC1 判据 stdout 字节等于 AC 所述（只取最后一个键的错误实现会得到 `main\ny2\nz2\na1\nb1\n`，可区分）；AC2、AC3 判据两次 stdout 字节相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::repeated_sort_keys)'`（卡特有用例，new；覆盖 AC1–AC3）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::repeated_sort_keys)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC3）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 26/26 & Redb 26/26 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-18, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1369,29 +1369,28 @@
 ### Task BR-20: 支持 `%(ahead-behind:<committish>)` 格式原子（#700 部分 2/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/for_each_ref.rs` 新增 `RefEntry.ahead_behind` 预计算缓存、`ahead_behind_format_error`、`resolve_ahead_behind_base_commit`、`ahead_behind_specs_in_format` 与 `populate_ahead_behind_cache`（复用 `status::upstream_ahead_behind`），并在 `for-each-ref --format` 与共享 `branch --format` 中支持 `%(ahead-behind:<committish>)`；新增集成测试 `tests/command/for_each_ref_test.rs::ahead_behind_atom`（AC1、AC3、AC4）与 `tests/command/branch_test.rs::format_ahead_behind_atom`（AC2）；同步六份仓内 `branch` / `for-each-ref` 文档。验证：SQLite（`for_each_ref_test` 54/54、`branch_test` 162/162、`command::for_each_ref::` 12/12）与 `--features storage-redb`（`for_each_ref_test` 54/54、`branch_test` 166/166）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站文档交协调者统一收口。）
 **Description:** 解决 Issue #700 中「`ahead-behind` 格式原子不被支持」轴：在 `src/command/for_each_ref.rs` 的原子引擎中实现 `%(ahead-behind:<committish>)`（输出 `<ahead> <behind>` 计数），供 `libra branch --format` 与 `libra for-each-ref --format` 共享使用（ADR-BR-01）。
 **Out of scope:** 重复 `--sort` 键（已由 `BR-19` 交付）；`--sort=ahead-behind:<rev>`（已自本卡拆出，由 `BR-23` 承接）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `for_each_ref.rs` 原子列表无 `ahead-behind:` 处理，直接返回 unsupported atom 错误 | `src/command/for_each_ref.rs:1580-1615,1646-1660` |
-| `super::status::upstream_ahead_behind`（定义于 `src/command/status.rs:883`，`branch.rs:2794` 调用）已提供两提交间 ahead/behind 计数实现 | `src/command/status.rs:883`、`src/command/branch.rs:2794` |
+| `%(ahead-behind:<committish>)` 格式原子与共享解析器已在 `src/command/for_each_ref.rs` 交付并覆盖 `for-each-ref` 与 `branch --format` | `src/command/for_each_ref.rs` (`populate_ahead_behind_cache`, `resolve_ahead_behind_base_commit`, `ahead_behind_format_error`)、`tests/command/for_each_ref_test.rs` (`ahead_behind_atom`)、`tests/command/branch_test.rs` (`format_ahead_behind_atom`) |
 **Acceptance criteria:**
-- [ ] `libra for-each-ref --format='%(refname:short) %(ahead-behind:other)' refs/heads` 的 stdout 恰为 `main 2 1\nother 0 0\n`（执行条件：退出码 0）。
-- [ ] `libra branch --format='%(refname:short) %(ahead-behind:other)'` 的 stdout 恰为 `main 2 1\nother 0 0\n`（执行条件：退出码 0）。
-- [ ] `libra for-each-ref --format='%(ahead-behind:nope)' refs/heads` 的 stderr 含 `failed to find 'nope'`（执行条件：以非零状态退出）（pinned Git 实测 exit 128 + 同文案）。
-- [ ] `libra for-each-ref --format='%(ahead-behind:)' refs/heads` 的 stderr 含 `expected format: %(ahead-behind:<committish>)`（执行条件：以非零状态退出）（pinned Git 实测）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra for-each-ref --format='%(refname:short) %(ahead-behind:other)' refs/heads` 的 stdout 恰为 `main 2 1\nother 0 0\n`（执行条件：退出码 0）。
+- [x] `libra branch --format='%(refname:short) %(ahead-behind:other)'` 的 stdout 恰为 `main 2 1\nother 0 0\n`（执行条件：退出码 0）。
+- [x] `libra for-each-ref --format='%(ahead-behind:nope)' refs/heads` 的 stderr 含 `failed to find 'nope'`（执行条件：以非零状态退出）（pinned Git 实测 exit 128 + 同文案）。
+- [x] `libra for-each-ref --format='%(ahead-behind:)' refs/heads` 的 stderr 含 `expected format: %(ahead-behind:<committish>)`（执行条件：以非零状态退出）（pinned Git 实测）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站文档交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main` = `c1`→`c2`→`c3`；`other` = `c1`→`o1`（`main` 相对 `other` 领先 2、落后 1）。
 - AC1、AC3、AC4 → `command::for_each_ref_test::ahead_behind_atom`：AC1 判据 stdout 字节相等；AC3、AC4 判据 stderr 含该片段。
 - AC2 → `command::branch_test::format_ahead_behind_atom`：判据 stdout 字节相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::for_each_ref_test::ahead_behind_atom)'`（卡特有用例，new；覆盖 AC1、AC3、AC4）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::format_ahead_behind_atom)'`（卡特有用例，new；覆盖 AC2）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::for_each_ref::color_spec_tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::for_each_ref_test::ahead_behind_atom)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1、AC3、AC4）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::format_ahead_behind_atom)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC2）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::for_each_ref::color_spec_tests::/)'`（共享回归组，SQLite & Redb PASS）
 **Full-suite trigger:** T-1: 修改共享格式化引擎 `src/command/for_each_ref.rs`
 **Dependencies:** BR-19, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1411,30 +1410,30 @@
 ### Task BR-21: 修复 `libra branch --format` 输出包含 detached HEAD 伪条目（#701）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/branch.rs` 新增双后端 `detached_head_label`（经 `Reflog::find_latest_navigation` / `find_latest_navigation_with_store` 区分 `(HEAD detached at <7-hex>)` 与移动后的 `(HEAD detached from <7-hex>)`），在 `collect_branch_output` 中按 `-r` 与 commit 过滤器收口 `detached_head`，并在 `render_branch_output` 的 `--format` 分支首行注入伪条目、同步扩展 `for_each_ref::render_ref_format_lines` / `render_ref_entries_format_lines` 接受 `detached_head_refname` 使 `%(HEAD)`=`*`；新增集成测试 `tests/command/branch_test.rs::format_includes_detached_head`（AC1–AC8）；同步六份仓内 `branch` / `for-each-ref` 文档。验证：SQLite（`branch_test` 162/162、`for_each_ref_test` 54/54）与 `--features storage-redb`（`branch_test` 166/166、`for_each_ref_test` 54/54）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站文档交协调者统一收口。）
 **Description:** 解决 Issue #701：当处于 detached HEAD 状态运行 `libra branch --format=<fmt>` 时，在 `branch.rs` 与 `for_each_ref.rs` 协同支持 detached HEAD 伪条目渲染（`%(HEAD)` = `*`，`%(refname)` / `%(refname:short)` 按 HEAD reflog 区分 `(HEAD detached at <oid>)` 与移动后的 `(HEAD detached from <oid>)`；自 tag 名分离的 `(HEAD detached from <tag>)` 需导航命令在 reflog 保留输入名，属 `DEFER-BR-07`）。
 **Out of scope:** `--show-current` detached HEAD 静默行为（已由 `BR-15` 交付）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `render_branch_output` 的 `--format` 分支未注入 `detached_head`，且 `for_each_ref::render_ref_format_lines` 在 detached HEAD 时设 `head_refname = None` | `src/command/branch.rs:2875-2899`、`src/command/for_each_ref.rs:1391-1410` |
+| `detached_head_label` 与 `render_ref_format_lines(..., detached_head_refname)` 已协同交付 detached HEAD 伪条目渲染并在 `-r` / attached HEAD 排除 | `src/command/branch.rs` (`detached_head_label`, `collect_branch_output`, `render_branch_output`)、`src/command/for_each_ref.rs` (`render_ref_format_lines`)、`tests/command/branch_test.rs` (`format_includes_detached_head`) |
 **Acceptance criteria:**
-- [ ] 仓库 A（以 `libra switch --detach <c1>` 分离且未移动）中 `libra branch --format='%(HEAD)|%(refname)|%(refname:short)'` 的首行第一字段为 `*`。
-- [ ] 上一条命令首行第二字段为 `(HEAD detached at <s>)`（`<s>` 为 `c1` 的 7 位短 ID；pinned Git 实测同形）。
-- [ ] 上一条命令首行第三字段为 `(HEAD detached at <s>)`。
-- [ ] 仓库 B（`libra switch --detach <c1>` 分离后又提交一次，HEAD 已移动）中同一命令首行第二字段为 `(HEAD detached from <s>)`（`<s>` 为 `c1` 的 7 位短 ID；pinned Git 实测同形）。
-- [ ] 仓库 B 中同一命令首行第三字段为 `(HEAD detached from <s>)`。
-- [ ] 仓库 A 中同一命令各行第二字段的序列恰为 `[(HEAD detached at <s>), refs/heads/main, refs/heads/side]`（伪条目在首行，其后按 Git 顺序）。
-- [ ] 附着 `main` 时同一命令各行第二字段的序列恰为 `[refs/heads/main, refs/heads/side]`（不注入伪条目）。
-- [ ] 仓库 A 中 `libra branch -r --format='%(refname)'`（无远程追踪分支）的 stdout 为空（执行条件：退出码 0）（不注入伪条目）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 仓库 A（以 `libra switch --detach <c1>` 分离且未移动）中 `libra branch --format='%(HEAD)|%(refname)|%(refname:short)'` 的首行第一字段为 `*`。
+- [x] 上一条命令首行第二字段为 `(HEAD detached at <s>)`（`<s>` 为 `c1` 的 7 位短 ID；pinned Git 实测同形）。
+- [x] 上一条命令首行第三字段为 `(HEAD detached at <s>)`。
+- [x] 仓库 B（`libra switch --detach <c1>` 分离后又提交一次，HEAD 已移动）中同一命令首行第二字段为 `(HEAD detached from <s>)`（`<s>` 为 `c1` 的 7 位短 ID；pinned Git 实测同形）。
+- [x] 仓库 B 中同一命令首行第三字段为 `(HEAD detached from <s>)`。
+- [x] 仓库 A 中同一命令各行第二字段的序列恰为 `[(HEAD detached at <s>), refs/heads/main, refs/heads/side]`（伪条目在首行，其后按 Git 顺序）。
+- [x] 附着 `main` 时同一命令各行第二字段的序列恰为 `[refs/heads/main, refs/heads/side]`（不注入伪条目）。
+- [x] 仓库 A 中 `libra branch -r --format='%(refname)'`（无远程追踪分支）的 stdout 为空（执行条件：退出码 0）（不注入伪条目）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站文档交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main` = `c1`→`c2`，另建分支 `side` 在 `c1`；仓库 A 以 `libra switch --detach <c1>` 进入 detached HEAD 且不再移动（前置 `libra rev-parse --abbrev-ref HEAD` 输出 `HEAD`）；仓库 B 同样 `libra switch --detach <c1>` 后再提交一次。`<s>` 为 `c1` 的 7 位短 ID。自 tag 名分离的 `(HEAD detached from <tag>)` 形态需 `switch`/`checkout` 在 HEAD reflog 中保留用户输入的名字（现 `src/command/switch.rs` 只记短对象 ID），不在本卡（`DEFER-BR-07`）。
 - AC1–AC8 → `command::branch_test::format_includes_detached_head`（执行条件：每条命令退出 0）：AC1–AC3 在仓库 A、AC4、AC5 在仓库 B 读取首行对应字段并判定等于所述值；AC6、AC7 判据第二字段序列相等；AC8 判据 stdout 为空。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::format_includes_detached_head)'`（卡特有用例，new；覆盖 AC1–AC8）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::for_each_ref_test::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::format_includes_detached_head)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::for_each_ref_test::/)'`（共享回归组，SQLite 54/54 & Redb 54/54 PASS）
 **Full-suite trigger:** T-1: 修改共享格式化引擎 `src/command/for_each_ref.rs`
 **Dependencies:** BR-20, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1454,33 +1453,32 @@
 ### Task BR-22: 支持 `libra branch -r -d`/`-D` 删除远程追踪分支（#866 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/branch.rs` 解除 `-r` 与 `-d`/`-D` 的 clap 冲突并在 `branch_mode_structural` 优先分派删除模式，新增 `BranchError::RemoteDeleteNotFound`（exit 1、`LBR-CLI-003`）、`delete_remote_branch_impl` 与 `crates/libra-core/src/internal/branch.rs::Branch::delete_remote_branch_with_reflog_result`（SQLite 单写事务删 `reference` + `reflog` 失败回滚；Redb 调 `delete_refs_with_reflogs_batch_atomic`），输出 `Deleted remote-tracking branch <r>/<b> (was <7-hex>).` 且不触碰同名本地分支/配置/元数据、拒绝缺失名与 `refs/remotes/...` 全名；新增集成测试 `tests/command/branch_test.rs::delete_remote_tracking_branch`（AC1–AC6）与 `delete_remote_tracking_branch_rolls_back_midway_failure`（AC7–AC8）；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 162/162、`libra-core` `internal::branch::tests` 9/9）与 `--features storage-redb`（`branch_test` 166/166、`syn_ast_per_callsite_storage_wiring_completeness_guard` 1/1）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #866 中 `branch -r -d` 部分：解除 clap `action`/`query` 组对 `-r` + `-d`/`-D` 的错误互斥（仅允许 `-r` 与 `-d`/`-D` 或列表组合），解析 `<remote>/<branch>` 并删除对应的远程追踪引用及关联 reflog（与 Git 一致不接受 `refs/remotes/<remote>/<branch>` 全名：pinned Git 实测 `git branch -r -d refs/remotes/origin/feat` 以 exit 1 + `remote-tracking branch ... not found` 失败）。
 **Out of scope:** `fetch --all` 跳过 `remote.<name>.skipFetchAll`（已自本卡拆出，由 `BR-24` 承接）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `ArgGroup::new("action").conflicts_with("query")` 在 clap 层拒绝 `-r -d`，且 `delete_branch_impl` 仅查本地分支 | `src/command/branch.rs:320-330,2171-2233` |
-| `Branch::delete_branch_result` 已接受 `remote: Option<&str>` 参数 | `src/internal/branch.rs:829-890` |
+| `delete_remote_branch_impl` 与 `Branch::delete_remote_branch_with_reflog_result` 已在 SQLite / Redb 双后端实现原子删除与全名/缺失拒绝 | `src/command/branch.rs` (`BranchArgs.remotes`, `delete_remote_branch_impl`)、`crates/libra-core/src/internal/branch.rs` (`delete_remote_branch_with_reflog_result`)、`tests/command/branch_test.rs` (`delete_remote_tracking_branch`, `delete_remote_tracking_branch_rolls_back_midway_failure`) |
 **Acceptance criteria:**
-- [ ] `libra branch -r -d origin/feat` 的 stdout 含一行匹配 `^Deleted remote-tracking branch origin/feat \(was [0-9a-f]{7}\)\.$`（pinned Git 实测同形）（执行条件：退出码 0）。
-- [ ] AC1 执行前后 SNAP 仅差 `refs/remotes/origin/feat` 的 `reference` 行与 `ref_name='refs/remotes/origin/feat'` 的 `reflog` 行（这些行被删除；同名本地分支 `feat` 的 ref、`branch.feat.*` 与 `metadata_kv` 行不变）。
-- [ ] `libra branch -r -D origin/feat2` 后 `reference` 表不存在 `name='refs/remotes/origin/feat2'`、`remote='origin'` 的行（远程追踪 ref 以完整目标名存储，`src/command/fetch.rs:4438-4446`）（执行条件：退出码 0）。
-- [ ] `libra branch -r -d origin/nope` 的 stderr 含 `remote-tracking branch 'origin/nope' not found`（执行条件：以非零状态退出）（pinned Git 实测 exit 1 + 同文案）。
-- [ ] 上一条命令执行前后 SNAP 相等。
-- [ ] 在新的同形夹具中（前置：`libra rev-parse --verify refs/remotes/origin/feat` 退出 0），`libra branch -r -d refs/remotes/origin/feat` 的 stderr 含 `remote-tracking branch 'refs/remotes/origin/feat' not found`（执行条件：以非零状态退出）（不接受全名；接受全名的错误实现会删除该 ref 并退出 0；pinned Git 实测 exit 1 + 同文案）。
-- [ ] FI 使删除在移除 `refs/remotes/origin/feat` 的 `reference` 行时失败：`libra branch -r -d origin/feat` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点）。
-- [ ] FI 使删除在移除 `ref_name='refs/remotes/origin/feat'` 的 `reflog` 行时失败：`libra branch -r -d origin/feat` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点）（AC7、AC8 两种注入点覆盖两种删除顺序：无论实现先删哪一类行，总有一种注入发生在另一类已删除之后，从而证明整次删除在同一事务内回滚）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -r -d origin/feat` 的 stdout 含一行匹配 `^Deleted remote-tracking branch origin/feat \(was [0-9a-f]{7}\)\.$`（pinned Git 实测同形）（执行条件：退出码 0）。
+- [x] AC1 执行前后 SNAP 仅差 `refs/remotes/origin/feat` 的 `reference` 行与 `ref_name='refs/remotes/origin/feat'` 的 `reflog` 行（这些行被删除；同名本地分支 `feat` 的 ref、`branch.feat.*` 与 `metadata_kv` 行不变）。
+- [x] `libra branch -r -D origin/feat2` 后 `reference` 表不存在 `name='refs/remotes/origin/feat2'`、`remote='origin'` 的行（远程追踪 ref 以完整目标名存储，`src/command/fetch.rs:4438-4446`）（执行条件：退出码 0）。
+- [x] `libra branch -r -d origin/nope` 的 stderr 含 `remote-tracking branch 'origin/nope' not found`（执行条件：以非零状态退出）（pinned Git 实测 exit 1 + 同文案）。
+- [x] 上一条命令执行前后 SNAP 相等。
+- [x] 在新的同形夹具中（前置：`libra rev-parse --verify refs/remotes/origin/feat` 退出 0），`libra branch -r -d refs/remotes/origin/feat` 的 stderr 含 `remote-tracking branch 'refs/remotes/origin/feat' not found`（执行条件：以非零状态退出）（不接受全名；接受全名的错误实现会删除该 ref 并退出 0；pinned Git 实测 exit 1 + 同文案）。
+- [x] FI 使删除在移除 `refs/remotes/origin/feat` 的 `reference` 行时失败：`libra branch -r -d origin/feat` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点）。
+- [x] FI 使删除在移除 `ref_name='refs/remotes/origin/feat'` 的 `reflog` 行时失败：`libra branch -r -d origin/feat` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点）（AC7、AC8 两种注入点覆盖两种删除顺序：无论实现先删哪一类行，总有一种注入发生在另一类已删除之后，从而证明整次删除在同一事务内回滚）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0 + FR（远端含 `feat`、`feat2`，`libra fetch origin` 生成两个远程追踪 ref）；本地另建分支 `feat`，预置 `branch.feat.description=keep` 与一条 `metadata_kv` 分支元数据。前置：SNAP 中存在 `ref_name='refs/remotes/origin/feat'` 的 `reflog` 行（由 `libra fetch` 写入；不存在即前置失败并按 ER-10 回报）。AC7、AC8 各在新的同形夹具上执行。远程追踪 ref 在 `reference` 表中以 `name` = 完整 `refs/remotes/origin/<b>`、`remote='origin'` 存储（`src/command/fetch.rs:4438-4446`）。AC6 在新的同形夹具上执行。
 - AC1–AC6 → `command::branch_test::delete_remote_tracking_branch`：AC1 判据存在匹配行；AC2 判据两次 SNAP 删除所列行后逐字段相等且执行后不含所列行；AC3 判据所述行不存在；AC4、AC6 判据 stderr 含该文案；AC5 判据两次 SNAP 相等。
 - AC7、AC8 → `command::branch_test::delete_remote_tracking_branch_rolls_back_midway_failure`：各在新的同形夹具上分别安装 FI（AC7：`BEFORE DELETE ON reference WHEN OLD.name = 'refs/remotes/origin/feat' AND OLD.remote = 'origin'`；AC8：`BEFORE DELETE ON reflog WHEN OLD.ref_name = 'refs/remotes/origin/feat'`）后取 SNAP，运行命令，再取 SNAP；判据两次 SNAP 相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::delete_remote_tracking_branch)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::delete_remote_tracking_branch_rolls_back_midway_failure)'`（卡特有用例，new；覆盖 AC7、AC8）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::delete_remote_tracking_branch)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::delete_remote_tracking_branch_rolls_back_midway_failure)'`（卡特有用例，SQLite & `--features storage-redb` PASS；覆盖 AC7、AC8）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（共享回归组，SQLite 9/9 PASS；Redb 8/8 后端无关用例 PASS，既有 `a_ref_mutation_waits_for_a_concurrent_writer` 为 SQLite-only）
 **Full-suite trigger:** T-1: 修改共享分支存储模块 `src/internal/branch.rs`
 **Dependencies:** BR-21, DEP-BR-08, DEP-BR-11, DEP-BR-12, DEP-BR-14
 **Deliverables:** N/A
@@ -1500,30 +1498,29 @@
 ### Task BR-23: 支持 `libra branch --sort=[-]ahead-behind:<rev>` 排序键（#700 部分 3/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/branch.rs` 将 `parse_branch_sort_key` 与 `sort_branch_entries_multi` 升级为异步并新增 `BranchSortField::AheadBehind(ObjectHash)`（复用 `for_each_ref::resolve_ahead_behind_base_commit` / `ahead_behind_format_error` 与 `status::upstream_ahead_behind`），按 `(ahead, behind)` 元组排序并保持 detached HEAD 伪条目恒在首行（对齐 `t3203#33`）；新增集成测试 `tests/command/branch_test.rs::sort_ahead_behind`（AC1–AC6）；同步三份仓内 `branch` 文档。验证：SQLite（`branch_test` 162/162、`command::branch::tests` 26/26）与 `--features storage-redb`（`branch_test` 166/166）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #700 中 `t3203#33` 排序轴（自 `BR-20` 拆出）：在 `sort_branch_entries` 中支持 `ahead-behind:<committish>` 与 `-ahead-behind:<committish>` 排序键，按分支相对 `<committish>` 的 ahead/behind 计数排序（匹配 Git `ahead-behind` comparator 顺序）。
 **Out of scope:** `%(ahead-behind:...)` 格式原子（已在 `BR-20` 交付）；重复 `--sort`（已在 `BR-19` 交付）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `sort_branch_entries` 允许表未识别 `ahead-behind:<rev>` 排序键 | `src/command/branch.rs:3341,3404-3416` |
-| `t3203#33` 测试 `branch --format="%(refname) %(ahead-behind:HEAD)" --sort=refname --sort=ahead-behind:HEAD` | `gh issue view 700` |
+| `BranchSortField::AheadBehind` 与异步 `sort_branch_entries_multi` 已交付 `--sort=[-]ahead-behind:<rev>` 排序（含 detached HEAD 首行顺序与错误诊断） | `src/command/branch.rs` (`BranchSortField::AheadBehind`, `parse_branch_sort_key`, `sort_branch_entries_multi`)、`tests/command/branch_test.rs` (`sort_ahead_behind`) |
 **Acceptance criteria:**
-- [ ] 仓库 T（detached HEAD）中 `libra branch --format='%(refname) %(ahead-behind:HEAD)' --sort=refname --sort=ahead-behind:HEAD` 的 stdout 恰为 `"(HEAD detached at <s>) 0 0\nrefs/heads/ambiguous 0 0\nrefs/heads/branch-two 0 0\nrefs/heads/branch-one 1 0\nrefs/heads/main 1 0\n"`（伪条目恒在首行，同值按先给出的 refname 升序；`#700` Acceptance 3 的 `t3203` 形态，pinned Git 实测）（执行条件：退出码 0）。
-- [ ] 仓库 T 中同一格式下 `--sort=refname --sort=-ahead-behind:HEAD` 的 stdout 恰为 `"(HEAD detached at <s>) 0 0\nrefs/heads/branch-one 1 0\nrefs/heads/main 1 0\nrefs/heads/ambiguous 0 0\nrefs/heads/branch-two 0 0\n"`（降序只反转主键，同值仍按 refname 升序；pinned Git 实测）（执行条件：退出码 0）。
-- [ ] 仓库 U 中 `libra branch --format='%(refname:short) %(ahead-behind:HEAD)' --sort=refname --sort=ahead-behind:HEAD` 的 stdout 恰为 `main 0 0\na 0 2\nc 1 0\nb 1 2\n`（先按 ahead 再按 behind 升序；pinned Git 实测）（执行条件：退出码 0）。
-- [ ] 仓库 U 中同一格式下 `--sort=refname --sort=-ahead-behind:HEAD` 的 stdout 恰为 `b 1 2\nc 1 0\na 0 2\nmain 0 0\n`（pinned Git 实测）（执行条件：退出码 0）。
-- [ ] `libra branch --sort=ahead-behind:nope` 的 stderr 含 `failed to find 'nope'`（执行条件：以非零状态退出）（pinned Git 实测 exit 128）。
-- [ ] `libra branch --sort=ahead-behind` 的 stderr 含 `expected format: %(ahead-behind:<committish>)`（执行条件：以非零状态退出）（pinned Git 实测 exit 128）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 仓库 T（detached HEAD）中 `libra branch --format='%(refname) %(ahead-behind:HEAD)' --sort=refname --sort=ahead-behind:HEAD` 的 stdout 恰为 `"(HEAD detached at <s>) 0 0\nrefs/heads/ambiguous 0 0\nrefs/heads/branch-two 0 0\nrefs/heads/branch-one 1 0\nrefs/heads/main 1 0\n"`（伪条目恒在首行，同值按先给出的 refname 升序；`#700` Acceptance 3 的 `t3203` 形态，pinned Git 实测）（执行条件：退出码 0）。
+- [x] 仓库 T 中同一格式下 `--sort=refname --sort=-ahead-behind:HEAD` 的 stdout 恰为 `"(HEAD detached at <s>) 0 0\nrefs/heads/branch-one 1 0\nrefs/heads/main 1 0\nrefs/heads/ambiguous 0 0\nrefs/heads/branch-two 0 0\n"`（降序只反转主键，同值仍按 refname 升序；pinned Git 实测）（执行条件：退出码 0）。
+- [x] 仓库 U 中 `libra branch --format='%(refname:short) %(ahead-behind:HEAD)' --sort=refname --sort=ahead-behind:HEAD` 的 stdout 恰为 `main 0 0\na 0 2\nc 1 0\nb 1 2\n`（先按 ahead 再按 behind 升序；pinned Git 实测）（执行条件：退出码 0）。
+- [x] 仓库 U 中同一格式下 `--sort=refname --sort=-ahead-behind:HEAD` 的 stdout 恰为 `b 1 2\nc 1 0\na 0 2\nmain 0 0\n`（pinned Git 实测）（执行条件：退出码 0）。
+- [x] `libra branch --sort=ahead-behind:nope` 的 stderr 含 `failed to find 'nope'`（执行条件：以非零状态退出）（pinned Git 实测 exit 128）。
+- [x] `libra branch --sort=ahead-behind` 的 stderr 含 `expected format: %(ahead-behind:<committish>)`（执行条件：以非零状态退出）（pinned Git 实测 exit 128）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 仓库 T：F0；`main` 上提交 `r`、`h`；在 `h` 建 `ambiguous`、`branch-two`；`libra switch -c branch-one` 后提交 `b1`；`libra switch main` 后提交 `m1`；最后 `libra switch --detach <h>`（前置 `libra rev-parse --abbrev-ref HEAD` 输出 `HEAD`；`<s>` 为 `h` 的 7 位短 ID）。
 - 仓库 U：F0；`main` = `c1`→`c2`→`c3`（当前分支）；`a` 在 `c1`；`b` = `c1`→`b1`；`c` = `c3`→`c4`。
 - AC1–AC6 → `command::branch_test::sort_ahead_behind`：AC1–AC4 判据 stdout 字节等于 AC 所述；AC5、AC6 判据 stderr 含该片段。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::sort_ahead_behind)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::sort_ahead_behind)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite 26/26 & Redb 26/26 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-22, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1543,27 +1540,26 @@
 ### Task BR-24: 支持 `fetch --all` 尊重 `remote.<name>.skipFetchAll`（#866 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 15:33:31 UTC：Wave-Q `Q1` 在 `src/command/fetch.rs` 新增 `configured_remote_skip_fetch_all`（严格经 `read_cascaded_config_value_strict` + `parse_git_config_bool` 解析并在非法布尔/读失败时于传输前 fail-closed）并在 `run_fetch` 的 `if all` 分支过滤 `skipFetchAll=true` 的远端，而显式 `libra fetch <remote>` 仍正常拉取；新增集成测试 `tests/command/fetch_test.rs::skip_fetch_all`（AC1–AC4）；同步三份仓内 `fetch` 文档。验证：SQLite（`fetch_test::skip_fetch_all` 1/1、`command::fetch::tests` 74/74）与 `--features storage-redb`（`fetch_test::skip_fetch_all` 1/1）双后端全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `fetch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #866 中 `t5514#9` `skipFetchAll` 轴（自 `BR-22` 拆出）：在 `src/command/fetch.rs` 执行 `fetch --all` 时读取 `remote.<name>.skipFetchAll`（bool），当其为 `true` 时跳过该远端（显式指定 `libra fetch <remote>` 仍正常拉取）。
 **Out of scope:** `branch -r -d` 删除远程追踪分支（已在 `BR-22` 交付）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `src/` 全仓尚无 `skipFetchAll` 配置读取 | `rg -n skipFetchAll src/` 无命中 |
-| `#866` Acceptance 3–4 要求 `remote.<name>.skipFetchAll=true` 使 `fetch --all` 跳过该远端 | `gh issue view 866` |
+| `configured_remote_skip_fetch_all` 与 `run_fetch` `if all` 过滤已在 `src/command/fetch.rs` 交付 | `src/command/fetch.rs` (`configured_remote_skip_fetch_all`, `run_fetch`)、`tests/command/fetch_test.rs` (`skip_fetch_all`) |
 **Acceptance criteria:**
-- [ ] 远端 `one`、`two`、`three` 均已配置且 `remote.three.skipFetchAll=true` 时，`libra fetch --all` 后 `libra rev-parse refs/remotes/one/main` 输出远端 `one` 的 `main` 提交 ID（执行条件：退出码 0）。
-- [ ] 同一命令后 `libra rev-parse refs/remotes/two/main` 输出远端 `two` 的 `main` 提交 ID。
-- [ ] 同一命令后 `libra rev-parse --verify refs/remotes/three/main` 以非零状态退出（`three` 被跳过；`#866` Acceptance 4）。
-- [ ] 随后 `libra fetch three` 后 `libra rev-parse refs/remotes/three/main` 输出远端 `three` 的 `main` 提交 ID（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 远端 `one`、`two`、`three` 均已配置且 `remote.three.skipFetchAll=true` 时，`libra fetch --all` 后 `libra rev-parse refs/remotes/one/main` 输出远端 `one` 的 `main` 提交 ID（执行条件：退出码 0）。
+- [x] 同一命令后 `libra rev-parse refs/remotes/two/main` 输出远端 `two` 的 `main` 提交 ID。
+- [x] 同一命令后 `libra rev-parse --verify refs/remotes/three/main` 以非零状态退出（`three` 被跳过；`#866` Acceptance 4）。
+- [x] 随后 `libra fetch three` 后 `libra rev-parse refs/remotes/three/main` 输出远端 `three` 的 `main` 提交 ID（执行条件：退出码 0）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `fetch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；三个本地路径仓库 `one`、`two`、`three` 各有提交互不相同的 `main`；被测仓库 `libra remote add` 三者，`libra config remote.three.skipFetchAll true`。
 - AC1–AC4 → `command::fetch_test::skip_fetch_all`：AC1、AC2、AC4 判据输出等于对应远端 `main` 的提交 ID；AC3 判据 `rev-parse --verify` 的退出码 ≠ 0。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::fetch_test::skip_fetch_all)'`（卡特有用例，new；覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::fetch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::fetch_test::skip_fetch_all)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::fetch::tests::/)'`（共享回归组，SQLite 74/74 & Redb 74/74 PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-23, DEP-BR-08, DEP-BR-10, DEP-BR-14
 **Deliverables:** N/A
@@ -2055,7 +2051,11 @@ Result 只允许 `PASS` 或 `FAIL`。自 2026-11-18 双审起：一轮无 P0/P1 
 ## 实施证据汇总
 
 - 计划成稿时间：`2026-11-17 02:53:00 UTC`；历史原记录的最新修订时间为 `2026-11-17 12:27:28 UTC`（R46–R56 的实际发生时间与登记性质待核实）；2026-11-18 起的修订与双审轮次见「修订历史」与「Codex review log」；仓库基线 `main@62abb622f0eb2626934633ada78061963ebf1f44`；`Cargo.toml` 版本 `0.30.207`。
-- 后续各卡的 focused 测试计数、nextest 全量摘要、`release.yml` run ID 与 D 组结果将直接登记于本节。
+- **Wave-Q 收口（2026-12-02 15:33:31 UTC，Engineer `Q1`）**：完成最后 7 张活动卡 `BR-18`、`BR-19`、`BR-20`、`BR-21`、`BR-22`、`BR-23`、`BR-24`，`plan-20261117-branch.md` 全部 **35/35 = 100%** 活动卡达到 `done / locally-accepted`（已撤回的 `BR-33`/`BR-35`/`BR-37`/`BR-38`/`BR-39` 与 `DEFER-BR-02`..`DEFER-BR-10` 保持不入完成门）。双后端验证汇总：
+  - SQLite：`command::branch_test::` 162/162 PASS、`command::for_each_ref_test::` 54/54 PASS、`command::fetch_test::skip_fetch_all` 1/1 PASS、`libra --lib`（`command::branch::tests` 26/26、`command::for_each_ref` 12/12、`command::fetch::tests` 74/74 = 112/112）PASS、`libra-core --lib internal::branch::tests` 9/9 PASS、`compat_config_defaults_semantics` (`branch_sort`) 2/2 PASS。
+  - Redb（`--features storage-redb`）：`command::branch_test::` 166/166 PASS、`command::for_each_ref_test::` 54/54 PASS、`command::fetch_test::skip_fetch_all` 1/1 PASS、`syn_ast_per_callsite_storage_wiring_completeness_guard` 1/1 PASS。
+  - 仓内命令文档（`docs/commands/{branch,for-each-ref,fetch}.md`、`docs/commands/zh-CN/{branch,for-each-ref,fetch}.md`、`docs/development/commands/{branch,for-each-ref,fetch}.md`）已同步；`COMPATIBILITY.md`、`docs/error-codes.md`、`plan-status.md`、网站文档与 release 发布门交协调者统一收口。
+- 后续全量收口门、`release.yml` run ID 与 D 组结果将由协调者登记于本节。
 
 ## 非目标与延后项
 

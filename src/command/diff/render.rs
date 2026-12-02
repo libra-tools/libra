@@ -1085,3 +1085,874 @@ pub(super) fn colorize_diff(
     }
     output
 }
+
+/// Maximum byte size accepted for `-O <orderfile>` (16 MiB), bounding memory
+/// and preventing unbounded reads from special or pathological files.
+const MAX_ORDERFILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read and parse an `-O <orderfile>` into ordered glob patterns, matching Git
+/// `diffcore-order.c` (`prepare_order`):
+/// - `/dev/null` (and `NUL` on Windows) clears ordering (empty pattern list).
+/// - Opens with `O_NONBLOCK` on Unix and validates `file.metadata()?.is_file()`
+///   so FIFOs, sockets, directories, and devices fail closed immediately
+///   without blocking.
+/// - Enforces a bounded read cap (`MAX_ORDERFILE_BYTES`).
+/// - Splits on `\n`, skipping empty lines and `#`-prefixed comment lines.
+pub(super) fn read_orderfile(path: &str) -> Result<Vec<String>, DiffError> {
+    #[cfg(unix)]
+    if path == "/dev/null" {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    if path.eq_ignore_ascii_case("NUL") || path == "/dev/null" {
+        return Ok(Vec::new());
+    }
+
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path).map_err(|err| DiffError::OrderfileRead {
+            path: path.to_string(),
+            detail: err.to_string(),
+        })?;
+        if !meta.is_file() {
+            return Err(DiffError::OrderfileRead {
+                path: path.to_string(),
+                detail: "not a regular file".to_string(),
+            });
+        }
+    }
+    let file = options.open(path).map_err(|err| DiffError::OrderfileRead {
+        path: path.to_string(),
+        detail: err.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|err| DiffError::OrderfileRead {
+        path: path.to_string(),
+        detail: err.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(DiffError::OrderfileRead {
+            path: path.to_string(),
+            detail: "not a regular file".to_string(),
+        });
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_ORDERFILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| DiffError::OrderfileRead {
+            path: path.to_string(),
+            detail: err.to_string(),
+        })?;
+    if buf.len() as u64 > MAX_ORDERFILE_BYTES {
+        return Err(DiffError::OrderfileRead {
+            path: path.to_string(),
+            detail: format!("file exceeds {MAX_ORDERFILE_BYTES} bytes"),
+        });
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Ok(parse_orderfile_patterns(&text))
+}
+
+/// Parse orderfile contents into patterns, matching Git `diffcore-order.c`:
+/// lines are split on `\n`, empty lines and `#`-prefixed comments are ignored.
+pub(super) fn parse_orderfile_patterns(text: &str) -> Vec<String> {
+    text.split('\n')
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Total matching-step budget across one `apply_orderfile` invocation so
+/// crafted orderfiles with many long wildcard patterns cannot monopolize CPU.
+const MAX_ORDERFILE_WORK_BUDGET: usize = 10_000_000;
+
+struct OrderBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl OrderBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            exhausted: false,
+        }
+    }
+
+    fn charge(&mut self, cost: usize) -> bool {
+        if self.exhausted || self.remaining < cost {
+            self.remaining = 0;
+            self.exhausted = true;
+            return false;
+        }
+        self.remaining -= cost;
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OrderAtom {
+    Any,
+    Literal(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+impl OrderAtom {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Literal(expected) => ch == *expected,
+            Self::Class { negated, ranges } => {
+                let in_class = if ranges.len() <= 8 {
+                    ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi)
+                } else {
+                    ranges
+                        .binary_search_by(|&(lo, hi)| {
+                            if ch < lo {
+                                std::cmp::Ordering::Greater
+                            } else if ch > hi {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                        .is_ok()
+                };
+                if *negated { !in_class } else { in_class }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OrderSegment {
+    Literal(String),
+    Atoms(Vec<OrderAtom>),
+}
+
+impl OrderSegment {
+    fn from_atoms(atoms: Vec<OrderAtom>) -> Self {
+        if atoms
+            .iter()
+            .all(|atom| matches!(atom, OrderAtom::Literal(_)))
+        {
+            let mut literal = String::with_capacity(atoms.len());
+            for atom in atoms {
+                if let OrderAtom::Literal(ch) = atom {
+                    literal.push(ch);
+                }
+            }
+            Self::Literal(literal)
+        } else {
+            Self::Atoms(atoms)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompiledOrderPattern {
+    NeverMatch,
+    MatchAll,
+    ExactLiteral(String),
+    ExactAtoms(Vec<OrderAtom>),
+    Glob {
+        leading_star: bool,
+        trailing_star: bool,
+        segments: Vec<OrderSegment>,
+    },
+}
+
+/// Parse a single `[...]` character class starting at `pat[open_idx] == '['`.
+/// Returns `Some((atom, next_pattern_index))` if properly closed, or `None` if
+/// `[` is unclosed (treated as a literal `[`).
+fn parse_char_class(pat: &[char], open_idx: usize) -> Option<(OrderAtom, usize)> {
+    let mut i = open_idx + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negated = if pat[i] == '!' || pat[i] == '^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut first = true;
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    while i < pat.len() {
+        if !first && pat[i] == ']' {
+            ranges.sort_unstable();
+            let mut merged: Vec<(char, char)> = Vec::with_capacity(ranges.len());
+            for (lo, hi) in ranges {
+                if let Some(last) = merged.last_mut()
+                    && (lo as u32) <= (last.1 as u32).saturating_add(1)
+                {
+                    if hi > last.1 {
+                        last.1 = hi;
+                    }
+                } else {
+                    merged.push((lo, hi));
+                }
+            }
+            let atom = if !negated
+                && merged.len() == 1
+                && let Some(&(lo, hi)) = merged.first()
+                && lo == hi
+            {
+                OrderAtom::Literal(lo)
+            } else {
+                OrderAtom::Class {
+                    negated,
+                    ranges: merged,
+                }
+            };
+            return Some((atom, i + 1));
+        }
+        first = false;
+        let c1 = if pat[i] == '\\' {
+            if i + 1 >= pat.len() {
+                return None;
+            }
+            let escaped = pat[i + 1];
+            i += 2;
+            escaped
+        } else {
+            let c = pat[i];
+            i += 1;
+            c
+        };
+        if i + 1 < pat.len() && pat[i] == '-' && pat[i + 1] != ']' {
+            i += 1;
+            let c2 = if pat[i] == '\\' {
+                if i + 1 >= pat.len() {
+                    return None;
+                }
+                let escaped = pat[i + 1];
+                i += 2;
+                escaped
+            } else {
+                let c = pat[i];
+                i += 1;
+                c
+            };
+            if c1 <= c2 {
+                ranges.push((c1, c2));
+            }
+        } else {
+            ranges.push((c1, c1));
+        }
+    }
+    None
+}
+
+fn strip_prefix_atoms<'a>(
+    rem: &'a str,
+    atoms: &[OrderAtom],
+    budget: &mut OrderBudget,
+) -> Option<&'a str> {
+    let mut chars = rem.chars();
+    for atom in atoms {
+        if !budget.charge(1) {
+            return None;
+        }
+        let ch = chars.next()?;
+        if !atom.matches(ch) {
+            return None;
+        }
+    }
+    Some(chars.as_str())
+}
+
+fn strip_suffix_atoms<'a>(
+    rem: &'a str,
+    atoms: &[OrderAtom],
+    budget: &mut OrderBudget,
+) -> Option<&'a str> {
+    let mut rev_indices = rem.char_indices().rev();
+    let mut split_at = rem.len();
+    for atom in atoms.iter().rev() {
+        if !budget.charge(1) {
+            return None;
+        }
+        let (byte_idx, ch) = rev_indices.next()?;
+        if !atom.matches(ch) {
+            return None;
+        }
+        split_at = byte_idx;
+    }
+    rem.get(..split_at)
+}
+
+fn find_middle_atoms<'a>(
+    rem: &'a str,
+    atoms: &[OrderAtom],
+    budget: &mut OrderBudget,
+) -> Option<&'a str> {
+    let Some((first_atom, rest_atoms)) = atoms.split_first() else {
+        return Some(rem);
+    };
+    let mut iter = rem.char_indices();
+    while let Some((_, ch)) = iter.next() {
+        if !budget.charge(1) {
+            return None;
+        }
+        if !first_atom.matches(ch) {
+            continue;
+        }
+        let mut probe = iter.as_str().chars();
+        let mut matched = true;
+        for atom in rest_atoms {
+            if !budget.charge(1) {
+                return None;
+            }
+            match probe.next() {
+                Some(next_ch) if atom.matches(next_ch) => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return Some(probe.as_str());
+        }
+    }
+    None
+}
+
+impl CompiledOrderPattern {
+    fn compile(pattern: &str) -> Self {
+        let pat: Vec<char> = pattern.chars().collect();
+        let mut pi = 0usize;
+        let mut saw_star = false;
+        let mut leading_star = false;
+        let mut trailing_star = false;
+        let mut segments: Vec<OrderSegment> = Vec::new();
+        let mut current: Vec<OrderAtom> = Vec::new();
+
+        while pi < pat.len() {
+            match pat[pi] {
+                '*' => {
+                    while pi < pat.len() && pat[pi] == '*' {
+                        pi += 1;
+                    }
+                    if !saw_star && current.is_empty() && segments.is_empty() {
+                        leading_star = true;
+                    }
+                    saw_star = true;
+                    if !current.is_empty() {
+                        segments.push(OrderSegment::from_atoms(std::mem::take(&mut current)));
+                    }
+                    if pi == pat.len() {
+                        trailing_star = true;
+                    }
+                }
+                '?' => {
+                    current.push(OrderAtom::Any);
+                    pi += 1;
+                }
+                '\\' => {
+                    if pi + 1 >= pat.len() {
+                        return Self::NeverMatch;
+                    }
+                    current.push(OrderAtom::Literal(pat[pi + 1]));
+                    pi += 2;
+                }
+                '[' => {
+                    if let Some((atom, next_pi)) = parse_char_class(&pat, pi) {
+                        current.push(atom);
+                        pi = next_pi;
+                    } else {
+                        current.push(OrderAtom::Literal('['));
+                        pi += 1;
+                    }
+                }
+                ch => {
+                    current.push(OrderAtom::Literal(ch));
+                    pi += 1;
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            segments.push(OrderSegment::from_atoms(current));
+        }
+
+        if !saw_star {
+            return match segments.into_iter().next() {
+                None => Self::ExactLiteral(String::new()),
+                Some(OrderSegment::Literal(lit)) => Self::ExactLiteral(lit),
+                Some(OrderSegment::Atoms(atoms)) => Self::ExactAtoms(atoms),
+            };
+        }
+
+        if segments.is_empty() {
+            Self::MatchAll
+        } else {
+            Self::Glob {
+                leading_star,
+                trailing_star,
+                segments,
+            }
+        }
+    }
+
+    fn matches(&self, text: &str, budget: &mut OrderBudget) -> bool {
+        match self {
+            Self::NeverMatch => false,
+            Self::MatchAll => budget.charge(1),
+            Self::ExactLiteral(lit) => {
+                budget.charge(lit.len().min(text.len()).max(1)) && text == lit
+            }
+            Self::ExactAtoms(atoms) => {
+                matches!(strip_prefix_atoms(text, atoms, budget), Some(""))
+            }
+            Self::Glob {
+                leading_star,
+                trailing_star,
+                segments,
+            } => {
+                let mut rem = text;
+                let mut segs = segments.as_slice();
+
+                if !leading_star {
+                    let Some((first, rest)) = segs.split_first() else {
+                        return false;
+                    };
+                    segs = rest;
+                    match first {
+                        OrderSegment::Literal(lit) => {
+                            if !budget.charge(lit.len().max(1)) {
+                                return false;
+                            }
+                            let Some(next) = rem.strip_prefix(lit.as_str()) else {
+                                return false;
+                            };
+                            rem = next;
+                        }
+                        OrderSegment::Atoms(atoms) => {
+                            let Some(next) = strip_prefix_atoms(rem, atoms, budget) else {
+                                return false;
+                            };
+                            rem = next;
+                        }
+                    }
+                }
+
+                if !trailing_star {
+                    let Some((last, rest)) = segs.split_last() else {
+                        return false;
+                    };
+                    segs = rest;
+                    match last {
+                        OrderSegment::Literal(lit) => {
+                            if !budget.charge(lit.len().max(1)) {
+                                return false;
+                            }
+                            let Some(next) = rem.strip_suffix(lit.as_str()) else {
+                                return false;
+                            };
+                            rem = next;
+                        }
+                        OrderSegment::Atoms(atoms) => {
+                            let Some(next) = strip_suffix_atoms(rem, atoms, budget) else {
+                                return false;
+                            };
+                            rem = next;
+                        }
+                    }
+                }
+
+                for seg in segs {
+                    match seg {
+                        OrderSegment::Literal(lit) => {
+                            if !budget.charge(1) {
+                                return false;
+                            }
+                            match rem.find(lit.as_str()) {
+                                Some(pos) => {
+                                    let consumed = pos.saturating_add(lit.len());
+                                    if !budget.charge(consumed) {
+                                        return false;
+                                    }
+                                    let Some(next) = rem.get(consumed..) else {
+                                        return false;
+                                    };
+                                    rem = next;
+                                }
+                                None => {
+                                    let _ = budget.charge(rem.len());
+                                    return false;
+                                }
+                            }
+                        }
+                        OrderSegment::Atoms(atoms) => {
+                            let Some(next) = find_middle_atoms(rem, atoms, budget) else {
+                                return false;
+                            };
+                            rem = next;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+struct CompiledOrderIndex {
+    pattern_count: usize,
+    exact_literals: HashMap<String, usize>,
+    wildcards: Vec<(usize, CompiledOrderPattern)>,
+}
+
+impl CompiledOrderIndex {
+    fn compile(patterns: &[String]) -> Self {
+        let mut exact_literals = HashMap::new();
+        let mut wildcards = Vec::new();
+        for (idx, pattern) in patterns.iter().enumerate() {
+            match CompiledOrderPattern::compile(pattern) {
+                CompiledOrderPattern::NeverMatch => {}
+                CompiledOrderPattern::ExactLiteral(lit) => {
+                    exact_literals.entry(lit).or_insert(idx);
+                }
+                other => wildcards.push((idx, other)),
+            }
+        }
+        Self {
+            pattern_count: patterns.len(),
+            exact_literals,
+            wildcards,
+        }
+    }
+
+    /// Return `Some(bucket)` when all candidate patterns were evaluated within
+    /// `budget`, or `None` if `budget` was exhausted (never returning a
+    /// partial or potentially incorrect bucket).
+    fn match_index(&self, path: &str, budget: &mut OrderBudget) -> Option<usize> {
+        let mut best = self.pattern_count;
+        if !self.exact_literals.is_empty() {
+            let mut candidate = path;
+            while !candidate.is_empty() {
+                // Charge the full candidate byte length before hashing/scanning
+                // it so deeply nested long paths cannot bypass the CPU budget.
+                if !budget.charge(candidate.len().max(1)) {
+                    return None;
+                }
+                if let Some(&idx) = self.exact_literals.get(candidate)
+                    && idx < best
+                {
+                    best = idx;
+                }
+                match candidate.rfind('/') {
+                    Some(pos) => candidate = &candidate[..pos],
+                    None => break,
+                }
+            }
+        }
+
+        for (idx, pattern) in &self.wildcards {
+            if *idx >= best {
+                break;
+            }
+            if budget.exhausted {
+                return None;
+            }
+            let mut candidate = path;
+            while !candidate.is_empty() {
+                let matched = pattern.matches(candidate, budget);
+                if budget.exhausted {
+                    return None;
+                }
+                if matched {
+                    return Some(*idx);
+                }
+                match candidate.rfind('/') {
+                    Some(pos) => candidate = &candidate[..pos],
+                    None => break,
+                }
+            }
+        }
+        Some(best)
+    }
+}
+
+/// Git `wildmatch(pattern, text, 0)` (no `WM_PATHNAME`, so `*` and `?` match
+/// `/`), compiled into `*`-separated segments for linear literal search and
+/// bounded iterative matching without exponential backtracking.
+#[cfg(test)]
+pub(super) fn wildmatch_order(pattern: &str, text: &str) -> bool {
+    let mut budget = OrderBudget::new(MAX_ORDERFILE_WORK_BUDGET);
+    CompiledOrderPattern::compile(pattern).matches(text, &mut budget) && !budget.exhausted
+}
+
+/// Return the 0-based orderfile bucket for `path` (or `patterns.len()` if
+/// unmatched), mirroring Git `diffcore-order.c::match_order`: tries the full
+/// path and then each parent directory prefix against each pattern in order.
+#[cfg(test)]
+pub(super) fn orderfile_match_index(patterns: &[String], path: &str) -> usize {
+    let mut budget = OrderBudget::new(MAX_ORDERFILE_WORK_BUDGET);
+    CompiledOrderIndex::compile(patterns)
+        .match_index(path, &mut budget)
+        .unwrap_or(patterns.len())
+}
+
+/// Stably sort `result.files` according to `-O <orderfile>` patterns; files
+/// matching no pattern appear last in their original order. Returns an error
+/// without mutating `result.files` if the CPU work budget is exhausted.
+pub(super) fn apply_orderfile(
+    result: &mut DiffOutput,
+    patterns: &[String],
+) -> Result<(), DiffError> {
+    apply_orderfile_with_budget(result, patterns, MAX_ORDERFILE_WORK_BUDGET)
+}
+
+fn apply_orderfile_with_budget(
+    result: &mut DiffOutput,
+    patterns: &[String],
+    budget_limit: usize,
+) -> Result<(), DiffError> {
+    if patterns.is_empty() || result.files.len() <= 1 {
+        return Ok(());
+    }
+    let compiled = CompiledOrderIndex::compile(patterns);
+    let mut budget = OrderBudget::new(budget_limit);
+    // Precompute every file's order bucket once (O(F)) before mutating
+    // `result.files`; if the CPU work budget is exhausted, fail closed and
+    // leave the original file order untouched.
+    let mut buckets: Vec<usize> = Vec::with_capacity(result.files.len());
+    for file in &result.files {
+        let Some(bucket) = compiled.match_index(&file.path, &mut budget) else {
+            return Err(DiffError::OrderfileBudgetExceeded(budget_limit));
+        };
+        buckets.push(bucket);
+    }
+    let mut keyed: Vec<(usize, usize, DiffFileStat)> = result
+        .files
+        .drain(..)
+        .zip(buckets)
+        .enumerate()
+        .map(|(orig_idx, (file, bucket))| (bucket, orig_idx, file))
+        .collect();
+    keyed.sort_unstable_by_key(|(bucket, orig_idx, _)| (*bucket, *orig_idx));
+    result.files = keyed.into_iter().map(|(_, _, file)| file).collect();
+    Ok(())
+}
+
+/// Apply `--rotate-to=<file>` or `--skip-to=<file>` (matching Git
+/// `diffcore-rotate.c`). No-op when `result.files` is empty; rejects an absent
+/// target path with `DiffError::RotateSkipTargetNotFound` (`LBR-CLI-002`).
+pub(super) fn apply_rotate_or_skip(
+    args: &DiffArgs,
+    result: &mut DiffOutput,
+) -> Result<(), DiffError> {
+    let (target, skip) = if let Some(path) = args.skip_to.as_deref() {
+        (path, true)
+    } else if let Some(path) = args.rotate_to.as_deref() {
+        (path, false)
+    } else {
+        return Ok(());
+    };
+    if result.files.is_empty() {
+        return Ok(());
+    }
+    let Some(pos) = result.files.iter().position(|file| file.path == target) else {
+        return Err(DiffError::RotateSkipTargetNotFound(target.to_string()));
+    };
+    if skip {
+        result.files.drain(..pos);
+        refresh_diff_totals(result);
+    } else {
+        result.files.rotate_left(pos);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod order_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        DiffFileStat, DiffOutput, apply_orderfile, apply_orderfile_with_budget,
+        orderfile_match_index, parse_orderfile_patterns, read_orderfile, wildmatch_order,
+    };
+
+    fn dummy_diff_output(paths: &[&str]) -> DiffOutput {
+        let files = paths
+            .iter()
+            .map(|path| DiffFileStat {
+                path: (*path).to_string(),
+                status: "modified".to_string(),
+                insertions: 1,
+                deletions: 0,
+                hunks: Vec::new(),
+                raw_diff: String::new(),
+                rename_from: None,
+                similarity: None,
+                binary: None,
+                check_trailing_blank_start: None,
+                old_id: None,
+                new_id: None,
+                old_mode: None,
+                new_mode: None,
+                patch_omitted: false,
+                omitted_reason: None,
+                combined_parents: None,
+            })
+            .collect::<Vec<_>>();
+        let files_changed = files.len();
+        DiffOutput {
+            old_ref: String::new(),
+            new_ref: String::new(),
+            files,
+            total_insertions: files_changed,
+            total_deletions: 0,
+            files_changed,
+            files_omitted: 0,
+            external_diff_applied: false,
+            binary_patch: false,
+        }
+    }
+
+    #[test]
+    fn orderfile_patterns_skip_comments_and_blanks_and_match_wildcards() {
+        let patterns =
+            parse_orderfile_patterns("# header comment\n\n\\#hash.txt\nsub\n*Makefile\n*.txt\n");
+        assert_eq!(patterns, vec!["\\#hash.txt", "sub", "*Makefile", "*.txt"]);
+        assert_eq!(orderfile_match_index(&patterns, "#hash.txt"), 0);
+        assert_eq!(orderfile_match_index(&patterns, "sub/deep/foo.rs"), 1);
+        assert_eq!(orderfile_match_index(&patterns, "c/Makefile"), 2);
+        assert_eq!(orderfile_match_index(&patterns, "d.txt"), 3);
+        assert_eq!(orderfile_match_index(&patterns, "a.h"), 4);
+    }
+
+    #[test]
+    fn wildmatch_order_handles_classes_escapes_and_slashes() {
+        assert!(wildmatch_order("*Makefile", "c/Makefile"));
+        assert!(wildmatch_order("*.[ch]", "a.h"));
+        assert!(wildmatch_order("*.[ch]", "b.c"));
+        assert!(!wildmatch_order("*.[ch]", "d.txt"));
+        assert!(wildmatch_order("*.[!c]", "a.h"));
+        assert!(!wildmatch_order("*.[!c]", "b.c"));
+        assert!(wildmatch_order("a?c", "a/c"));
+        assert!(wildmatch_order("\\*lit", "*lit"));
+        assert!(!wildmatch_order("\\*lit", "xlit"));
+        assert!(wildmatch_order("[a", "[a"));
+        assert!(!wildmatch_order("a\\", "a"));
+        assert!(wildmatch_order("[]a]", "]"));
+        assert!(wildmatch_order("[a-]", "-"));
+        assert!(!wildmatch_order("[z-a]", "m"));
+        assert!(wildmatch_order("[!z-a]", "m"));
+        assert!(!wildmatch_order("a*a", "a"));
+        assert!(wildmatch_order("a*a", "aa"));
+        assert!(wildmatch_order("*a*b", "aab"));
+        assert!(!wildmatch_order("*a*b", "ba"));
+        assert!(wildmatch_order("a*b*c", "axbxc"));
+        assert!(!wildmatch_order("a*b*c", "ac"));
+    }
+
+    #[test]
+    fn apply_orderfile_handles_adversarial_multi_star_pattern_within_budget() {
+        let long_a = "a".repeat(200);
+        let match_path = format!("{long_a}b");
+        let patterns = vec![
+            "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b".to_string(),
+            "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b*".to_string(),
+            "first.txt".to_string(),
+        ];
+        let mut output = dummy_diff_output(&[&long_a, "first.txt", "z.rs", &match_path]);
+
+        let started = Instant::now();
+        apply_orderfile(&mut output, &patterns).expect("adversarial multi-star within budget");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "adversarial multi-star apply_orderfile took {elapsed:?} (expected < 5ms)"
+        );
+        let ordered: Vec<&str> = output.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![match_path.as_str(), "first.txt", &long_a, "z.rs"]
+        );
+    }
+
+    #[test]
+    fn apply_orderfile_precomputes_keys_and_fails_closed_on_budget_cap() {
+        let patterns = vec!["sub".to_string(), "*.h".to_string(), "Makefile".to_string()];
+        let mut output = dummy_diff_output(&[
+            "z_unmatched.rs",
+            "Makefile",
+            "a_unmatched.rs",
+            "foo.h",
+            "sub/nested/Makefile",
+        ]);
+        apply_orderfile(&mut output, &patterns).expect("orderfile within budget");
+        let ordered: Vec<&str> = output.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "sub/nested/Makefile",
+                "foo.h",
+                "Makefile",
+                "z_unmatched.rs",
+                "a_unmatched.rs",
+            ]
+        );
+
+        // Tight budget fails closed with explicit OrderfileBudgetExceeded and
+        // leaves the original file order completely untouched (never silently
+        // mis-ordering valid matches to the end).
+        let mut capped = dummy_diff_output(&["alpha.c", "beta.h", "gamma.h"]);
+        let err = apply_orderfile_with_budget(&mut capped, &["*.h".to_string()], 1)
+            .expect_err("exhausted orderfile budget must fail closed");
+        assert!(
+            matches!(err, super::DiffError::OrderfileBudgetExceeded(1)),
+            "expected OrderfileBudgetExceeded(1), got {err:?}"
+        );
+        let untouched: Vec<&str> = capped.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(untouched, vec!["alpha.c", "beta.h", "gamma.h"]);
+
+        // Exact-literal lookups charge candidate byte length per prefix, so
+        // deeply nested long paths fail closed under a tight budget instead of
+        // rehashing megabytes for a handful of budget units.
+        let deep_a = format!("{}leaf_a.txt", "segment_long/".repeat(40));
+        let deep_b = format!("{}leaf_b.txt", "segment_long/".repeat(40));
+        let mut exact_capped = dummy_diff_output(&[&deep_a, &deep_b]);
+        let exact_err =
+            apply_orderfile_with_budget(&mut exact_capped, &["Makefile".to_string()], 500)
+                .expect_err("long nested paths must exhaust tight exact-literal budget");
+        assert!(
+            matches!(exact_err, super::DiffError::OrderfileBudgetExceeded(500)),
+            "expected OrderfileBudgetExceeded(500), got {exact_err:?}"
+        );
+        let exact_untouched: Vec<&str> =
+            exact_capped.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(exact_untouched, vec![deep_a.as_str(), deep_b.as_str()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_orderfile_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("order.fifo");
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path with mode 0600.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+        let err = read_orderfile(&fifo.to_string_lossy()).unwrap_err();
+        assert!(
+            matches!(err, super::DiffError::OrderfileRead { .. }),
+            "expected OrderfileRead error for FIFO, got {err:?}"
+        );
+    }
+}

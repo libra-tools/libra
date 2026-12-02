@@ -190,6 +190,7 @@ Every Libra command accepts the following global flags:
 |-------------|--------------|---------------|-----|
 | `git send-email` | No `libra send-email`; Libra performs no SMTP delivery | Generate with `libra format-patch`, then validate/send with stock Git or another mailer | [send-email.md](send-email.md) |
 | `git sparse-checkout` | Refused outside `Commands` under D10 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D10 policy guide (`sparse-view` read-only filter / `update-index --skip-worktree`) | [sparse-checkout.md](sparse-checkout.md) |
+| `git submodule` | Refused outside `Commands` under D1 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D1 policy guide (standalone `libra clone` into a new directory / package manager or vendoring; `160000` gitlinks preserved) | [submodule.md](submodule.md) |
 
 ### Additional registered commands
 

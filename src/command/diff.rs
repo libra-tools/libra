@@ -528,6 +528,41 @@ pub struct DiffArgs {
     #[clap(long = "no-renames", overrides_with = "find_renames")]
     pub no_renames: bool,
 
+    /// Limit the number of rename candidates considered during exhaustive
+    /// inexact rename detection, overriding `diff.renameLimit`. `0` and
+    /// negative values disable the cap.
+    #[clap(
+        short = 'l',
+        value_name = "N",
+        allow_hyphen_values = true,
+        overrides_with = "rename_limit"
+    )]
+    pub rename_limit: Option<String>,
+
+    /// Control the order in which files appear in the output using line-by-line
+    /// glob patterns read from `<ORDERFILE>` (`-O <ORDERFILE>`, `-O<ORDERFILE>`).
+    /// Unmatched files appear last in their original order.
+    #[clap(short = 'O', value_name = "ORDERFILE", overrides_with = "orderfile")]
+    pub orderfile: Option<String>,
+
+    /// Move files before `<FILE>` to the end of the output (`--rotate-to=<FILE>`).
+    /// Overrides an earlier `--skip-to` or `--rotate-to`.
+    #[clap(
+        long = "rotate-to",
+        value_name = "FILE",
+        overrides_with_all = ["rotate_to", "skip_to"]
+    )]
+    pub rotate_to: Option<String>,
+
+    /// Discard files before `<FILE>` from the output (`--skip-to=<FILE>`).
+    /// Overrides an earlier `--rotate-to` or `--skip-to`.
+    #[clap(
+        long = "skip-to",
+        value_name = "FILE",
+        overrides_with_all = ["skip_to", "rotate_to"]
+    )]
+    pub skip_to: Option<String>,
+
     /// Show paths relative to the repository root, not the current directory.
     /// This is Libra's default; the flag is accepted for Git parity and takes
     /// precedence over `--relative` (when both are given, relative output is disabled).
@@ -749,6 +784,18 @@ pub enum DiffError {
     #[error("invalid argument to find-renames: '{0}'")]
     InvalidRenameScore(String),
 
+    #[error("invalid argument to -l: '{0}'")]
+    InvalidRenameLimit(String),
+
+    #[error("failed to read orderfile '{path}': {detail}")]
+    OrderfileRead { path: String, detail: String },
+
+    #[error("orderfile matching exceeded the CPU work budget ({0} steps)")]
+    OrderfileBudgetExceeded(usize),
+
+    #[error("No such path '{0}' in the diff")]
+    RotateSkipTargetNotFound(String),
+
     #[error("bad config value '{value}' for '{key}'")]
     InvalidDiffConfig { key: &'static str, value: String },
 
@@ -839,6 +886,20 @@ impl From<DiffError> for CliError {
                 .with_hint(
                     "use -M, -M<n> (e.g. -M90%), or --find-renames=<n>; a pathspec after a bare -M must follow '--'",
                 ),
+            DiffError::InvalidRenameLimit(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("pass an integer limit to -l (e.g. -l 100, or -l 0 for unlimited)"),
+            DiffError::OrderfileRead { .. } => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+            DiffError::OrderfileBudgetExceeded(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "simplify the orderfile wildcard patterns or reduce the number of patterns",
+                ),
+            DiffError::RotateSkipTargetNotFound(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("specify a repo-relative path that appears in the diff output"),
             DiffError::InvalidDiffConfig { key, .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(format!("fix the offending value with 'libra config {key} <value>'")),
@@ -968,6 +1029,12 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
+    let orderfile_patterns = args
+        .orderfile
+        .as_deref()
+        .map(read_orderfile)
+        .transpose()
+        .map_err(CliError::from)?;
     let mut result = run_diff(&args, output, &config, pickaxe.as_ref(), &diff_algorithm)
         .await
         .map_err(CliError::from)?;
@@ -993,6 +1060,10 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         apply_diff_filter(&mut result.files, &filter);
         refresh_diff_totals(&mut result);
     }
+    if let Some(patterns) = orderfile_patterns.as_deref() {
+        apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
+    }
+    apply_rotate_or_skip(&args, &mut result).map_err(CliError::from)?;
     // External-driver output is verbatim: skip the internal relative-path rewrite
     // and word-diff transforms (they would mangle the driver's own format).
     if !result.external_diff_applied {
@@ -1024,6 +1095,13 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
+    options::resolve_cli_rename_limit(args).map_err(CliError::from)?;
+    let orderfile_patterns = args
+        .orderfile
+        .as_deref()
+        .map(read_orderfile)
+        .transpose()
+        .map_err(CliError::from)?;
     let context = args.unified.unwrap_or(3);
     let ws_normalize: Option<fn(&str) -> String> = if args.check {
         None
@@ -1163,6 +1241,10 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         });
     }
 
+    if let Some(patterns) = orderfile_patterns.as_deref() {
+        apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
+    }
+    apply_rotate_or_skip(args, &mut result).map_err(CliError::from)?;
     let mut local_args = args.clone();
     local_args.exit_code = true;
     render_diff_output(&local_args, &result, output)
@@ -3846,16 +3928,18 @@ fn build_rename_or_copy_entry(
             function_context,
             inter_hunk_context,
         );
-        // A rename that differs only in ignored whitespace/blank lines has an
-        // empty body: emit just the rename headers (no `index`/`---`/`+++`).
+        // A rename whose blobs differ always carries the `index` header line
+        // (matching Git `diff.c`, DIFF-18 / #845), even when ignored
+        // whitespace or blank lines leave the hunk body empty; only
+        // `---`/`+++`/hunks are omitted for an empty body.
+        let old_abbrev = old_hash
+            .map(|h| h.to_string()[..7].to_string())
+            .unwrap_or_else(|| "0000000".to_string());
+        let new_abbrev = new_hash
+            .map(|h| h.to_string()[..7].to_string())
+            .unwrap_or_else(|| "0000000".to_string());
+        raw.push_str(&format!("index {old_abbrev}..{new_abbrev} 100644\n"));
         if !hunks.trim().is_empty() {
-            let old_abbrev = old_hash
-                .map(|h| h.to_string()[..7].to_string())
-                .unwrap_or_else(|| "0000000".to_string());
-            let new_abbrev = new_hash
-                .map(|h| h.to_string()[..7].to_string())
-                .unwrap_or_else(|| "0000000".to_string());
-            raw.push_str(&format!("index {old_abbrev}..{new_abbrev} 100644\n"));
             raw.push_str(&format!("--- a/{old_path}\n+++ b/{new_path}\n"));
             raw.push_str(&hunks);
             let (ins, del) = count_body_changes(&hunks);
@@ -4219,16 +4303,18 @@ fn apply_textconv(
             if !raw.ends_with('\n') {
                 raw.push('\n');
             }
-            let index_mode = match (file.old_mode, file.new_mode) {
-                (Some(old), Some(new)) if old == new => format!(" {new:06o}"),
-                _ => String::new(),
-            };
-            raw.push_str(&format!(
-                "index {}..{}{index_mode}\n--- a/{old_path}\n+++ b/{}\n",
-                abbrev(first_map, &old_path),
-                abbrev(second_map, &file.path),
-                file.path,
-            ));
+            if !raw.contains("\nindex ") {
+                let index_mode = match (file.old_mode, file.new_mode) {
+                    (Some(old), Some(new)) if old == new => format!(" {new:06o}"),
+                    _ => String::new(),
+                };
+                raw.push_str(&format!(
+                    "index {}..{}{index_mode}\n",
+                    abbrev(first_map, &old_path),
+                    abbrev(second_map, &file.path),
+                ));
+            }
+            raw.push_str(&format!("--- a/{old_path}\n+++ b/{}\n", file.path));
             raw.push_str(&body);
             file.raw_diff = raw;
         }
@@ -6886,6 +6972,10 @@ async fn diff_text(
         no_color_moved: false,
         find_renames: None,
         no_renames: false,
+        rename_limit: None,
+        orderfile: None,
+        rotate_to: None,
+        skip_to: None,
         color_moved_ws: Vec::new(),
         no_relative: false,
         relative: None,

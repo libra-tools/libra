@@ -109,7 +109,7 @@ unsupported 子面。
 
 ### D1：`submodule` 子命令族
 
-- 状态：拒绝。Libra 产品边界是单仓库/trunk-based，不维护 submodule 子命令族。
+- 状态：拒绝。Libra 产品边界是单仓库/trunk-based，不维护 submodule 子命令族。顶层 `libra submodule` 在 `Commands` 枚举之外显式拒绝（`LBR-UNSUPPORTED-001`，默认退出 `128` / `LIBRA_FINE_EXIT_CODES=1` 退出 `8`，零写入，附独立 `libra clone` 至不存在目录与 package manager/vendoring 两条有界替代提示，见 `docs/commands/submodule.md`、`issues/552.md` `SM-01`/`SM-05`）。
 - 重启条件：出现无法用 monorepo 或对象存储解决的多仓库依赖场景，并有明确 RFC。
 
 ### D2：本地 Git 目标 push 的 `updateInstead` 与目标侧 hook

@@ -4034,3 +4034,1255 @@ fn lf06d_object_stage_atoms() {
     assert_cli_success(&stages_only, "%(stage) conf.txt");
     assert_eq!(stages_only.stdout, b"1\n2\n3\n");
 }
+
+// ---------------------------------------------------------------------------
+// LF-06B & LF-06C (issues/542.md): `--format` filter combinations (`-d`/`-m`),
+// CLI mutual-exclusion matrix (exit 129), and `--json`/`--machine` + stdout
+// rejection contracts
+// ---------------------------------------------------------------------------
+
+fn setup_lf06b_filter_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("clean.txt"), "clean\n").unwrap();
+    fs::write(root.join("mod.txt"), "mod-v1\n").unwrap();
+    fs::write(root.join("del.txt"), "del-v1\n").unwrap();
+    fs::write(root.join("sub/mod2.txt"), "mod2-v1\n").unwrap();
+    fs::write(root.join("sub/del2.txt"), "del2-v1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "add",
+                "clean.txt",
+                "mod.txt",
+                "del.txt",
+                "sub/mod2.txt",
+                "sub/del2.txt",
+            ],
+            root,
+        ),
+        "add lf06b files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "lf06b base", "--no-verify"], root),
+        "commit lf06b base",
+    );
+    fs::write(root.join("mod.txt"), "mod-v2\n").unwrap();
+    fs::write(root.join("sub/mod2.txt"), "mod2-v2\n").unwrap();
+    fs::remove_file(root.join("del.txt")).unwrap();
+    fs::remove_file(root.join("sub/del2.txt")).unwrap();
+    fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+    repo
+}
+
+/// LF-06B AC1 (issues/542.md, TC-3346): `-d --format=%(path)` matches `-d`
+/// golden output from repo root, subdirectory cwd, `--full-name`, `-z`, and
+/// with object/stage format atoms.
+#[test]
+fn lf06b_deleted_format() {
+    let repo = setup_lf06b_filter_repo();
+    let root = repo.path();
+
+    let plain_d = run_libra_command(&["ls-files", "-d"], root);
+    assert_cli_success(&plain_d, "ls-files -d");
+    let fmt_d = run_libra_command(&["ls-files", "-d", "--format=%(path)"], root);
+    assert_cli_success(&fmt_d, "ls-files -d --format=%(path)");
+    assert_eq!(fmt_d.stdout, plain_d.stdout);
+    assert_eq!(fmt_d.stdout, b"del.txt\nsub/del2.txt\n");
+
+    let sub_dir = root.join("sub");
+    let fmt_sub = run_libra_command(&["ls-files", "-d", "--format=%(path)"], &sub_dir);
+    assert_cli_success(&fmt_sub, "subdir -d --format=%(path)");
+    assert_eq!(fmt_sub.stdout, b"del2.txt\n");
+
+    let fmt_sub_full = run_libra_command(
+        &["ls-files", "-d", "--full-name", "--format=%(path)"],
+        &sub_dir,
+    );
+    assert_cli_success(&fmt_sub_full, "subdir -d --full-name --format=%(path)");
+    assert_eq!(fmt_sub_full.stdout, b"sub/del2.txt\n");
+
+    let fmt_z = run_libra_command(&["ls-files", "-d", "-z", "--format=%(path)"], root);
+    assert_cli_success(&fmt_z, "-d -z --format=%(path)");
+    assert_eq!(fmt_z.stdout, b"del.txt\0sub/del2.txt\0");
+
+    let stage_d = run_libra_command(&["ls-files", "-d", "--stage"], root);
+    assert_cli_success(&stage_d, "-d --stage");
+    let fmt_stage_d = run_libra_command(
+        &[
+            "ls-files",
+            "-d",
+            "--format=%(objectmode) %(objectname) %(stage)%x09%(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_stage_d, "-d --format stage atoms");
+    assert_eq!(fmt_stage_d.stdout, stage_d.stdout);
+}
+
+/// LF-06B AC2 (issues/542.md, TC-3348): `-m --format=%(path)` matches `-m`
+/// golden output from repo root, subdirectory cwd, `--full-name`, `-z`,
+/// combined `-d -m`, and with object/stage format atoms.
+#[test]
+fn lf06b_modified_format() {
+    let repo = setup_lf06b_filter_repo();
+    let root = repo.path();
+
+    let plain_m = run_libra_command(&["ls-files", "-m"], root);
+    assert_cli_success(&plain_m, "ls-files -m");
+    let fmt_m = run_libra_command(&["ls-files", "-m", "--format=%(path)"], root);
+    assert_cli_success(&fmt_m, "ls-files -m --format=%(path)");
+    assert_eq!(fmt_m.stdout, plain_m.stdout);
+    assert_eq!(fmt_m.stdout, b"mod.txt\nsub/mod2.txt\n");
+
+    let sub_dir = root.join("sub");
+    let fmt_sub = run_libra_command(&["ls-files", "-m", "--format=%(path)"], &sub_dir);
+    assert_cli_success(&fmt_sub, "subdir -m --format=%(path)");
+    assert_eq!(fmt_sub.stdout, b"mod2.txt\n");
+
+    let fmt_sub_full = run_libra_command(
+        &["ls-files", "-m", "--full-name", "--format=%(path)"],
+        &sub_dir,
+    );
+    assert_cli_success(&fmt_sub_full, "subdir -m --full-name --format=%(path)");
+    assert_eq!(fmt_sub_full.stdout, b"sub/mod2.txt\n");
+
+    let fmt_z = run_libra_command(&["ls-files", "-m", "-z", "--format=%(path)"], root);
+    assert_cli_success(&fmt_z, "-m -z --format=%(path)");
+    assert_eq!(fmt_z.stdout, b"mod.txt\0sub/mod2.txt\0");
+
+    let stage_m = run_libra_command(&["ls-files", "-m", "--stage"], root);
+    assert_cli_success(&stage_m, "-m --stage");
+    let fmt_stage_m = run_libra_command(
+        &[
+            "ls-files",
+            "-m",
+            "--format=%(objectmode) %(objectname) %(stage)%x09%(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_stage_m, "-m --format stage atoms");
+    assert_eq!(fmt_stage_m.stdout, stage_m.stdout);
+
+    // Combined `-d -m --format=%(path)` matches `-d -m` union output byte-for-byte.
+    let plain_dm = run_libra_command(&["ls-files", "-d", "-m"], root);
+    assert_cli_success(&plain_dm, "ls-files -d -m");
+    let fmt_dm = run_libra_command(&["ls-files", "-d", "-m", "--format=%(path)"], root);
+    assert_cli_success(&fmt_dm, "ls-files -d -m --format=%(path)");
+    assert_eq!(fmt_dm.stdout, plain_dm.stdout);
+}
+
+/// LF-06B AC3–AC8 (issues/542.md): `--format` combined with `-s`, `--stage`,
+/// `-o`/`--others`, `-t`, `--deduplicate`, or `--eol` is rejected BEFORE
+/// collection with exit code 129.
+#[test]
+fn lf06b_incompatible_flags_exit() {
+    let repo = setup_lf06b_filter_repo();
+    let root = repo.path();
+
+    for flag in [
+        "-s",
+        "--stage",
+        "-o",
+        "--others",
+        "-t",
+        "--deduplicate",
+        "--eol",
+    ] {
+        let out = run_libra_command(&["ls-files", flag, "--format=%(path)"], root);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "expected exit 129 for --format combined with {flag}, got status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "expected LBR-CLI-002 for --format + {flag}, got stderr={stderr}"
+        );
+    }
+
+    // Prove pre-collection rejection: corrupt `.libra/index` so index loading
+    // would fail with LBR-REPO-002 / exit 128 if collection ran first.
+    let corrupt_repo = setup_lf06_repo();
+    let croot = corrupt_repo.path();
+    fs::write(croot.join(".libra/index"), b"not-a-valid-index").unwrap();
+    for flag in ["-s", "--stage", "-o", "-t", "--deduplicate", "--eol"] {
+        let out = run_libra_command(&["ls-files", flag, "--format=%(path)"], croot);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "pre-collection check must reject {flag} + --format with exit 129 before Index::load, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// LF-06C AC1–AC4 (issues/542.md): `--format` combined with `--json` or
+/// `--machine` is rejected before rendering with `LBR-CLI-002` and empty stdout.
+#[test]
+fn lf06c_json_machine_rejected() {
+    let repo = setup_lf06b_filter_repo();
+    let root = repo.path();
+
+    for mode_flag in ["--json", "--machine"] {
+        for extra in [
+            vec!["ls-files", "--format=%(path)"],
+            vec!["ls-files", "-d", "--format=%(path)"],
+            vec!["ls-files", "-m", "--format=%(path)"],
+        ] {
+            let mut args = vec![mode_flag];
+            args.extend_from_slice(&extra);
+            let out = run_libra_command(&args, root);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "expected exit 129 for {args:?}, got status={:?}, stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "stdout must be empty when {args:?} is rejected, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let (_, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(
+                report.error_code, "LBR-CLI-002",
+                "expected LBR-CLI-002 for {args:?}, got report={report:?}"
+            );
+            assert!(
+                report.message.contains("--format cannot be combined"),
+                "unexpected message for {args:?}: {}",
+                report.message
+            );
+        }
+    }
+}
+
+/// LF-06C AC5 (issues/542.md): every CLI mutual-exclusion rejection from LF-06B
+/// (`-s`, `--stage`, `-o`, `-t`, `--deduplicate`, `--eol`) emits empty stdout.
+#[test]
+fn lf06c_incompatible_flags_stdout() {
+    let repo = setup_lf06b_filter_repo();
+    let root = repo.path();
+
+    for flag in [
+        "-s",
+        "--stage",
+        "-o",
+        "--others",
+        "-t",
+        "--deduplicate",
+        "--eol",
+    ] {
+        let out = run_libra_command(&["ls-files", flag, "--format=%(path)"], root);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "expected exit 129 for {flag} + --format"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty when {flag} + --format is rejected, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared read-only persistent-state snapshot helper for LF-07 / LF-06A
+// ---------------------------------------------------------------------------
+
+fn snapshot_repo_persistent_state(base: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use std::collections::BTreeMap;
+
+    let mut out = BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let rel = p
+                .strip_prefix(base)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.starts_with(".libra-test-home")
+                || rel.ends_with(".lock")
+                || rel.ends_with("-wal")
+                || rel.ends_with("-shm")
+                || rel.ends_with("-journal")
+                || rel == ".libra/libra.db"
+                || rel == ".libra/libra.redb"
+                || rel.starts_with(".libra/redb/")
+                || rel.starts_with(".libra/object-index-repair-locks")
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(base, &p, out);
+            } else if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&p) {
+                    out.insert(
+                        format!("symlink:{rel}"),
+                        target.to_string_lossy().as_bytes().to_vec(),
+                    );
+                }
+            } else if meta.is_file()
+                && let Ok(bytes) = fs::read(&p)
+            {
+                out.insert(rel, bytes);
+            }
+        }
+    }
+    walk(base, base, &mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// LF-07 (issues/542.md): `--with-tree=<tree-ish>` read-only overlay
+// ---------------------------------------------------------------------------
+
+fn setup_lf07_repo(object_format: Option<&str>) -> tempfile::TempDir {
+    let repo = tempdir().expect("lf07 repo");
+    let root = repo.path();
+    match object_format {
+        Some(fmt) => super::init_repo_via_cli_with_format(root, fmt),
+        None => init_repo_via_cli(root),
+    }
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    fs::write(root.join("retained.txt"), "retained-v1\n").unwrap();
+    fs::write(root.join("removed.txt"), "removed-v1\n").unwrap();
+    fs::write(root.join("dir/keep.txt"), "keep-v1\n").unwrap();
+    fs::write(root.join("dir/sub/nested.txt"), "nested-v1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(root.join("exec.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(root.join("exec.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(root.join("exec.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    }
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "add",
+                "retained.txt",
+                "removed.txt",
+                "dir/keep.txt",
+                "dir/sub/nested.txt",
+                "exec.sh",
+            ],
+            root,
+        ),
+        "add lf07 base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "lf07 base", "--no-verify"], root),
+        "commit lf07 base",
+    );
+
+    // Remove `removed.txt`, `dir/sub/nested.txt`, and `exec.sh` from index + worktree.
+    assert_cli_success(
+        &run_libra_command(
+            &["rm", "removed.txt", "dir/sub/nested.txt", "exec.sh"],
+            root,
+        ),
+        "rm lf07 paths",
+    );
+    // Modify and re-stage `retained.txt` so index OID differs from HEAD OID.
+    fs::write(root.join("retained.txt"), "retained-v2-staged\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "retained.txt"], root),
+        "stage retained v2",
+    );
+    // Stage a brand-new file absent from HEAD.
+    fs::write(root.join("added.txt"), "added-v1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "added.txt"], root),
+        "stage added",
+    );
+    repo
+}
+
+/// LF-07 AC1–AC6 (issues/542.md): `--with-tree=<tree-ish>` overlays paths
+/// removed since `<tree-ish>` into listing and `--error-unmatch`, keeps index
+/// OID for retained paths, respects subdir/pathspec/filters, and rejects
+/// `-u`/`--unmerged`/`-s`/`--stage` with exit 128.
+#[test]
+fn lf07_overlay_contract() {
+    let repo = setup_lf07_repo(None);
+    let root = repo.path();
+
+    // Plain `ls-files` only has the remaining staged entries.
+    let plain = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&plain, "plain ls-files");
+    assert_eq!(
+        stdout_lines(&plain),
+        vec!["added.txt", "dir/keep.txt", "retained.txt"]
+    );
+
+    // AC1: `--with-tree=HEAD` restores removed paths into the read-only listing.
+    let with_head = run_libra_command(&["ls-files", "--with-tree=HEAD"], root);
+    assert_cli_success(&with_head, "ls-files --with-tree=HEAD");
+    assert_eq!(
+        stdout_lines(&with_head),
+        vec![
+            "added.txt",
+            "dir/keep.txt",
+            "dir/sub/nested.txt",
+            "exec.sh",
+            "removed.txt",
+            "retained.txt",
+        ]
+    );
+
+    // Raw tree OID (`HEAD^{tree}`) yields byte-identical output.
+    let tree_rev = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
+    assert_cli_success(&tree_rev, "rev-parse HEAD^{tree}");
+    let tree_oid = String::from_utf8_lossy(&tree_rev.stdout).trim().to_string();
+    let with_tree_oid = run_libra_command(&["ls-files", &format!("--with-tree={tree_oid}")], root);
+    assert_cli_success(&with_tree_oid, "ls-files --with-tree=<tree-oid>");
+    assert_eq!(with_tree_oid.stdout, with_head.stdout);
+
+    // AC2: `--error-unmatch` matches overlaid removed paths and exits 0.
+    let unmatch_ok = run_libra_command(
+        &[
+            "ls-files",
+            "--with-tree=HEAD",
+            "--error-unmatch",
+            "removed.txt",
+            "dir/sub/nested.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&unmatch_ok, "--with-tree=HEAD --error-unmatch removed");
+    assert_eq!(
+        stdout_lines(&unmatch_ok),
+        vec!["dir/sub/nested.txt", "removed.txt"]
+    );
+
+    // Unmatched pathspec still prints matched overlaid paths first, then exits 1.
+    let unmatch_partial = run_libra_command(
+        &[
+            "ls-files",
+            "--with-tree=HEAD",
+            "--error-unmatch",
+            "removed.txt",
+            "still-missing.txt",
+        ],
+        root,
+    );
+    assert_eq!(unmatch_partial.status.code(), Some(1));
+    assert_eq!(stdout_lines(&unmatch_partial), vec!["removed.txt"]);
+
+    // AC3: for retained path `retained.txt`, `%(objectname)` uses the INDEX OID
+    // (NOT HEAD's OID), while overlaid `removed.txt` uses HEAD's OID at stage 1.
+    let index_retained_oid = String::from_utf8_lossy(
+        &run_libra_command(
+            &["ls-files", "--format=%(objectname)", "retained.txt"],
+            root,
+        )
+        .stdout,
+    )
+    .trim()
+    .to_string();
+    let head_retained_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:retained.txt"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let head_removed_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:removed.txt"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_ne!(
+        index_retained_oid, head_retained_oid,
+        "precondition: staged retained.txt OID must differ from HEAD"
+    );
+
+    let fmt_out = run_libra_command(
+        &[
+            "ls-files",
+            "--with-tree=HEAD",
+            "--format=%(objectmode) %(objectname) %(stage) %(path)",
+            "retained.txt",
+            "removed.txt",
+            "exec.sh",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_out, "--with-tree=HEAD --format");
+    let fmt_lines = stdout_lines(&fmt_out);
+    assert!(
+        fmt_lines.contains(&format!("100644 {index_retained_oid} 0 retained.txt")),
+        "retained path must keep index OID and stage 0: {fmt_lines:?}"
+    );
+    assert!(
+        fmt_lines.contains(&format!("100644 {head_removed_oid} 1 removed.txt")),
+        "overlaid removed path must use tree OID at stage 1: {fmt_lines:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        fmt_lines
+            .iter()
+            .any(|l| l.starts_with("100755 ") && l.ends_with(" 1 exec.sh")),
+        "overlaid executable file must preserve 100755 mode: {fmt_lines:?}"
+    );
+
+    // Subdir cwd & pathspec work identically to Git.
+    let sub_out = run_libra_command(&["ls-files", "--with-tree=HEAD"], &root.join("dir"));
+    assert_cli_success(&sub_out, "subdir --with-tree=HEAD");
+    assert_eq!(stdout_lines(&sub_out), vec!["keep.txt", "sub/nested.txt"]);
+
+    let ps_out = run_libra_command(&["ls-files", "--with-tree=HEAD", "dir/"], root);
+    assert_cli_success(&ps_out, "pathspec dir/ --with-tree=HEAD");
+    assert_eq!(
+        stdout_lines(&ps_out),
+        vec!["dir/keep.txt", "dir/sub/nested.txt"]
+    );
+
+    // `-d` sees overlaid removed paths as deleted from worktree.
+    let del_out = run_libra_command(&["ls-files", "--with-tree=HEAD", "-d"], root);
+    assert_cli_success(&del_out, "--with-tree=HEAD -d");
+    assert_eq!(
+        stdout_lines(&del_out),
+        vec!["dir/sub/nested.txt", "exec.sh", "removed.txt"]
+    );
+
+    // AC4, AC5, AC6: `--with-tree=HEAD` combined with `-u`/`--unmerged`/`-s`/`--stage`
+    // is rejected with exit 128 and empty stdout.
+    for incompatible in ["-u", "--unmerged", "-s", "--stage"] {
+        let out = run_libra_command(&["ls-files", "--with-tree=HEAD", incompatible], root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for --with-tree=HEAD {incompatible}, got status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty for rejected --with-tree=HEAD {incompatible}, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// LF-07 read-only gate (SHA-1): `--with-tree` never mutates index, objects,
+/// refs, or worktree.
+#[test]
+fn lf07_sha1_read_only() {
+    let repo = setup_lf07_repo(None);
+    let root = repo.path();
+
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_repo_persistent_state(root);
+
+    assert_cli_success(
+        &run_libra_command(&["ls-files", "--with-tree=HEAD"], root),
+        "sha1 --with-tree=HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "ls-files",
+                "--with-tree=HEAD",
+                "--error-unmatch",
+                "removed.txt",
+            ],
+            root,
+        ),
+        "sha1 --with-tree=HEAD --error-unmatch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "ls-files",
+                "--with-tree=HEAD",
+                "--format=%(objectname) %(path)",
+            ],
+            root,
+        ),
+        "sha1 --with-tree=HEAD --format",
+    );
+    let rejected = run_libra_command(&["ls-files", "--with-tree=HEAD", "-u"], root);
+    assert_eq!(rejected.status.code(), Some(128));
+
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_repo_persistent_state(root);
+    assert_eq!(
+        refs_after, refs_before,
+        "--with-tree must not mutate refs (SHA-1)"
+    );
+    assert_eq!(
+        after, before,
+        "--with-tree must remain strictly read-only (SHA-1)"
+    );
+}
+
+/// LF-07 AC7 & AC8 (issues/542.md): SHA-256 repository resolves objects by
+/// SHA-256 hash kind and leaves persistent state completely untouched.
+#[test]
+fn lf07_sha256_read_only() {
+    let repo = setup_lf07_repo(Some("sha256"));
+    let root = repo.path();
+
+    let tree_rev = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
+    assert_cli_success(&tree_rev, "sha256 rev-parse HEAD^{tree}");
+    let tree_oid = String::from_utf8_lossy(&tree_rev.stdout).trim().to_string();
+    assert_eq!(
+        tree_oid.len(),
+        64,
+        "SHA-256 tree OID must be 64 hex chars, got: {tree_oid}"
+    );
+
+    let index_retained_oid = String::from_utf8_lossy(
+        &run_libra_command(
+            &["ls-files", "--format=%(objectname)", "retained.txt"],
+            root,
+        )
+        .stdout,
+    )
+    .trim()
+    .to_string();
+    let head_retained_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:retained.txt"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let head_removed_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:removed.txt"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(index_retained_oid.len(), 64);
+    assert_eq!(head_removed_oid.len(), 64);
+    assert_ne!(index_retained_oid, head_retained_oid);
+
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_repo_persistent_state(root);
+
+    let by_head = run_libra_command(&["ls-files", "--with-tree=HEAD"], root);
+    assert_cli_success(&by_head, "sha256 --with-tree=HEAD");
+    assert_eq!(
+        stdout_lines(&by_head),
+        vec![
+            "added.txt",
+            "dir/keep.txt",
+            "dir/sub/nested.txt",
+            "exec.sh",
+            "removed.txt",
+            "retained.txt",
+        ]
+    );
+
+    let by_oid = run_libra_command(&["ls-files", &format!("--with-tree={tree_oid}")], root);
+    assert_cli_success(&by_oid, "sha256 --with-tree=<oid>");
+    assert_eq!(by_oid.stdout, by_head.stdout);
+
+    let fmt_out = run_libra_command(
+        &[
+            "ls-files",
+            "--with-tree=HEAD",
+            "--format=%(objectname) %(stage) %(path)",
+            "retained.txt",
+            "removed.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_out, "sha256 --with-tree=HEAD --format");
+    assert_eq!(
+        stdout_lines(&fmt_out),
+        vec![
+            format!("{head_removed_oid} 1 removed.txt"),
+            format!("{index_retained_oid} 0 retained.txt"),
+        ]
+    );
+
+    let unmatch = run_libra_command(
+        &[
+            "ls-files",
+            "--with-tree=HEAD",
+            "--error-unmatch",
+            "removed.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&unmatch, "sha256 --with-tree=HEAD --error-unmatch");
+    assert_eq!(stdout_lines(&unmatch), vec!["removed.txt"]);
+
+    let rejected = run_libra_command(&["ls-files", "--with-tree=HEAD", "-s"], root);
+    assert_eq!(rejected.status.code(), Some(128));
+    assert!(rejected.stdout.is_empty());
+
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_repo_persistent_state(root);
+    assert_eq!(
+        refs_after, refs_before,
+        "--with-tree must not mutate refs (SHA-256)"
+    );
+    assert_eq!(
+        after, before,
+        "--with-tree must remain strictly read-only (SHA-256)"
+    );
+}
+
+/// LF-07 error gate (issues/542.md): invalid/missing tree-ish, non-tree object,
+/// and missing/corrupt subtree objects fail closed with non-zero exit and empty
+/// stdout (never leaking a partial overlaid listing).
+#[test]
+fn lf07_missing_object() {
+    let repo = setup_lf07_repo(None);
+    let root = repo.path();
+
+    let blob_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:removed.txt"], root).stdout,
+    )
+    .trim()
+    .to_string();
+
+    for bad_spec in [
+        "nonexistent-ref",
+        "0000000000000000000000000000000000000000",
+        blob_oid.as_str(),
+    ] {
+        let out = run_libra_command(&["ls-files", &format!("--with-tree={bad_spec}")], root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for --with-tree={bad_spec}, got status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty for --with-tree={bad_spec}, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Corrupt a nested subtree object (`HEAD:dir/sub`) so tree expansion fails
+    // mid-traversal; stdout must remain completely empty (no partial list).
+    let sub_tree_rev = run_libra_command(&["rev-parse", "HEAD:dir/sub"], root);
+    assert_cli_success(&sub_tree_rev, "rev-parse HEAD:dir/sub");
+    let sub_tree_oid = String::from_utf8_lossy(&sub_tree_rev.stdout)
+        .trim()
+        .to_string();
+    let loose_obj = root
+        .join(".libra/objects")
+        .join(&sub_tree_oid[..2])
+        .join(&sub_tree_oid[2..]);
+    assert!(
+        loose_obj.exists(),
+        "expected loose subtree object at {}",
+        loose_obj.display()
+    );
+    fs::remove_file(&loose_obj).expect("remove loose subtree object");
+
+    let missing_sub = run_libra_command(&["ls-files", "--with-tree=HEAD"], root);
+    assert_eq!(
+        missing_sub.status.code(),
+        Some(128),
+        "missing subtree must fail with exit 128, stderr={}",
+        String::from_utf8_lossy(&missing_sub.stderr)
+    );
+    assert!(
+        missing_sub.stdout.is_empty(),
+        "missing subtree must not emit partial stdout, got: {:?}",
+        String::from_utf8_lossy(&missing_sub.stdout)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LF-10 & LF-06A (issues/542.md): `--eol` attribute column and EOL format atoms
+// ---------------------------------------------------------------------------
+
+fn setup_lf10_eol_attr_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("lf10 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(
+        root.join(".gitattributes"),
+        "\
+a_text_lf.txt text eol=lf
+b_text_crlf.txt text eol=crlf
+c_text.txt text
+d_auto.txt text=auto
+e_auto_lf.txt text=auto eol=lf
+f_auto_crlf.txt text=auto eol=crlf
+g_ntext.txt -text
+h_ntext_lf.txt -text eol=lf
+i_only_lf.txt eol=lf
+j_binary.bin binary
+k_unspec.txt !text
+l_crlf_input.txt crlf=input
+m_info_override.txt -text
+",
+    )
+    .unwrap();
+    fs::write(root.join("sub/.gitattributes"), "*.txt text eol=crlf\n").unwrap();
+    fs::create_dir_all(root.join(".libra/info")).unwrap();
+    fs::write(
+        root.join(".libra/info/attributes"),
+        "m_info_override.txt text eol=lf\n",
+    )
+    .unwrap();
+
+    for name in [
+        "a_text_lf.txt",
+        "b_text_crlf.txt",
+        "c_text.txt",
+        "d_auto.txt",
+        "e_auto_lf.txt",
+        "f_auto_crlf.txt",
+        "g_ntext.txt",
+        "h_ntext_lf.txt",
+        "i_only_lf.txt",
+        "k_unspec.txt",
+        "l_crlf_input.txt",
+        "m_info_override.txt",
+        "n_no_rule.txt",
+    ] {
+        fs::write(root.join(name), b"line1\nline2\n").unwrap();
+    }
+    fs::write(root.join("j_binary.bin"), b"\x00\x01\x02\n").unwrap();
+    fs::write(root.join("raw_crlf.dat"), b"x\r\ny\r\n").unwrap();
+    fs::write(root.join("sub/crlf.txt"), b"x\r\ny\r\n").unwrap();
+    fs::write(root.join("sub/mixed.txt"), b"x\ny\r\n").unwrap();
+    fs::write(root.join("sub/none.txt"), b"noeol").unwrap();
+
+    assert_cli_success(&run_libra_command(&["add", "."], root), "add lf10 files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "lf10 base", "--no-verify"], root),
+        "commit lf10 base",
+    );
+
+    // Diverge index vs worktree for `c_text.txt` (LF in index, CRLF in worktree)
+    // and delete `n_no_rule.txt` from worktree (LF in index, empty in worktree).
+    fs::write(root.join("c_text.txt"), b"line1\r\nline2\r\n").unwrap();
+    fs::remove_file(root.join("n_no_rule.txt")).unwrap();
+    repo
+}
+
+/// LF-10 AC1–AC6 (issues/542.md): `ls-files --eol` populates `attr/` for
+/// `text eol=lf`, bare `text`, `-text`, `binary`, `text=auto`, `eol=lf`,
+/// unset/unspecified, subdir `.gitattributes`, and `.libra/info/attributes`
+/// while preserving `i/` and `w/` classifications byte-for-byte with Git 2.56.0.
+#[test]
+fn lf10_eol_attribute_states() {
+    let repo = setup_lf10_eol_attr_repo();
+    let root = repo.path();
+
+    let out = run_libra_command(&["ls-files", "--eol"], root);
+    assert_cli_success(&out, "ls-files --eol");
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    let expected_rows: &[(&str, &str, &str, &str)] = &[
+        ("a_text_lf.txt", "lf", "lf", "text eol=lf"),
+        ("b_text_crlf.txt", "lf", "lf", "text eol=crlf"),
+        ("c_text.txt", "lf", "crlf", "text"),
+        ("d_auto.txt", "lf", "lf", "text=auto"),
+        ("e_auto_lf.txt", "lf", "lf", "text=auto eol=lf"),
+        ("f_auto_crlf.txt", "lf", "lf", "text=auto eol=crlf"),
+        ("g_ntext.txt", "lf", "lf", "-text"),
+        ("h_ntext_lf.txt", "lf", "lf", "-text"),
+        ("i_only_lf.txt", "lf", "lf", "text eol=lf"),
+        ("j_binary.bin", "-text", "-text", "-text"),
+        ("k_unspec.txt", "lf", "lf", ""),
+        ("l_crlf_input.txt", "lf", "lf", "text eol=lf"),
+        ("m_info_override.txt", "lf", "lf", "text eol=lf"),
+        ("n_no_rule.txt", "lf", "", ""),
+        ("raw_crlf.dat", "crlf", "crlf", ""),
+        ("sub/crlf.txt", "lf", "crlf", "text eol=crlf"),
+        ("sub/mixed.txt", "lf", "mixed", "text eol=crlf"),
+        ("sub/none.txt", "none", "none", "text eol=crlf"),
+    ];
+    for (path, i_eol, w_eol, attr) in expected_rows {
+        let expected = format!("i/{i_eol:<5} w/{w_eol:<5} attr/{attr:<17}\t{path}");
+        assert!(
+            text.lines().any(|line| line == expected),
+            "expected line {expected:?} in:\n{text}"
+        );
+    }
+
+    // `-t --eol` keeps status tag before `i/ w/ attr/` column.
+    let tagged = run_libra_command(&["ls-files", "-t", "--eol", "a_text_lf.txt"], root);
+    assert_cli_success(&tagged, "ls-files -t --eol");
+    assert_eq!(
+        String::from_utf8_lossy(&tagged.stdout),
+        format!(
+            "H i/{:<5} w/{:<5} attr/{:<17}\ta_text_lf.txt\n",
+            "lf", "lf", "text eol=lf"
+        )
+    );
+}
+
+/// LF-10 AC7 (issues/542.md): `-s --eol` and `--stage --eol` render the
+/// populated `attr/` column immediately after the stage header and before the path.
+#[test]
+fn lf10_stage_eol_attributes() {
+    let repo = setup_lf10_eol_attr_repo();
+    let root = repo.path();
+
+    for flag in ["-s", "--stage"] {
+        let out = run_libra_command(
+            &[
+                "ls-files",
+                flag,
+                "--eol",
+                "a_text_lf.txt",
+                "g_ntext.txt",
+                "k_unspec.txt",
+            ],
+            root,
+        );
+        assert_cli_success(&out, &format!("ls-files {flag} --eol"));
+        let lines = stdout_lines(&out);
+        assert_eq!(lines.len(), 3, "expected 3 lines, got: {lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                "\ti/{:<5} w/{:<5} attr/{:<17}\ta_text_lf.txt",
+                "lf", "lf", "text eol=lf"
+            )),
+            "unexpected {flag} --eol line 0: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with(&format!(
+                "\ti/{:<5} w/{:<5} attr/{:<17}\tg_ntext.txt",
+                "lf", "lf", "-text"
+            )),
+            "unexpected {flag} --eol line 1: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].ends_with(&format!(
+                "\ti/{:<5} w/{:<5} attr/{:<17}\tk_unspec.txt",
+                "lf", "lf", ""
+            )),
+            "unexpected {flag} --eol line 2: {:?}",
+            lines[2]
+        );
+    }
+}
+
+/// Normalize `--eol` output per upstream `TC-3395.md:18`:
+/// `sed -e 's/\t/ /g' -e 's/  */ /g'`.
+fn normalize_tc3395_eol_output(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let mut prev_space = false;
+        for ch in body.chars() {
+            let mapped = if ch == '\t' { ' ' } else { ch };
+            if mapped == ' ' {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(mapped);
+                prev_space = false;
+            }
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
+/// LF-06A AC1–AC5 (issues/542.md, TC-3395): `%(eolinfo:index)`,
+/// `%(eolinfo:worktree)`, and `%(eolattr)` match Git 2.56.0 golden output,
+/// preserve internal single spaces (`text eol=lf`), match normalized `--eol`
+/// byte-for-byte, and safely handle missing/unreadable/symlink/directory/FIFO
+/// worktree paths without escaping or hanging.
+#[test]
+fn lf06a_eol_contract() {
+    let repo = setup_lf10_eol_attr_repo();
+    let root = repo.path();
+
+    // AC4: `%(eolattr)` preserves the internal single space in `text eol=lf`.
+    let attr_only = run_libra_command(&["ls-files", "--format=%(eolattr)", "a_text_lf.txt"], root);
+    assert_cli_success(&attr_only, "--format=%(eolattr) a_text_lf.txt");
+    assert_eq!(attr_only.stdout, b"text eol=lf\n");
+
+    // AC1, AC2, AC3, AC5: exact TC-3395 parity between normalized `--eol` and
+    // `--format="i/%(eolinfo:index) w/%(eolinfo:worktree) attr/%(eolattr) %(path)"`.
+    let eol_out = run_libra_command(&["ls-files", "--eol"], root);
+    assert_cli_success(&eol_out, "ls-files --eol");
+    let fmt_out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=i/%(eolinfo:index) w/%(eolinfo:worktree) attr/%(eolattr) %(path)",
+        ],
+        root,
+    );
+    assert_cli_success(&fmt_out, "ls-files --format eol atoms");
+    assert_eq!(
+        normalize_tc3395_eol_output(&eol_out.stdout),
+        String::from_utf8_lossy(&fmt_out.stdout),
+        "normalized --eol must match --format EOL output byte-for-byte (TC-3395)"
+    );
+
+    // Repeated atoms in a single format string reuse cached per-entry values consistently.
+    let dup_atoms = run_libra_command(
+        &[
+            "ls-files",
+            "--format=%(eolinfo:index)|%(eolinfo:index)|%(eolinfo:worktree)|%(eolinfo:worktree)|%(eolattr)|%(eolattr)",
+            "c_text.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&dup_atoms, "repeated eol atoms");
+    assert_eq!(dup_atoms.stdout, b"lf|lf|crlf|crlf|text|text\n");
+
+    // Invalid eolinfo / eolattr variants fail closed with exit 128 and empty stdout.
+    for bad in [
+        "%(eolinfo)",
+        "%(eolinfo:)",
+        "%(eolinfo:bad)",
+        "%(eolattr:bad)",
+    ] {
+        let out = run_libra_command(&["ls-files", &format!("--format={bad}")], root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for {bad}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty for {bad}");
+    }
+
+    // Safety cases: missing file, directory replacement, symlink, unreadable file, FIFO.
+    // Missing worktree file (`n_no_rule.txt`) -> `i=lf`, `w=` (empty).
+    let missing_out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+            "n_no_rule.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&missing_out, "missing worktree eol format");
+    assert_eq!(missing_out.stdout, b"i=[lf] w=[] a=[] n_no_rule.txt\n");
+
+    // Directory replacing a tracked file -> `w=[]`, `i=[lf]`, `a=[text]`.
+    fs::remove_file(root.join("c_text.txt")).unwrap();
+    fs::create_dir(root.join("c_text.txt")).unwrap();
+    let dir_out = run_libra_command(
+        &[
+            "ls-files",
+            "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+            "c_text.txt",
+        ],
+        root,
+    );
+    assert_cli_success(&dir_out, "dir-replaced worktree eol format");
+    assert_eq!(dir_out.stdout, b"i=[lf] w=[] a=[text] c_text.txt\n");
+    fs::remove_dir(root.join("c_text.txt")).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Tracked symlink -> `i=[]`, `w=[]`, `a=[text eol=crlf]` (sub/*.txt).
+        symlink("../a_text_lf.txt", root.join("sub/sym.txt")).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "sub/sym.txt"], root),
+            "add tracked symlink",
+        );
+        let sym_out = run_libra_command(
+            &[
+                "ls-files",
+                "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+                "sub/sym.txt",
+            ],
+            root,
+        );
+        assert_cli_success(&sym_out, "symlink eol format");
+        assert_eq!(sym_out.stdout, b"i=[] w=[] a=[text eol=crlf] sub/sym.txt\n");
+
+        // Regular tracked file swapped with a symlink in worktree -> must NOT follow symlink!
+        fs::remove_file(root.join("d_auto.txt")).unwrap();
+        symlink("a_text_lf.txt", root.join("d_auto.txt")).unwrap();
+        let swapped_sym = run_libra_command(
+            &[
+                "ls-files",
+                "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+                "d_auto.txt",
+            ],
+            root,
+        );
+        assert_cli_success(&swapped_sym, "worktree symlink swap eol format");
+        assert_eq!(
+            swapped_sym.stdout,
+            b"i=[lf] w=[] a=[text=auto] d_auto.txt\n"
+        );
+
+        // FIFO replacing a tracked file -> must NOT hang, must return `w=[]`!
+        let fifo_path = root.join("b_text_crlf.txt");
+        fs::remove_file(&fifo_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should execute");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_out = run_libra_command(
+            &[
+                "ls-files",
+                "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+                "b_text_crlf.txt",
+            ],
+            root,
+        );
+        assert_cli_success(&fifo_out, "fifo eol format must not hang");
+        assert_eq!(
+            fifo_out.stdout,
+            b"i=[lf] w=[] a=[text eol=crlf] b_text_crlf.txt\n"
+        );
+        fs::remove_file(&fifo_path).unwrap();
+
+        // Unreadable worktree file (`chmod 000`) -> `w=[]` (under non-root UID).
+        // SAFETY: `geteuid` has no preconditions and returns the caller's effective UID.
+        if unsafe { libc::geteuid() } != 0 {
+            let unread = root.join("e_auto_lf.txt");
+            fs::set_permissions(&unread, fs::Permissions::from_mode(0o000)).unwrap();
+            let unread_out = run_libra_command(
+                &[
+                    "ls-files",
+                    "--format=i=[%(eolinfo:index)] w=[%(eolinfo:worktree)] a=[%(eolattr)] %(path)",
+                    "e_auto_lf.txt",
+                ],
+                root,
+            );
+            fs::set_permissions(&unread, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_cli_success(&unread_out, "unreadable worktree eol format");
+            assert_eq!(
+                unread_out.stdout,
+                b"i=[lf] w=[] a=[text=auto eol=lf] e_auto_lf.txt\n"
+            );
+        }
+    }
+}
+
+/// LF-06A read-only gate (issues/542.md): EOL format atoms and `--eol` never
+/// mutate refs, index, objects, or working tree.
+#[test]
+fn lf06a_read_only() {
+    let repo = setup_lf10_eol_attr_repo();
+    let root = repo.path();
+
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_repo_persistent_state(root);
+
+    assert_cli_success(
+        &run_libra_command(&["ls-files", "--eol"], root),
+        "ls-files --eol",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "ls-files",
+                "--format=i/%(eolinfo:index) w/%(eolinfo:worktree) attr/%(eolattr) %(path)",
+            ],
+            root,
+        ),
+        "ls-files --format eol",
+    );
+
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_repo_persistent_state(root);
+    assert_eq!(
+        refs_after, refs_before,
+        "ls-files --format EOL atoms must not mutate refs"
+    );
+    assert_eq!(
+        after, before,
+        "ls-files --format EOL atoms must remain strictly read-only"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lf10_eolattr_blocks_symlink_and_fifo_gitattributes() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = tempdir().expect("create scratch dir");
+    let outside = scratch.path().join("outside");
+    let home = scratch.path().join("home");
+    let root = scratch.path().join("repo");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&root).expect("create repo");
+    fs::write(outside.join("outside.attrs"), "*.txt text eol=crlf\n").expect("write outside.attrs");
+
+    let run_in_repo = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", scratch.path().join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", scratch.path().join("system.db"))
+            .output()
+            .expect("run libra")
+    };
+
+    assert_cli_success(&run_in_repo(&["init"]), "init");
+    assert_cli_success(
+        &run_in_repo(&["config", "user.name", "LF Tester"]),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_in_repo(&["config", "user.email", "lf@example.com"]),
+        "user.email",
+    );
+    fs::write(root.join("sample.txt"), "hello\n").expect("write sample.txt");
+    assert_cli_success(&run_in_repo(&["add", "sample.txt"]), "add sample.txt");
+
+    // 1. Symlinked .gitattributes pointing outside worktree must NOT be followed.
+    symlink(outside.join("outside.attrs"), root.join(".gitattributes"))
+        .expect("symlink .gitattributes");
+    let sym_out = run_in_repo(&["ls-files", "--format=a=[%(eolattr)] %(path)", "sample.txt"]);
+    assert_cli_success(&sym_out, "ls-files symlink .gitattributes");
+    assert_eq!(
+        sym_out.stdout, b"a=[] sample.txt\n",
+        "symlinked .gitattributes outside worktree must be ignored"
+    );
+    fs::remove_file(root.join(".gitattributes")).expect("remove symlink .gitattributes");
+
+    // 2. FIFO .gitattributes must NOT hang.
+    let fifo_path = root.join(".gitattributes");
+    let c_path =
+        std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).expect("valid fifo path");
+    // SAFETY: valid NUL-terminated path with mode 0600.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo .gitattributes should succeed");
+    let fifo_out = run_in_repo(&["ls-files", "--format=a=[%(eolattr)] %(path)", "sample.txt"]);
+    assert_cli_success(&fifo_out, "ls-files fifo .gitattributes must not hang");
+    assert_eq!(
+        fifo_out.stdout, b"a=[] sample.txt\n",
+        "FIFO .gitattributes must be skipped without blocking"
+    );
+}

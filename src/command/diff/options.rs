@@ -83,9 +83,12 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
     // Read after the prefix keys: the pinned read-failure contract
     // (`diff_prefix_read_failure_names_the_key_before_progress`) names
     // `diff.srcPrefix` as the first key to surface an unreadable cascade.
-    let rename_limit = configured_diff_rename_limit()
-        .await?
-        .unwrap_or(super::DEFAULT_RENAME_LIMIT);
+    let rename_limit = match resolve_cli_rename_limit(args)? {
+        Some(limit) => limit,
+        None => configured_diff_rename_limit()
+            .await?
+            .unwrap_or(super::DEFAULT_RENAME_LIMIT),
+    };
     let rename_comparison_budget = configured_diff_rename_comparison_budget().await?;
     let color_moved_ws = parse_color_moved_ws(&args.color_moved_ws)?;
     Ok(ResolvedDiffConfig {
@@ -96,6 +99,23 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
         color_moved_ws,
         prefixes,
     })
+}
+
+/// Parse CLI `-l <N>`: integer (with optional Git `k`/`m`/`g` suffix);
+/// `0` and negative values mean unlimited (`0`), matching Git's `diff -l`.
+pub(super) fn resolve_cli_rename_limit(args: &DiffArgs) -> Result<Option<usize>, DiffError> {
+    let Some(raw) = args.rename_limit.as_deref() else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    let number = crate::internal::config::parse_git_config_int(&normalized)
+        .ok_or_else(|| DiffError::InvalidRenameLimit(raw.to_string()))?;
+    if number <= 0 {
+        return Ok(Some(0));
+    }
+    let limit =
+        usize::try_from(number).map_err(|_| DiffError::InvalidRenameLimit(raw.to_string()))?;
+    Ok(Some(limit))
 }
 
 /// `diff.renameLimit`: non-negative integer; `0` disables the per-side cap;
@@ -334,7 +354,27 @@ pub(crate) fn parse_rename_score(raw: &str) -> Result<u32, DiffError> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rename_score;
+    use super::{DiffArgs, parse_rename_score, resolve_cli_rename_limit};
+
+    #[test]
+    fn cli_rename_limit_parses_non_negative_negative_and_rejects_invalid() {
+        let parse = |val: Option<&str>| {
+            let args = DiffArgs {
+                rename_limit: val.map(str::to_string),
+                ..DiffArgs::default()
+            };
+            resolve_cli_rename_limit(&args)
+        };
+        assert_eq!(parse(None).unwrap(), None);
+        assert_eq!(parse(Some("0")).unwrap(), Some(0));
+        assert_eq!(parse(Some("1")).unwrap(), Some(1));
+        assert_eq!(parse(Some("1k")).unwrap(), Some(1024));
+        assert_eq!(parse(Some("-1")).unwrap(), Some(0));
+        assert_eq!(parse(Some("-100")).unwrap(), Some(0));
+        assert!(parse(Some("abc")).is_err());
+        assert!(parse(Some("")).is_err());
+        assert!(parse(Some("99999999999999999999999999999")).is_err());
+    }
 
     /// Git `diff.c parse_num` parity pins, including the five-significant-
     /// digit scale cutoff (2026-08-05 R0-4 review): digits past the fifth

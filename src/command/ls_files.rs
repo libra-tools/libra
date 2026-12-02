@@ -8,14 +8,22 @@ use std::{
 };
 
 use clap::Parser;
-use git_internal::internal::{index::Index, object::blob::Blob};
+use git_internal::{
+    hash::ObjectHash,
+    internal::{
+        index::{Index, IndexEntry},
+        object::{blob::Blob, tree::TreeItemMode},
+    },
+};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 
 use crate::{
     command::{load_object, read_worktree_blob_bytes},
     utils::{
+        attributes, beneath,
         error::{CliError, CliResult, StableErrorCode},
+        object_ext,
         output::{OutputConfig, emit_json_data, stdout_write_error},
         path,
         pathspec::{PathspecError, PathspecSet, literal_pathspecs},
@@ -48,7 +56,8 @@ EXAMPLES:
     libra ls-files -t                   Prefix each path with a status tag
     libra ls-files -u                   Show only unmerged (conflict) entries
     libra ls-files --eol                Show index/worktree line-ending info per file
-    libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'  Custom format output";
+    libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'  Custom format output
+    libra ls-files --with-tree=HEAD     Include paths deleted from index since HEAD (read-only)";
 
 #[derive(Parser, Debug)]
 #[command(after_help = LS_FILES_EXAMPLES)]
@@ -152,10 +161,11 @@ pub struct LsFilesArgs {
     #[clap(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "7")]
     pub abbrev: Option<usize>,
 
-    /// Show line-ending info for each cached file: `i/<eol> w/<eol> attr/<attr>`
+    /// Show line-ending info for each file: `i/<eol> w/<eol> attr/<attr>`
     /// before the path, where `<eol>` is `lf`/`crlf`/`mixed`/`none`/`-text` for
-    /// the index blob (`i/`) and the worktree file (`w/`). Line-ending
-    /// attribute reporting is not implemented, so `attr/` is always empty.
+    /// the index blob (`i/`) and the worktree file (`w/`), and `attr/` reports
+    /// effective `text`/`crlf`/`eol` attributes (`text`, `-text`, `text=auto`,
+    /// `text eol=lf`, `text eol=crlf`, etc.).
     #[clap(long)]
     pub eol: bool,
 
@@ -173,10 +183,20 @@ pub struct LsFilesArgs {
 
     /// Format each entry with a custom format string instead of the default
     /// layout. Supported placeholders: `%(path)`, `%(objectmode)`,
-    /// `%(objectname)`, `%(stage)`, `%xNN` (hex byte escape, e.g. `%x09`), and
-    /// `%%`.
+    /// `%(objectname)`, `%(stage)`, `%(eolinfo:index)`, `%(eolinfo:worktree)`,
+    /// `%(eolattr)`, `%xNN` (hex byte escape, e.g. `%x09`), and `%%`.
     #[clap(long = "format", value_name = "FORMAT", overrides_with = "format")]
     pub format: Option<String>,
+
+    /// Pretend that paths removed since `<tree-ish>` are still present in the
+    /// index (read-only memory overlay; never writes the index or working tree).
+    /// Cannot be combined with `-s`/`--stage` or `-u`/`--unmerged`.
+    #[clap(
+        long = "with-tree",
+        value_name = "TREE-ISH",
+        overrides_with = "with_tree"
+    )]
+    pub with_tree: Option<String>,
 
     /// Limit output to files matching the given pathspec(s)
     #[clap(value_name = "pathspec")]
@@ -262,6 +282,9 @@ enum FormatToken {
     ObjectMode,
     ObjectName,
     Stage,
+    EolInfoIndex,
+    EolInfoWorktree,
+    EolAttr,
 }
 
 #[derive(Debug, Clone)]
@@ -274,7 +297,7 @@ fn bad_format_error(detail: impl std::fmt::Display) -> CliError {
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_exit_code(128)
         .with_hint(
-            "supported --format placeholders: %(path), %(objectmode), %(objectname), %(stage), %xNN, %%",
+            "supported --format placeholders: %(path), %(objectmode), %(objectname), %(stage), %(eolinfo:index), %(eolinfo:worktree), %(eolattr), %xNN, %%",
         )
 }
 
@@ -336,6 +359,9 @@ impl CompiledFormat {
                         "objectmode" => FormatToken::ObjectMode,
                         "objectname" => FormatToken::ObjectName,
                         "stage" => FormatToken::Stage,
+                        "eolinfo:index" => FormatToken::EolInfoIndex,
+                        "eolinfo:worktree" => FormatToken::EolInfoWorktree,
+                        "eolattr" => FormatToken::EolAttr,
                         _ => return Err(bad_format_error(format!("%({atom})"))),
                     };
                     tokens.push(token);
@@ -355,13 +381,27 @@ impl CompiledFormat {
         Ok(Self { tokens })
     }
 
+    fn needs_eol_worktree(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, FormatToken::EolInfoWorktree))
+    }
+
+    fn needs_eol_attr(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, FormatToken::EolAttr))
+    }
+
     fn render_entry(
         &self,
         entry: &FileEntry,
         display: &str,
         abbrev: Option<usize>,
+        eol_ctx: &EolContext,
         out: &mut Vec<u8>,
     ) {
+        let mut eol_cache = EntryEolCache::default();
         for token in &self.tokens {
             match token {
                 FormatToken::Literal(bytes) => out.extend_from_slice(bytes),
@@ -385,6 +425,15 @@ impl CompiledFormat {
                         let _ = write!(out, "{stage}");
                     }
                 }
+                FormatToken::EolInfoIndex => {
+                    out.extend_from_slice(eol_cache.index(entry).as_bytes());
+                }
+                FormatToken::EolInfoWorktree => {
+                    out.extend_from_slice(eol_cache.worktree(entry, eol_ctx).as_bytes());
+                }
+                FormatToken::EolAttr => {
+                    out.extend_from_slice(eol_cache.attr(entry, eol_ctx).as_bytes());
+                }
             }
         }
     }
@@ -402,7 +451,7 @@ pub async fn execute(args: LsFilesArgs) -> CliResult<()> {
     // worktree's view.
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
-    let result = run_ls_files(&args, &view, output.is_json())?;
+    let result = run_ls_files(&args, &view, output.is_json()).await?;
     render_output(
         &result.entries,
         result.compiled_format.as_ref(),
@@ -418,7 +467,7 @@ pub async fn execute(args: LsFilesArgs) -> CliResult<()> {
 pub async fn execute_safe(args: LsFilesArgs, output: &OutputConfig) -> CliResult<()> {
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
-    let result = run_ls_files(&args, &view, output.is_json())?;
+    let result = run_ls_files(&args, &view, output.is_json()).await?;
     render_output(
         &result.entries,
         result.compiled_format.as_ref(),
@@ -431,12 +480,106 @@ pub async fn execute_safe(args: LsFilesArgs, output: &OutputConfig) -> CliResult
     Ok(())
 }
 
-fn run_ls_files(
+fn validate_format_combinations(args: &LsFilesArgs, json: bool) -> CliResult<()> {
+    if args.format.is_some() {
+        if args.short || args.stage || args.others || args.tag || args.deduplicate || args.eol {
+            return Err(CliError::fatal(
+                "--format cannot be used with -s, --stage, -o, -t, --deduplicate, --eol",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(129)
+            .with_hint("remove the incompatible display/filter option or omit --format"));
+        }
+        if json {
+            return Err(CliError::fatal(
+                "ls-files --format cannot be combined with --json or --machine",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(129)
+            .with_hint("choose either custom --format text output or JSON/machine output"));
+        }
+    }
+    if args.with_tree.is_some() && (args.unmerged || args.short || args.stage) {
+        return Err(CliError::fatal(
+            "options 'ls-files --with-tree' and '-s/-u' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+        .with_hint("omit --with-tree or remove -s/--stage/-u/--unmerged"));
+    }
+    Ok(())
+}
+
+fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> u32 {
+    match mode {
+        TreeItemMode::Blob => 0o100644,
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Link => 0o120000,
+        TreeItemMode::Commit => 0o160000,
+        TreeItemMode::Tree => 0o040000,
+    }
+}
+
+async fn resolve_with_tree_ish(tree_ish: &str) -> CliResult<ObjectHash> {
+    util::resolve_tree_ish_typed(tree_ish)
+        .await
+        .map_err(|error| match error {
+            util::CommitBaseError::HeadUnborn | util::CommitBaseError::InvalidReference(_) => {
+                CliError::fatal(format!("not a valid tree-ish '{tree_ish}': {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+            }
+            util::CommitBaseError::Ambiguous { name, candidates } => {
+                util::ambiguous_short_oid_error(&name, &candidates)
+            }
+            util::CommitBaseError::ReadFailure(detail) => {
+                CliError::fatal(format!("failed to read tree-ish '{tree_ish}': {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                    .with_exit_code(128)
+            }
+            util::CommitBaseError::CorruptReference(detail) => {
+                CliError::fatal(format!("tree-ish '{tree_ish}' is corrupt: {detail}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_exit_code(128)
+            }
+        })
+}
+
+/// Overlay entries from `<tree-ish>` onto an in-memory [`Index`] view without
+/// mutating disk state: paths already present in the index (at any stage) keep
+/// their index entry/OID, while paths absent from the index are added at
+/// stage 1 (matching Git's `overlay_tree_on_index`).
+async fn overlay_tree_on_index(index: &mut Index, tree_ish: &str) -> CliResult<()> {
+    let tree_id = resolve_with_tree_ish(tree_ish).await?;
+    let items = object_ext::try_load_tree_plain_items_with_mode(&tree_id).map_err(|err| {
+        CliError::fatal(format!("failed to read tree '{tree_ish}': {err}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(128)
+    })?;
+    let existing_paths: HashSet<String> = (0u8..=3)
+        .flat_map(|stage| index.tracked_entries(stage))
+        .map(|entry| entry.name.clone())
+        .collect();
+    for (rel_path, oid, mode) in items {
+        let name = rel_path.to_string_lossy().replace('\\', "/");
+        if existing_paths.contains(&name) {
+            continue;
+        }
+        let mut entry = IndexEntry::new_from_blob(name, oid, 0);
+        entry.mode = tree_item_mode_to_index_mode(mode);
+        entry.flags.stage = 1;
+        index.add(entry);
+    }
+    Ok(())
+}
+
+async fn run_ls_files(
     _args: &LsFilesArgs,
     view: &crate::internal::sparse::SparseView,
     json: bool,
 ) -> CliResult<LsFilesResult> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    validate_format_combinations(_args, json)?;
     let compiled_format = _args
         .format
         .as_deref()
@@ -447,10 +590,13 @@ fn run_ls_files(
     let pathspecs = PathspecSet::from_workdir(&_args.pathspec, &current_dir, &workdir)
         .map_err(pathspec_error_to_cli)?;
 
-    let index = Index::load(path::index()).map_err(|source| {
+    let mut index = Index::load(path::index()).map_err(|source| {
         CliError::fatal(format!("failed to load index: {source}"))
             .with_stable_code(StableErrorCode::RepoCorrupt)
     })?;
+    if let Some(tree_ish) = _args.with_tree.as_deref() {
+        overlay_tree_on_index(&mut index, tree_ish).await?;
+    }
 
     // Explicit `-x <pattern>` / `-X <file>` exclude sources (gitignore syntax),
     // compiled once into an in-memory matcher. They supplement `--exclude-standard`
@@ -1605,6 +1751,14 @@ fn render_output(
                 .with_hint("choose either NUL-delimited text output or JSON/machine output"),
         );
     }
+    if args.format.is_some() && output.is_json() {
+        return Err(CliError::fatal(
+            "ls-files --format cannot be combined with --json or --machine",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(129)
+        .with_hint("choose either custom --format text output or JSON/machine output"));
+    }
     if output.is_json() {
         return emit_json_data("ls-files", &entries.to_vec(), output);
     }
@@ -1621,19 +1775,39 @@ fn render_output(
         .map(Path::to_path_buf)
         .unwrap_or_default();
 
+    let need_worktree_eol =
+        args.eol || compiled_format.is_some_and(CompiledFormat::needs_eol_worktree);
+    let need_attr_eol = args.eol || compiled_format.is_some_and(CompiledFormat::needs_eol_attr);
+    let pinned_root = if need_worktree_eol || need_attr_eol {
+        beneath::open_root(&workdir).ok()
+    } else {
+        None
+    };
+    let eol_ctx = EolContext {
+        attr_resolver: if need_attr_eol {
+            Some(attributes::WorktreeAttributeResolver::with_worktree_root(
+                &workdir,
+                pinned_root.as_ref().and_then(|root| root.try_clone().ok()),
+            ))
+        } else {
+            None
+        },
+        worktree_root: if need_worktree_eol { pinned_root } else { None },
+    };
+
     let mut stdout = std::io::stdout().lock();
     let mut format_buf = Vec::new();
     for entry in entries {
         let display = display_path(&entry.path, &cwd_relative, args.full_name);
         if let Some(compiled) = compiled_format {
             format_buf.clear();
-            compiled.render_entry(entry, &display, args.abbrev, &mut format_buf);
+            compiled.render_entry(entry, &display, args.abbrev, &eol_ctx, &mut format_buf);
             stdout
                 .write_all(&format_buf)
                 .map_err(|source| stdout_write_error("write ls-files output", source))?;
         } else {
             let eol_col = if args.eol {
-                eol_column(entry, &workdir)
+                eol_column(entry, &eol_ctx)
             } else {
                 String::new()
             };
@@ -1696,60 +1870,174 @@ fn render_output(
     Ok(())
 }
 
+/// Bounded read limit for worktree EOL classification (64 MiB) so an
+/// adversarial file cannot trigger unbounded I/O.
+const MAX_EOL_WORKTREE_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+struct EolContext {
+    worktree_root: Option<fs::File>,
+    attr_resolver: Option<attributes::WorktreeAttributeResolver>,
+}
+
+#[derive(Default)]
+struct EntryEolCache {
+    index: Option<&'static str>,
+    worktree: Option<&'static str>,
+    attr: Option<String>,
+}
+
+impl EntryEolCache {
+    fn index(&mut self, entry: &FileEntry) -> &'static str {
+        self.index.get_or_insert_with(|| classify_index_eol(entry))
+    }
+
+    fn worktree(&mut self, entry: &FileEntry, ctx: &EolContext) -> &'static str {
+        self.worktree
+            .get_or_insert_with(|| classify_worktree_eol(entry, ctx.worktree_root.as_ref()))
+    }
+
+    fn attr(&mut self, entry: &FileEntry, ctx: &EolContext) -> &str {
+        self.attr
+            .get_or_insert_with(|| resolve_entry_eol_attr(entry, ctx.attr_resolver.as_ref()))
+            .as_str()
+    }
+}
+
+struct EolStats {
+    nul: u64,
+    cr: u64,
+    crlf: u64,
+    lf: u64,
+    printable: u64,
+    nonprintable: u64,
+    prev_cr: bool,
+}
+
+impl EolStats {
+    fn new() -> Self {
+        Self {
+            nul: 0,
+            cr: 0,
+            crlf: 0,
+            lf: 0,
+            printable: 0,
+            nonprintable: 0,
+            prev_cr: false,
+        }
+    }
+
+    /// Feed a chunk; returns `true` when the stream is already guaranteed
+    /// binary (`-text`) due to NUL or a confirmed lone CR.
+    fn feed(&mut self, data: &[u8]) -> bool {
+        for &c in data {
+            if self.prev_cr {
+                if c == b'\n' {
+                    self.crlf += 1;
+                } else {
+                    return true;
+                }
+                self.prev_cr = false;
+            }
+            match c {
+                b'\r' => {
+                    self.cr += 1;
+                    self.prev_cr = true;
+                }
+                b'\n' => self.lf += 1,
+                127 => self.nonprintable += 1, // DEL
+                0 => {
+                    self.nul += 1;
+                    self.nonprintable += 1;
+                    return true;
+                }
+                // BS, TAB, ESC, FF are treated as printable text controls.
+                8 | 9 | 27 | 12 => self.printable += 1,
+                c if c < 32 => self.nonprintable += 1,
+                _ => self.printable += 1,
+            }
+        }
+        false
+    }
+
+    fn finish(self) -> &'static str {
+        let lonecr = self.cr - self.crlf;
+        let lonelf = self.lf - self.crlf;
+        if self.nul > 0 || lonecr > 0 || (self.printable >> 7) < self.nonprintable {
+            return "-text";
+        }
+        match (self.crlf > 0, lonelf > 0) {
+            (true, true) => "mixed",
+            (true, false) => "crlf",
+            (false, true) => "lf",
+            (false, false) => "none",
+        }
+    }
+}
+
 /// Classify the end-of-line style of a byte buffer, matching Git's `i/`/`w/`
 /// eol labels (Git's `convert.c` text stats). A buffer is BINARY (`-text`) when
 /// it has a NUL, a lone CR (CR not part of CRLF), or too many non-printable
 /// bytes (`printable >> 7 < nonprintable`, Git's heuristic). Otherwise it is
 /// `mixed` (both CRLF and lone LF), `crlf`, `lf`, or `none`.
 fn classify_eol(data: &[u8]) -> &'static str {
-    let mut nul = 0usize;
-    let mut cr = 0usize;
-    let mut crlf = 0usize;
-    let mut lf = 0usize;
-    let mut printable = 0usize;
-    let mut nonprintable = 0usize;
-    for (i, &c) in data.iter().enumerate() {
-        match c {
-            b'\r' => {
-                cr += 1;
-                if data.get(i + 1) == Some(&b'\n') {
-                    crlf += 1;
-                }
-            }
-            b'\n' => lf += 1,
-            127 => nonprintable += 1, // DEL
-            0 => {
-                nul += 1;
-                nonprintable += 1;
-            }
-            // BS, TAB, ESC, FF are treated as printable text controls.
-            8 | 9 | 27 | 12 => printable += 1,
-            c if c < 32 => nonprintable += 1,
-            _ => printable += 1,
-        }
-    }
-    let lonecr = cr - crlf;
-    let lonelf = lf - crlf;
-    if nul > 0 || lonecr > 0 || (printable >> 7) < nonprintable {
+    let mut stats = EolStats::new();
+    if stats.feed(data) {
         return "-text";
     }
-    match (crlf > 0, lonelf > 0) {
-        (true, true) => "mixed",
-        (true, false) => "crlf",
-        (false, true) => "lf",
-        (false, false) => "none",
+    stats.finish()
+}
+
+/// Stream-classify a reader with O(1) memory up to `max_bytes`.
+///
+/// If a NUL or confirmed lone CR is seen within `max_bytes`, the file is
+/// provably `-text` regardless of any trailing bytes. Otherwise, if `max_bytes`
+/// is reached and a 1-byte probe shows unread trailing data remains, return
+/// `""` (unknown) rather than fabricating an EOL label from a truncated prefix.
+fn classify_eol_reader_capped(
+    mut reader: impl io::Read,
+    max_bytes: u64,
+) -> io::Result<&'static str> {
+    let mut stats = EolStats::new();
+    let mut buf = [0u8; 8 * 1024];
+    let mut total_read: u64 = 0;
+
+    while total_read < max_bytes {
+        let to_read = usize::try_from(max_bytes - total_read)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let n = match reader.read(&mut buf[..to_read]) {
+            Ok(0) => return Ok(stats.finish()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        total_read += n as u64;
+        if stats.feed(&buf[..n]) {
+            return Ok("-text");
+        }
+    }
+
+    // Reached `max_bytes` without confirming `-text` or EOF: probe 1 more byte
+    // so an exact-size file classifies normally while a truncated stream returns
+    // an explicit unknown `""`.
+    let mut probe = [0u8; 1];
+    loop {
+        match reader.read(&mut probe) {
+            Ok(0) => return Ok(stats.finish()),
+            Ok(_) => return Ok(""),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
 }
 
-/// Build the `git ls-files --eol` column (`i/<eol> w/<eol> attr/<attr>\t`) for
-/// one entry: the index-blob eol (loaded by object id) and the worktree-file eol
-/// (read from disk). A missing blob/file leaves that field empty (Git's
-/// `lstat`-failed case). `attr/` is always empty because line-ending attribute
-/// reporting is not implemented.
-/// The format (`i/%-5s w/%-5s attr/%-17s\t`) is byte-compatible with Git, and
-/// the caller inserts it immediately before the path (composing with `-t`/`-s`).
-fn eol_column(entry: &FileEntry, workdir: &Path) -> String {
-    let i_eol = match entry
+fn classify_index_eol(entry: &FileEntry) -> &'static str {
+    // Only regular file index blobs (`100644` / `100755`) carry EOL info;
+    // symlinks (`120000`), gitlinks (`160000`), and untracked rows emit empty.
+    if !matches!(entry.mode.as_deref(), Some("100644" | "100755")) {
+        return "";
+    }
+    match entry
         .hash
         .as_deref()
         .and_then(|h| crate::internal::object_format::parse_repo_oid(h).ok())
@@ -1759,10 +2047,119 @@ fn eol_column(entry: &FileEntry, workdir: &Path) -> String {
             Err(_) => "",
         },
         None => "",
+    }
+}
+
+fn classify_worktree_eol(entry: &FileEntry, root: Option<&fs::File>) -> &'static str {
+    if entry.path.ends_with('/') || matches!(entry.mode.as_deref(), Some("120000" | "160000")) {
+        return "";
+    }
+    let Some(root) = root else {
+        return "";
     };
-    let w_eol = match fs::read(workdir.join(&entry.path)) {
-        Ok(data) => classify_eol(&data),
-        Err(_) => "",
+    // Descriptor-pinned, no-follow, non-blocking regular-file open prevents
+    // symlink escapes and FIFO hangs; missing/unreadable/non-regular entries
+    // map to empty `w/`, matching Git's `ls-files --eol` and `%(eolinfo:worktree)`.
+    let Ok(file) = beneath::open_file_beneath_blocking(root, Path::new(&entry.path)) else {
+        return "";
     };
-    format!("i/{i_eol:<5} w/{w_eol:<5} attr/{:<17}\t", "")
+    classify_eol_reader_capped(file, MAX_EOL_WORKTREE_READ_BYTES).unwrap_or("")
+}
+
+fn resolve_entry_eol_attr(
+    entry: &FileEntry,
+    resolver: Option<&attributes::WorktreeAttributeResolver>,
+) -> String {
+    if entry.path.ends_with('/') {
+        return String::new();
+    }
+    resolver
+        .map(|r| r.eol_attr_for_path(Path::new(&entry.path)))
+        .unwrap_or_default()
+}
+
+/// Build the `git ls-files --eol` column (`i/<eol> w/<eol> attr/<attr>\t`) for
+/// one entry: the index-blob eol (loaded by object id), the worktree-file eol
+/// (safely read beneath the pinned worktree root), and the effective
+/// `text`/`crlf`/`eol` attribute summary.
+/// The format (`i/%-5s w/%-5s attr/%-17s\t`) is byte-compatible with Git, and
+/// the caller inserts it immediately before the path (composing with `-t`/`-s`).
+fn eol_column(entry: &FileEntry, ctx: &EolContext) -> String {
+    let mut cache = EntryEolCache::default();
+    let i_eol = cache.index(entry);
+    let w_eol = cache.worktree(entry, ctx);
+    let attr = cache.attr(entry, ctx);
+    format!("i/{i_eol:<5} w/{w_eol:<5} attr/{attr:<17}\t")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::classify_eol_reader_capped;
+
+    #[test]
+    fn classify_eol_reader_capped_detects_truncation_instead_of_misclassifying() {
+        // First 16 bytes are pure LF, but byte 20 is NUL (binary).
+        let nul_past_cap = b"line1\nline2\nabc\nxxxx\0tail\n";
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(nul_past_cap), 16).expect("read"),
+            "",
+            "truncated stream with NUL past cap must return unknown, not lf"
+        );
+
+        // First 16 bytes are pure LF, but bytes 20..22 are CRLF (mixed).
+        let crlf_past_cap = b"line1\nline2\nabc\nxxxx\r\ntail\n";
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(crlf_past_cap), 16).expect("read"),
+            "",
+            "truncated stream with CRLF past cap must return unknown, not lf"
+        );
+
+        // Trailing CR right on cap boundary followed by LF past cap must return
+        // unknown rather than falsely claiming `-text`.
+        let split_crlf = b"0123456789abcde\r\nmore\n";
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(split_crlf), 16).expect("read"),
+            "",
+            "CRLF split across cap boundary must return unknown"
+        );
+
+        // Exact-size file equal to cap reaches EOF cleanly and classifies accurately.
+        let exact_cap = b"line1\nline2\nabc\n";
+        assert_eq!(exact_cap.len(), 16);
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(exact_cap), 16).expect("read"),
+            "lf"
+        );
+
+        // Files within cap classify all standard categories accurately.
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(b"a\nb\n"), 16).expect("read"),
+            "lf"
+        );
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(b"a\r\nb\r\n"), 16).expect("read"),
+            "crlf"
+        );
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(b"a\nb\r\n"), 16).expect("read"),
+            "mixed"
+        );
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(b"plain"), 16).expect("read"),
+            "none"
+        );
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(nul_past_cap), 64).expect("read"),
+            "-text"
+        );
+
+        // Confirmed NUL before cap is provably `-text` even if the stream continues.
+        let nul_before_cap = b"abc\0defghijklmnopqrstuvwxyz";
+        assert_eq!(
+            classify_eol_reader_capped(Cursor::new(nul_before_cap), 16).expect("read"),
+            "-text"
+        );
+    }
 }

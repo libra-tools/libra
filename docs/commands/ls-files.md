@@ -72,10 +72,11 @@ without printing panic/backtrace or `Broken pipe` diagnostics.
 | `-X`, `--exclude-from <file>` | Read additional exclude patterns from `<file>` (one per line; `#` comments and blank lines skipped) and apply them like `-x`. Repeatable. |
 | `--exclude-per-directory <file>` | Read additional exclude patterns from `<file>` in each directory traversed for `--others` (stacked along the ancestor directory chain with parent-directory dominance and CRLF/negation support). Precedence is `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`. Composes with `-i -o`, `-i -c`, and `--directory`/`--no-empty-directory` (preserving directory-folding boundaries). `<file>` must be a single normal filename component (`LBR-CLI-002` otherwise). Rule files are opened through descriptor-pinned no-follow handles (`O_NOFOLLOW`/`O_NONBLOCK`, 16 MiB cap): missing files (`NotFound`), real directories, and malformed lines such as unclosed `[` are skipped without error (matching Git), whereas unreadable (`EACCES`), symlink, non-regular (e.g. FIFO), oversized, or other non-whitelisted IO errors fail closed with `LBR-IO-001`. |
 | `--deduplicate` | Suppress duplicate path entries when only filenames are shown (such as multiple conflict stages during a merge or overlapping `-c`/`-d`/`-m` filters), keeping `--json`/`--machine` `data` consistent with deduplicated text output. Has no effect when `-t`, `-s`/`--stage`, or `-u`/`--unmerged` is active (matching Git). |
-| `--format <format>` | Format each entry using a custom format string instead of the default layout. Supported placeholders are `%(path)` (respects cwd-relative display and `--full-name`), `%(objectmode)`, `%(objectname)` (respects `--abbrev`), `%(stage)`, `%xNN` hex byte escapes (such as `%x09`), and `%%`. Combines with `-z` to terminate each formatted record with NUL. Unknown atoms (e.g. `%(unknown)`), unclosed atoms (e.g. `%(path`), and malformed `%` escapes fail closed before rendering with exit 128 and empty stdout. |
+| `--format <format>` | Format each entry using a custom format string instead of the default layout. Supported placeholders are `%(path)` (respects cwd-relative display and `--full-name`), `%(objectmode)`, `%(objectname)` (respects `--abbrev`), `%(stage)`, `%(eolinfo:index)`, `%(eolinfo:worktree)`, `%(eolattr)` (preserving internal single spaces such as `text eol=lf`), `%xNN` hex byte escapes (such as `%x09`), and `%%`. Composes with `-d`/`--deleted`, `-m`/`--modified`, `-c`/`--cached`, `-u`/`--unmerged`, `--with-tree`, `--debug`, `--error-unmatch`, and `-z` (NUL-terminated records). Rejected before collection/rendering with exit 129 (`LBR-CLI-002`) and empty stdout when combined with `-s`, `--stage`, `-o`/`--others`, `-t`, `--deduplicate`, `--eol`, `--json`, or `--machine`. Unknown atoms (e.g. `%(unknown)`, `%(eolinfo:bad)`), unclosed atoms (e.g. `%(path`), and malformed `%` escapes fail closed before rendering with exit 128 and empty stdout. |
+| `--with-tree <tree-ish>` | Pretend that paths removed from the index since `<tree-ish>` are still present, using a read-only in-memory overlay (never modifies the index, refs, object store, or working tree). Overlaid paths participate in listings, pathspecs, `--error-unmatch`, `-d`/`-m`, and `--format` (at stage `1`), while paths still present in the index retain their current index entry and object ID. Supports both SHA-1 and SHA-256 repositories. Rejects `-s`/`--stage` and `-u`/`--unmerged` with exit 128 and empty stdout; missing/invalid tree-ish references or missing/corrupt subtree objects fail with exit 128 and empty stdout without emitting partial output. |
 | `--error-unmatch` | Render any matched records to stdout first (both cached and `--others`, including the existing `data` envelope under `--json`/`--machine`), then exit 1 with `LBR-CLI-003` on stderr if any explicit positive pathspec matches no files. |
 | `--debug` | Append Git's cached-stat block after each cached record: `ctime: <s>:<ns>`, `mtime: <s>:<ns>`, `dev`/`ino`, `uid`/`gid`, `size`/`flags`. Untracked (`-o`) rows have no cached stat and print the path only. Composes with `-s`/`-t`/`--eol`. |
-| `--eol` | Prefix each cached entry with `i/<eol> w/<eol> attr/<attr>` line-ending info: `<eol>` is `lf`/`crlf`/`mixed`/`none`/`-text` (binary) for the index blob (`i/`) and the worktree file (`w/`). Byte-compatible with `git ls-files --eol`; `attr/` is currently empty because line-ending attribute reporting is not implemented. |
+| `--eol` | Prefix each entry with `i/<eol> w/<eol> attr/<attr>` line-ending info: `<eol>` is `lf`/`crlf`/`mixed`/`none`/`-text` (binary) for regular index blobs (`i/`) and regular worktree files (`w/`, opened safely beneath the pinned worktree root without following symlinks or blocking on FIFOs; missing, unreadable, symlink, directory, or non-regular paths emit empty), and `attr/` reports effective `text`/`crlf`/`eol` attributes (`text`, `-text`, `text=auto`, `text eol=lf`, `text eol=crlf`, `text=auto eol=lf`, `text=auto eol=crlf`, or empty when unset/unspecified) from repository attribute sources. Byte-compatible with `git ls-files --eol` and composes with `-s`/`--stage`/`-t`. |
 | `-z` | Emit NUL-delimited text records instead of newline-delimited output. Text mode only; rejects `--json` / `--machine`. |
 | `<pathspec>...` | Limit output to matching paths. Supports exact files, directory prefixes, default wildcards, and `:(top)` / `:(exclude)` / `:(icase)` / `:(literal)` / `:(glob)` magic. Pathspecs resolve from the current working directory unless `:(top)` is used. |
 | `--json` | Emit the standard Libra JSON envelope. |
@@ -106,6 +107,11 @@ libra ls-files -t
 libra ls-files -t --others --exclude-standard
 libra ls-files -u
 libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'
+libra ls-files -d --format='%(path)'
+libra ls-files -m --format='%(path)'
+libra ls-files --format='i/%(eolinfo:index) w/%(eolinfo:worktree) attr/%(eolattr) %(path)'
+libra ls-files --with-tree=HEAD
+libra ls-files --with-tree=HEAD --error-unmatch removed.txt
 libra --json ls-files --modified
 ```
 
@@ -188,10 +194,11 @@ entries use `null` for fields that do not apply:
 | Explicit exclude file | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | Different model |
 | Per-directory exclude file | `--exclude-per-directory <file>` (with `-i -o`/`--directory`, fail-closed IO & containment) | `--exclude-per-directory=<file>` | Different model |
 | Deduplicate paths | `--deduplicate` (no-op with `-t`/`-s`/`--stage`/`-u`) | `--deduplicate` | Different model |
-| Custom format | `--format <format>` (`%(path)`, `%(objectmode)`, `%(objectname)`, `%(stage)`, `%xNN`, `%%`) | `--format=<format>` (full atom set) | Templates (`-T`) |
+| Custom format | `--format <format>` (`%(path)`, `%(objectmode)`, `%(objectname)`, `%(stage)`, `%(eolinfo:index)`, `%(eolinfo:worktree)`, `%(eolattr)`, `%xNN`, `%%`; rejects `-s`/`--stage`/`-o`/`-t`/`--deduplicate`/`--eol`/`--json`/`--machine`) | `--format=<format>` (full atom set) | Templates (`-T`) |
+| Tree overlay | `--with-tree <tree-ish>` (read-only overlay; rejects `-s`/`--stage`/`-u`/`--unmerged`; SHA-1 & SHA-256) | `--with-tree=<tree-ish>` | Different model |
 | Pathspec filters | `<pathspec>...` | Supported | Different model |
 | Unmatched pathspec failure | `--error-unmatch` | `--error-unmatch` | Different model |
-| Line-ending info | `--eol` (`attr/` always empty) | `--eol` | N/A |
+| Line-ending info | `--eol` (`i/`, `w/`, and `attr/` for `text`/`crlf`/`eol` attributes) | `--eol` | N/A |
 | Cached stat block | `--debug` | `--debug` | `flags` prints the 16-bit flags word; the v3 extended bits (`skip-worktree`/`intent-to-add`) are reflected only by the extended marker, as in Git |
 | NUL output | `-z` (text mode only) | `-z` | Different model |
 | Status tags | `-t` / `-v` (H/R/C/?/M/S) | `-t` / `-v` (H/S/M/R/C/K/?) | Different model (`-v` lowercase assume-unchanged unsupported; `K`/`U` unsupported) |

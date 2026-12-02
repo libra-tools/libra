@@ -1101,3 +1101,743 @@ fn sc05_a06() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #552 SM-01 & SM-05: top-level `submodule` D1 refusal + bounded hints
+// ---------------------------------------------------------------------------
+
+const SM01_ARGVS: &[&[&str]] = &[
+    &["submodule", "status"],
+    &["submodule", "update", "--init"],
+    &["submodule", "--help"],
+];
+
+fn sm_run(fixture: &ScFixture, args: &[&str], fine_exit_codes: bool) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.args(args)
+        .current_dir(&fixture.work_dir)
+        .env_remove("LIBRA_FINE_EXIT_CODES")
+        .env_remove("LIBRA_OUTPUT")
+        .env_remove("LIBRA_LOG_FILE")
+        .env_remove("LIBRA_ERROR_JSON")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("HOME", &fixture.home_dir)
+        .env("XDG_CONFIG_HOME", fixture.home_dir.join(".config"))
+        .env("LIBRA_HOME", fixture.home_dir.join(".libra-home"))
+        .env(
+            "LIBRA_CONFIG_GLOBAL_DB",
+            fixture.home_dir.join("global-config.db"),
+        )
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            fixture.home_dir.join("system-config.db"),
+        );
+    if fine_exit_codes {
+        cmd.env("LIBRA_FINE_EXIT_CODES", "1");
+    }
+    cmd.output().expect("execute libra binary")
+}
+
+#[test]
+fn sm01_a01() {
+    let fixture = ScFixture::repo();
+    let output = sm_run(&fixture, &["submodule", "status"], false);
+    assert_declined_hit(&output, "SM-01 A01 in-repo status");
+}
+
+#[test]
+fn sm01_a02() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["submodule", "status"], false);
+    assert_declined_hit(&output, "SM-01 A02 non-repo status");
+}
+
+#[test]
+fn sm01_a03() {
+    let fixture = ScFixture::repo();
+    let output = sm_run(&fixture, &["submodule", "update", "--init"], false);
+    assert_declined_hit(&output, "SM-01 A03 in-repo update --init");
+}
+
+#[test]
+fn sm01_a04() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["submodule", "update", "--init"], false);
+    assert_declined_hit(&output, "SM-01 A04 non-repo update --init");
+}
+
+#[test]
+fn sm01_a05() {
+    let fixture = ScFixture::repo();
+    let output = sm_run(&fixture, &["submodule", "--help"], false);
+    assert_declined_hit(&output, "SM-01 A05 in-repo --help");
+}
+
+#[test]
+fn sm01_a06() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["submodule", "--help"], false);
+    assert_declined_hit(&output, "SM-01 A06 non-repo --help");
+}
+
+#[test]
+fn sm01_a07() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--max-connections", "4", "submodule", "status"],
+        false,
+    );
+    assert_declined_hit(&output, "SM-01 A07 --max-connections 4 submodule status");
+}
+
+#[test]
+fn sm01_a08() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--max-connections=4", "submodule", "status"],
+        false,
+    );
+    assert_declined_hit(&output, "SM-01 A08 --max-connections=4 submodule status");
+}
+
+#[test]
+fn sm01_a09() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--progress", "text", "submodule", "status"],
+        false,
+    );
+    assert_declined_hit(&output, "SM-01 A09 --progress text submodule status");
+}
+
+#[test]
+fn sm01_a10() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["--progress=text", "submodule", "status"], false);
+    assert_declined_hit(&output, "SM-01 A10 --progress=text submodule status");
+}
+
+#[test]
+fn sm01_a11() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["--color", "submodule", "status"], false);
+    assert_declined_hit(&output, "SM-01 A11 bare --color submodule status");
+}
+
+#[test]
+fn sm01_a12() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["--color=never", "submodule", "status"], false);
+    assert_declined_hit(&output, "SM-01 A12 --color=never submodule status");
+}
+
+#[test]
+fn sm01_a13() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["--json", "submodule", "status"], false);
+    assert_eq!(output.status.code(), Some(128));
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    assert_eq!(json["exit_code"], 128);
+}
+
+#[test]
+fn sm01_a14() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["--json=compact", "submodule", "status"], false);
+    assert_eq!(output.status.code(), Some(128));
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    assert_eq!(json["exit_code"], 128);
+}
+
+#[test]
+fn sm01_a15() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["-J=ndjson", "submodule", "status"], false);
+    assert_eq!(output.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "ndjson stderr must be 1 line");
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    assert_eq!(json["exit_code"], 128);
+}
+
+#[test]
+fn sm01_a16() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--color", "--machine", "submodule", "status"],
+        false,
+    );
+    assert_eq!(output.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    assert_eq!(json["exit_code"], 128);
+}
+
+#[test]
+fn sm01_a17() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--color", "--json", "submodule", "status"],
+        false,
+    );
+    assert_eq!(output.status.code(), Some(128));
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    assert_eq!(json["exit_code"], 128);
+}
+
+#[test]
+fn sm01_a18() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in [&["--", "submodule"][..], &["--", "submodule", "status"][..]] {
+            let output = sm_run(&fixture, argv, false);
+            assert_declined_hit(&output, &format!("SM-01 A18 {argv:?}"));
+        }
+    }
+}
+
+#[test]
+fn sm01_a19() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, true);
+            assert_eq!(
+                output.status.code(),
+                Some(8),
+                "SM-01 A19 fine exit for {argv:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a20() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("LBR-UNSUPPORTED-001"),
+                "SM-01 A20 stderr missing LBR-UNSUPPORTED-001 for {argv:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a21() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default();
+            assert!(
+                first_line.contains("D1"),
+                "SM-01 A21 main message must reference D1 for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a22() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default().to_lowercase();
+            assert!(
+                first_line.contains("does not execute any submodule operation"),
+                "SM-01 A22 main message must clarify no submodule operation is executed for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a23() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or_default();
+            assert!(
+                !first_line.contains("is not a libra command"),
+                "SM-01 A23 main message must not use unknown-command wording for {argv:?}: {first_line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a24() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stderr.contains("similar subcommand") && !stderr.contains("did you mean"),
+                "SM-01 A24 must not emit misleading similarity suggestion for {argv:?}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a25() {
+    let fixture = ScFixture::non_repo();
+    let before_work = snapshot_tree(&fixture.work_dir);
+    let before_home = snapshot_tree(&fixture.home_dir);
+    for argv in SM01_ARGVS {
+        for fine in [false, true] {
+            let _ = sm_run(&fixture, argv, fine);
+            let _ = sm_run(&fixture, &prepend("--json", argv), fine);
+            let _ = sm_run(&fixture, &prepend("--machine", argv), fine);
+        }
+    }
+    assert_eq!(snapshot_tree(&fixture.work_dir), before_work);
+    assert_eq!(snapshot_tree(&fixture.home_dir), before_home);
+}
+
+#[test]
+fn sm01_a26() {
+    let fixture = ScFixture::repo();
+    let filter_wt_index_objects = |snap: BTreeMap<PathBuf, SnapshotEntry>| {
+        snap.into_iter()
+            .filter(|(rel, _)| {
+                !rel.starts_with(Path::new(".libra"))
+                    || rel == Path::new(".libra/index")
+                    || rel.starts_with(Path::new(".libra/objects"))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
+    for argv in SM01_ARGVS {
+        let _ = sm_run(&fixture, argv, false);
+        let _ = sm_run(&fixture, &prepend("--json", argv), false);
+        let _ = sm_run(&fixture, &prepend("--machine", argv), false);
+    }
+    let after = filter_wt_index_objects(snapshot_tree(&fixture.work_dir));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn sm01_a27() {
+    let fixture = ScFixture::repo();
+    let before_work = snapshot_tree(&fixture.work_dir);
+    let before_home = snapshot_tree(&fixture.home_dir);
+    for argv in SM01_ARGVS {
+        let _ = sm_run(&fixture, argv, false);
+        let _ = sm_run(&fixture, &prepend("--json", argv), false);
+        let _ = sm_run(&fixture, &prepend("--machine", argv), false);
+    }
+    assert_eq!(
+        snapshot_tree(&fixture.work_dir),
+        before_work,
+        "repo SQLite/WAL/SHM and config must remain byte-identical"
+    );
+    assert_eq!(
+        snapshot_tree(&fixture.home_dir),
+        before_home,
+        "isolated global config DB must remain byte-identical"
+    );
+}
+
+#[test]
+fn sm01_a28() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let _ = sm_run(&fixture, argv, false);
+            let _ = sm_run(&fixture, &prepend("--json", argv), false);
+            let _ = sm_run(&fixture, &prepend("--machine", argv), false);
+        }
+        for forbidden in [".gitmodules", ".libra/modules", ".git/modules"] {
+            assert!(
+                !fixture.work_dir.join(forbidden).exists(),
+                "SM-01 A28 forbidden submodule artifact created: {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm01_a29() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let json = parse_json_stderr(&output);
+            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+        }
+    }
+}
+
+#[test]
+fn sm01_a30() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            for (fine, expected) in [(false, 128), (true, 8)] {
+                let output = sm_run(&fixture, &prepend("--json", argv), fine);
+                let json = parse_json_stderr(&output);
+                assert_eq!(output.status.code(), Some(expected));
+                assert_eq!(json["exit_code"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sm01_a31() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--machine", argv), false);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
+            let json = parse_json_stderr(&output);
+            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+        }
+    }
+}
+
+#[test]
+fn sm01_a32() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            for (fine, expected) in [(false, 128), (true, 8)] {
+                let output = sm_run(&fixture, &prepend("--machine", argv), fine);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(stderr.lines().count(), 1, "machine stderr must be 1 line");
+                let json = parse_json_stderr(&output);
+                assert_eq!(output.status.code(), Some(expected));
+                assert_eq!(json["exit_code"], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn sm01_a33() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["name-rev"], false);
+    assert_eq!(output.status.code(), Some(129));
+}
+
+#[test]
+fn sm01_a34() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["name-rev"], true);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn sm01_a35() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["name-rev"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-001"),
+        "SM-01 A35 expected LBR-CLI-001, got: {stderr}"
+    );
+}
+
+#[test]
+fn sm01_a36() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["code"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra code` was removed"),
+        "SM-01 A36 missing code removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sm01_a37() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["usage"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra usage` was removed"),
+        "SM-01 A37 missing usage removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sm01_a38() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(&fixture, &["publish"], false);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`libra publish` was removed"),
+        "SM-01 A38 missing publish removal hint: {stderr}"
+    );
+}
+
+#[test]
+fn sm01_a39() {
+    let fixture = ScFixture::repo();
+    for argv in [
+        &["status", "submodule"][..],
+        &["log", "--grep=submodule"][..],
+        &["rev-parse", "submodule"][..],
+    ] {
+        let output = sm_run(&fixture, argv, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("LBR-UNSUPPORTED-001"),
+            "SM-01 A39 non-top-level token {argv:?} must not trigger declined branch: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn sm01_a40() {
+    let fixture = ScFixture::non_repo();
+    for argv in [
+        &["--progress", "submodule"][..],
+        &["--progress", "submodule", "status"][..],
+    ] {
+        let output = sm_run(&fixture, argv, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("LBR-UNSUPPORTED-001"),
+            "SM-01 A40 --progress value {argv:?} must not trigger declined branch: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn sm01_a41() {
+    let fixture = ScFixture::non_repo();
+    for argv in [
+        &["--max-connections", "submodule"][..],
+        &["--max-connections", "submodule", "status"][..],
+    ] {
+        let output = sm_run(&fixture, argv, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("LBR-UNSUPPORTED-001"),
+            "SM-01 A41 --max-connections value {argv:?} must not trigger declined branch: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn sm01_a42() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--color", "--machine", "--no-such-global-flag"],
+        false,
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "SM-01 A42 --color must not swallow --machine on parse error: {stderr}"
+    );
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["ok"], false);
+    assert!(json["error_code"].as_str().is_some());
+}
+
+#[test]
+fn sm01_a43() {
+    let fixture = ScFixture::non_repo();
+    let output = sm_run(
+        &fixture,
+        &["--color", "--json", "--no-such-global-flag"],
+        false,
+    );
+    assert!(!output.status.success());
+    let json = parse_json_stderr(&output);
+    assert_eq!(json["ok"], false);
+    assert!(json["error_code"].as_str().is_some());
+}
+
+#[test]
+fn sm01_a44() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            assert!(
+                output.stdout.is_empty(),
+                "SM-01 A44 error envelope must go to stderr, not stdout"
+            );
+            let json = parse_json_stderr(&output);
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+            assert_eq!(json["exit_code"], 128);
+            assert!(json["message"].as_str().is_some_and(|m| m.contains("D1")));
+        }
+    }
+}
+
+fn sm05_hints_from_json(output: &std::process::Output) -> Vec<String> {
+    let json = parse_json_stderr(output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    json["hints"]
+        .as_array()
+        .expect("SM-05 hints must be a JSON array")
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .expect("each SM-05 hint must be a string")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn sm05_a01() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            assert!(!hints.is_empty(), "SM-05 A01 requires a first hint");
+            let first = hints[0].to_lowercase();
+            assert!(
+                hints[0].contains("libra clone <submodule-url> <independent-dir>")
+                    && first.contains("non-existent"),
+                "SM-05 A01 first hint must give independent clone into non-existent directory: {}",
+                hints[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a02() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            let first = hints[0].to_lowercase();
+            assert!(
+                first.contains("does not run parent submodule init/update"),
+                "SM-05 A02 first hint must clarify it does not run parent submodule init/update: {}",
+                hints[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a03() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            let first = hints[0].to_lowercase();
+            assert!(
+                first.contains("pin the parent gitlink"),
+                "SM-05 A03 first hint must clarify it does not pin the parent gitlink: {}",
+                hints[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a04() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            assert!(hints.len() >= 2, "SM-05 A04 requires a second hint");
+            let second = hints[1].to_lowercase();
+            assert!(
+                second.contains("package manager") && second.contains("vendoring"),
+                "SM-05 A04 second hint must mention package manager or vendoring: {}",
+                hints[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a05() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            let second = hints[1].to_lowercase();
+            assert!(
+                second.contains("gitlink") && second.contains("preserved"),
+                "SM-05 A05 second hint must state gitlink is preserved: {}",
+                hints[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a06() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            let second = hints[1].to_lowercase();
+            assert!(
+                second.contains("not checked out"),
+                "SM-05 A06 second hint must state gitlink is not checked out: {}",
+                hints[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a07() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let json_output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&json_output);
+            assert!(
+                hints.len() <= 2,
+                "SM-05 A07 allows at most two hints, got {}: {hints:?}",
+                hints.len()
+            );
+            let human_output = sm_run(&fixture, argv, false);
+            let stderr = String::from_utf8_lossy(&human_output.stderr);
+            let hint_lines = stderr
+                .lines()
+                .filter(|line| line.starts_with("Hint:"))
+                .count();
+            assert!(
+                hint_lines <= 2,
+                "SM-05 A07 human stderr allows at most two Hint lines, got {hint_lines}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sm05_a08() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SM01_ARGVS {
+            let output = sm_run(&fixture, &prepend("--json", argv), false);
+            let hints = sm05_hints_from_json(&output);
+            assert!(
+                hints
+                    .iter()
+                    .any(|hint| hint.contains("docs/commands/submodule.md")),
+                "SM-05 A08 hints must link to docs/commands/submodule.md: {hints:?}"
+            );
+        }
+    }
+}

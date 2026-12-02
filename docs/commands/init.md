@@ -53,6 +53,8 @@ database side effect (on SQLite, the comparison opens the repository database re
 same read-only, no-migration check—never falling back to `sha1` or performing layout top-up.
 `--from-git-repository` is rejected on an already-initialized repository.
 
+On Unix, reinitialization handles a static pair of symbolic links that point to each other. During the working-copy snapshot scan, Libra inspects symbolic links with `symlink_metadata` without following their final target so static mutual loops, self-loops, and dangling links hash their link target text instead of failing with `ELOOP`; existing `init` path/layout guards remain unchanged, and concurrent path-replacement races outside the snapshot OID-mismatch window are not covered by this guarantee.
+
 Initializing a repository whose storage root is the Libra home itself (`$LIBRA_HOME`,
 default `~/.libra`), or a path inside the global configuration directory
 (`<XDG_CONFIG_HOME or ~/.config>/libra`), is refused. These directories store

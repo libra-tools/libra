@@ -61,9 +61,10 @@ skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普�
 | `-X`、`--exclude-from <file>` | 从 `<file>` 读取额外 exclude 模式（每行一个；忽略 `#` 注释和空行）并按 `-x` 应用。可重复。 |
 | `--exclude-per-directory <file>` | 在 `--others` 遍历的每个目录中读取名为 `<file>` 的额外 exclude 规则文件（沿祖先目录链叠加生效、遵循父目录支配，支持 CRLF 换行与 `!` 取反）。来源优先级为 `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`；可与 `-i -o`、`-i -c` 及 `--directory`/`--no-empty-directory` 组合（保持目录折叠边界）。`<file>` 必须是单个正规路径组件（`Component::Normal`，否则以 `LBR-CLI-002` 拒绝）；规则文件经描述符锚定无跟随句柄（`O_NOFOLLOW`/`O_NONBLOCK`、16 MiB 上限）读取：缺失文件（`NotFound`）、真实目录及含未闭合 `[` 的规则行按 Git 语义跳过，而不可读（`EACCES`）、符号链接、非正规文件（如 FIFO）、超限或其它非白名单 IO 错误均 fail-closed 返回 `LBR-IO-001`。 |
 | `--deduplicate` | 仅输出文件名时抑制重复路径记录（如合并冲突的多 stage 或组合 `-c`/`-d`/`-m` 等多状态筛选产生的重复项），并保证 `--json`/`--machine` 的 `data` 与文本去重集合一致；启用 `-t`、`-s`/`--stage` 或 `-u`/`--unmerged` 时无效果（与 Git 一致）。 |
-| `--format <format>` | 使用自定义格式字符串渲染每条记录。当前支持的占位符包括 `%(path)`（遵循 cwd 相对路径与 `--full-name`）、`%(objectmode)`、`%(objectname)`（支持 `--abbrev`）、`%(stage)`、`%xNN` 十六进制字节转义（如 `%x09`）与 `%%`。可与 `-z` 组合以 NUL 结尾每条记录；未知 atom（如 `%(unknown)`）、未闭合 atom（如 `%(path`）或非法 `%` 转义会在渲染前以退出码 128 拒绝且 stdout 为空。 |
+| `--format <format>` | 使用自定义格式字符串渲染每条记录。支持的占位符包括 `%(path)`（遵循 cwd 相对路径与 `--full-name`）、`%(objectmode)`、`%(objectname)`（支持 `--abbrev`）、`%(stage)`、`%(eolinfo:index)`、`%(eolinfo:worktree)`、`%(eolattr)`（原样保留如 `text eol=lf` 的内部单空格）、`%xNN` 十六进制字节转义（如 `%x09`）与 `%%`。可与 `-d`/`--deleted`、`-m`/`--modified`、`-c`/`--cached`、`-u`/`--unmerged`、`--with-tree`、`--debug`、`--error-unmatch` 及 `-z`（NUL 结尾每条记录）组合；与 `-s`、`--stage`、`-o`/`--others`、`-t`、`--deduplicate`、`--eol`、`--json` 或 `--machine` 组合会在收集/渲染前以退出码 129（`LBR-CLI-002`）拒绝且 stdout 为空。未知 atom（如 `%(unknown)`、`%(eolinfo:bad)`）、未闭合 atom（如 `%(path`）或非法 `%` 转义会在渲染前以退出码 128 拒绝且 stdout 为空。 |
+| `--with-tree <tree-ish>` | 以只读内存叠加视图假定自 `<tree-ish>` 以来从索引中删除的路径仍存在（对齐 Git 的 `overlay_tree_on_index`，绝不修改索引、refs、对象库或工作树）。叠加路径参与普通列表、pathspec、`--error-unmatch`、`-d`/`-m` 与 `--format`（stage 为 `1`）；仍在索引中的同名路径保留当前索引条目与对象 ID。支持 SHA-1 与 SHA-256 仓库。与 `-s`/`--stage` 或 `-u`/`--unmerged` 组合以退出码 128 拒绝且 stdout 为空；无效/缺失 tree-ish 或缺失/损坏子树对象以退出码 128 拒绝且不输出部分列表。 |
 | `--error-unmatch` | 先将已匹配的记录输出到 stdout（覆盖 cached 与 `--others`，且在 `--json`/`--machine` 下保留既有 `data` 信封），若任一显式正向 pathspec 无匹配，再以退出码 1 和 `LBR-CLI-003` 报错。 |
-| `--eol` | 为每个 cached 条目加前缀行尾信息 `i/<eol> w/<eol> attr/<attr>`：`<eol>` 为 index blob（`i/`）与工作树文件（`w/`）的 `lf`/`crlf`/`mixed`/`none`/`-text`（二进制）。与 `git ls-files --eol` 字节一致；line-ending attribute 报告尚未实现，因此 `attr/` 当前为空。 |
+| `--eol` | 为每个条目加前缀行尾信息 `i/<eol> w/<eol> attr/<attr>`：`<eol>` 为正规 index blob（`i/`）与正规工作树文件（`w/`，经描述符锚定无跟随句柄安全读取，不跟随符号链接也不在 FIFO 上阻塞；缺失、不可读、符号链接、目录或非正规文件留空）的 `lf`/`crlf`/`mixed`/`none`/`-text`（二进制）；`attr/` 报告仓库属性来源解析出的有效 `text`/`crlf`/`eol` 属性摘要（`text`、`-text`、`text=auto`、`text eol=lf`、`text eol=crlf`、`text=auto eol=lf`、`text=auto eol=crlf`，未指定则为空）。与 `git ls-files --eol` 字节一致，可与 `-s`/`--stage`/`-t` 组合。 |
 | `-z` | 输出 NUL 分隔的文本记录而不是换行分隔；仅限文本模式，不能与 `--json` / `--machine` 组合。 |
 | `<pathspec>...` | 将输出限制为匹配路径；支持精确文件、目录前缀、默认通配符，以及 `:(top)` / `:(exclude)` / `:(icase)` / `:(literal)` / `:(glob)` magic。除 `:(top)` 外，相对于当前工作目录解析。 |
 | `--json` | 输出标准 Libra JSON 信封。 |
@@ -94,6 +95,11 @@ libra ls-files -t
 libra ls-files -t --others --exclude-standard
 libra ls-files -u
 libra ls-files --format='%(objectmode) %(objectname) %(stage)%x09%(path)'
+libra ls-files -d --format='%(path)'
+libra ls-files -m --format='%(path)'
+libra ls-files --format='i/%(eolinfo:index) w/%(eolinfo:worktree) attr/%(eolattr) %(path)'
+libra ls-files --with-tree=HEAD
+libra ls-files --with-tree=HEAD --error-unmatch removed.txt
 libra --json ls-files --modified
 ```
 
@@ -174,10 +180,11 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 显式 exclude 文件 | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | 模型不同 |
 | 按目录 exclude 文件 | `--exclude-per-directory <file>`（支持 `-i -o`/`--directory` 与 fail-closed IO/包含边界） | `--exclude-per-directory=<file>` | 模型不同 |
 | 路径去重 | `--deduplicate`（`-t`/`-s`/`--stage`/`-u` 下无效果） | `--deduplicate` | 模型不同 |
-| 自定义格式 | `--format <format>`（`%(path)`、`%(objectmode)`、`%(objectname)`、`%(stage)`、`%xNN`、`%%`） | `--format=<format>`（全量 atom） | 模板（`-T`） |
+| 自定义格式 | `--format <format>`（`%(path)`、`%(objectmode)`、`%(objectname)`、`%(stage)`、`%(eolinfo:index)`、`%(eolinfo:worktree)`、`%(eolattr)`、`%xNN`、`%%`；拒绝 `-s`/`--stage`/`-o`/`-t`/`--deduplicate`/`--eol`/`--json`/`--machine`） | `--format=<format>`（全量 atom） | 模板（`-T`） |
+| Tree 只读叠加 | `--with-tree <tree-ish>`（只读叠加；拒绝 `-s`/`--stage`/`-u`/`--unmerged`；SHA-1 & SHA-256） | `--with-tree=<tree-ish>` | 模型不同 |
 | Pathspec 过滤 | `<pathspec>...` | 支持 | 模型不同 |
 | 未命中 pathspec 报错 | `--error-unmatch` | `--error-unmatch` | 模型不同 |
-| 行尾信息 | `--eol`（`attr/` 恒空） | `--eol` | N/A |
+| 行尾信息 | `--eol`（含 `i/`、`w/` 与 `text`/`crlf`/`eol` 的 `attr/` 列） | `--eol` | N/A |
 | NUL 输出 | `-z`（仅文本模式） | `-z` | 模型不同 |
 | 状态标签 | `-t` / `-v`（H/R/C/?/M/S） | `-t` / `-v`（H/S/M/R/C/K/?） | 模型不同（`-v` 的小写 assume-unchanged 不支持；`K`/`U` 不支持） |
 | 未合并条目 | `-u` / `--unmerged` | `-u` / `--unmerged` | 模型不同 |

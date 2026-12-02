@@ -45,7 +45,8 @@ EXAMPLES:
     libra merge-file --diff-algorithm=histogram -p a b c
                                                        Use histogram diff for three-way merge
     libra merge-file --object-id -p <o> <b> <t>        Merge three blob OIDs to stdout
-    libra --json merge-file -p a b c                   Structured { conflict, written }";
+    libra merge-file --object-id :o :b :t              Persist merged blob and print its OID
+    libra --json merge-file -p a b c                   Structured { conflict, written, merged?, oid? }";
 
 /// Three-way merge `<current>` and `<other>` relative to `<base>`.
 #[derive(Parser, Debug)]
@@ -111,12 +112,16 @@ pub struct MergeFileArgs {
 struct MergeFileOutput {
     /// Whether the merge produced conflict markers.
     conflict: bool,
-    /// `true` if the result was written to `<current>`, `false` for `-p`.
+    /// `true` if the result was written to `<current>` (file mode) or persisted
+    /// as a blob in the object store (`--object-id` without `-p`), `false` for `-p`.
     written: bool,
-    /// The merged text, included only for `-p` (carried here so JSON mode does
-    /// not mix raw output with the envelope on stdout).
+    /// The merged text, included only for `-p` (carried here so JSON/machine
+    /// modes do not mix raw output with the envelope on stdout).
     #[serde(skip_serializing_if = "Option::is_none")]
     merged: Option<String>,
+    /// The persisted result blob OID, included only for `--object-id` without `-p`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oid: Option<String>,
 }
 
 pub async fn execute(args: MergeFileArgs) {
@@ -390,16 +395,6 @@ fn resolve_merge_diff_algorithm(value: Option<&str>) -> CliResult<Option<MergeDi
 }
 
 async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
-    // M554-16 / M554-12 / M554-03 / M554-06: structured output modes (`--json` / `--machine`)
-    // are not yet supported with `--object-id` (scheduled for M554-14/15).
-    if output.is_json() {
-        return Err(CliError::fatal(
-            "merge-file --object-id is not supported with --json or --machine yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
     // M554-04: validate `--diff-algorithm` before reading/merging any objects.
     let diff_algorithm = resolve_merge_diff_algorithm(args.diff_algorithm.as_deref())?;
 
@@ -546,33 +541,45 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     };
 
     if args.stdout {
-        io::stdout().write_all(&merged).map_err(|error| {
-            CliError::fatal(format!("failed to write merged output: {error}"))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+        if output.is_json() {
+            // M554-14 / M554-15: `--object-id -p` structured output (`--json` /
+            // `--machine`) carries the merged text inside the envelope so stdout
+            // never mixes raw text with JSON/NDJSON.
+            let merged_text = encode_merged_utf8_for_structured_output(merged)?;
+            emit_json_data(
+                "merge-file",
+                &MergeFileOutput {
+                    conflict,
+                    written: false,
+                    merged: Some(merged_text),
+                    oid: None,
+                },
+                output,
+            )?;
+        } else {
+            let mut out = io::stdout().lock();
+            out.write_all(&merged)
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to write merged output: {error}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+        }
         if conflict {
-            // M554-08: `--object-id -p` conflict output writes markers to stdout
-            // and exits 1 silently, matching file mode and Git.
+            // M554-08 / M554-14 / M554-15: `--object-id -p` conflict output writes
+            // markers (or structured envelope) to stdout and exits 1 silently,
+            // matching file mode and Git.
             return Err(CliError::silent_exit(1));
         }
         return Ok(());
     }
 
-    // M554-09: non-`-p` persistence currently covers clean merges only;
-    // conflict persistence lands in M554-10/M554-11. Reject before writing any
-    // object when conflicts occur.
-    if conflict {
-        return Err(CliError::fatal(
-            "merge-file --object-id without -p/--stdout on conflicts is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
-    // M554-09: persist the content-addressed clean merge blob into the selected
-    // repository's object store (immutable, forward-only: never modifies index,
-    // refs, or worktree, and never deletes an already-persisted blob on stdout error).
+    // M554-09 / M554-10 / M554-11 / M554-20..25: persist the content-addressed
+    // merged blob (clean or conflicted, with default or custom `-L` labels) into
+    // the selected repository's object store (immutable, forward-only: never
+    // modifies index, refs, or worktree, and never deletes an already-persisted
+    // blob if writing stdout fails).
     let result_hash = git_internal::hash::ObjectHash::from_type_and_data(ObjectType::Blob, &merged);
     storage
         .put(&result_hash, &merged, ObjectType::Blob)
@@ -583,12 +590,33 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
-    let line = format!("{result_hash}\n");
-    io::stdout().write_all(line.as_bytes()).map_err(|error| {
-        CliError::fatal(format!("failed to write merged object id: {error}"))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::IoWriteFailed)
-    })?;
+
+    if output.is_json() {
+        emit_json_data(
+            "merge-file",
+            &MergeFileOutput {
+                conflict,
+                written: true,
+                merged: None,
+                oid: Some(result_hash.to_string()),
+            },
+            output,
+        )?;
+    } else {
+        let line = format!("{result_hash}\n");
+        let mut out = io::stdout().lock();
+        out.write_all(line.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|error| {
+                CliError::fatal(format!("failed to write merged object id: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+    }
+
+    if conflict {
+        return Err(CliError::silent_exit(1));
+    }
     Ok(())
 }
 
@@ -704,13 +732,16 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
     let mut merged_for_json = None;
     if args.stdout {
         if output.is_json() {
-            merged_for_json = Some(String::from_utf8_lossy(&merged).into_owned());
+            merged_for_json = Some(encode_merged_utf8_for_structured_output(merged)?);
         } else {
-            io::stdout().write_all(&merged).map_err(|error| {
-                CliError::fatal(format!("failed to write merged output: {error}"))
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-            })?;
+            let mut out = io::stdout().lock();
+            out.write_all(&merged)
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to write merged output: {error}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
         }
     } else {
         write_with_backup(&args.current, &current, &merged, conflict)?;
@@ -723,6 +754,7 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
                 conflict,
                 written,
                 merged: merged_for_json,
+                oid: None,
             },
             output,
         )?;
@@ -734,6 +766,20 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
         return Err(CliError::silent_exit(1));
     }
     Ok(())
+}
+
+/// Validate merged bytes as UTF-8 before embedding them in structured
+/// (`--json` / `--machine`) `-p` output so non-UTF-8 sequences are rejected
+/// explicitly instead of being silently replaced with U+FFFD.
+fn encode_merged_utf8_for_structured_output(merged: Vec<u8>) -> CliResult<String> {
+    String::from_utf8(merged).map_err(|_| {
+        CliError::fatal(
+            "cannot serialize non-UTF-8 merged output as JSON/machine text; \
+             omit --json/--machine or write to an object with --object-id without -p",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
 }
 
 /// Read an input file, mapping any IO error to a 128 exit.

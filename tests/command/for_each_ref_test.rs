@@ -4059,3 +4059,100 @@ fn issue_553_if_validation_matrix() {
         String::from_utf8_lossy(&quiet_out.stdout)
     );
 }
+
+/// BR-20 (plan-20261117-branch.md / #700 2/3): `%(ahead-behind:<committish>)`
+/// prints `<ahead> <behind>` relative to `<committish>`, and rejects missing
+/// targets (`failed to find '<rev>'`) and empty specs
+/// (`expected format: %(ahead-behind:<committish>)`).
+#[test]
+fn ahead_behind_atom() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    let commit_file = |file: &str, content: &str, msg: &str| {
+        fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // Fixture: main = c1 -> c2 -> c3; other = c1 -> o1 (main is 2 ahead, 1 behind other).
+    commit_file("c1.txt", "c1\n", "c1");
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+    commit_file("c2.txt", "c2\n", "c2");
+    commit_file("c3.txt", "c3\n", "c3");
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root),
+        "switch other",
+    );
+    commit_file("o1.txt", "o1\n", "o1");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    // AC1: `libra for-each-ref --format='%(refname:short) %(ahead-behind:other)' refs/heads`
+    let ac1 = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(ahead-behind:other)",
+            "refs/heads",
+        ],
+        root,
+    );
+    assert_cli_success(&ac1, "AC1 for-each-ref %(ahead-behind:other)");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "main 2 1\nother 0 0\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC3: missing target fails with `failed to find 'nope'`.
+    let ac3 = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(ahead-behind:nope)",
+            "refs/heads",
+        ],
+        root,
+    );
+    assert!(!ac3.status.success(), "AC3 expected non-zero exit");
+    let ac3_stderr = String::from_utf8_lossy(&ac3.stderr);
+    assert!(
+        ac3_stderr.contains("failed to find 'nope'"),
+        "AC3 stderr mismatch: {ac3_stderr}"
+    );
+    assert!(
+        ac3.stdout.is_empty(),
+        "AC3 must emit empty stdout on error, got: {:?}",
+        String::from_utf8_lossy(&ac3.stdout)
+    );
+
+    // AC4: empty committish fails with `expected format: %(ahead-behind:<committish>)`.
+    let ac4 = run_libra_command(
+        &["for-each-ref", "--format=%(ahead-behind:)", "refs/heads"],
+        root,
+    );
+    assert!(!ac4.status.success(), "AC4 expected non-zero exit");
+    let ac4_stderr = String::from_utf8_lossy(&ac4.stderr);
+    assert!(
+        ac4_stderr.contains("expected format: %(ahead-behind:<committish>)"),
+        "AC4 stderr mismatch: {ac4_stderr}"
+    );
+    assert!(
+        ac4.stdout.is_empty(),
+        "AC4 must emit empty stdout on error, got: {:?}",
+        String::from_utf8_lossy(&ac4.stdout)
+    );
+}

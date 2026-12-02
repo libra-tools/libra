@@ -6871,3 +6871,139 @@ fn add_refresh_symlink_reports_type_change() {
         "AC7: regular file replaced by symlink must be reported by diff-files --name-only, got: {lines:?}"
     );
 }
+
+#[cfg(unix)]
+fn in01_setup_loop_repo() -> tempfile::TempDir {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create IN-01 add tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    symlink("loop2", root.join("loop1")).expect("create loop1 -> loop2");
+    symlink("loop1", root.join("loop2")).expect("create loop2 -> loop1");
+    repo
+}
+
+#[cfg(unix)]
+fn in01_ls_files_stage0(root: &Path, path: &str) -> (String, String) {
+    let out = run_libra_command(&["ls-files", "-s", "--", path], root);
+    super::assert_cli_success(&out, &format!("ls-files -s -- {path}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("expected stage-0 entry for {path}, got empty output"));
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        parts.len() >= 4,
+        "unexpected ls-files -s line for {path}: {line}"
+    );
+    (parts[0].to_string(), parts[1].to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_loop() {
+    let repo = in01_setup_loop_repo();
+    let out = run_libra_command(&["add", "loop1", "loop2"], repo.path());
+    super::assert_cli_success(&out, "add loop1 loop2 with mutual symlink cycle");
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_index_mode() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (mode, _oid) = in01_ls_files_stage0(repo.path(), "loop1");
+    assert_eq!(mode, "120000", "loop1 index mode must be 120000");
+    println!("IN01_BODY_REACHED=command::add_test::in01_index_mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_index_blob() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (_mode, oid) = in01_ls_files_stage0(repo.path(), "loop1");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p loop1 blob");
+    assert_eq!(cat.stdout, b"loop2", "loop1 blob content must be 'loop2'");
+    println!("IN01_BODY_REACHED=command::add_test::in01_index_blob");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_plain_with_loop() {
+    let repo = in01_setup_loop_repo();
+    fs::write(repo.path().join("plain"), b"plain").expect("write plain file");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "plain"], repo.path()),
+        "add plain alongside symlink loop",
+    );
+    let (mode, oid) = in01_ls_files_stage0(repo.path(), "plain");
+    assert_eq!(mode, "100644", "plain index mode must be 100644");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p plain blob");
+    assert_eq!(
+        cat.stdout, b"plain",
+        "plain blob content must match 'plain'"
+    );
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_plain_with_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_dangle_with_loop() {
+    use std::os::unix::fs::symlink;
+
+    let repo = in01_setup_loop_repo();
+    symlink("missing", repo.path().join("dangle")).expect("create dangle -> missing");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "dangle"], repo.path()),
+        "add dangle alongside symlink loop",
+    );
+    let (mode, oid) = in01_ls_files_stage0(repo.path(), "dangle");
+    assert_eq!(mode, "120000", "dangle index mode must be 120000");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p dangle blob");
+    assert_eq!(
+        cat.stdout, b"missing",
+        "dangle blob content must be 'missing'"
+    );
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_dangle_with_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_loop2_index_mode() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (mode, _oid) = in01_ls_files_stage0(repo.path(), "loop2");
+    assert_eq!(mode, "120000", "loop2 index mode must be 120000");
+    println!("IN01_BODY_REACHED=command::add_test::in01_loop2_index_mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_loop2_index_blob() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (_mode, oid) = in01_ls_files_stage0(repo.path(), "loop2");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p loop2 blob");
+    assert_eq!(cat.stdout, b"loop1", "loop2 blob content must be 'loop1'");
+    println!("IN01_BODY_REACHED=command::add_test::in01_loop2_index_blob");
+}

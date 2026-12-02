@@ -1663,6 +1663,106 @@ impl Branch {
         }
     }
 
+    /// Atomically delete a remote-tracking branch row and all of its shared
+    /// reflog entries (`ref_name = reflog_name, worktree_id IS NULL`) inside a
+    /// single storage write transaction (BR-22 / #866).
+    ///
+    /// Never touches `metadata_kv` or `config_kv` so same-named local branches
+    /// keep their metadata and config untouched. Any failure during reference
+    /// or reflog deletion rolls back the entire transaction atomically.
+    pub async fn delete_remote_branch_with_reflog_result(
+        storage_name: &str,
+        remote: Option<&str>,
+        reflog_name: &str,
+    ) -> Result<(), BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+            BranchStoreError::Delete {
+                name: storage_name.to_string(),
+                detail: err.to_string(),
+            }
+        })? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                let txn = crate::internal::db::begin_write_transaction(&db_conn)
+                    .await
+                    .map_err(|e| BranchStoreError::Delete {
+                        name: storage_name.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                let res: Result<(), BranchStoreError> = async {
+                    let branch = query_reference_with_conn(&txn, storage_name, remote)
+                        .await
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let Some(branch) = branch else {
+                        return Err(BranchStoreError::NotFound(storage_name.to_string()));
+                    };
+                    let active: reference::ActiveModel = branch.into();
+                    active.delete(&txn).await.map(|_| ()).map_err(|err| {
+                        BranchStoreError::Delete {
+                            name: storage_name.to_string(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                    crate::internal::model::reflog::Entity::delete_many()
+                        .filter(crate::internal::model::reflog::Column::RefName.eq(reflog_name))
+                        .filter(crate::internal::model::reflog::Column::WorktreeId.is_null())
+                        .exec(&txn)
+                        .await
+                        .map_err(|err| BranchStoreError::Delete {
+                            name: storage_name.to_string(),
+                            detail: format!("failed to delete reflog for '{reflog_name}': {err}"),
+                        })?;
+                    Ok(())
+                }
+                .await;
+                match res {
+                    Ok(()) => txn.commit().await.map_err(|e| BranchStoreError::Delete {
+                        name: storage_name.to_string(),
+                        detail: e.to_string(),
+                    }),
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        Err(err)
+                    }
+                }
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_write()
+                    .await
+                    .map_err(|err| BranchStoreError::Delete {
+                        name: storage_name.to_string(),
+                        detail: err.to_string(),
+                    })?;
+                let key = match remote {
+                    Some(r) => crate::storage::RefKey::RemoteBranch {
+                        remote: r.to_string(),
+                        name: storage_name.to_string(),
+                    },
+                    None => crate::storage::RefKey::LocalBranch {
+                        name: storage_name.to_string(),
+                    },
+                };
+                store
+                    .delete_refs_with_reflogs_batch_atomic(
+                        &[(key, Some(reflog_name.to_string()))],
+                        None,
+                    )
+                    .await
+                    .map_err(|err| {
+                        let detail = err.to_string();
+                        if detail.contains("not found") {
+                            BranchStoreError::NotFound(storage_name.to_string())
+                        } else {
+                            BranchStoreError::Delete {
+                                name: storage_name.to_string(),
+                                detail,
+                            }
+                        }
+                    })
+            }
+        }
+    }
+
     /// ATOMIC tip-conditional delete (W2 §C.4.3 `stash branch` rollback):
     /// the tip check and the delete run in ONE transaction, so a branch a
     /// concurrent writer moved between "looks unchanged" and "delete" can

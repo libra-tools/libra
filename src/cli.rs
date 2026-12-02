@@ -2442,6 +2442,48 @@ pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
     }
 }
 
+/// Derive whether a leading root option token consumes the following argv token
+/// as its value from the live compiled clap metadata (issue #552 P1-3).
+///
+/// - Required-value options (`--progress`, `--max-connections`, `-C`,
+///   `--namespace`, plus pre-clap `--git-dir` / `--work-tree`) consume the next
+///   token when passed without `=`.
+/// - Optional-value options with `require_equals = true` (`--color`, `--json`,
+///   `-J`) never consume the next token.
+/// - Boolean flags never consume the next token.
+fn root_option_takes_separate_value(root_cmd: &clap::Command, token: &str) -> bool {
+    if token.contains('=') {
+        return false;
+    }
+    if let Some(long_name) = token.strip_prefix("--") {
+        if matches!(long_name, "git-dir" | "work-tree") {
+            return true;
+        }
+        return root_cmd.get_arguments().any(|arg| {
+            arg.get_long() == Some(long_name)
+                && arg.get_action().takes_values()
+                && !arg.is_require_equals_set()
+                && arg
+                    .get_num_args()
+                    .is_none_or(|range| range.min_values() > 0)
+        });
+    }
+    if let Some(short_rest) = token.strip_prefix('-')
+        && short_rest.len() == 1
+        && let Some(short_ch) = short_rest.chars().next()
+    {
+        return root_cmd.get_arguments().any(|arg| {
+            arg.get_short() == Some(short_ch)
+                && arg.get_action().takes_values()
+                && !arg.is_require_equals_set()
+                && arg
+                    .get_num_args()
+                    .is_none_or(|range| range.min_values() > 0)
+        });
+    }
+    false
+}
+
 /// Locate the first non-flag token in `args` and return its index plus whether it was
 /// produced by an explicit `--` separator.
 ///
@@ -2454,6 +2496,7 @@ pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
 /// - Returns `None` when no non-flag token exists (e.g. argv is `["libra"]` or
 ///   `["libra", "--help"]`).
 fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut i = 1;
     while i < args.len() {
         // A token that is not valid UTF-8 cannot be an ASCII flag, so it is
@@ -2468,10 +2511,6 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
                 None
             };
         }
-        if arg == "--color" {
-            i += 1;
-            continue;
-        }
         if arg == "--progress" {
             // A bare global `--progress` immediately before `clone` is a
             // boolean flag; the next token is the subcommand, not a mode value.
@@ -2481,10 +2520,6 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
             match next {
                 Some("clone") => {
                     i += 1;
-                    continue;
-                }
-                Some("json" | "text" | "none" | "auto") => {
-                    i = (i + 2).min(args.len());
                     continue;
                 }
                 Some(next) if next.starts_with('-') => {
@@ -2497,19 +2532,12 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
                 }
             }
         }
-        if arg == "--max-connections" {
-            i = (i + 2).min(args.len());
-            continue;
-        }
-        if arg.starts_with("--color=")
-            || arg.starts_with("--progress=")
-            || arg.starts_with("--json=")
-        {
-            i += 1;
-            continue;
-        }
         if !arg.starts_with('-') {
             return Some((i, false));
+        }
+        if root_option_takes_separate_value(&root_cmd, arg) {
+            i = (i + 2).min(args.len());
+            continue;
         }
         i += 1;
     }
@@ -3094,6 +3122,16 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             )),
             Err(_) => Ok(CommandPreflight::sha1_without_repo()),
         },
+        // `read-tree -n` / `--dry-run` (issues/543 RT-03) validates the
+        // target tree and worktree plan without mutating the index, working
+        // tree, database schema, or durable object-index repair queue.
+        Commands::ReadTree(args) if args.dry_run => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         // `grep --no-index` searches the filesystem directly and works outside a
         // repository, so it needs no storage/hash-kind preflight.
         Commands::Grep(args) if args.no_index => Ok(CommandPreflight::none()),
@@ -3284,6 +3322,7 @@ fn command_scope(command: &Commands) -> CommandScope {
     use CommandScope::{Composite, ReadOnly, Repository, Worktree};
     match command {
         Commands::Config(args) if command::config::is_schema_doctor_request(args) => ReadOnly,
+        Commands::ReadTree(args) if args.dry_run => ReadOnly,
         // ── Worktree: HEAD / index / working files of THIS worktree ───────
         Commands::Add(_)
         | Commands::Rm(_)
@@ -3574,6 +3613,7 @@ async fn operation_class_for_command(
             | Commands::Rm(command::remove::RemoveArgs { dry_run: true, .. })
             | Commands::Clean(command::clean::CleanArgs { dry_run: true, .. })
             | Commands::Mv(command::mv::MvArgs { dry_run: true, .. })
+            | Commands::ReadTree(command::read_tree::ReadTreeArgs { dry_run: true, .. })
     ) {
         return MutationClass::ReadOnly;
     }
@@ -3743,6 +3783,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::Rm(args) => !args.dry_run,
         Commands::Mv(args) => !args.dry_run,
         Commands::Clean(args) => !args.dry_run,
+        Commands::ReadTree(args) => !args.dry_run,
         Commands::Restore(_)
         | Commands::Checkout(_)
         | Commands::Switch(_)
@@ -3751,7 +3792,6 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Hydrate(_)
         | Commands::Mergetool(_)
         | Commands::Rerere(_)
-        | Commands::ReadTree(_)
         | Commands::MergeFile(_) => true,
 
         Commands::Dirty(args) => !args.list,
@@ -4599,26 +4639,38 @@ fn prepare_cli_invocation_state() {
 }
 
 fn is_top_level_unknown_command(argv: &[std::ffi::OsString], err: &clap::Error) -> Option<String> {
-    let invalid = match err.get(ContextKind::InvalidSubcommand) {
-        Some(ContextValue::String(cmd)) => cmd,
-        _ => return None,
-    };
-
-    let (index, _) = find_subcommand_index(argv)?;
-    if argv
-        .get(index)
-        .is_some_and(|arg| arg.to_str() == Some(invalid.as_str()))
+    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    if let Some(ContextValue::String(cmd)) = err.get(ContextKind::InvalidSubcommand)
+        && argv
+            .get(index)
+            .is_some_and(|arg| arg.to_str() == Some(cmd.as_str()))
     {
-        return Some(invalid.to_string());
+        return Some(cmd.to_string());
+    }
+
+    // `libra -- <declined-command> ...` places the token after `--` so clap
+    // reports `UnknownArgument` instead of `InvalidSubcommand`. When no
+    // earlier global flag failed value parsing, recognize intentionally
+    // declined top-level commands here too (issue #552 A18).
+    if after_double_dash
+        && matches!(
+            err.kind(),
+            ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+        )
+        && let Some(cmd) = argv.get(index).and_then(|arg| arg.to_str())
+        && lookup_declined_top_level_command(cmd).is_some()
+    {
+        return Some(cmd.to_string());
     }
 
     None
 }
 
 /// A top-level Git command intentionally declined outside the `Commands` enum
-/// (ADR-SC-01 / D10). Exact top-level matches become `LBR-UNSUPPORTED-001`
-/// (default exit 128, `LIBRA_FINE_EXIT_CODES=1` exit 8) without registering a
-/// `Commands` variant or emitting misleading similar-subcommand suggestions.
+/// (ADR-SC-01 / D10, ADR-SM-01 / D1). Exact top-level matches become
+/// `LBR-UNSUPPORTED-001` (default exit 128, `LIBRA_FINE_EXIT_CODES=1` exit 8)
+/// without registering a `Commands` variant or emitting misleading
+/// similar-subcommand suggestions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclinedTopLevelCommand {
     pub command: &'static str,
@@ -4628,16 +4680,27 @@ pub struct DeclinedTopLevelCommand {
 }
 
 /// Centralized exact-match table for intentionally declined top-level commands
-/// (ADR-SC-01).
-pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[DeclinedTopLevelCommand {
-    command: "sparse-checkout",
-    message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
-    hints: &[
-        "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
-        "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
-    ],
-    docs_anchor: "D10",
-}];
+/// (ADR-SC-01, ADR-SM-01).
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[
+    DeclinedTopLevelCommand {
+        command: "sparse-checkout",
+        message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
+        hints: &[
+            "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
+            "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
+        ],
+        docs_anchor: "D10",
+    },
+    DeclinedTopLevelCommand {
+        command: "submodule",
+        message: "submodule is intentionally unsupported in Libra (D1): Libra does not execute any submodule operation or manage .gitmodules",
+        hints: &[
+            "for an independent clone into a non-existent directory (does not run parent submodule init/update or pin the parent gitlink), run: libra clone <submodule-url> <independent-dir> (see docs/commands/submodule.md)",
+            "for composed dependencies, use a package manager or vendoring (existing 160000 gitlink entries are preserved and are not checked out)",
+        ],
+        docs_anchor: "D1",
+    },
+];
 
 fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
     DECLINED_TOP_LEVEL_COMMANDS
@@ -6444,6 +6507,10 @@ mod tests {
             (&["libra", "clean", "-n"], CommandScope::Worktree),
             (&["libra", "mv", "-n", "f", "g"], CommandScope::Worktree),
             (
+                &["libra", "read-tree", "-n", "HEAD"],
+                CommandScope::ReadOnly,
+            ),
+            (
                 &["libra", "reflog", "expire", "--dry-run", "--all"],
                 CommandScope::Repository,
             ),
@@ -7865,6 +7932,35 @@ mod tests {
         assert!(preflight.storage.is_some());
         assert!(!preflight.upgrade_schema);
         assert!(preflight.set_hash_kind);
+    }
+
+    #[test]
+    fn read_tree_dry_run_routes_to_read_only_without_schema_upgrade() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let storage = temp.path().join(".libra");
+        std::fs::create_dir_all(storage.join("objects")).expect("create .libra/objects");
+        std::fs::write(storage.join("libra.db"), b"").expect("create placeholder libra.db");
+        let _pin = crate::internal::worktree_scope::WorktreeScope::pin_request_scope(
+            temp.path().to_path_buf(),
+        );
+
+        let dry_run = Cli::try_parse_from(["libra", "read-tree", "-n", "--reset", "-u", "HEAD"])
+            .expect("parse read-tree -n");
+        assert_eq!(command_scope(&dry_run.command), CommandScope::ReadOnly);
+        let dry_preflight =
+            command_preflight(&dry_run.command, false).expect("dry-run preflight succeeds");
+        assert!(dry_preflight.storage.is_some());
+        assert!(!dry_preflight.upgrade_schema);
+        assert!(dry_preflight.set_hash_kind);
+
+        let mutating = Cli::try_parse_from(["libra", "read-tree", "--reset", "-u", "HEAD"])
+            .expect("parse read-tree --reset -u");
+        assert_eq!(command_scope(&mutating.command), CommandScope::Worktree);
+        let mut_preflight =
+            command_preflight(&mutating.command, false).expect("mutating preflight succeeds");
+        assert!(mut_preflight.storage.is_some());
+        assert!(mut_preflight.upgrade_schema);
+        assert!(mut_preflight.set_hash_kind);
     }
 
     /// Scenario: the main-thread window launch must accept `ui` together with
