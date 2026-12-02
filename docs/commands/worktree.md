@@ -18,6 +18,7 @@ libra worktree prune
 libra worktree remove (<NAME> | --path <PATH>) [--delete-dir] [--force]
 libra worktree umount <path> [--cleanup]
 libra worktree repair [<NAME> | --path <PATH>] --confirm
+libra worktree repair --index-paths [--dry-run] [--confirm]
 libra worktree repair [<NAME> | --path <PATH>] --migrate-layout [--dry-run] [--confirm]
 libra worktree repair (<NAME> | --path <PATH>) --resolve-identity --yes
 libra worktree doctor [<workspace-id>] [--limit <n>] [--cursor <cursor>]
@@ -138,6 +139,8 @@ Without a name or `--path`, the confirmed action removes duplicate registry entr
 
 With `--migrate-layout`, migrates legacy shared-`.libra` symlink worktrees to the isolated layout (run from the MAIN worktree; `--dry-run` reports without writing; without a path every legacy entry is migrated). The migration installs a fresh journaled gitdir by atomic renames (the legacy link is kept as a backup until verification passes), seeds a DETACHED HEAD at the shared snapshot, and rebuilds the private index from that commit: working files are never touched (they show as dirty/untracked afterwards) and shared STAGED state is never copied — commit or stash it in the main worktree first. An unmerged shared index or an in-progress main rebase/cherry-pick/bisect refuses before any rename; an interrupted migration is recovered by the next `worktree repair --confirm`.
 
+With `--index-paths` on Windows, rewrites legacy backslash index keys to the canonical `/` representation Git uses on every platform. The command validates every target worktree path, refuses collisions and missing files, and replaces the index atomically; it never changes files, the HEAD tree, or objects. `--dry-run` prints the same validation and planned count without writing. Unix refuses this operation because a backslash can be a literal filename byte.
+
 With a name or `--path`, restores that **linked** worktree's gitdir identity from the registry (registry v2): rewrites a missing or corrupt `.libra/worktree_id` from the entry's persisted stable id and restores a missing or corrupt (empty/unreadable) `commondir` pointer to this repository's shared storage. The identity always comes from the registry — never from a guess — so the repaired worktree maps back to its own scoped state (HEAD, index, stash snapshots) instead of a fresh scope or the main worktree's. A `commondir` that validly points at a **different** storage is refused (repair never silently re-homes a worktree onto another repository), and the refusal is side-effect free — neither gitdir file is touched. Unregistered paths and the main worktree are refused, and so is a registry still in the legacy v1 format (it carries no persisted identities) — run the no-argument `libra worktree repair --confirm` once to upgrade it, then retry.
 
 ```bash
@@ -147,6 +150,8 @@ libra worktree repair experiment --confirm
 libra --json worktree repair --path ../experiment --confirm
 libra worktree repair --migrate-layout --dry-run   # preview, no --confirm needed
 libra worktree repair --migrate-layout --confirm
+libra worktree repair --index-paths --dry-run   # preview legacy Windows index keys
+libra worktree repair --index-paths --confirm
 ```
 
 ### Subcommand: `doctor`

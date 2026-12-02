@@ -2236,6 +2236,72 @@ async fn test_worktree_main_flag_remains_single_and_stable() {
 
 #[tokio::test]
 #[serial(cwd)]
+#[cfg(windows)]
+#[test]
+fn worktree_repair_index_paths_rewrites_legacy_windows_keys() {
+    use git_internal::{hash::HashKind, internal::index::Index};
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let nested = root.join("alpha/beta");
+    fs::create_dir_all(&nested).expect("nested directories");
+    fs::write(nested.join("file.txt"), "contents").expect("nested file");
+    assert_cli_success(
+        &run_libra_command(&["add", "alpha/beta/file.txt"], root),
+        "stage nested file",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "nested", "--no-verify"], root),
+        "commit nested file",
+    );
+
+    let index_path = root.join(".libra/index");
+    let mut index = Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("load index");
+    let mut entry = index
+        .get("alpha/beta/file.txt", 0)
+        .expect("canonical entry")
+        .clone();
+    index.remove("alpha/beta/file.txt", 0);
+    entry.name = r"alpha\beta\file.txt".to_string();
+    entry.flags.name_length = entry.name.len() as u16;
+    index.add(entry);
+    index
+        .save_with_hash_kind(HashKind::Sha1, &index_path)
+        .expect("save legacy index");
+
+    let dry_run = run_libra_command(&["worktree", "repair", "--index-paths", "--dry-run"], root);
+    assert_cli_success(&dry_run, "preview index path repair");
+    assert!(
+        String::from_utf8_lossy(&dry_run.stdout).contains("Would rewrite 1"),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stdout)
+    );
+    let still_legacy =
+        Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("reload legacy index");
+    assert!(still_legacy.get(r"alpha\beta\file.txt", 0).is_some());
+
+    let repaired = run_libra_command(&["worktree", "repair", "--index-paths", "--confirm"], root);
+    assert_cli_success(&repaired, "repair index paths");
+    let repaired_index =
+        Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("reload repaired index");
+    assert!(repaired_index.get("alpha/beta/file.txt", 0).is_some());
+    assert!(repaired_index.get(r"alpha\beta\file.txt", 0).is_none());
+    assert_cli_success(&run_libra_command(&["status"], root), "status after repair");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn worktree_repair_index_paths_is_refused_on_unix() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(
+        &["worktree", "repair", "--index-paths", "--dry-run"],
+        repo.path(),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("applies only on Windows"), "{stderr}");
+}
+
 /// Default `worktree remove` (no flag) preserves the directory on disk.
 async fn test_worktree_remove_default_keeps_disk_directory() {
     let repo_dir = tempdir().unwrap();

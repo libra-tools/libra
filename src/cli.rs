@@ -2777,6 +2777,7 @@ fn repair_invocation_refused_without_confirmation(
     use command::worktree::WorktreeSubcommand;
     let WorktreeSubcommand::Repair {
         migrate_layout,
+        index_paths,
         dry_run,
         confirm,
         ..
@@ -2794,7 +2795,7 @@ fn repair_invocation_refused_without_confirmation(
     ) {
         return !matches!(command, WorktreeSubcommand::Repair { yes: true, .. });
     }
-    !(*confirm || *migrate_layout && *dry_run)
+    !(*confirm || (*migrate_layout || *index_paths) && *dry_run)
 }
 
 /// Locate a `gitdir:` pointer layout rooted at (or above) the current
@@ -3024,11 +3025,12 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         Commands::Worktree(command::worktree::WorktreeArgs {
             command:
                 command::worktree::WorktreeSubcommand::Repair {
-                    migrate_layout: true,
+                    migrate_layout,
+                    index_paths,
                     dry_run: true,
                     ..
                 },
-        }) => {
+        }) if *migrate_layout || *index_paths => {
             let storage =
                 utils::util::try_get_storage_path(None).map_err(|error| repo_resolution_error(error, None))?;
             Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
@@ -3296,10 +3298,11 @@ fn command_scope(command: &Commands) -> CommandScope {
             // the hold CREATES `.libra/maintenance.lock` when absent, which
             // is a filesystem write on the repository being previewed.
             command::worktree::WorktreeSubcommand::Repair {
-                migrate_layout: true,
+                migrate_layout,
+                index_paths,
                 dry_run: true,
                 ..
-            } => ReadOnly,
+            } if *migrate_layout || *index_paths => ReadOnly,
             // An UNCONFIRMED mutating repair is refused before any side
             // effect (Codex R21): the refusal is documented as byte-for-byte
             // side-effect free, and the lock-file creation the shared hold
@@ -3717,10 +3720,11 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
             command::worktree::WorktreeSubcommand::Doctor { confirm: false, .. } => false,
             command::worktree::WorktreeSubcommand::Doctor { .. } => true,
             command::worktree::WorktreeSubcommand::Repair {
-                migrate_layout: true,
+                migrate_layout,
+                index_paths,
                 dry_run: true,
                 ..
-            } => false,
+            } if *migrate_layout || *index_paths => false,
             command::worktree::WorktreeSubcommand::Repair { .. }
                 if repair_invocation_refused_without_confirmation(&args.command) =>
             {
