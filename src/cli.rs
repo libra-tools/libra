@@ -6078,6 +6078,26 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn operation_lease_busy_maps_to_retryable_conflict() {
+        let error = operation_error_to_cli(
+            crate::internal::operation::OperationError::LeaseBusy {
+                scope_key: "repo-id:".to_string(),
+                path: ".libra/info/operation-v2.lock".to_string(),
+            },
+            None,
+        );
+        assert_eq!(
+            error.stable_code(),
+            crate::utils::error::StableErrorCode::ConflictOperationBlocked
+        );
+        let rendered = error.to_string();
+        assert!(rendered.contains("already held"), "{rendered}");
+        assert!(rendered.contains("operation-v2.lock"), "{rendered}");
+        assert!(rendered.contains("wait"), "{rendered}");
+        assert!(!rendered.contains("LBR-INTERNAL-001"), "{rendered}");
+    }
+
     #[tokio::test]
     #[serial(cwd)]
     async fn operation_class_for_command_branch_matrix() {
