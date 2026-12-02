@@ -22,16 +22,16 @@ use windows_sys::Win32::{
     },
 };
 
-pub(crate) const CREATE_SUSPENDED_NO_WINDOW: u32 = 0x0000_0004 | 0x0800_0000;
+pub const CREATE_SUSPENDED_NO_WINDOW: u32 = 0x0000_0004 | 0x0800_0000;
 
-pub(crate) struct CaptureJob {
+pub struct CaptureJob {
     _handle: OwnedHandle,
 }
 
 impl CaptureJob {
     /// The child MUST be created suspended: assignment precedes its first
     /// instruction, so even a provider that forks immediately stays in the job.
-    pub(crate) fn attach_and_resume(pid: u32) -> io::Result<Self> {
+    pub fn attach_and_resume(pid: u32) -> io::Result<Self> {
         // SAFETY: all handles are owned immediately and all outputs are initialized.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());

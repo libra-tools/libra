@@ -278,7 +278,7 @@ pub fn open_regular_file_at_no_follow(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_directory_tree_no_follow(_path: &Path) -> std::io::Result<fs::File> {
+pub fn open_directory_tree_no_follow(_path: &Path) -> std::io::Result<fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "secure descriptor-relative reads are unavailable on this platform",
@@ -286,7 +286,7 @@ pub(crate) fn open_directory_tree_no_follow(_path: &Path) -> std::io::Result<fs:
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_directory_at_no_follow(
+pub fn open_directory_at_no_follow(
     _parent: &fs::File,
     _name: &std::ffi::OsStr,
 ) -> std::io::Result<fs::File> {
@@ -297,7 +297,7 @@ pub(crate) fn open_directory_at_no_follow(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_regular_file_at_no_follow(
+pub fn open_regular_file_at_no_follow(
     _parent: &fs::File,
     _name: &std::ffi::OsStr,
 ) -> std::io::Result<fs::File> {
@@ -308,12 +308,12 @@ pub(crate) fn open_regular_file_at_no_follow(
 }
 
 #[cfg(windows)]
-pub(crate) fn open_directory_tree_no_follow(path: &Path) -> std::io::Result<fs::File> {
+pub fn open_directory_tree_no_follow(path: &Path) -> std::io::Result<fs::File> {
     crate::utils::windows_fs::open_tree(path)
 }
 
 #[cfg(windows)]
-pub(crate) fn open_directory_at_no_follow(
+pub fn open_directory_at_no_follow(
     parent: &fs::File,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<fs::File> {
@@ -321,7 +321,7 @@ pub(crate) fn open_directory_at_no_follow(
 }
 
 #[cfg(windows)]
-pub(crate) fn open_regular_file_at_no_follow(
+pub fn open_regular_file_at_no_follow(
     parent: &fs::File,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<fs::File> {
@@ -958,7 +958,7 @@ pub fn open_local_loose_object_no_follow(
 /// standard library. A doctor scan must fail closed rather than use a
 /// path-check-then-open sequence that a local attacker can race.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_local_loose_object_no_follow(
+pub fn open_local_loose_object_no_follow(
     _git_dir: &Path,
     _hash: &ObjectHash,
 ) -> std::io::Result<fs::File> {
@@ -969,7 +969,7 @@ pub(crate) fn open_local_loose_object_no_follow(
 }
 
 #[cfg(windows)]
-pub(crate) fn open_local_loose_object_no_follow(
+pub fn open_local_loose_object_no_follow(
     git_dir: &Path,
     hash: &ObjectHash,
 ) -> std::io::Result<fs::File> {

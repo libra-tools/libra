@@ -289,7 +289,7 @@ impl CancellationSafeChild {
     /// Spawn suspended, assign a kill-on-close job, then resume. Failure to
     /// establish containment kills the still-suspended child and returns an error.
     #[cfg(windows)]
-    pub(crate) fn spawn_windows(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+    pub fn spawn_windows(command: &mut tokio::process::Command) -> std::io::Result<Self> {
         command.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
         let mut child = command.spawn()?;
         let job = child
