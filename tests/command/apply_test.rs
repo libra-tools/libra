@@ -1492,3 +1492,213 @@ fn ap02_traditional_escape_rejected() {
         "AC6 must write zero files into `.libra/`"
     );
 }
+
+// =========================================================================
+// AP-03 (quoted-prefix target resolution, issues/546)
+// =========================================================================
+
+/// AP-03 AC1: `"a/"sub/file1` and `"b/"sub/file1` resolve to `sub/file1` under
+/// `-p1` and apply cleanly in both traditional and `diff --git` patches.
+#[test]
+fn ap03_quoted_prefix_apply() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::create_dir_all(p.join("sub")).expect("create sub/");
+    std::fs::write(p.join("sub/file1"), "old line\n").expect("write sub/file1");
+
+    let trad_patch = p.join("quoted-trad.patch");
+    std::fs::write(
+        &trad_patch,
+        concat!(
+            "--- \"a/\"sub/file1\n",
+            "+++ \"b/\"sub/file1\n",
+            "@@ -1 +1 @@\n",
+            "-old line\n",
+            "+new line\n",
+        ),
+    )
+    .expect("write quoted trad patch");
+    let trad_arg = trad_patch.to_str().expect("utf8 patch path");
+
+    let stat_out = run_libra_command(&["apply", "--stat", trad_arg], p);
+    assert_cli_success(&stat_out, "AP-03 AC1 --stat");
+    let stat_stdout = String::from_utf8_lossy(&stat_out.stdout);
+    assert!(
+        stat_stdout.contains("sub/file1"),
+        "AP-03 AC1 --stat must report sub/file1: {stat_stdout}"
+    );
+
+    let apply_out = run_libra_command(&["apply", "-p1", trad_arg], p);
+    assert_cli_success(&apply_out, "AP-03 AC1 apply traditional quoted-prefix");
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file1")).expect("read sub/file1"),
+        "new line\n"
+    );
+
+    // Also verify `diff --git` with quoted `"a/"` / `"b/"` prefixes.
+    let git_patch = p.join("quoted-git.patch");
+    std::fs::write(
+        &git_patch,
+        concat!(
+            "diff --git \"a/\"sub/file1 \"b/\"sub/file1\n",
+            "--- \"a/\"sub/file1\n",
+            "+++ \"b/\"sub/file1\n",
+            "@@ -1 +1 @@\n",
+            "-new line\n",
+            "+git line\n",
+        ),
+    )
+    .expect("write quoted git patch");
+    let git_out = run_libra_command(&["apply", git_patch.to_str().expect("utf8 path")], p);
+    assert_cli_success(&git_out, "AP-03 AC1 apply diff --git quoted-prefix");
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file1")).expect("read sub/file1 after git patch"),
+        "git line\n"
+    );
+}
+
+/// AP-03 AC2: quoted creation (`--- /dev/null`, `+++ "b/"sub/file1`) creates
+/// the target file.
+#[test]
+fn ap03_quoted_prefix_create() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    let patch_path = p.join("quoted-create.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- /dev/null\n",
+            "+++ \"b/\"sub/file1\n",
+            "@@ -0,0 +1 @@\n",
+            "+created via quoted prefix\n",
+        ),
+    )
+    .expect("write create patch");
+
+    let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert_cli_success(&out, "AP-03 AC2 quoted create");
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file1")).expect("read created sub/file1"),
+        "created via quoted prefix\n"
+    );
+}
+
+/// AP-03 AC3: quoted deletion (`--- "a/"sub/file1`, `+++ /dev/null`) deletes
+/// the target file.
+#[test]
+fn ap03_quoted_prefix_delete() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::create_dir_all(p.join("sub")).expect("create sub/");
+    std::fs::write(p.join("sub/file1"), "goodbye\n").expect("write sub/file1");
+
+    let patch_path = p.join("quoted-delete.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- \"a/\"sub/file1\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-goodbye\n",
+        ),
+    )
+    .expect("write delete patch");
+
+    let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert_cli_success(&out, "AP-03 AC3 quoted delete");
+    assert!(
+        !p.join("sub/file1").exists(),
+        "AP-03 AC3 sub/file1 must be deleted"
+    );
+}
+
+/// AP-03 AC4: quoted paths containing `../` or `.libra/` are rejected with zero
+/// worktree writes.
+#[test]
+fn ap03_quoted_prefix_escape_rejected() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let escape_parent = p.join("quoted-escape-parent.patch");
+    std::fs::write(
+        &escape_parent,
+        concat!(
+            "--- /dev/null\n",
+            "+++ \"b/\"../escape-quoted\n",
+            "@@ -0,0 +1 @@\n",
+            "+bad\n",
+        ),
+    )
+    .expect("write parent escape patch");
+    let out_parent = run_libra_command(&["apply", escape_parent.to_str().expect("utf8 path")], p);
+    assert!(
+        !out_parent.status.success(),
+        "AP-03 AC4 `../` quoted path must be rejected"
+    );
+    assert!(
+        !p.parent().expect("parent").join("escape-quoted").exists(),
+        "AP-03 AC4 must write zero files outside worktree"
+    );
+
+    let escape_libra = p.join("quoted-escape-libra.patch");
+    std::fs::write(
+        &escape_libra,
+        concat!(
+            "--- /dev/null\n",
+            "+++ \"b/\".libra/quoted-pwn\n",
+            "@@ -0,0 +1 @@\n",
+            "+bad\n",
+        ),
+    )
+    .expect("write .libra escape patch");
+    let out_libra = run_libra_command(&["apply", escape_libra.to_str().expect("utf8 path")], p);
+    assert!(
+        !out_libra.status.success(),
+        "AP-03 AC4 `.libra/` quoted path must be rejected"
+    );
+    assert!(
+        !p.join(".libra/quoted-pwn").exists(),
+        "AP-03 AC4 must write zero files into `.libra/`"
+    );
+}
+
+/// AP-03 AC5: unclosed or malformed quoted headers fail with exit 128 and write
+/// zero files.
+#[test]
+fn ap03_quoted_prefix_malformed_rejected() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::create_dir_all(p.join("sub")).expect("create sub/");
+    std::fs::write(p.join("sub/file1"), "untouched\n").expect("write sub/file1");
+
+    for (name, content) in [
+        (
+            "unclosed.patch",
+            "--- \"a/sub/file1\n+++ \"b/\"sub/file1\n@@ -1 +1 @@\n-untouched\n+changed\n",
+        ),
+        (
+            "stray-quote.patch",
+            "--- \"a/\"sub\"file1\n+++ \"b/\"sub/file1\n@@ -1 +1 @@\n-untouched\n+changed\n",
+        ),
+        (
+            "empty-quote.patch",
+            "--- \"\"sub/file1\n+++ \"b/\"sub/file1\n@@ -1 +1 @@\n-untouched\n+changed\n",
+        ),
+    ] {
+        let patch_path = p.join(name);
+        std::fs::write(&patch_path, content).expect("write malformed patch");
+        let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AP-03 AC5 {name} must exit 128, got {:?}, stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("sub/file1")).expect("read sub/file1"),
+            "untouched\n",
+            "AP-03 AC5 {name} must write zero files"
+        );
+    }
+}

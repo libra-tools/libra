@@ -343,6 +343,9 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     }
 
     let mut patch_text = read_patch(&args.patches).map_err(usage_error)?;
+    patch_text = normalize_patch_quoted_prefixes(&patch_text)
+        .map_err(usage_error)?
+        .into_owned();
     let workdir = util::working_dir();
 
     if let Some(directory) = &args.directory {
@@ -1339,10 +1342,12 @@ fn prepare_patch_with_options(
     }
 
     for section in split_file_patches(patch_text) {
-        let headers = parse_section_headers(&section, strip).map_err(invalid)?;
+        let section = normalize_section_quoted_prefixes(&section).map_err(invalid)?;
+        let section = section.as_ref();
+        let headers = parse_section_headers(section, strip).map_err(invalid)?;
 
         if headers.binary_marker && headers.binary.is_none() {
-            let target = headers.single_target(&section, strip).map_err(invalid)?;
+            let target = headers.single_target(section, strip).map_err(invalid)?;
             let absolute = validate_patch_target(&target, workdir).map_err(invalid)?;
             let (current, permissions) = load_base(&results, &target, &absolute)?;
             let (Some(pre), Some(post)) =
@@ -1425,7 +1430,7 @@ fn prepare_patch_with_options(
             let to_abs = validate_patch_target(&to, workdir).map_err(invalid)?;
             let (base, permissions) = load_base(&results, &from, &from_abs)?;
             assert_absent(&results, &to, &to_abs)?;
-            let applied = apply_section_content(&section, &headers, base, &to, resolve_base)
+            let applied = apply_section_content(section, &headers, base, &to, resolve_base)
                 .map_err(map_reason)?;
             let content = applied.content;
             let mode = applied.mode;
@@ -1469,7 +1474,7 @@ fn prepare_patch_with_options(
             let to_abs = validate_patch_target(&to, workdir).map_err(invalid)?;
             let (base, permissions) = load_base(&results, &from, &from_abs)?;
             assert_absent(&results, &to, &to_abs)?;
-            let applied = apply_section_content(&section, &headers, base, &to, resolve_base)
+            let applied = apply_section_content(section, &headers, base, &to, resolve_base)
                 .map_err(map_reason)?;
             let content = applied.content;
             let mode = applied.mode;
@@ -1499,7 +1504,7 @@ fn prepare_patch_with_options(
 
         // ---- Single-target sections. ----
         let target = headers
-            .single_target(&section, strip)
+            .single_target(section, strip)
             .map_err(PatchPreparationError::Invalid)?;
         let absolute =
             validate_patch_target(&target, workdir).map_err(PatchPreparationError::Invalid)?;
@@ -1570,8 +1575,8 @@ fn prepare_patch_with_options(
             continue;
         }
 
-        let is_new_file = headers.is_new_file(&section);
-        let is_deletion = headers.is_deletion(&section);
+        let is_new_file = headers.is_new_file(section);
+        let is_deletion = headers.is_deletion(section);
         let (base, permissions) = if is_new_file {
             assert_absent(&results, &target, &absolute)?;
             (Vec::new(), None)
@@ -1579,7 +1584,7 @@ fn prepare_patch_with_options(
             load_base(&results, &target, &absolute)?
         };
 
-        let applied = apply_section_content(&section, &headers, base, &target, resolve_base)
+        let applied = apply_section_content(section, &headers, base, &target, resolve_base)
             .map_err(map_reason)?;
         let content = applied.content;
         let mode = applied.mode;
@@ -1738,7 +1743,8 @@ pub(crate) fn apply_section_content(
             "cannot apply a text patch to binary content in '{target}'"
         ))
     })?;
-    let patch = diffy::Patch::from_str(section)
+    let section = normalize_section_quoted_prefixes(section).map_err(SectionApplyError::Invalid)?;
+    let patch = diffy::Patch::from_str(section.as_ref())
         .map_err(|error| SectionApplyError::Invalid(format!("malformed patch: {error}")))?;
     match diffy::apply(&base_text, &patch) {
         Ok(result) => Ok(SectionApplied {
@@ -1808,7 +1814,9 @@ pub(crate) fn patch_targets(patch_text: &str, strip: u32) -> Result<Vec<String>,
         }
     };
     for section in split_file_patches(patch_text) {
-        let headers = parse_section_headers(&section, strip)?;
+        let section = normalize_section_quoted_prefixes(&section)?;
+        let section = section.as_ref();
+        let headers = parse_section_headers(section, strip)?;
         if let (Some(from), Some(to)) = headers.rename_pair() {
             resolve_safe(&from, &workdir)?;
             resolve_safe(&to, &workdir)?;
@@ -1822,7 +1830,7 @@ pub(crate) fn patch_targets(patch_text: &str, strip: u32) -> Result<Vec<String>,
             push(to);
             continue;
         }
-        let target = headers.single_target(&section, strip)?;
+        let target = headers.single_target(section, strip)?;
         resolve_safe(&target, &workdir)?;
         push(target);
     }
@@ -2330,6 +2338,238 @@ fn resolve_loose_object_prefix(
         }
     }
     crate::internal::object_format::parse_repo_oid(&matched?).ok()
+}
+
+/// Unquote a quoted-prefix (`"a/"sub/file1`, `"b/"sub/file1`) or plain
+/// fully-quoted (`"a/sub/file1"`) patch header path (ADR-AP-02 / AP-03).
+///
+/// Full C-style backslash-escaped quoted paths remain deferred (`DEFER-AP-01`)
+/// and are explicitly rejected rather than silently mis-parsed. Unclosed,
+/// empty, or stray quotes are rejected so malformed headers fail closed.
+fn unquote_header_path(raw: &str) -> Result<String, String> {
+    if !raw.starts_with('"') {
+        if raw.contains('"') {
+            return Err(format!(
+                "malformed quoted patch header path (unexpected quote): '{raw}'"
+            ));
+        }
+        return Ok(raw.to_string());
+    }
+    let rest = &raw[1..];
+    let Some(close_idx) = rest.find('"') else {
+        return Err(format!(
+            "malformed quoted patch header path (unclosed quote): '{raw}'"
+        ));
+    };
+    let quoted_part = &rest[..close_idx];
+    let remainder = &rest[close_idx + 1..];
+    if quoted_part.is_empty() {
+        return Err(format!(
+            "malformed quoted patch header path (empty quote): '{raw}'"
+        ));
+    }
+    if quoted_part.contains('\\') {
+        return Err(format!(
+            "quoted (special-character) paths with backslash escapes are not supported: '{raw}'"
+        ));
+    }
+    if remainder.contains('"') {
+        return Err(format!(
+            "malformed quoted patch header path (unexpected quote): '{raw}'"
+        ));
+    }
+    if quoted_part.contains('\0') || remainder.contains('\0') {
+        return Err(format!("refusing NUL byte in patch path '{raw}'"));
+    }
+    if !remainder.is_empty() && !quoted_part.ends_with('/') {
+        return Err(format!(
+            "malformed quoted-prefix patch header path: '{raw}'"
+        ));
+    }
+    Ok(format!("{quoted_part}{remainder}"))
+}
+
+/// Unquote a `diff --git <left> <right>` header tail when either side uses
+/// quoted-prefix or plain quoted syntax.
+fn unquote_diff_git_header_sides(rest: &str) -> Result<(String, String), String> {
+    if let Some(after_open) = rest.strip_prefix('"') {
+        let Some(close_idx) = after_open.find('"') else {
+            return Err(format!(
+                "malformed quoted path in 'diff --git' header (unclosed quote): '{rest}'"
+            ));
+        };
+        let quoted_part = &after_open[..close_idx];
+        if quoted_part.is_empty() {
+            return Err(format!(
+                "malformed quoted path in 'diff --git' header (empty quote): '{rest}'"
+            ));
+        }
+        if quoted_part.contains('\\') {
+            return Err(
+                "quoted (special-character) paths in 'diff --git' headers are not supported".into(),
+            );
+        }
+        if quoted_part.contains('\0') {
+            return Err(format!("refusing NUL byte in 'diff --git' header '{rest}'"));
+        }
+        let tail = &after_open[close_idx + 1..];
+        let (left, right_rest) = if let Some(right_rest) = tail.strip_prefix(' ') {
+            (quoted_part.to_string(), right_rest)
+        } else if quoted_part.ends_with('/') {
+            let Some((left_suffix, right_rest)) = tail.split_once(' ') else {
+                return Err(format!(
+                    "malformed quoted path in 'diff --git' header: '{rest}'"
+                ));
+            };
+            if left_suffix.contains('"') {
+                return Err(format!(
+                    "malformed quoted path in 'diff --git' header (unexpected quote): '{rest}'"
+                ));
+            }
+            if left_suffix.contains('\0') {
+                return Err(format!("refusing NUL byte in 'diff --git' header '{rest}'"));
+            }
+            (format!("{quoted_part}{left_suffix}"), right_rest)
+        } else {
+            return Err(format!(
+                "malformed quoted-prefix path in 'diff --git' header: '{rest}'"
+            ));
+        };
+        let right = unquote_header_path(right_rest)?;
+        return Ok((left, right));
+    }
+
+    if let Some((left_raw, right_after_quote)) = rest.split_once(" \"") {
+        if left_raw.contains('"') {
+            return Err(format!(
+                "malformed quoted path in 'diff --git' header (unexpected quote): '{rest}'"
+            ));
+        }
+        let right = unquote_header_path(&format!("\"{right_after_quote}"))?;
+        return Ok((left_raw.to_string(), right));
+    }
+
+    Err(format!(
+        "malformed quoted path in 'diff --git' header (unexpected quote): '{rest}'"
+    ))
+}
+
+/// Normalize quoted-prefix headers (`"a/"sub/file1`, `"b/"sub/file1`) inside a
+/// single patch section BEFORE `diffy` or extended-header parsing (ADR-AP-03).
+/// Stops scanning headers at the first hunk (`@@ `) or `GIT binary patch` so
+/// patch body content is never modified. Zero-alloc fast path when no header
+/// line contains `"`.
+fn normalize_section_quoted_prefixes(section: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+    let mut needs_rewrite = false;
+    for line in section.lines() {
+        if line.starts_with("@@ ") || line == "GIT binary patch" {
+            break;
+        }
+        if (line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to "))
+            && line.contains('"')
+        {
+            needs_rewrite = true;
+            break;
+        }
+    }
+    if !needs_rewrite {
+        return Ok(std::borrow::Cow::Borrowed(section));
+    }
+
+    let mut out = String::with_capacity(section.len());
+    let mut in_headers = true;
+    for line in section.split_inclusive('\n') {
+        if !in_headers {
+            out.push_str(line);
+            continue;
+        }
+        let (body, eol) = if let Some(stripped) = line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (line, "")
+        };
+        if body.starts_with("@@ ") || body == "GIT binary patch" {
+            in_headers = false;
+            out.push_str(line);
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("diff --git ")
+            && rest.contains('"')
+        {
+            let (left, right) = unquote_diff_git_header_sides(rest)?;
+            out.push_str("diff --git ");
+            out.push_str(&left);
+            out.push(' ');
+            out.push_str(&right);
+            out.push_str(eol);
+            continue;
+        }
+        if let Some((prefix, rest)) = body
+            .strip_prefix("--- ")
+            .map(|rest| ("--- ", rest))
+            .or_else(|| body.strip_prefix("+++ ").map(|rest| ("+++ ", rest)))
+        {
+            let (raw_path, tab_suffix) = match rest.find('\t') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            if raw_path.contains('"') {
+                let unquoted = unquote_header_path(raw_path)?;
+                out.push_str(prefix);
+                out.push_str(&unquoted);
+                out.push_str(tab_suffix);
+                out.push_str(eol);
+                continue;
+            }
+        }
+        let mut handled_bare = false;
+        for keyword in ["rename from ", "rename to ", "copy from ", "copy to "] {
+            if let Some(rest) = body.strip_prefix(keyword)
+                && rest.contains('"')
+            {
+                let unquoted = unquote_header_path(rest.trim())?;
+                out.push_str(keyword);
+                out.push_str(&unquoted);
+                out.push_str(eol);
+                handled_bare = true;
+                break;
+            }
+        }
+        if !handled_bare {
+            out.push_str(line);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Normalize quoted-prefix headers across all sections of a patch text.
+fn normalize_patch_quoted_prefixes(patch_text: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+    let sections = split_file_patches(patch_text);
+    let mut normalized: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(sections.len());
+    let mut changed = false;
+    for section in &sections {
+        let norm = normalize_section_quoted_prefixes(section)?;
+        if matches!(norm, std::borrow::Cow::Owned(_)) {
+            changed = true;
+        }
+        normalized.push(norm);
+    }
+    if !changed {
+        return Ok(std::borrow::Cow::Borrowed(patch_text));
+    }
+    let mut out = String::with_capacity(patch_text.len());
+    for section in normalized {
+        out.push_str(&section);
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 /// Split a (possibly multi-file) unified diff into per-file sections. Git-style

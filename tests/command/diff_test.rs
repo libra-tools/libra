@@ -5616,3 +5616,184 @@ void keep_me(void)
         );
     }
 }
+
+/// DIFF-11 (V1 / AC1, AC5, AC6; #913): `libra diff HEAD~1 HEAD` attaches
+/// Git-compatible hunk-header function context (`@@ -4,3 +4,6 @@ C`), omits
+/// context when the change starts at line 1, and honors `.gitattributes`
+/// `diff=<driver>` + `diff.<driver>.xfuncname`.
+#[test]
+fn hunk_header_includes_function_context() {
+    let extract_hunk_lines = |output: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(output)
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // AC1 (fixture F11): A..F -> A..I produces `@@ -4,3 +4,6 @@ C`.
+    {
+        let libra_repo = tempdir().expect("libra F11 tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
+        assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "libra commit C1",
+        );
+        fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write libra C2");
+        assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+            "libra commit C2",
+        );
+
+        let git_repo = tempdir().expect("git F11 tempdir");
+        let gp = git_repo.path();
+        diff08_git(gp, &["init", "-q"]);
+        diff08_git(gp, &["config", "user.name", "T"]);
+        diff08_git(gp, &["config", "user.email", "t@e"]);
+        fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write git C1");
+        diff08_git(gp, &["add", "file"]);
+        diff08_git(gp, &["commit", "-q", "-m", "C1"]);
+        fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write git C2");
+        diff08_git(gp, &["add", "file"]);
+        diff08_git(gp, &["commit", "-q", "-m", "C2"]);
+
+        let g_out = diff08_git(gp, &["diff", "HEAD~1", "HEAD"]);
+        let l_out = run_libra_command(&["diff", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC1 libra diff HEAD~1 HEAD");
+        assert!(l_out.stderr.is_empty(), "AC1 stderr must be empty");
+        assert_eq!(
+            extract_hunk_lines(&l_out.stdout),
+            vec!["@@ -4,3 +4,6 @@ C".to_string()],
+            "AC1 hunk header mismatch"
+        );
+        assert_eq!(
+            extract_hunk_lines(&l_out.stdout),
+            extract_hunk_lines(&g_out.stdout),
+            "AC1 hunk header must match Git"
+        );
+    }
+
+    // AC5 (subcase E): change on line 1 (`A` -> `Z`) has no preceding header.
+    {
+        let libra_repo = tempdir().expect("libra subcase E tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
+        assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "libra commit C1",
+        );
+        fs::write(lp.join("file"), "Z\nB\nC\nD\nE\nF\n").expect("write libra E");
+        assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add E");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "E", "--no-verify"], lp),
+            "libra commit E",
+        );
+
+        let git_repo = tempdir().expect("git subcase E tempdir");
+        let gp = git_repo.path();
+        diff08_git(gp, &["init", "-q"]);
+        diff08_git(gp, &["config", "user.name", "T"]);
+        diff08_git(gp, &["config", "user.email", "t@e"]);
+        fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write git C1");
+        diff08_git(gp, &["add", "file"]);
+        diff08_git(gp, &["commit", "-q", "-m", "C1"]);
+        fs::write(gp.join("file"), "Z\nB\nC\nD\nE\nF\n").expect("write git E");
+        diff08_git(gp, &["add", "file"]);
+        diff08_git(gp, &["commit", "-q", "-m", "E"]);
+
+        let g_out = diff08_git(gp, &["diff", "HEAD~1", "HEAD"]);
+        let l_out = run_libra_command(&["diff", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC5 libra diff HEAD~1 HEAD");
+        assert!(l_out.stderr.is_empty(), "AC5 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC5 stdout must match Git verbatim"
+        );
+        let hunks = extract_hunk_lines(&l_out.stdout);
+        assert_eq!(hunks.len(), 1);
+        assert!(
+            hunks[0].ends_with(" @@"),
+            "AC5 hunk header must have no trailing context: {}",
+            hunks[0]
+        );
+    }
+
+    // AC6 (subcase P): `.gitattributes` `*.py diff=py` + `diff.py.xfuncname=^def .*$`.
+    {
+        let py_v1 = "def target():\n    a = 1\nmarker = 0\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    f = 6\n";
+        let py_v2 = "def target():\n    a = 1\nmarker = 0\n    b = 2\n    c = 3\n    d = 4\n    e = 5\n    f = 60\n";
+
+        let libra_repo = tempdir().expect("libra subcase P tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join(".gitattributes"), "*.py diff=py\n").expect("write libra .gitattributes");
+        fs::write(lp.join("m.py"), py_v1).expect("write libra m.py v1");
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitattributes", "m.py"], lp),
+            "libra add P1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "P1", "--no-verify"], lp),
+            "libra commit P1",
+        );
+        fs::write(lp.join("m.py"), py_v2).expect("write libra m.py v2");
+        assert_cli_success(&run_libra_command(&["add", "m.py"], lp), "libra add P2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "P2", "--no-verify"], lp),
+            "libra commit P2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "diff.py.xfuncname", "^def .*$"], lp),
+            "libra config diff.py.xfuncname",
+        );
+
+        let git_repo = tempdir().expect("git subcase P tempdir");
+        let gp = git_repo.path();
+        diff08_git(gp, &["init", "-q"]);
+        diff08_git(gp, &["config", "user.name", "T"]);
+        diff08_git(gp, &["config", "user.email", "t@e"]);
+        fs::write(gp.join(".gitattributes"), "*.py diff=py\n").expect("write git .gitattributes");
+        fs::write(gp.join("m.py"), py_v1).expect("write git m.py v1");
+        diff08_git(gp, &["add", ".gitattributes", "m.py"]);
+        diff08_git(gp, &["commit", "-q", "-m", "P1"]);
+        fs::write(gp.join("m.py"), py_v2).expect("write git m.py v2");
+        diff08_git(gp, &["add", "m.py"]);
+        diff08_git(gp, &["commit", "-q", "-m", "P2"]);
+
+        let g_ctrl = diff08_git(gp, &["diff", "HEAD~1", "HEAD"]);
+        let g_xfunc = diff08_git(
+            gp,
+            &["-c", "diff.py.xfuncname=^def .*$", "diff", "HEAD~1", "HEAD"],
+        );
+        assert_ne!(
+            extract_hunk_lines(&g_xfunc.stdout),
+            extract_hunk_lines(&g_ctrl.stdout),
+            "AC6 fixture control: xfuncname hunk header must differ from default rule"
+        );
+
+        let l_out = run_libra_command(&["diff", "HEAD~1", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC6 libra diff HEAD~1 HEAD");
+        assert!(l_out.stderr.is_empty(), "AC6 stderr must be empty");
+        let l_hunks = extract_hunk_lines(&l_out.stdout);
+        let g_hunks = extract_hunk_lines(&g_xfunc.stdout);
+        assert_eq!(
+            l_hunks, g_hunks,
+            "AC6 xfuncname hunk header mismatch vs Git"
+        );
+        assert!(
+            l_hunks[0].ends_with("def target():"),
+            "AC6 expected `def target():`, got {}",
+            l_hunks[0]
+        );
+    }
+}

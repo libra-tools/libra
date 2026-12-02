@@ -191,6 +191,97 @@ pub struct CatFileArgs {
     #[clap(long = "no-follow-symlinks", overrides_with = "follow_symlinks")]
     pub no_follow_symlinks: bool,
 
+    // ── Unimplemented Git options explicitly classified (`CF-10`, ADR-CF-09) ──
+    /// Unsupported Git option: run textconv filters on object content.
+    #[clap(long = "textconv", hide = true)]
+    pub textconv: bool,
+
+    /// Unsupported Git option: run clean/smudge filters on object content.
+    #[clap(long = "filters", hide = true)]
+    pub filters: bool,
+
+    /// Unsupported Git option: override path used by `--filters` / `--textconv`.
+    #[clap(
+        long = "path",
+        value_name = "PATH",
+        hide = true,
+        overrides_with = "no_path"
+    )]
+    pub path: Option<String>,
+
+    /// No-op negation for `--path` matching Git's default behavior.
+    #[clap(long = "no-path", hide = true, overrides_with = "path")]
+    pub no_path: bool,
+
+    /// Unsupported Git option: rewrite author/committer identities via mailmap.
+    #[clap(
+        long = "use-mailmap",
+        hide = true,
+        overrides_with_all = ["no_use_mailmap", "no_mailmap"]
+    )]
+    pub use_mailmap: bool,
+
+    /// No-op negation for `--use-mailmap` matching Git's default behavior.
+    #[clap(
+        long = "no-use-mailmap",
+        hide = true,
+        overrides_with_all = ["use_mailmap", "mailmap"]
+    )]
+    pub no_use_mailmap: bool,
+
+    /// Unsupported Git option: alias for `--use-mailmap`.
+    #[clap(
+        long = "mailmap",
+        hide = true,
+        overrides_with_all = ["no_use_mailmap", "no_mailmap"]
+    )]
+    pub mailmap: bool,
+
+    /// No-op negation for `--mailmap` matching Git's default behavior.
+    #[clap(
+        long = "no-mailmap",
+        hide = true,
+        overrides_with_all = ["use_mailmap", "mailmap"]
+    )]
+    pub no_mailmap: bool,
+
+    /// Unsupported Git option: filter objects in batch modes.
+    #[clap(
+        long = "filter",
+        value_name = "FILTER_SPEC",
+        hide = true,
+        overrides_with = "no_filter"
+    )]
+    pub filter: Option<String>,
+
+    /// No-op negation for `--filter` matching Git's default behavior.
+    #[clap(long = "no-filter", hide = true, overrides_with = "filter")]
+    pub no_filter: bool,
+
+    /// Unsupported Git option: allow `-t`/`-s` to query objects of unknown type.
+    #[clap(
+        long = "allow-unknown-type",
+        hide = true,
+        overrides_with = "no_allow_unknown_type"
+    )]
+    pub allow_unknown_type: bool,
+
+    /// No-op negation for `--allow-unknown-type` matching Git's default behavior.
+    #[clap(
+        long = "no-allow-unknown-type",
+        hide = true,
+        overrides_with = "allow_unknown_type"
+    )]
+    pub no_allow_unknown_type: bool,
+
+    /// Unsupported Git option: emit `--batch-all-objects` in pack order rather than OID order.
+    #[clap(long = "unordered", hide = true, overrides_with = "no_unordered")]
+    pub unordered: bool,
+
+    /// No-op negation for `--unordered` matching Git's default behavior.
+    #[clap(long = "no-unordered", hide = true, overrides_with = "unordered")]
+    pub no_unordered: bool,
+
     // ── AI object modes ─────────────────────────────────────────────────
     /// Pretty-print an AI object by ID across all stored AI types, or disambiguate with TYPE:ID.
     #[clap(long = "ai", value_name = "ID", group = "mode")]
@@ -237,6 +328,31 @@ impl CatFileArgs {
     /// `--follow-symlinks` / `--no-follow-symlinks` wins; `CF-09`).
     pub(crate) fn follow_symlinks_enabled(&self) -> bool {
         self.follow_symlinks
+    }
+
+    /// Return the first active unimplemented Git option classified for explicit
+    /// `LBR-UNSUPPORTED-001` rejection (`CF-10`, ADR-CF-09), or `None` when none
+    /// is active (including when only their no-op `--no-*` negations are given).
+    pub(crate) fn unsupported_git_option(&self) -> Option<&'static str> {
+        if self.textconv {
+            Some("--textconv")
+        } else if self.filters {
+            Some("--filters")
+        } else if self.path.is_some() {
+            Some("--path")
+        } else if self.use_mailmap {
+            Some("--use-mailmap")
+        } else if self.mailmap {
+            Some("--mailmap")
+        } else if self.filter.is_some() {
+            Some("--filter")
+        } else if self.allow_unknown_type {
+            Some("--allow-unknown-type")
+        } else if self.unordered {
+            Some("--unordered")
+        } else {
+            None
+        }
     }
 }
 
@@ -572,6 +688,17 @@ async fn execute_human_git_option(args: &CatFileArgs, object_ref: &str) -> CliRe
 
 /// Safe entry point for CLI dispatch (`CF-01` / `CF-02`).
 pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult<()> {
+    // Reject explicitly classified unimplemented Git options before any other
+    // validation or stdin reading (`CF-10`, ADR-CF-09).
+    if let Some(flag) = args.unsupported_git_option() {
+        return Err(CliError::failure(format!(
+            "option '{flag}' is not supported by libra cat-file"
+        ))
+        .with_stable_code(StableErrorCode::Unsupported)
+        .with_exit_code(128)
+        .with_hint("see the cat-file row of COMPATIBILITY.md for the supported option set"));
+    }
+
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
 
     let is_batch_mode =
@@ -2827,5 +2954,11 @@ mod tests {
             split_next_path_component(b"a"),
             (&b"a"[..], false, &b""[..])
         );
+    }
+
+    #[test]
+    fn cf10_args_hidden_unsupported_parse() {
+        let args = CatFileArgs::try_parse_from(["cat-file", "--textconv", "HEAD:hello"]).unwrap();
+        assert_eq!(args.unsupported_git_option(), Some("--textconv"));
     }
 }

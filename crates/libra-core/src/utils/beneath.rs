@@ -2404,6 +2404,528 @@ fn remove_empty_dir_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<
     Ok(())
 }
 
+/// Atomically materialize a regular file beneath a pinned directory handle
+/// `root` on Windows using strictly handle-relative NT syscalls
+/// (`NtCreateFile` and `NtSetInformationFile`), without ever re-resolving any
+/// ancestor pathname from strings.
+///
+/// Every parent directory creation/open, empty leaf directory removal,
+/// exclusive staging temp-file creation, and final atomic rename uses
+/// `RootDirectory = <pinned parent handle>` and `FILE_OPEN_REPARSE_POINT`, so a
+/// concurrent rename of the worktree root (even when `root` was opened with
+/// `FILE_SHARE_DELETE`) followed by junction/symlink replacement can never
+/// redirect writes outside the original pinned directory tree.
+#[cfg(windows)]
+pub fn write_regular_file_atomic_beneath_windows(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    content: &[u8],
+) -> io::Result<()> {
+    use std::{
+        io::Write as _,
+        mem::{offset_of, size_of},
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        ptr,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DISPOSITION_DELETE,
+                FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFORMATION,
+                FILE_DISPOSITION_INFORMATION_EX, FILE_DISPOSITION_POSIX_SEMANTICS,
+                FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+                FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_INFORMATION,
+                FILE_RENAME_INFORMATION_0, FILE_RENAME_POSIX_SEMANTICS,
+                FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
+                FileDispositionInformation, FileDispositionInformationEx, FileRenameInformation,
+                FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                GENERIC_WRITE, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+                RtlNtStatusToDosError, STATUS_DIRECTORY_NOT_EMPTY, STATUS_INVALID_INFO_CLASS,
+                STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+                STATUS_OBJECT_NAME_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+                FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
+                FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, SYNCHRONIZE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    static WINDOWS_ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct NtOpenSpec {
+        desired_access: u32,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        obj_attributes: u32,
+    }
+
+    fn ntstatus_to_io_error(status: NTSTATUS) -> io::Error {
+        if status == STATUS_OBJECT_NAME_COLLISION {
+            return io::Error::new(io::ErrorKind::AlreadyExists, "object name collision");
+        }
+        if status == STATUS_OBJECT_NAME_NOT_FOUND {
+            return io::Error::new(io::ErrorKind::NotFound, "object name not found");
+        }
+        if status == STATUS_DIRECTORY_NOT_EMPTY {
+            return io::Error::new(io::ErrorKind::DirectoryNotEmpty, "directory not empty");
+        }
+        if status == STATUS_REPARSE_POINT_ENCOUNTERED {
+            return io::Error::other(BeneathReparseOrEscapeError(
+                "beneath operation encountered a reparse point",
+            ));
+        }
+        // SAFETY: `RtlNtStatusToDosError` converts any NTSTATUS value to a Win32 error code.
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        io::Error::from_raw_os_error(win32 as i32)
+    }
+
+    fn encode_nt_single_component(name: &std::ffi::OsStr) -> io::Result<(Vec<u16>, u16)> {
+        let wide: Vec<u16> = name.encode_wide().collect();
+        if wide.is_empty()
+            || wide == [b'.' as u16]
+            || wide == [b'.' as u16, b'.' as u16]
+            || wide
+                .iter()
+                .any(|&u| u == 0 || u == b'\\' as u16 || u == b'/' as u16 || u == b':' as u16)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath path component is not a single valid Windows filename",
+            ));
+        }
+        let byte_len = wide
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "beneath path component exceeds Windows UNICODE_STRING limit",
+                )
+            })?;
+        Ok((wide, byte_len))
+    }
+
+    fn handle_file_info(file: &fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: `file` is a live Windows handle and `info` is valid writable storage.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn assert_disk_handle(file: &fs::File) -> io::Result<()> {
+        // SAFETY: `GetFileType` only inspects the live handle.
+        if unsafe { GetFileType(file.as_raw_handle() as HANDLE) } != FILE_TYPE_DISK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath handle must refer to a disk file or directory",
+            ));
+        }
+        Ok(())
+    }
+
+    fn nt_open_relative(
+        parent: &fs::File,
+        wide_name: &[u16],
+        byte_len: u16,
+        spec: NtOpenSpec,
+    ) -> Result<fs::File, NTSTATUS> {
+        let mut name_buf = wide_name.to_vec();
+        let unicode = UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: name_buf.as_mut_ptr(),
+        };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle() as HANDLE,
+            ObjectName: &unicode,
+            Attributes: spec.obj_attributes,
+            SecurityDescriptor: ptr::null(),
+            SecurityQualityOfService: ptr::null(),
+        };
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let mut raw_handle: HANDLE = ptr::null_mut();
+        // SAFETY: `parent` is a valid directory handle and `name_buf`, `unicode`, `attrs`,
+        // `iosb`, and `raw_handle` remain live for the duration of the synchronous syscall.
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw_handle,
+                spec.desired_access,
+                &attrs,
+                &mut iosb,
+                ptr::null(),
+                spec.file_attributes,
+                spec.share_access,
+                spec.create_disposition,
+                spec.create_options,
+                ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(status);
+        }
+        // SAFETY: `raw_handle` is a newly opened kernel handle owned exclusively by us.
+        Ok(unsafe { fs::File::from_raw_handle(raw_handle as _) })
+    }
+
+    fn delete_handle_posix_or_legacy(file: &fs::File) -> Result<(), NTSTATUS> {
+        let disp_ex = FILE_DISPOSITION_INFORMATION_EX {
+            Flags: FILE_DISPOSITION_DELETE
+                | FILE_DISPOSITION_POSIX_SEMANTICS
+                | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+        };
+        let mut iosb = IO_STATUS_BLOCK::default();
+        // SAFETY: `file` is a valid owned handle with `DELETE` access and `disp_ex` is valid.
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle() as HANDLE,
+                &mut iosb,
+                (&disp_ex as *const FILE_DISPOSITION_INFORMATION_EX).cast(),
+                size_of::<FILE_DISPOSITION_INFORMATION_EX>() as u32,
+                FileDispositionInformationEx,
+            )
+        };
+        if status >= 0 {
+            return Ok(());
+        }
+        if status == STATUS_INVALID_INFO_CLASS
+            || status == STATUS_INVALID_PARAMETER
+            || status == STATUS_NOT_SUPPORTED
+        {
+            let disp = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+            let mut fallback_iosb = IO_STATUS_BLOCK::default();
+            // SAFETY: `file` is a valid owned handle with `DELETE` access and `disp` is valid.
+            let fallback_status = unsafe {
+                NtSetInformationFile(
+                    file.as_raw_handle() as HANDLE,
+                    &mut fallback_iosb,
+                    (&disp as *const FILE_DISPOSITION_INFORMATION).cast(),
+                    size_of::<FILE_DISPOSITION_INFORMATION>() as u32,
+                    FileDispositionInformation,
+                )
+            };
+            if fallback_status >= 0 {
+                return Ok(());
+            }
+            return Err(fallback_status);
+        }
+        Err(status)
+    }
+
+    fn rename_handle_relative(
+        file: &fs::File,
+        parent_dir: &fs::File,
+        leaf_wide: &[u16],
+        leaf_byte_len: u16,
+    ) -> Result<(), NTSTATUS> {
+        let file_name_bytes = u32::from(leaf_byte_len);
+        let header_offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
+        let Some(total_bytes) = header_offset
+            .checked_add(file_name_bytes as usize)
+            .map(|n| n.max(size_of::<FILE_RENAME_INFORMATION>()))
+        else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let Ok(total_bytes_u32) = u32::try_from(total_bytes) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let mut aligned = vec![0usize; total_bytes.div_ceil(size_of::<usize>())];
+        let base_ptr = aligned.as_mut_ptr().cast::<u8>();
+        let mut iosb = IO_STATUS_BLOCK::default();
+
+        // SAFETY: `aligned` is `usize`-aligned and sized for `FILE_RENAME_INFORMATION` plus
+        // `leaf_wide`; both `file` and `parent_dir` remain live for the synchronous syscall.
+        let status = unsafe {
+            let info_ptr = base_ptr.cast::<FILE_RENAME_INFORMATION>();
+            ptr::write(
+                info_ptr,
+                FILE_RENAME_INFORMATION {
+                    Anonymous: FILE_RENAME_INFORMATION_0 {
+                        Flags: FILE_RENAME_REPLACE_IF_EXISTS
+                            | FILE_RENAME_POSIX_SEMANTICS
+                            | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+                    },
+                    RootDirectory: parent_dir.as_raw_handle() as HANDLE,
+                    FileNameLength: file_name_bytes,
+                    FileName: [0],
+                },
+            );
+            let name_dst = base_ptr.add(header_offset).cast::<u16>();
+            ptr::copy_nonoverlapping(leaf_wide.as_ptr(), name_dst, leaf_wide.len());
+
+            NtSetInformationFile(
+                file.as_raw_handle() as HANDLE,
+                &mut iosb,
+                base_ptr.cast(),
+                total_bytes_u32,
+                FileRenameInformationEx,
+            )
+        };
+        if status >= 0 {
+            return Ok(());
+        }
+        if status == STATUS_INVALID_INFO_CLASS
+            || status == STATUS_INVALID_PARAMETER
+            || status == STATUS_NOT_SUPPORTED
+        {
+            let mut fallback_iosb = IO_STATUS_BLOCK::default();
+            // SAFETY: same aligned buffer and live handles; switches union field to legacy boolean.
+            let fallback_status = unsafe {
+                let info_ptr = base_ptr.cast::<FILE_RENAME_INFORMATION>();
+                (*info_ptr).Anonymous = FILE_RENAME_INFORMATION_0 {
+                    ReplaceIfExists: true,
+                };
+                NtSetInformationFile(
+                    file.as_raw_handle() as HANDLE,
+                    &mut fallback_iosb,
+                    base_ptr.cast(),
+                    total_bytes_u32,
+                    FileRenameInformation,
+                )
+            };
+            if fallback_status >= 0 {
+                return Ok(());
+            }
+            return Err(fallback_status);
+        }
+        Err(status)
+    }
+
+    struct TempHandleGuard {
+        file: fs::File,
+        published: bool,
+    }
+
+    impl Drop for TempHandleGuard {
+        fn drop(&mut self) {
+            if !self.published {
+                let _ = delete_handle_posix_or_legacy(&self.file);
+            }
+        }
+    }
+
+    let mut current_dir = dup_file(root)?;
+    assert_disk_handle(&current_dir)?;
+    let root_info = handle_file_info(&current_dir)?;
+    if (root_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::other(BeneathReparseOrEscapeError(
+            "beneath root is a reparse point",
+        )));
+    }
+    if (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "beneath root is not a directory",
+        ));
+    }
+
+    // Walk and create parent directories strictly relative to each pinned
+    // directory handle, retaining every ancestor handle without
+    // `FILE_SHARE_DELETE` until publication finishes.
+    let mut pinned_ancestors = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let (parent_wide, parent_byte_len) = encode_nt_single_component(parent)?;
+        let dir_spec = |disposition| NtOpenSpec {
+            desired_access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+            share_access: FILE_SHARE_READ | FILE_SHARE_WRITE,
+            create_disposition: disposition,
+            create_options: FILE_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+            obj_attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        };
+        let next_dir = match nt_open_relative(
+            &current_dir,
+            &parent_wide,
+            parent_byte_len,
+            dir_spec(FILE_CREATE),
+        ) {
+            Ok(dir) => dir,
+            Err(STATUS_OBJECT_NAME_COLLISION) => nt_open_relative(
+                &current_dir,
+                &parent_wide,
+                parent_byte_len,
+                dir_spec(FILE_OPEN),
+            )
+            .map_err(ntstatus_to_io_error)?,
+            Err(status) => return Err(ntstatus_to_io_error(status)),
+        };
+        assert_disk_handle(&next_dir)?;
+        let info = handle_file_info(&next_dir)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::other(BeneathReparseOrEscapeError(
+                "beneath parent component is a reparse point",
+            )));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "beneath parent component is not a directory",
+            ));
+        }
+        pinned_ancestors.push(current_dir);
+        current_dir = next_dir;
+    }
+
+    let (leaf_wide, leaf_byte_len) = encode_nt_single_component(leaf)?;
+    let mut leaf_was_dir_reparse = false;
+    match nt_open_relative(
+        &current_dir,
+        &leaf_wide,
+        leaf_byte_len,
+        NtOpenSpec {
+            desired_access: FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            file_attributes: 0,
+            share_access: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            obj_attributes: OBJ_CASE_INSENSITIVE,
+        },
+    ) {
+        Ok(existing) => {
+            let info = handle_file_info(&existing)?;
+            drop(existing);
+            let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if is_dir && !is_reparse {
+                let leaf_dir = nt_open_relative(
+                    &current_dir,
+                    &leaf_wide,
+                    leaf_byte_len,
+                    NtOpenSpec {
+                        desired_access: DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                        share_access: FILE_SHARE_READ,
+                        create_disposition: FILE_OPEN,
+                        create_options: FILE_DIRECTORY_FILE
+                            | FILE_OPEN_REPARSE_POINT
+                            | FILE_SYNCHRONOUS_IO_NONALERT,
+                        obj_attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                    },
+                )
+                .map_err(ntstatus_to_io_error)?;
+                let dir_info = handle_file_info(&leaf_dir)?;
+                if (dir_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || (dir_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "beneath leaf directory changed before removal",
+                    ));
+                }
+                delete_handle_posix_or_legacy(&leaf_dir).map_err(ntstatus_to_io_error)?;
+                drop(leaf_dir);
+            } else if is_dir && is_reparse {
+                leaf_was_dir_reparse = true;
+            }
+        }
+        Err(STATUS_OBJECT_NAME_NOT_FOUND) => {}
+        Err(status) => return Err(ntstatus_to_io_error(status)),
+    }
+
+    let pid = std::process::id();
+    let mut staged_file: Option<fs::File> = None;
+    for _ in 0..64 {
+        let seq = WINDOWS_ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".libra-restore-tmp-{pid}-{seq}");
+        let (tmp_wide, tmp_byte_len) = encode_nt_single_component(std::ffi::OsStr::new(&tmp_name))?;
+        match nt_open_relative(
+            &current_dir,
+            &tmp_wide,
+            tmp_byte_len,
+            NtOpenSpec {
+                desired_access: GENERIC_WRITE | DELETE | SYNCHRONIZE,
+                file_attributes: FILE_ATTRIBUTE_NORMAL,
+                share_access: FILE_SHARE_READ,
+                create_disposition: FILE_CREATE,
+                create_options: FILE_NON_DIRECTORY_FILE
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                obj_attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            },
+        ) {
+            Ok(file) => {
+                staged_file = Some(file);
+                break;
+            }
+            Err(STATUS_OBJECT_NAME_COLLISION) => continue,
+            Err(status) => return Err(ntstatus_to_io_error(status)),
+        }
+    }
+    let mut guard = TempHandleGuard {
+        file: staged_file.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted temporary filename attempts in pinned directory",
+            )
+        })?,
+        published: false,
+    };
+
+    guard.file.write_all(content)?;
+    guard.file.flush()?;
+
+    // A directory junction or directory symlink cannot be overwritten directly
+    // by a regular-file rename on Windows; unlink only the reparse point itself
+    // (never its target) right before publishing the fully written temp file.
+    if leaf_was_dir_reparse {
+        match nt_open_relative(
+            &current_dir,
+            &leaf_wide,
+            leaf_byte_len,
+            NtOpenSpec {
+                desired_access: DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                file_attributes: 0,
+                share_access: FILE_SHARE_READ,
+                create_disposition: FILE_OPEN,
+                create_options: FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                obj_attributes: OBJ_CASE_INSENSITIVE,
+            },
+        ) {
+            Ok(reparse_handle) => {
+                let rp_info = handle_file_info(&reparse_handle)?;
+                if (rp_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    delete_handle_posix_or_legacy(&reparse_handle).map_err(ntstatus_to_io_error)?;
+                }
+                drop(reparse_handle);
+            }
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => {}
+            Err(status) => return Err(ntstatus_to_io_error(status)),
+        }
+    }
+
+    rename_handle_relative(&guard.file, &current_dir, &leaf_wide, leaf_byte_len)
+        .map_err(ntstatus_to_io_error)?;
+    guard.published = true;
+    drop(guard);
+    drop(current_dir);
+    drop(pinned_ancestors);
+    Ok(())
+}
+
 #[cfg(windows)]
 fn open_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<fs::File> {
     use std::os::windows::io::AsRawHandle;
@@ -2877,5 +3399,101 @@ mod tests {
             .expect("junction");
         let error = open_beneath(&root, Path::new("swapme")).expect_err("swapped junction");
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_regular_file_atomic_beneath_stays_pinned_after_root_rename_and_junction_swap() {
+        let container = tempfile::tempdir().expect("container");
+        let workdir = container.path().join("worktree");
+        let renamed_workdir = container.path().join("worktree-renamed");
+        let outside = container.path().join("outside");
+        fs::create_dir(&workdir).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("root-file.txt"), b"outside-root\n").unwrap();
+
+        let root = open_root(&workdir).expect("open root");
+
+        // Concurrently rename the worktree root and put a junction to `outside`
+        // at the original pathname. Because `open_root` permits delete sharing,
+        // any pathname-based write would escape into `outside`.
+        fs::rename(&workdir, &renamed_workdir).expect("rename worktree root");
+        create_windows_test_reparse(&workdir, &outside).expect("replace root with junction");
+
+        // Writing at the root itself must land in `renamed_workdir`, never `outside`.
+        write_regular_file_atomic_beneath_windows(
+            &root,
+            &[],
+            std::ffi::OsStr::new("root-file.txt"),
+            b"inside-root\n",
+        )
+        .expect("handle-relative root write");
+        assert_eq!(
+            fs::read(renamed_workdir.join("root-file.txt")).unwrap(),
+            b"inside-root\n"
+        );
+        assert_eq!(
+            fs::read(outside.join("root-file.txt")).unwrap(),
+            b"outside-root\n"
+        );
+
+        // Creating nested parent directories and writing a nested file must also
+        // stay strictly inside `renamed_workdir`, never `outside`.
+        write_regular_file_atomic_beneath_windows(
+            &root,
+            &[
+                std::ffi::OsString::from("nested"),
+                std::ffi::OsString::from("sub"),
+            ],
+            std::ffi::OsStr::new("leaf.txt"),
+            b"inside-nested\n",
+        )
+        .expect("handle-relative nested write");
+        assert_eq!(
+            fs::read(renamed_workdir.join("nested").join("sub").join("leaf.txt")).unwrap(),
+            b"inside-nested\n"
+        );
+        assert!(!outside.join("nested").exists());
+
+        // A junction parent inside the original worktree must fail closed.
+        create_windows_test_reparse(&renamed_workdir.join("link-parent"), &outside)
+            .expect("create junction parent");
+        let err = write_regular_file_atomic_beneath_windows(
+            &root,
+            &[std::ffi::OsString::from("link-parent")],
+            std::ffi::OsStr::new("root-file.txt"),
+            b"escaped\n",
+        )
+        .expect_err("junction parent must be rejected");
+        assert!(is_beneath_reparse_or_escape_error(&err), "err={err:?}");
+        assert_eq!(
+            fs::read(outside.join("root-file.txt")).unwrap(),
+            b"outside-root\n"
+        );
+
+        // A non-empty leaf directory must return DirectoryNotEmpty, while an
+        // empty leaf directory is replaced cleanly.
+        let nonempty = renamed_workdir.join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), b"keep\n").unwrap();
+        let dir_err = write_regular_file_atomic_beneath_windows(
+            &root,
+            &[],
+            std::ffi::OsStr::new("nonempty"),
+            b"replace\n",
+        )
+        .expect_err("non-empty directory must fail");
+        assert_eq!(dir_err.kind(), io::ErrorKind::DirectoryNotEmpty);
+
+        let empty_dir = renamed_workdir.join("empty-dir");
+        fs::create_dir(&empty_dir).unwrap();
+        write_regular_file_atomic_beneath_windows(
+            &root,
+            &[],
+            std::ffi::OsStr::new("empty-dir"),
+            b"now-a-file\n",
+        )
+        .expect("empty dir should be replaced");
+        assert_eq!(fs::read(&empty_dir).unwrap(), b"now-a-file\n");
     }
 }

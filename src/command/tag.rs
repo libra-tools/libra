@@ -164,20 +164,22 @@ pub struct TagArgs {
     #[clap(long = "no-column", overrides_with = "column")]
     pub no_column: bool,
 
-    /// Create a vault-PGP-signed annotated tag. Requires a message via `-m`
-    /// (`requires = "message"`); `-e`/`--edit` can further edit that `-m` body
-    /// before signing, but `-s` does not accept `-F` or an editor-only message.
-    #[clap(
-        short = 's',
-        long = "sign",
-        requires = "message",
-        overrides_with = "no_sign"
-    )]
+    /// Create a vault-PGP-signed annotated tag. Implies an annotated tag:
+    /// opens an editor when neither `-m` nor `-F` is given.
+    #[clap(short = 's', long = "sign", overrides_with = "no_sign")]
     pub sign: bool,
+
+    /// Create a vault-PGP-signed annotated tag using the given key ID. Implies
+    /// `-s`/`--sign` (even if `--no-sign` also appears on the command line);
+    /// the key ID is accepted for Git compatibility and ignored because Libra
+    /// signs with the repository vault PGP key.
+    #[clap(short = 'u', long = "local-user", value_name = "key-id")]
+    pub local_user: Option<String>,
 
     /// Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on
     /// the command line wins), matching `git tag --no-sign`. Tags are unsigned
-    /// by default, so on its own this is a no-op.
+    /// by default, so on its own this is a no-op. Does not override `-u`/
+    /// `--local-user`.
     #[clap(long = "no-sign", overrides_with = "sign")]
     pub no_sign: bool,
 
@@ -295,6 +297,7 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
                     text,
                     "--message"
                         | "--file"
+                        | "--local-user"
                         | "--points-at"
                         | "--contains"
                         | "--no-contains"
@@ -344,7 +347,7 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
                     }
                     break;
                 }
-                if matches!(ch, 'm' | 'F') && short_body[idx + ch.len_utf8()..].is_empty() {
+                if matches!(ch, 'm' | 'F' | 'u') && short_body[idx + ch.len_utf8()..].is_empty() {
                     expect_value = true;
                 }
                 break;
@@ -391,6 +394,8 @@ pub enum TagOutput {
         hash: String,
         tag_type: String,
         message: Option<String>,
+        #[serde(skip_serializing)]
+        previous_hash: Option<String>,
     },
     #[serde(rename = "delete")]
     Delete {
@@ -689,13 +694,16 @@ pub(crate) fn tag_is_read_only_query(args: &TagArgs) -> bool {
 /// usage error rather than silently ignoring the message (or performing a
 /// delete).
 fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
-    // `-e`/`--edit`, `-a`/`--annotate`, and `--trailer` are annotated-tag
-    // creation modes, so they are create-only options just like `-m`/`-F`.
+    // `-e`/`--edit`, `-a`/`--annotate`, `--trailer`, `-s`/`--sign`, and
+    // `-u`/`--local-user` are annotated-tag creation modes, so they are
+    // create-only options just like `-m`/`-F`.
     if args.message.is_none()
         && args.file.is_none()
         && !args.edit
         && !args.annotate
         && args.trailer.is_empty()
+        && !args.sign
+        && args.local_user.is_none()
     {
         return Ok(());
     }
@@ -704,7 +712,7 @@ fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
     let non_create = args.delete || args.verify || tag_requests_list(args);
     if non_create {
         return Err(TagError::MessageOptionRequiresCreate(
-            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag"
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag"
                 .to_string(),
         ));
     }
@@ -989,7 +997,7 @@ impl From<TagError> for CliError {
             }
             TagError::MessageOptionRequiresCreate(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("-m/--message, -F/--file, -e/--edit, and -a/--annotate create a tag; drop the listing/delete/verify options."),
+                .with_hint("-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user create a tag; drop the listing/delete/verify options."),
             TagError::MessageFileRead { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("check that the message file path exists and is readable."),
@@ -1195,6 +1203,10 @@ fn validate_named_tag_action(args: &TagArgs) -> Result<(), TagError> {
         Some("tag name is required when using --annotate")
     } else if !args.trailer.is_empty() {
         Some("tag name is required when using --trailer")
+    } else if args.sign {
+        Some("tag name is required when using --sign")
+    } else if args.local_user.is_some() {
+        Some("tag name is required when using --local-user")
     } else if args.force {
         Some("tag name is required for --force")
     } else {
@@ -1366,33 +1378,73 @@ async fn run_tag_with_raw(
         Some(spec) => Some(resolve_tag_target(spec).await?),
         None => None,
     };
+    // Check whether the tag already exists before reading the message file or
+    // launching an editor (TG-14), and load any existing ref so `-f` with an
+    // editor can seed the template from the previous annotated tag's body.
+    let existing_ref =
+        tag::find_tag_ref(name)
+            .await
+            .map_err(|source| TagError::CheckExistingFailed {
+                name: name.to_string(),
+                source,
+            })?;
+    if existing_ref.is_some() && !args.force {
+        return Err(TagError::AlreadyExists(name.to_string()));
+    }
     let raw_base_message = resolve_tag_message(args)?;
+    let should_sign = args.sign || args.local_user.is_some();
+    // `-e`/`--edit` opens an editor on the (optional) base message. `-a`,
+    // `-s`/`-u`, or `--trailer` without `-m`/`-F` is the same editor path
+    // (ADR-HF-11 / ADR-TG-08 / ADR-TG-09). Combined with `-m`/`-F` the base
+    // message (with any trailers appended) is used as-is (annotated). Without
+    // `-a`/`-e`/`-m`/`-F`/`--trailer`/`-s`/`-u` the tag is lightweight.
+    let wants_editor = args.edit
+        || ((args.annotate || should_sign || !parsed_trailers.is_empty())
+            && args.message.is_none()
+            && args.file.is_none());
+    let seed_message = match raw_base_message {
+        Some(msg) => Some(msg),
+        None if args.force && wants_editor => {
+            load_previous_annotated_tag_body(existing_ref.as_ref()).await
+        }
+        None => None,
+    };
     let base_message = if parsed_trailers.is_empty() {
-        raw_base_message
+        seed_message
     } else {
         Some(crate::command::commit::append_trailers(
-            raw_base_message.as_deref().unwrap_or(""),
+            seed_message.as_deref().unwrap_or(""),
             &parsed_trailers,
         ))
     };
-    // `-e`/`--edit` opens an editor on the (optional) base message. `-a` or
-    // `--trailer` without `-m`/`-F` is the same editor path (ADR-HF-11 /
-    // ADR-TG-08). Combined with `-m`/`-F` the base message (with any trailers
-    // appended) is used as-is (annotated). Without `-a`/`-e`/`-m`/`-F`/
-    // `--trailer` the tag is lightweight.
-    let wants_editor = args.edit
-        || ((args.annotate || !parsed_trailers.is_empty())
-            && args.message.is_none()
-            && args.file.is_none());
     let message = if wants_editor {
         Some(compose_tag_message(name, base_message.as_deref()).await?)
     } else {
         base_message
     };
     Ok((
-        run_create_tag(name, message, args.force, args.sign, target).await?,
+        run_create_tag(name, message, args.force, should_sign, target).await?,
         Vec::new(),
     ))
+}
+
+/// When overwriting an existing annotated tag via `-f` and the editor path
+/// without `-m`/`-F`, return its unsigned message body (via
+/// `tag_message_without_signature`) to seed the editor template (TG-14).
+/// Returns `None` for lightweight tags or unreadable objects so the template
+/// starts empty.
+async fn load_previous_annotated_tag_body(
+    existing_ref: Option<&tag::TagReference>,
+) -> Option<String> {
+    let target = existing_ref?.target.as_deref()?;
+    let oid = crate::internal::object_format::parse_repo_oid(target).ok()?;
+    let tag_object = tag::load_object_trait(&oid).await.ok()?;
+    match tag_object {
+        TagObject::Tag(old_tag) => {
+            Some(tag::tag_message_without_signature(&old_tag.message).to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Resolve `tag <name> <commit>`'s target the way `git tag` does: any
@@ -1554,12 +1606,19 @@ async fn render_tag_output(
             name,
             hash,
             tag_type,
+            previous_hash,
             ..
         } => {
-            println!(
-                "Created {tag_type} tag '{name}' at {}",
-                short_display_hash(hash)
-            );
+            if let Some(prev) = previous_hash.as_deref()
+                && prev != hash
+            {
+                println!("Updated tag '{name}' (was {})", short_display_hash(prev));
+            } else {
+                println!(
+                    "Created {tag_type} tag '{name}' at {}",
+                    short_display_hash(hash)
+                );
+            }
         }
         TagOutput::Delete { tags, .. } => {
             for entry in tags {
@@ -1686,6 +1745,7 @@ async fn run_create_tag(
             "lightweight".to_string()
         },
         message: created.message,
+        previous_hash: created.previous_target,
     })
 }
 

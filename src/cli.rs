@@ -1511,6 +1511,11 @@ enum Commands {
     )]
     ReceivePack(command::receive_pack::ReceivePackArgs),
     #[command(
+        about = "Send objects packed back to fetch-pack (internal plumbing)",
+        hide = true
+    )]
+    UploadPack(command::upload_pack::UploadPackArgs),
+    #[command(
         about = "Compatibility entry for hook configurations installed by `libra agent enable`",
         hide = true
     )]
@@ -3022,6 +3027,8 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         | Commands::Clone(_)
         | Commands::Open(_)
         | Commands::LsRemote(_)
+        | Commands::ReceivePack(_)
+        | Commands::UploadPack(_)
         // `credential` is a Git credential helper: `fill` must be a clean miss
         // (exit 0, no output) even outside a repository, so it touches no objects
         // and skips the hash-kind preflight. It resolves the repo vault lazily.
@@ -3470,6 +3477,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::LsFiles(_)
         | Commands::LsTree(_)
         | Commands::LsRemote(_)
+        | Commands::UploadPack(_)
         | Commands::ShowRef(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
@@ -3887,6 +3895,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::LsFiles(_)
         | Commands::LsTree(_)
         | Commands::LsRemote(_)
+        | Commands::UploadPack(_)
         | Commands::ShowRef(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
@@ -5900,6 +5909,10 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 command::receive_pack::execute_safe(cmd_args, args.namespace.as_deref(), &output)
                     .await?
             }
+            Commands::UploadPack(cmd_args) => {
+                command::upload_pack::execute_safe(cmd_args, args.namespace.as_deref(), &output)
+                    .await?
+            }
             Commands::Fetch(cmd_args) => {
                 // Git runs auto-maintenance after a successful fetch. The
                 // command-level shared hold is released first so `gc` can take
@@ -7868,6 +7881,7 @@ mod tests {
             "pack-objects",
             "multi-pack-index",
             "receive-pack",
+            "upload-pack",
         ];
 
         let cli = Cli::command();

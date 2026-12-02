@@ -195,18 +195,6 @@ fn test_tag_sign_embeds_pgp_signature() {
 }
 
 #[test]
-fn test_tag_sign_requires_message() {
-    let repo = create_committed_repo_via_cli();
-    // `-s` without `-m` is rejected at parse time (Libra has no tag editor).
-    let out = run_libra_command(&["tag", "-s", "v1.0"], repo.path());
-    assert_eq!(
-        out.status.code(),
-        Some(129),
-        "tag -s without -m should be a usage error"
-    );
-}
-
-#[test]
 fn test_tag_verify_accepts_own_signature() {
     let repo = create_committed_repo_via_cli();
     assert_cli_success(
@@ -946,6 +934,7 @@ async fn test_force_tag() {
         no_sort: false,
         column: None,
         sign: false,
+        local_user: None,
         no_sign: false,
         no_column: false,
         verify: false,
@@ -1083,6 +1072,7 @@ async fn test_delete_tag() {
         no_sort: false,
         column: None,
         sign: false,
+        local_user: None,
         no_sign: false,
         no_column: false,
         verify: false,
@@ -1166,6 +1156,7 @@ async fn test_annotation_lines_tag() {
         no_sort: false,
         column: None,
         sign: false,
+        local_user: None,
         no_sign: false,
         no_column: false,
         verify: false,
@@ -1236,6 +1227,7 @@ async fn test_annotation_lines_tag() {
         no_sort: false,
         column: None,
         sign: false,
+        local_user: None,
         no_sign: false,
         no_column: false,
         verify: false,
@@ -2131,11 +2123,11 @@ fn tag_validate_cli_args_stable_code_unchanged_under_read_only() {
         ),
         (
             vec!["tag", "-l", "-m", "msg"],
-            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag",
         ),
         (
             vec!["tag", "--contains", "HEAD", "-m", "msg", "v1"],
-            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag",
         ),
     ];
 
@@ -7032,7 +7024,7 @@ fn tg12_list_mode__msg() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         stderr.lines().next().unwrap_or(""),
-        "error: -m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
+        "error: -m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag",
         "stderr={stderr}"
     );
 }
@@ -7269,4 +7261,551 @@ fn tg12_edit_with_message() {
     );
     assert_cli_success(&out, "tg12_edit_with_message");
     assert_eq!(tg12_tag_message(repo.path(), "t8"), "m\n\nk: v");
+}
+
+// ============================================================================
+// TG-13: `-s` implies annotated, `-u <key-id>` (ADR-TG-09)
+// ============================================================================
+
+fn tg13_f1_signing() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], repo.path()),
+        "enable vault.signing for TG-13",
+    );
+    repo
+}
+
+/// Create an executable shell script for `GIT_EDITOR` outside the repository.
+fn tg13_make_editor_script(name: &str, body: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("create editor tempdir");
+    let script_path = dir.path().join(name);
+    fs::write(&script_path, body).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod editor script");
+    }
+    let script_str = script_path.to_string_lossy().into_owned();
+    (dir, script_str)
+}
+
+fn tg13_write_editor() -> (tempfile::TempDir, String) {
+    tg13_make_editor_script(
+        "write_msg.sh",
+        "#!/bin/sh\nprintf 'edited msg\\n' > \"$1\"\n",
+    )
+}
+
+fn tg13_clear_editor() -> (tempfile::TempDir, String) {
+    tg13_make_editor_script("clear_msg.sh", "#!/bin/sh\n: > \"$1\"\n")
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_s_empty_editor__code() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_clear_editor();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s5"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr
+        .lines()
+        .filter(|line| *line == "Error-Code: LBR-REPO-003")
+        .count();
+    assert_eq!(matches, 1, "stderr={stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_s_empty_editor__exit() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_clear_editor();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s5"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_s_empty_editor__stdout() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_clear_editor();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s5"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_s_empty_editor__state() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_clear_editor();
+    let before = tag533_state(repo.path(), &["s5"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s5"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let after = tag533_state(repo.path(), &["s5"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+tag_refusal_gates!(
+    R tg13_list_mode_sign__code, tg13_list_mode_sign__exit,
+      tg13_list_mode_sign__stdout, tg13_list_mode_sign__state;
+    fixture = tg13_f1_signing,
+    argv = &["tag", "-l", "-s"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_list_mode_sign__msg() {
+    let repo = tg13_f1_signing();
+    let out = tag533_run(repo.path(), &["tag", "-l", "-s"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: -m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag",
+        "stderr={stderr}"
+    );
+}
+
+tag_refusal_gates!(
+    R tg13_list_mode_local_user__code, tg13_list_mode_local_user__exit,
+      tg13_list_mode_local_user__stdout, tg13_list_mode_local_user__state;
+    fixture = tg13_f1_signing,
+    argv = &["tag", "-l", "-u", "k"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg13_list_mode_local_user__msg() {
+    let repo = tg13_f1_signing();
+    let out = tag533_run(repo.path(), &["tag", "-l", "-u", "k"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: -m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn tg13_s_editor_message() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_write_editor();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s1"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "tg13_s_editor_message");
+    let raw = libra_stdout(&["cat-file", "-p", "s1"], repo.path());
+    let (_, body) = raw
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("cat-file -p s1 missing blank line:\n{raw}"));
+    assert_eq!(body.lines().next().unwrap_or(""), "edited msg");
+}
+
+#[test]
+fn tg13_s_editor_signed() {
+    let repo = tg13_f1_signing();
+    let (_ed_dir, editor) = tg13_write_editor();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "s1"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "create s1 via editor");
+    let verify = tag533_run(repo.path(), &["tag", "-v", "s1"], &[]);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn tg13_s_file() {
+    let repo = tg13_f1_signing();
+    let msg_dir = tempfile::tempdir().expect("create msg tempdir");
+    let msg_file = msg_dir.path().join("msg.txt");
+    fs::write(&msg_file, "m\n").expect("write message file");
+    let msg_path = msg_file.to_string_lossy().into_owned();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-s", "-F", msg_path.as_str(), "s2"],
+        &[],
+    );
+    assert_cli_success(&out, "create s2 via -s -F");
+    let verify = tag533_run(repo.path(), &["tag", "-v", "s2"], &[]);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn tg13_u_signs() {
+    let repo = tg13_f1_signing();
+    let out = tag533_run(repo.path(), &["tag", "-u", "anykey", "-m", "m", "s3"], &[]);
+    assert_cli_success(&out, "create s3 via -u");
+    let verify = tag533_run(repo.path(), &["tag", "-v", "s3"], &[]);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn tg13_u_beats_no_sign() {
+    let repo = tg13_f1_signing();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-u", "anykey", "--no-sign", "-m", "m", "s4"],
+        &[],
+    );
+    assert_cli_success(&out, "create s4 via -u --no-sign");
+    let verify = tag533_run(repo.path(), &["tag", "-v", "s4"], &[]);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+// ============================================================================
+// TG-14: `-f` overwrite semantics (DEFER-TT-03)
+// ============================================================================
+
+/// Read the unsigned message body of a tag from `libra cat-file -p <tag>`,
+/// stripping any trailing armored signature block via
+/// `tag_message_without_signature` and one trailing newline (TG-14 spec).
+fn tg14_tag_message_unsigned(repo: &Path, tag_name: &str) -> String {
+    let raw = libra_stdout(&["cat-file", "-p", tag_name], repo);
+    let (_, body) = raw
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("tag '{tag_name}' cat-file output missing blank line:\n{raw}"));
+    let unsigned = libra::internal::tag::tag_message_without_signature(body);
+    unsigned.strip_suffix('\n').unwrap_or(unsigned).to_string()
+}
+
+fn tg14_marker_editor(marker_path: &Path) -> (tempfile::TempDir, String) {
+    let body = format!(
+        "#!/bin/sh\nprintf 'ran\\n' > '{}'\nprintf 'should not run\\n' > \"$1\"\n",
+        marker_path.display()
+    );
+    tg13_make_editor_script("marker_editor.sh", &body)
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_lightweight_reuse_empty__code() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "v4.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr
+        .lines()
+        .filter(|line| *line == "Error-Code: LBR-REPO-003")
+        .count();
+    assert_eq!(matches, 1, "stderr={stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_lightweight_reuse_empty__exit() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "v4.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_lightweight_reuse_empty__stdout() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "v4.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_lightweight_reuse_empty__state() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let before = tag533_state(repo.path(), &["v4.0"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "v4.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let after = tag533_state(repo.path(), &["v4.0"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_exists_before_editor__code() {
+    let repo = tag533_f1();
+    let marker_dir = tempfile::tempdir().expect("create marker tempdir");
+    let marker = marker_dir.path().join("editor-ran");
+    let (_ed_dir, editor) = tg14_marker_editor(&marker);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-a", "v1.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr
+        .lines()
+        .filter(|line| *line == "Error-Code: LBR-CONFLICT-002")
+        .count();
+    assert_eq!(matches, 1, "stderr={stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_exists_before_editor__exit() {
+    let repo = tag533_f1();
+    let marker_dir = tempfile::tempdir().expect("create marker tempdir");
+    let marker = marker_dir.path().join("editor-ran");
+    let (_ed_dir, editor) = tg14_marker_editor(&marker);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-a", "v1.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_exists_before_editor__stdout() {
+    let repo = tag533_f1();
+    let marker_dir = tempfile::tempdir().expect("create marker tempdir");
+    let marker = marker_dir.path().join("editor-ran");
+    let (_ed_dir, editor) = tg14_marker_editor(&marker);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-a", "v1.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_exists_before_editor__state() {
+    let repo = tag533_f1();
+    let marker_dir = tempfile::tempdir().expect("create marker tempdir");
+    let marker = marker_dir.path().join("editor-ran");
+    let (_ed_dir, editor) = tg14_marker_editor(&marker);
+    let before = tag533_state(repo.path(), &["v1.0"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-a", "v1.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let after = tag533_state(repo.path(), &["v1.0"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.editmsg, after.editmsg);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg14_exists_before_editor__editor_not_run() {
+    let repo = tag533_f1();
+    let marker_dir = tempfile::tempdir().expect("create marker tempdir");
+    let marker = marker_dir.path().join("editor-ran");
+    let (_ed_dir, editor) = tg14_marker_editor(&marker);
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-a", "v1.0"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        !marker.exists(),
+        "editor should not have run before existing-tag check"
+    );
+}
+
+#[test]
+fn tg14_reuse_body() {
+    let repo = tag533_f1();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-m", "first", "reuse"], &[]),
+        "create reuse",
+    );
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "reuse"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "force-edit reuse");
+    assert_eq!(tg14_tag_message_unsigned(repo.path(), "reuse"), "first");
+}
+
+#[test]
+fn tg14_reuse_signed_body() {
+    let repo = tg13_f1_signing();
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-s", "-m", "sfirst", "sreuse"], &[]),
+        "create signed sreuse",
+    );
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "sreuse"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "force-edit sreuse");
+    assert_eq!(tg14_tag_message_unsigned(repo.path(), "sreuse"), "sfirst");
+}
+
+#[test]
+fn tg14_reuse_keeps_embedded_marker() {
+    let repo = tag533_f1();
+    let original = "The marker -----BEGIN PGP SIGNATURE----- starts an armored signature.\nKeep this release note.";
+    assert_cli_success(
+        &tag533_run(repo.path(), &["tag", "-m", original, "emr"], &[]),
+        "create emr",
+    );
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-f", "-a", "emr"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "force-edit emr");
+    assert_eq!(tg14_tag_message_unsigned(repo.path(), "emr"), original);
+}
+
+#[test]
+fn tg14_updated_lightweight() {
+    let repo = tag533_f1();
+    let c1 = libra_stdout(&["rev-parse", "refs/tags/v1.0"], repo.path())
+        .trim()
+        .to_string();
+    let out = tag533_run(repo.path(), &["tag", "-f", "v1.0", "HEAD"], &[]);
+    assert_cli_success(&out, "tg14_updated_lightweight");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("Updated tag 'v1.0' (was {})\n", &c1[..7])
+    );
+}
+
+#[test]
+fn tg14_updated_annotated() {
+    let repo = tag533_f1();
+    let old_v2 = libra_stdout(&["rev-parse", "refs/tags/v2.0"], repo.path())
+        .trim()
+        .to_string();
+    let out = tag533_run(repo.path(), &["tag", "-f", "-m", "new", "v2.0"], &[]);
+    assert_cli_success(&out, "tg14_updated_annotated");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("Updated tag 'v2.0' (was {})\n", &old_v2[..7])
+    );
+}
+
+#[test]
+fn tg14_same_value() {
+    let repo = tag533_f1();
+    let c4 = libra_stdout(&["rev-parse", "refs/tags/v4.0"], repo.path())
+        .trim()
+        .to_string();
+    let out = tag533_run(repo.path(), &["tag", "-f", "v4.0", "HEAD"], &[]);
+    assert_cli_success(&out, "tg14_same_value");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("Created lightweight tag 'v4.0' at {}\n", &c4[..7])
+    );
+}
+
+#[test]
+fn tg14_json_shape() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["--json", "tag", "-f", "v1.0", "HEAD~1"], &[]);
+    assert_cli_success(&out, "tg14_json_shape");
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse tag --json");
+    assert_eq!(parsed["data"]["action"], "create");
 }

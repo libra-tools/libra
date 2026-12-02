@@ -1015,7 +1015,7 @@
 ### Task BR-11: 修复 `libra branch --copy` 复制 reflog 与全量 `branch.*` 配置（#690）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 UTC：Wave-N `N1` 在 `crates/libra-core/src/internal/reflog.rs` 新增 `Reflog::copy_reflog_with_conn`（按 `id ASC` 复制 8 字段记录至目标 reflog、保留源 reflog 并追加 `Branch: copied refs/heads/<old> to refs/heads/<new>`）；在 `src/command/branch.rs::copy_branch_impl` 中接入 SQLite 单写事务全量原子复制（ref、metadata、按 `id` 保序复制全部非加密 `branch.<old>.*` 配置含同键多值重复、reflog，任一步失败整批回滚）与 Redb 对应补偿回滚路径；在 `tests/command/branch_test.rs` 新增 `copy_preserves_reflog_and_all_config`（双后端 + SQLite 5 表 SNAP/8 字段/config 序列精确校验）与 `#[cfg(feature = "storage-sqlite")] copy_partial_failure_rollback`（`br-fi` 触发器故障注入验证 SNAP 相等）；同步三份仓内 `branch` 文档。验证：SQLite & Redb 双后端 `copy_preserves_reflog_and_all_config` & `copy_partial_failure_rollback` & `internal::reflog::tests::` 全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #690：`copy_branch_impl` 在复制分支时同时复制源分支的 reflog（并追加 copy 记录）以及全部非加密 `branch.<old>.*` 配置项（含 `description`、`pushRemote`、`rebase` 与自定义键、同键多值，不仅限于 `remote`/`merge`；加密配置行见 `DEFER-BR-09`）。
 **Out of scope:** 同名复制 `m2 m2`（由 `BR-12` 承接）；`-c -f` 参数校验（由 `BR-13` 承接）；`-C` 覆盖已有目标时的配置与 reflog 替换语义（`DEFER-BR-06`）。
 **Current evidence:**
@@ -1023,23 +1023,23 @@
 |---|---|
 | `copy_branch_impl` 硬编码仅复制 `["remote", "merge"]`，且未复制 reflog | `src/command/branch.rs:2372-2384` |
 **Acceptance criteria:**
-- [ ] `libra branch -c topic copy` 后，`copy` 的 reflog 去掉末条后按顺序比较 `(old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id)` 等于 `topic` 执行前的全部 reflog 条目（`#690`）（执行条件：退出码 0）。
-- [ ] `copy` 的 reflog 末条 `message` 为 `Branch: copied refs/heads/topic to refs/heads/copy`（Git `builtin/branch.c:669`；pinned Git 实测）。
-- [ ] `topic` 的 reflog 行执行前后逐字段相等。
-- [ ] 非加密（`encrypted = 0`）`branch.copy.*` 行的（键, `value`, `encrypted`）按 `id` 排序的序列等于执行前非加密 `branch.topic.*` 行的同一序列把前缀改为 `branch.copy.` 的结果（整段复制，含 `#690` 的 `dummy`、自定义键与同键多值，保持次序与重复）。
-- [ ] `branch.topic.*` 的行执行前后逐字段相等。
-- [ ] 复制后 `reference` 表的全部行（含 HEAD 行）等于执行前全部行再加一行 `kind='Branch'`、`name='copy'`、`commit` 等于 `topic` 提交的分支行（源 ref 与 HEAD 不变，忽略新行 `id`）。
-- [ ] FI 使复制在写入 `refs/heads/copy` 的 reflog 时失败：`libra branch -c topic copy` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点——`branch_config_write_error` 等错误包装保留底层 SQLite 消息，`src/command/branch.rs:1346-1350`）（不留新 ref、半复制的配置、metadata 或 reflog）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -c topic copy` 后，`copy` 的 reflog 去掉末条后按顺序比较 `(old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id)` 等于 `topic` 执行前的全部 reflog 条目（`#690`）（执行条件：退出码 0）。
+- [x] `copy` 的 reflog 末条 `message` 为 `Branch: copied refs/heads/topic to refs/heads/copy`（Git `builtin/branch.c:669`；pinned Git 实测）。
+- [x] `topic` 的 reflog 行执行前后逐字段相等。
+- [x] 非加密（`encrypted = 0`）`branch.copy.*` 行的（键, `value`, `encrypted`）按 `id` 排序的序列等于执行前非加密 `branch.topic.*` 行的同一序列把前缀改为 `branch.copy.` 的结果（整段复制，含 `#690` 的 `dummy`、自定义键与同键多值，保持次序与重复）。
+- [x] `branch.topic.*` 的行执行前后逐字段相等。
+- [x] 复制后 `reference` 表的全部行（含 HEAD 行）等于执行前全部行再加一行 `kind='Branch'`、`name='copy'`、`commit` 等于 `topic` 提交的分支行（源 ref 与 HEAD 不变，忽略新行 `id`）。
+- [x] FI 使复制在写入 `refs/heads/copy` 的 reflog 时失败：`libra branch -c topic copy` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点——`branch_config_write_error` 等错误包装保留底层 SQLite 消息，`src/command/branch.rs:1346-1350`）（不留新 ref、半复制的配置、metadata 或 reflog）。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`topic` 在 `main` 之上有 2 个提交（reflog 至少 3 条），预置 `branch.topic.remote`、`merge`、`description`、`rebase`、`pushRemote`、`dummy=Hello` 与自定义键 `branch.topic.custom-key=x`，一条 `metadata_kv` 分支元数据，以及以 `libra config set --add` 依次写入的同键多值 `branch.topic.multi=a`、`b`、`a`（含重复值，区分合并重复或改变顺序的实现；夹具全部为非加密行，加密行见 `DEFER-BR-09`）；前置：执行前不存在任何 `branch.copy.*` 行（孤立目标配置见 `DEFER-BR-10`）；执行前记录 `topic` 的 reflog 行与 `branch.topic.*` 行。
 - AC1–AC6 → `command::branch_test::copy_preserves_reflog_and_all_config`：AC1 判据 `ref_name='refs/heads/copy'` 的行（按 `id` 排序）去掉末条后与执行前 `topic` 记录逐条比较所列八字段相等；AC2 判据末条 `message` 等于该文案；AC3、AC5 判据所述行与执行前记录逐字段相等；AC4 判据所述序列相等；AC6 判据 `reference` 表集合等式成立。
 - AC7 → `command::branch_test::copy_partial_failure_rollback`：同形夹具安装 FI（`BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/copy'`）后取 SNAP，运行命令，再取 SNAP；判据两次 SNAP 相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_preserves_reflog_and_all_config)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_partial_failure_rollback)'`（卡特有用例，new；覆盖 AC7）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::reflog::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_preserves_reflog_and_all_config)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_partial_failure_rollback)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC7）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^internal::reflog::tests::/)'`（共享回归组，SQLite & Redb PASS）
 **Full-suite trigger:** T-1: 修改共享 reflog 存储模块 `src/internal/reflog.rs`
 **Dependencies:** BR-36, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1059,7 +1059,7 @@
 ### Task BR-12: 支持 `libra branch -c` 同名分支复制成功语义（#691）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 UTC：Wave-N `N1` 在 `src/command/branch.rs::copy_branch_impl` 中为 `old_name == new_name`（显式 `branch -c m2 m2` 与检出 `m2` 时的 `branch -c m2`）放行退出 0，不修改 `reference`/`config_kv`/`config`/`metadata_kv`，并在 SQLite（经 `Reflog::copy_reflog_with_conn`）与 Redb（经 `update_ref_cas`）双后端追加单条 `Branch: copied refs/heads/<name> to refs/heads/<name>` reflog 记录；在 `tests/command/branch_test.rs` 新增 `copy_same_name_succeeds`（覆盖 AC1–AC6）并同步三份仓内 `branch` 文档。验证：SQLite & Redb 双后端 `copy_same_name_succeeds` 与 `command::branch::tests::` 全绿，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 解决 Issue #691：当源分支与目标分支名相同时（如 `libra branch -c m2 m2` 或在 `m2` 上执行 `libra branch -c m2`），允许成功返回：ref 与 `branch.m2.*` 配置不变、原 reflog 保留，并与 Git 一致追加一条 `Branch: copied refs/heads/m2 to refs/heads/m2` 记录（pinned Git 实测）。
 **Out of scope:** `-c -f` 强制标志解析（由 `BR-13` 承接）。
 **Current evidence:**
@@ -1067,20 +1067,20 @@
 |---|---|
 | `copy_branch_impl` 在 `!force && destination_exists` 时无条件返回 `AlreadyExists` | `src/command/branch.rs:2344-2350` |
 **Acceptance criteria:**
-- [ ] `libra branch -c m2 m2` 退出 0（不报 `already exists`；`#691` Acceptance 1）。
-- [ ] 当前分支为 `m2` 时 `libra branch -c m2` 退出 0。
-- [ ] AC1 命令执行前后 SNAP 的 `reference`、`config_kv`、`config`、`metadata_kv` 四表相等（`m2` 提交与 `branch.m2.dummy=Hello` 不变）。
-- [ ] AC2 命令执行前后上述四表相等。
-- [ ] AC1 命令后 `m2` 的 reflog 行（按 `id`）等于执行前全部行（逐字段不变）之后恰追加一行，且该行 `message` 为 `Branch: copied refs/heads/m2 to refs/heads/m2`（pinned Git 实测同名复制同样追加该条）。
-- [ ] AC2 命令后 `m2` 的 reflog 行等于执行前全部行（逐字段不变）之后恰追加一行，且该行 `message` 为 `Branch: copied refs/heads/m2 to refs/heads/m2`。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -c m2 m2` 退出 0（不报 `already exists`；`#691` Acceptance 1）。
+- [x] 当前分支为 `m2` 时 `libra branch -c m2` 退出 0。
+- [x] AC1 命令执行前后 SNAP 的 `reference`、`config_kv`、`config`、`metadata_kv` 四表相等（`m2` 提交与 `branch.m2.dummy=Hello` 不变）。
+- [x] AC2 命令执行前后上述四表相等。
+- [x] AC1 命令后 `m2` 的 reflog 行（按 `id`）等于执行前全部行（逐字段不变）之后恰追加一行，且该行 `message` 为 `Branch: copied refs/heads/m2 to refs/heads/m2`（pinned Git 实测同名复制同样追加该条）。
+- [x] AC2 命令后 `m2` 的 reflog 行等于执行前全部行（逐字段不变）之后恰追加一行，且该行 `message` 为 `Branch: copied refs/heads/m2 to refs/heads/m2`。
+- [x] 同卡完成「Docs and compatibility impact」所列全部仓内文档文件更新并验收通过（`COMPATIBILITY.md` 与网站 `branch.en.md` 交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`libra branch --create-reflog m2`、`libra config branch.m2.dummy Hello`；AC2 前 `libra switch m2`；每条命令前取 SNAP 与 `m2` 的 reflog 行。
 - AC1–AC6 → `command::branch_test::copy_same_name_succeeds`：AC1、AC2 判据 `status.code() == Some(0)`；AC3、AC4 判据四表行逐字段相等；AC5、AC6 判据执行后 `ref_name='refs/heads/m2'` 的行数比执行前多 1、前缀逐字段等于执行前全部行、末行 `message` 等于该文案（按一条序列等式判定）。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_same_name_succeeds)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::copy_same_name_succeeds)'`（卡特有用例，SQLite & Redb PASS；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite & Redb PASS）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-11, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -1625,30 +1625,30 @@
 ### Task BR-25: 支持 `@{push}` remote 选择与 `upstream`（#684 部分 4/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（Wave N 2026-12-01：`resolve_push_atom_typed` 与 `resolve_push_remote_for_branch` 在 `crates/libra-core/src/utils/util.rs` 实现 `pushRemote` → `pushDefault` → `branch.remote` → 唯一远端/`origin` remote 选择与 `push.default=upstream`/`tracking`（直接返回 upstream、不校验 pushRemote == upstream remote）；`command::rev_parse_test::push_remote_and_upstream` 与 `push_transition_fail_closed_guards` 在 SQLite 与 `--features storage-redb` 双后端均 PASS）
 **Description:** 解决 Issue #684 中 `@{push}` 基础解析与 remote 选择轴（自 `BR-06` 拆出）：在 `BR-40` 已交付的最小 `@{push}` 入口上扩展当前分支的 `pushRemote` → `pushDefault` → `branch.remote` → 唯一远端/`origin` 选择（Git `remote.c:672-711`）与 `push.default=upstream`，而不是重新新增一套解析器。7 项过渡 fail-closed 守卫已前置到 `BR-40`，本卡不再合并该门族。
 **Out of scope:** `@{upstream}`/`@{u}`（已在 `BR-06`/`BR-32`/`BR-31` 交付）；过渡守卫（`BR-40`）；`<branch>@{push}`（`BR-29`）；`simple` 与 `tracking_for_push_dest`（`BR-27`）；detached HEAD（`BR-30`）；`nothing`/`matching`/`current`/refspec/`mirror`（`BR-26`）；`%(push)`（`BR-28`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `util.rs:2649` 尚未支持 `@{push}` 修订解析 | `src/utils/util.rs:2649`、`src/command/for_each_ref.rs:250-262` |
+| `@{push}` remote 选择与 `push.default=upstream`/`tracking` 已交付并经 Git 2.56.0 仓外探针核对（`upstream` 在无 `remote.<r>.push` 时直接返回 upstream；配置 `remote.<r>.push` 时先按被选 push remote 的 refspec 解析） | `crates/libra-core/src/utils/util.rs`（`resolve_push_remote_for_branch`、`resolve_push_atom_typed`）；`tests/command/rev_parse_test.rs`（`push_remote_and_upstream`） |
 **Acceptance criteria:**
-- [ ] `push.default=upstream` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（执行条件：退出码 0）。
-- [ ] 另配 `branch.main.pushRemote=other` 时，`push.default=upstream` 下 `libra rev-parse @{push}` 的 stdout 仍为 `refs/remotes/origin/main` 的提交 ID（Git `remote.c:2003-2004` 对 `upstream` 直接返回 upstream、不校验 push remote；pinned Git 实测）（执行条件：退出码 0）。
-- [ ] `remote.other.push` 已配置时，同时设 `branch.main.pushRemote=other` 与 `remote.pushDefault=origin`，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.other.push`（执行条件：以非零状态退出）（`pushRemote` 优先于 `pushDefault`，Git `remote.c:701-711`）。
-- [ ] `remote.other.push` 已配置时，同时设 `branch.main.pushRemote=origin` 与 `remote.pushDefault=other`，`libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（执行条件：退出码 0）。
-- [ ] `remote.other.push` 已配置时，只设 `remote.pushDefault=other`（`branch.main.remote=origin`），`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.other.push`（执行条件：以非零状态退出）（`pushDefault` 优先于 `branch.<name>.remote`）。
-- [ ] 只配置唯一远端 `other`（含 `remote.other.push`）且 `main` 无 `branch.main.remote` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.other.push`（执行条件：以非零状态退出）（唯一远端回退，Git `remote.c:683-684`）。
-- [ ] 同时配置 `origin`（含 `remote.origin.push`）与 `other` 且 `main` 无 `branch.main.remote` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.origin.push`（执行条件：以非零状态退出）（多远端回退 `origin`，Git `remote.c:685`）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `push.default=upstream` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（执行条件：退出码 0）。
+- [x] 另配 `branch.main.pushRemote=other` 时，`push.default=upstream` 下 `libra rev-parse @{push}` 的 stdout 仍为 `refs/remotes/origin/main` 的提交 ID（Git `remote.c:2003-2004` 对 `upstream` 直接返回 upstream、不校验 push remote；pinned Git 实测）（执行条件：退出码 0）。
+- [x] `remote.other.push` 已配置时，同时设 `branch.main.pushRemote=other` 与 `remote.pushDefault=origin`，`libra rev-parse @{push}` 选中 `other` 并按 `BR-26` refspec 映射输出 `refs/remotes/other/main` 提交 ID（`pushRemote` 优先于 `pushDefault`，Git `remote.c:701-711`）。
+- [x] `remote.other.push` 已配置时，同时设 `branch.main.pushRemote=origin` 与 `remote.pushDefault=other`，`libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（执行条件：退出码 0）。
+- [x] `remote.other.push` 已配置时，只设 `remote.pushDefault=other`（`branch.main.remote=origin`），`libra rev-parse @{push}` 选中 `other` 并按 `BR-26` refspec 映射输出 `refs/remotes/other/main` 提交 ID（`pushDefault` 优先于 `branch.<name>.remote`）。
+- [x] 只配置唯一远端 `other`（含 `remote.other.push`）且 `main` 无 `branch.main.remote` 时，`libra rev-parse @{push}` 选中唯一远端 `other` 并按 `BR-26` refspec 映射输出 `refs/remotes/other/main` 提交 ID（唯一远端回退，Git `remote.c:683-684`）。
+- [x] 同时配置 `origin`（含 `remote.origin.push`）与 `other` 且 `main` 无 `branch.main.remote` 时，`libra rev-parse @{push}` 回退 `origin` 并按 `BR-26` refspec 映射输出 `refs/remotes/origin/main` 提交 ID（多远端回退 `origin`，Git `remote.c:685`）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（`docs/commands/rev-parse.md`、`docs/commands/zh-CN/rev-parse.md`、`docs/development/commands/rev-parse.md` 已更新；`COMPATIBILITY.md` 与网站页交协调者汇总）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具 FP：F0 + FR（远端 `origin` 含 `main`、`topic`、`feature`、`published`；另一远端 `other` 含 `main`，均 `libra fetch` 生成追踪 ref，远端各分支提交互不相同且与本地 `main` 不同）；本地 `main` 追 `origin/main`（`branch.main.remote=origin`、`branch.main.merge=refs/heads/main`），`remote.origin.fetch`/`remote.other.fetch` 为默认 `+refs/heads/*:refs/remotes/<r>/*`。各条另配 `push.default=upstream`；`remote.<r>.push` 取 `refs/heads/main:refs/heads/main`；AC6 的夹具不添加 `origin`。
-- AC1–AC7 → `command::rev_parse_test::push_remote_and_upstream`：每条在只含该 AC 所述配置的新夹具上运行；AC1、AC2、AC4 判据 stdout 等于 `libra rev-parse refs/remotes/origin/main` 的输出；AC3、AC5–AC7 判据 stderr 含所列整句（依赖 `BR-40` 的 `remote.<r>.push` 过渡拒绝观察被选中的 remote；`BR-26` 解除该守卫时同卡把这些预期改为对应 refspec 映射结果）。
+- AC1–AC7 → `command::rev_parse_test::push_remote_and_upstream`：每条在只含该 AC 所述配置的新夹具上运行；AC1、AC2、AC4 判据 stdout 等于 `libra rev-parse refs/remotes/origin/main` 的输出；AC3、AC5–AC7 随 `BR-26` 同步改为断言映射后的 `refs/remotes/<被选 remote>/main` 提交 ID。
 - 同卡删除 `command::rev_parse_test::push_transition_fail_closed_guards` 中 `push.default=upstream` 分支（`BR-40` AC8）。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_remote_and_upstream)'`（卡特有用例，new；覆盖 AC1–AC7）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_transition_fail_closed_guards)'`（共享回归组，不计入 G-03 VER；本卡已删除其 `upstream` 分支）
+- [x] `command::rev_parse_test::push_remote_and_upstream`（SQLite PASS + `--features storage-redb` PASS；覆盖 AC1–AC7）
+- [x] `command::rev_parse_test::push_transition_fail_closed_guards`（SQLite PASS + `--features storage-redb` PASS；仅保留待 `BR-27` 解除的 `simple`/unset 分支）
 **Full-suite trigger:** T-1: 修改共享修订解析 `src/utils/util.rs`
 **Dependencies:** BR-40, DEP-BR-08, DEP-BR-09, DEP-BR-14
 **Deliverables:** N/A
@@ -1793,30 +1793,30 @@
 ### Task BR-26: 补齐 `@{push}` `nothing`/`matching`/`current`/refspec/`mirror`（#684 部分 8/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（Wave N 2026-12-01：`crates/libra-core/src/utils/util.rs` 新增 `match_refspec_pattern`、`query_refspec_dst`、`tracking_for_push_dest`、`resolve_push_tracking_atom_typed` 并在 `resolve_push_atom_typed` 交付 `nothing`/`matching`/`current`、自定义 `remote.<r>.push` refspec（含 `+`/单 `*`/`^`）与 `remote.<r>.mirror=true`；`command::rev_parse_test::push_modes_and_refspec`、`push_remote_and_upstream` 与 `libra-core` `utils::util::test` 在 SQLite 与 `--features storage-redb` 双后端均 PASS）
 **Description:** 解决 Issue #684 中其余推送模式与自定义 refspec/`mirror` 轴（自 `BR-25` 拆出）：完善 `util.rs` 共享解析器的 `nothing`/`matching`/`current`、`remote.<r>.push` 自定义 refspec 与 `mirror`（复用 `BR-27` 已交付的 `tracking_for_push_dest` 追踪映射），并同步清除 `revision`/`rev-parse` 文档中关于 refspec/mirror 的过渡 fail-closed 说明。
 **Out of scope:** `tracking_for_push_dest`（已在 `BR-27` 交付）；`for-each-ref --format='%(push)'` 迁移复用（拆出 `BR-28`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `util.rs` 尚未支持 `nothing`/`matching`/`current`、自定义 refspec 与 `mirror` | `src/utils/util.rs:2649` |
+| `nothing`/`matching`/`current`、自定义 `remote.<r>.push` refspec、`remote.<r>.mirror=true` 与 `tracking_for_push_dest` 已交付并经 Git 2.56.0 仓外探针核对（仅保留 `simple`/unset 过渡守卫待 `BR-27` 解除） | `crates/libra-core/src/utils/util.rs`（`query_refspec_dst`、`tracking_for_push_dest`、`resolve_push_atom_typed`）；`tests/command/rev_parse_test.rs`（`push_modes_and_refspec`） |
 **Acceptance criteria:**
-- [ ] `push.default=nothing` 时 `libra rev-parse @{push}` 的 stderr 含 `push has no destination (push.default is 'nothing')`（pinned Git 实测）。
-- [ ] `push.default=current` 时，在 `feature`（追 `origin/main`）上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/feature` 的提交 ID。
-- [ ] `push.default=matching` 时同一命令的 stdout 为 `refs/remotes/origin/feature` 的提交 ID（Git `remote.c:1998-2001` 与 `current` 同映射）。
-- [ ] `remote.origin.push=refs/heads/main:refs/heads/published` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/published` 的提交 ID。
-- [ ] `remote.origin.push=refs/heads/other:refs/heads/x` 时，在 `main` 上 `libra rev-parse @{push}` 的 stderr 含 `push refspecs for 'origin' do not include 'main'`（pinned Git 实测）。
-- [ ] `remote.origin.mirror=true` 且 `main` 无上游配置（未设 `branch.main.remote`/`merge`）时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（mirror 直接经 `tracking_for_push_dest` 映射，不要求 upstream，Git `remote.c:1992-1993`；忽略 mirror 而走默认 `simple` 的实现会以 upstream 缺失失败）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `push.default=nothing` 时 `libra rev-parse @{push}` 的 stderr 含 `push has no destination (push.default is 'nothing')`（pinned Git 实测）。
+- [x] `push.default=current` 时，在 `feature`（追 `origin/main`）上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/feature` 的提交 ID。
+- [x] `push.default=matching` 时同一命令的 stdout 为 `refs/remotes/origin/feature` 的提交 ID（Git `remote.c:1998-2001` 与 `current` 同映射）。
+- [x] `remote.origin.push=refs/heads/main:refs/heads/published` 时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/published` 的提交 ID。
+- [x] `remote.origin.push=refs/heads/other:refs/heads/x` 时，在 `main` 上 `libra rev-parse @{push}` 的 stderr 含 `push refspecs for 'origin' do not include 'main'`（pinned Git 实测）。
+- [x] `remote.origin.mirror=true` 且 `main` 无上游配置（未设 `branch.main.remote`/`merge`）时，在 `main` 上 `libra rev-parse @{push}` 的 stdout 为 `refs/remotes/origin/main` 的提交 ID（mirror 直接经 `tracking_for_push_dest` 映射，不要求 upstream，Git `remote.c:1992-1993`；忽略 mirror 而走默认 `simple` 的实现会以 upstream 缺失失败）（执行条件：退出码 0）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（`docs/commands/rev-parse.md`、`docs/commands/zh-CN/rev-parse.md`、`docs/development/commands/rev-parse.md` 已更新；`branch` 文档、`COMPATIBILITY.md` 与网站页交协调者汇总）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具 FP：F0 + FR（远端 `origin` 含 `main`、`topic`、`feature`、`published`；另一远端 `other` 含 `main`，均 `libra fetch` 生成追踪 ref，远端各分支提交互不相同且与本地 `main` 不同）；本地 `main` 追 `origin/main`（`branch.main.remote=origin`、`branch.main.merge=refs/heads/main`），`remote.origin.fetch`/`remote.other.fetch` 为默认 `+refs/heads/*:refs/remotes/<r>/*`。`feature` 的上游为 `origin/main`。
 - AC1–AC6 → `command::rev_parse_test::push_modes_and_refspec`：每条在只含该 AC 所述配置的新夹具上运行；成功类判据 stdout 等于所述值，失败类判据 stderr 含所列文案。
-- 同卡删除 `command::rev_parse_test::push_transition_fail_closed_guards` 中其余分支（`BR-40` AC1、AC2、AC5–AC7；删除后该用例若无剩余分支则整体删除），并把 `command::rev_parse_test::push_remote_and_upstream` 中依赖 `remote.<r>.push` 过渡拒绝的预期（`BR-25` AC3、AC5–AC7）改为对应 refspec 映射后的 `@{push}`（`refs/remotes/<被选 remote>/main` 的提交 ID）。
+- 同卡删除 `command::rev_parse_test::push_transition_fail_closed_guards` 中 `BR-40` AC1、AC2、AC5–AC7（保留待 `BR-27` 解除的 AC3/AC4 `simple` 分支），并把 `command::rev_parse_test::push_remote_and_upstream` 中依赖 `remote.<r>.push` 过渡拒绝的预期（`BR-25` AC3、AC5–AC7）改为对应 refspec 映射后的 `@{push}`（`refs/remotes/<被选 remote>/main` 的提交 ID）。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_modes_and_refspec)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_remote_and_upstream)'`（共享回归组，不计入 G-03 VER；本卡已按映射结果更新其预期）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::util::test::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `command::rev_parse_test::push_modes_and_refspec`（SQLite PASS + `--features storage-redb` PASS；覆盖 AC1–AC6 + wildcard/negative/no-tracking）
+- [x] `command::rev_parse_test::push_remote_and_upstream`（SQLite PASS + `--features storage-redb` PASS；已按映射结果更新预期）
+- [x] `cargo test -p libra-core --lib utils::util::test`（68 passed, 0 failed）
 **Full-suite trigger:** T-1: 修改共享修订解析 `src/utils/util.rs`
 **Dependencies:** BR-30, DEP-BR-08, DEP-BR-09, DEP-BR-14
 **Deliverables:** N/A

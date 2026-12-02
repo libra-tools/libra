@@ -103,3 +103,7 @@ same-name unborn orphan without -f clears the index.
 ## 默认 `overlay` 语义与冲突诊断（CSR-03 / #702）
 
 `CheckoutArgs` 注册 `--overlay` 与 `--no-overlay`（clap `overrides_with` 双向最后者生效）：路径检出（`restore_checkout_paths`）默认传 `overlay = !args.no_overlay`（对齐 Git 默认 overlay，保留源树缺失的已跟踪路径；`--no-overlay` 从工作树与索引删除）。`-p --overlay` 在 `run_checkout` 中以 `LBR-CLI-002` 及 Git 诊断 `options '-p' and '--overlay' cannot be used together` 拒绝；分支切换路径携带 `--overlay` 或 `--no-overlay` 均以 `LBR-CLI-002`（`'--[no]-overlay' cannot be used with switching branches`）拒绝且不修改仓库状态。回归：`checkout_test::checkout_overlay_default_and_toggle` 与 `checkout_test::checkout_overlay_rejections`（AC1–AC8）。
+
+## 冲突选边 `--ours` / `--theirs`（CSR-04 / #703）
+
+`CheckoutArgs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`）（clap 互斥），并在 `index_matches_path` 中纳入冲突阶段 `1..=3`；`restore_checkout_paths` 将 `ours`/`theirs` 与 `overlay = !args.no_overlay` 转发给 `restore::execute_to_output` 复用 `restore_conflict_stage`，支持 `--theirs --no-overlay` 删除无 stage 3 的修改/删除冲突工作区文件且保持索引未合并。与 `<tree-ish>`、`-b`、`-B`、`--orphan`、`--detach`、`-p` 或分支切换联用时均以 `LBR-CLI-002` 拒绝且不修改仓库状态。回归：`checkout_test::checkout_ours_theirs_write_stage`、`checkout_test::checkout_ours_theirs_rejections`（AC1–AC7）。

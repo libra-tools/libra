@@ -6198,3 +6198,119 @@ fn commit_routes_index_publish() {
         "commit <path> must bump index-tx epoch (before={before_partial}, after={after_partial})"
     );
 }
+
+// ============================================================================
+// I660-27: `commit` refresh I/O failure reports path, says index is not
+// updated, exits non-zero, and preserves `.libra/index` bytes
+// ============================================================================
+
+fn setup_i660_27_refresh_io_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::create_dir_all(root.join("sub")).expect("create sub dir");
+    fs::write(root.join("sub/tracked.txt"), "initial\n").expect("write tracked file");
+    fs::write(root.join("other.txt"), "one\n").expect("write other tracked file");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/tracked.txt", "other.txt"], root),
+        "stage tracked files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+    // Modify `other.txt` so `commit -a` would otherwise stage it and rewrite
+    // `.libra/index` unless unchanged-tracked refresh on `sub/tracked.txt`
+    // fails closed first.
+    fs::write(root.join("other.txt"), "two\n").expect("modify other tracked file");
+    repo
+}
+
+#[test]
+fn commit_refresh_io_error_reports_path() {
+    let repo = setup_i660_27_refresh_io_repo();
+    let root = repo.path();
+    let out = run_libra_command_with_env(
+        &["commit", "-a", "-m", "should fail", "--no-verify"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sub/tracked.txt"),
+        "AC1: expected failing repo-relative path 'sub/tracked.txt' in stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(&root.display().to_string()),
+        "security: error message must not leak absolute repo path '{}', got:\n{stderr}",
+        root.display()
+    );
+}
+
+#[test]
+fn commit_refresh_io_error_says_index_not_updated() {
+    let repo = setup_i660_27_refresh_io_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-a", "-m", "should fail", "--no-verify"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("index is not updated"),
+        "AC2: expected 'index is not updated' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn commit_refresh_io_error_nonzero_exit() {
+    let repo = setup_i660_27_refresh_io_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-a", "-m", "should fail", "--no-verify"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "AC3: expected non-zero exit status, got {:?}, stderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn commit_refresh_io_error_preserves_index() {
+    let repo = setup_i660_27_refresh_io_repo();
+    let root = repo.path();
+    let index_path = root.join(".libra/index");
+    let before = fs::read(&index_path).expect("read .libra/index before commit");
+
+    let out = run_libra_command_with_env(
+        &["commit", "-a", "-m", "should fail", "--no-verify"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "precondition: commit -a must fail on refresh I/O error"
+    );
+
+    let after = fs::read(&index_path).expect("read .libra/index after commit");
+    assert_eq!(
+        before, after,
+        "AC4: .libra/index bytes must remain unchanged when commit refresh fails with an I/O error"
+    );
+}

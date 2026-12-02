@@ -442,14 +442,16 @@ pub struct FormatPatchArgs {
     pub signature_file: Option<String>,
 
     /// RFC 2047 Q-encode `From`/`Subject` header values that contain non-ASCII
-    /// characters (Git's `--encode-email-headers`). Off by default.
+    /// characters (Git's `--encode-email-headers`). On by default unless
+    /// `format.encodeEmailHeaders=false` or `--no-encode-email-headers` is set.
     #[arg(
         long = "encode-email-headers",
         overrides_with = "no_encode_email_headers"
     )]
     pub encode_email_headers: bool,
 
-    /// Disable header encoding (the default); negates `--encode-email-headers`.
+    /// Disable header encoding; negates `--encode-email-headers` and
+    /// `format.encodeEmailHeaders`.
     #[arg(
         long = "no-encode-email-headers",
         overrides_with = "encode_email_headers"
@@ -1440,8 +1442,11 @@ async fn format_patch_body(
     let in_body_from = from_identity
         .map(|_| header_name != author_name || header_email != author_email)
         .unwrap_or(false);
-    let header_name_enc = encode_email_header(&header_name, args.encode_email_headers);
-    out.push_str(&format!("From: {header_name_enc} <{header_email}>\n"));
+    out.push_str(&format_from_header(
+        &header_name,
+        &header_email,
+        args.encode_email_headers,
+    ));
 
     // ---- Date: (RFC 2822) ----
     out.push_str(&format!("Date: {}\n", patch_date_header(commit)));
@@ -1450,7 +1455,6 @@ async fn format_patch_body(
     let (raw_msg, _sig) = parse_commit_msg(&commit.message);
     let (raw_subject, _first_line, body) = split_commit_message(raw_msg);
     let subject = sanitize_header_value(&clean_subject(&raw_subject, args.keep_subject));
-    let subject = encode_email_header(&subject, args.encode_email_headers);
 
     let version = args
         .reroll_count
@@ -1470,19 +1474,24 @@ async fn format_patch_body(
         String::new()
     };
 
-    if args.keep_subject {
+    let subject_header_prefix = if args.keep_subject {
         // `-k`/`--keep-subject` keeps the subject byte-identical and adds no
         // `[PATCH]` prefix or `n/m` counter (Git's contract).
-        out.push_str(&format!("Subject: {subject}\n"));
+        "Subject: ".to_string()
     } else {
         let label = format!("{prefix}{num_str}");
         let label = label.trim_start();
         if label.is_empty() {
-            out.push_str(&format!("Subject: {subject}\n"));
+            "Subject: ".to_string()
         } else {
-            out.push_str(&format!("Subject: [{label}] {subject}\n"));
+            format!("Subject: [{label}] ")
         }
-    }
+    };
+    out.push_str(&format_subject_header(
+        &subject_header_prefix,
+        &subject,
+        args.encode_email_headers,
+    ));
 
     // `--attach`/`--inline` wrap the patch in a MIME multipart: the log message
     // + diffstat go in a `text/plain` part, the diff in a `text/x-patch` part.
@@ -2468,12 +2477,13 @@ fn format_cover_letter(
     // author of its own, so the template's `From:` is otherwise left blank).
     match from_identity {
         Some((name, email)) => {
-            let name = encode_email_header(
-                &sanitize_header_value(name.trim()),
-                args.encode_email_headers,
-            );
+            let name = sanitize_header_value(name.trim());
             let email = sanitize_header_value(email.trim());
-            out.push_str(&format!("From: {name} <{email}>\n"));
+            out.push_str(&format_from_header(
+                &name,
+                &email,
+                args.encode_email_headers,
+            ));
         }
         None => out.push_str("From: \n"),
     }
@@ -2488,7 +2498,12 @@ fn format_cover_letter(
     let (subject_text, body_text) = cover_text(description_mode, description);
     let label = format!("{prefix}{counter}");
     let label = label.trim_start();
-    out.push_str(&format!("Subject: [{label}] {subject_text}\n"));
+    let cover_subject_prefix = format!("Subject: [{label}] ");
+    out.push_str(&format_subject_header(
+        &cover_subject_prefix,
+        &sanitize_header_value(&subject_text),
+        args.encode_email_headers,
+    ));
     // Git's `make_cover_letter` emits MIME headers only when any commit's raw
     // object buffer (headers + message) contains non-ASCII bytes.
     if commits.iter().any(|commit| {
@@ -3525,6 +3540,18 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             },
         )?;
     }
+    if !args.encode_email_headers && !args.no_encode_email_headers {
+        args.encode_email_headers = match read_format_config("format.encodeEmailHeaders").await? {
+            Some(value) => crate::internal::config::parse_git_config_bool(&value).ok_or(
+                FormatPatchError::InvalidConfig {
+                    key: "format.encodeEmailHeaders",
+                    value,
+                    expected: "a Git boolean",
+                },
+            )?,
+            None => true,
+        };
+    }
     // `format.thread` applies only when the CLI says nothing about threading.
     // Each value fully determines the style; the strict cascade already gives
     // local-over-global and last-write-wins at the same layer.
@@ -3914,55 +3941,195 @@ fn sanitize_header_value(value: &str) -> String {
         .join(" ")
 }
 
-/// RFC 2047 Q-encode a header value for `--encode-email-headers`.
+/// Header class for RFC 2047 Q-encoding (`Subject` vs `From` address phrase).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rfc2047Kind {
+    Subject,
+    Address,
+}
+
+/// Git's `is_rfc2047_special` (`pretty.c:328-374`).
 ///
-/// When `enable` is false or `value` is pure ASCII the value passes through
-/// unchanged (matching Git, which only encodes headers that actually contain
-/// non-ASCII). Otherwise the value is Q-encoded: spaces become `_`, ASCII
-/// alphanumerics are kept verbatim, and every other byte is `=XX` hex-escaped
-/// (this over-approximates Git's per-run encoding but is valid RFC 2047 and
-/// decodes to the same text). The output is split into multiple
-/// `=?UTF-8?q?...?=` encoded-words so that no single word exceeds the RFC 2047
-/// 75-character limit, and a multi-byte character is never split across words;
-/// adjacent encoded-words are separated by a space, which a conforming decoder
-/// removes when concatenating them.
-fn encode_email_header(value: &str, enable: bool) -> String {
-    if !enable || value.is_ascii() {
-        return value.to_string();
+/// Both subject and address headers Q-encode non-ASCII bytes, control chars,
+/// whitespace (as `=20` for spaces), `=`, `?`, and `_`. Address phrases
+/// additionally encode every ASCII character outside `[A-Za-z0-9!*+\-/]`.
+fn is_rfc2047_special(ch: char, kind: Rfc2047Kind) -> bool {
+    if !ch.is_ascii() || ch.is_ascii_control() {
+        return true;
     }
+    if ch.is_ascii_whitespace() || matches!(ch, '=' | '?' | '_') {
+        return true;
+    }
+    if kind != Rfc2047Kind::Address {
+        return false;
+    }
+    !(ch.is_ascii_alphanumeric() || matches!(ch, '!' | '*' | '+' | '-' | '/'))
+}
+
+/// Whether `value` requires RFC 2047 Q-encoding (non-ASCII bytes or literal `=?`).
+fn needs_rfc2047_encoding(value: &str) -> bool {
+    !value.is_ascii() || value.contains("=?")
+}
+
+/// RFC 2047 Q-encode `value` starting at `prefix_cols` bytes on the first line,
+/// matching Git's `add_rfc2047` (`pretty.c`): folds across `=?UTF-8?q?...?=`
+/// encoded-words at 76 columns (`\n ` continuation so each encoded-word stays
+/// <= 75 chars) without ever splitting a multi-byte UTF-8 character across
+/// words.
+fn encode_rfc2047_header(prefix_cols: usize, value: &str, kind: Rfc2047Kind) -> String {
+    use std::fmt::Write as _;
+
     const PREFIX: &str = "=?UTF-8?q?";
     const SUFFIX: &str = "?=";
-    // 75-char encoded-word limit minus the `=?UTF-8?q?` / `?=` delimiters.
-    const MAX_PAYLOAD: usize = 75 - PREFIX.len() - SUFFIX.len();
+    const MAX_ENCODED_LINE_LEN: usize = 76;
 
-    let mut words: Vec<String> = Vec::new();
-    let mut current = String::new();
+    let mut out = String::with_capacity(value.len() * 2 + PREFIX.len() + SUFFIX.len());
+    let mut line_len = prefix_cols;
+    let mut in_word = false;
+    let mut word_empty = true;
+
     for ch in value.chars() {
-        // Encode one whole character so its bytes never straddle two words.
-        let mut token = String::new();
-        if ch == ' ' {
-            token.push('_');
-        } else if ch.is_ascii_alphanumeric() {
-            token.push(ch);
-        } else {
+        let mut token = String::with_capacity(12);
+        if is_rfc2047_special(ch, kind) {
             let mut buf = [0u8; 4];
             for &byte in ch.encode_utf8(&mut buf).as_bytes() {
-                token.push_str(&format!("={byte:02X}"));
+                let _ = write!(&mut token, "={byte:02X}");
             }
+        } else {
+            token.push(ch);
         }
-        if !current.is_empty() && current.len() + token.len() > MAX_PAYLOAD {
-            words.push(std::mem::take(&mut current));
+
+        if !in_word {
+            if prefix_cols > 1
+                && line_len + PREFIX.len() + token.len() + SUFFIX.len() > MAX_ENCODED_LINE_LEN
+            {
+                out.push_str("\n ");
+                line_len = 1;
+            }
+            out.push_str(PREFIX);
+            line_len += PREFIX.len();
+            in_word = true;
+        } else if !word_empty && line_len + token.len() + SUFFIX.len() > MAX_ENCODED_LINE_LEN {
+            out.push_str(SUFFIX);
+            out.push_str("\n ");
+            out.push_str(PREFIX);
+            line_len = 1 + PREFIX.len();
         }
-        current.push_str(&token);
+
+        out.push_str(&token);
+        line_len += token.len();
+        word_empty = false;
     }
-    if !current.is_empty() {
-        words.push(current);
+    if in_word {
+        out.push_str(SUFFIX);
     }
-    words
-        .iter()
-        .map(|w| format!("{PREFIX}{w}{SUFFIX}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    out
+}
+
+/// Format a `From:` header line (including trailing `\n`), applying Git's
+/// RFC 2047 address-phrase encoding when `encode_email_headers` is enabled and
+/// folding `<email>` onto a continuation line when the encoded phrase leaves
+/// insufficient room within 78 columns.
+fn format_from_header(name: &str, email: &str, encode_email_headers: bool) -> String {
+    const PREFIX: &str = "From: ";
+    const MAX_HEADER_COLS: usize = 78;
+
+    if encode_email_headers && needs_rfc2047_encoding(name) {
+        let encoded = encode_rfc2047_header(PREFIX.len(), name, Rfc2047Kind::Address);
+        let last_line_len = match encoded.rfind('\n') {
+            Some(pos) => encoded.len() - pos - 1,
+            None => PREFIX.len() + encoded.len(),
+        };
+        if last_line_len + 1 + email.len() + 2 > MAX_HEADER_COLS {
+            return format!("{PREFIX}{encoded}\n <{email}>\n");
+        }
+        return format!("{PREFIX}{encoded} <{email}>\n");
+    }
+    format!("{PREFIX}{name} <{email}>\n")
+}
+
+/// Fold a plain (non-RFC-2047) `Subject:` header at 78 display columns on word
+/// boundaries with a single-space continuation indent, matching Git's
+/// `strbuf_add_wrapped_bytes` (`pretty.c:2115-2131`) using Unicode display
+/// widths (`utf8_width`) in a single linear pass.
+fn wrap_subject_plain(prefix: &str, subject: &str) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    const MAX_SUBJECT_COLS: usize = 78;
+
+    #[derive(Clone, Copy)]
+    enum PendingBreak {
+        /// Break directly after `prefix` (keeping its trailing space) when the
+        /// first word of `subject` overflows line 1; unflushed text starts at
+        /// byte 0 of `subject`.
+        AfterPrefix,
+        /// Break at the single ASCII space byte at `space_idx` in `subject`
+        /// (replacing it with `"\n "`); unflushed word starts at `space_idx + 1`.
+        AfterSpace(usize),
+    }
+
+    let mut out = String::with_capacity(prefix.len() + subject.len() + subject.len() / 64 + 16);
+    out.push_str(prefix);
+    let mut col = UnicodeWidthStr::width(prefix);
+    let mut pending = prefix.ends_with(' ').then_some(PendingBreak::AfterPrefix);
+
+    for (idx, ch) in subject.char_indices() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let next_idx = idx + ch.len_utf8();
+
+        if ch == ' ' {
+            if let Some(prev) = pending.take() {
+                let flush_start = match prev {
+                    PendingBreak::AfterPrefix => 0,
+                    PendingBreak::AfterSpace(space_idx) => space_idx,
+                };
+                out.push_str(&subject[flush_start..idx]);
+            }
+            pending = Some(PendingBreak::AfterSpace(idx));
+            col += ch_width;
+        } else {
+            if pending.is_none() {
+                out.push(ch);
+            }
+            col += ch_width;
+        }
+
+        if col > MAX_SUBJECT_COLS
+            && let Some(bp) = pending.take()
+        {
+            let tail_start = match bp {
+                PendingBreak::AfterPrefix => 0,
+                PendingBreak::AfterSpace(space_idx) => space_idx + 1,
+            };
+            let tail = &subject[tail_start..next_idx];
+            out.push_str("\n ");
+            out.push_str(tail);
+            col = 1 + UnicodeWidthStr::width(tail);
+        }
+    }
+
+    if let Some(rem) = pending {
+        let flush_start = match rem {
+            PendingBreak::AfterPrefix => 0,
+            PendingBreak::AfterSpace(space_idx) => space_idx,
+        };
+        out.push_str(&subject[flush_start..]);
+    }
+    out
+}
+
+/// Format a `Subject:` header line (including trailing `\n`), using Git's
+/// RFC 2047 encoding when enabled and needed, or RFC 2822 word folding at 78
+/// display columns otherwise.
+fn format_subject_header(prefix: &str, subject: &str, encode_email_headers: bool) -> String {
+    let prefix_cols = unicode_width::UnicodeWidthStr::width(prefix);
+    if encode_email_headers && needs_rfc2047_encoding(subject) {
+        let encoded = encode_rfc2047_header(prefix_cols, subject, Rfc2047Kind::Subject);
+        return format!("{prefix}{encoded}\n");
+    }
+    let mut folded = wrap_subject_plain(prefix, subject);
+    folded.push('\n');
+    folded
 }
 
 /// Parse a `Name <email>` identity into `(name, email)`; a string without
@@ -4110,6 +4277,129 @@ mod tests {
         assert!(
             err.to_string().contains("not a regular file"),
             "expected 'not a regular file' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn wrap_subject_plain_matches_reference_semantics_and_runs_linear_on_long_subjects() {
+        use std::time::Instant;
+
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+        use super::wrap_subject_plain;
+
+        fn reference_wrap(prefix: &str, subject: &str) -> String {
+            const MAX_SUBJECT_COLS: usize = 78;
+            #[derive(Clone, Copy)]
+            enum Bp {
+                Insert(usize),
+                Replace(usize),
+            }
+            let mut out = String::from(prefix);
+            let mut col = UnicodeWidthStr::width(prefix);
+            let mut bp = prefix.ends_with(' ').then_some(Bp::Insert(out.len()));
+            for ch in subject.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if ch == ' ' {
+                    bp = Some(Bp::Replace(out.len()));
+                }
+                out.push(ch);
+                col += w;
+                if col > MAX_SUBJECT_COLS
+                    && let Some(b) = bp.take()
+                {
+                    let tail_start = match b {
+                        Bp::Insert(pos) => {
+                            out.insert_str(pos, "\n ");
+                            pos + 2
+                        }
+                        Bp::Replace(pos) => {
+                            out.replace_range(pos..=pos, "\n ");
+                            pos + 2
+                        }
+                    };
+                    col = 1 + UnicodeWidthStr::width(&out[tail_start..]);
+                }
+            }
+            out
+        }
+
+        let long_prefix = format!("Subject: [PATCH {}] ", "x".repeat(70));
+        let cases = [
+            ("Subject: [PATCH] ", ""),
+            ("Subject: [PATCH] ", "short subject"),
+            (
+                "Subject: [PATCH]",
+                "no-trailing-space-prefix and then words that wrap across seventy eight columns easily",
+            ),
+            (
+                "Subject: [PATCH] ",
+                " leading space followed by enough words to wrap cleanly past seventy eight columns",
+            ),
+            (
+                "Subject: [PATCH] ",
+                "word1   word2    word3                                                         boundary   spaces   end",
+            ),
+            ("Subject: [PATCH] ", &"a".repeat(120)),
+            (
+                "Subject: [PATCH] ",
+                &format!("{} tail words after overlong token", "z".repeat(100)),
+            ),
+            (
+                "Subject: [PATCH] ",
+                "日本語の長いコミットタイトル 単語の区切りで正しく折り返されることを確認する テスト文字列 もっと長くして複数行にする",
+            ),
+            (
+                "Subject: [PATCH] ",
+                "combining e\u{0301} accents across boundary words e\u{0301}e\u{0301}e\u{0301} repeated many times to force wrapping e\u{0301} end",
+            ),
+            (
+                long_prefix.as_str(),
+                "first word overflows already long prefix",
+            ),
+            (long_prefix.as_str(), ""),
+        ];
+        for (prefix, subject) in cases {
+            assert_eq!(
+                wrap_subject_plain(prefix, subject),
+                reference_wrap(prefix, subject),
+                "linear wrap must match reference for prefix={prefix:?}, subject={subject:?}"
+            );
+        }
+
+        // Linear-time regression check: 100k+ char subject with frequent spaces
+        // (would be quadratic with mid-string insert/replace + suffix re-scan).
+        let word_count = 20_000;
+        let long_subject = std::iter::repeat_n("word", word_count)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(long_subject.len() >= 99_999);
+
+        let start = Instant::now();
+        let folded = wrap_subject_plain("Subject: [PATCH] ", &long_subject);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_secs() < 2,
+            "100k-char subject folding must finish in linear time, took {elapsed:?}"
+        );
+        for (line_idx, line) in folded.split('\n').enumerate() {
+            assert!(
+                UnicodeWidthStr::width(line) <= 78,
+                "folded line {line_idx} exceeded 78 cols: len={}",
+                UnicodeWidthStr::width(line)
+            );
+            if line_idx > 0 {
+                assert!(
+                    line.starts_with(' '),
+                    "continuation line {line_idx} must start with single space"
+                );
+            }
+        }
+        // Unfolding RFC 2822 `\n ` continuations must recover the exact header.
+        assert_eq!(
+            folded.replace("\n ", " "),
+            format!("Subject: [PATCH] {long_subject}")
         );
     }
 }

@@ -2259,6 +2259,77 @@ impl ConfigStore for RedbConfigStore {
         .await
     }
 
+    async fn cas_plaintext_values(
+        &self,
+        key: &str,
+        expected: &[String],
+        new_values: &[String],
+    ) -> StorageResult<bool> {
+        let key_owned = key.to_owned();
+        let expected_owned = expected.to_vec();
+        let new_values_owned = new_values.to_vec();
+        self.run_write(move |wtx| {
+            let exact_ids = collect_exact_key_ids_wtx(wtx, &key_owned)?;
+            let mut current_values = Vec::with_capacity(exact_ids.len());
+            {
+                let primary = wtx
+                    .open_table(CONFIG_KV_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open config_kv for cas read"))?;
+                for &id in &exact_ids {
+                    let raw = primary
+                        .get(id)
+                        .map_err(|err| map_redb_storage_err(err, "read config_kv for cas"))?
+                        .ok_or_else(|| StorageBackendError::BackendInternal {
+                            detail: "config_kv secondary index points to missing primary row"
+                                .to_string(),
+                        })?;
+                    let row = decode_config_row(raw.value())?;
+                    if row.encrypted {
+                        return Ok(false);
+                    }
+                    current_values.push(row.value);
+                }
+            }
+            if current_values != expected_owned {
+                return Ok(false);
+            }
+            if current_values == new_values_owned {
+                return Ok(true);
+            }
+
+            let mut new_ids = Vec::with_capacity(new_values_owned.len());
+            for _ in 0..new_values_owned.len() {
+                new_ids.push(next_sequence_id(wtx, SEQ_KEY_CONFIG_KV, CONFIG_KV_TABLE)?);
+            }
+            let marker = encode_index_marker()?;
+            let mut primary = wtx
+                .open_table(CONFIG_KV_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open config_kv for cas write"))?;
+            let mut index = wtx
+                .open_table(CONFIG_KV_BY_KEY_INDEX)
+                .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for cas write"))?;
+            for id in exact_ids {
+                primary
+                    .remove(id)
+                    .map_err(|err| map_redb_storage_err(err, "remove config_kv cas row"))?;
+                index
+                    .remove((key_owned.as_str(), id))
+                    .map_err(|err| map_redb_storage_err(err, "remove config_kv cas index"))?;
+            }
+            for (new_id, val) in new_ids.into_iter().zip(new_values_owned.iter()) {
+                let encoded = encode_config_row(&key_owned, val, false)?;
+                primary
+                    .insert(new_id, encoded.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "insert config_kv cas row"))?;
+                index
+                    .insert((key_owned.as_str(), new_id), marker.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "insert config_kv cas index"))?;
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     async fn remove_section(&self, section: &str) -> StorageResult<usize> {
         validate_section_name(section)?;
         let section_owned = section.to_owned();
@@ -2520,6 +2591,101 @@ impl ConfigStore for RedbConfigStore {
     }
 }
 
+impl RedbConfigStore {
+    async fn cas_metadata_inner(
+        &self,
+        scope: &str,
+        target: &str,
+        key: &str,
+        expected: Option<(&str, Option<&str>)>,
+        new_value: Option<(&str, &str)>,
+    ) -> StorageResult<MetadataCasOutcome> {
+        validate_metadata_role(self.role)?;
+        let scope_owned = scope.to_owned();
+        let target_owned = target.to_owned();
+        let key_owned = key.to_owned();
+        let expected_owned = expected.map(|(v, vt)| (v.to_owned(), vt.map(str::to_owned)));
+        let new_owned = new_value.map(|(v, vt)| (v.to_owned(), vt.to_owned()));
+
+        self.run_write(move |wtx| {
+            let mut table = wtx
+                .open_table(METADATA_KV_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open metadata_kv for cas"))?;
+            let existing = table
+                .get((
+                    scope_owned.as_str(),
+                    target_owned.as_str(),
+                    key_owned.as_str(),
+                ))
+                .map_err(|err| map_redb_storage_err(err, "read metadata_kv for cas"))?
+                .map(|g| decode_metadata_row(&scope_owned, &target_owned, &key_owned, g.value()))
+                .transpose()?;
+
+            let matched = match (&existing, &expected_owned) {
+                (None, None) => true,
+                (Some(row), Some((exp_val, exp_type))) => {
+                    row.value == *exp_val
+                        && exp_type.as_deref().is_none_or(|vt| row.value_type == vt)
+                }
+                _ => false,
+            };
+            if !matched {
+                return Ok(MetadataCasOutcome::Conflict { actual: existing });
+            }
+
+            match new_owned {
+                Some((val, vtype)) => {
+                    let now = Utc::now().to_rfc3339();
+                    let created_at = existing
+                        .as_ref()
+                        .map(|r| r.created_at.clone())
+                        .unwrap_or_else(|| now.clone());
+                    let encoded = encode_metadata_row(&val, &vtype, &created_at, &now)?;
+                    table
+                        .insert(
+                            (
+                                scope_owned.as_str(),
+                                target_owned.as_str(),
+                                key_owned.as_str(),
+                            ),
+                            encoded.as_slice(),
+                        )
+                        .map_err(|err| map_redb_storage_err(err, "cas_metadata write"))?;
+                    let current = MetadataEntryRecord {
+                        scope: scope_owned,
+                        target: target_owned,
+                        key: key_owned,
+                        value: val,
+                        value_type: vtype,
+                        created_at,
+                        updated_at: now,
+                    };
+                    Ok(MetadataCasOutcome::Swapped {
+                        previous: existing,
+                        current: Some(current),
+                    })
+                }
+                None => {
+                    if existing.is_some() {
+                        table
+                            .remove((
+                                scope_owned.as_str(),
+                                target_owned.as_str(),
+                                key_owned.as_str(),
+                            ))
+                            .map_err(|err| map_redb_storage_err(err, "cas_metadata delete"))?;
+                    }
+                    Ok(MetadataCasOutcome::Swapped {
+                        previous: existing,
+                        current: None,
+                    })
+                }
+            }
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl MetadataStore for RedbConfigStore {
     async fn get_metadata(
@@ -2611,81 +2777,25 @@ impl MetadataStore for RedbConfigStore {
         expected: Option<&str>,
         new_value: Option<(&str, &str)>,
     ) -> StorageResult<MetadataCasOutcome> {
-        validate_metadata_role(self.role)?;
-        let scope_owned = scope.to_owned();
-        let target_owned = target.to_owned();
-        let key_owned = key.to_owned();
-        let expected_owned = expected.map(str::to_owned);
-        let new_owned = new_value.map(|(v, vt)| (v.to_owned(), vt.to_owned()));
+        self.cas_metadata_inner(scope, target, key, expected.map(|v| (v, None)), new_value)
+            .await
+    }
 
-        self.run_write(move |wtx| {
-            let mut table = wtx
-                .open_table(METADATA_KV_TABLE)
-                .map_err(|err| map_redb_table_err(err, "open metadata_kv for cas"))?;
-            let existing = table
-                .get((
-                    scope_owned.as_str(),
-                    target_owned.as_str(),
-                    key_owned.as_str(),
-                ))
-                .map_err(|err| map_redb_storage_err(err, "read metadata_kv for cas"))?
-                .map(|g| decode_metadata_row(&scope_owned, &target_owned, &key_owned, g.value()))
-                .transpose()?;
-
-            let current_val = existing.as_ref().map(|r| r.value.as_str());
-            if current_val != expected_owned.as_deref() {
-                return Ok(MetadataCasOutcome::Conflict { actual: existing });
-            }
-
-            match new_owned {
-                Some((val, vtype)) => {
-                    let now = Utc::now().to_rfc3339();
-                    let created_at = existing
-                        .as_ref()
-                        .map(|r| r.created_at.clone())
-                        .unwrap_or_else(|| now.clone());
-                    let encoded = encode_metadata_row(&val, &vtype, &created_at, &now)?;
-                    table
-                        .insert(
-                            (
-                                scope_owned.as_str(),
-                                target_owned.as_str(),
-                                key_owned.as_str(),
-                            ),
-                            encoded.as_slice(),
-                        )
-                        .map_err(|err| map_redb_storage_err(err, "cas_metadata write"))?;
-                    let current = MetadataEntryRecord {
-                        scope: scope_owned,
-                        target: target_owned,
-                        key: key_owned,
-                        value: val,
-                        value_type: vtype,
-                        created_at,
-                        updated_at: now,
-                    };
-                    Ok(MetadataCasOutcome::Swapped {
-                        previous: existing,
-                        current: Some(current),
-                    })
-                }
-                None => {
-                    if existing.is_some() {
-                        table
-                            .remove((
-                                scope_owned.as_str(),
-                                target_owned.as_str(),
-                                key_owned.as_str(),
-                            ))
-                            .map_err(|err| map_redb_storage_err(err, "cas_metadata delete"))?;
-                    }
-                    Ok(MetadataCasOutcome::Swapped {
-                        previous: existing,
-                        current: None,
-                    })
-                }
-            }
-        })
+    async fn cas_metadata_typed(
+        &self,
+        scope: &str,
+        target: &str,
+        key: &str,
+        expected: Option<(&str, &str)>,
+        new_value: Option<(&str, &str)>,
+    ) -> StorageResult<MetadataCasOutcome> {
+        self.cas_metadata_inner(
+            scope,
+            target,
+            key,
+            expected.map(|(v, vt)| (v, Some(vt))),
+            new_value,
+        )
         .await
     }
 

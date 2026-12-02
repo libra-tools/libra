@@ -1223,7 +1223,7 @@ fn issue_554_sha1_oid_clean() {
         );
     }
 
-    // M554-12 boundaries: non-`-p` and conflict cases are explicitly rejected without writes.
+    // M554-12 boundary: non-`-p` persistence is still rejected without writes.
     let no_p = run_libra_command(
         &[
             "merge-file",
@@ -1237,6 +1237,7 @@ fn issue_554_sha1_oid_clean() {
     assert_eq!(no_p.status.code(), Some(128));
     assert!(no_p.stdout.is_empty());
 
+    // M554-08: `-p` conflict writes conflict markers to stdout and exits 1 without mutations.
     let conflict_out = run_libra_command(
         &[
             "merge-file",
@@ -1248,8 +1249,17 @@ fn issue_554_sha1_oid_clean() {
         ],
         root,
     );
-    assert_eq!(conflict_out.status.code(), Some(128));
-    assert!(conflict_out.stdout.is_empty());
+    assert_eq!(conflict_out.status.code(), Some(1));
+    assert!(conflict_out.stderr.is_empty());
+    let conflict_text = String::from_utf8_lossy(&conflict_out.stdout);
+    assert!(
+        conflict_text.contains(&format!("<<<<<<< {conflict_ours_oid}\n")),
+        "expected ours oid marker, got: {conflict_text}"
+    );
+    assert!(
+        conflict_text.contains(&format!(">>>>>>> {conflict_theirs_oid}\n")),
+        "expected theirs oid marker, got: {conflict_text}"
+    );
 
     // AC5-AC8: all four snapshots remain completely unchanged after `-p` object operations.
     let objects_after = snapshot_dir_files(&root.join(".libra/objects"));
@@ -1548,6 +1558,512 @@ fn issue_554_sha256_objects() {
     );
     assert_eq!(sha1_out.status.code(), Some(0));
     assert_eq!(sha1_out.stdout, b"a1\nb\nc2\n");
+}
+
+// ===========================================================================
+// Issue #554 M554-18: hash-kind length & format mismatch refusal
+// ===========================================================================
+
+#[test]
+fn issue_554_hash_kind_mismatch() {
+    // Set up an isolated SHA-1 repo and an isolated SHA-256 repo.
+    let sha1_repo = tempfile::tempdir().expect("tempdir sha1 repo");
+    let sha1_root = sha1_repo.path();
+    assert_cli_success(&run_libra_command(&["init"], sha1_root), "init sha1 repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], sha1_root),
+        "config user.name sha1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], sha1_root),
+        "config user.email sha1",
+    );
+    fs::write(sha1_root.join("orig.txt"), b"line1\nline2\nline3\n").expect("write sha1 orig");
+    fs::write(sha1_root.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write sha1 ours");
+    fs::write(
+        sha1_root.join("theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write sha1 theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], sha1_root),
+        "add sha1 files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial sha1", "--no-verify"], sha1_root),
+        "commit sha1",
+    );
+    let sha1_base = hash_object_stdin(sha1_root, "line1\nline2\nline3\n");
+    let sha1_ours = hash_object_stdin(sha1_root, "line1-ours\nline2\nline3\n");
+    let sha1_theirs = hash_object_stdin(sha1_root, "line1\nline2\nline3-theirs\n");
+    assert_eq!(sha1_base.len(), 40);
+
+    let sha256_repo = tempfile::tempdir().expect("tempdir sha256 repo");
+    let sha256_root = sha256_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256"], sha256_root),
+        "init sha256 repo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], sha256_root),
+        "config user.name sha256",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], sha256_root),
+        "config user.email sha256",
+    );
+    fs::write(sha256_root.join("orig.txt"), b"line1\nline2\nline3\n").expect("write sha256 orig");
+    fs::write(sha256_root.join("ours.txt"), b"line1-ours\nline2\nline3\n")
+        .expect("write sha256 ours");
+    fs::write(
+        sha256_root.join("theirs.txt"),
+        b"line1\nline2\nline3-theirs\n",
+    )
+    .expect("write sha256 theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], sha256_root),
+        "add sha256 files",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "initial sha256", "--no-verify"],
+            sha256_root,
+        ),
+        "commit sha256",
+    );
+    let sha256_base = hash_object_stdin(sha256_root, "line1\nline2\nline3\n");
+    let sha256_ours = hash_object_stdin(sha256_root, "line1-ours\nline2\nline3\n");
+    let sha256_theirs = hash_object_stdin(sha256_root, "line1\nline2\nline3-theirs\n");
+    assert_eq!(sha256_base.len(), 64);
+
+    // Snapshot all four surfaces of BOTH primary repos before mismatch probes.
+    let sha1_objects_before = snapshot_dir_files(&sha1_root.join(".libra/objects"));
+    let sha1_index_before = fs::read(sha1_root.join(".libra/index")).expect("read sha1 index");
+    let sha1_refs_before = run_libra_command(&["show-ref"], sha1_root).stdout;
+    let sha1_head_before = run_libra_command(&["rev-parse", "HEAD"], sha1_root).stdout;
+    let sha1_worktree_before = snapshot_worktree_files(sha1_root);
+
+    let sha256_objects_before = snapshot_dir_files(&sha256_root.join(".libra/objects"));
+    let sha256_index_before =
+        fs::read(sha256_root.join(".libra/index")).expect("read sha256 index");
+    let sha256_refs_before = run_libra_command(&["show-ref"], sha256_root).stdout;
+    let sha256_head_before = run_libra_command(&["rev-parse", "HEAD"], sha256_root).stdout;
+    let sha256_worktree_before = snapshot_worktree_files(sha256_root);
+
+    let assert_refused_128 =
+        |cwd: &std::path::Path, args: &[&str], expected_code: &str, label: &str| {
+            let out = run_libra_command(args, cwd);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "{label}: expected exit 128, got {:?}, stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{label}: stdout must be empty on refusal, got {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let (_, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(report.error_code, expected_code, "{label}: {report:?}");
+        };
+
+    // AC1: SHA-1 repo refuses 64-char SHA-256 OID before merge (exit 128).
+    assert_refused_128(
+        sha1_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &sha256_ours,
+            &sha1_base,
+            &sha1_theirs,
+        ],
+        "LBR-CLI-002",
+        "AC1: SHA-1 repo + 64-char SHA-256 oid",
+    );
+    // Also refuse illegal hex length (39 chars) in SHA-1 repo.
+    assert_refused_128(
+        sha1_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &sha1_ours[..39],
+            &sha1_base,
+            &sha1_theirs,
+        ],
+        "LBR-CLI-002",
+        "AC1: SHA-1 repo + 39-char hex",
+    );
+
+    // AC2: SHA-256 repo refuses 40-char SHA-1 OID before merge (exit 128).
+    assert_refused_128(
+        sha256_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &sha1_ours,
+            &sha256_base,
+            &sha256_theirs,
+        ],
+        "LBR-CLI-002",
+        "AC2: SHA-256 repo + 40-char SHA-1 oid",
+    );
+    // Also refuse illegal hex length (63 chars) in SHA-256 repo.
+    assert_refused_128(
+        sha256_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &sha256_ours[..63],
+            &sha256_base,
+            &sha256_theirs,
+        ],
+        "LBR-CLI-002",
+        "AC2: SHA-256 repo + 63-char hex",
+    );
+
+    // AC3: SHA-1 repo `:path` + mismatched 64-char OID rejected before merge;
+    // AND a SHA-1 repo with a mismatched SHA-256 index file refuses `:path` with exit 128.
+    assert_refused_128(
+        sha1_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            &sha256_base,
+            ":theirs.txt",
+        ],
+        "LBR-CLI-002",
+        "AC3: SHA-1 repo :path mixed with 64-char oid",
+    );
+    let sha1_bad_idx_repo = tempfile::tempdir().expect("tempdir sha1 bad index");
+    assert_cli_success(
+        &run_libra_command(&["init"], sha1_bad_idx_repo.path()),
+        "init sha1 bad index repo",
+    );
+    // Drop the valid SHA-256 index binary into the SHA-1 repo to verify index
+    // loading strictly enforces SHA-1 hash kind.
+    fs::write(
+        sha1_bad_idx_repo.path().join(".libra/index"),
+        &sha256_index_before,
+    )
+    .expect("write mismatched sha256 index into sha1 repo");
+    assert_refused_128(
+        sha1_bad_idx_repo.path(),
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        "LBR-REPO-002",
+        "AC3: SHA-1 repo loading SHA-256 index for :path",
+    );
+
+    // AC4: SHA-256 repo `:path` + mismatched 40-char OID rejected before merge;
+    // AND a SHA-256 repo with a mismatched SHA-1 index file refuses `:path` with exit 128.
+    assert_refused_128(
+        sha256_root,
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            &sha1_base,
+            ":theirs.txt",
+        ],
+        "LBR-CLI-002",
+        "AC4: SHA-256 repo :path mixed with 40-char oid",
+    );
+    let sha256_bad_idx_repo = tempfile::tempdir().expect("tempdir sha256 bad index");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--object-format=sha256"],
+            sha256_bad_idx_repo.path(),
+        ),
+        "init sha256 bad index repo",
+    );
+    fs::write(
+        sha256_bad_idx_repo.path().join(".libra/index"),
+        &sha1_index_before,
+    )
+    .expect("write mismatched sha1 index into sha256 repo");
+    assert_refused_128(
+        sha256_bad_idx_repo.path(),
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        "LBR-REPO-002",
+        "AC4: SHA-256 repo loading SHA-1 index for :path",
+    );
+
+    // AC5-AC8: all four snapshots remain completely unchanged on BOTH repos.
+    assert_eq!(
+        sha1_objects_before,
+        snapshot_dir_files(&sha1_root.join(".libra/objects")),
+        "AC5: SHA-1 object store unchanged"
+    );
+    assert_eq!(
+        sha1_index_before,
+        fs::read(sha1_root.join(".libra/index")).expect("read sha1 index after"),
+        "AC6: SHA-1 index unchanged"
+    );
+    assert_eq!(
+        sha1_refs_before,
+        run_libra_command(&["show-ref"], sha1_root).stdout,
+        "AC7: SHA-1 refs unchanged"
+    );
+    assert_eq!(
+        sha1_head_before,
+        run_libra_command(&["rev-parse", "HEAD"], sha1_root).stdout,
+        "AC7: SHA-1 HEAD unchanged"
+    );
+    assert_eq!(
+        sha1_worktree_before,
+        snapshot_worktree_files(sha1_root),
+        "AC8: SHA-1 worktree unchanged"
+    );
+
+    assert_eq!(
+        sha256_objects_before,
+        snapshot_dir_files(&sha256_root.join(".libra/objects")),
+        "AC5: SHA-256 object store unchanged"
+    );
+    assert_eq!(
+        sha256_index_before,
+        fs::read(sha256_root.join(".libra/index")).expect("read sha256 index after"),
+        "AC6: SHA-256 index unchanged"
+    );
+    assert_eq!(
+        sha256_refs_before,
+        run_libra_command(&["show-ref"], sha256_root).stdout,
+        "AC7: SHA-256 refs unchanged"
+    );
+    assert_eq!(
+        sha256_head_before,
+        run_libra_command(&["rev-parse", "HEAD"], sha256_root).stdout,
+        "AC7: SHA-256 HEAD unchanged"
+    );
+    assert_eq!(
+        sha256_worktree_before,
+        snapshot_worktree_files(sha256_root),
+        "AC8: SHA-256 worktree unchanged"
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-08: `--object-id -p` conflict output (TC-3141 & TC-3142)
+// ===========================================================================
+
+#[test]
+fn issue_554_object_conflicts_stdout() {
+    let repo = tempfile::tempdir().expect("tempdir conflict object repo");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root),
+        "config user.email",
+    );
+
+    // Stage conflicting variants (`orig.txt`, `new2.txt`, `new3.txt`), then dirty
+    // worktree copies to ensure `--object-id` reads index blobs, not worktree files.
+    fs::write(root.join("orig.txt"), b"line1\norig\nline3\n").expect("write orig.txt");
+    fs::write(root.join("new2.txt"), b"line1\nours\nline3\n").expect("write new2.txt");
+    fs::write(root.join("new3.txt"), b"line1\ntheirs\nline3\n").expect("write new3.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "new2.txt", "new3.txt"], root),
+        "add conflict inputs",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit",
+    );
+    fs::write(root.join("new2.txt"), b"DIRTY-WORKTREE\n").expect("dirty new2.txt");
+
+    let orig_oid = hash_object_stdin(root, "line1\norig\nline3\n");
+    let new2_oid = hash_object_stdin(root, "line1\nours\nline3\n");
+    let new3_oid = hash_object_stdin(root, "line1\ntheirs\nline3\n");
+
+    // Capture all four read-only snapshots BEFORE running `--object-id -p` conflict merges.
+    let objects_before = snapshot_dir_files(&root.join(".libra/objects"));
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let worktree_before = snapshot_worktree_files(root);
+
+    // AC1 & AC2 (TC-3141): default labels with `:path` specs match Git byte-for-byte and exit 1.
+    let tc3141 = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":new2.txt",
+            ":orig.txt",
+            ":new3.txt",
+        ],
+        root,
+    );
+    assert_eq!(
+        tc3141.status.code(),
+        Some(1),
+        "AC2: TC-3141 conflict must exit 1, stderr={}",
+        String::from_utf8_lossy(&tc3141.stderr)
+    );
+    assert!(
+        tc3141.stderr.is_empty(),
+        "AC2: TC-3141 conflict must stay silent on stderr, got: {}",
+        String::from_utf8_lossy(&tc3141.stderr)
+    );
+    let expected_tc3141 = "\
+line1
+<<<<<<< :new2.txt
+ours
+=======
+theirs
+>>>>>>> :new3.txt
+line3
+";
+    assert_eq!(
+        stdout_str(&tc3141),
+        expected_tc3141,
+        "AC1: TC-3141 default-label conflict output must match Git byte-for-byte"
+    );
+
+    // Also verify default labels with raw blob OIDs match Git byte-for-byte.
+    let oid_conflict = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &new2_oid,
+            &orig_oid,
+            &new3_oid,
+        ],
+        root,
+    );
+    assert_eq!(oid_conflict.status.code(), Some(1));
+    assert!(oid_conflict.stderr.is_empty());
+    let expected_oid_conflict =
+        format!("line1\n<<<<<<< {new2_oid}\nours\n=======\ntheirs\n>>>>>>> {new3_oid}\nline3\n");
+    assert_eq!(stdout_str(&oid_conflict), expected_oid_conflict);
+
+    // AC3 & AC4 (TC-3142): three custom `-L` labels match Git byte-for-byte and exit 1.
+    let tc3142 = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            "-L",
+            "label1",
+            "-L",
+            "label2",
+            "-L",
+            "label3",
+            ":new2.txt",
+            ":orig.txt",
+            ":new3.txt",
+        ],
+        root,
+    );
+    assert_eq!(
+        tc3142.status.code(),
+        Some(1),
+        "AC4: TC-3142 conflict must exit 1, stderr={}",
+        String::from_utf8_lossy(&tc3142.stderr)
+    );
+    assert!(tc3142.stderr.is_empty());
+    let expected_tc3142 = "\
+line1
+<<<<<<< label1
+ours
+=======
+theirs
+>>>>>>> label3
+line3
+";
+    assert_eq!(
+        stdout_str(&tc3142),
+        expected_tc3142,
+        "AC3: TC-3142 custom-label conflict output must match Git byte-for-byte"
+    );
+
+    // Also check `--diff3` with all three `-L` labels exercises the middle label (`label2`).
+    let tc3142_diff3 = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            "--diff3",
+            "-L",
+            "label1",
+            "-L",
+            "label2",
+            "-L",
+            "label3",
+            ":new2.txt",
+            ":orig.txt",
+            ":new3.txt",
+        ],
+        root,
+    );
+    assert_eq!(tc3142_diff3.status.code(), Some(1));
+    assert!(tc3142_diff3.stderr.is_empty());
+    let expected_tc3142_diff3 = "\
+line1
+<<<<<<< label1
+ours
+||||||| label2
+orig
+=======
+theirs
+>>>>>>> label3
+line3
+";
+    assert_eq!(stdout_str(&tc3142_diff3), expected_tc3142_diff3);
+
+    // AC5-AC8: all four snapshots remain completely unchanged after `-p` conflict runs.
+    assert_eq!(
+        objects_before,
+        snapshot_dir_files(&root.join(".libra/objects")),
+        "AC5: object store unchanged"
+    );
+    assert_eq!(
+        index_before,
+        fs::read(root.join(".libra/index")).expect("read index after"),
+        "AC6: index unchanged"
+    );
+    assert_eq!(
+        refs_before,
+        run_libra_command(&["show-ref"], root).stdout,
+        "AC7: refs unchanged"
+    );
+    assert_eq!(
+        head_before,
+        run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+        "AC7: HEAD unchanged"
+    );
+    assert_eq!(
+        worktree_before,
+        snapshot_worktree_files(root),
+        "AC8: worktree unchanged"
+    );
 }
 
 // ===========================================================================

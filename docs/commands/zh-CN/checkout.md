@@ -12,6 +12,7 @@ libra checkout -b <name> [<start-point>]
 libra checkout -B <name> [<start-point>]
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
 libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
 
@@ -61,7 +62,9 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
 | | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
 | | `--overlay` | | 以 overlay 模式检出路径（默认行为，对齐 Git）：仅创建或更新源树中存在的路径，保留源树中缺失的已跟踪路径。与 `--no-overlay` 互为最后出现者生效。与 `-p`/`--patch` 同用（`options '-p' and '--overlay' cannot be used together`）或用于切换分支时以 `LBR-CLI-002` 拒绝。 |
-| | `--no-overlay` | | 关闭 overlay 模式：从工作树与索引中移除源树中缺失的已跟踪路径。与 `--overlay` 互为最后出现者生效。用于切换分支时以 `LBR-CLI-002` 拒绝。 |
+| | `--no-overlay` | | 关闭 overlay 模式：从工作树与索引中移除源树中缺失的已跟踪路径；与 `--ours`/`--theirs` 联用时，从工作树删除缺失所选冲突阶段的路径。与 `--overlay` 互为最后出现者生效。用于切换分支时以 `LBR-CLI-002` 拒绝。 |
+| `-2` | `--ours` | | 对匹配的未合并路径从未合并索引写出 stage #2（ours）到工作树，保持索引未合并状态。与 `--theirs`、`<tree-ish>`、`-b`、`-B`、`--orphan`、`--detach` 及 `-p`/`--patch` 互斥（`LBR-CLI-002`）。 |
+| `-3` | `--theirs` | | 对匹配的未合并路径从未合并索引写出 stage #3（theirs）到工作树，保持索引未合并状态；配合 `--no-overlay` 时删除无 stage #3 版本的路径。与 `--ours`、`<tree-ish>`、`-b`、`-B`、`--orphan`、`--detach` 及 `-p`/`--patch` 互斥（`LBR-CLI-002`）。 |
 | `-p` | `--patch` | | 交互式按 hunk 检出（`checkout -p`）。不给 `<tree-ish>` 时仅从索引恢复所选 hunk 到工作树；给出 `<tree-ish>`（含 `HEAD` 或任意提交）时同步更新索引与工作树。与 `-b`、`-B`、`--orphan` 互斥（`LBR-CLI-002`）。 |
 | | `--auto-advance` | | patch 模式下每次决策后自动前进到下一 hunk/文件（默认行为）。与 `--no-auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时按 Git 语义接受。 |
 | | `--no-auto-advance` | | patch 模式下在 `y`/`n` 后停留在当前 hunk 并启用 `>`/`<` 文件导航。与 `--auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时以 `LBR-CLI-002` 拒绝。 |

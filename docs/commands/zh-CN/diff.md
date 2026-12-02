@@ -56,7 +56,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 `diff-files`/`diff-tree -p`、`stash show -p`）的 unified hunk 头采用 Git 规范形式：
 单行侧省略 `,1`（`@@ -1 +1 @@`），空侧锚定在前一行、文件开头为 0
 （`@@ -0,0 +1,3 @@`、`@@ -1 +0,0 @@`），其余为
-`@@ -<start>,<count> +<start>,<count> @@`。只有真正删除的文件输出
+`@@ -<start>,<count> +<start>,<count> @@`。旧侧存在前置函数头行时，hunk 头会附加函数上下文（`@@ ... @@ <func>`）：`libra diff` 按路径解析 `.gitattributes` 的 `diff=<driver>` 并读取 `diff.<driver>.xfuncname`（或 `diff.<driver>.funcname`），未配置时回退默认规则（以 ASCII 字母、`_` 或 `$` 开头的行）。只有真正删除的文件输出
 `deleted file mode` 与 `+++ /dev/null`；内容被清空但文件仍存在时保持
 `+++ b/<path>`。`libra apply` 与 `libra am` 同时接受该规范形式与旧版显式计数头。
 

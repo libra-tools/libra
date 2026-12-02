@@ -1082,6 +1082,102 @@ pub(crate) async fn install_bundle_pack(
         .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
+    install_bundle_pack_under_lock(header, pack, &pack_dir, checksum, exit_code).await
+}
+
+/// Install a bundle pack under `pack-<checksum>.install.lock`, and while STILL
+/// holding that lock verify that every object listed in the pack index parses
+/// and has all of its direct references present with the expected object types
+/// (ADR-CLN-05). If incomplete (or if verification budget is exceeded), remove
+/// the newly installed `.pack` and `.idx` before releasing the lock (leaving
+/// any pre-existing pack untouched).
+pub(crate) async fn install_bundle_pack_verified(
+    header: &BundleHeader,
+    pack: &[u8],
+    exit_code: i32,
+) -> CliResult<bundle_uri::BundleVerifiedInstall> {
+    verify_prerequisites(header, exit_code)?;
+    let checksum = validate_bundle_pack(pack, exit_code)?;
+
+    let pack_dir = path::try_objects()
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to locate object store for unbundle: {error}"
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .join("pack");
+    fs::create_dir_all(&pack_dir).map_err(|error| {
+        CliError::fatal(format!(
+            "failed to create pack directory '{}': {error}",
+            pack_dir.display()
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    let lock_path = pack_dir.join(format!("pack-{checksum}.install.lock"));
+    let _install_lock = crate::utils::pack_install_lock::PackInstallLock::acquire_with_on_wait(
+        &lock_path,
+        Duration::from_secs(30),
+        maybe_write_lock_wait_marker,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!(
+            "failed to acquire bundle pack installation lock '{}': {error}",
+            lock_path.display()
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    let installed =
+        install_bundle_pack_under_lock(header, pack, &pack_dir, checksum, exit_code).await?;
+
+    let final_pack = pack_dir.join(format!("pack-{checksum}.pack"));
+    let final_index = pack_dir.join(format!("pack-{checksum}.idx"));
+
+    let complete_objects = (|| -> Option<HashSet<ObjectHash>> {
+        let idx_bytes = fs::read(&final_index).ok()?;
+        let parsed_idx = crate::command::verify_pack_index::parse_index(&idx_bytes).ok()?;
+        let pack_oids: Vec<ObjectHash> = parsed_idx
+            .entries
+            .into_iter()
+            .map(|entry| entry.hash)
+            .collect();
+        let budget = bundle_uri::effective_verify_budget(pack_oids.len());
+        let storage = util::objects_storage().ok()?;
+        if bundle_uri::verify_pack_objects_complete(&pack_oids, &storage, budget) {
+            Some(pack_oids.into_iter().collect())
+        } else {
+            None
+        }
+    })();
+
+    match complete_objects {
+        Some(objects) => Ok(bundle_uri::BundleVerifiedInstall::Applied { checksum, objects }),
+        None => {
+            if !installed.existed_before {
+                let _ = fs::remove_file(&final_index);
+                let _ = fs::remove_file(&final_pack);
+                let _ = sync_pack_dir(&pack_dir, exit_code);
+            }
+            Ok(bundle_uri::BundleVerifiedInstall::Incomplete)
+        }
+    }
+}
+
+async fn install_bundle_pack_under_lock(
+    header: &BundleHeader,
+    pack: &[u8],
+    pack_dir: &Path,
+    checksum: ObjectHash,
+    exit_code: i32,
+) -> CliResult<BundleInstallResult> {
+    let pack_dir = pack_dir.to_path_buf();
+
     // Reclaim any staging remnants from an earlier interrupted install of this
     // same checksum; never touch staging files for other checksums.
     cleanup_stale_bundle_staging(&pack_dir, &checksum);
@@ -1796,5 +1892,605 @@ mod tests {
             .write_all(&IDX_V2_MAGIC)
             .expect("write short header");
         assert!(staged_index_contains_oid(&mut short_file, &probe, kind).is_err());
+    }
+}
+
+/// `--bundle-uri` single-bundle reading, nonblocking FIFO-safe file opening,
+/// post-install per-object closure verification, and URI redaction (`CLN-05`,
+/// ADR-CLN-05).
+pub(crate) mod bundle_uri {
+    use std::{
+        collections::{BTreeMap, HashSet},
+        fs,
+        io::{self, Read},
+        path::{Path, PathBuf},
+    };
+
+    use git_internal::{
+        hash::ObjectHash,
+        internal::object::{
+            ObjectTrait,
+            commit::Commit,
+            tag::Tag,
+            tree::{Tree, TreeItemMode},
+            types::ObjectType,
+        },
+    };
+
+    use crate::utils::client_storage::ClientStorage;
+
+    /// Verified bundle installation outcome under `PackInstallLock`.
+    #[derive(Debug)]
+    pub(crate) enum BundleVerifiedInstall {
+        Applied {
+            #[allow(dead_code)]
+            checksum: ObjectHash,
+            objects: HashSet<ObjectHash>,
+        },
+        Incomplete,
+    }
+
+    /// Verified bundle heads and objects retained in the clone (passed to
+    /// future negotiation / CLN-07).
+    #[derive(Debug, Default, Clone)]
+    #[allow(dead_code)]
+    pub(crate) struct BundleVerification {
+        pub(crate) heads: Vec<(String, String)>,
+        pub(crate) objects: HashSet<ObjectHash>,
+    }
+
+    /// Result of applying a single `--bundle-uri` before `clone` fetches.
+    #[derive(Debug, Clone)]
+    pub(crate) struct BundleUriApplyResult {
+        /// Redacted URI safe for warnings, stdout/stderr, and JSON output.
+        pub(crate) uri: String,
+        /// Applied `(ref_name, oid)` pairs sorted by `ref_name`.
+        pub(crate) applied: Vec<(String, String)>,
+        /// Non-fatal warnings emitted during bundle URI handling.
+        pub(crate) warnings: Vec<String>,
+        /// Verified heads and retained pack objects.
+        #[allow(dead_code)]
+        pub(crate) verification: BundleVerification,
+    }
+
+    /// Read-only object lookup interface used by [`verify_pack_objects_complete`].
+    pub(crate) trait BundleObjectLookup {
+        fn get_typed(&self, oid: &ObjectHash) -> Option<(ObjectType, Vec<u8>)>;
+        fn get_type(&self, oid: &ObjectHash) -> Option<ObjectType>;
+    }
+
+    impl BundleObjectLookup for ClientStorage {
+        fn get_typed(&self, oid: &ObjectHash) -> Option<(ObjectType, Vec<u8>)> {
+            self.get_typed(oid).ok().map(|(data, ty)| (ty, data))
+        }
+
+        fn get_type(&self, oid: &ObjectHash) -> Option<ObjectType> {
+            self.get_object_type(oid).ok()
+        }
+    }
+
+    /// Return the object verification budget for a pack. Defaults to the pack's
+    /// own object count; debug builds with `LIBRA_TEST=1` honor
+    /// `LIBRA_TEST_BUNDLE_VERIFY_BUDGET=<n>` for deterministic budget testing.
+    pub(crate) fn effective_verify_budget(pack_object_count: usize) -> usize {
+        #[cfg(debug_assertions)]
+        if super::bundle_install_test_enabled()
+            && let Ok(raw) = std::env::var("LIBRA_TEST_BUNDLE_VERIFY_BUDGET")
+            && let Ok(limit) = raw.trim().parse::<usize>()
+        {
+            return limit;
+        }
+        pack_object_count
+    }
+
+    /// Verify that every object listed in `pack_oids` parses cleanly and that
+    /// all of its direct references exist in `lookup` with the expected Git
+    /// object type (ADR-CLN-05).
+    pub(crate) fn verify_pack_objects_complete<L: BundleObjectLookup>(
+        pack_oids: &[ObjectHash],
+        lookup: &L,
+        max_objects: usize,
+    ) -> bool {
+        if pack_oids.len() > max_objects {
+            return false;
+        }
+        for &oid in pack_oids {
+            let Some((obj_type, raw)) = lookup.get_typed(&oid) else {
+                return false;
+            };
+            match obj_type {
+                ObjectType::Blob => {}
+                ObjectType::Commit => {
+                    let Ok(commit) = Commit::from_bytes(&raw, oid) else {
+                        return false;
+                    };
+                    if lookup.get_type(&commit.tree_id) != Some(ObjectType::Tree) {
+                        return false;
+                    }
+                    for parent in &commit.parent_commit_ids {
+                        if lookup.get_type(parent) != Some(ObjectType::Commit) {
+                            return false;
+                        }
+                    }
+                }
+                ObjectType::Tree => {
+                    let Ok(tree) = Tree::from_bytes(&raw, oid) else {
+                        return false;
+                    };
+                    for item in &tree.tree_items {
+                        match item.mode {
+                            TreeItemMode::Tree => {
+                                if lookup.get_type(&item.id) != Some(ObjectType::Tree) {
+                                    return false;
+                                }
+                            }
+                            TreeItemMode::Blob
+                            | TreeItemMode::BlobExecutable
+                            | TreeItemMode::Link => {
+                                if lookup.get_type(&item.id) != Some(ObjectType::Blob) {
+                                    return false;
+                                }
+                            }
+                            TreeItemMode::Commit => {
+                                // Gitlink (160000) does not require an object in the local store.
+                            }
+                        }
+                    }
+                }
+                ObjectType::Tag => {
+                    let Ok(tag) = Tag::from_bytes(&raw, oid) else {
+                        return false;
+                    };
+                    if lookup.get_type(&tag.object_hash) != Some(tag.object_type) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ParsedBundleUri {
+        LocalPath(PathBuf),
+        UnsupportedScheme(String),
+        Invalid,
+    }
+
+    fn parse_bundle_uri(raw_uri: &str, base_dir: &Path) -> ParsedBundleUri {
+        if let Some(rest) = raw_uri.strip_prefix("file://") {
+            if rest.is_empty() {
+                return ParsedBundleUri::Invalid;
+            }
+            return ParsedBundleUri::LocalPath(PathBuf::from(rest));
+        }
+        if let Some((scheme, _)) = raw_uri.split_once("://")
+            && !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return ParsedBundleUri::UnsupportedScheme(scheme.to_ascii_lowercase());
+        }
+        let path = Path::new(raw_uri);
+        if path.is_absolute() {
+            ParsedBundleUri::LocalPath(path.to_path_buf())
+        } else {
+            ParsedBundleUri::LocalPath(base_dir.join(path))
+        }
+    }
+
+    /// Open a local bundle file safely without blocking on FIFOs: on Unix opens
+    /// with `O_NONBLOCK` FIRST, then checks `file.metadata()?.is_file()` on the
+    /// opened descriptor (zero pre-open `fs::metadata` TOCTOU), and enforces
+    /// `MAX_BUNDLE_BYTES` with bounded streaming reads.
+    pub(crate) fn read_regular_bundle_file(path: &Path) -> io::Result<Vec<u8>> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bundle URI target is not a regular file",
+            ));
+        }
+        let size = meta.len();
+        if size > super::MAX_BUNDLE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "bundle exceeds the {}-byte safety limit",
+                    super::MAX_BUNDLE_BYTES
+                ),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(size.min(8 << 20) as usize);
+        let mut limited = file.take(super::MAX_BUNDLE_BYTES + 1);
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match limited.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if bytes.len() as u64 > super::MAX_BUNDLE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "bundle grew beyond the {}-byte safety limit while reading",
+                                super::MAX_BUNDLE_BYTES
+                            ),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Apply a single `--bundle-uri` into the currently initialized repository
+    /// (cwd = clone repo root; `base_dir` = caller's original cwd for relative
+    /// local bundle paths). All failures degrade to warnings (ADR-CLN-05).
+    pub(crate) async fn apply_single_bundle_uri(
+        raw_uri: &str,
+        base_dir: &Path,
+    ) -> BundleUriApplyResult {
+        let display_uri = crate::utils::redact::redact_url_credentials(raw_uri);
+        let mut warnings = Vec::new();
+
+        let path = match parse_bundle_uri(raw_uri, base_dir) {
+            ParsedBundleUri::LocalPath(path) => path,
+            ParsedBundleUri::UnsupportedScheme(scheme) => {
+                warnings.push(format!(
+                    "bundle URI scheme '{scheme}' is not supported; only local paths and file:// URIs are read"
+                ));
+                warnings.push(format!(
+                    "failed to download bundle from URI '{display_uri}'"
+                ));
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                return BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                };
+            }
+            ParsedBundleUri::Invalid => {
+                warnings.push(format!(
+                    "failed to download bundle from URI '{display_uri}'"
+                ));
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                return BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                };
+            }
+        };
+
+        let bytes = match read_regular_bundle_file(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                warnings.push(format!(
+                    "failed to download bundle from URI '{display_uri}'"
+                ));
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                return BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                };
+            }
+        };
+
+        let looks_like_bundle =
+            bytes.starts_with(b"# v2 git bundle") || bytes.starts_with(b"# v3 git bundle");
+        if !looks_like_bundle {
+            warnings.push(format!(
+                "file at URI '{display_uri}' is not a bundle or bundle list"
+            ));
+            warnings.push(format!(
+                "failed to fetch objects from bundle URI '{display_uri}'"
+            ));
+            return BundleUriApplyResult {
+                uri: display_uri,
+                applied: Vec::new(),
+                warnings,
+                verification: BundleVerification::default(),
+            };
+        }
+
+        let header = match super::parse_header(&bytes, 128) {
+            Ok(header) => header,
+            Err(_) => {
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                return BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                };
+            }
+        };
+
+        // Missing prerequisites are silently skipped (probe #25, ADR-CLN-05).
+        if super::verify_prerequisites(&header, 128).is_err() {
+            return BundleUriApplyResult {
+                uri: display_uri,
+                applied: Vec::new(),
+                warnings,
+                verification: BundleVerification::default(),
+            };
+        }
+
+        let pack = &bytes[header.pack_offset..];
+        match super::install_bundle_pack_verified(&header, pack, 128).await {
+            Ok(BundleVerifiedInstall::Applied { objects, .. }) => {
+                let mut by_name = BTreeMap::new();
+                for (oid, name) in &header.heads {
+                    by_name.insert(name.clone(), oid.clone());
+                }
+                let applied: Vec<(String, String)> = by_name.into_iter().collect();
+                BundleUriApplyResult {
+                    uri: display_uri,
+                    verification: BundleVerification {
+                        heads: applied.clone(),
+                        objects,
+                    },
+                    applied,
+                    warnings,
+                }
+            }
+            Ok(BundleVerifiedInstall::Incomplete) => {
+                warnings.push(format!(
+                    "bundle from URI '{display_uri}' is incomplete and was not applied"
+                ));
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                }
+            }
+            Err(_) => {
+                warnings.push(format!(
+                    "failed to fetch objects from bundle URI '{display_uri}'"
+                ));
+                BundleUriApplyResult {
+                    uri: display_uri,
+                    applied: Vec::new(),
+                    warnings,
+                    verification: BundleVerification::default(),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashMap;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                ObjectTrait,
+                blob::Blob,
+                commit::Commit,
+                signature::{Signature, SignatureType},
+                tag::Tag,
+                tree::{Tree, TreeItem, TreeItemMode},
+                types::ObjectType,
+            },
+        };
+
+        use super::*;
+
+        #[derive(Default)]
+        struct FakeStore {
+            objects: HashMap<ObjectHash, (ObjectType, Vec<u8>)>,
+        }
+
+        impl FakeStore {
+            fn insert_blob(&mut self, data: &[u8]) -> ObjectHash {
+                let blob = Blob::from_content_bytes(data.to_vec());
+                let raw = blob.to_data().expect("serialize blob");
+                let oid = ObjectHash::from_type_and_data(ObjectType::Blob, &raw);
+                self.objects.insert(oid, (ObjectType::Blob, raw));
+                oid
+            }
+
+            fn insert_tree(&mut self, items: Vec<TreeItem>) -> ObjectHash {
+                let tree = Tree::from_tree_items(items).expect("build tree");
+                let raw = tree.to_data().expect("serialize tree");
+                let oid = ObjectHash::from_type_and_data(ObjectType::Tree, &raw);
+                self.objects.insert(oid, (ObjectType::Tree, raw));
+                oid
+            }
+
+            fn insert_commit(
+                &mut self,
+                tree_id: ObjectHash,
+                parents: Vec<ObjectHash>,
+            ) -> ObjectHash {
+                let author =
+                    Signature::new(SignatureType::Author, "T".to_string(), "t@e".to_string());
+                let committer =
+                    Signature::new(SignatureType::Committer, "T".to_string(), "t@e".to_string());
+                let commit = Commit::new(author, committer, tree_id, parents, "msg");
+                let raw = commit.to_data().expect("serialize commit");
+                let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &raw);
+                self.objects.insert(oid, (ObjectType::Commit, raw));
+                oid
+            }
+
+            fn insert_tag(
+                &mut self,
+                target: ObjectHash,
+                declared_type: ObjectType,
+                name: &str,
+            ) -> ObjectHash {
+                let tagger =
+                    Signature::new(SignatureType::Tagger, "T".to_string(), "t@e".to_string());
+                let tag = Tag::new(
+                    target,
+                    declared_type,
+                    name.to_string(),
+                    tagger,
+                    "tag msg".to_string(),
+                );
+                let raw = tag.to_data().expect("serialize tag");
+                let oid = ObjectHash::from_type_and_data(ObjectType::Tag, &raw);
+                self.objects.insert(oid, (ObjectType::Tag, raw));
+                oid
+            }
+
+            fn remove(&mut self, oid: &ObjectHash) {
+                self.objects.remove(oid);
+            }
+        }
+
+        impl BundleObjectLookup for FakeStore {
+            fn get_typed(&self, oid: &ObjectHash) -> Option<(ObjectType, Vec<u8>)> {
+                self.objects.get(oid).cloned()
+            }
+
+            fn get_type(&self, oid: &ObjectHash) -> Option<ObjectType> {
+                self.objects.get(oid).map(|(ty, _)| *ty)
+            }
+        }
+
+        fn dummy_oid(byte: u8) -> ObjectHash {
+            let hex = format!("{:02x}", byte).repeat(HashKind::Sha1.hex_len() / 2);
+            crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &hex)
+                .expect("valid sha1")
+        }
+
+        #[test]
+        fn cln05_missing_blob_marks_incomplete() {
+            let mut store = FakeStore::default();
+            let missing_blob = dummy_oid(0x11);
+            let tree = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                missing_blob,
+                "a.txt".to_string(),
+            )]);
+            let commit = store.insert_commit(tree, vec![]);
+            assert!(!verify_pack_objects_complete(&[tree, commit], &store, 2));
+        }
+
+        #[test]
+        fn cln05_missing_tag_target_marks_incomplete() {
+            let mut store = FakeStore::default();
+            let missing_target = dummy_oid(0x22);
+            let tag = store.insert_tag(missing_target, ObjectType::Commit, "v1");
+            assert!(!verify_pack_objects_complete(&[tag], &store, 1));
+        }
+
+        #[test]
+        fn cln05_unadvertised_broken_object_marks_incomplete() {
+            let mut store = FakeStore::default();
+            let blob = store.insert_blob(b"ok\n");
+            let tree = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob,
+                "ok.txt".to_string(),
+            )]);
+            let head_commit = store.insert_commit(tree, vec![]);
+            // Unadvertised extra commit in the same pack whose parent is missing.
+            let broken_commit = store.insert_commit(tree, vec![dummy_oid(0x33)]);
+            assert!(!verify_pack_objects_complete(
+                &[blob, tree, head_commit, broken_commit],
+                &store,
+                4
+            ));
+        }
+
+        #[test]
+        fn cln05_removed_pack_objects_not_trusted() {
+            let mut store = FakeStore::default();
+            let blob = store.insert_blob(b"a\n");
+            let tree = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob,
+                "a.txt".to_string(),
+            )]);
+            let commit_a = store.insert_commit(tree, vec![]);
+            let broken_tag = store.insert_tag(dummy_oid(0x44), ObjectType::Commit, "vbroken");
+
+            // Pack 1 fails completeness and is removed from the object store.
+            let pack1 = vec![blob, tree, commit_a, broken_tag];
+            assert!(!verify_pack_objects_complete(&pack1, &store, pack1.len()));
+            for oid in &pack1 {
+                store.remove(oid);
+            }
+
+            // Pack 2 references commit_a from the removed pack 1 -> must fail too.
+            let blob2 = store.insert_blob(b"b\n");
+            let tree2 = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob2,
+                "b.txt".to_string(),
+            )]);
+            let commit_b = store.insert_commit(tree2, vec![commit_a]);
+            let pack2 = vec![blob2, tree2, commit_b];
+            assert!(!verify_pack_objects_complete(&pack2, &store, pack2.len()));
+        }
+
+        #[test]
+        fn cln05_budget_exhaustion_marks_incomplete() {
+            let mut store = FakeStore::default();
+            let blob = store.insert_blob(b"hello\n");
+            let tree = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob,
+                "hello.txt".to_string(),
+            )]);
+            let commit = store.insert_commit(tree, vec![]);
+            let pack = vec![blob, tree, commit];
+            // Complete when budget >= pack.len(), incomplete when budget < pack.len().
+            assert!(verify_pack_objects_complete(&pack, &store, 3));
+            assert!(!verify_pack_objects_complete(&pack, &store, 2));
+        }
+
+        #[test]
+        fn cln05_wrong_reference_type_marks_incomplete() {
+            let mut store = FakeStore::default();
+            let blob = store.insert_blob(b"a\n");
+            let tree = store.insert_tree(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob,
+                "a.txt".to_string(),
+            )]);
+            let commit = store.insert_commit(tree, vec![]);
+            // Tag declares `type blob` while pointing at a commit.
+            let wrong_tag = store.insert_tag(commit, ObjectType::Blob, "vbad");
+            assert!(!verify_pack_objects_complete(
+                &[blob, tree, commit, wrong_tag],
+                &store,
+                4
+            ));
+        }
     }
 }

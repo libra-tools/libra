@@ -3470,3 +3470,413 @@ fn production_index_publish_census() {
         violations.join("\n")
     );
 }
+
+// ===========================================================================
+// Issue #1041 I1041-05 & I1041-10: `restore --merge` resolve-undo consumption
+// ===========================================================================
+
+/// Create a repo with an initial commit (`file` = `head_content`), replace
+/// stage 0 with three conflict stages via `update-index --index-info`, write
+/// `resolved_content` to `file`, and run `libra add file` so the per-index
+/// resolve-undo journal records the pre-resolution stages.
+fn setup_issue1041_resolved_conflict_repo(
+    head_content: &str,
+    resolved_content: &str,
+) -> tempfile::TempDir {
+    let repo = tempdir().expect("create issue1041 resolve-undo tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("file"), head_content).expect("write initial file");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add initial");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    let hash_blob = |content: &str| -> String {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, content);
+        assert_cli_success(&out, "hash-object");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let base_oid = hash_blob("base\n");
+    let ours_oid = hash_blob("ours\n");
+    let theirs_oid = hash_blob("theirs\n");
+    let zero_oid = "0".repeat(base_oid.len());
+
+    let index_info = format!(
+        "0 {zero_oid} 0\tfile\n\
+         100644 {base_oid} 1\tfile\n\
+         100644 {ours_oid} 2\tfile\n\
+         100644 {theirs_oid} 3\tfile\n"
+    );
+    let update = run_libra_command_with_stdin(&["update-index", "--index-info"], root, &index_info);
+    assert_cli_success(&update, "update-index --index-info 3 stages");
+
+    std::fs::write(root.join("file"), resolved_content).expect("write resolved file");
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], root),
+        "add resolved file",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_merge_after_add_exit_0() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "restore --worktree --merge after add must exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_removes_stage_zero() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    let ls = run_libra_command(&["ls-files", "-s", "file"], repo.path());
+    assert_cli_success(&ls, "ls-files -s file");
+    let stdout = String::from_utf8_lossy(&ls.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected stages 1, 2, 3 in ls-files -s, got:\n{stdout}"
+    );
+    for line in &lines {
+        let stage = line
+            .split_whitespace()
+            .nth(2)
+            .expect("ls-files -s stage column");
+        assert_ne!(
+            stage, "0",
+            "ls-files -s file must not contain a stage 0 entry:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_merge_writes_markers() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    let content = std::fs::read_to_string(repo.path().join("file")).expect("read worktree file");
+    assert!(
+        content.contains("<<<<<<<"),
+        "worktree file must contain conflict markers, got:\n{content}"
+    );
+    assert!(
+        content.contains("ours\n") && content.contains("theirs\n"),
+        "worktree file must contain both conflict sides, got:\n{content}"
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_consumes_record() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let journal_path = libra::utils::index_tx::journal_path(&repo.path().join(".libra/index"));
+    let before = std::fs::read(&journal_path).expect("journal must exist after add");
+    let parsed_before: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&before).expect("parse journal before");
+    assert!(
+        parsed_before.records.contains_key("file"),
+        "journal must record 'file' before restore --merge"
+    );
+
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    if journal_path.exists() {
+        let after = std::fs::read(&journal_path).expect("read journal after");
+        let parsed_after: libra::utils::index_tx::ResolveUndoJournal =
+            serde_json::from_slice(&after).expect("parse journal after");
+        assert!(
+            !parsed_after.records.contains_key("file"),
+            "consumed path 'file' must be absent from .resolve-undo, got: {parsed_after:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_merge_after_commit_does_not_revive() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "resolved", "--no-verify"], repo.path()),
+        "commit resolved conflict",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after commit + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_second_add_does_not_revive() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved-1\n");
+    std::fs::write(repo.path().join("file"), "resolved-2\n").expect("modify file");
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], repo.path()),
+        "second add changing stage 0",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after second add + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_active_stages_keep_journal() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let journal_path = libra::utils::index_tx::journal_path(&repo.path().join(".libra/index"));
+    let sentinel = br#"{"epoch":999,"records":{}}"#.to_vec();
+    std::fs::write(&journal_path, &sentinel).expect("write sentinel journal");
+
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "conflict.txt"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --worktree --merge with active stages");
+
+    let after = std::fs::read(&journal_path).expect("journal must still exist");
+    assert_eq!(
+        after, sentinel,
+        "restore --merge with active conflict stages must not alter journal bytes"
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_reset_hard_does_not_revive() {
+    // Resolved content equals HEAD blob ("base\n") to prove epoch invalidation
+    // (not index byte hashing) blocks revival after `reset --hard`.
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "base\n");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], repo.path()),
+        "reset --hard",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after reset --hard + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_abort_does_not_revive() {
+    let repo = tempdir().expect("create merge-abort tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("file"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    std::fs::write(root.join("file"), "theirs\n").expect("write theirs");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add theirs");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
+        "commit theirs",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    std::fs::write(root.join("file"), "ours\n").expect("write ours");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add ours");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
+        "commit ours",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "merge side must conflict");
+
+    // Resolve `file` to match HEAD blob ("ours\n"), stage via `add` (recording
+    // resolve-undo), then abort the merge (`merge --abort`).
+    std::fs::write(root.join("file"), "ours\n").expect("resolve to HEAD blob");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add resolved");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--abort"], root),
+        "merge --abort",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], root);
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], root);
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after merge --abort + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_issue1041_merge_and_resolve_undo_reject_symlink_parent_outside_worktree() {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create symlink-parent test repo");
+    let root = repo.path();
+    let outside = tempdir().expect("create outside dir");
+    let outside_target = outside.path().join("file");
+    std::fs::write(&outside_target, "outside-untouched\n").expect("write outside target");
+
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::create_dir_all(root.join("sub/nested")).expect("create sub/nested");
+    std::fs::write(root.join("sub/file"), "base\n").expect("write base");
+    std::fs::write(root.join("sub/nested/deep"), "deep-base\n").expect("write deep base");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    std::fs::write(root.join("sub/file"), "theirs\n").expect("write theirs");
+    std::fs::write(root.join("sub/nested/deep"), "deep-theirs\n").expect("write deep theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add theirs",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
+        "commit theirs",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    std::fs::write(root.join("sub/file"), "ours\n").expect("write ours");
+    std::fs::write(root.join("sub/nested/deep"), "deep-ours\n").expect("write deep ours");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add ours",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
+        "commit ours",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "merge side must conflict");
+
+    // 1. Active conflict path: replace `sub` with a symlink pointing outside the worktree.
+    std::fs::remove_dir_all(root.join("sub")).expect("remove sub dir");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside");
+
+    let active_out = run_libra_command(&["restore", "--worktree", "--merge", "sub/file"], root);
+    assert!(
+        !active_out.status.success(),
+        "restore --merge must fail closed when parent directory is a symlink outside worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).expect("read outside target"),
+        "outside-untouched\n",
+        "active-conflict restore --merge must not modify file outside worktree"
+    );
+    let active_nested = run_libra_command(
+        &["restore", "--worktree", "--merge", "sub/nested/deep"],
+        root,
+    );
+    assert!(
+        !active_nested.status.success(),
+        "nested restore --merge must fail closed through symlinked parent"
+    );
+    assert!(
+        !outside.path().join("nested").exists(),
+        "active-conflict restore --merge must not create directories outside worktree"
+    );
+
+    // 2. Resolve-undo path: restore real `sub`, resolve & stage `sub/file` and
+    //    `sub/nested/deep` so both enter the resolve-undo journal, then swap
+    //    `sub` back to a symlink pointing outside the worktree.
+    std::fs::remove_file(root.join("sub")).expect("remove symlink sub");
+    std::fs::create_dir_all(root.join("sub/nested")).expect("recreate sub/nested");
+    std::fs::write(root.join("sub/file"), "resolved\n").expect("write resolved");
+    std::fs::write(root.join("sub/nested/deep"), "deep-resolved\n").expect("write deep resolved");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add resolved conflict files",
+    );
+    let journal_path = libra::utils::index_tx::journal_path(&root.join(".libra/index"));
+    let journal_before = std::fs::read(&journal_path).expect("read resolve-undo journal");
+    let parsed_before: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&journal_before).expect("parse resolve-undo journal");
+    assert!(
+        parsed_before.records.contains_key("sub/file"),
+        "resolve-undo journal must record sub/file"
+    );
+
+    std::fs::remove_dir_all(root.join("sub")).expect("remove sub before resolve-undo attack");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside for resolve-undo");
+
+    let undo_out = run_libra_command(&["restore", "--worktree", "--merge", "sub/file"], root);
+    assert!(
+        !undo_out.status.success(),
+        "resolve-undo restore --merge must fail closed when parent is a symlink outside worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).expect("read outside target after resolve-undo"),
+        "outside-untouched\n",
+        "resolve-undo restore --merge must not modify file outside worktree"
+    );
+
+    let undo_nested = run_libra_command(
+        &["restore", "--worktree", "--merge", "sub/nested/deep"],
+        root,
+    );
+    assert!(
+        !undo_nested.status.success(),
+        "resolve-undo nested restore --merge must fail closed through symlinked parent"
+    );
+    assert!(
+        !outside.path().join("nested").exists(),
+        "resolve-undo restore --merge must not create directories outside worktree"
+    );
+
+    // Preflight must have rejected before mutating the index or consuming the journal.
+    let ls_u = run_libra_command(&["ls-files", "-u"], root);
+    assert_cli_success(&ls_u, "ls-files -u after failed resolve-undo");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "failed resolve-undo restore --merge must not revive conflict stages: {}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+    let journal_after = std::fs::read(&journal_path).expect("read resolve-undo journal after");
+    assert_eq!(
+        journal_after, journal_before,
+        "failed resolve-undo restore --merge must preserve resolve-undo journal"
+    );
+}

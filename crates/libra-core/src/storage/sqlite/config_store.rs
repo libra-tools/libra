@@ -485,6 +485,59 @@ impl ConfigStore for SqliteConfigStore {
         Ok(result.rows_affected as usize)
     }
 
+    async fn cas_plaintext_values(
+        &self,
+        key: &str,
+        expected: &[String],
+        new_values: &[String],
+    ) -> StorageResult<bool> {
+        self.ensure_writable()?;
+        let role = self.role;
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(role, "begin cas_plaintext_values transaction", err)
+        })?;
+
+        let existing = config_kv::Entity::find()
+            .filter(config_kv::Column::Key.eq(key))
+            .order_by_asc(config_kv::Column::Id)
+            .all(&txn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "query config_kv for cas", err))?;
+        if existing.iter().any(|row| row.encrypted != 0) {
+            return Ok(false);
+        }
+        let current_values: Vec<String> = existing.iter().map(|row| row.value.clone()).collect();
+        if current_values != expected {
+            return Ok(false);
+        }
+        if current_values == new_values {
+            return Ok(true);
+        }
+
+        config_kv::Entity::delete_many()
+            .filter(config_kv::Column::Key.eq(key))
+            .exec(&txn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "delete config_kv for cas", err))?;
+        for val in new_values {
+            let active = config_kv::ActiveModel {
+                key: Set(key.to_owned()),
+                value: Set(val.clone()),
+                encrypted: Set(0),
+                ..Default::default()
+            };
+            active
+                .insert(&txn)
+                .await
+                .map_err(|err| map_sqlite_db_err(role, "insert config_kv for cas", err))?;
+        }
+
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(role, "commit cas_plaintext_values transaction", err)
+        })?;
+        Ok(true)
+    }
+
     async fn remove_section(&self, section: &str) -> StorageResult<usize> {
         self.ensure_writable()?;
         validate_section_name(section)?;
@@ -695,6 +748,169 @@ impl ConfigStore for SqliteConfigStore {
     }
 }
 
+impl SqliteConfigStore {
+    async fn cas_metadata_inner(
+        &self,
+        scope: &str,
+        target: &str,
+        key: &str,
+        expected: Option<(&str, Option<&str>)>,
+        new_value: Option<(&str, &str)>,
+    ) -> StorageResult<MetadataCasOutcome> {
+        validate_metadata_role(self.role)?;
+        self.ensure_writable()?;
+        let role = self.role;
+        let txn = begin_write_transaction(&self.conn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "begin cas_metadata transaction", err))?;
+
+        let outcome = match (expected, new_value) {
+            (None, Some((val, vtype))) => {
+                let now = Utc::now().to_rfc3339();
+                let res = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        txn.get_database_backend(),
+                        "INSERT OR IGNORE INTO metadata_kv \
+                         (scope, target, key, value, value_type, created_at, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            scope.into(),
+                            target.into(),
+                            key.into(),
+                            val.into(),
+                            vtype.into(),
+                            now.clone().into(),
+                            now.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|err| map_sqlite_db_err(role, "cas_metadata insert-if-absent", err))?;
+                let actual = find_metadata_row(&txn, role, scope, target, key).await?;
+                if res.rows_affected() == 1 {
+                    MetadataCasOutcome::Swapped {
+                        previous: None,
+                        current: actual,
+                    }
+                } else {
+                    MetadataCasOutcome::Conflict { actual }
+                }
+            }
+            (Some((exp_val, exp_type)), Some((val, vtype))) => {
+                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
+                let matched = existing.as_ref().is_some_and(|r| {
+                    r.value == exp_val && exp_type.is_none_or(|vt| r.value_type == vt)
+                });
+                if !matched {
+                    MetadataCasOutcome::Conflict { actual: existing }
+                } else {
+                    let now = Utc::now().to_rfc3339();
+                    let stmt = match exp_type {
+                        Some(vt) => Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "UPDATE metadata_kv SET value = ?, value_type = ?, updated_at = ? \
+                             WHERE scope = ? AND target = ? AND key = ? AND value = ? AND value_type = ?",
+                            [
+                                val.into(),
+                                vtype.into(),
+                                now.into(),
+                                scope.into(),
+                                target.into(),
+                                key.into(),
+                                exp_val.into(),
+                                vt.into(),
+                            ],
+                        ),
+                        None => Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "UPDATE metadata_kv SET value = ?, value_type = ?, updated_at = ? \
+                             WHERE scope = ? AND target = ? AND key = ? AND value = ?",
+                            [
+                                val.into(),
+                                vtype.into(),
+                                now.into(),
+                                scope.into(),
+                                target.into(),
+                                key.into(),
+                                exp_val.into(),
+                            ],
+                        ),
+                    };
+                    let res = txn.execute_raw(stmt).await.map_err(|err| {
+                        map_sqlite_db_err(role, "cas_metadata conditional update", err)
+                    })?;
+                    let current = find_metadata_row(&txn, role, scope, target, key).await?;
+                    if res.rows_affected() == 1 {
+                        MetadataCasOutcome::Swapped {
+                            previous: existing,
+                            current,
+                        }
+                    } else {
+                        MetadataCasOutcome::Conflict { actual: current }
+                    }
+                }
+            }
+            (Some((exp_val, exp_type)), None) => {
+                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
+                let matched = existing.as_ref().is_some_and(|r| {
+                    r.value == exp_val && exp_type.is_none_or(|vt| r.value_type == vt)
+                });
+                if !matched {
+                    MetadataCasOutcome::Conflict { actual: existing }
+                } else {
+                    let stmt = match exp_type {
+                        Some(vt) => Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "DELETE FROM metadata_kv \
+                             WHERE scope = ? AND target = ? AND key = ? AND value = ? AND value_type = ?",
+                            [
+                                scope.into(),
+                                target.into(),
+                                key.into(),
+                                exp_val.into(),
+                                vt.into(),
+                            ],
+                        ),
+                        None => Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "DELETE FROM metadata_kv \
+                             WHERE scope = ? AND target = ? AND key = ? AND value = ?",
+                            [scope.into(), target.into(), key.into(), exp_val.into()],
+                        ),
+                    };
+                    let res = txn.execute_raw(stmt).await.map_err(|err| {
+                        map_sqlite_db_err(role, "cas_metadata conditional delete", err)
+                    })?;
+                    if res.rows_affected() == 1 {
+                        MetadataCasOutcome::Swapped {
+                            previous: existing,
+                            current: None,
+                        }
+                    } else {
+                        let actual = find_metadata_row(&txn, role, scope, target, key).await?;
+                        MetadataCasOutcome::Conflict { actual }
+                    }
+                }
+            }
+            (None, None) => {
+                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
+                if existing.is_none() {
+                    MetadataCasOutcome::Swapped {
+                        previous: None,
+                        current: None,
+                    }
+                } else {
+                    MetadataCasOutcome::Conflict { actual: existing }
+                }
+            }
+        };
+
+        txn.commit()
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "commit cas_metadata transaction", err))?;
+        Ok(outcome)
+    }
+}
+
 #[async_trait]
 impl MetadataStore for SqliteConfigStore {
     async fn get_metadata(
@@ -767,124 +983,26 @@ impl MetadataStore for SqliteConfigStore {
         expected: Option<&str>,
         new_value: Option<(&str, &str)>,
     ) -> StorageResult<MetadataCasOutcome> {
-        validate_metadata_role(self.role)?;
-        self.ensure_writable()?;
-        let role = self.role;
-        let txn = begin_write_transaction(&self.conn)
+        self.cas_metadata_inner(scope, target, key, expected.map(|v| (v, None)), new_value)
             .await
-            .map_err(|err| map_sqlite_db_err(role, "begin cas_metadata transaction", err))?;
+    }
 
-        let outcome = match (expected, new_value) {
-            (None, Some((val, vtype))) => {
-                let now = Utc::now().to_rfc3339();
-                let res = txn
-                    .execute_raw(Statement::from_sql_and_values(
-                        txn.get_database_backend(),
-                        "INSERT OR IGNORE INTO metadata_kv \
-                         (scope, target, key, value, value_type, created_at, updated_at) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            scope.into(),
-                            target.into(),
-                            key.into(),
-                            val.into(),
-                            vtype.into(),
-                            now.clone().into(),
-                            now.into(),
-                        ],
-                    ))
-                    .await
-                    .map_err(|err| map_sqlite_db_err(role, "cas_metadata insert-if-absent", err))?;
-                let actual = find_metadata_row(&txn, role, scope, target, key).await?;
-                if res.rows_affected() == 1 {
-                    MetadataCasOutcome::Swapped {
-                        previous: None,
-                        current: actual,
-                    }
-                } else {
-                    MetadataCasOutcome::Conflict { actual }
-                }
-            }
-            (Some(exp), Some((val, vtype))) => {
-                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
-                if existing.as_ref().map(|r| r.value.as_str()) != Some(exp) {
-                    MetadataCasOutcome::Conflict { actual: existing }
-                } else {
-                    let now = Utc::now().to_rfc3339();
-                    let res = txn
-                        .execute_raw(Statement::from_sql_and_values(
-                            txn.get_database_backend(),
-                            "UPDATE metadata_kv SET value = ?, value_type = ?, updated_at = ? \
-                             WHERE scope = ? AND target = ? AND key = ? AND value = ?",
-                            [
-                                val.into(),
-                                vtype.into(),
-                                now.into(),
-                                scope.into(),
-                                target.into(),
-                                key.into(),
-                                exp.into(),
-                            ],
-                        ))
-                        .await
-                        .map_err(|err| {
-                            map_sqlite_db_err(role, "cas_metadata conditional update", err)
-                        })?;
-                    let current = find_metadata_row(&txn, role, scope, target, key).await?;
-                    if res.rows_affected() == 1 {
-                        MetadataCasOutcome::Swapped {
-                            previous: existing,
-                            current,
-                        }
-                    } else {
-                        MetadataCasOutcome::Conflict { actual: current }
-                    }
-                }
-            }
-            (Some(exp), None) => {
-                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
-                if existing.as_ref().map(|r| r.value.as_str()) != Some(exp) {
-                    MetadataCasOutcome::Conflict { actual: existing }
-                } else {
-                    let res = txn
-                        .execute_raw(Statement::from_sql_and_values(
-                            txn.get_database_backend(),
-                            "DELETE FROM metadata_kv \
-                             WHERE scope = ? AND target = ? AND key = ? AND value = ?",
-                            [scope.into(), target.into(), key.into(), exp.into()],
-                        ))
-                        .await
-                        .map_err(|err| {
-                            map_sqlite_db_err(role, "cas_metadata conditional delete", err)
-                        })?;
-                    if res.rows_affected() == 1 {
-                        MetadataCasOutcome::Swapped {
-                            previous: existing,
-                            current: None,
-                        }
-                    } else {
-                        let actual = find_metadata_row(&txn, role, scope, target, key).await?;
-                        MetadataCasOutcome::Conflict { actual }
-                    }
-                }
-            }
-            (None, None) => {
-                let existing = find_metadata_row(&txn, role, scope, target, key).await?;
-                if existing.is_none() {
-                    MetadataCasOutcome::Swapped {
-                        previous: None,
-                        current: None,
-                    }
-                } else {
-                    MetadataCasOutcome::Conflict { actual: existing }
-                }
-            }
-        };
-
-        txn.commit()
-            .await
-            .map_err(|err| map_sqlite_db_err(role, "commit cas_metadata transaction", err))?;
-        Ok(outcome)
+    async fn cas_metadata_typed(
+        &self,
+        scope: &str,
+        target: &str,
+        key: &str,
+        expected: Option<(&str, &str)>,
+        new_value: Option<(&str, &str)>,
+    ) -> StorageResult<MetadataCasOutcome> {
+        self.cas_metadata_inner(
+            scope,
+            target,
+            key,
+            expected.map(|(v, vt)| (v, Some(vt))),
+            new_value,
+        )
+        .await
     }
 
     async fn unset_metadata(&self, scope: &str, target: &str, key: &str) -> StorageResult<bool> {

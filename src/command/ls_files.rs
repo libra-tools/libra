@@ -39,6 +39,7 @@ EXAMPLES:
     libra ls-files -o -X .gitignore-extra  Read extra exclude patterns from a file
     libra ls-files -o --exclude-per-directory=.gitignore  Read per-directory exclude files
     libra ls-files -i -o --exclude-standard  List only the ignored untracked files
+    libra ls-files -d -m --deduplicate  Suppress duplicate paths across filters/stages
     libra ls-files tracked-dir          Limit output to a pathspec
     libra ls-files --error-unmatch src  Fail if a pathspec matches nothing
     libra ls-files -z --others          Emit NUL-delimited records for scripts
@@ -83,7 +84,7 @@ pub struct LsFilesArgs {
     /// Show only ignored files (the inverse of the usual listing). Must be combined
     /// with `--others` (ignored untracked files) and/or `--cached` (tracked files
     /// that match an exclude pattern), and needs an exclude source —
-    /// `--exclude-standard` or an explicit `-x`/`-X` pattern.
+    /// `--exclude-standard`, `--exclude-per-directory`, or an explicit `-x`/`-X` pattern.
     #[clap(long = "ignored", short = 'i')]
     pub ignored: bool,
 
@@ -162,6 +163,12 @@ pub struct LsFilesArgs {
     /// Composes with `-s`/`-t`/`--eol` (the block follows each record).
     #[clap(long = "debug")]
     pub debug: bool,
+
+    /// When only filenames are shown, suppress duplicate path entries that may
+    /// arise from multiple conflict stages or combining filters like `-d -m`.
+    /// Has no effect when `-t`, `-s`/`--stage`, or `-u`/`--unmerged` is active.
+    #[clap(long = "deduplicate")]
+    pub deduplicate: bool,
 
     /// Limit output to files matching the given pathspec(s)
     #[clap(value_name = "pathspec")]
@@ -418,32 +425,63 @@ fn run_ls_files(
                     (false, false)
                 };
 
-                if _args.deleted && !is_deleted {
-                    continue;
-                }
-                if _args.modified && !is_modified {
-                    continue;
-                }
+                let emit_cached = _args.cached || (!_args.deleted && !_args.modified);
+                let multi_filter = usize::from(emit_cached)
+                    + usize::from(_args.deleted)
+                    + usize::from(_args.modified)
+                    > 1;
 
-                // Conflict-stage entries are "unmerged" regardless of worktree state.
-                let status = if *stage > 0 {
-                    "unmerged"
-                } else if is_deleted {
-                    "deleted"
-                } else if is_modified {
-                    "modified"
-                } else {
-                    "cached"
+                let push_entry = |entries: &mut Vec<FileEntry>, status: &str| {
+                    entries.push(FileEntry {
+                        path: entry.name.clone(),
+                        hash: Some(entry.hash.to_string()),
+                        mode: Some(format!("{:06o}", entry.mode)),
+                        stage: Some(*stage as u32),
+                        status: status.to_string(),
+                        skip_worktree,
+                        stat: Some(CachedStat::from_entry(entry)),
+                    });
                 };
-                entries.push(FileEntry {
-                    path: entry.name.clone(),
-                    hash: Some(entry.hash.to_string()),
-                    mode: Some(format!("{:06o}", entry.mode)),
-                    stage: Some(*stage as u32),
-                    status: status.to_string(),
-                    skip_worktree,
-                    stat: Some(CachedStat::from_entry(entry)),
-                });
+
+                if !multi_filter {
+                    if _args.deleted && !is_deleted {
+                        continue;
+                    }
+                    if _args.modified && !is_modified {
+                        continue;
+                    }
+
+                    // Conflict-stage entries are "unmerged" regardless of worktree state.
+                    let status = if *stage > 0 {
+                        "unmerged"
+                    } else if is_deleted {
+                        "deleted"
+                    } else if is_modified {
+                        "modified"
+                    } else {
+                        "cached"
+                    };
+                    push_entry(&mut entries, status);
+                } else {
+                    // Multi-filter union semantics (Git `show_files`): each
+                    // requested filter (`-c`, `-d`, `-m`) emits matching
+                    // records independently, so overlapping states (such as a
+                    // deleted or modified path under `-d -m` or `-c -m`, or
+                    // multiple conflict stages) emit duplicates unless
+                    // `--deduplicate` suppresses them.
+                    if emit_cached {
+                        let status = if *stage > 0 { "unmerged" } else { "cached" };
+                        push_entry(&mut entries, status);
+                    }
+                    if _args.deleted && is_deleted {
+                        push_entry(&mut entries, "deleted");
+                    }
+                    if _args.modified
+                        && (is_modified || is_deleted || (*stage > 0 && !skip_worktree))
+                    {
+                        push_entry(&mut entries, "modified");
+                    }
+                }
             }
         }
     }
@@ -569,6 +607,13 @@ fn run_ls_files(
 
     entries = filter_entries_by_pathspec(entries, &pathspecs, dir_matcher.as_ref());
     entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
+    // LF-05: `--deduplicate` suppresses duplicate path records when only
+    // filenames (or non-stage/non-tag views) are shown. Matching Git's
+    // `builtin/ls-files.c`, `-t`, `-s`/`--stage`, and `-u`/`--unmerged`
+    // disable deduplication so distinct tags and conflict stages remain intact.
+    if _args.deduplicate && !_args.tag && !_args.short && !_args.stage && !_args.unmerged {
+        entries.dedup_by(|a, b| a.path == b.path);
+    }
     // LF-01: keep matched entries so the caller renders them to stdout before
     // returning the exit-1 unmatched-pathspec error, matching `git ls-files`.
     let unmatch_error = if _args.error_unmatch {

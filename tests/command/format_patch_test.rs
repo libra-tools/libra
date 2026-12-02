@@ -1134,8 +1134,34 @@ fn encode_email_headers_q_encodes_nonascii_subject() {
         "raw non-ASCII must not appear: {subj}"
     );
 
-    // Without the flag the Subject keeps the raw UTF-8 text.
-    let plain = run_libra_command(&["format-patch", "--stdout", "HEAD~1..HEAD"], repo.path());
+    // Default (FPG-08): non-ASCII Subject is RFC 2047 Q-encoded without needing a flag.
+    let default_out = run_libra_command(&["format-patch", "--stdout", "HEAD~1..HEAD"], repo.path());
+    assert_cli_success(&default_out, "default encode-email-headers");
+    let ds = String::from_utf8_lossy(&default_out.stdout);
+    let dsubj = ds
+        .lines()
+        .find(|l| l.starts_with("Subject:"))
+        .expect("a Subject line");
+    assert!(
+        dsubj.contains("=?UTF-8?q?"),
+        "default subject must be Q-encoded: {dsubj}"
+    );
+    assert!(
+        !dsubj.contains("café"),
+        "raw non-ASCII must not appear by default: {dsubj}"
+    );
+
+    // With --no-encode-email-headers the Subject keeps the raw UTF-8 text.
+    let plain = run_libra_command(
+        &[
+            "format-patch",
+            "--stdout",
+            "--no-encode-email-headers",
+            "HEAD~1..HEAD",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&plain, "no-encode-email-headers");
     let ps = String::from_utf8_lossy(&plain.stdout);
     let psubj = ps
         .lines()
@@ -1143,7 +1169,7 @@ fn encode_email_headers_q_encodes_nonascii_subject() {
         .expect("a Subject line");
     assert!(
         psubj.contains("café"),
-        "raw subject without the flag: {psubj}"
+        "raw subject with --no-encode-email-headers: {psubj}"
     );
 }
 
@@ -1167,10 +1193,26 @@ fn encode_email_headers_splits_long_words_under_75_chars() {
     );
     assert_cli_success(&out, "encode long subject");
     let s = String::from_utf8_lossy(&out.stdout);
-    let subj = s
-        .lines()
-        .find(|l| l.starts_with("Subject:"))
-        .expect("a Subject line");
+    // Collect the `Subject:` line and all RFC 2822 folded continuation lines.
+    let mut subj_lines = Vec::new();
+    let mut collecting = false;
+    for line in s.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if collecting {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                subj_lines.push(line);
+            } else {
+                break;
+            }
+        } else if line.starts_with("Subject:") {
+            subj_lines.push(line);
+            collecting = true;
+        }
+    }
+    assert!(!subj_lines.is_empty(), "a Subject header");
+    let subj = subj_lines.join("\n");
     let words: Vec<&str> = subj
         .split_whitespace()
         .filter(|w| w.starts_with("=?UTF-8?q?"))
@@ -13992,4 +14034,483 @@ fn multiline_subject_join() {
         assert_eq!(l_list, "first line second line", "AC8 %s format");
         assert_eq!(l_list, g_list, "AC8 cover-letter %s must match Git");
     }
+}
+
+/// Extract a header block (including RFC 2822 folded continuation lines) from a
+/// rendered mbox patch.
+fn extract_folded_header(patch: &str, header_name: &str) -> String {
+    let prefix = format!("{header_name}:");
+    let mut lines = Vec::new();
+    let mut collecting = false;
+    for line in patch.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if collecting {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                lines.push(line);
+            } else {
+                break;
+            }
+        } else if line.starts_with(&prefix) {
+            lines.push(line);
+            collecting = true;
+        }
+    }
+    lines.join("\n")
+}
+
+/// FPG-08 (#887, #911): default RFC 2047 Q-encoding for `Subject:` and `From:`,
+/// `=20` space encoding, Git's `is_rfc2047_special` address vs subject rules,
+/// `format.encodeEmailHeaders`, and CLI overrides.
+#[test]
+fn encode_email_headers_default_on() {
+    use std::process::Command;
+
+    let libra_repo = create_committed_repo_via_cli();
+    let lp = libra_repo.path();
+
+    let git_repo = tempdir().expect("git tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str], extra_env: &[(&str, &str)]| -> std::process::Output {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"], &[]).status.success());
+    assert!(
+        run_git(&["config", "user.name", "Test"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&["config", "user.email", "t@e"], &[])
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), "0\n").expect("git init file");
+    assert!(run_git(&["add", "f.txt"], &[]).status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "init"], &[])
+            .status
+            .success()
+    );
+
+    let commit_pair = |idx: usize, msg: &str, author: Option<(&str, &str)>| {
+        fs::write(lp.join("f.txt"), format!("{idx}\n")).expect("write libra f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "libra add");
+        if let Some((name, email)) = author {
+            let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+                .args(["commit", "-m", msg, "--no-verify"])
+                .current_dir(lp)
+                .env("GIT_AUTHOR_NAME", name)
+                .env("GIT_AUTHOR_EMAIL", email)
+                .output()
+                .expect("spawn libra commit");
+            assert_cli_success(&out, "libra commit with author");
+        } else {
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], lp),
+                "libra commit",
+            );
+        }
+
+        fs::write(gp.join("f.txt"), format!("{idx}\n")).expect("write git f.txt");
+        assert!(run_git(&["add", "f.txt"], &[]).status.success());
+        let env_pairs: Vec<(&str, &str)> = match author {
+            Some((name, email)) => vec![("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email)],
+            None => Vec::new(),
+        };
+        assert!(
+            run_git(&["commit", "-q", "-m", msg], &env_pairs)
+                .status
+                .success()
+        );
+    };
+
+    // AC1, AC3, AC4, AC5: Subject `Foö`.
+    commit_pair(1, "Foö", None);
+    {
+        // AC1: default encodes `Foö`.
+        let out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&out, "AC1 default");
+        let patch = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            extract_folded_header(&patch, "Subject"),
+            "Subject: [PATCH] =?UTF-8?q?Fo=C3=B6?=",
+            "AC1 Subject mismatch"
+        );
+
+        // AC3: `--no-encode-email-headers` preserves raw UTF-8.
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--no-encode-email-headers",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC3 --no-encode-email-headers");
+        let patch = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            extract_folded_header(&patch, "Subject"),
+            "Subject: [PATCH] Foö",
+            "AC3 Subject mismatch"
+        );
+
+        // AC4: `format.encodeEmailHeaders=false` preserves raw UTF-8.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "format.encodeEmailHeaders", "false"], lp),
+            "set format.encodeEmailHeaders=false",
+        );
+        let out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&out, "AC4 config false");
+        let patch = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            extract_folded_header(&patch, "Subject"),
+            "Subject: [PATCH] Foö",
+            "AC4 Subject mismatch"
+        );
+
+        // AC5: `--encode-email-headers` overrides `format.encodeEmailHeaders=false`.
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--encode-email-headers",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC5 CLI override");
+        let patch = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(
+            extract_folded_header(&patch, "Subject"),
+            "Subject: [PATCH] =?UTF-8?q?Fo=C3=B6?=",
+            "AC5 Subject mismatch"
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["config", "unset", "format.encodeEmailHeaders"], lp),
+            "unset format.encodeEmailHeaders",
+        );
+    }
+
+    // AC2: non-ASCII author `Jöhn-Paul Q. Smith <jp@example.com>` matches Git address encoding.
+    commit_pair(
+        2,
+        "ascii subject",
+        Some(("Jöhn-Paul Q. Smith", "jp@example.com")),
+    );
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC2 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"], &[]);
+        assert!(g_out.status.success(), "AC2 git");
+        let l_from = extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "From");
+        let g_from = extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "From");
+        assert_eq!(
+            l_from, "From: =?UTF-8?q?J=C3=B6hn-Paul=20Q=2E=20Smith?= <jp@example.com>",
+            "AC2 From exact match"
+        );
+        assert_eq!(l_from, g_from, "AC2 From must match Git golden");
+    }
+
+    // AC6: multi-line first paragraph `en\ntvå\ntre` encodes as a single word with `=20`.
+    commit_pair(3, "en\ntvå\ntre", None);
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC6 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"], &[]);
+        assert!(g_out.status.success(), "AC6 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert_eq!(
+            l_subj, "Subject: [PATCH] =?UTF-8?q?en=20tv=C3=A5=20tre?=",
+            "AC6 Subject exact match"
+        );
+        assert_eq!(l_subj, g_subj, "AC6 Subject must match Git golden");
+    }
+
+    // AC7: non-ASCII subject with ASCII punctuation `Foö: a-b. (x_y)` follows Git subject-class specials.
+    commit_pair(4, "Foö: a-b. (x_y)", None);
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC7 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"], &[]);
+        assert!(g_out.status.success(), "AC7 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert_eq!(
+            l_subj, "Subject: [PATCH] =?UTF-8?q?Fo=C3=B6:=20a-b.=20(x=5Fy)?=",
+            "AC7 Subject exact match"
+        );
+        assert_eq!(l_subj, g_subj, "AC7 Subject must match Git golden");
+    }
+}
+
+/// FPG-29 (#886): RFC 2822 folding of long `Subject:` headers (>78 display cols)
+/// for ASCII, `--encode-email-headers` non-ASCII, and `--no-encode-email-headers`
+/// non-ASCII subjects, keeping short/multi-line subjects single-line, and
+/// round-tripping losslessly through `libra am`.
+#[test]
+fn subject_header_folding() {
+    use std::process::Command;
+
+    let libra_repo = create_committed_repo_via_cli();
+    let lp = libra_repo.path();
+
+    let git_repo = tempdir().expect("git tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success());
+    assert!(run_git(&["config", "user.name", "Test"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+    fs::write(gp.join("f.txt"), "0\n").expect("git init file");
+    assert!(run_git(&["add", "f.txt"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "init"]).status.success());
+
+    let commit_pair = |idx: usize, msg: &str| {
+        fs::write(lp.join("f.txt"), format!("{idx}\n")).expect("write libra f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], lp),
+            "libra commit",
+        );
+
+        fs::write(gp.join("f.txt"), format!("{idx}\n")).expect("write git f.txt");
+        assert!(run_git(&["add", "f.txt"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", msg]).status.success());
+    };
+
+    // AC1 & AC5: 512-char ASCII subject folds at word boundaries matching Git verbatim
+    // and round-trips through `libra am`.
+    let long_ascii = format!("{}end", "0123456789 ".repeat(46));
+    assert!(long_ascii.len() >= 500, "AC1 fixture must be ~512 chars");
+    commit_pair(1, &long_ascii);
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC1 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"]);
+        assert!(g_out.status.success(), "AC1 git");
+        let l_patch = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_patch = String::from_utf8(g_out.stdout).expect("utf8");
+        let l_subj = extract_folded_header(&l_patch, "Subject");
+        let g_subj = extract_folded_header(&g_patch, "Subject");
+        assert!(
+            l_subj.lines().count() > 1,
+            "AC1 must fold into multiple lines"
+        );
+        assert_eq!(l_subj, g_subj, "AC1 folded Subject must match Git verbatim");
+
+        // AC5: apply folded patch in a fresh receiving Libra repo and verify exact subject.
+        let recv = create_committed_repo_via_cli();
+        let patch_file = recv.path().join("folded.patch");
+        fs::write(&patch_file, &l_patch).expect("write folded.patch");
+        assert_cli_success(
+            &run_libra_command(
+                &["am", patch_file.to_str().expect("utf8 path")],
+                recv.path(),
+            ),
+            "AC5 libra am",
+        );
+        let log_out = run_libra_command(&["log", "-1", "--pretty=format:%s"], recv.path());
+        assert_cli_success(&log_out, "AC5 libra log %s");
+        assert_eq!(
+            String::from_utf8(log_out.stdout).expect("utf8").trim(),
+            long_ascii,
+            "AC5 libra am must restore full folded subject verbatim"
+        );
+    }
+
+    // AC2 & AC7: long non-ASCII subject (`föö bar ` repeated 64 times) under
+    // `--encode-email-headers` and `--no-encode-email-headers`.
+    let long_nonascii = "föö bar ".repeat(64).trim_end().to_string();
+    commit_pair(2, &long_nonascii);
+    {
+        // AC2: `--encode-email-headers` folds between RFC 2047 encoded-words.
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--encode-email-headers",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC2 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--encode-email-headers",
+            "HEAD",
+        ]);
+        assert!(g_out.status.success(), "AC2 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert!(
+            l_subj
+                .lines()
+                .skip(1)
+                .all(|line| line.starts_with(" =?UTF-8?q?")),
+            "AC2 continuation lines must start with ` =?UTF-8?q?`: {l_subj}"
+        );
+        assert_eq!(
+            l_subj, g_subj,
+            "AC2 encoded folded Subject must match Git verbatim"
+        );
+
+        // AC7: `--no-encode-email-headers` folds by Unicode display columns on word boundaries.
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "--stdout",
+                "--no-encode-email-headers",
+                "HEAD",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC7 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--no-encode-email-headers",
+            "HEAD",
+        ]);
+        assert!(g_out.status.success(), "AC7 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert_eq!(
+            l_subj, g_subj,
+            "AC7 raw folded Subject must match Git verbatim"
+        );
+    }
+
+    // AC3: ordinary short subject remains single-line.
+    commit_pair(3, "short subject line");
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC3 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"]);
+        assert!(g_out.status.success(), "AC3 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert_eq!(l_subj.lines().count(), 1, "AC3 must be single line");
+        assert_eq!(l_subj, g_subj, "AC3 short Subject must match Git verbatim");
+    }
+
+    // AC4: multi-line first paragraph joined into a short subject remains single-line.
+    commit_pair(4, "first line\nsecond line\n\nbody paragraph");
+    {
+        let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+        assert_cli_success(&l_out, "AC4 libra");
+        let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"]);
+        assert!(g_out.status.success(), "AC4 git");
+        let l_subj =
+            extract_folded_header(&String::from_utf8(l_out.stdout).expect("utf8"), "Subject");
+        let g_subj =
+            extract_folded_header(&String::from_utf8(g_out.stdout).expect("utf8"), "Subject");
+        assert_eq!(l_subj.lines().count(), 1, "AC4 must be single line");
+        assert_eq!(
+            l_subj, g_subj,
+            "AC4 multi-line Subject must match Git verbatim"
+        );
+    }
+}
+
+/// DIFF-11 (V2 / AC2; #913): `libra format-patch -1 --stdout HEAD` emits
+/// Git-compatible hunk-header function context (`@@ -4,3 +4,6 @@ C`).
+#[test]
+fn format_patch_emits_hunk_function_context() {
+    use std::process::Command;
+
+    let extract_hunk_lines = |output: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(output)
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let libra_repo = tempdir().expect("libra F11 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write libra C2");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+
+    let git_repo = tempdir().expect("git F11 tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success());
+    assert!(run_git(&["config", "user.name", "T"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+    fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write git C1");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C1"]).status.success());
+    fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write git C2");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C2"]).status.success());
+
+    let g_out = run_git(&["format-patch", "-1", "--stdout", "HEAD"]);
+    assert!(g_out.status.success(), "git format-patch failed");
+    let l_out = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], lp);
+    assert_cli_success(&l_out, "DIFF-11 AC2 libra format-patch");
+
+    let l_hunks = extract_hunk_lines(&l_out.stdout);
+    let g_hunks = extract_hunk_lines(&g_out.stdout);
+    assert_eq!(l_hunks, vec!["@@ -4,3 +4,6 @@ C".to_string()]);
+    assert_eq!(
+        l_hunks, g_hunks,
+        "DIFF-11 AC2 format-patch hunk header must match Git"
+    );
 }

@@ -4519,3 +4519,231 @@ fn dtr02_no_commit_id_output_file_exact_bytes() {
         "A12 patch file bytes mismatch"
     );
 }
+
+// =========================================================================
+// DTR-04 (`--full-index` forwarding)
+// =========================================================================
+
+fn dtr04_expected_full_index_patch(repo: &TempDir) -> (String, String, String) {
+    let b1 = rev_parse(repo, "HEAD~1:tracked.txt");
+    let b2 = rev_parse(repo, "HEAD:tracked.txt");
+    assert!(
+        b1.len() >= 40 && b2.len() >= 40,
+        "expected full blob object ids, got {b1:?} / {b2:?}"
+    );
+    let patch = format!(
+        "diff --git a/tracked.txt b/tracked.txt\n\
+index {b1}..{b2} 100644\n\
+--- a/tracked.txt\n\
++++ b/tracked.txt\n\
+@@ -1 +1 @@\n\
+-tracked\n\
++second-content\n"
+    );
+    (b1, b2, patch)
+}
+
+/// DTR-04 A01 & A02: two-tree `diff-tree --full-index -p <c1> <c2>` emits full
+/// pre-image and post-image blob IDs on the `index` line.
+#[test]
+fn dtr04_full_index_patch_two_trees() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let (old_id, new_id, expected_patch) = dtr04_expected_full_index_patch(&repo);
+
+    let out = run_libra_command(&["diff-tree", "--full-index", "-p", &c1, &c2], repo.path());
+    assert_cli_success(&out, "DTR-04 A01/A02 diff-tree --full-index -p c1 c2");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = out_str(&out);
+    assert!(
+        stdout.contains(&format!("index {old_id}..")),
+        "A01 missing full old id {old_id} in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("..{new_id} 100644")),
+        "A02 missing full new id {new_id} in:\n{stdout}"
+    );
+    assert_eq!(stdout, expected_patch, "A01/A02 full patch mismatch");
+}
+
+/// DTR-04 A03, A04 & A05: single-commit `diff-tree --full-index -p <commit>`
+/// keeps the commit id header and emits full old/new blob IDs on `index`.
+#[test]
+fn dtr04_full_index_single_commit() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let (old_id, new_id, expected_patch) = dtr04_expected_full_index_patch(&repo);
+
+    let out = run_libra_command(&["diff-tree", "--full-index", "-p", &c2], repo.path());
+    assert_cli_success(&out, "DTR-04 A03-A05 diff-tree --full-index -p c2");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = out_str(&out);
+    assert!(
+        stdout.starts_with(&format!("{c2}\n")),
+        "A03 missing commit id header {c2} in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("index {old_id}..")),
+        "A04 missing full old id {old_id} in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("..{new_id} 100644")),
+        "A05 missing full new id {new_id} in:\n{stdout}"
+    );
+    let expected = format!("{c2}\n{expected_patch}");
+    assert_eq!(
+        stdout, expected,
+        "A03-A05 single-commit full patch mismatch"
+    );
+}
+
+/// DTR-04 A06–A09: `--full-index --no-commit-id --stat -p <commit>` emits full
+/// old/new IDs, omits the commit id header, and matches diffstat + blank line +
+/// patch byte-for-byte.
+#[test]
+fn dtr04_full_index_no_commit_id_stat_patch() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let (old_id, new_id, expected_patch) = dtr04_expected_full_index_patch(&repo);
+
+    let out = run_libra_command(
+        &[
+            "diff-tree",
+            "--full-index",
+            "--no-commit-id",
+            "--stat",
+            "-p",
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_cli_success(
+        &out,
+        "DTR-04 A06-A09 diff-tree --full-index --no-commit-id --stat -p c2",
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = out_str(&out);
+    assert!(
+        stdout.contains(&format!("index {old_id}..")),
+        "A06 missing full old id {old_id} in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("..{new_id} 100644")),
+        "A07 missing full new id {new_id} in:\n{stdout}"
+    );
+    assert!(
+        !stdout.starts_with(&c2),
+        "A08 must omit commit id header {c2}: {stdout:?}"
+    );
+    let expected = format!("{}\n{expected_patch}", dtr03_expected_stat());
+    assert_eq!(
+        stdout, expected,
+        "A09 stat+patch full-index output mismatch"
+    );
+}
+
+/// DTR-04 A10: default raw output is unchanged when `--full-index` is passed.
+#[test]
+fn dtr04_full_index_raw_output_unchanged() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_raw = dtr02_expected_raw_body(&repo);
+
+    let out_two = run_libra_command(&["diff-tree", "--full-index", &c1, &c2], repo.path());
+    assert_cli_success(&out_two, "DTR-04 A10 raw two-tree");
+    assert!(out_two.stderr.is_empty(), "stderr must be empty");
+    assert_eq!(out_two.stdout, expected_raw, "A10 two-tree raw mismatch");
+
+    let out_single = run_libra_command(&["diff-tree", "--full-index", &c2], repo.path());
+    assert_cli_success(&out_single, "DTR-04 A10 raw single-commit");
+    assert!(out_single.stderr.is_empty(), "stderr must be empty");
+    let mut expected_single = format!("{c2}\n").into_bytes();
+    expected_single.extend_from_slice(&expected_raw);
+    assert_eq!(
+        out_single.stdout, expected_single,
+        "A10 single-commit raw mismatch"
+    );
+}
+
+/// DTR-04 A11: `--json diff-tree --full-index` matches the baseline structured
+/// Pretty JSON `"diff"` envelope.
+#[test]
+fn dtr04_full_index_json_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_val = dtr02_expected_structured_value(&c1, &c2);
+    let expected_pretty = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&expected_val).expect("pretty json")
+    );
+
+    for args in [
+        vec!["--json", "diff-tree", "--full-index", &c2],
+        vec!["--json", "diff-tree", "--full-index", "-p", &c2],
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_cli_success(&out, &format!("DTR-04 A11 {args:?}"));
+        assert!(out.stderr.is_empty(), "stderr must be empty for {args:?}");
+        let raw = out_str(&out);
+        assert!(
+            raw.starts_with("{\n") && raw.ends_with('\n'),
+            "A11 must emit Pretty JSON + newline for {args:?}: {raw:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed, expected_val, "A11 JSON value mismatch for {args:?}");
+        let normalized = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&parsed).expect("normalize pretty json")
+        );
+        assert_eq!(
+            normalized, expected_pretty,
+            "A11 pretty JSON snapshot mismatch for {args:?}"
+        );
+    }
+}
+
+/// DTR-04 A12: `--machine diff-tree --full-index` matches the baseline compact
+/// single-line NDJSON `"diff"` envelope.
+#[test]
+fn dtr04_full_index_machine_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_val = dtr02_expected_structured_value(&c1, &c2);
+    let expected_ndjson = format!(
+        "{}\n",
+        serde_json::to_string(&expected_val).expect("compact ndjson")
+    );
+
+    for args in [
+        vec!["--machine", "diff-tree", "--full-index", &c2],
+        vec!["--machine", "diff-tree", "--full-index", "-p", &c2],
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_cli_success(&out, &format!("DTR-04 A12 {args:?}"));
+        assert!(out.stderr.is_empty(), "stderr must be empty for {args:?}");
+        let raw = out_str(&out);
+        assert!(
+            raw.ends_with('\n') && raw.lines().count() == 1,
+            "A12 must emit single-line compact NDJSON for {args:?}: {raw:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(raw.trim_end()).expect("valid ndjson");
+        assert_eq!(
+            parsed, expected_val,
+            "A12 NDJSON value mismatch for {args:?}"
+        );
+        let normalized = format!(
+            "{}\n",
+            serde_json::to_string(&parsed).expect("normalize compact ndjson")
+        );
+        assert_eq!(
+            normalized, expected_ndjson,
+            "A12 NDJSON snapshot mismatch for {args:?}"
+        );
+    }
+}

@@ -39,6 +39,7 @@ flowchart TD
 ## 实现历史
 
 - 2026-12-01（issues/979 I979-01，ADR-I979-01/02/03）：`FormatType::Custom` 携带 `Terminator::{None, Newline}`（`format:` → `None`，`tformat:`/裸模板 → `Newline`）；`display_commit_info` 直接读取 `format_type` 的 `Terminator`，在 `--no-patch`/header-only 路径下对 `format:` 不追加终止换行（`show -s --pretty=format:%b` 在无正文提交上为 0 字节，有正文 `%b` 与 `%B` 语义保持不变）。回归：`command::show_test::{format_body_without_body_is_zero_bytes, format_subject_has_no_trailing_newline, tformat_subject_has_one_trailing_newline, format_alias_matches_pretty_format, default_output_unchanged_by_terminator_work, oneline_output_unchanged_by_terminator_work, format_raw_body_single_commit_keeps_newline, bare_template_subject_has_one_trailing_newline, format_alias_has_no_trailing_newline, pretty_format_has_no_trailing_newline}`。
+- 2026-12-01（DIFF-11 / #913）：经共享 `log::generate_diff` 为 `show` 的补丁 hunk 头（`@@ ... @@ <func>`）附加默认函数上下文（不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。回归：`log_test::log_p_and_show_emit_hunk_function_context`（AC3）。
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。
 - 2026-06-06 `1593a844`（`feat(show): add --name-status diff display mode`）：新增 `--name-status`（字段 `name_status`），按 `A`/`M`/`D` 状态字母 + tab + 文件名输出。该提交曾在一次 reconcile 中从工作树丢失，已于 2026-06-18 依据原提交 diff 恢复（含两条端到端测试与文档）。
 - 2026-05-15 `aaf16f28`（`feat(show): route human output through pager`）：功能演进：route human output through pager；该节点扩展了当前命令可用的参数或行为。

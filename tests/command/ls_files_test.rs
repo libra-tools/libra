@@ -3004,3 +3004,729 @@ fn lf04_exclude_contract() {
         assert_eq!(unclosed, vec![".ignore", "nested/file.txt"]);
     }
 }
+
+/// LF-04B (issues/542.md): fail-closed IO error handling for
+/// `--exclude-per-directory`:
+/// - AC1: unreadable (`EACCES`) rule file fails closed with `LBR-IO-001`.
+/// - AC2: non-whitelisted IO errors (FIFO special file, oversized >16 MiB rule
+///   file) fail closed without hanging or silently skipping.
+#[test]
+fn lf04b_error_fail_closed() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodRestore {
+            path: std::path::PathBuf,
+            mode: u32,
+        }
+        impl Drop for ChmodRestore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+
+        // AC1: Unreadable (chmod 000) rule file at root and in subdir must fail closed.
+        for rel_rule in [".ign", "sub/.ign"] {
+            let repo = tempdir().expect("create repo tempdir");
+            let root = repo.path();
+            init_repo_via_cli(root);
+            fs::create_dir_all(root.join("sub")).expect("create sub");
+            fs::write(root.join("sub/file.txt"), "data\n").expect("write file");
+            let rule_path = root.join(rel_rule);
+            fs::write(&rule_path, "*.log\n").expect("write rule file");
+            fs::set_permissions(&rule_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 rule file");
+            let _guard = ChmodRestore {
+                path: rule_path.clone(),
+                mode: 0o600,
+            };
+
+            // Verify this environment actually enforces EACCES (non-root).
+            let probe = fs::File::open(&rule_path);
+            assert!(
+                probe.is_err(),
+                "test requires non-privileged EACCES enforcement on {rel_rule}"
+            );
+
+            let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+            assert!(
+                !out.status.success(),
+                "unreadable {rel_rule} must fail closed, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-IO-001"),
+                "unreadable {rel_rule} must report LBR-IO-001, got stderr:\n{stderr}"
+            );
+        }
+
+        // AC2a: Non-regular FIFO at rule path must fail closed immediately without blocking.
+        {
+            use std::ffi::CString;
+
+            let repo = tempdir().expect("create fifo repo tempdir");
+            let root = repo.path();
+            init_repo_via_cli(root);
+            fs::write(root.join("file.txt"), "ok\n").expect("write file");
+            let fifo_path = root.join(".ign");
+            let c_fifo =
+                CString::new(fifo_path.to_string_lossy().as_bytes()).expect("fifo path cstring");
+            // SAFETY: c_fifo is a valid NUL-terminated path for mkfifo.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+            let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+            assert!(
+                !out.status.success(),
+                "FIFO rule file must fail closed without blocking, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-IO-001"),
+                "FIFO rule file must report LBR-IO-001, got stderr:\n{stderr}"
+            );
+        }
+    }
+
+    // AC2b: Oversized (>16 MiB) rule file must fail closed (using a sparse file).
+    {
+        let repo = tempdir().expect("create oversized repo tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::write(root.join("file.txt"), "ok\n").expect("write file");
+        let huge = fs::File::create(root.join(".ign")).expect("create .ign");
+        huge.set_len(16 * 1024 * 1024 + 1)
+            .expect("extend sparse .ign");
+        drop(huge);
+
+        let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+        assert!(
+            !out.status.success(),
+            "oversized rule file must fail closed, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-IO-001"),
+            "oversized rule file must report LBR-IO-001, got stderr:\n{stderr}"
+        );
+    }
+}
+
+/// LF-04B (issues/542.md): filename grammar & worktree containment boundary for
+/// `--exclude-per-directory`:
+/// - AC3: non-single `Component::Normal` rule filenames rejected with `LBR-CLI-002`.
+/// - AC4: symlink rule files (escaping outside worktree or any symlink under
+///   strict no-follow containment) rejected fail-closed with `LBR-IO-001`.
+#[test]
+fn lf04b_containment_rejection() {
+    // AC3: Reject any `--exclude-per-directory` value that is not a single `Component::Normal`.
+    {
+        let repo = tempdir().expect("create grammar repo tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::write(root.join("file.txt"), "ok\n").expect("write file");
+
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "/etc/passwd",
+            "sub/.ign",
+            "../.ign",
+            "./.ign",
+            ".ign/",
+            "sub\\.ign",
+        ] {
+            let arg = format!("--exclude-per-directory={bad_name}");
+            let out = run_libra_command(&["ls-files", "-o", &arg], root);
+            assert!(
+                !out.status.success(),
+                "invalid rule filename {bad_name:?} must fail, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-CLI-002"),
+                "invalid rule filename {bad_name:?} must report LBR-CLI-002, got stderr:\n{stderr}"
+            );
+        }
+    }
+
+    // AC4: Symlink rule files pointing outside the worktree (root and subdir),
+    // as well as in-worktree symlinks under no-follow containment, must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().expect("create outside tempdir");
+        let outside_rule = outside.path().join("outside.ign");
+        fs::write(&outside_rule, "*.log\n").expect("write outside rule");
+
+        // Root escaping symlink.
+        {
+            let repo = tempdir().expect("create root symlink repo");
+            let root = repo.path();
+            init_repo_via_cli(root);
+            fs::write(root.join("app.log"), "log\n").expect("write app.log");
+            symlink(&outside_rule, root.join(".ign")).expect("symlink outside rule at root");
+
+            let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+            assert!(
+                !out.status.success(),
+                "root symlink escaping worktree must fail closed, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-IO-001"),
+                "escaping root symlink must report LBR-IO-001, got stderr:\n{stderr}"
+            );
+        }
+
+        // Subdirectory escaping symlink.
+        {
+            let repo = tempdir().expect("create subdir symlink repo");
+            let root = repo.path();
+            init_repo_via_cli(root);
+            fs::create_dir_all(root.join("sub")).expect("create sub");
+            fs::write(root.join("sub/app.log"), "log\n").expect("write sub/app.log");
+            symlink(&outside_rule, root.join("sub/.ign")).expect("symlink outside rule in sub");
+
+            let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+            assert!(
+                !out.status.success(),
+                "subdir symlink escaping worktree must fail closed, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-IO-001"),
+                "escaping subdir symlink must report LBR-IO-001, got stderr:\n{stderr}"
+            );
+        }
+
+        // In-worktree symlink also rejected fail-closed by no-follow containment.
+        {
+            let repo = tempdir().expect("create internal symlink repo");
+            let root = repo.path();
+            init_repo_via_cli(root);
+            fs::write(root.join("rules.txt"), "*.log\n").expect("write rules.txt");
+            fs::write(root.join("app.log"), "log\n").expect("write app.log");
+            symlink(root.join("rules.txt"), root.join(".ign")).expect("symlink internal rule file");
+
+            let out = run_libra_command(&["ls-files", "-o", "--exclude-per-directory=.ign"], root);
+            assert!(
+                !out.status.success(),
+                "symlink rule file must fail closed under O_NOFOLLOW containment"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-IO-001"),
+                "symlink rule file must report LBR-IO-001, got stderr:\n{stderr}"
+            );
+        }
+    }
+}
+
+/// Helper building the LF-04A fixture in a dedicated `repo/` subdir with a
+/// sibling `home/` dir so `--directory` listings never see `.libra-test-home/`.
+fn setup_lf04a_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let scratch = tempdir().expect("create lf04a scratch");
+    let home = scratch.path().join("home");
+    let root = scratch.path().join("repo");
+    fs::create_dir_all(&home).expect("create lf04a home");
+    fs::create_dir_all(&root).expect("create lf04a repo");
+
+    let run_in = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", scratch.path().join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", scratch.path().join("system.db"))
+            .output()
+            .expect("run libra")
+    };
+
+    assert_cli_success(&run_in(&["init"]), "init lf04a repo");
+
+    for dir in [
+        "a/b",
+        "all_ign/sub",
+        "mixed",
+        "pure_dir/sub",
+        "blocked/sub",
+        "empty_dir",
+        "tracked_dir/untracked_sub",
+        "star_dir/sub",
+    ] {
+        fs::create_dir_all(root.join(dir)).expect("create lf04a dir");
+    }
+
+    fs::write(root.join(".ign"), "*.log\nblocked/\n").expect("write root .ign");
+    fs::write(root.join("a/.ign"), "*.tmp\n!keep.log\n").expect("write a/.ign");
+    fs::write(root.join("star_dir/.ign"), "*\n").expect("write star_dir/.ign");
+
+    fs::write(root.join("a/b/x.log"), "a\n").expect("write a/b/x.log");
+    fs::write(root.join("a/b/keep.log"), "a\n").expect("write a/b/keep.log");
+    fs::write(root.join("a/b/x.tmp"), "a\n").expect("write a/b/x.tmp");
+    fs::write(root.join("a/b/x.txt"), "a\n").expect("write a/b/x.txt");
+    fs::write(root.join("all_ign/sub/only.log"), "a\n").expect("write all_ign/sub/only.log");
+    fs::write(root.join("mixed/vis.txt"), "a\n").expect("write mixed/vis.txt");
+    fs::write(root.join("mixed/hide.log"), "a\n").expect("write mixed/hide.log");
+    fs::write(root.join("pure_dir/sub/vis.txt"), "a\n").expect("write pure_dir/sub/vis.txt");
+    fs::write(root.join("blocked/sub/inside.txt"), "a\n").expect("write blocked/sub/inside.txt");
+    fs::write(root.join("tracked_dir/tracked.txt"), "a\n").expect("write tracked.txt");
+    fs::write(root.join("tracked_dir/untracked_sub/u.log"), "a\n").expect("write u.log");
+    fs::write(root.join("tracked_dir/untracked_sub/u.txt"), "a\n").expect("write u.txt");
+    fs::write(root.join("star_dir/sub/f.txt"), "a\n").expect("write star_dir/sub/f.txt");
+    fs::write(root.join("t.log"), "tracked log\n").expect("write t.log");
+
+    assert_cli_success(
+        &run_in(&["add", "tracked_dir/tracked.txt", "t.log"]),
+        "stage tracked files for lf04a",
+    );
+
+    (scratch, home, root)
+}
+
+fn run_lf04a_libra(scratch: &Path, home: &Path, root: &Path, args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(args)
+        .current_dir(root)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", scratch.join("global.db"))
+        .env("LIBRA_CONFIG_SYSTEM_DB", scratch.join("system.db"))
+        .output()
+        .expect("run libra")
+}
+
+/// LF-04A AC1 (issues/542.md): `-i -o --exclude-per-directory=<file>` ignored
+/// path set matches Git 2.56.0 golden across stacked dirs, negation,
+/// parent-directory dominance, wildcard `*`, `-i -c`, `-z`, and JSON/machine.
+#[test]
+fn lf04a_ignored_contract() {
+    let (scratch, home, root) = setup_lf04a_fixture();
+    let run_in = |args: &[&str]| run_lf04a_libra(scratch.path(), &home, &root, args);
+
+    let out = run_in(&["ls-files", "-i", "-o", "--exclude-per-directory=.ign"]);
+    assert_cli_success(&out, "ls-files -i -o --exclude-per-directory=.ign");
+    let expected = vec![
+        "a/b/x.log".to_string(),
+        "a/b/x.tmp".to_string(),
+        "all_ign/sub/only.log".to_string(),
+        "blocked/sub/inside.txt".to_string(),
+        "mixed/hide.log".to_string(),
+        "star_dir/.ign".to_string(),
+        "star_dir/sub/f.txt".to_string(),
+        "tracked_dir/untracked_sub/u.log".to_string(),
+    ];
+    assert_eq!(
+        stdout_lines(&out),
+        expected,
+        "-i -o --exclude-per-directory=.ign must match Git 2.56.0 golden"
+    );
+
+    // `-i -c --exclude-per-directory=.ign` lists tracked files matching `.ign`.
+    let cached_ign = run_in(&["ls-files", "-i", "-c", "--exclude-per-directory=.ign"]);
+    assert_cli_success(&cached_ign, "ls-files -i -c --exclude-per-directory=.ign");
+    assert_eq!(stdout_lines(&cached_ign), vec!["t.log".to_string()]);
+
+    // `-z` NUL-delimited parity.
+    let nul_out = run_in(&["ls-files", "-i", "-o", "-z", "--exclude-per-directory=.ign"]);
+    assert_cli_success(&nul_out, "ls-files -i -o -z --exclude-per-directory=.ign");
+    assert_eq!(stdout_nul_fields(&nul_out), expected);
+
+    // `--json` and `--machine` parity (`status="other"`).
+    for flag in ["--json", "--machine"] {
+        let out = run_in(&[flag, "ls-files", "-i", "-o", "--exclude-per-directory=.ign"]);
+        assert_cli_success(&out, &format!("{flag} -i -o --exclude-per-directory=.ign"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse json output");
+        let rows = json["data"].as_array().expect("data array");
+        let paths: Vec<String> = rows
+            .iter()
+            .map(|r| r["path"].as_str().expect("path").to_string())
+            .collect();
+        assert_eq!(paths, expected, "{flag} ignored paths must match text");
+        assert!(
+            rows.iter().all(|r| r["status"] == "other"),
+            "{flag} ignored others rows must carry status=\"other\""
+        );
+    }
+}
+
+/// LF-04A AC2 (issues/542.md): `--exclude-per-directory=<file>` combined with
+/// `--directory` (and `--no-empty-directory` / `-i -o` / pathspecs) preserves
+/// LF-03 directory folding boundaries and matches Git 2.56.0 goldens.
+#[test]
+fn lf04a_directory_composition() {
+    let (scratch, home, root) = setup_lf04a_fixture();
+    let run_in = |args: &[&str]| run_lf04a_libra(scratch.path(), &home, &root, args);
+
+    // 1. `-o --directory --exclude-per-directory=.ign` matches Git 2.56.0 golden.
+    let dir_out = run_in(&[
+        "ls-files",
+        "-o",
+        "--directory",
+        "--exclude-per-directory=.ign",
+    ]);
+    assert_cli_success(&dir_out, "-o --directory --exclude-per-directory=.ign");
+    assert_eq!(
+        stdout_lines(&dir_out),
+        vec![
+            ".ign",
+            "a/",
+            "all_ign/",
+            "empty_dir/",
+            "mixed/",
+            "pure_dir/",
+            "star_dir/",
+            "tracked_dir/untracked_sub/",
+        ],
+        "-o --directory --exclude-per-directory=.ign must collapse untracked dirs and drop excluded blocked/"
+    );
+
+    // 2. `-o --directory --no-empty-directory --exclude-per-directory=.ign` omits
+    // empty dirs and dirs containing only per-directory-ignored files (`all_ign/`, `star_dir/`).
+    let no_empty = run_in(&[
+        "ls-files",
+        "-o",
+        "--directory",
+        "--no-empty-directory",
+        "--exclude-per-directory=.ign",
+    ]);
+    assert_cli_success(
+        &no_empty,
+        "-o --directory --no-empty-directory --exclude-per-directory=.ign",
+    );
+    assert_eq!(
+        stdout_lines(&no_empty),
+        vec![
+            ".ign",
+            "a/",
+            "mixed/",
+            "pure_dir/",
+            "tracked_dir/untracked_sub/",
+        ]
+    );
+
+    // 3. `-i -o --directory --exclude-per-directory=.ign` preserves LF-03 collapse
+    // boundary: collapses `all_ign/`, `blocked/`, and `star_dir/` without descending,
+    // while descending into mixed/partially-tracked dirs (`a/`, `mixed/`, `tracked_dir/`).
+    let ign_dir = run_in(&[
+        "ls-files",
+        "-i",
+        "-o",
+        "--directory",
+        "--exclude-per-directory=.ign",
+    ]);
+    assert_cli_success(&ign_dir, "-i -o --directory --exclude-per-directory=.ign");
+    let ign_dir_lines = stdout_lines(&ign_dir);
+    assert_eq!(
+        ign_dir_lines,
+        vec![
+            "a/b/x.log",
+            "a/b/x.tmp",
+            "all_ign/",
+            "blocked/",
+            "mixed/hide.log",
+            "star_dir/",
+            "tracked_dir/untracked_sub/u.log",
+        ],
+        "-i -o --directory --exclude-per-directory must preserve LF-03 collapse boundaries"
+    );
+
+    // 4. Pathspec composition matches Git 2.56.0:
+    //    - `a/*` matches collapsed directory `a/` with trailing slash;
+    //    - `a/*.txt` does not collapse `a/` and still honors `a/.ign`.
+    let ps_collapse = run_in(&[
+        "ls-files",
+        "-o",
+        "--directory",
+        "--exclude-per-directory=.ign",
+        "a/*",
+    ]);
+    assert_cli_success(
+        &ps_collapse,
+        "-o --directory --exclude-per-directory=.ign a/*",
+    );
+    assert_eq!(stdout_lines(&ps_collapse), vec!["a/"]);
+
+    let ps_files = run_in(&[
+        "ls-files",
+        "-o",
+        "--directory",
+        "--exclude-per-directory=.ign",
+        "a/*.txt",
+    ]);
+    assert_cli_success(
+        &ps_files,
+        "-o --directory --exclude-per-directory=.ign a/*.txt",
+    );
+    assert_eq!(stdout_lines(&ps_files), vec!["a/b/x.txt"]);
+
+    // 5. `--json` / `--machine` preserve `status="other"` on folded directory records.
+    for flag in ["--json", "--machine"] {
+        let out = run_in(&[
+            flag,
+            "ls-files",
+            "-i",
+            "-o",
+            "--directory",
+            "--exclude-per-directory=.ign",
+        ]);
+        assert_cli_success(&out, &format!("{flag} -i -o --directory"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse json output");
+        let rows = json["data"].as_array().expect("data array");
+        let paths: Vec<String> = rows
+            .iter()
+            .map(|r| r["path"].as_str().expect("path").to_string())
+            .collect();
+        assert_eq!(paths, ign_dir_lines);
+        assert!(rows.iter().all(|r| r["status"] == "other"));
+    }
+}
+
+/// Helper creating a repository with clean, modified, deleted, and 3-stage
+/// merge-conflicted files for LF-05 `--deduplicate` tests.
+fn setup_lf05_dedup_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create lf05 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("clean.txt"), "base\n").expect("write clean");
+    fs::write(root.join("conf.txt"), "base\n").expect("write conf");
+    fs::write(root.join("del.txt"), "base\n").expect("write del");
+    fs::write(root.join("mod.txt"), "base\n").expect("write mod");
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "clean.txt", "conf.txt", "del.txt", "mod.txt"],
+            root,
+        ),
+        "add base files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    fs::write(root.join("conf.txt"), "side\n").expect("write side conf");
+    assert_cli_success(&run_libra_command(&["add", "conf.txt"], root), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join("conf.txt"), "main\n").expect("write main conf");
+    assert_cli_success(&run_libra_command(&["add", "conf.txt"], root), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], root),
+        "commit main",
+    );
+
+    // Create a real merge conflict on `conf.txt` (stages 1, 2, 3).
+    let merge = run_libra_command(&["merge", "side"], root);
+    assert!(
+        !merge.status.success(),
+        "merge side must conflict on conf.txt"
+    );
+
+    // Create a deleted file and a modified file.
+    fs::remove_file(root.join("del.txt")).expect("remove del.txt");
+    fs::write(root.join("mod.txt"), "changed\n").expect("modify mod.txt");
+
+    repo
+}
+
+/// LF-05 AC1–AC4 (issues/542.md): `--deduplicate` contract covering:
+/// - AC1: `-d -m --deduplicate` suppresses duplicates and matches Git 2.56.0 golden;
+/// - AC2: omitting `--deduplicate` preserves multi-filter / multi-stage duplicates;
+/// - AC3: distinct paths are all retained under `--deduplicate`;
+/// - AC4: conflict stages collapse in plain/`-d -m`/`-c -m`/`-v`/`--eol`, while
+///   `-s`/`--stage`, `-u`/`--unmerged`, and `-t` keep all stages/tags (Git golden).
+#[test]
+fn lf05_dedup_contract() {
+    let repo = setup_lf05_dedup_repo();
+    let root = repo.path();
+
+    // AC2: without `--deduplicate`, `-d -m` emits conflict stages (3x) and del (2x) + mod (1x).
+    let dm_raw = run_libra_command(&["ls-files", "-d", "-m"], root);
+    assert_cli_success(&dm_raw, "ls-files -d -m");
+    assert_eq!(
+        stdout_lines(&dm_raw),
+        vec![
+            "conf.txt", "conf.txt", "conf.txt", "del.txt", "del.txt", "mod.txt",
+        ],
+        "-d -m without --deduplicate must preserve Git multi-filter/stage duplicates"
+    );
+
+    // AC1 & AC3: `-d -m --deduplicate` deduplicates duplicates while keeping all distinct paths.
+    let dm_dedup = run_libra_command(&["ls-files", "-d", "-m", "--deduplicate"], root);
+    assert_cli_success(&dm_dedup, "ls-files -d -m --deduplicate");
+    assert_eq!(
+        stdout_lines(&dm_dedup),
+        vec!["conf.txt", "del.txt", "mod.txt"],
+        "-d -m --deduplicate must match Git 2.56.0 golden"
+    );
+
+    // `-c -m` without vs with `--deduplicate`.
+    let cm_raw = run_libra_command(&["ls-files", "-c", "-m"], root);
+    assert_cli_success(&cm_raw, "ls-files -c -m");
+    assert!(
+        stdout_lines(&cm_raw).len() > 4,
+        "-c -m without --deduplicate must retain duplicate records"
+    );
+    let cm_dedup = run_libra_command(&["ls-files", "-c", "-m", "--deduplicate"], root);
+    assert_cli_success(&cm_dedup, "ls-files -c -m --deduplicate");
+    assert_eq!(
+        stdout_lines(&cm_dedup),
+        vec!["clean.txt", "conf.txt", "del.txt", "mod.txt"]
+    );
+
+    // AC4a: plain `ls-files` lists 3 conflict rows for `conf.txt`, while `--deduplicate` collapses to 1.
+    let plain_raw = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&plain_raw, "ls-files plain");
+    assert_eq!(
+        stdout_lines(&plain_raw),
+        vec![
+            "clean.txt",
+            "conf.txt",
+            "conf.txt",
+            "conf.txt",
+            "del.txt",
+            "mod.txt",
+        ]
+    );
+    let plain_dedup = run_libra_command(&["ls-files", "--deduplicate"], root);
+    assert_cli_success(&plain_dedup, "ls-files --deduplicate");
+    assert_eq!(
+        stdout_lines(&plain_dedup),
+        vec!["clean.txt", "conf.txt", "del.txt", "mod.txt"]
+    );
+
+    // AC4b: `-s`, `--stage`, `-u`, and `-t` suppress `--deduplicate` (matching Git 2.56.0).
+    for stage_flag in ["-s", "--stage"] {
+        let out = run_libra_command(&["ls-files", stage_flag, "--deduplicate"], root);
+        assert_cli_success(&out, &format!("ls-files {stage_flag} --deduplicate"));
+        let conf_rows: Vec<String> = stdout_lines(&out)
+            .into_iter()
+            .filter(|l| l.ends_with("\tconf.txt"))
+            .collect();
+        assert_eq!(
+            conf_rows.len(),
+            3,
+            "{stage_flag} --deduplicate must retain all 3 conflict stages: {conf_rows:?}"
+        );
+    }
+
+    let unmerged_dedup = run_libra_command(&["ls-files", "-u", "--deduplicate"], root);
+    assert_cli_success(&unmerged_dedup, "ls-files -u --deduplicate");
+    assert_eq!(
+        stdout_lines(&unmerged_dedup).len(),
+        3,
+        "-u --deduplicate must retain all 3 conflict stages"
+    );
+
+    let tagged_dedup = run_libra_command(&["ls-files", "-t", "-d", "-m", "--deduplicate"], root);
+    assert_cli_success(&tagged_dedup, "ls-files -t -d -m --deduplicate");
+    assert_eq!(
+        stdout_lines(&tagged_dedup).len(),
+        6,
+        "-t --deduplicate must have no effect (retain all 6 tagged rows)"
+    );
+
+    // `-z` and pathspec composition with `--deduplicate`.
+    let nul_dedup = run_libra_command(&["ls-files", "-d", "-m", "-z", "--deduplicate"], root);
+    assert_cli_success(&nul_dedup, "ls-files -d -m -z --deduplicate");
+    assert_eq!(
+        stdout_nul_fields(&nul_dedup),
+        vec!["conf.txt", "del.txt", "mod.txt"]
+    );
+
+    let ps_dedup = run_libra_command(&["ls-files", "-c", "-m", "--deduplicate", "mod.txt"], root);
+    assert_cli_success(&ps_dedup, "ls-files -c -m --deduplicate mod.txt");
+    assert_eq!(stdout_lines(&ps_dedup), vec!["mod.txt"]);
+}
+
+/// LF-05 AC5 & AC6 (issues/542.md): `--json` and `--machine` `data` envelopes
+/// contain the exact same deduplicated path set as text output.
+#[test]
+fn lf05_machine_consistency() {
+    let repo = setup_lf05_dedup_repo();
+    let root = repo.path();
+
+    let scenarios: &[(&[&str], Vec<&str>)] = &[
+        (
+            &["ls-files", "-d", "-m", "--deduplicate"],
+            vec!["conf.txt", "del.txt", "mod.txt"],
+        ),
+        (
+            &["ls-files", "-c", "-m", "--deduplicate"],
+            vec!["clean.txt", "conf.txt", "del.txt", "mod.txt"],
+        ),
+        (
+            &["ls-files", "--deduplicate"],
+            vec!["clean.txt", "conf.txt", "del.txt", "mod.txt"],
+        ),
+    ];
+
+    for (cmd_args, expected) in scenarios {
+        let text_out = run_libra_command(cmd_args, root);
+        assert_cli_success(&text_out, &format!("text {cmd_args:?}"));
+        let text_paths = stdout_lines(&text_out);
+        assert_eq!(text_paths, *expected);
+
+        for mode_flag in ["--json", "--machine"] {
+            let mut full_args = vec![mode_flag];
+            full_args.extend_from_slice(cmd_args);
+            let out = run_libra_command(&full_args, root);
+            assert_cli_success(&out, &format!("{mode_flag} {cmd_args:?}"));
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("parse structured ls-files output");
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["command"], "ls-files");
+            let data = parsed["data"].as_array().expect("data array");
+            let json_paths: Vec<String> = data
+                .iter()
+                .map(|row| row["path"].as_str().expect("row path").to_string())
+                .collect();
+            assert_eq!(
+                json_paths, text_paths,
+                "{mode_flag} data paths must match deduplicated text output for {cmd_args:?}"
+            );
+        }
+    }
+
+    // Verify `--machine` produces a single compact JSON line.
+    let machine_out = run_libra_command(
+        &["--machine", "ls-files", "-d", "-m", "--deduplicate"],
+        root,
+    );
+    assert_cli_success(&machine_out, "--machine -d -m --deduplicate");
+    let machine_text = String::from_utf8_lossy(&machine_out.stdout);
+    assert_eq!(
+        machine_text.lines().count(),
+        1,
+        "--machine output must be a single compact JSON line"
+    );
+}

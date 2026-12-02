@@ -3058,6 +3058,80 @@ async fn restore_branch_config(
     }
 }
 
+struct AppliedBranchMetadataOp {
+    key: String,
+    before: Option<(String, String)>,
+    written: Option<(String, String)>,
+}
+
+struct AppliedBranchConfigOp {
+    key: String,
+    before: Vec<String>,
+    written: Vec<String>,
+}
+
+async fn rollback_copied_branch_metadata(
+    meta: &dyn crate::storage::MetadataStore,
+    dst_name: &str,
+    applied: &[AppliedBranchMetadataOp],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    let scope = crate::internal::metadata::MetadataScope::Branch.as_str();
+    for op in applied.iter().rev() {
+        let expected = op.written.as_ref().map(|(v, t)| (v.as_str(), t.as_str()));
+        let restore_to = op.before.as_ref().map(|(v, t)| (v.as_str(), t.as_str()));
+        match meta
+            .cas_metadata_typed(scope, dst_name, &op.key, expected, restore_to)
+            .await
+        {
+            Ok(crate::storage::MetadataCasOutcome::Swapped { .. }) => {}
+            Ok(crate::storage::MetadataCasOutcome::Conflict { .. }) => {
+                errs.push(format!(
+                    "restore metadata '{dst_name}.{}': concurrent modification",
+                    op.key
+                ));
+            }
+            Err(err) => {
+                errs.push(format!("restore metadata '{dst_name}.{}': {err}", op.key));
+            }
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+async fn rollback_copied_branch_config(
+    config_store: &dyn crate::storage::ConfigStore,
+    applied: &[AppliedBranchConfigOp],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for op in applied.iter().rev() {
+        match config_store
+            .cas_plaintext_values(&op.key, &op.written, &op.before)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                errs.push(format!(
+                    "restore config '{}': concurrent modification",
+                    op.key
+                ));
+            }
+            Err(err) => {
+                errs.push(format!("restore config '{}': {err}", op.key));
+            }
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
 fn attach_rollback_errors(
     primary: BranchError,
     branch: &str,
@@ -3122,6 +3196,95 @@ fn branch_rename_race_create_dest_before_txn(fallback_oid: &str) -> Option<Strin
 
 #[cfg(not(debug_assertions))]
 fn branch_rename_race_create_dest_before_txn(_fallback_oid: &str) -> Option<String> {
+    None
+}
+
+/// Test race hook: when `LIBRA_TEST=1` and
+/// `LIBRA_TEST_BRANCH_COPY_RACE=update-dest-before-cas`, concurrently update
+/// the destination ref right before the Redb copy CAS so CAS-conflict
+/// compensation (preserving destination reflog, config, and metadata) can be
+/// verified end-to-end.
+#[cfg(debug_assertions)]
+fn branch_copy_race_update_dest_before_cas(fallback_oid: &str) -> Option<String> {
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_BRANCH_COPY_RACE")
+            .is_ok_and(|value| value == "update-dest-before-cas")
+    {
+        let oid = std::env::var("LIBRA_TEST_BRANCH_COPY_RACE_OID")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| fallback_oid.to_string());
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_copy_race_update_dest_before_cas(_fallback_oid: &str) -> Option<String> {
+    None
+}
+
+/// Test failpoint: when `LIBRA_TEST=1` and
+/// `LIBRA_TEST_BRANCH_COPY_FAIL=stale-reflog-cleanup`, inject a failure when
+/// pruning pre-existing destination reflog rows after `-C` ref CAS succeeds,
+/// exercising full post-CAS compensation.
+#[cfg(debug_assertions)]
+fn branch_copy_fail_stale_reflog_cleanup() -> bool {
+    std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_BRANCH_COPY_FAIL")
+            .is_ok_and(|value| value == "stale-reflog-cleanup")
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_copy_fail_stale_reflog_cleanup() -> bool {
+    false
+}
+
+/// Test race hook: when `LIBRA_TEST=1` and
+/// `LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE` is set, return its mode so tests can
+/// inject concurrent source/destination config, metadata, and ref/reflog edits
+/// after copy CAS succeeds and before stale-reflog cleanup fails.
+#[cfg(debug_assertions)]
+fn branch_copy_post_cas_race_mode() -> Option<String> {
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1") {
+        std::env::var("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE")
+            .ok()
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_copy_post_cas_race_mode() -> Option<String> {
+    None
+}
+
+#[cfg(debug_assertions)]
+fn branch_copy_pre_cas_concurrent_edits_enabled() -> bool {
+    std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_BRANCH_COPY_RACE_EDITS").is_ok_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_copy_pre_cas_concurrent_edits_enabled() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+fn branch_copy_pre_meta_race_mode() -> Option<String> {
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1") {
+        std::env::var("LIBRA_TEST_BRANCH_COPY_PRE_META_RACE")
+            .ok()
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_copy_pre_meta_race_mode() -> Option<String> {
     None
 }
 
@@ -3901,10 +4064,14 @@ async fn rename_branch_impl(
 
 /// Copy a branch to a new name, keeping the original (`git branch -c`/`-C`).
 /// With one argument the current branch is the source. The new branch is
-/// created at the source's commit and the source's upstream config
-/// (`branch.<old>.remote`/`.merge`) is copied. `force` (`-C`) overwrites an
-/// existing destination; otherwise a clashing destination is an error. HEAD is
-/// never moved (the source remains intact).
+/// created at the source's commit and all non-encrypted `branch.<old>.*`
+/// config entries, branch metadata, and the source branch's reflog (plus a
+/// trailing `Branch: copied ...` entry) are copied atomically. Copying a
+/// branch onto itself (`old_name == new_name`) succeeds without mutating the
+/// ref, config, or metadata, appending a `Branch: copied ...` reflog entry
+/// (matching Git). `force` (`-C`) overwrites an existing distinct destination;
+/// otherwise a clashing distinct destination is an error. HEAD is never moved
+/// (the source remains intact).
 async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, BranchError> {
     let (old_name, new_name) = match args.len() {
         1 => match Head::current().await {
@@ -3918,11 +4085,123 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     if !is_valid_git_branch_name(&new_name) {
         return Err(BranchError::InvalidName(new_name));
     }
-    if branch::is_locked_branch(&new_name) {
+    if branch::is_locked_branch(&new_name) && old_name != new_name {
         return Err(BranchError::Locked(new_name));
     }
 
     let old_branch = require_existing_local_branch(&old_name).await?;
+    let commit_hash = old_branch.commit.to_string();
+    let old_ref_name = format!("refs/heads/{old_name}");
+    let new_ref_name = format!("refs/heads/{new_name}");
+    let copy_reflog_context = crate::internal::reflog::ReflogContext {
+        old_oid: commit_hash.clone(),
+        new_oid: commit_hash.clone(),
+        action: crate::internal::reflog::ReflogAction::Branch {
+            message: format!("Branch: copied {old_ref_name} to {new_ref_name}"),
+        },
+    };
+
+    // BR-12 (#691): copying a branch onto itself succeeds with ref, config,
+    // and metadata untouched, while appending a `Branch: copied` reflog entry.
+    if old_name == new_name {
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            BranchError::RefUpdateFailed {
+                branch: new_name.clone(),
+                detail: e.to_string(),
+            }
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+
+                let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: e.to_string(),
+                    })?;
+                let config_store =
+                    crate::storage::runtime::open_current_repo_config_store_read_only()
+                        .await
+                        .map_err(|e| {
+                            branch_config_read_error("branch config", anyhow::anyhow!(e))
+                        })?;
+
+                let mut append_write =
+                    crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                        &*config_store,
+                        &copy_reflog_context,
+                        &new_ref_name,
+                    )
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: e.to_string(),
+                    })?;
+                let existing_reflog = git_store
+                    .list_reflog(&old_ref_name, None, None)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                if let Some(max_ts) = existing_reflog.iter().map(|r| r.timestamp).max() {
+                    append_write.timestamp = append_write.timestamp.max(max_ts);
+                }
+                let key = RefKey::LocalBranch {
+                    name: new_name.clone(),
+                };
+                let target = RefTarget::Direct(commit_hash.clone());
+                match git_store
+                    .update_ref_cas(&key, Some(&target), Some(&target), &[append_write])
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: format!("could not copy branch reflog: {e}"),
+                    })? {
+                    RefCasOutcome::Applied { .. } => {}
+                    RefCasOutcome::CasConflict { .. } => {
+                        return Err(BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: "concurrent modification while updating branch reflog"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                let txn = crate::internal::db::begin_write_transaction(&db)
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: e.to_string(),
+                    })?;
+                let result = crate::internal::reflog::Reflog::copy_reflog_with_conn(
+                    &txn,
+                    &old_ref_name,
+                    &new_ref_name,
+                    Some(&copy_reflog_context),
+                )
+                .await
+                .map_err(|e| BranchError::RefUpdateFailed {
+                    branch: new_name.clone(),
+                    detail: format!("could not copy branch reflog: {e}"),
+                });
+                match result {
+                    Ok(()) => {
+                        txn.commit()
+                            .await
+                            .map_err(|e| BranchError::RefUpdateFailed {
+                                branch: new_name.clone(),
+                                detail: e.to_string(),
+                            })?;
+                    }
+                    Err(error) => {
+                        let _ = txn.rollback().await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        return Ok(BranchOutput::Copy { old_name, new_name });
+    }
 
     let destination_exists = Branch::find_branch_result(&new_name, None)
         .await
@@ -3953,59 +4232,743 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
         });
     }
 
-    let commit_hash = old_branch.commit.to_string();
-    Branch::update_branch(&new_name, &commit_hash, None)
-        .await
-        .map_err(|e| BranchError::CreateFailed {
-            branch: new_name.clone(),
-            detail: e.to_string(),
-        })?;
+    let old_cfg_prefix = format!("branch.{old_name}.");
+    let new_cfg_prefix = format!("branch.{new_name}.");
 
-    // Copy the source branch's upstream configuration, if any, to the new
-    // branch (mirroring `git branch -c`). The raw stored values are copied
-    // verbatim so the `refs/heads/` prefix on `branch.<old>.merge` is preserved.
-    for suffix in ["remote", "merge"] {
-        let src_key = format!("branch.{old_name}.{suffix}");
-        if let Some(entry) = ConfigKv::get(&src_key)
-            .await
-            .map_err(|e| branch_config_read_error(format!("config '{src_key}'"), e))?
-        {
-            let dst_key = format!("branch.{new_name}.{suffix}");
-            ConfigKv::set(&dst_key, &entry.value, false)
-                .await
-                .map_err(|e| branch_config_write_error(&dst_key, e))?;
-        }
-    }
-
-    // Copy branch metadata (lore.md §1.5). A forced copy (-C) replaces any
-    // metadata the overwritten destination carried — destructive by design,
-    // matching the ref overwrite itself.
     match crate::storage::runtime::detect_current_repo_backend()
         .map_err(|e| branch_config_write_error("branch metadata", anyhow::anyhow!(e)))?
     {
         crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget, ReflogWrite};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|e| BranchError::RefUpdateFailed {
+                    branch: new_name.clone(),
+                    detail: e.to_string(),
+                })?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|e| branch_config_write_error("branch config", anyhow::anyhow!(e)))?;
             let meta = crate::storage::runtime::open_current_repo_metadata_store_read_write()
                 .await
                 .map_err(|e| branch_config_write_error("branch metadata", anyhow::anyhow!(e)))?;
-            crate::internal::metadata::MetadataKv::copy_target_with_store(
+
+            // Complete ALL fallible reads and pre-mutation validation before
+            // modifying metadata, config, reflog, or refs.
+            let src_key = RefKey::LocalBranch {
+                name: old_name.clone(),
+            };
+            let live_src = git_store
+                .get_ref(&src_key)
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+                .ok_or_else(|| BranchError::NotFound {
+                    name: old_name.clone(),
+                    similar: Vec::new(),
+                })?;
+            let live_commit_hash = match live_src {
+                RefTarget::Direct(oid) => oid,
+                RefTarget::Symbolic(_) => {
+                    return Err(BranchError::StorageQueryFailed(format!(
+                        "unexpected symbolic target for local branch '{old_name}'"
+                    )));
+                }
+            };
+
+            let dst_key = RefKey::LocalBranch {
+                name: new_name.clone(),
+            };
+            let expected_dst = git_store
+                .get_ref(&dst_key)
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            if expected_dst.is_some() && !force {
+                return Err(BranchError::AlreadyExists(new_name.clone()));
+            }
+
+            let old_meta_snapshot = crate::internal::metadata::MetadataKv::list_with_store(
                 &*meta,
                 crate::internal::metadata::MetadataScope::Branch,
                 &old_name,
-                &new_name,
+                None,
             )
             .await
-            .map_err(|e| branch_config_write_error("branch metadata", e))?;
+            .map_err(|e| branch_config_read_error("branch metadata", e))?;
+            let new_meta_snapshot = crate::internal::metadata::MetadataKv::list_with_store(
+                &*meta,
+                crate::internal::metadata::MetadataScope::Branch,
+                &new_name,
+                None,
+            )
+            .await
+            .map_err(|e| branch_config_read_error("branch metadata", e))?;
+            let all_cfg_snapshot = config_store
+                .list_all()
+                .await
+                .map_err(|e| branch_config_read_error("branch config", anyhow::anyhow!(e)))?;
+            let old_cfg_snapshot: Vec<(String, String)> = all_cfg_snapshot
+                .iter()
+                .filter(|entry| {
+                    !entry.encrypted
+                        && entry
+                            .key
+                            .strip_prefix(&old_cfg_prefix)
+                            .is_some_and(|var| !var.contains('.'))
+                })
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect();
+            let new_cfg_snapshot: Vec<(String, String)> = all_cfg_snapshot
+                .iter()
+                .filter(|entry| {
+                    !entry.encrypted
+                        && entry
+                            .key
+                            .strip_prefix(&new_cfg_prefix)
+                            .is_some_and(|var| !var.contains('.'))
+                })
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect();
+
+            let src_reflogs = git_store
+                .list_reflog(&old_ref_name, None, None)
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            let stale_dst_reflogs = if force && expected_dst.is_some() {
+                git_store
+                    .list_reflog(&new_ref_name, None, None)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+            } else {
+                Vec::new()
+            };
+
+            let live_copy_reflog_context = crate::internal::reflog::ReflogContext {
+                old_oid: live_commit_hash.clone(),
+                new_oid: live_commit_hash.clone(),
+                action: crate::internal::reflog::ReflogAction::Branch {
+                    message: format!("Branch: copied {old_ref_name} to {new_ref_name}"),
+                },
+            };
+            let mut max_src_ts: i64 = 0;
+            let mut reflog_writes = Vec::with_capacity(src_reflogs.len() + 1);
+            for entry in src_reflogs.iter().rev() {
+                if entry.timestamp > max_src_ts {
+                    max_src_ts = entry.timestamp;
+                }
+                reflog_writes.push(ReflogWrite {
+                    ref_name: new_ref_name.clone(),
+                    old_oid: entry.old_oid.clone(),
+                    new_oid: entry.new_oid.clone(),
+                    committer_name: entry.committer_name.clone(),
+                    committer_email: entry.committer_email.clone(),
+                    timestamp: entry.timestamp,
+                    action: entry.action.clone(),
+                    message: entry.message.clone(),
+                    worktree_id: entry.worktree_id.clone(),
+                });
+            }
+            let mut append_write = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*config_store,
+                &live_copy_reflog_context,
+                &new_ref_name,
+            )
+            .await
+            .map_err(|e| BranchError::RefUpdateFailed {
+                branch: new_name.clone(),
+                detail: e.to_string(),
+            })?;
+            append_write.timestamp = append_write.timestamp.max(max_src_ts);
+            reflog_writes.push(append_write);
+
+            // Step 1: Apply the ref CAS and append the copied reflog rows FIRST
+            // (before mutating any config/metadata or pruning pre-existing `-C`
+            // destination reflog rows). On a CAS conflict or error, zero config,
+            // zero metadata, and zero destination reflogs have been touched, so
+            // concurrent edits to either source or destination are never erased.
+            if let Some(race_oid) = branch_copy_race_update_dest_before_cas(&live_commit_hash) {
+                if branch_copy_pre_cas_concurrent_edits_enabled() {
+                    let _ = config_store
+                        .set(&format!("{old_cfg_prefix}custom"), "src-concurrent", false)
+                        .await;
+                    let _ = config_store
+                        .set(&format!("{new_cfg_prefix}remote"), "dst-concurrent", false)
+                        .await;
+                    let _ = meta
+                        .set_metadata("branch", &old_name, "owner", "src-concurrent", "text")
+                        .await;
+                    let _ = meta
+                        .set_metadata("branch", &new_name, "owner", "dst-concurrent", "text")
+                        .await;
+                }
+                let race_target = RefTarget::Direct(race_oid);
+                let _ = git_store
+                    .update_ref_cas(&dst_key, expected_dst.as_ref(), Some(&race_target), &[])
+                    .await;
+            }
+
+            let new_target = RefTarget::Direct(live_commit_hash.clone());
+            let (written_reflog_ids, written_ref_gen) = match git_store
+                .update_ref_cas_with_reflog_ops(
+                    &dst_key,
+                    expected_dst.as_ref(),
+                    None,
+                    Some(&new_target),
+                    None,
+                    &reflog_writes,
+                )
+                .await
+            {
+                Ok((RefCasOutcome::Applied { .. }, ids, Some(ref_gen))) => (ids, ref_gen),
+                Ok((RefCasOutcome::Applied { .. }, _, None)) => {
+                    return Err(BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: "storage backend did not return a per-ref generation for Redb copy"
+                            .to_string(),
+                    });
+                }
+                Ok((RefCasOutcome::CasConflict { .. }, _, _)) => {
+                    return Err(BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: "concurrent modification while copying branch".to_string(),
+                    });
+                }
+                Err(e) => {
+                    return Err(BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: format!("could not copy branch reflog: {e}"),
+                    });
+                }
+            };
+
+            // Helper closure for atomic ABA-safe ref + exact-ID reflog
+            // compensation: reverts `dst_key` from `(Some(&new_target),
+            // written_ref_gen)` back to `expected_dst` and deletes ONLY the
+            // exact `written_reflog_ids` created by THIS copy in a single write
+            // transaction. If a concurrent ref update moved `dst_key` (even if
+            // it later moved back to `new_target` in an ABA sequence), the CAS
+            // detects the target or generation conflict and leaves both the ref
+            // and all reflog rows completely untouched.
+            let rollback_ref_and_reflog = || {
+                let git_store = std::sync::Arc::clone(&git_store);
+                let dst_key = dst_key.clone();
+                let new_target = new_target.clone();
+                let expected_dst = expected_dst.clone();
+                let new_ref_name = new_ref_name.clone();
+                let new_name = new_name.clone();
+                let written_reflog_ids = written_reflog_ids.clone();
+                async move {
+                    let mut errs = Vec::new();
+                    match git_store
+                        .update_ref_cas_with_reflog_ops(
+                            &dst_key,
+                            Some(&new_target),
+                            Some(written_ref_gen),
+                            expected_dst.as_ref(),
+                            Some((&new_ref_name, None, &written_reflog_ids)),
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok((RefCasOutcome::Applied { .. }, _, _)) => {}
+                        Ok((RefCasOutcome::CasConflict { .. }, _, _)) => {
+                            errs.push(format!(
+                                "restore branch ref '{new_name}': concurrent modification"
+                            ));
+                        }
+                        Err(rb_err) => {
+                            errs.push(format!("restore branch ref '{new_name}': {rb_err}"));
+                        }
+                    }
+                    errs
+                }
+            };
+
+            // Step 2: Copy branch metadata (lore.md §1.5) to `new_name` ONLY
+            // using per-key conditional `(value, value_type)` CAS so source
+            // (`old_name`) is never mutated and rollback can revert only keys
+            // written by THIS copy without erasing concurrent edits (including
+            // type-only edits that keep `value` unchanged).
+            if branch_copy_pre_meta_race_mode().as_deref() == Some("type-only-edit") {
+                let _ = meta
+                    .set_metadata("branch", &new_name, "tier", "prod", "json")
+                    .await;
+                let _ = meta
+                    .set_metadata("branch", &new_name, "owner", "bob", "json")
+                    .await;
+            }
+            let before_meta: std::collections::BTreeMap<String, (String, String)> =
+                new_meta_snapshot
+                    .iter()
+                    .map(|e| (e.key.clone(), (e.value.clone(), e.value_type.clone())))
+                    .collect();
+            let target_meta: std::collections::BTreeMap<String, (String, String)> =
+                old_meta_snapshot
+                    .iter()
+                    .map(|e| (e.key.clone(), (e.value.clone(), e.value_type.clone())))
+                    .collect();
+            let meta_scope = crate::internal::metadata::MetadataScope::Branch.as_str();
+            let mut applied_meta_ops: Vec<AppliedBranchMetadataOp> = Vec::new();
+            let meta_copy_res: Result<(), anyhow::Error> = async {
+                for (key, (before_val, before_type)) in &before_meta {
+                    if !target_meta.contains_key(key) {
+                        match meta
+                            .cas_metadata_typed(
+                                meta_scope,
+                                &new_name,
+                                key,
+                                Some((before_val.as_str(), before_type.as_str())),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(crate::storage::MetadataCasOutcome::Swapped { .. }) => {
+                                applied_meta_ops.push(AppliedBranchMetadataOp {
+                                    key: key.clone(),
+                                    before: Some((before_val.clone(), before_type.clone())),
+                                    written: None,
+                                });
+                            }
+                            Ok(crate::storage::MetadataCasOutcome::Conflict { .. }) => {}
+                            Err(err) => return Err(anyhow::anyhow!(err)),
+                        }
+                    }
+                }
+                for (key, (target_val, target_type)) in &target_meta {
+                    let before_opt = before_meta.get(key);
+                    if before_opt.is_some_and(|(bv, bt)| bv == target_val && bt == target_type) {
+                        continue;
+                    }
+                    let expected = before_opt.map(|(v, t)| (v.as_str(), t.as_str()));
+                    match meta
+                        .cas_metadata_typed(
+                            meta_scope,
+                            &new_name,
+                            key,
+                            expected,
+                            Some((target_val.as_str(), target_type.as_str())),
+                        )
+                        .await
+                    {
+                        Ok(crate::storage::MetadataCasOutcome::Swapped { .. }) => {
+                            applied_meta_ops.push(AppliedBranchMetadataOp {
+                                key: key.clone(),
+                                before: before_opt.cloned(),
+                                written: Some((target_val.clone(), target_type.clone())),
+                            });
+                        }
+                        Ok(crate::storage::MetadataCasOutcome::Conflict { .. }) => {}
+                        Err(err) => return Err(anyhow::anyhow!(err)),
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = meta_copy_res {
+                let mut rb_errs = Vec::new();
+                if let Err(rb_err) =
+                    rollback_copied_branch_metadata(&*meta, &new_name, &applied_meta_ops).await
+                {
+                    rb_errs.push(rb_err);
+                }
+                rb_errs.extend(rollback_ref_and_reflog().await);
+                return Err(attach_rollback_errors(
+                    branch_config_write_error("branch metadata", err),
+                    &new_name,
+                    rb_errs,
+                ));
+            }
+
+            // Step 3: Copy all non-encrypted `branch.<old>.*` config entries to
+            // `branch.<new>.*` using per-key atomic `cas_plaintext_values`,
+            // preserving insertion order and multi-value duplicates, and
+            // tracking only destination keys mutated by THIS copy.
+            let mut before_cfg: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (k, v) in &new_cfg_snapshot {
+                before_cfg.entry(k.clone()).or_default().push(v.clone());
+            }
+            let mut copied_cfg: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (src_key, val) in &old_cfg_snapshot {
+                if let Some(var) = src_key.strip_prefix(&old_cfg_prefix)
+                    && !var.contains('.')
+                {
+                    let dst_key = format!("{new_cfg_prefix}{var}");
+                    copied_cfg.entry(dst_key).or_default().push(val.clone());
+                }
+            }
+            let target_cfg: std::collections::BTreeMap<String, Vec<String>> =
+                if force && expected_dst.is_some() {
+                    copied_cfg
+                } else {
+                    let mut merged = before_cfg.clone();
+                    for (k, vals) in copied_cfg {
+                        merged.entry(k).or_default().extend(vals);
+                    }
+                    merged
+                };
+            let mut all_dst_cfg_keys: std::collections::BTreeSet<String> =
+                before_cfg.keys().cloned().collect();
+            all_dst_cfg_keys.extend(target_cfg.keys().cloned());
+
+            let mut applied_cfg_ops: Vec<AppliedBranchConfigOp> = Vec::new();
+            let cfg_result: Result<(), BranchError> = async {
+                for dst_key in all_dst_cfg_keys {
+                    let before_vals = before_cfg.get(&dst_key).cloned().unwrap_or_default();
+                    let target_vals = target_cfg.get(&dst_key).cloned().unwrap_or_default();
+                    if before_vals == target_vals {
+                        continue;
+                    }
+                    let applied = config_store
+                        .cas_plaintext_values(&dst_key, &before_vals, &target_vals)
+                        .await
+                        .map_err(|e| branch_config_write_error(&dst_key, anyhow::anyhow!(e)))?;
+                    if applied {
+                        applied_cfg_ops.push(AppliedBranchConfigOp {
+                            key: dst_key,
+                            before: before_vals,
+                            written: target_vals,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = cfg_result {
+                let mut rb_errs = Vec::new();
+                if let Err(rb_err) =
+                    rollback_copied_branch_config(&*config_store, &applied_cfg_ops).await
+                {
+                    rb_errs.push(rb_err);
+                }
+                if let Err(rb_err) =
+                    rollback_copied_branch_metadata(&*meta, &new_name, &applied_meta_ops).await
+                {
+                    rb_errs.push(rb_err);
+                }
+                rb_errs.extend(rollback_ref_and_reflog().await);
+                return Err(attach_rollback_errors(err, &new_name, rb_errs));
+            }
+
+            // Step 4: Prune pre-existing destination reflog rows on `-C` now
+            // that ref, metadata, and config updates have all succeeded.
+            if force && !stale_dst_reflogs.is_empty() {
+                if let Some(post_race) = branch_copy_post_cas_race_mode() {
+                    if post_race == "ref-and-edits" {
+                        let _ = config_store
+                            .set(&format!("{old_cfg_prefix}custom"), "src-post-cas", false)
+                            .await;
+                        let _ = config_store
+                            .set(&format!("{new_cfg_prefix}remote"), "dst-post-cas", false)
+                            .await;
+                        let _ = config_store
+                            .set(&format!("{new_cfg_prefix}extra"), "dst-extra-live", false)
+                            .await;
+                        let _ = meta
+                            .set_metadata("branch", &old_name, "owner", "src-post-cas", "text")
+                            .await;
+                        let _ = meta
+                            .set_metadata("branch", &new_name, "owner", "dst-post-cas", "text")
+                            .await;
+                        let _ = meta
+                            .set_metadata("branch", &new_name, "extra", "dst-extra-live", "text")
+                            .await;
+                        let concurrent_oid = std::env::var("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| "1".repeat(live_commit_hash.len()));
+                        let concurrent_target = RefTarget::Direct(concurrent_oid.clone());
+                        let concurrent_reflog = ReflogWrite {
+                            ref_name: new_ref_name.clone(),
+                            old_oid: live_commit_hash.clone(),
+                            new_oid: concurrent_oid,
+                            timestamp: max_src_ts.saturating_add(10),
+                            committer_name: "Concurrent Writer".to_string(),
+                            committer_email: "concurrent@example.com".to_string(),
+                            action: "commit".to_string(),
+                            message: "concurrent post-cas branch update".to_string(),
+                            worktree_id: None,
+                        };
+                        let _ = git_store
+                            .update_ref_cas(
+                                &dst_key,
+                                Some(&new_target),
+                                Some(&concurrent_target),
+                                &[concurrent_reflog],
+                            )
+                            .await;
+                    } else if post_race == "same-oid-reflog" {
+                        let concurrent_reflog = ReflogWrite {
+                            ref_name: new_ref_name.clone(),
+                            old_oid: live_commit_hash.clone(),
+                            new_oid: live_commit_hash.clone(),
+                            timestamp: max_src_ts.saturating_add(10),
+                            committer_name: "Concurrent Writer".to_string(),
+                            committer_email: "concurrent@example.com".to_string(),
+                            action: "update-ref".to_string(),
+                            message: "concurrent same-oid reflog entry".to_string(),
+                            worktree_id: None,
+                        };
+                        let _ = git_store
+                            .update_ref_cas(
+                                &dst_key,
+                                Some(&new_target),
+                                Some(&new_target),
+                                &[concurrent_reflog],
+                            )
+                            .await;
+                    } else if post_race == "ref-aba" {
+                        let other_oid = std::env::var("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| "1".repeat(live_commit_hash.len()));
+                        let other_target = RefTarget::Direct(other_oid.clone());
+                        let move_away_reflog = ReflogWrite {
+                            ref_name: new_ref_name.clone(),
+                            old_oid: live_commit_hash.clone(),
+                            new_oid: other_oid.clone(),
+                            timestamp: max_src_ts.saturating_add(10),
+                            committer_name: "Concurrent Writer".to_string(),
+                            committer_email: "concurrent@example.com".to_string(),
+                            action: "commit".to_string(),
+                            message: "concurrent aba move away".to_string(),
+                            worktree_id: None,
+                        };
+                        let _ = git_store
+                            .update_ref_cas(
+                                &dst_key,
+                                Some(&new_target),
+                                Some(&other_target),
+                                &[move_away_reflog],
+                            )
+                            .await;
+                        let move_back_reflog = ReflogWrite {
+                            ref_name: new_ref_name.clone(),
+                            old_oid: other_oid,
+                            new_oid: live_commit_hash.clone(),
+                            timestamp: max_src_ts.saturating_add(11),
+                            committer_name: "Concurrent Writer".to_string(),
+                            committer_email: "concurrent@example.com".to_string(),
+                            action: "reset".to_string(),
+                            message: "concurrent aba move back".to_string(),
+                            worktree_id: None,
+                        };
+                        let _ = git_store
+                            .update_ref_cas(
+                                &dst_key,
+                                Some(&other_target),
+                                Some(&new_target),
+                                &[move_back_reflog],
+                            )
+                            .await;
+                    } else if post_race == "meta-type-only-edit" {
+                        let _ = meta
+                            .set_metadata("branch", &new_name, "owner", "alice", "json")
+                            .await;
+                    }
+                }
+
+                let stale_ids: Vec<i64> = stale_dst_reflogs.iter().map(|r| r.id).collect();
+                let cleanup_res = if branch_copy_fail_stale_reflog_cleanup() {
+                    Err(crate::storage::StorageBackendError::BackendInternal {
+                        detail: "injected stale destination reflog cleanup failure".to_string(),
+                    })
+                } else {
+                    git_store
+                        .delete_reflog_entries(&new_ref_name, None, &stale_ids)
+                        .await
+                        .map(|_| ())
+                };
+                if let Err(err) = cleanup_res {
+                    let mut rb_errs = Vec::new();
+                    rb_errs.extend(rollback_ref_and_reflog().await);
+                    if let Err(rb_err) =
+                        rollback_copied_branch_config(&*config_store, &applied_cfg_ops).await
+                    {
+                        rb_errs.push(rb_err);
+                    }
+                    if let Err(rb_err) =
+                        rollback_copied_branch_metadata(&*meta, &new_name, &applied_meta_ops).await
+                    {
+                        rb_errs.push(rb_err);
+                    }
+                    return Err(attach_rollback_errors(
+                        BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: format!("could not clear destination reflog: {err}"),
+                        },
+                        &new_name,
+                        rb_errs,
+                    ));
+                }
+            }
         }
         crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{
+                ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter,
+                QueryOrder,
+            };
+
             let db = get_db_conn_instance().await;
-            crate::internal::metadata::MetadataKv::copy_target_with_conn(
-                &db,
-                crate::internal::metadata::MetadataScope::Branch,
-                &old_name,
-                &new_name,
-            )
-            .await
-            .map_err(|e| branch_config_write_error("branch metadata", e))?;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|e| BranchError::RefUpdateFailed {
+                    branch: new_name.clone(),
+                    detail: e.to_string(),
+                })?;
+
+            let result: Result<(), BranchError> = async {
+                let live_old_branch = Branch::find_branch_result_with_conn(&txn, &old_name, None)
+                    .await
+                    .map_err(map_branch_store_error)?
+                    .ok_or_else(|| BranchError::NotFound {
+                        name: old_name.clone(),
+                        similar: Vec::new(),
+                    })?;
+                let live_commit_hash = live_old_branch.commit.to_string();
+                let live_destination_exists =
+                    Branch::find_branch_result_with_conn(&txn, &new_name, None)
+                        .await
+                        .map_err(map_branch_store_error)?
+                        .is_some();
+                if !force && live_destination_exists {
+                    return Err(BranchError::AlreadyExists(new_name.clone()));
+                }
+                if force
+                    && let Head::Branch(current) = Head::current_result_with_conn(&txn)
+                        .await
+                        .map_err(map_branch_store_error)?
+                    && current == new_name
+                {
+                    return Err(BranchError::CopyOntoCurrentBranch(new_name.clone()));
+                }
+                if let Some(conflicting) =
+                    Branch::find_df_conflict_with_conn(&txn, &new_name, None, None)
+                        .await
+                        .map_err(map_branch_store_error)?
+                {
+                    return Err(BranchError::RefNamespaceConflict {
+                        target: new_name.clone(),
+                        conflicting,
+                    });
+                }
+
+                let live_copy_reflog_context = crate::internal::reflog::ReflogContext {
+                    old_oid: live_commit_hash.clone(),
+                    new_oid: live_commit_hash.clone(),
+                    action: crate::internal::reflog::ReflogAction::Branch {
+                        message: format!("Branch: copied {old_ref_name} to {new_ref_name}"),
+                    },
+                };
+
+                Branch::update_branch_with_conn(&txn, &new_name, &live_commit_hash, None)
+                    .await
+                    .map_err(|e| BranchError::CreateFailed {
+                        branch: new_name.clone(),
+                        detail: e.to_string(),
+                    })?;
+
+                // Copy branch metadata (lore.md §1.5) inside the same write
+                // transaction so any downstream failure rolls it back.
+                crate::internal::metadata::MetadataKv::copy_target_with_conn(
+                    &txn,
+                    crate::internal::metadata::MetadataScope::Branch,
+                    &old_name,
+                    &new_name,
+                )
+                .await
+                .map_err(|e| branch_config_write_error("branch metadata", e))?;
+
+                // Copy all non-encrypted `branch.<old>.*` config rows to
+                // `branch.<new>.*`, preserving `id` order and multi-value duplicates.
+                if force && live_destination_exists {
+                    let stale_dst_rows = crate::internal::model::config_kv::Entity::find()
+                        .filter(
+                            crate::internal::model::config_kv::Column::Key
+                                .starts_with(&new_cfg_prefix),
+                        )
+                        .filter(crate::internal::model::config_kv::Column::Encrypted.eq(0))
+                        .all(&txn)
+                        .await
+                        .map_err(|e| {
+                            branch_config_read_error("branch config", anyhow::anyhow!(e))
+                        })?;
+                    for row in stale_dst_rows {
+                        if row
+                            .key
+                            .strip_prefix(&new_cfg_prefix)
+                            .is_some_and(|var| !var.contains('.'))
+                        {
+                            let key = row.key.clone();
+                            let active: crate::internal::model::config_kv::ActiveModel = row.into();
+                            active
+                                .delete(&txn)
+                                .await
+                                .map_err(|e| branch_config_write_error(&key, anyhow::anyhow!(e)))?;
+                        }
+                    }
+                }
+
+                let src_cfg_rows = crate::internal::model::config_kv::Entity::find()
+                    .filter(
+                        crate::internal::model::config_kv::Column::Key.starts_with(&old_cfg_prefix),
+                    )
+                    .filter(crate::internal::model::config_kv::Column::Encrypted.eq(0))
+                    .order_by_asc(crate::internal::model::config_kv::Column::Id)
+                    .all(&txn)
+                    .await
+                    .map_err(|e| branch_config_read_error("branch config", anyhow::anyhow!(e)))?;
+                for row in src_cfg_rows {
+                    if let Some(var) = row.key.strip_prefix(&old_cfg_prefix)
+                        && !var.contains('.')
+                    {
+                        let dst_key = format!("{new_cfg_prefix}{var}");
+                        let active = crate::internal::model::config_kv::ActiveModel {
+                            key: Set(dst_key.clone()),
+                            value: Set(row.value),
+                            encrypted: Set(0),
+                            ..Default::default()
+                        };
+                        active
+                            .insert(&txn)
+                            .await
+                            .map_err(|e| branch_config_write_error(&dst_key, anyhow::anyhow!(e)))?;
+                    }
+                }
+
+                // Copy source branch reflog to the new branch and append the
+                // Git-compatible copy record inside the same write transaction.
+                crate::internal::reflog::Reflog::copy_reflog_with_conn(
+                    &txn,
+                    &old_ref_name,
+                    &new_ref_name,
+                    Some(&live_copy_reflog_context),
+                )
+                .await
+                .map_err(|e| BranchError::RefUpdateFailed {
+                    branch: new_name.clone(),
+                    detail: format!("could not copy branch reflog: {e}"),
+                })?;
+
+                Ok(())
+            }
+            .await;
+
+            match result {
+                Ok(()) => {
+                    txn.commit()
+                        .await
+                        .map_err(|e| BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: e.to_string(),
+                        })?;
+                }
+                Err(error) => {
+                    let _ = txn.rollback().await;
+                    return Err(error);
+                }
+            }
         }
     }
 
@@ -6225,6 +7188,16 @@ mod tests {
             ) -> StorageResult<MetadataCasOutcome> {
                 Err(io_err("injected cas_metadata failure"))
             }
+            async fn cas_metadata_typed(
+                &self,
+                _scope: &str,
+                _target: &str,
+                _key: &str,
+                _expected: Option<(&str, &str)>,
+                _new_value: Option<(&str, &str)>,
+            ) -> StorageResult<MetadataCasOutcome> {
+                Err(io_err("injected cas_metadata_typed failure"))
+            }
             async fn unset_metadata(
                 &self,
                 _scope: &str,
@@ -6315,6 +7288,14 @@ mod tests {
             }
             async fn unset_all(&self, _key: &str) -> StorageResult<usize> {
                 Err(io_err("injected unset_all failure"))
+            }
+            async fn cas_plaintext_values(
+                &self,
+                _key: &str,
+                _expected: &[String],
+                _new_values: &[String],
+            ) -> StorageResult<bool> {
+                Err(io_err("injected cas_plaintext_values failure"))
             }
             async fn remove_section(&self, _section: &str) -> StorageResult<usize> {
                 Ok(0)

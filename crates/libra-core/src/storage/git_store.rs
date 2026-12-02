@@ -955,6 +955,35 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         reflogs: &[ReflogWrite],
     ) -> StorageResult<RefCasOutcome>;
 
+    /// Atomically compare `key` against `expected` (and, when
+    /// `expected_ref_gen` is `Some(want_gen)`, also require the per-ref
+    /// monotonic generation counter to equal `want_gen` for ABA safety),
+    /// apply `new_target`, optionally delete specific reflog entries by exact
+    /// primary `id` belonging to `(ref_name, worktree_id)`, and append all
+    /// `append_reflogs` in a single database write transaction.
+    ///
+    /// Returns `(outcome, written_reflog_ids, ref_gen)` where
+    /// `written_reflog_ids` holds the exact database primary keys assigned to
+    /// each appended reflog row in `append_reflogs` order (empty on
+    /// [`RefCasOutcome::CasConflict`] or when `append_reflogs` is empty), and
+    /// `ref_gen` is `Some(current_or_new_gen)` on [`RefCasOutcome::Applied`]
+    /// for backends with complete per-ref generation tracking (`RedbGitStore`)
+    /// and `None` on [`RefCasOutcome::CasConflict`] or on backends that do not
+    /// maintain a per-ref generation across all writers (`SqliteGitStore`,
+    /// which fails closed with [`StorageBackendError::UnsupportedBackend`] if
+    /// `expected_ref_gen` is `Some(_)`). On `CasConflict`, aborts with zero ref
+    /// updates, zero reflog deletions, and zero reflog appends.
+    #[allow(clippy::too_many_arguments)]
+    async fn update_ref_cas_with_reflog_ops(
+        &self,
+        key: &RefKey,
+        expected: Option<&RefTarget>,
+        expected_ref_gen: Option<u64>,
+        new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
+        append_reflogs: &[ReflogWrite],
+    ) -> StorageResult<(RefCasOutcome, Vec<i64>, Option<u64>)>;
+
     /// Atomically execute [`Self::update_ref_cas`] together with binding
     /// `publication` in `agent_bridge_publication` inside the SAME database
     /// write transaction (`ADR-RB-04` #1, `RB-04` AC3).
@@ -4562,5 +4591,161 @@ mod tests {
                 .expect("reverse lookup"),
             Some(1)
         );
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn dual_backend_update_ref_cas_with_reflog_ops_rejects_aba_ref_gen() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("tempdir");
+        let sqlite_store = SqliteGitStore::create(dir.path().join("repo.db"))
+            .await
+            .expect("create sqlite git store");
+        let redb_store =
+            RedbGitStore::create(dir.path().join("git.redb")).expect("create redb git store");
+        let key = RefKey::LocalBranch {
+            name: "aba-test".to_string(),
+        };
+        let c1 = RefTarget::Direct(sha1_oid(1));
+        let c2 = RefTarget::Direct(sha1_oid(2));
+        let c3 = RefTarget::Direct(sha1_oid(3));
+
+        // SQLite writers update `reference` rows in place without a per-ref
+        // generation column, so `SqliteGitStore::update_ref_cas_with_reflog_ops`
+        // returns `None` for `ref_gen` and MUST fail closed if a caller passes
+        // `expected_ref_gen: Some(_)`.
+        let (sq_out, _, sq_gen) = sqlite_store
+            .update_ref_cas_with_reflog_ops(&key, None, None, Some(&c1), None, &[])
+            .await
+            .expect("sqlite seed c1 without expected_ref_gen");
+        assert!(matches!(sq_out, RefCasOutcome::Applied { .. }));
+        assert_eq!(sq_gen, None, "sqlite must not fabricate a ref_gen");
+        let sq_err = sqlite_store
+            .update_ref_cas_with_reflog_ops(&key, Some(&c1), Some(1), Some(&c2), None, &[])
+            .await
+            .expect_err("sqlite must fail closed on expected_ref_gen=Some");
+        assert!(
+            matches!(sq_err, StorageBackendError::UnsupportedBackend { .. }),
+            "expected UnsupportedBackend on sqlite expected_ref_gen, got {sq_err:?}"
+        );
+        assert_eq!(
+            sqlite_store.get_ref(&key).await.expect("sqlite get ref"),
+            Some(c1.clone()),
+            "sqlite ref must remain untouched after rejected expected_ref_gen"
+        );
+
+        // Redb tracks a monotonic per-ref generation counter across all
+        // REFERENCE_TABLE mutations and rejects ABA compensation atomically.
+        let store: &dyn GitStore = &redb_store;
+        let label = "redb";
+        {
+            let (out1, _, gen1) = store
+                .update_ref_cas_with_reflog_ops(&key, None, None, Some(&c1), None, &[])
+                .await
+                .expect("seed c1");
+            assert!(matches!(out1, RefCasOutcome::Applied { .. }), "{label}");
+            let gen1 = gen1.expect("applied returns Some(ref_gen)");
+
+            let copy_log = ReflogWrite {
+                ref_name: "refs/heads/aba-test".to_string(),
+                old_oid: sha1_oid(1),
+                new_oid: sha1_oid(2),
+                timestamp: 1_700_000_001,
+                committer_name: "Tester".to_string(),
+                committer_email: "tester@example.com".to_string(),
+                action: "branch".to_string(),
+                message: "copy write".to_string(),
+                worktree_id: None,
+            };
+            let (out2, written_ids, gen2) = store
+                .update_ref_cas_with_reflog_ops(
+                    &key,
+                    Some(&c1),
+                    Some(gen1),
+                    Some(&c2),
+                    None,
+                    &[copy_log],
+                )
+                .await
+                .expect("move c1 -> c2");
+            assert!(matches!(out2, RefCasOutcome::Applied { .. }), "{label}");
+            let gen2 = gen2.expect("applied returns Some(ref_gen)");
+            assert_ne!(gen2, gen1, "{label}: ref_gen must advance on mutation");
+            assert_eq!(written_ids.len(), 1, "{label}");
+
+            // Concurrent ABA sequence: c2 -> c3 -> c2.
+            let aba_away = ReflogWrite {
+                ref_name: "refs/heads/aba-test".to_string(),
+                old_oid: sha1_oid(2),
+                new_oid: sha1_oid(3),
+                timestamp: 1_700_000_002,
+                committer_name: "Concurrent".to_string(),
+                committer_email: "c@example.com".to_string(),
+                action: "commit".to_string(),
+                message: "aba away".to_string(),
+                worktree_id: None,
+            };
+            let aba_back = ReflogWrite {
+                ref_name: "refs/heads/aba-test".to_string(),
+                old_oid: sha1_oid(3),
+                new_oid: sha1_oid(2),
+                timestamp: 1_700_000_003,
+                committer_name: "Concurrent".to_string(),
+                committer_email: "c@example.com".to_string(),
+                action: "reset".to_string(),
+                message: "aba back".to_string(),
+                worktree_id: None,
+            };
+            assert!(matches!(
+                store
+                    .update_ref_cas(&key, Some(&c2), Some(&c3), &[aba_away])
+                    .await
+                    .expect("c2 -> c3"),
+                RefCasOutcome::Applied { .. }
+            ));
+            assert!(matches!(
+                store
+                    .update_ref_cas(&key, Some(&c3), Some(&c2), &[aba_back])
+                    .await
+                    .expect("c3 -> c2"),
+                RefCasOutcome::Applied { .. }
+            ));
+
+            // Compensation with stale `gen2` MUST fail with CasConflict even
+            // though the current target equals `c2`, leaving both ref and
+            // reflog rows completely untouched.
+            let (rb_out, rb_ids, rb_gen) = store
+                .update_ref_cas_with_reflog_ops(
+                    &key,
+                    Some(&c2),
+                    Some(gen2),
+                    Some(&c1),
+                    Some(("refs/heads/aba-test", None, &written_ids)),
+                    &[],
+                )
+                .await
+                .expect("ABA compensation attempt");
+            assert!(
+                matches!(rb_out, RefCasOutcome::CasConflict { actual: Some(ref t) } if t == &c2),
+                "{label}: expected CasConflict on ABA ref_gen mismatch, got {rb_out:?}"
+            );
+            assert!(rb_ids.is_empty(), "{label}");
+            assert_eq!(rb_gen, None, "{label}");
+            assert_eq!(
+                store.get_ref(&key).await.expect("get ref"),
+                Some(c2.clone()),
+                "{label}: ref must stay at c2"
+            );
+            let logs = store
+                .list_reflog("refs/heads/aba-test", None, None)
+                .await
+                .expect("list reflog");
+            assert_eq!(
+                logs.len(),
+                3,
+                "{label}: all 3 reflog rows must remain intact"
+            );
+        }
     }
 }

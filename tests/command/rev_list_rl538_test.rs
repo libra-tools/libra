@@ -83,6 +83,38 @@ impl RlFixture {
             ],
         )
     }
+
+    fn run_in_subdir(&self, subdir: &str, args: &[&str]) -> Output {
+        let home = self.home_dir.to_string_lossy().to_string();
+        let xdg = self.xdg_dir.to_string_lossy().to_string();
+        let global_db = self.global_db.to_string_lossy().to_string();
+        let system_db = self.system_db.to_string_lossy().to_string();
+        run_libra_command_with_env(
+            args,
+            &self.repo_dir.join(subdir),
+            &[
+                ("HOME", &home),
+                ("XDG_CONFIG_HOME", &xdg),
+                ("LIBRA_CONFIG_GLOBAL_DB", &global_db),
+                ("LIBRA_CONFIG_SYSTEM_DB", &system_db),
+            ],
+        )
+    }
+
+    fn run_with_extra_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let home = self.home_dir.to_string_lossy().to_string();
+        let xdg = self.xdg_dir.to_string_lossy().to_string();
+        let global_db = self.global_db.to_string_lossy().to_string();
+        let system_db = self.system_db.to_string_lossy().to_string();
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("HOME", &home),
+            ("XDG_CONFIG_HOME", &xdg),
+            ("LIBRA_CONFIG_GLOBAL_DB", &global_db),
+            ("LIBRA_CONFIG_SYSTEM_DB", &system_db),
+        ];
+        envs.extend_from_slice(extra_env);
+        run_libra_command_with_env(args, &self.repo_dir, &envs)
+    }
 }
 
 /// GC-RL-04 fixture `rl_f1()`: 5 linear commits on `main`, file `a` set to
@@ -147,9 +179,44 @@ fn expected_u_json(msg: &str) -> serde_json::Value {
     })
 }
 
-/// GC-RL-05 refusal gate family generator. Each U-type entry expands into 7
-/// independent single-predicate test functions (`__msg`, `__code`, `__exit`,
-/// `__stdout`, `__json`, `__machine_lines`, `__machine_json`).
+fn expected_t_json(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "fatal",
+        "message": msg,
+    })
+}
+
+fn expected_th_json(msg: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "fatal",
+        "message": msg,
+        "hints": [hint],
+    })
+}
+
+fn expected_i_json(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-IO-001",
+        "category": "io",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": msg,
+    })
+}
+
+/// GC-RL-05 refusal gate family generator.
+/// - U / T / I expand into 7 independent single-predicate test functions
+///   (`__msg`, `__code`, `__exit`, `__stdout`, `__json`, `__machine_lines`, `__machine_json`).
+/// - Th expands into 8 functions (adding `__hint`).
 macro_rules! rl_refusal_gates {
     (
         U,
@@ -227,6 +294,255 @@ macro_rules! rl_refusal_gates {
             let parsed: serde_json::Value = serde_json::from_str(line)
                 .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
             assert_eq!(parsed, expected_u_json($msg));
+        }
+    };
+    (
+        T,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        $msg:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run(&["--json", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_t_json($msg));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_t_json($msg));
+        }
+    };
+    (
+        Th,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident, $fn_hint:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        $msg:expr,
+        $hint:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run(&["--json", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_th_json($msg, $hint));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_th_json($msg, $hint));
+        }
+
+        #[test]
+        fn $fn_hint() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {}", $hint);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one '{expected}' line, stderr was:\n{stderr}"
+            );
+        }
+    };
+    (
+        I,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        [$($env:expr),* $(,)?],
+        $msg:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-IO-001", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&[$($arg),+], &[$($env),*]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&["--json", $($arg),+], &[$($env),*]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_i_json($msg));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&["--machine", $($arg),+], &[$($env),*]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run_with_extra_env(&["--machine", $($arg),+], &[$($env),*]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_i_json($msg));
         }
     };
 }
@@ -1210,4 +1526,306 @@ fn rl04_left_only() {
     let out = fx.run(&["rev-list", "-z", "--left-only", "HEAD...HEAD~1"]);
     assert_cli_success(&out, "rev-list -z --left-only HEAD...HEAD~1");
     assert_eq!(out.stdout, format!("{head}\0").into_bytes());
+}
+
+// --- RL-05: positional revision/path disambiguation (97 gates) ---
+
+const RL05_HINT_A: &str = "use '--' to separate paths from revisions, like this: 'libra rev-list [<revision>...] -- [<file>...]'";
+const RL05_HINT_B: &str =
+    "use 'libra rev-list -- <path>...' to specify paths that do not exist locally";
+
+fn rl_f2_with_main_file() -> RlFixture {
+    let fx = rl_f2();
+    fs::write(fx.repo_dir.join("main"), "x").expect("write untracked file main");
+    fx
+}
+
+fn rl_f2_with_untracked_dir() -> RlFixture {
+    let fx = rl_f2();
+    fs::create_dir_all(fx.repo_dir.join("d")).expect("create untracked dir d");
+    fs::write(fx.repo_dir.join("d/f"), "x").expect("write untracked file d/f");
+    fx
+}
+
+// 5 Th-type refusal families (40 gates)
+rl_refusal_gates!(
+    Th,
+    (
+        rl05_unknown__msg,
+        rl05_unknown__code,
+        rl05_unknown__exit,
+        rl05_unknown__stdout,
+        rl05_unknown__json,
+        rl05_unknown__machine_lines,
+        rl05_unknown__machine_json,
+        rl05_unknown__hint
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "nosuch"],
+    "ambiguous argument 'nosuch': unknown revision or path not in the working tree.",
+    RL05_HINT_A
+);
+rl_refusal_gates!(
+    Th,
+    (
+        rl05_unknown_first__msg,
+        rl05_unknown_first__code,
+        rl05_unknown_first__exit,
+        rl05_unknown_first__stdout,
+        rl05_unknown_first__json,
+        rl05_unknown_first__machine_lines,
+        rl05_unknown_first__machine_json,
+        rl05_unknown_first__hint
+    ),
+    rl_f2(),
+    ["rev-list", "nosuch", "wanted_file"],
+    "ambiguous argument 'nosuch': unknown revision or path not in the working tree.",
+    RL05_HINT_A
+);
+rl_refusal_gates!(
+    Th,
+    (
+        rl05_range_unknown__msg,
+        rl05_range_unknown__code,
+        rl05_range_unknown__exit,
+        rl05_range_unknown__stdout,
+        rl05_range_unknown__json,
+        rl05_range_unknown__machine_lines,
+        rl05_range_unknown__machine_json,
+        rl05_range_unknown__hint
+    ),
+    rl_f2(),
+    ["rev-list", "badref..HEAD"],
+    "ambiguous argument 'badref..HEAD': unknown revision or path not in the working tree.",
+    RL05_HINT_A
+);
+rl_refusal_gates!(
+    Th,
+    (
+        rl05_both__msg,
+        rl05_both__code,
+        rl05_both__exit,
+        rl05_both__stdout,
+        rl05_both__json,
+        rl05_both__machine_lines,
+        rl05_both__machine_json,
+        rl05_both__hint
+    ),
+    rl_f2_with_main_file(),
+    ["rev-list", "main"],
+    "ambiguous argument 'main': both revision and filename",
+    RL05_HINT_A
+);
+rl_refusal_gates!(
+    Th,
+    (
+        rl05_rev_after_path__msg,
+        rl05_rev_after_path__code,
+        rl05_rev_after_path__exit,
+        rl05_rev_after_path__stdout,
+        rl05_rev_after_path__json,
+        rl05_rev_after_path__machine_lines,
+        rl05_rev_after_path__machine_json,
+        rl05_rev_after_path__hint
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "HEAD~1"],
+    "HEAD~1: no such path in the working tree.",
+    RL05_HINT_B
+);
+
+// 2 T-type refusal families (14 gates)
+rl_refusal_gates!(
+    T,
+    (
+        rl05_bad_before_dashdash__msg,
+        rl05_bad_before_dashdash__code,
+        rl05_bad_before_dashdash__exit,
+        rl05_bad_before_dashdash__stdout,
+        rl05_bad_before_dashdash__json,
+        rl05_bad_before_dashdash__machine_lines,
+        rl05_bad_before_dashdash__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "--", "foo"],
+    "bad revision 'wanted_file'"
+);
+rl_refusal_gates!(
+    T,
+    (
+        rl05_bad_exclusion__msg,
+        rl05_bad_exclusion__code,
+        rl05_bad_exclusion__exit,
+        rl05_bad_exclusion__stdout,
+        rl05_bad_exclusion__json,
+        rl05_bad_exclusion__machine_lines,
+        rl05_bad_exclusion__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "^badref", "HEAD"],
+    "bad revision '^badref'"
+);
+
+// 4 U-type refusal families: option after implicit path (28 gates)
+rl_refusal_gates!(
+    U,
+    (
+        rl05_option_after_path_all__msg,
+        rl05_option_after_path_all__code,
+        rl05_option_after_path_all__exit,
+        rl05_option_after_path_all__stdout,
+        rl05_option_after_path_all__json,
+        rl05_option_after_path_all__machine_lines,
+        rl05_option_after_path_all__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "--all"],
+    "option '--all' must come before non-option arguments"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl05_option_after_path_not__msg,
+        rl05_option_after_path_not__code,
+        rl05_option_after_path_not__exit,
+        rl05_option_after_path_not__stdout,
+        rl05_option_after_path_not__json,
+        rl05_option_after_path_not__machine_lines,
+        rl05_option_after_path_not__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "--not"],
+    "option '--not' must come before non-option arguments"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl05_option_after_path_value__msg,
+        rl05_option_after_path_value__code,
+        rl05_option_after_path_value__exit,
+        rl05_option_after_path_value__stdout,
+        rl05_option_after_path_value__json,
+        rl05_option_after_path_value__machine_lines,
+        rl05_option_after_path_value__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "--max-count=1"],
+    "option '--max-count=1' must come before non-option arguments"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl05_option_after_path_separated__msg,
+        rl05_option_after_path_separated__code,
+        rl05_option_after_path_separated__exit,
+        rl05_option_after_path_separated__stdout,
+        rl05_option_after_path_separated__json,
+        rl05_option_after_path_separated__machine_lines,
+        rl05_option_after_path_separated__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file", "-n", "1"],
+    "option '-n' must come before non-option arguments"
+);
+
+// 1 I-type refusal family: stat failure fault injection (7 gates)
+rl_refusal_gates!(
+    I,
+    (
+        rl05_stat_failure__msg,
+        rl05_stat_failure__code,
+        rl05_stat_failure__exit,
+        rl05_stat_failure__stdout,
+        rl05_stat_failure__json,
+        rl05_stat_failure__machine_lines,
+        rl05_stat_failure__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "HEAD", "wanted_file"],
+    [
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_REV_LIST_FAIL_STAT", "wanted_file"),
+    ],
+    "failed to stat 'wanted_file': injected by LIBRA_TEST_REV_LIST_FAIL_STAT"
+);
+
+// 8 success gates
+#[test]
+fn rl05_path_after_rev() {
+    let fx = rl_f2();
+    let implicit = fx.run(&["rev-list", "HEAD", "wanted_file"]);
+    assert_cli_success(&implicit, "rev-list HEAD wanted_file");
+    let explicit = fx.run(&["rev-list", "HEAD", "--", "wanted_file"]);
+    assert_cli_success(&explicit, "rev-list HEAD -- wanted_file");
+    assert_eq!(implicit.stdout, explicit.stdout);
+}
+
+#[test]
+fn rl05_objects_path() {
+    let fx = rl_f2();
+    let implicit = fx.run(&["rev-list", "--objects", "HEAD", "wanted_file"]);
+    assert_cli_success(&implicit, "rev-list --objects HEAD wanted_file");
+    let explicit = fx.run(&["rev-list", "--objects", "HEAD", "--", "wanted_file"]);
+    assert_cli_success(&explicit, "rev-list --objects HEAD -- wanted_file");
+    assert_eq!(implicit.stdout, explicit.stdout);
+}
+
+#[test]
+fn rl05_untracked_dir() {
+    let fx = rl_f2_with_untracked_dir();
+    let out = fx.run(&["rev-list", "HEAD", "d"]);
+    assert_cli_success(&out, "rev-list HEAD d");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl05_path_only_defaults_head() {
+    let fx = rl_f2();
+    let implicit = fx.run(&["rev-list", "wanted_file"]);
+    assert_cli_success(&implicit, "rev-list wanted_file");
+    let explicit = fx.run(&["rev-list", "HEAD", "--", "wanted_file"]);
+    assert_cli_success(&explicit, "rev-list HEAD -- wanted_file");
+    assert_eq!(implicit.stdout, explicit.stdout);
+}
+
+#[test]
+fn rl05_dotdot_is_path() {
+    let fx = rl_f2();
+    let dotdot = fx.run_in_subdir("foo", &["rev-list", "HEAD", ".."]);
+    assert_cli_success(&dotdot, "rev-list HEAD .. in foo/");
+    let full = fx.run_in_subdir("foo", &["rev-list", "HEAD"]);
+    assert_cli_success(&full, "rev-list HEAD in foo/");
+    assert_eq!(dotdot.stdout, full.stdout);
+}
+
+#[test]
+fn rl05_dotdot_with_dashdash_is_range() {
+    let fx = rl_f2();
+    let out = fx.run_in_subdir("foo", &["rev-list", "HEAD", "..", "--"]);
+    assert_cli_success(&out, "rev-list HEAD .. -- in foo/");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl05_subdir_relative_path() {
+    let fx = rl_f2();
+    let implicit = fx.run_in_subdir("foo", &["rev-list", "HEAD", "file"]);
+    assert_cli_success(&implicit, "rev-list HEAD file in foo/");
+    let explicit = fx.run_in_subdir("foo", &["rev-list", "HEAD", "--", "file"]);
+    assert_cli_success(&explicit, "rev-list HEAD -- file in foo/");
+    assert_eq!(implicit.stdout, explicit.stdout);
+}
+
+#[test]
+fn rl05_global_option_after_path() {
+    let fx = rl_f2();
+    let trailing = fx.run(&["rev-list", "HEAD", "wanted_file", "--json"]);
+    assert_cli_success(&trailing, "rev-list HEAD wanted_file --json");
+    let leading = fx.run(&["--json", "rev-list", "HEAD", "--", "wanted_file"]);
+    assert_cli_success(&leading, "--json rev-list HEAD -- wanted_file");
+    let trailing_json: serde_json::Value =
+        serde_json::from_slice(&trailing.stdout).expect("parse trailing --json stdout");
+    let leading_json: serde_json::Value =
+        serde_json::from_slice(&leading.stdout).expect("parse leading --json stdout");
+    assert_eq!(trailing_json["data"], leading_json["data"]);
 }

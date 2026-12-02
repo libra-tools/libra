@@ -6638,3 +6638,169 @@ fn add_refresh_io_error_preserves_index() {
         "AC4: .libra/index bytes must remain unchanged when refresh fails with an I/O error"
     );
 }
+
+// ============================================================================
+// I660-11: `add -u` / `add --refresh` symlink stat refresh regression
+// ============================================================================
+
+#[cfg(unix)]
+fn backdate_symlink_nofollow(path: &Path) {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("valid C path");
+    let ts = libc::timespec {
+        tv_sec: 1_600_000_000,
+        tv_nsec: 0,
+    };
+    let times = [ts, ts];
+    // SAFETY: `c_path` is NUL-terminated and `times` holds two valid `timespec` structs.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat(AT_SYMLINK_NOFOLLOW) failed on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+#[cfg(unix)]
+fn setup_i660_11_symlink_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create tempdir");
+    let root = repo.path();
+    super::init_repo_via_cli(root);
+    super::configure_identity_via_cli(root);
+    fs::write(root.join("target.txt"), "target content\n").expect("write target");
+    std::os::unix::fs::symlink("target.txt", root.join("link")).expect("create symlink");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "target.txt", "link"], root),
+        "stage target and link",
+    );
+    super::assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    // Backdate both `target.txt` and `link` to a past timestamp so `link` is
+    // stat-dirty relative to the index while its target bytes are unchanged,
+    // and strictly older than `.libra/index` once refreshed.
+    backdate_symlink_nofollow(&root.join("target.txt"));
+    backdate_symlink_nofollow(&root.join("link"));
+
+    let pre = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&pre, "pre diff-files");
+    assert!(
+        String::from_utf8_lossy(&pre.stdout)
+            .lines()
+            .any(|line| line == "link"),
+        "precondition: stat-dirty symlink 'link' must appear in diff-files before refresh, got:\n{}",
+        String::from_utf8_lossy(&pre.stdout)
+    );
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn add_update_symlink_clears_diff_files() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    let out = run_libra_command(&["add", "-u"], root);
+    super::assert_cli_success(&out, "add -u");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only after add -u");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "AC4: diff-files --name-only must be empty after `add -u` refreshes unchanged symlink, got:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_clears_diff_files() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh .");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only after add --refresh");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "AC5: diff-files --name-only must be empty after `add --refresh` refreshes unchanged symlink, got:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_reports_real_change() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    // Replace symlink with a different target so the real change must remain reported.
+    fs::remove_file(root.join("link")).expect("remove original symlink");
+    std::os::unix::fs::symlink("other-target.txt", root.join("link"))
+        .expect("recreate symlink with new target");
+    backdate_symlink_nofollow(&root.join("link"));
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh . with changed symlink target");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only");
+    let lines: Vec<&str> = std::str::from_utf8(&diff.stdout)
+        .expect("utf8 diff-files")
+        .lines()
+        .collect();
+    assert!(
+        lines.contains(&"link"),
+        "AC6: real symlink target change must still be reported by diff-files --name-only, got: {lines:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_reports_type_change() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    // Replace symlink `link` with a regular file holding the same bytes as the
+    // original symlink target, and replace regular file `target.txt` with a symlink.
+    fs::remove_file(root.join("link")).expect("remove symlink");
+    fs::write(root.join("link"), "target.txt").expect("write regular file at symlink path");
+    backdate_symlink_nofollow(&root.join("link"));
+
+    fs::remove_file(root.join("target.txt")).expect("remove regular file");
+    std::os::unix::fs::symlink("link", root.join("target.txt"))
+        .expect("replace regular file with symlink");
+    backdate_symlink_nofollow(&root.join("target.txt"));
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh . with type changes");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only");
+    let lines: Vec<&str> = std::str::from_utf8(&diff.stdout)
+        .expect("utf8 diff-files")
+        .lines()
+        .collect();
+    assert!(
+        lines.contains(&"link"),
+        "AC7: symlink replaced by regular file must be reported by diff-files --name-only, got: {lines:?}"
+    );
+    assert!(
+        lines.contains(&"target.txt"),
+        "AC7: regular file replaced by symlink must be reported by diff-files --name-only, got: {lines:?}"
+    );
+}

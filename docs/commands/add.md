@@ -145,6 +145,8 @@ reporting the file as modified after staging. If an unexpected stat/read I/O
 error occurs while refreshing a tracked path, `add` fails closed with a non-zero
 exit status, reports the failing repository-relative path and states that the
 `index is not updated`, and leaves the on-disk `.libra/index` bytes unchanged.
+On Unix, `add -u` and `add --refresh` handle paths via index-mode no-follow
+descriptor traversal: `add` refreshes stat for an unchanged symlink; a real target or type change is still reported (and ancestor symlinks are never followed outside the worktree); on non-Unix, a symlink path component returns an error and is not followed.
 
 ### `-N, --intent-to-add`
 

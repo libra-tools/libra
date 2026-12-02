@@ -348,8 +348,29 @@ hard error (`LBR-CLI-003`, exit 129) that emits no envelope.
 | AI object listing | `--ai-list`, `--ai-list-types` | N/A | N/A |
 | JSON output | `--json` | No | No |
 | Object resolution | SHA-1/SHA-256, refs, `@`, `^N`/`~N`, typed/recursive peel, numeric reflog selectors, `REV:path` | full rev-parse syntax | Change IDs, revsets |
-| `--filters` | No | `--filters` (convert to/from external) | N/A |
-| `--textconv` | No | `--textconv` | N/A |
+| `--filters` | Rejected (`LBR-UNSUPPORTED-001`) | `--filters` (convert to/from external) | N/A |
+| `--textconv` | Rejected (`LBR-UNSUPPORTED-001`) | `--textconv` | N/A |
+
+### Unsupported Git Options
+
+The following Git `cat-file` options are hidden from `--help` and explicitly
+rejected before argument/mode checks or reading stdin with
+`LBR-UNSUPPORTED-001` (exit `128`, `error: option '<flag>' is not supported by libra cat-file`,
+with hint `see the cat-file row of COMPATIBILITY.md for the supported option set`):
+
+- `--textconv`
+- `--filters`
+- `--path=<path>`
+- `--use-mailmap`
+- `--mailmap`
+- `--filter=<filter-spec>`
+- `--allow-unknown-type`
+- `--unordered`
+
+Negated forms that select Git's default behavior are accepted as hidden no-ops:
+`--no-use-mailmap`, `--no-mailmap`, `--no-unordered`, `--no-filter`,
+`--no-path`, and `--no-allow-unknown-type`. (`--no-textconv` and
+`--no-filters` do not exist in Git and are not accepted.)
 
 ## Error Handling
 

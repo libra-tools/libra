@@ -3699,3 +3699,334 @@ fn checkout_overlay_rejections() {
         );
     }
 }
+
+// =========================================================================
+// CSR-04 (`checkout --ours` / `--theirs` / `-2` / `-3`, #703)
+// =========================================================================
+
+fn csr04_root_worktree_snapshot(root: &Path) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for name in ["f.txt", "d.txt"] {
+        let path = root.join(name);
+        if path.exists() {
+            entries.push((
+                name.to_string(),
+                fs::read_to_string(&path).expect("read worktree file"),
+            ));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// Fixture F04: base commit B (`f.txt`="base\n", `d.txt`="d\n"), branch `ours`
+/// (`f.txt`="ours\n", `d.txt`="d2\n"), branch `theirs` (`f.txt`="theirs\n",
+/// `d.txt` deleted), merged on `ours` to produce content conflict on `f.txt`
+/// (stages 1/2/3) and modify/delete conflict on `d.txt` (stages 1/2, no stage 3).
+fn csr04_setup_conflict_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("csr04 libra tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("f.txt"), "base\n").expect("write libra base f.txt");
+    fs::write(lp.join("d.txt"), "d\n").expect("write libra base d.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt", "d.txt"], lp),
+        "libra add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "libra commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "ours"], lp),
+        "libra create ours",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "theirs"], lp),
+        "libra create theirs",
+    );
+    fs::write(lp.join("f.txt"), "theirs\n").expect("write libra theirs f.txt");
+    fs::remove_file(lp.join("d.txt")).expect("remove libra theirs d.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add theirs");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], lp),
+        "libra commit theirs",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "ours"], lp),
+        "libra checkout ours",
+    );
+    fs::write(lp.join("f.txt"), "ours\n").expect("write libra ours f.txt");
+    fs::write(lp.join("d.txt"), "d2\n").expect("write libra ours d.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt", "d.txt"], lp),
+        "libra add ours",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], lp),
+        "libra commit ours",
+    );
+    let merge_out = run_libra_command(&["merge", "theirs"], lp);
+    assert!(
+        !merge_out.status.success(),
+        "libra merge theirs must conflict"
+    );
+
+    // Precondition assertion: f.txt has stages 1/2/3, d.txt has stages 1/2 and no stage 3.
+    let stage_lines = csr03_libra_index_snapshot(lp);
+    for stage in [1, 2, 3] {
+        assert!(
+            stage_lines
+                .iter()
+                .any(|line| line.contains(&format!(" {stage}\tf.txt"))),
+            "precondition failed: f.txt missing stage {stage}: {stage_lines:?}"
+        );
+    }
+    for stage in [1, 2] {
+        assert!(
+            stage_lines
+                .iter()
+                .any(|line| line.contains(&format!(" {stage}\td.txt"))),
+            "precondition failed: d.txt missing stage {stage}: {stage_lines:?}"
+        );
+    }
+    assert!(
+        !stage_lines.iter().any(|line| line.contains(" 3\td.txt")),
+        "precondition failed: d.txt must not have stage 3: {stage_lines:?}"
+    );
+
+    let git_repo = tempdir().expect("csr04 git tempdir");
+    let gp = git_repo.path();
+    for args in [
+        &["init", "-q", "-b", "ours", "."][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        assert!(
+            csr27a_run_git(gp, args, None).status.success(),
+            "git {args:?}"
+        );
+    }
+    fs::write(gp.join("f.txt"), "base\n").expect("write git base f.txt");
+    fs::write(gp.join("d.txt"), "d\n").expect("write git base d.txt");
+    assert!(
+        csr27a_run_git(gp, &["add", "f.txt", "d.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "base"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["checkout", "-q", "-b", "theirs"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), "theirs\n").expect("write git theirs f.txt");
+    fs::remove_file(gp.join("d.txt")).expect("remove git theirs d.txt");
+    assert!(csr27a_run_git(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "theirs"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["checkout", "-q", "ours"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), "ours\n").expect("write git ours f.txt");
+    fs::write(gp.join("d.txt"), "d2\n").expect("write git ours d.txt");
+    assert!(
+        csr27a_run_git(gp, &["add", "f.txt", "d.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "ours"], None)
+            .status
+            .success()
+    );
+    let git_merge = csr27a_run_git(gp, &["merge", "theirs"], None);
+    assert!(
+        !git_merge.status.success(),
+        "git merge theirs must conflict"
+    );
+
+    (libra_repo, git_repo)
+}
+
+/// CSR-04 (V1 / AC1–AC5): `--ours`, `--theirs`, `-2`, `-3` write stage 2/3 to
+/// the working tree matching Git verbatim, and `--theirs --no-overlay -- d.txt`
+/// deletes a modify/delete path without stage 3 while leaving index stages intact.
+#[test]
+fn checkout_ours_theirs_write_stage() {
+    // AC1: `--ours -- f.txt`
+    let git_ac1_bytes = {
+        let (libra_repo, git_repo) = csr04_setup_conflict_pair();
+        let g_out = csr27a_run_git(
+            git_repo.path(),
+            &["checkout", "--ours", "--", "f.txt"],
+            None,
+        );
+        assert!(g_out.status.success(), "git AC1 failed");
+        let expected = fs::read_to_string(git_repo.path().join("f.txt")).expect("git f.txt");
+
+        let l_out = run_libra_command(&["checkout", "--ours", "--", "f.txt"], libra_repo.path());
+        assert_cli_success(&l_out, "AC1 libra checkout --ours -- f.txt");
+        let actual = fs::read_to_string(libra_repo.path().join("f.txt")).expect("libra f.txt");
+        assert_eq!(actual, expected, "AC1 f.txt mismatch vs Git");
+        assert_eq!(actual, "ours\n");
+        expected
+    };
+
+    // AC2: `--theirs -- f.txt` (distinct from AC1 Git expectation)
+    {
+        let (libra_repo, git_repo) = csr04_setup_conflict_pair();
+        let g_out = csr27a_run_git(
+            git_repo.path(),
+            &["checkout", "--theirs", "--", "f.txt"],
+            None,
+        );
+        assert!(g_out.status.success(), "git AC2 failed");
+        let expected = fs::read_to_string(git_repo.path().join("f.txt")).expect("git f.txt");
+        assert_ne!(
+            expected, git_ac1_bytes,
+            "AC2 control: --theirs must differ from --ours"
+        );
+
+        let l_out = run_libra_command(&["checkout", "--theirs", "--", "f.txt"], libra_repo.path());
+        assert_cli_success(&l_out, "AC2 libra checkout --theirs -- f.txt");
+        let actual = fs::read_to_string(libra_repo.path().join("f.txt")).expect("libra f.txt");
+        assert_eq!(actual, expected, "AC2 f.txt mismatch vs Git");
+        assert_eq!(actual, "theirs\n");
+    }
+
+    // AC3: `-2 -- f.txt`
+    {
+        let (libra_repo, git_repo) = csr04_setup_conflict_pair();
+        let g_out = csr27a_run_git(git_repo.path(), &["checkout", "-2", "--", "f.txt"], None);
+        assert!(g_out.status.success(), "git AC3 failed");
+        let expected = fs::read_to_string(git_repo.path().join("f.txt")).expect("git f.txt");
+
+        let l_out = run_libra_command(&["checkout", "-2", "--", "f.txt"], libra_repo.path());
+        assert_cli_success(&l_out, "AC3 libra checkout -2 -- f.txt");
+        let actual = fs::read_to_string(libra_repo.path().join("f.txt")).expect("libra f.txt");
+        assert_eq!(actual, expected, "AC3 f.txt mismatch vs Git");
+    }
+
+    // AC4: `-3 -- f.txt`
+    {
+        let (libra_repo, git_repo) = csr04_setup_conflict_pair();
+        let g_out = csr27a_run_git(git_repo.path(), &["checkout", "-3", "--", "f.txt"], None);
+        assert!(g_out.status.success(), "git AC4 failed");
+        let expected = fs::read_to_string(git_repo.path().join("f.txt")).expect("git f.txt");
+
+        let l_out = run_libra_command(&["checkout", "-3", "--", "f.txt"], libra_repo.path());
+        assert_cli_success(&l_out, "AC4 libra checkout -3 -- f.txt");
+        let actual = fs::read_to_string(libra_repo.path().join("f.txt")).expect("libra f.txt");
+        assert_eq!(actual, expected, "AC4 f.txt mismatch vs Git");
+    }
+
+    // AC5: `--theirs --no-overlay -- d.txt` deletes d.txt from worktree and matches Git S.wt & S.idx.
+    {
+        let (libra_repo, git_repo) = csr04_setup_conflict_pair();
+        let g_out = csr27a_run_git(
+            git_repo.path(),
+            &["checkout", "--theirs", "--no-overlay", "--", "d.txt"],
+            None,
+        );
+        let l_out = run_libra_command(
+            &["checkout", "--theirs", "--no-overlay", "--", "d.txt"],
+            libra_repo.path(),
+        );
+        assert_eq!(
+            l_out.status.code(),
+            g_out.status.code(),
+            "AC5 exit code mismatch vs Git; stderr: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        assert!(
+            !libra_repo.path().join("d.txt").exists(),
+            "AC5 d.txt must be deleted from worktree"
+        );
+        assert_eq!(
+            csr04_root_worktree_snapshot(libra_repo.path()),
+            csr04_root_worktree_snapshot(git_repo.path()),
+            "AC5 S.wt mismatch vs Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(libra_repo.path()),
+            csr03_git_index_snapshot(git_repo.path()),
+            "AC5 S.idx mismatch vs Git"
+        );
+    }
+}
+
+/// CSR-04 (V2 / AC6–AC7): `--ours HEAD -- f.txt` and `--theirs -b x` are
+/// rejected with `LBR-CLI-002` and leave repository state unchanged.
+#[test]
+fn checkout_ours_theirs_rejections() {
+    let (libra_repo, _git_repo) = csr04_setup_conflict_pair();
+    let lp = libra_repo.path();
+
+    let wt_before = csr04_root_worktree_snapshot(lp);
+    let idx_before = csr03_libra_index_snapshot(lp);
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+
+    // AC6: `--ours HEAD -- f.txt` -> LBR-CLI-002, state unchanged.
+    {
+        let out = run_libra_command(&["checkout", "--ours", "HEAD", "--", "f.txt"], lp);
+        assert!(!out.status.success(), "AC6 --ours HEAD -- f.txt must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC6 expected LBR-CLI-002, got stderr: {stderr}"
+        );
+        assert_eq!(
+            csr04_root_worktree_snapshot(lp),
+            wt_before,
+            "AC6 wt unchanged"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC6 idx unchanged"
+        );
+    }
+
+    // AC7: `--theirs -b x` -> LBR-CLI-002, no `refs/heads/x`, state unchanged.
+    {
+        let out = run_libra_command(&["checkout", "--theirs", "-b", "x"], lp);
+        assert!(!out.status.success(), "AC7 --theirs -b x must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC7 expected LBR-CLI-002, got stderr: {stderr}"
+        );
+        let ref_check = run_libra_command(&["show-ref", "--verify", "refs/heads/x"], lp);
+        assert!(!ref_check.status.success(), "AC7 must not create branch x");
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout)
+                .trim(),
+            head_before,
+            "AC7 HEAD unchanged"
+        );
+        assert_eq!(
+            csr04_root_worktree_snapshot(lp),
+            wt_before,
+            "AC7 wt unchanged"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC7 idx unchanged"
+        );
+    }
+}

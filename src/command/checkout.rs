@@ -112,6 +112,14 @@ pub struct CheckoutArgs {
     #[clap(long = "no-overlay", overrides_with = "overlay")]
     no_overlay: bool,
 
+    /// Check out stage #2 (ours) for unmerged paths
+    #[clap(short = '2', long = "ours", conflicts_with = "theirs")]
+    ours: bool,
+
+    /// Check out stage #3 (theirs) for unmerged paths
+    #[clap(short = '3', long = "theirs", conflicts_with = "ours")]
+    theirs: bool,
+
     /// Interactively select hunks to check out from the index or a tree-ish
     #[clap(short = 'p', long = "patch")]
     patch: bool,
@@ -419,6 +427,14 @@ async fn run_checkout(
     if args.overlay || args.no_overlay {
         return Err(CheckoutError::DelegatedCli(
             CliError::command_usage("'--[no]-overlay' cannot be used with switching branches")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
+
+    if args.ours || args.theirs {
+        let flag = if args.ours { "--ours" } else { "--theirs" };
+        return Err(CheckoutError::DelegatedCli(
+            CliError::command_usage(format!("'{flag}' cannot be used with switching branches"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         ));
     }
@@ -831,16 +847,19 @@ async fn disambiguate_path_argument(args: &mut CheckoutArgs) {
     args.pathspec = vec![token];
 }
 
-/// Whether `token` names an index entry (exactly, or as a directory prefix).
+/// Whether `token` names an index entry (exactly, or as a directory prefix),
+/// including unmerged conflict stages (1..=3).
 fn index_matches_path(token: &str) -> bool {
     let Ok(index) = git_internal::internal::index::Index::load(crate::utils::path::index()) else {
         return false;
     };
     let prefix = format!("{}/", token.trim_end_matches('/'));
-    index
-        .tracked_entries(0)
-        .into_iter()
-        .any(|entry| entry.name == token || entry.name.starts_with(&prefix))
+    (0..=3).any(|stage| {
+        index
+            .tracked_entries(stage)
+            .into_iter()
+            .any(|entry| entry.name == token || entry.name.starts_with(&prefix))
+    })
 }
 
 async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, CheckoutError> {
@@ -852,6 +871,29 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
     }
     if args.orphan_branch.is_some() {
         return Err(CheckoutError::InvalidPathMode("--orphan".to_string()));
+    }
+    if args.ours || args.theirs {
+        let flag = if args.ours { "--ours" } else { "--theirs" };
+        if args.patch {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::command_usage(format!(
+                    "options '{flag}' and '--patch' cannot be used together"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
+        if args.branch.is_some() {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::command_usage(format!("'{flag}' cannot be used with a tree-ish"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
+        if args.detach {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::command_usage(format!("'{flag}' cannot be used with '--detach'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            ));
+        }
     }
 
     if args.patch {
@@ -891,8 +933,8 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
     let restore_args = RestoreArgs {
         overlay,
         no_overlay: args.no_overlay,
-        ours: false,
-        theirs: false,
+        ours: args.ours,
+        theirs: args.theirs,
         ignore_unmerged: false,
         merge: false,
         conflict: None,

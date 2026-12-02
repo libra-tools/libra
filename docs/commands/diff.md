@@ -82,7 +82,11 @@ Unified hunk headers follow Git's canonical form on every patch surface (`diff`,
 `stash show -p`): a one-line side omits `,1` (`@@ -1 +1 @@`), an empty side
 anchors at the preceding line and uses 0 at the start of a file
 (`@@ -0,0 +1,3 @@`, `@@ -1 +0,0 @@`), and otherwise the form is
-`@@ -<start>,<count> +<start>,<count> @@`. Only a truly deleted file renders
+`@@ -<start>,<count> +<start>,<count> @@`. When a preceding function-header line
+exists in the old file, unified hunk headers append that context (`@@ ... @@ <func>`):
+`libra diff` resolves `.gitattributes` `diff=<driver>` and reads `diff.<driver>.xfuncname`
+(or `diff.<driver>.funcname`) per path, falling back to the default rule (lines starting
+with an ASCII letter, `_`, or `$`). Only a truly deleted file renders
 `deleted file mode` and `+++ /dev/null`; a file emptied but still present keeps
 `+++ b/<path>`. `libra apply` and `libra am` accept both this canonical form and
 older explicit-count headers.

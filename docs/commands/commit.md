@@ -309,7 +309,11 @@ commit closed). Like Git, `-a` also re-records the index stat of tracked files w
 unchanged, so a file that was only touched is not reported by `diff-files`/`diff-index` after
 the commit. Unlike Git, which rolls the refresh back when the commit is refused, Libra writes
 the index before the commit runs (as it does for auto-staged content), so the refreshed stat is
-kept even when `commit -a` then stops with `nothing to commit`.
+kept even when `commit -a` then stops with `nothing to commit`. If a non-`NotFound`
+stat/read I/O error occurs while refreshing an unchanged tracked entry during `commit -a`,
+`commit` fails closed with a non-zero exit status, reports the failing repository-relative
+path and states that the `index is not updated`, and leaves the on-disk `.libra/index` bytes
+unchanged.
 
 Removing the LAST tracked file is still a real change to commit: even though the index
 becomes empty, `commit -a` (or `libra add -A && libra commit`) records the deletion rather

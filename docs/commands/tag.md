@@ -5,7 +5,7 @@ Create, list, or delete tags.
 ## Synopsis
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [-s]
+libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [-s | -u <key-id>]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -34,12 +34,13 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | `-F` | `--file` | `<file>` | Create an annotated tag, reading the message from a file (`-` for stdin). Conflicts with `-m`. |
 | `-e` | `--edit` | | Open an editor to compose or edit the annotated-tag message. With `-m`/`-F` the editor is pre-filled with that message; without them it composes a new one. `-a` alone is the same editor path. Comment lines are stripped; an empty result aborts. |
 | | `--trailer` | `<token>[(=|:)<value>]` | Append a trailer line to the annotated-tag message (may be repeated; implies an annotated tag). Parsed with Git's `trailer.c` token grammar (ASCII alphanumerics and `-` followed by optional spaces/tabs and `=` or `:` split into `<token>: <value>`, or `<token>:` when the value is empty; leading whitespace or non-token characters before a separator treat the trimmed argument as a token with an empty value). All `--trailer` arguments are validated before any write or editor launch (`empty --trailer argument` and `invalid trailer '<arg>': missing key before separator`). Placed via `append_trailers` (joining an existing trailer block or starting a new paragraph); without `-m`/`-F` or with `-e`, the normalized trailers seed the editor template. `trailer.<token>.*` configuration is not supported. |
-| `-f` | `--force` | | Overwrite an existing tag |
+| `-f` | `--force` | | Overwrite an existing tag. Existence is checked before reading `-F` or launching the editor (when `-f` is not set, an existing tag aborts immediately without running the editor). On the `-f` editor path without `-m`/`-F`, an existing annotated tag's unsigned body (stripped via `tag_message_without_signature`) seeds the editor template so leaving it unchanged reuses the body; overwriting a lightweight tag starts with an empty template. When `-f` changes the tag ref value, human output prints `Updated tag '<name>' (was <old-short-id>)` (keeping `Created … tag …` when the target hash is unchanged; `--json` shape is unchanged). |
 | `-n` | `--n-lines` | `[<num>]` | Print up to `<num>` annotation lines per tag when listing (`-n[<num>]` / `--n-lines[=<num>]`; value must be attached, bare `-n` defaults to `1`, `-n0` prints names only). Migration note: `-n 2` now treats `2` as a list pattern — write `-n2` instead. |
 | `-i` | `--ignore-case` | | Match list patterns and sort tag names case-insensitively (ASCII case folding only; takes effect in list mode and is ignored in create mode) |
 | | `--points-at` | `[<object>]` | List only tags pointing at the given object (defaults to `HEAD` when omitted); implies list mode. This option may be given more than once to list tags matching any of the given objects (union). The argument itself is not peeled — naming an annotated tag matches that tag object and any nested tags pointing to it (use `<tag>^{}` to match the peeled commit), and tree or blob objects are accepted as well. Each tag matches if its ref value or any object along its tag peel chain equals one of the target objects. |
-| `-s` | `--sign` | | Sign the annotated tag with a vault PGP key (requires `-m`; not Git GPG-interoperable) |
-| | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins). Tags are unsigned by default, so on its own this is a no-op. |
+| `-s` | `--sign` | | Sign the annotated tag with the repository's vault PGP key. Implies an annotated tag: accepts `-m`, `-F`, or opens an editor when neither is given (not Git GPG-interoperable). |
+| `-u` | `--local-user` | `<key-id>` | Implies `-s`/`--sign` and signs with the repository's vault PGP key. The `<key-id>` argument is accepted for Git compatibility and ignored, and `-u`/`--local-user` always signs even if `--no-sign` also appears on the command line. |
+| | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins; does not override `-u`/`--local-user`). Tags are unsigned by default, so on its own this is a no-op. |
 | `-v` | `--verify` | `[<name>...]` | Verify zero or more tags: verifies each named tag against the repository's configured vault PGP public keys (active, generated, or historical; zero names succeeds with no output; prints `Good signature for tag '<name>'` for each valid tag; reports failures as `error:` lines and exits 1 if any tag fails) |
 | | `--contains` | `<commit>` | List only tags whose tip has `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
 | | `--no-contains` | `<commit>` | List only tags whose tip does not have `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
@@ -125,6 +126,7 @@ libra tag --json v1.0                 # Structured JSON output for agents
 - `libra tag v1.0`: `Created lightweight tag 'v1.0' at abc1234`
 - `libra tag v1.0 HEAD~1`: `Created lightweight tag 'v1.0' at <short id of HEAD~1>`
 - `libra tag -m "msg" v1.0`: `Created annotated tag 'v1.0' at abc1234`
+- `libra tag -f v1.0 HEAD~1` (when ref value changes): `Updated tag 'v1.0' (was abc1234)` (when the ref value is unchanged, keeps `Created lightweight/annotated tag 'v1.0' at abc1234`)
 - `libra tag -d v1.0`: `Deleted tag 'v1.0' (was abc1234)`
 - The default create path preserves the current human-readable output
 
@@ -219,7 +221,7 @@ rotation stay verifiable. Revocation and expiry are evaluated at the **signature
 time**: a tag signed while the key was still valid keeps verifying, while a signature made after
 the key was revoked or had expired is refused.
 
-Signing requires `-m` (clap `requires = "message"`); `-e` can then further edit that `-m` message, but `-s` does not accept `-F` or an editor-only message.
+`-s`/`--sign` implies an annotated tag and accepts `-m`, `-F`, or opens an editor when neither is given. `-u`/`--local-user <key-id>` implies `-s` (always signing even when `--no-sign` is also given), accepting and ignoring `<key-id>` for Git CLI compatibility. Libra intentionally does **not** read `GNUPGHOME`, `user.signingkey`, or `gpg.program`; all signing and verification operate exclusively through the repository vault, so signing failures come only from vault state (for example a missing unseal key).
 
 ### `--verify`
 
@@ -244,7 +246,7 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Column layout | `git tag --column[=<options>]` | `libra tag --column[=<options>]` (always/auto/never + column/row/plain + dense/nodense; `--no-column` countermands) | N/A |
 | Delete | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | Force overwrite | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>` (always overwrites) |
-| Sign tag | `git tag -s <name>` | `libra tag -s -m "msg" <name>` (vault PGP; requires `-m`, not Git GPG-interoperable) | N/A |
+| Sign tag | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>` (vault PGP; implies annotated, accepts `-m`/`-F`/editor; `<key-id>` ignored; not Git GPG-interoperable) | N/A |
 | Verify tag | `git tag -v [<name>...]` | `libra tag -v [<name>...]` (vault PGP) | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 
@@ -265,8 +267,8 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Duplicate existing tag name on delete (`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`) | `LBR-CLI-002` | -- (exit 1; entire batch is rejected with zero deletions, `details.duplicates` lists the duplicates) |
 | Unresolvable `--points-at` object (`error: malformed object name '<x>'`) | `LBR-CLI-003` | -- (exit 129, matches Git) |
 | Unresolvable `--contains`/`--no-contains`/`--merged`/`--no-merged` object (`fatal: not a valid object name: '<x>'`) | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| Missing tag name for --message/--file/--edit/--annotate/--trailer/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate"; for `--trailer`: "tag name is required when using --trailer") |
-| `-m`/`-F`/`-e`/`-a`/`--trailer` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag" |
+| Missing tag name for --message/--file/--edit/--annotate/--trailer/--sign/--local-user/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (each option reports that a tag name is required) |
+| `-m`/`-F`/`-e`/`-a`/`--trailer`/`-s`/`-u` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag" |
 | Empty `--trailer` argument (`fatal: empty --trailer argument`) | `LBR-CLI-002` | -- (exit 129; Git prints `error:` + `fatal:` and exits 128. Validated before any write or editor launch) |
 | Missing key before `=` or `:` in `--trailer` (`fatal: invalid trailer '<arg>': missing key before separator`) | `LBR-CLI-002` | -- (exit 129; Git prints `error:` + `fatal:` and exits 128. Validated before any write or editor launch) |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` combined with `-d` or `-v`: "the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | -- (exit 129; Git exits 128. Checked in Git's option order before opening the repository, so `-d --points-at nosuch <tag>` reports the list-only mode error instead of `malformed object name`) |

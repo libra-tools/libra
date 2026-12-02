@@ -52,8 +52,11 @@ use rev_list_output::{
 #[cfg(test)]
 use rev_list_output::{format_rev_list_object, format_rev_list_object_nul, indent_commit_message};
 use rev_list_spec::{
-    collect_date_priority_selection, resolve_revision_selection, single_positive_tip_spec,
+    RevListArgvItem, classify_positional_specs, collect_date_priority_selection,
+    resolve_revision_selection, single_positive_tip_spec,
 };
+#[cfg(test)]
+use rev_list_spec::{RevProbeResult, classify_rev_list_items};
 
 /// `--missing=<action>` (Git's rev-list missing-object policy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -103,6 +106,11 @@ pub struct RevListArgs {
     /// explicit revisions.
     #[clap(long)]
     pub all: bool,
+
+    /// Reverse the meaning of the `^` prefix for following revision specifiers
+    /// (order-sensitive evaluation lands with RL-06).
+    #[clap(long = "not", action = clap::ArgAction::Count)]
+    pub not: u8,
 
     /// Show commits in committer-date order (newest first). This is Libra's
     /// default ordering, so the flag is accepted for Git compatibility and
@@ -545,6 +553,109 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     }
 }
 
+fn is_global_option_token(token: &str, rev_list_cmd: &clap::Command) -> bool {
+    if let Some(long_body) = token.strip_prefix("--") {
+        let name = long_body
+            .split_once('=')
+            .map_or(long_body, |(name, _)| name);
+        return rev_list_cmd.get_arguments().any(|arg| {
+            arg.is_global_set()
+                && (arg.get_long() == Some(name)
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.into_iter().any(|alias| alias == name)))
+        });
+    }
+    if let Some(cluster) = token.strip_prefix('-')
+        && !cluster.is_empty()
+    {
+        for ch in cluster.chars() {
+            let Some(arg) = rev_list_cmd.get_arguments().find(|arg| {
+                arg.get_short() == Some(ch)
+                    || arg
+                        .get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.into_iter().any(|alias| alias == ch))
+            }) else {
+                return false;
+            };
+            if !arg.is_global_set() {
+                return false;
+            }
+            if arg.get_action().takes_values() && !arg.is_require_equals_set() {
+                return true;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Scan the process argv after `rev-list` up to the first `--` so RL-05 can
+/// enforce option ordering after implicit paths and detect bare `--` even when
+/// no path follows it (`rev-list HEAD .. --`).
+fn scan_rev_list_argv_items(
+    raw_args: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<(Vec<RevListArgvItem>, bool)> {
+    let mut built = root_cmd.clone();
+    built.build();
+    let mut idx = 1usize;
+    let mut sub_idx = None;
+    while idx < raw_args.len() {
+        if raw_args[idx] == "--" {
+            if raw_args.get(idx + 1).is_some_and(|arg| arg == "rev-list") {
+                sub_idx = Some(idx + 1);
+            }
+            break;
+        }
+        let span = crate::command::rev_list_input::option_value_span(raw_args, idx, &built);
+        if span > 0 {
+            idx += span;
+            continue;
+        }
+        if raw_args[idx] == "rev-list" {
+            sub_idx = Some(idx);
+        }
+        break;
+    }
+    let sub_idx = sub_idx?;
+    let rev_list_cmd = built.find_subcommand("rev-list")?;
+
+    let mut items = Vec::new();
+    let mut saw_dash_dash = false;
+    let mut i = sub_idx + 1;
+    while i < raw_args.len() {
+        if raw_args[i] == "--" {
+            saw_dash_dash = true;
+            break;
+        }
+        let span = crate::command::rev_list_input::option_value_span(raw_args, i, rev_list_cmd);
+        if span > 0 {
+            let raw = raw_args[i].to_string_lossy().into_owned();
+            let is_global = is_global_option_token(&raw, rev_list_cmd);
+            items.push(RevListArgvItem::Option { raw, is_global });
+            i += span;
+            continue;
+        }
+        if let Some(text) = raw_args[i].to_str()
+            && text.starts_with('-')
+            && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            items.push(RevListArgvItem::Option {
+                raw: text.to_string(),
+                is_global: false,
+            });
+            i += 1;
+            continue;
+        }
+        items.push(RevListArgvItem::Positional(
+            raw_args[i].to_string_lossy().into_owned(),
+        ));
+        i += 1;
+    }
+    Some((items, saw_dash_dash))
+}
+
 async fn resolve_rev_list(
     args: &RevListArgs,
     counts: ResolvedRevListCounts,
@@ -554,14 +665,61 @@ async fn resolve_rev_list(
     log::reset_log_debug_counters();
     let _log_debug_hooks = log::LogDebugHookGuard;
 
+    // RL-05 / ADR-RL-05: disambiguate positional arguments before `--` into
+    // revisions and implicit working-tree paths, rejecting options after
+    // implicit paths (except global flags) and checking `--` semantics.
+    let raw_argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let root_cmd = crate::cli::build_cli_command();
+    let (argv_items, saw_dash_dash) = match scan_rev_list_argv_items(&raw_argv, &root_cmd) {
+        Some((items, dash_dash)) => {
+            let scanned_positionals = items
+                .iter()
+                .filter(|item| matches!(item, RevListArgvItem::Positional(_)))
+                .count();
+            if scanned_positionals == args.specs.len() {
+                (items, dash_dash)
+            } else {
+                (
+                    args.specs
+                        .iter()
+                        .cloned()
+                        .map(RevListArgvItem::Positional)
+                        .collect(),
+                    !args.pathspecs.is_empty(),
+                )
+            }
+        }
+        None => (
+            args.specs
+                .iter()
+                .cloned()
+                .map(RevListArgvItem::Positional)
+                .collect(),
+            !args.pathspecs.is_empty(),
+        ),
+    };
+    let (classified_revs, implicit_paths) =
+        classify_positional_specs(&argv_items, saw_dash_dash).await?;
+
+    if args.not > 0 {
+        return Err(
+            CliError::fatal("option '--not' is not implemented yet in libra rev-list")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::Unsupported),
+        );
+    }
+
+    let mut effective_pathspecs = implicit_paths;
+    effective_pathspecs.extend(args.pathspecs.iter().cloned());
+
     // `--all` seeds the walk with every ref tip; explicit specs (incl `^`
     // exclusions) are appended so they still apply.
     let specs = if args.all {
         let mut specs = all_ref_specs().await?;
-        specs.extend(args.specs.iter().cloned());
+        specs.extend(classified_revs.iter().cloned());
         specs
     } else {
-        args.specs.clone()
+        classified_revs.clone()
     };
 
     // Whitelist: only a bare single positive tip with options ⊆
@@ -570,7 +728,9 @@ async fn resolve_rev_list(
     // path so filters cannot early-stop before matching `max_count` results.
     let no_walk = !args.do_walk && args.no_walk.is_some();
     let unsorted = !args.do_walk && args.no_walk.as_deref() == Some("unsorted");
-    let selection = if let Some(tip) = date_priority_walker_tip(args) {
+    let selection = if let Some(tip) =
+        date_priority_walker_tip(args, &classified_revs, effective_pathspecs.is_empty())
+    {
         collect_date_priority_selection(&tip, args.first_parent, counts.skip, counts.max_count)
             .await?
     } else {
@@ -583,7 +743,7 @@ async fn resolve_rev_list(
     };
     let commits = selection.commits;
     let children = build_rev_list_children(&commits);
-    let commits = filter_commits_by_pathspecs(commits, &args.pathspecs).await?;
+    let commits = filter_commits_by_pathspecs(commits, &effective_pathspecs).await?;
     let commits = attach_cherry_metadata(commits, &selection.sides);
     let commits = apply_cherry_filters(commits, args)?;
     let time_window = rev_list_time_window(args)?;
@@ -634,8 +794,7 @@ async fn resolve_rev_list(
         // Normalize pathspecs the same way the commit-level filter does
         // (`util::to_workdir_path`) so the object walk compares git-compatible
         // spellings (e.g. `./src`) against the workdir-relative tree paths.
-        let normalized_pathspecs: Vec<String> = args
-            .pathspecs
+        let normalized_pathspecs: Vec<String> = effective_pathspecs
             .iter()
             .map(|spec| {
                 util::to_workdir_path(spec)
@@ -813,7 +972,7 @@ async fn resolve_rev_list(
         author: args.author.clone(),
         committer: args.committer.clone(),
         grep: args.grep.clone(),
-        pathspecs: args.pathspecs.clone(),
+        pathspecs: effective_pathspecs,
         left_right: args.left_right,
         left_only: args.left_only,
         right_only: args.right_only,
@@ -839,7 +998,11 @@ async fn resolve_rev_list(
 /// `first_parent`, `date_order`} and there is exactly one positive revision tip.
 /// Fail-closed: every other `RevListArgs` field keeps the full
 /// `sort_rev_list_commits` path so filter-then-limit cannot under-count.
-fn date_priority_walker_tip(args: &RevListArgs) -> Option<String> {
+fn date_priority_walker_tip(
+    args: &RevListArgs,
+    classified_revs: &[String],
+    pathspecs_empty: bool,
+) -> Option<String> {
     let disallowed = args.count
         || args.objects
         || args.objects_edge
@@ -850,6 +1013,7 @@ fn date_priority_walker_tip(args: &RevListArgs) -> Option<String> {
         || args.boundary
         || args.reverse
         || args.all
+        || args.not > 0
         || args.left_right
         || args.left_only
         || args.right_only
@@ -867,12 +1031,14 @@ fn date_priority_walker_tip(args: &RevListArgs) -> Option<String> {
         || !args.max_parents.is_empty()
         || args.no_min_parents
         || args.no_max_parents
-        || !args.pathspecs.is_empty();
+        || (!args.do_walk && args.no_walk.is_some())
+        || args.disk_usage.is_some()
+        || !pathspecs_empty;
     if disallowed {
         return None;
     }
     // `date_order`, `first_parent`, `max_count`, and `skip` are the whitelist.
-    single_positive_tip_spec(&args.specs, true)
+    single_positive_tip_spec(classified_revs, true)
 }
 
 /// Enumerate the tree and blob objects reachable from the printed commits for

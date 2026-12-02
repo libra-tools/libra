@@ -26,6 +26,7 @@ EXAMPLES:
     libra diff-tree <tree-a> <tree-b>              Diff between two trees/commits
     libra diff-tree <commit> --no-commit-id        Diff a commit without printing its commit id header
     libra diff-tree --no-commit-id --stat -p HEAD  Show diffstat followed by patch without commit id
+    libra diff-tree --full-index -p HEAD           Show full blob object ids on patch index lines
     libra diff-tree <a> <b> -- src/                Limit the diff to a path";
 
 pub const DIFF_INDEX_EXAMPLES: &str = "\
@@ -57,6 +58,10 @@ pub struct DiffTreeArgs {
     /// a blank line, and the patch from a single diff pass.
     #[clap(long = "stat")]
     pub stat: bool,
+    /// Show the full pre- and post-image blob object names on the `index` line
+    /// instead of abbreviated hashes (patch output only).
+    #[clap(long = "full-index")]
+    pub full_index: bool,
     /// Suppress the diff body (raw/patch) entirely.
     #[clap(short = 's', long = "no-patch")]
     pub no_patch: bool,
@@ -673,6 +678,9 @@ async fn execute_tree_delegated(
     if let Some(out_path) = &args.output {
         argv.push("--output".to_string());
         argv.push(out_path.clone());
+    }
+    if args.full_index {
+        argv.push("--full-index".to_string());
     }
 
     push_output_mode(

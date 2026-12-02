@@ -70,7 +70,7 @@ a NUL byte is still rejected before driver dispatch.
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `--object-id` | Treat `<current>`, `<base>`, and `<other>` as object identifiers rather than working-tree files. Current stage supports read-only clean `-p` merges inside a normal SHA-1 or SHA-256 worktree using full blob OIDs (40-hex SHA-1 or 64-hex SHA-256 matching the selected repository's hash format) and/or canonical repo-root `:path` index specs (reading stage 0 from the selected repository's own index; missing/non-blob OIDs or missing index paths fail with exit `128` before merging, and object store/index/refs/worktree remain unchanged). Pre-parse validation explicitly rejects absolute paths, `..` traversal, stage specs `:0:`–`:3:`, revision/tree expressions, and search expressions without falling back to filesystem paths. Linked worktrees, conflicts, non-`-p` blob writes, and `--json`/`--machine` with `--object-id` are explicitly rejected as not yet implemented. | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
+| `--object-id` | Treat `<current>`, `<base>`, and `<other>` as object identifiers rather than working-tree files. Current stage supports read-only `-p` merges (both clean merges exiting `0` and conflicts emitting markers with default raw-spec or `-L` labels and exiting `1`) inside a normal SHA-1 or SHA-256 worktree using full blob OIDs (40-hex SHA-1 or 64-hex SHA-256 matching the selected repository's hash format) and/or canonical repo-root `:path` index specs (reading stage 0 from the selected repository's own index using its active hash format; hash-kind OID length mismatches, mismatched-format indexes, missing/non-blob OIDs, or missing index paths fail with exit `128` before merging, and object store/index/refs/worktree remain unchanged). Pre-parse validation explicitly rejects absolute paths, `..` traversal, stage specs `:0:`–`:3:`, revision/tree expressions, and search expressions without falling back to filesystem paths. Linked worktrees, non-`-p` blob writes, and `--json`/`--machine` with `--object-id` are explicitly rejected as not yet implemented. | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
 | `-p`, `--stdout` | Print the merged result to stdout; do not modify `<current>`. | `libra merge-file -p a b c` |
 | `--diff3` | Include the `<base>` section in conflict markers. | `libra merge-file --diff3 -p a b c` |
 | `--diff-algorithm <ALGORITHM>` | Select the diff backend for three-way merging: `myers` (or `default`) or `histogram`. Unknown values fail with exit `129` (`LBR-CLI-002`) before writing; `minimal` and `patience` fail with exit `128` (`LBR-UNSUPPORTED-001`). | `libra merge-file --diff-algorithm=histogram -p ours.c base.c theirs.c` |
@@ -119,8 +119,10 @@ when `<current>` lacks a trailing newline), `--marker-size <n>` widens the
 marker lines (default 7), `--diff-algorithm` supports `myers`/`default` and
 `histogram` (`minimal`/`patience` deferred), and default `merge` style applies
 `XDL_MERGE_ZEALOUS_ALNUM` conflict hunk simplification. `--object-id` currently
-supports read-only clean `-p` merges in normal SHA-1 and SHA-256 worktrees for
-full blob OIDs and canonical `:path` index entries (linked worktrees, conflicts,
-non-`-p` persistence, and structured output with `--object-id` remain deferred).
+supports read-only `-p` merges (clean and conflict output with default or `-L`
+labels, plus hash-kind length/format mismatch refusal) in normal SHA-1 and
+SHA-256 worktrees for full blob OIDs and canonical `:path` index entries (linked
+worktrees, non-`-p` persistence, and structured output with `--object-id` remain
+deferred).
 The conflict exit code is fixed at `1` (Git reports the conflict count), and
 `merge.conflictStyle=zdiff3` is not yet supported.

@@ -599,6 +599,137 @@ impl Reflog {
         Self::rename_reflog_with_conn(db, old_ref_name, new_ref_name, None).await
     }
 
+    /// Copy all reflog entries from `src_ref_name` to `dst_ref_name` inside an
+    /// existing connection/transaction, preserving every non-ID field in
+    /// ascending `id` order and optionally appending a final `append_context`
+    /// entry on `dst_ref_name` while leaving `src_ref_name` untouched.
+    ///
+    /// When `src_ref_name == dst_ref_name` (same-name branch copy, BR-12), all
+    /// existing rows are left intact in place and only `append_context` (if
+    /// provided) is appended.
+    pub async fn copy_reflog_with_conn<C: ConnectionTrait>(
+        db: &C,
+        src_ref_name: &str,
+        dst_ref_name: &str,
+        append_context: Option<&ReflogContext>,
+    ) -> Result<(), ReflogError> {
+        ensure_reflog_table_exists(db).await?;
+
+        let existing_src = Self::scope_head(
+            reflog::Entity::find().filter(reflog::Column::RefName.eq(src_ref_name)),
+            src_ref_name,
+        )
+        .order_by_asc(reflog::Column::Id)
+        .all(db)
+        .await?;
+
+        let mut max_src_ts: i64 = existing_src
+            .iter()
+            .map(|row| row.timestamp)
+            .max()
+            .unwrap_or(0);
+
+        if src_ref_name != dst_ref_name {
+            // Clear any pre-existing destination reflog rows (for example when
+            // force-overwriting a destination branch with `-C`).
+            let existing_dst = Self::scope_head(
+                reflog::Entity::find().filter(reflog::Column::RefName.eq(dst_ref_name)),
+                dst_ref_name,
+            )
+            .all(db)
+            .await?;
+            for row in existing_dst {
+                let active: ActiveModel = row.into();
+                for attempt in 0..=SQLITE_BUSY_MAX_RETRIES {
+                    match active.clone().delete(db).await {
+                        Ok(_) => break,
+                        Err(err) if is_sqlite_busy(&err) && attempt < SQLITE_BUSY_MAX_RETRIES => {
+                            sleep(Duration::from_millis(
+                                SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
+                            ))
+                            .await;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+
+            for row in &existing_src {
+                if row.timestamp > max_src_ts {
+                    max_src_ts = row.timestamp;
+                }
+                let copied = ActiveModel {
+                    ref_name: Set(dst_ref_name.to_string()),
+                    old_oid: Set(row.old_oid.clone()),
+                    new_oid: Set(row.new_oid.clone()),
+                    committer_name: Set(row.committer_name.clone()),
+                    committer_email: Set(row.committer_email.clone()),
+                    timestamp: Set(row.timestamp),
+                    action: Set(row.action.clone()),
+                    message: Set(row.message.clone()),
+                    worktree_id: Set(row.worktree_id.clone()),
+                    ..Default::default()
+                };
+                for attempt in 0..=SQLITE_BUSY_MAX_RETRIES {
+                    match copied.clone().insert(db).await {
+                        Ok(_) => break,
+                        Err(err) if is_sqlite_busy(&err) && attempt < SQLITE_BUSY_MAX_RETRIES => {
+                            sleep(Duration::from_millis(
+                                SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
+                            ))
+                            .await;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+
+        if let Some(context) = append_context {
+            let name = config::ConfigKv::get_with_conn(db, "user.name")
+                .await
+                .map_err(|err| ReflogError::Storage(format!("failed to read user.name: {err}")))?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "mega".to_string());
+            let email = config::ConfigKv::get_with_conn(db, "user.email")
+                .await
+                .map_err(|err| ReflogError::Storage(format!("failed to read user.email: {err}")))?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "admin@mega.org".to_string());
+            let worktree_id = if dst_ref_name == HEAD {
+                crate::utils::util::current_worktree_id()
+            } else {
+                None
+            };
+            let append_model = ActiveModel {
+                ref_name: Set(dst_ref_name.to_string()),
+                old_oid: Set(context.old_oid.clone()),
+                new_oid: Set(context.new_oid.clone()),
+                action: Set(context.action.kind().to_string()),
+                committer_name: Set(name),
+                committer_email: Set(email),
+                timestamp: Set(now_seconds().max(max_src_ts)),
+                message: Set(context.to_string()),
+                worktree_id: Set(worktree_id),
+                ..Default::default()
+            };
+            for attempt in 0..=SQLITE_BUSY_MAX_RETRIES {
+                match append_model.clone().insert(db).await {
+                    Ok(_) => break,
+                    Err(err) if is_sqlite_busy(&err) && attempt < SQLITE_BUSY_MAX_RETRIES => {
+                        sleep(Duration::from_millis(
+                            SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
+                        ))
+                        .await;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// lore.md 2.1: scope a HEAD-reflog query to the current worktree (branch
     /// reflogs are shared, unscoped).
     fn scope_head(

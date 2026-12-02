@@ -237,6 +237,8 @@ async fn test_clone_branch() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -295,6 +297,8 @@ async fn test_clone_bare_repository() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -368,6 +372,8 @@ async fn test_clone_branch_single_branch() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -425,6 +431,8 @@ async fn test_clone_default_branch() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -482,6 +490,8 @@ async fn test_clone_default_branch_single_branch() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -541,6 +551,8 @@ async fn test_clone_to_existing_empty_dir() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -603,6 +615,8 @@ async fn test_clone_to_existing_dir() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -661,6 +675,8 @@ async fn test_clone_to_dir_with_existing_file_name() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -718,6 +734,8 @@ async fn test_clone_with_depth() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -777,6 +795,8 @@ async fn test_clone_with_depth_and_branch() {
         shallow_exclude: vec![],
         deps_of: vec![],
         deps_depth_limit: None,
+        bundle_uri: None,
+        no_bundle_uri: false,
         no_checkout: false,
         no_progress: false,
         remote_repo: repo.https_url.clone(),
@@ -7408,4 +7428,1540 @@ fn cln04_fetch_no_tags_updates_only_start_tag() {
         .filter(|l| !l.is_empty())
         .collect();
     assert_eq!(lines, vec![format!("{new_oid_two} refs/tags/two")]);
+}
+
+// ============================================================================
+// CLN-05 (Issue #530): `clone --bundle-uri` single bundle
+// ============================================================================
+
+struct Cln05FxB {
+    _root: tempfile::TempDir,
+    home: std::path::PathBuf,
+    work: std::path::PathBuf,
+    clone_from: std::path::PathBuf,
+    a_tip: String,
+    b_tip: String,
+    gone_tip: String,
+    topic_tip: String,
+    a_blob_oid: String,
+    bad_trailer: String,
+    noparent_trailer: String,
+}
+
+fn cln05_git_bytes(cwd: &Path, home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Vec<u8> {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn git");
+    if let Some(input) = stdin {
+        let mut pipe = child.stdin.take().expect("git stdin");
+        pipe.write_all(input).expect("write git stdin");
+    }
+    let out = child.wait_with_output().expect("wait git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn cln05_pack_objects(repo: &Path, home: &Path, oids: &[&str]) -> Vec<u8> {
+    let mut input = String::new();
+    for oid in oids {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    cln05_git_bytes(
+        repo,
+        home,
+        &["pack-objects", "--stdout", "--quiet"],
+        Some(input.as_bytes()),
+    )
+}
+
+fn cln05_write_bundle(path: &Path, heads: &[(&str, &str)], pack: &[u8]) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"# v2 git bundle\n");
+    for (oid, name) in heads {
+        bytes.extend_from_slice(format!("{oid} {name}\n").as_bytes());
+    }
+    bytes.push(b'\n');
+    bytes.extend_from_slice(pack);
+    std::fs::write(path, bytes).expect("write synthetic bundle");
+}
+
+fn cln05_trailer_hex(bundle_path: &Path) -> String {
+    let bytes = std::fs::read(bundle_path).expect("read bundle");
+    let tail = &bytes[bytes.len() - 20..];
+    tail.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cln05_fx_b() -> Cln05FxB {
+    let root = tempdir().expect("create FX-B tempdir");
+    let home = root.path().join("home");
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    cln02_git(&work, &home, &["init", "-q", "-b", "main", "clone-from"]);
+    let cf = work.join("clone-from");
+
+    // topic: A -> B, annotated tag vB on B
+    cln02_git(&cf, &home, &["checkout", "-qb", "topic"]);
+    std::fs::write(cf.join("A.t"), "A\n").unwrap();
+    cln02_git(&cf, &home, &["add", "A.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "A"]);
+    cln02_git(&cf, &home, &["tag", "A"]);
+    cln02_git(&cf, &home, &["bundle", "create", "A.bundle", "topic"]);
+    let a_tip = cln02_git(&cf, &home, &["rev-parse", "A"]);
+    let a_tree = cln02_git(&cf, &home, &["rev-parse", "A^{tree}"]);
+    let a_blob_oid = cln02_git(&cf, &home, &["rev-parse", "A:A.t"]);
+
+    std::fs::write(cf.join("B.t"), "B\n").unwrap();
+    cln02_git(&cf, &home, &["add", "B.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "B"]);
+    cln02_git(&cf, &home, &["tag", "B"]);
+    cln02_git(&cf, &home, &["bundle", "create", "B.bundle", "topic"]);
+    let b_tip = cln02_git(&cf, &home, &["rev-parse", "B"]);
+    let b_tree = cln02_git(&cf, &home, &["rev-parse", "B^{tree}"]);
+    let b_blob_oid = cln02_git(&cf, &home, &["rev-parse", "B:B.t"]);
+    let topic_tip = cln02_git(&cf, &home, &["rev-parse", "refs/heads/topic"]);
+
+    cln02_git(&cf, &home, &["tag", "-a", "vB", "-m", "annotated", "B"]);
+    cln02_git(
+        &cf,
+        &home,
+        &["bundle", "create", "Bv.bundle", "topic", "vB"],
+    );
+    let vb_oid = cln02_git(&cf, &home, &["rev-parse", "refs/tags/vB"]);
+
+    // base / left / right / merge + bundle-1..4
+    cln02_git(&cf, &home, &["checkout", "-qb", "base"]);
+    std::fs::write(cf.join("1.t"), "1\n").unwrap();
+    cln02_git(&cf, &home, &["add", "1.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "1"]);
+    cln02_git(&cf, &home, &["checkout", "-qb", "left"]);
+    std::fs::write(cf.join("2.t"), "2\n").unwrap();
+    cln02_git(&cf, &home, &["add", "2.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "2"]);
+    cln02_git(&cf, &home, &["checkout", "-qb", "right", "base"]);
+    std::fs::write(cf.join("3.t"), "3\n").unwrap();
+    cln02_git(&cf, &home, &["add", "3.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "3"]);
+    cln02_git(&cf, &home, &["checkout", "-qb", "merge", "left"]);
+    cln02_git(&cf, &home, &["merge", "-q", "right", "-m", "4"]);
+    cln02_git(&cf, &home, &["bundle", "create", "bundle-1.bundle", "base"]);
+    cln02_git(
+        &cf,
+        &home,
+        &["bundle", "create", "bundle-2.bundle", "base..left"],
+    );
+    cln02_git(
+        &cf,
+        &home,
+        &["bundle", "create", "bundle-3.bundle", "base..right"],
+    );
+    cln02_git(
+        &cf,
+        &home,
+        &[
+            "bundle",
+            "create",
+            "bundle-4.bundle",
+            "merge",
+            "--not",
+            "left",
+            "right",
+        ],
+    );
+
+    // gone.bundle (commit only exists in gone.bundle)
+    cln02_git(&cf, &home, &["checkout", "-qb", "gone", "base"]);
+    std::fs::write(cf.join("g.t"), "g\n").unwrap();
+    cln02_git(&cf, &home, &["add", "g.t"]);
+    cln02_git(&cf, &home, &["commit", "-qm", "gone"]);
+    let gone_tip = cln02_git(&cf, &home, &["rev-parse", "gone"]);
+    cln02_git(&cf, &home, &["bundle", "create", "gone.bundle", "gone"]);
+    cln02_git(&cf, &home, &["checkout", "-q", "merge"]);
+    cln02_git(&cf, &home, &["branch", "-D", "gone"]);
+
+    // atip points at A
+    cln02_git(&cf, &home, &["branch", "atip", "A"]);
+
+    // bad-header.bundle: A.bundle header with A_TIP replaced by B_TIP, same pack
+    let a_bundle = std::fs::read(cf.join("A.bundle")).unwrap();
+    let split = a_bundle
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .expect("bundle header separator")
+        + 2;
+    let header_text = String::from_utf8(a_bundle[..split].to_vec()).unwrap();
+    let bad_header = header_text.replace(&a_tip, &b_tip);
+    let mut bad_bytes = bad_header.into_bytes();
+    bad_bytes.extend_from_slice(&a_bundle[split..]);
+    std::fs::write(cf.join("bad-header.bundle"), &bad_bytes).unwrap();
+    let bad_trailer = cln05_trailer_hex(&cf.join("bad-header.bundle"));
+
+    // noparent.bundle: B + B_tree + A.t + B.t (missing parent A)
+    let noparent_pack =
+        cln05_pack_objects(&cf, &home, &[&b_tip, &b_tree, &a_blob_oid, &b_blob_oid]);
+    cln05_write_bundle(
+        &cf.join("noparent.bundle"),
+        &[(&b_tip, "refs/heads/topic")],
+        &noparent_pack,
+    );
+    let noparent_trailer = cln05_trailer_hex(&cf.join("noparent.bundle"));
+
+    // noblob.bundle: A + A_tree (missing blob A.t)
+    let noblob_pack = cln05_pack_objects(&cf, &home, &[&a_tip, &a_tree]);
+    cln05_write_bundle(
+        &cf.join("noblob.bundle"),
+        &[(&a_tip, "refs/heads/topic")],
+        &noblob_pack,
+    );
+
+    // taghead.bundle: only annotated tag vB (missing target commit B)
+    let taghead_pack = cln05_pack_objects(&cf, &home, &[&vb_oid]);
+    cln05_write_bundle(
+        &cf.join("taghead.bundle"),
+        &[(&vb_oid, "refs/tags/vB")],
+        &taghead_pack,
+    );
+
+    // unadvertised.bundle: head A + A_tree + A.t + unadvertised tag vB (missing target B)
+    let unadvertised_pack =
+        cln05_pack_objects(&cf, &home, &[&a_tip, &a_tree, &a_blob_oid, &vb_oid]);
+    cln05_write_bundle(
+        &cf.join("unadvertised.bundle"),
+        &[(&a_tip, "refs/heads/topic")],
+        &unadvertised_pack,
+    );
+
+    // wrongtype.bundle: head A + A_tree + A.t + tag vbad declaring `type blob` for commit A
+    let wrong_tag_body =
+        format!("object {a_tip}\ntype blob\ntag vbad\ntagger T <t@e> 0 +0000\n\nbad\n");
+    let vbad_oid = String::from_utf8(cln05_git_bytes(
+        &cf,
+        &home,
+        &["hash-object", "--literally", "-t", "tag", "-w", "--stdin"],
+        Some(wrong_tag_body.as_bytes()),
+    ))
+    .unwrap()
+    .trim()
+    .to_string();
+    let wrongtype_pack = cln05_pack_objects(&cf, &home, &[&a_tip, &a_tree, &a_blob_oid, &vbad_oid]);
+    cln05_write_bundle(
+        &cf.join("wrongtype.bundle"),
+        &[(&a_tip, "refs/heads/topic")],
+        &wrongtype_pack,
+    );
+
+    // bogus file in work dir
+    std::fs::write(work.join("bogus"), "bogus\n").unwrap();
+
+    Cln05FxB {
+        _root: root,
+        home,
+        work,
+        clone_from: cf,
+        a_tip,
+        b_tip,
+        gone_tip,
+        topic_tip,
+        a_blob_oid,
+        bad_trailer,
+        noparent_trailer,
+    }
+}
+
+fn cln05_parse_json(out: &std::process::Output) -> serde_json::Value {
+    super::assert_cli_success(out, "cln05 --json clone");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json stdout ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn cln05_warnings(json: &serde_json::Value) -> Vec<String> {
+    json["data"]["warnings"]
+        .as_array()
+        .expect("data.warnings array")
+        .iter()
+        .map(|v| v.as_str().expect("warning string").to_string())
+        .collect()
+}
+
+fn cln05_snapshot_tree(root: &Path) -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let meta = std::fs::symlink_metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                out.push((rel, "DIR".to_string()));
+                walk(base, &path, out);
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&path).expect("read file");
+                let digest = Sha256::digest(&bytes);
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                out.push((rel, hex));
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    walk(root, root, &mut items);
+    items.sort();
+    items
+}
+
+fn cln05_parse_last_json_error(stderr: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stderr);
+    let mut last_err = None;
+    let stream = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+    for value in stream {
+        let val = value.unwrap_or_else(|e| panic!("invalid JSON in stderr ({e}): {text}"));
+        if val.get("ok") == Some(&serde_json::Value::Bool(false)) {
+            last_err = Some(val);
+        }
+    }
+    last_err.unwrap_or_else(|| panic!("no ok=false JSON object in stderr: {text}"))
+}
+
+fn cln05_run_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = super::base_libra_command(args, cwd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run libra command with env")
+}
+
+macro_rules! cln05_u_refusal_gates {
+    (
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        fs_fn = $fs_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_fn = $machine_fn:ident;
+        sentinel = $sentinel:expr,
+        build = $build:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let argv: Vec<String> = ($build)(&fx);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr
+                .lines()
+                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .unwrap_or("");
+            assert_eq!(
+                first,
+                "fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let argv: Vec<String> = ($build)(&fx);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .expect("fatal/error line");
+            assert_eq!(
+                lines.get(idx + 1).copied().unwrap_or(""),
+                "Error-Code: LBR-CLI-002",
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let argv: Vec<String> = ($build)(&fx);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let argv: Vec<String> = ($build)(&fx);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $fs_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let before = cln05_snapshot_tree(&fx.work);
+            let argv: Vec<String> = ($build)(&fx);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let _out = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+                .args(&refs)
+                .current_dir(&fx.work)
+                .env("HOME", &fx.home)
+                .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+                .env("LIBRA_CONFIG_GLOBAL_DB", fx.home.join("global.db"))
+                .env("LIBRA_CONFIG_SYSTEM_DB", fx.home.join("system.db"))
+                .output()
+                .expect("run isolated libra");
+            let after = cln05_snapshot_tree(&fx.work);
+            assert_eq!(after, before);
+            if $sentinel {
+                assert_eq!(
+                    std::fs::read_to_string(fx.work.join("d/keep")).unwrap(),
+                    "sentinel"
+                );
+            } else {
+                assert!(!fx.work.join("d").exists());
+            }
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let mut argv = vec!["--json".to_string()];
+            argv.extend(($build)(&fx));
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            let actual = cln05_parse_last_json_error(&out.stderr);
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "fatal",
+                "message": "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_fn() {
+            let fx = cln05_fx_b();
+            if $sentinel {
+                std::fs::create_dir_all(fx.work.join("d")).unwrap();
+                std::fs::write(fx.work.join("d/keep"), "sentinel").unwrap();
+            }
+            let mut argv = vec!["--machine".to_string()];
+            argv.extend(($build)(&fx));
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = super::run_libra_command(&refs, &fx.work);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let last_line = stderr.lines().last().unwrap_or("");
+            let actual: serde_json::Value =
+                serde_json::from_str(last_line).expect("valid machine JSON line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "fatal",
+                "message": "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
+            });
+            assert_eq!(actual, expected);
+        }
+    };
+}
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_depth__msg,
+    code_fn = cln05_with_depth__code,
+    exit_fn = cln05_with_depth__exit,
+    stdout_fn = cln05_with_depth__stdout,
+    fs_fn = cln05_with_depth__fs,
+    json_fn = cln05_with_depth__json,
+    machine_fn = cln05_with_depth__machine;
+    sentinel = false,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--depth=1".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_depth_sentinel__msg,
+    code_fn = cln05_with_depth_sentinel__code,
+    exit_fn = cln05_with_depth_sentinel__exit,
+    stdout_fn = cln05_with_depth_sentinel__stdout,
+    fs_fn = cln05_with_depth_sentinel__fs,
+    json_fn = cln05_with_depth_sentinel__json,
+    machine_fn = cln05_with_depth_sentinel__machine;
+    sentinel = true,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--depth=1".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_shallow_since__msg,
+    code_fn = cln05_with_shallow_since__code,
+    exit_fn = cln05_with_shallow_since__exit,
+    stdout_fn = cln05_with_shallow_since__stdout,
+    fs_fn = cln05_with_shallow_since__fs,
+    json_fn = cln05_with_shallow_since__json,
+    machine_fn = cln05_with_shallow_since__machine;
+    sentinel = false,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--shallow-since=2020-01-01".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_shallow_since_sentinel__msg,
+    code_fn = cln05_with_shallow_since_sentinel__code,
+    exit_fn = cln05_with_shallow_since_sentinel__exit,
+    stdout_fn = cln05_with_shallow_since_sentinel__stdout,
+    fs_fn = cln05_with_shallow_since_sentinel__fs,
+    json_fn = cln05_with_shallow_since_sentinel__json,
+    machine_fn = cln05_with_shallow_since_sentinel__machine;
+    sentinel = true,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--shallow-since=2020-01-01".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_shallow_exclude__msg,
+    code_fn = cln05_with_shallow_exclude__code,
+    exit_fn = cln05_with_shallow_exclude__exit,
+    stdout_fn = cln05_with_shallow_exclude__stdout,
+    fs_fn = cln05_with_shallow_exclude__fs,
+    json_fn = cln05_with_shallow_exclude__json,
+    machine_fn = cln05_with_shallow_exclude__machine;
+    sentinel = false,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--shallow-exclude=A".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_with_shallow_exclude_sentinel__msg,
+    code_fn = cln05_with_shallow_exclude_sentinel__code,
+    exit_fn = cln05_with_shallow_exclude_sentinel__exit,
+    stdout_fn = cln05_with_shallow_exclude_sentinel__stdout,
+    fs_fn = cln05_with_shallow_exclude_sentinel__fs,
+    json_fn = cln05_with_shallow_exclude_sentinel__json,
+    machine_fn = cln05_with_shallow_exclude_sentinel__machine;
+    sentinel = true,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=clone-from/B.bundle".into(),
+        "--shallow-exclude=A".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_empty_with_depth__msg,
+    code_fn = cln05_empty_with_depth__code,
+    exit_fn = cln05_empty_with_depth__exit,
+    stdout_fn = cln05_empty_with_depth__stdout,
+    fs_fn = cln05_empty_with_depth__fs,
+    json_fn = cln05_empty_with_depth__json,
+    machine_fn = cln05_empty_with_depth__machine;
+    sentinel = false,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=".into(),
+        "--depth=1".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+cln05_u_refusal_gates!(
+    msg_fn = cln05_empty_with_depth_sentinel__msg,
+    code_fn = cln05_empty_with_depth_sentinel__code,
+    exit_fn = cln05_empty_with_depth_sentinel__exit,
+    stdout_fn = cln05_empty_with_depth_sentinel__stdout,
+    fs_fn = cln05_empty_with_depth_sentinel__fs,
+    json_fn = cln05_empty_with_depth_sentinel__json,
+    machine_fn = cln05_empty_with_depth_sentinel__machine;
+    sentinel = true,
+    build = |fx: &Cln05FxB| vec![
+        "clone".into(),
+        "--bundle-uri=".into(),
+        "--depth=1".into(),
+        format!("file://{}", fx.clone_from.display()),
+        "d".into(),
+    ]
+);
+
+#[test]
+fn cln05_relative_path_applied() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["applied"],
+        serde_json::json!([{"name": "refs/heads/topic", "oid": fx.b_tip}])
+    );
+}
+
+#[test]
+fn cln05_file_url_applied() {
+    let fx = cln05_fx_b();
+    let uri = format!("--bundle-uri=file://{}/B.bundle", fx.clone_from.display());
+    let out = super::run_libra_command(&["--json", "clone", &uri, "clone-from", "d"], &fx.work);
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["applied"],
+        serde_json::json!([{"name": "refs/heads/topic", "oid": fx.b_tip}])
+    );
+}
+
+#[test]
+fn cln05_bare_applied() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bare",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d.git",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["applied"],
+        serde_json::json!([{"name": "refs/heads/topic", "oid": fx.b_tip}])
+    );
+}
+
+#[test]
+fn cln05_uri_echo() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["uri"],
+        serde_json::json!("clone-from/B.bundle")
+    );
+}
+
+#[test]
+fn cln05_objects_installed() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--bundle-uri=clone-from/gone.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone with gone.bundle");
+    let check = super::run_libra_command(&["cat-file", "-e", &fx.gone_tip], &fx.work.join("d"));
+    super::assert_cli_success(&check, "cat-file -e GONE_TIP");
+}
+
+#[test]
+fn cln05_missing_download_warning() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=does-not-exist",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("failed to download bundle from URI 'does-not-exist'")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_missing_fetch_warning() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=does-not-exist",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("failed to fetch objects from bundle URI 'does-not-exist'")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_missing_still_clones() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=does-not-exist",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone with missing bundle");
+    let rev = super::run_libra_command(
+        &["rev-parse", "refs/remotes/origin/topic"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&rev, "rev-parse refs/remotes/origin/topic");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), fx.topic_tip);
+}
+
+#[test]
+fn cln05_bogus_warning() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &["--json", "clone", "--bundle-uri=bogus", "clone-from", "d"],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("file at URI 'bogus' is not a bundle or bundle list")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_prereq_missing_silent_applied() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/bundle-2.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_prereq_missing_silent_warnings() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/bundle-2.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().all(|w| !w.contains("bundle-2.bundle")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_https_scheme_warning() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=https://127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle URI scheme 'https' is not supported; only local paths and file:// URIs are read",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_empty_value_absent() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &["--json", "clone", "--bundle-uri=", "clone-from", "d"],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert!(
+        json["data"]
+            .as_object()
+            .unwrap()
+            .get("bundle_uri")
+            .is_none(),
+        "data={}",
+        json["data"]
+    );
+}
+
+#[test]
+fn cln05_last_wins() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "--bundle-uri=clone-from/A.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(
+        json["data"]["bundle_uri"]["applied"],
+        serde_json::json!([{"name": "refs/heads/topic", "oid": fx.a_tip}])
+    );
+}
+
+#[test]
+fn cln05_no_bundle_uri_cancels() {
+    let fx = cln05_fx_b();
+    let src_url = format!("file://{}", fx.clone_from.display());
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "--no-bundle-uri",
+            "--depth=1",
+            &src_url,
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "cln05_no_bundle_uri_cancels");
+}
+
+#[test]
+fn cln05_bad_header_warning() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/bad-header.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("failed to fetch objects from bundle URI 'clone-from/bad-header.bundle'")
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_bad_header_no_pack() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/bad-header.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone with bad-header.bundle");
+    let pack_dir = fx.work.join("d/.libra/objects/pack");
+    if pack_dir.exists() {
+        for entry in std::fs::read_dir(&pack_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !((name.ends_with(".pack") || name.ends_with(".idx"))
+                    && name.contains(&fx.bad_trailer)),
+                "unexpected pack/idx for bad-header.bundle: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cln05_bad_header_no_temp() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/bad-header.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone with bad-header.bundle");
+    let pack_dir = fx.work.join("d/.libra/objects/pack");
+    if pack_dir.exists() {
+        for entry in std::fs::read_dir(&pack_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".bundle-"),
+                "unexpected temp file left behind: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cln05_install_failure_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT", "rename-index"),
+        ],
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("failed to fetch objects from bundle URI 'clone-from/B.bundle'")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_install_failure_still_clones() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_env(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=clone-from/B.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT", "rename-index"),
+        ],
+    );
+    super::assert_cli_success(&out, "clone after bundle install failure");
+    let rev = super::run_libra_command(
+        &["rev-parse", "refs/remotes/origin/topic"],
+        &fx.work.join("d"),
+    );
+    super::assert_cli_success(&rev, "rev-parse refs/remotes/origin/topic");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), fx.topic_tip);
+}
+
+#[cfg(unix)]
+fn cln05_mkfifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn cln05_fifo_warning() {
+    let fx = cln05_fx_b();
+    cln05_mkfifo(&fx.work.join("fifo"));
+    let (out, timed_out) = run_libra_command_with_timeout(
+        &["--json", "clone", "--bundle-uri=fifo", "clone-from", "d"],
+        &fx.work,
+        Duration::from_secs(60),
+    );
+    assert!(!timed_out, "fifo bundle-uri timed out");
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("failed to download bundle from URI 'fifo'")),
+        "warnings={warnings:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln05_fifo_completes() {
+    let fx = cln05_fx_b();
+    cln05_mkfifo(&fx.work.join("fifo"));
+    let (out, timed_out) = run_libra_command_with_timeout(
+        &["--json", "clone", "--bundle-uri=fifo", "clone-from", "d"],
+        &fx.work,
+        Duration::from_secs(60),
+    );
+    assert!(!timed_out, "fifo bundle-uri must complete within 60s");
+    super::assert_cli_success(&out, "cln05_fifo_completes");
+}
+
+#[test]
+fn cln05_redacted_human_stdout() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted human");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+}
+
+#[test]
+fn cln05_redacted_human_stderr() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted human");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
+}
+
+#[test]
+fn cln05_redacted_json_stdout() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted json");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+}
+
+#[test]
+fn cln05_redacted_json_stderr() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--json",
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted json");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
+}
+
+#[test]
+fn cln05_redacted_machine_stdout() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--machine",
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted machine");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+}
+
+#[test]
+fn cln05_redacted_machine_stderr() {
+    let fx = cln05_fx_b();
+    let out = super::run_libra_command(
+        &[
+            "--machine",
+            "clone",
+            "--bundle-uri=https://user:secret@127.0.0.1:9/x.bundle",
+            "clone-from",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "redacted machine");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret"));
+}
+
+fn cln05_run_incomplete_clone(
+    fx: &Cln05FxB,
+    branch: &str,
+    no_tags: bool,
+    bundle: &str,
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let bundle_arg = format!("--bundle-uri=clone-from/{bundle}");
+    let branch_arg = format!("--branch={branch}");
+    let mut args = vec![
+        "--json",
+        "clone",
+        "--bare",
+        "--no-local",
+        "--single-branch",
+        &branch_arg,
+    ];
+    if no_tags {
+        args.push("--no-tags");
+    }
+    args.push(&bundle_arg);
+    args.push("clone-from");
+    args.push("d.git");
+    cln05_run_env(&args, &fx.work, envs)
+}
+
+#[test]
+fn cln05_noparent_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "noparent.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_noparent_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "noparent.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle from URI 'clone-from/noparent.bundle' is incomplete and was not applied",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_noparent_pack_removed() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "noparent.bundle", &[]);
+    super::assert_cli_success(&out, "noparent clone");
+    let pack_dir = fx.work.join("d.git/objects/pack");
+    if pack_dir.exists() {
+        for entry in std::fs::read_dir(&pack_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !((name.ends_with(".pack") || name.ends_with(".idx"))
+                    && name.contains(&fx.noparent_trailer)),
+                "noparent pack/idx should have been removed: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cln05_noparent_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "noparent.bundle", &[]);
+    super::assert_cli_success(&out, "noparent clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after noparent");
+}
+
+#[test]
+fn cln05_noparent_parent_present() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "noparent.bundle", &[]);
+    super::assert_cli_success(&out, "noparent clone");
+    let ty = super::run_libra_command(&["cat-file", "-t", &fx.a_tip], &fx.work.join("d.git"));
+    super::assert_cli_success(&ty, "cat-file -t A");
+    assert_eq!(String::from_utf8_lossy(&ty.stdout).trim(), "commit");
+}
+
+#[test]
+fn cln05_noblob_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", true, "noblob.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_noblob_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", true, "noblob.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle from URI 'clone-from/noblob.bundle' is incomplete and was not applied",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_noblob_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", true, "noblob.bundle", &[]);
+    super::assert_cli_success(&out, "noblob clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after noblob");
+}
+
+#[test]
+fn cln05_noblob_blob_content() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", true, "noblob.bundle", &[]);
+    super::assert_cli_success(&out, "noblob clone");
+    let blob =
+        super::run_libra_command(&["cat-file", "-p", &fx.a_blob_oid], &fx.work.join("d.git"));
+    super::assert_cli_success(&blob, "cat-file -p A.t");
+    assert_eq!(blob.stdout, b"A\n");
+}
+
+#[test]
+fn cln05_taghead_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", false, "taghead.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_taghead_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", false, "taghead.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle from URI 'clone-from/taghead.bundle' is incomplete and was not applied",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_taghead_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", false, "taghead.bundle", &[]);
+    super::assert_cli_success(&out, "taghead clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after taghead");
+}
+
+#[test]
+fn cln05_taghead_no_dangling_tag() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "atip", false, "taghead.bundle", &[]);
+    super::assert_cli_success(&out, "taghead clone");
+    let rev = super::run_libra_command(
+        &["rev-parse", "--verify", "refs/tags/vB"],
+        &fx.work.join("d.git"),
+    );
+    assert!(!rev.status.success(), "refs/tags/vB should not exist");
+}
+
+#[test]
+fn cln05_budget_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(
+        &fx,
+        "topic",
+        true,
+        "B.bundle",
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_VERIFY_BUDGET", "1"),
+        ],
+    );
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_budget_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(
+        &fx,
+        "topic",
+        true,
+        "B.bundle",
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_VERIFY_BUDGET", "1"),
+        ],
+    );
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains("bundle from URI 'clone-from/B.bundle' is incomplete and was not applied")
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_budget_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(
+        &fx,
+        "topic",
+        true,
+        "B.bundle",
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_VERIFY_BUDGET", "1"),
+        ],
+    );
+    super::assert_cli_success(&out, "budget clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after budget");
+}
+
+#[test]
+fn cln05_unadvertised_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "unadvertised.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_unadvertised_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "unadvertised.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle from URI 'clone-from/unadvertised.bundle' is incomplete and was not applied",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_unadvertised_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "unadvertised.bundle", &[]);
+    super::assert_cli_success(&out, "unadvertised clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after unadvertised");
+}
+
+#[test]
+fn cln05_wrongtype_applied() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "wrongtype.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    assert_eq!(json["data"]["bundle_uri"]["applied"], serde_json::json!([]));
+}
+
+#[test]
+fn cln05_wrongtype_warning() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "wrongtype.bundle", &[]);
+    let json = cln05_parse_json(&out);
+    let warnings = cln05_warnings(&json);
+    assert!(
+        warnings.iter().any(|w| {
+            w.contains(
+                "bundle from URI 'clone-from/wrongtype.bundle' is incomplete and was not applied",
+            )
+        }),
+        "warnings={warnings:?}"
+    );
+}
+
+#[test]
+fn cln05_wrongtype_connected() {
+    let fx = cln05_fx_b();
+    let out = cln05_run_incomplete_clone(&fx, "topic", true, "wrongtype.bundle", &[]);
+    super::assert_cli_success(&out, "wrongtype clone");
+    let fsck = super::run_libra_command(&["fsck"], &fx.work.join("d.git"));
+    super::assert_cli_success(&fsck, "fsck after wrongtype");
 }

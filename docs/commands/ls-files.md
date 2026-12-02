@@ -66,11 +66,12 @@ without printing panic/backtrace or `Broken pipe` diagnostics.
 | `--directory` | With `--others`, collapse completely untracked directories to a single `<dir>/` record (partially tracked directories remain expanded). Wildcard pathspecs match directory records with trailing slashes (matching Git's `dir.c` rules), nested repositories never leak inner paths, and folded directory rows use `status="other"` in `--json`/`--machine`, `?` under `-t`, and NUL separation under `-z`. |
 | `--no-empty-directory` | With `--others --directory`, omit empty untracked directories (including directories containing only empty subdirectories or only ignored files under `--exclude-standard`). Has no effect without `--directory`. |
 | `--cached`, `-c` | Show files staged in the index. |
-| `-i`, `--ignored` | Show only the ignored set: `-i -o` lists ignored untracked files (the inverse of `-o`), `-i -c` lists tracked files matching an exclude pattern. Must be combined with `-o`/`-c` and needs an exclude source — `--exclude-standard` or an explicit `-x`/`-X` pattern (exit 128 otherwise), matching Git. |
+| `-i`, `--ignored` | Show only the ignored set: `-i -o` lists ignored untracked files (the inverse of `-o`), `-i -c` lists tracked files matching an exclude pattern. Must be combined with `-o`/`-c` and needs an exclude source — `--exclude-standard`, `--exclude-per-directory`, or an explicit `-x`/`-X` pattern (exit 128 otherwise), matching Git. |
 | `--exclude-standard` | With `--others`, honor standard Git/Libra ignore sources (`.gitignore`, the worktree-local `info/exclude` — `.libra/info/exclude`, plus `.git/info/exclude` in Git- or dual-layout trees — `core.excludesFile`, and `.libraignore`). |
 | `-x`, `--exclude <pattern>` | Skip untracked files matching `<pattern>` (gitignore syntax) from the `--others` listing. Repeatable; supplements `--exclude-standard`. With `-i` the pattern instead defines the ignored set. |
 | `-X`, `--exclude-from <file>` | Read additional exclude patterns from `<file>` (one per line; `#` comments and blank lines skipped) and apply them like `-x`. Repeatable. |
-| `--exclude-per-directory <file>` | Read additional exclude patterns from `<file>` in each directory traversed for `--others` (stacked along the ancestor directory chain with parent-directory dominance and CRLF/negation support). Precedence is `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`. Missing rule files, directories at the rule path, and malformed lines such as unclosed `[` are skipped without error (matching Git). |
+| `--exclude-per-directory <file>` | Read additional exclude patterns from `<file>` in each directory traversed for `--others` (stacked along the ancestor directory chain with parent-directory dominance and CRLF/negation support). Precedence is `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`. Composes with `-i -o`, `-i -c`, and `--directory`/`--no-empty-directory` (preserving directory-folding boundaries). `<file>` must be a single normal filename component (`LBR-CLI-002` otherwise). Rule files are opened through descriptor-pinned no-follow handles (`O_NOFOLLOW`/`O_NONBLOCK`, 16 MiB cap): missing files (`NotFound`), real directories, and malformed lines such as unclosed `[` are skipped without error (matching Git), whereas unreadable (`EACCES`), symlink, non-regular (e.g. FIFO), oversized, or other non-whitelisted IO errors fail closed with `LBR-IO-001`. |
+| `--deduplicate` | Suppress duplicate path entries when only filenames are shown (such as multiple conflict stages during a merge or overlapping `-c`/`-d`/`-m` filters), keeping `--json`/`--machine` `data` consistent with deduplicated text output. Has no effect when `-t`, `-s`/`--stage`, or `-u`/`--unmerged` is active (matching Git). |
 | `--error-unmatch` | Render any matched records to stdout first (both cached and `--others`, including the existing `data` envelope under `--json`/`--machine`), then exit 1 with `LBR-CLI-003` on stderr if any explicit positive pathspec matches no files. |
 | `--debug` | Append Git's cached-stat block after each cached record: `ctime: <s>:<ns>`, `mtime: <s>:<ns>`, `dev`/`ino`, `uid`/`gid`, `size`/`flags`. Untracked (`-o`) rows have no cached stat and print the path only. Composes with `-s`/`-t`/`--eol`. |
 | `--eol` | Prefix each cached entry with `i/<eol> w/<eol> attr/<attr>` line-ending info: `<eol>` is `lf`/`crlf`/`mixed`/`none`/`-text` (binary) for the index blob (`i/`) and the worktree file (`w/`). Byte-compatible with `git ls-files --eol`; `attr/` is currently empty because line-ending attribute reporting is not implemented. |
@@ -92,6 +93,8 @@ libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # untracked files except *.log
 libra ls-files -o -X .extra-excludes      # read extra exclude patterns from a file
 libra ls-files -o --exclude-per-directory=.gitignore  # read per-directory exclude files
+libra ls-files -i -o --exclude-per-directory=.gitignore  # ignored untracked files via per-directory rules
+libra ls-files -d -m --deduplicate          # suppress duplicate paths across filters/stages
 libra ls-files -i -o --exclude-standard   # only the ignored untracked files
 libra ls-files tracked-dir
 libra ls-files --others --exclude-standard others-dir
@@ -181,6 +184,8 @@ entries use `null` for fields that do not apply:
 | Ignored files only | `-i -o --exclude-standard` | Same (`-i -c` for tracked) | Different model |
 | Explicit exclude pattern | `-x` / `--exclude <pattern>` | `-x` / `--exclude` | Different model |
 | Explicit exclude file | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | Different model |
+| Per-directory exclude file | `--exclude-per-directory <file>` (with `-i -o`/`--directory`, fail-closed IO & containment) | `--exclude-per-directory=<file>` | Different model |
+| Deduplicate paths | `--deduplicate` (no-op with `-t`/`-s`/`--stage`/`-u`) | `--deduplicate` | Different model |
 | Pathspec filters | `<pathspec>...` | Supported | Different model |
 | Unmatched pathspec failure | `--error-unmatch` | `--error-unmatch` | Different model |
 | Line-ending info | `--eol` (`attr/` always empty) | `--eol` | N/A |

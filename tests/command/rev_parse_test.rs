@@ -4318,8 +4318,10 @@ fn br_push_fixture_fp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::Temp
     (local, origin, other)
 }
 
-/// BR-40 (plan-20261117-branch.md / #684): transitional fail-closed guards for
-/// `@{push}` covering AC1–AC8 in fresh per-AC fixtures.
+/// BR-40 (plan-20261117-branch.md / #684): remaining transitional fail-closed
+/// guards for `@{push}` (`push.default=simple` and unset `push.default`) kept
+/// until BR-27 implements `simple`; BR-25 lifted `upstream` and BR-26 lifted
+/// `remote.<r>.push`, `remote.<r>.mirror`, `nothing`, `matching`, and `current`.
 #[test]
 fn push_transition_fail_closed_guards() {
     struct PushGuardCase {
@@ -4330,16 +4332,6 @@ fn push_transition_fail_closed_guards() {
 
     let cases = [
         PushGuardCase {
-            label: "AC1 remote.origin.push",
-            cfg: Some(("remote.origin.push", "refs/heads/main:refs/heads/published")),
-            expected_msg: "@{push} is not yet supported for remote.origin.push",
-        },
-        PushGuardCase {
-            label: "AC2 remote.origin.mirror",
-            cfg: Some(("remote.origin.mirror", "true")),
-            expected_msg: "@{push} is not yet supported for remote.origin.mirror",
-        },
-        PushGuardCase {
             label: "AC3 unset push.default (defaults to simple)",
             cfg: None,
             expected_msg: "@{push} is not yet supported for push.default=simple",
@@ -4348,26 +4340,6 @@ fn push_transition_fail_closed_guards() {
             label: "AC4 push.default=simple",
             cfg: Some(("push.default", "simple")),
             expected_msg: "@{push} is not yet supported for push.default=simple",
-        },
-        PushGuardCase {
-            label: "AC5 push.default=nothing",
-            cfg: Some(("push.default", "nothing")),
-            expected_msg: "@{push} is not yet supported for push.default=nothing",
-        },
-        PushGuardCase {
-            label: "AC6 push.default=matching",
-            cfg: Some(("push.default", "matching")),
-            expected_msg: "@{push} is not yet supported for push.default=matching",
-        },
-        PushGuardCase {
-            label: "AC7 push.default=current",
-            cfg: Some(("push.default", "current")),
-            expected_msg: "@{push} is not yet supported for push.default=current",
-        },
-        PushGuardCase {
-            label: "AC8 push.default=upstream",
-            cfg: Some(("push.default", "upstream")),
-            expected_msg: "@{push} is not yet supported for push.default=upstream",
         },
     ];
 
@@ -4393,6 +4365,498 @@ fn push_transition_fail_closed_guards() {
             "{}: expected stderr to contain `{}`, got:\n{stderr}",
             case.label,
             case.expected_msg
+        );
+    }
+}
+
+fn br_rev_parse_stdout(repo: &Path, spec: &str, label: &str) -> String {
+    let out = run_libra_command(&["rev-parse", spec], repo);
+    assert_cli_success(&out, label);
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// BR-25 (plan-20261117-branch.md / #684 4/9) with BR-26 refspec expectations:
+/// covers remote selection precedence (`branch.<name>.pushRemote` >
+/// `remote.pushDefault` > `branch.<name>.remote` > unique remote > `origin`)
+/// and `push.default=upstream` (AC1–AC7) in fresh per-AC fixtures.
+#[test]
+fn push_remote_and_upstream() {
+    // AC1: `push.default=upstream` resolves `@{push}` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC1 set push.default=upstream",
+        );
+        let expected = br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC1 origin");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC1 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC1: upstream mode must return origin/main"
+        );
+    }
+
+    // AC2: `push.default=upstream` + `branch.main.pushRemote=other` (no custom
+    // `remote.other.push`) still returns `refs/remotes/origin/main` (Git
+    // `remote.c:2003-2004` does not require pushRemote == upstream remote).
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC2 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.pushRemote", "other"], local.path()),
+            "AC2 set branch.main.pushRemote=other",
+        );
+        let expected = br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC2 origin");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC2 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC2: upstream mode ignores differing pushRemote when remote.<r>.push is unset"
+        );
+    }
+
+    // AC3: `pushRemote=other` beats `remote.pushDefault=origin` -> selects
+    // `other`, whose `remote.other.push` maps to `refs/remotes/other/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC3 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.other.push",
+                    "refs/heads/main:refs/heads/main",
+                ],
+                local.path(),
+            ),
+            "AC3 set remote.other.push",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.pushRemote", "other"], local.path()),
+            "AC3 set branch.main.pushRemote=other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "remote.pushDefault", "origin"], local.path()),
+            "AC3 set remote.pushDefault=origin",
+        );
+        let origin_oid =
+            br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC3 origin");
+        let other_oid = br_rev_parse_stdout(local.path(), "refs/remotes/other/main", "AC3 other");
+        assert_ne!(
+            origin_oid, other_oid,
+            "fixture remotes must have distinct commits"
+        );
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC3 @{push}");
+        assert_eq!(
+            actual, other_oid,
+            "AC3: branch.main.pushRemote must take precedence over remote.pushDefault"
+        );
+    }
+
+    // AC4: `pushRemote=origin` beats `remote.pushDefault=other` -> selects
+    // `origin` (which has no `remote.origin.push`) -> `push.default=upstream`
+    // returns `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC4 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.other.push",
+                    "refs/heads/main:refs/heads/main",
+                ],
+                local.path(),
+            ),
+            "AC4 set remote.other.push",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "branch.main.pushRemote", "origin"],
+                local.path(),
+            ),
+            "AC4 set branch.main.pushRemote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "remote.pushDefault", "other"], local.path()),
+            "AC4 set remote.pushDefault=other",
+        );
+        let expected = br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC4 origin");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC4 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC4: branch.main.pushRemote=origin must beat remote.pushDefault=other"
+        );
+    }
+
+    // AC5: `remote.pushDefault=other` beats `branch.main.remote=origin` ->
+    // selects `other`, whose `remote.other.push` maps to `refs/remotes/other/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC5 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.other.push",
+                    "refs/heads/main:refs/heads/main",
+                ],
+                local.path(),
+            ),
+            "AC5 set remote.other.push",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "remote.pushDefault", "other"], local.path()),
+            "AC5 set remote.pushDefault=other",
+        );
+        let other_oid = br_rev_parse_stdout(local.path(), "refs/remotes/other/main", "AC5 other");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC5 @{push}");
+        assert_eq!(
+            actual, other_oid,
+            "AC5: remote.pushDefault must take precedence over branch.main.remote"
+        );
+    }
+
+    // AC6: Unique remote fallback (only remote `other`, no `origin`, no
+    // `branch.main.remote`) selects `other` (Git `remote.c:683-684`).
+    {
+        let other = tempdir().expect("AC6 other tempdir");
+        init_repo_via_cli(other.path());
+        configure_identity_via_cli(other.path());
+        fs::write(other.path().join("o.txt"), "only-other-main\n").expect("write other");
+        assert_cli_success(
+            &run_libra_command(&["add", "o.txt"], other.path()),
+            "AC6 add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "other", "--no-verify"], other.path()),
+            "AC6 commit",
+        );
+
+        let local = tempdir().expect("AC6 local tempdir");
+        init_repo_via_cli(local.path());
+        configure_identity_via_cli(local.path());
+        fs::write(local.path().join("l.txt"), "local-only\n").expect("write local");
+        assert_cli_success(
+            &run_libra_command(&["add", "l.txt"], local.path()),
+            "AC6 l add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "local", "--no-verify"], local.path()),
+            "AC6 l commit",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "remote",
+                    "add",
+                    "other",
+                    other.path().to_str().expect("other utf8"),
+                ],
+                local.path(),
+            ),
+            "AC6 remote add other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["fetch", "other"], local.path()),
+            "AC6 fetch other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC6 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.other.push",
+                    "refs/heads/main:refs/heads/main",
+                ],
+                local.path(),
+            ),
+            "AC6 set remote.other.push",
+        );
+        let other_oid = br_rev_parse_stdout(local.path(), "refs/remotes/other/main", "AC6 other");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC6 @{push}");
+        assert_eq!(
+            actual, other_oid,
+            "AC6: unique configured remote must be selected when branch.<name>.remote is unset"
+        );
+    }
+
+    // AC7: Multiple remotes (`origin` + `other`) with no `branch.main.remote`
+    // fall back to `origin` (Git `remote.c:685`).
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "branch.main.remote"], local.path()),
+            "AC7 unset branch.main.remote",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "branch.main.merge"], local.path()),
+            "AC7 unset branch.main.merge",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "upstream"], local.path()),
+            "AC7 set push.default=upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.push",
+                    "refs/heads/main:refs/heads/main",
+                ],
+                local.path(),
+            ),
+            "AC7 set remote.origin.push",
+        );
+        let origin_oid =
+            br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC7 origin");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC7 @{push}");
+        assert_eq!(
+            actual, origin_oid,
+            "AC7: multiple remotes with unset branch.<name>.remote must fall back to origin"
+        );
+    }
+}
+
+/// BR-26 (plan-20261117-branch.md / #684 8/9): covers `push.default=nothing`,
+/// `current`, `matching`, custom `remote.<r>.push` refspecs (matching, wildcard,
+/// negative, and non-matching), and `remote.<r>.mirror=true` (AC1–AC6).
+#[test]
+fn push_modes_and_refspec() {
+    // AC1: `push.default=nothing` fails with exact Git diagnostic.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "nothing"], local.path()),
+            "AC1 set push.default=nothing",
+        );
+        let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
+        assert!(!out.status.success(), "AC1 must exit non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("push has no destination (push.default is 'nothing')"),
+            "AC1 unexpected stderr: {stderr}"
+        );
+    }
+
+    // AC2: `push.default=current` on `feature` (tracking `origin/main`) maps to
+    // `refs/remotes/origin/feature`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "feature"], local.path()),
+            "AC2 switch -c feature",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.remote", "origin"], local.path()),
+            "AC2 branch.feature.remote",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "branch.feature.merge", "refs/heads/main"],
+                local.path(),
+            ),
+            "AC2 branch.feature.merge",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "current"], local.path()),
+            "AC2 set push.default=current",
+        );
+        let expected =
+            br_rev_parse_stdout(local.path(), "refs/remotes/origin/feature", "AC2 feature");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC2 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC2: push.default=current must resolve to same-named branch on push remote"
+        );
+    }
+
+    // AC3: `push.default=matching` on `feature` (tracking `origin/main`) maps
+    // identically to `current` (`refs/remotes/origin/feature`, Git `remote.c:1998-2001`).
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "feature"], local.path()),
+            "AC3 switch -c feature",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.feature.remote", "origin"], local.path()),
+            "AC3 branch.feature.remote",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "branch.feature.merge", "refs/heads/main"],
+                local.path(),
+            ),
+            "AC3 branch.feature.merge",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "matching"], local.path()),
+            "AC3 set push.default=matching",
+        );
+        let expected =
+            br_rev_parse_stdout(local.path(), "refs/remotes/origin/feature", "AC3 feature");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC3 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC3: push.default=matching must resolve to refs/remotes/origin/feature"
+        );
+    }
+
+    // AC4: `remote.origin.push=refs/heads/main:refs/heads/published` maps `main`
+    // to `refs/remotes/origin/published`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.push",
+                    "refs/heads/main:refs/heads/published",
+                ],
+                local.path(),
+            ),
+            "AC4 set remote.origin.push",
+        );
+        let expected = br_rev_parse_stdout(
+            local.path(),
+            "refs/remotes/origin/published",
+            "AC4 published",
+        );
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC4 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC4: explicit remote.origin.push refspec must map main to origin/published"
+        );
+    }
+
+    // AC5: `remote.origin.push=refs/heads/other:refs/heads/x` does not include
+    // `main` and fails with exact Git diagnostic.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.push",
+                    "refs/heads/other:refs/heads/x",
+                ],
+                local.path(),
+            ),
+            "AC5 set remote.origin.push",
+        );
+        let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
+        assert!(!out.status.success(), "AC5 must exit non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("push refspecs for 'origin' do not include 'main'"),
+            "AC5 unexpected stderr: {stderr}"
+        );
+    }
+
+    // AC6: `remote.origin.mirror=true` with no upstream configured on `main`
+    // resolves directly via `tracking_for_push_dest` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "branch.main.remote"], local.path()),
+            "AC6 unset branch.main.remote",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "branch.main.merge"], local.path()),
+            "AC6 unset branch.main.merge",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "remote.origin.mirror", "true"], local.path()),
+            "AC6 set remote.origin.mirror=true",
+        );
+        let expected =
+            br_rev_parse_stdout(local.path(), "refs/remotes/origin/main", "AC6 origin/main");
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "AC6 @{push}");
+        assert_eq!(
+            actual, expected,
+            "AC6: mirror=true must map via tracking_for_push_dest without requiring upstream"
+        );
+    }
+
+    // Extra coverage: wildcard + negative push refspec and missing local tracking branch.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"],
+                local.path(),
+            ),
+            "wildcard push refspec",
+        );
+        let expected = br_rev_parse_stdout(
+            local.path(),
+            "refs/remotes/origin/main",
+            "wildcard origin/main",
+        );
+        let actual = br_rev_parse_stdout(local.path(), "@{push}", "wildcard @{push}");
+        assert_eq!(actual, expected, "wildcard push refspec must match main");
+
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--add", "remote.origin.push", "^refs/heads/main"],
+                local.path(),
+            ),
+            "add negative push refspec",
+        );
+        let negated = run_libra_command(&["rev-parse", "@{push}"], local.path());
+        assert!(
+            !negated.status.success(),
+            "negative refspec must exclude main"
+        );
+        assert!(
+            String::from_utf8_lossy(&negated.stderr)
+                .contains("push refspecs for 'origin' do not include 'main'"),
+            "negative refspec unexpected stderr: {}",
+            String::from_utf8_lossy(&negated.stderr)
+        );
+    }
+
+    // Missing fetch tracking mapping fails closed with Git's tracking diagnostic.
+    {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "current"], local.path()),
+            "set push.default=current",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/other:refs/remotes/origin/other",
+                ],
+                local.path(),
+            ),
+            "restrict remote.origin.fetch",
+        );
+        let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
+        assert!(!out.status.success(), "missing tracking branch must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "push destination 'refs/heads/main' on remote 'origin' has no local tracking branch"
+            ),
+            "missing tracking branch unexpected stderr: {stderr}"
         );
     }
 }

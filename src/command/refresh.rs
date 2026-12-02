@@ -185,30 +185,684 @@ fn is_non_regular_probe_error(err: &io::Error) -> bool {
     }
 }
 
-fn raw_lstat_times(lstat: &crate::utils::beneath::RawLstat) -> (SystemTime, SystemTime) {
+#[cfg(unix)]
+fn is_ancestor_symlink_or_non_dir_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+}
+
+#[cfg(unix)]
+fn unix_stat_times(st: &libc::stat) -> (SystemTime, SystemTime) {
     let ctime = SystemTime::UNIX_EPOCH
-        + Duration::new(
-            lstat.ctime_sec.max(0) as u64,
-            lstat.ctime_nsec.max(0) as u32,
-        );
+        + Duration::new(st.st_ctime.max(0) as u64, st.st_ctime_nsec.max(0) as u32);
     let mtime = SystemTime::UNIX_EPOCH
-        + Duration::new(
-            lstat.mtime_sec.max(0) as u64,
-            lstat.mtime_nsec.max(0) as u32,
-        );
+        + Duration::new(st.st_mtime.max(0) as u64, st.st_mtime_nsec.max(0) as u32);
     (ctime, mtime)
 }
 
-fn raw_lstat_matches(lstat: &crate::utils::beneath::RawLstat, index: &Index, name: &str) -> bool {
+#[cfg(unix)]
+fn unix_stat_matches_entry(st: &libc::stat, index: &Index, name: &str) -> bool {
     let Some(entry) = index.get(name, 0) else {
         return false;
     };
-    if lstat.len as u32 != entry.size {
+    if st.st_size as u32 != entry.size {
         return false;
     }
-    let (disk_ctime, disk_mtime) = raw_lstat_times(lstat);
+    let (disk_ctime, disk_mtime) = unix_stat_times(st);
     entry.ctime == Time::from_system_time(disk_ctime)
         && entry.mtime == Time::from_system_time(disk_mtime)
+        && entry.dev == st.st_dev as u32
+        && entry.ino == st.st_ino as u32
+        && entry.uid == st.st_uid
+        && entry.gid == st.st_gid
+}
+
+#[cfg(unix)]
+fn unix_stat_index_entry(
+    name: String,
+    hash: git_internal::hash::ObjectHash,
+    mode: u32,
+    st: &libc::stat,
+) -> IndexEntry {
+    let (disk_ctime, disk_mtime) = unix_stat_times(st);
+    let mut entry = IndexEntry::new_from_blob(name, hash, st.st_size as u32);
+    entry.mode = mode;
+    entry.ctime = Time::from_system_time(disk_ctime);
+    entry.mtime = Time::from_system_time(disk_mtime);
+    entry.dev = st.st_dev as u32;
+    entry.ino = st.st_ino as u32;
+    entry.uid = st.st_uid;
+    entry.gid = st.st_gid;
+    entry
+}
+
+#[cfg(unix)]
+struct DirFd {
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl DirFd {
+    fn from_dup(fd: std::os::fd::RawFd) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates an open fd with CLOEXEC set.
+        let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duped < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `duped` is a newly created valid fd owned exclusively by this `OwnedFd`.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(duped) };
+        Ok(Self { fd: owned })
+    }
+
+    fn open_subdir_nofollow(&self, comp: &std::ffi::CStr) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid directory fd and `comp` is NUL-terminated.
+        let child = unsafe { libc::openat(self.fd.as_raw_fd(), comp.as_ptr(), flags) };
+        if child < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `child` is a newly opened fd owned exclusively by this `OwnedFd`.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(child) };
+        Ok(Self { fd: owned })
+    }
+
+    fn fstatat_nofollow(&self, leaf: &std::ffi::CStr) -> io::Result<libc::stat> {
+        use std::os::fd::AsRawFd;
+
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self.fd` is a valid directory fd, `leaf` is NUL-terminated, and
+        // `st.as_mut_ptr()` points to writable `libc::stat` storage.
+        let rc = unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                leaf.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn readlinkat(&self, leaf: &std::ffi::CStr) -> io::Result<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+
+        let mut cap = 256usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `self.fd` is a valid directory fd, `leaf` is NUL-terminated,
+            // and `buf` has `cap` writable bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    self.fd.as_raw_fd(),
+                    leaf.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < cap {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            cap = cap.saturating_mul(2);
+            if cap > 16 * 1024 * 1024 {
+                return Err(io::Error::other("symlink target exceeds maximum length"));
+            }
+        }
+    }
+
+    fn open_regular_nofollow(&self, leaf: &std::ffi::CStr) -> io::Result<fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid directory fd and `leaf` is NUL-terminated.
+        let fd = unsafe { libc::openat(self.fd.as_raw_fd(), leaf.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened descriptor owned exclusively by `fs::File`.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(unix)]
+fn os_str_to_cstring(s: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component contains interior NUL byte",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_parent_dir_nofollow(root: &fs::File, rel: &Path) -> io::Result<(DirFd, std::ffi::CString)> {
+    use std::{os::fd::AsRawFd, path::Component};
+
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => comps.push(os_str_to_cstring(part)?),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refresh path must be a normalized worktree-relative path",
+                ));
+            }
+        }
+    }
+    let Some(leaf) = comps.pop() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refresh path has no final component",
+        ));
+    };
+    let mut dir = DirFd::from_dup(root.as_raw_fd())?;
+    for parent_comp in &comps {
+        dir = dir.open_subdir_nofollow(parent_comp)?;
+    }
+    Ok((dir, leaf))
+}
+
+#[cfg(not(unix))]
+fn check_non_unix_no_symlink_components(
+    workdir: &Path,
+    rel: &Path,
+    name: &str,
+) -> io::Result<bool> {
+    use std::path::Component;
+
+    let mut cur = workdir.to_path_buf();
+    let mut saw_any = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                saw_any = true;
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::other(format!(
+                                "symlink path component rejected on non-Unix: {name}"
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refresh path must be a normalized worktree-relative path",
+                ));
+            }
+        }
+    }
+    Ok(saw_any)
+}
+
+fn injected_stat_refresh_mode() -> Option<String> {
+    std::env::var_os("LIBRA_TEST")?;
+    let mode = std::env::var_os("LIBRA_TEST_RESET_FAIL_STAT_REFRESH")?;
+    let mode = mode.to_string_lossy().into_owned();
+    if mode.is_empty() || mode == "0" {
+        None
+    } else {
+        Some(mode)
+    }
+}
+
+struct RefreshBeneathError {
+    message: String,
+    io_error: io::Error,
+}
+
+impl RefreshBeneathError {
+    fn new(message: String, io_error: io::Error) -> Self {
+        Self { message, io_error }
+    }
+}
+
+/// Core descriptor-relative, index-mode no-follow stat refresh shared by
+/// [`refresh_unchanged_tracked_beneath`] and [`try_refresh_unchanged_tracked`]
+/// (`issues/660` I660-11).
+#[allow(clippy::too_many_arguments)]
+fn refresh_unchanged_tracked_core(
+    index: &mut Index,
+    pathspecs: Option<&PathspecSet>,
+    exclude: &[PathBuf],
+    workdir: &Path,
+    file_mode: bool,
+    index_file_mtime: Option<SystemTime>,
+    preserve_assume_valid: bool,
+    honor_failpoint: bool,
+) -> Result<UnchangedRefresh, RefreshBeneathError> {
+    let root = crate::utils::beneath::open_root(workdir).map_err(|err| {
+        let msg = format!("failed to open working directory: {err}");
+        RefreshBeneathError::new(msg, err)
+    })?;
+    let exclude_set: std::collections::HashSet<&Path> =
+        exclude.iter().map(PathBuf::as_path).collect();
+    let candidates: Vec<(String, u32, git_internal::hash::ObjectHash, bool, bool)> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| !entry.flags.intent_to_add)
+        .filter(|entry| {
+            ![1u8, 2, 3]
+                .iter()
+                .any(|stage| index.get(&entry.name, *stage).is_some())
+        })
+        .filter(|entry| !exclude_set.contains(Path::new(&entry.name)))
+        .filter(|entry| pathspecs.is_none_or(|specs| specs.matches_path(Path::new(&entry.name))))
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                entry.mode,
+                entry.hash,
+                entry.flags.skip_worktree,
+                entry.flags.assume_valid,
+            )
+        })
+        .collect();
+
+    let fail_mode = if honor_failpoint {
+        injected_stat_refresh_mode()
+    } else {
+        None
+    };
+
+    let mut cleared_assume_valid = false;
+    let mut refreshed = Vec::new();
+    let mut smudged = Vec::new();
+
+    for (name, mode, hash, skip_worktree, assume_valid) in candidates {
+        if preserve_assume_valid {
+            if assume_valid {
+                continue;
+            }
+        } else if assume_valid {
+            cleared_assume_valid = true;
+            crate::utils::index_ext::clear_assume_valid(index, &name, 0);
+        }
+        if skip_worktree {
+            continue;
+        }
+        if fail_mode.as_deref() == Some("stat") {
+            let err = io::Error::other("injected stat refresh failure (stat)");
+            return Err(RefreshBeneathError::new(
+                format!("failed to stat {name}: {err}"),
+                err,
+            ));
+        }
+
+        let rel = Path::new(&name);
+        let entry_type = mode & 0o170000;
+
+        #[cfg(unix)]
+        {
+            let (parent_dir, leaf) = match open_parent_dir_nofollow(&root, rel) {
+                Ok(pair) => pair,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::InvalidInput
+                        || is_ancestor_symlink_or_non_dir_error(&err) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to stat {name}: {err}"),
+                        err,
+                    ));
+                }
+            };
+
+            if entry_type == 0o160000 {
+                if let Err(err) = parent_dir.fstatat_nofollow(&leaf)
+                    && err.kind() != io::ErrorKind::NotFound
+                    && err.kind() != io::ErrorKind::NotADirectory
+                    && !is_non_regular_probe_error(&err)
+                {
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to stat {name}: {err}"),
+                        err,
+                    ));
+                }
+                continue;
+            }
+
+            if entry_type == 0o120000 {
+                let st = match parent_dir.fstatat_nofollow(&leaf) {
+                    Ok(st) => st,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::NotFound
+                            || err.kind() == io::ErrorKind::InvalidInput
+                            || err.kind() == io::ErrorKind::NotADirectory
+                            || is_non_regular_probe_error(&err) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(RefreshBeneathError::new(
+                            format!("failed to stat symlink {name}: {err}"),
+                            err,
+                        ));
+                    }
+                };
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                    continue;
+                }
+                let (_disk_ctime, disk_mtime) = unix_stat_times(&st);
+                if !unix_stat_matches_entry(&st, index, &name) {
+                    if fail_mode.as_deref() == Some("content") {
+                        let err = io::Error::other("injected stat refresh failure (content)");
+                        return Err(RefreshBeneathError::new(
+                            format!("failed to read symlink {name}: {err}"),
+                            err,
+                        ));
+                    }
+                    let target_bytes = match parent_dir.readlinkat(&leaf) {
+                        Ok(bytes) => bytes,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::NotFound
+                                || err.kind() == io::ErrorKind::InvalidInput
+                                || err.kind() == io::ErrorKind::NotADirectory
+                                || is_non_regular_probe_error(&err) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(RefreshBeneathError::new(
+                                format!("failed to read symlink {name}: {err}"),
+                                err,
+                            ));
+                        }
+                    };
+                    let actual = Blob::from_content_bytes(target_bytes).id;
+                    if actual == hash {
+                        let entry = unix_stat_index_entry(name.clone(), hash, mode, &st);
+                        crate::utils::index_ext::update_preserving_flags(index, entry);
+                        refreshed.push(PathBuf::from(&name));
+                    }
+                } else {
+                    let trusted = index_file_mtime.is_some_and(|snapshot| disk_mtime < snapshot);
+                    if !trusted {
+                        if fail_mode.as_deref() == Some("racy") {
+                            let err = io::Error::other("injected stat refresh failure (racy)");
+                            return Err(RefreshBeneathError::new(
+                                format!("failed to read symlink {name}: {err}"),
+                                err,
+                            ));
+                        }
+                        let target_bytes = match parent_dir.readlinkat(&leaf) {
+                            Ok(bytes) => bytes,
+                            Err(err)
+                                if err.kind() == io::ErrorKind::NotFound
+                                    || err.kind() == io::ErrorKind::InvalidInput
+                                    || err.kind() == io::ErrorKind::NotADirectory
+                                    || is_non_regular_probe_error(&err) =>
+                            {
+                                continue;
+                            }
+                            Err(err) => {
+                                return Err(RefreshBeneathError::new(
+                                    format!("failed to read symlink {name}: {err}"),
+                                    err,
+                                ));
+                            }
+                        };
+                        let actual = Blob::from_content_bytes(target_bytes).id;
+                        if actual != hash {
+                            let mut entry =
+                                IndexEntry::new_from_blob(name.clone(), hash, st.st_size as u32);
+                            entry.mode = mode;
+                            crate::utils::index_ext::update_preserving_flags(index, entry);
+                            smudged.push(PathBuf::from(&name));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let mut file = match parent_dir.open_regular_nofollow(&leaf) {
+                Ok(file) => file,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::InvalidInput
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || is_non_regular_probe_error(&err) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to open {name}: {err}"),
+                        err,
+                    ));
+                }
+            };
+            let metadata = file.metadata().map_err(|err| {
+                RefreshBeneathError::new(format!("failed to stat {name}: {err}"), err)
+            })?;
+            if !metadata.is_file() {
+                continue;
+            }
+            if file_mode {
+                let disk_exec = is_executable(&metadata);
+                if disk_exec != (mode & 0o111 != 0) {
+                    continue;
+                }
+            }
+
+            if !stat_matches(&metadata, index, &name) {
+                if fail_mode.as_deref() == Some("content") {
+                    let err = io::Error::other("injected stat refresh failure (content)");
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to read {name}: {err}"),
+                        err,
+                    ));
+                }
+                let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                    &mut file, workdir, &root, rel,
+                )
+                .map_err(|err| {
+                    RefreshBeneathError::new(format!("failed to read {name}: {err}"), err)
+                })?;
+                if actual == Some(hash) {
+                    let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                    entry.mode = mode;
+                    crate::utils::index_ext::update_preserving_flags(index, entry);
+                    refreshed.push(PathBuf::from(&name));
+                }
+            } else {
+                let trusted = match (metadata.modified(), index_file_mtime) {
+                    (Ok(mtime), Some(snapshot)) => mtime < snapshot,
+                    _ => false,
+                };
+                if !trusted {
+                    if fail_mode.as_deref() == Some("racy") {
+                        let err = io::Error::other("injected stat refresh failure (racy)");
+                        return Err(RefreshBeneathError::new(
+                            format!("failed to read {name}: {err}"),
+                            err,
+                        ));
+                    }
+                    let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                        &mut file, workdir, &root, rel,
+                    )
+                    .map_err(|err| {
+                        RefreshBeneathError::new(format!("failed to read {name}: {err}"), err)
+                    })?;
+                    if actual != Some(hash) {
+                        let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                        entry.mode = mode;
+                        let zero = || Time::from_system_time(SystemTime::UNIX_EPOCH);
+                        entry.ctime = zero();
+                        entry.mtime = zero();
+                        entry.dev = 0;
+                        entry.ino = 0;
+                        entry.uid = 0;
+                        entry.gid = 0;
+                        crate::utils::index_ext::update_preserving_flags(index, entry);
+                        smudged.push(PathBuf::from(&name));
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            match check_non_unix_no_symlink_components(workdir, rel, &name) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to stat {name}: {err}"),
+                        err,
+                    ));
+                }
+            }
+            if entry_type == 0o160000 || entry_type == 0o120000 {
+                continue;
+            }
+            let mut file = match crate::utils::beneath::open_file_beneath_nonblocking(&root, rel) {
+                Ok(file) => file,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::InvalidInput
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || is_non_regular_probe_error(&err) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to open {name}: {err}"),
+                        err,
+                    ));
+                }
+            };
+            let metadata = file.metadata().map_err(|err| {
+                RefreshBeneathError::new(format!("failed to stat {name}: {err}"), err)
+            })?;
+            if !metadata.is_file() {
+                continue;
+            }
+            if !stat_matches(&metadata, index, &name) {
+                if fail_mode.as_deref() == Some("content") {
+                    let err = io::Error::other("injected stat refresh failure (content)");
+                    return Err(RefreshBeneathError::new(
+                        format!("failed to read {name}: {err}"),
+                        err,
+                    ));
+                }
+                let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                    &mut file, workdir, &root, rel,
+                )
+                .map_err(|err| {
+                    RefreshBeneathError::new(format!("failed to read {name}: {err}"), err)
+                })?;
+                if actual == Some(hash) {
+                    let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                    entry.mode = mode;
+                    crate::utils::index_ext::update_preserving_flags(index, entry);
+                    refreshed.push(PathBuf::from(&name));
+                }
+            } else {
+                let trusted = match (metadata.modified(), index_file_mtime) {
+                    (Ok(mtime), Some(snapshot)) => mtime < snapshot,
+                    _ => false,
+                };
+                if !trusted {
+                    if fail_mode.as_deref() == Some("racy") {
+                        let err = io::Error::other("injected stat refresh failure (racy)");
+                        return Err(RefreshBeneathError::new(
+                            format!("failed to read {name}: {err}"),
+                            err,
+                        ));
+                    }
+                    let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                        &mut file, workdir, &root, rel,
+                    )
+                    .map_err(|err| {
+                        RefreshBeneathError::new(format!("failed to read {name}: {err}"), err)
+                    })?;
+                    if actual != Some(hash) {
+                        let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                        entry.mode = mode;
+                        let zero = || Time::from_system_time(SystemTime::UNIX_EPOCH);
+                        entry.ctime = zero();
+                        entry.mtime = zero();
+                        entry.dev = 0;
+                        entry.ino = 0;
+                        entry.uid = 0;
+                        entry.gid = 0;
+                        crate::utils::index_ext::update_preserving_flags(index, entry);
+                        smudged.push(PathBuf::from(&name));
+                    }
+                }
+            }
+        }
+    }
+
+    let index_changed = cleared_assume_valid || !refreshed.is_empty() || !smudged.is_empty();
+    Ok(UnchangedRefresh {
+        refreshed,
+        smudged,
+        index_changed,
+    })
+}
+
+/// Fallible, index-mode no-follow stat refresh helper (`issues/660` I660-02 /
+/// I660-11).
+///
+/// - On Unix, traverses ancestor directories via pinned `DirFd` + `O_NOFOLLOW`
+///   (skipping entries whose ancestor directory was replaced by a symlink).
+///   Final components are handled according to their index mode: `120000` uses
+///   `fstatat(AT_SYMLINK_NOFOLLOW)` + `readlinkat` without following; regular
+///   entries use `openat(O_NOFOLLOW)` and refuse to follow an unexpected final
+///   symlink, reading content (including LFS) directly from the opened fd.
+/// - On non-Unix platforms lacking `O_NOFOLLOW` descriptor traversal, any
+///   symlink path component (ancestor or final) fails closed with `Err`.
+/// - Missing entries (`NotFound`) are skipped; non-`NotFound` I/O errors fail
+///   closed without zeroing stat.
+/// - When `preserve_assume_valid` is true, entries marked `assume_valid`
+///   (`CE_VALID`) are preserved untouched rather than cleared.
+#[allow(dead_code)]
+pub(crate) fn try_refresh_unchanged_tracked(
+    index: &mut Index,
+    pathspecs: Option<&PathspecSet>,
+    exclude: &[PathBuf],
+    workdir: &Path,
+    file_mode: bool,
+    index_file_mtime: Option<SystemTime>,
+    preserve_assume_valid: bool,
+) -> io::Result<UnchangedRefresh> {
+    refresh_unchanged_tracked_core(
+        index,
+        pathspecs,
+        exclude,
+        workdir,
+        file_mode,
+        index_file_mtime,
+        preserve_assume_valid,
+        true,
+    )
+    .map_err(|err| err.io_error)
 }
 
 /// Descriptor-relative variant of [`refresh_unchanged_tracked`] that opens
@@ -226,176 +880,17 @@ pub fn refresh_unchanged_tracked_beneath(
     file_mode: bool,
     index_file_mtime: Option<SystemTime>,
 ) -> Result<UnchangedRefresh, String> {
-    let root = crate::utils::beneath::open_root(workdir)
-        .map_err(|err| format!("failed to open working directory: {err}"))?;
-    let candidates: Vec<(String, u32, git_internal::hash::ObjectHash, bool)> = index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| !entry.flags.intent_to_add)
-        .filter(|entry| {
-            ![1u8, 2, 3]
-                .iter()
-                .any(|stage| index.get(&entry.name, *stage).is_some())
-        })
-        .map(|entry| {
-            (
-                entry.name.clone(),
-                entry.mode,
-                entry.hash,
-                entry.flags.skip_worktree,
-            )
-        })
-        .collect();
-
-    let mut cleared_assume_valid = false;
-    let mut refreshed = Vec::new();
-    let mut smudged = Vec::new();
-
-    for (name, mode, hash, skip_worktree) in candidates {
-        if index
-            .get(&name, 0)
-            .is_some_and(|entry| entry.flags.assume_valid)
-        {
-            cleared_assume_valid = true;
-            crate::utils::index_ext::clear_assume_valid(index, &name, 0);
-        }
-        if skip_worktree {
-            continue;
-        }
-        let rel = Path::new(&name);
-        let entry_type = mode & 0o170000;
-
-        if entry_type == 0o160000 {
-            if let Err(err) = crate::utils::beneath::lstat_beneath(&root, rel)
-                && err.kind() != io::ErrorKind::NotFound
-                && err.kind() != io::ErrorKind::NotADirectory
-                && !is_non_regular_probe_error(&err)
-            {
-                return Err(format!("failed to stat {name}: {err}"));
-            }
-            continue;
-        }
-
-        if entry_type == 0o120000 {
-            let lstat = match crate::utils::beneath::lstat_beneath(&root, rel) {
-                Ok(lstat) => lstat,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.kind() == io::ErrorKind::InvalidInput
-                        || err.kind() == io::ErrorKind::NotADirectory
-                        || is_non_regular_probe_error(&err) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(format!("failed to stat symlink {name}: {err}")),
-            };
-            if !lstat.is_symlink {
-                continue;
-            }
-            let target_bytes = match crate::utils::beneath::read_symlink_beneath(&root, rel) {
-                Ok(bytes) => bytes,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.kind() == io::ErrorKind::InvalidInput
-                        || err.kind() == io::ErrorKind::NotADirectory
-                        || is_non_regular_probe_error(&err) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(format!("failed to read symlink {name}: {err}")),
-            };
-            let actual = Blob::from_content_bytes(target_bytes).id;
-            let (disk_ctime, disk_mtime) = raw_lstat_times(&lstat);
-            if !raw_lstat_matches(&lstat, index, &name) {
-                if actual == hash {
-                    let mut entry = IndexEntry::new_from_blob(name.clone(), hash, lstat.len as u32);
-                    entry.mode = mode;
-                    entry.ctime = Time::from_system_time(disk_ctime);
-                    entry.mtime = Time::from_system_time(disk_mtime);
-                    crate::utils::index_ext::update_preserving_flags(index, entry);
-                    refreshed.push(PathBuf::from(&name));
-                }
-            } else {
-                let trusted = index_file_mtime.is_some_and(|snapshot| disk_mtime < snapshot);
-                if !trusted && actual != hash {
-                    let mut entry = IndexEntry::new_from_blob(name.clone(), hash, lstat.len as u32);
-                    entry.mode = mode;
-                    crate::utils::index_ext::update_preserving_flags(index, entry);
-                    smudged.push(PathBuf::from(&name));
-                }
-            }
-            continue;
-        }
-
-        let mut file = match crate::utils::beneath::open_file_beneath_nonblocking(&root, rel) {
-            Ok(file) => file,
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.kind() == io::ErrorKind::InvalidInput
-                    || err.kind() == io::ErrorKind::NotADirectory
-                    || is_non_regular_probe_error(&err) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(format!("failed to open {name}: {err}")),
-        };
-        let metadata = file
-            .metadata()
-            .map_err(|err| format!("failed to stat {name}: {err}"))?;
-        if !metadata.is_file() {
-            continue;
-        }
-        if file_mode {
-            let disk_exec = is_executable(&metadata);
-            if disk_exec != (mode & 0o111 != 0) {
-                continue;
-            }
-        }
-
-        if !stat_matches(&metadata, index, &name) {
-            let actual = crate::command::calc_regular_file_blob_hash_from_file(
-                &mut file, workdir, &root, rel,
-            )
-            .map_err(|err| format!("failed to read {name}: {err}"))?;
-            if actual == Some(hash) {
-                let mut entry = IndexEntry::new(&metadata, hash, name.clone());
-                entry.mode = mode;
-                crate::utils::index_ext::update_preserving_flags(index, entry);
-                refreshed.push(PathBuf::from(&name));
-            }
-        } else {
-            let trusted = match (metadata.modified(), index_file_mtime) {
-                (Ok(mtime), Some(snapshot)) => mtime < snapshot,
-                _ => false,
-            };
-            if !trusted {
-                let actual = crate::command::calc_regular_file_blob_hash_from_file(
-                    &mut file, workdir, &root, rel,
-                )
-                .map_err(|err| format!("failed to read {name}: {err}"))?;
-                if actual != Some(hash) {
-                    let mut entry = IndexEntry::new(&metadata, hash, name.clone());
-                    entry.mode = mode;
-                    let zero = || Time::from_system_time(SystemTime::UNIX_EPOCH);
-                    entry.ctime = zero();
-                    entry.mtime = zero();
-                    entry.dev = 0;
-                    entry.ino = 0;
-                    entry.uid = 0;
-                    entry.gid = 0;
-                    crate::utils::index_ext::update_preserving_flags(index, entry);
-                    smudged.push(PathBuf::from(&name));
-                }
-            }
-        }
-    }
-
-    let index_changed = cleared_assume_valid || !refreshed.is_empty() || !smudged.is_empty();
-    Ok(UnchangedRefresh {
-        refreshed,
-        smudged,
-        index_changed,
-    })
+    refresh_unchanged_tracked_core(
+        index,
+        None,
+        &[],
+        workdir,
+        file_mode,
+        index_file_mtime,
+        false,
+        false,
+    )
+    .map_err(|err| err.message)
 }
 
 /// Outcome of [`refresh_unchanged_tracked`].
@@ -644,7 +1139,21 @@ fn stat_matches(metadata: &fs::Metadata, index: &Index, name: &str) -> bool {
     let (disk_ctime, disk_mtime) = stat_times(metadata);
     let entry_ctime = git_internal::internal::index::Time::from_system_time(disk_ctime);
     let entry_mtime = git_internal::internal::index::Time::from_system_time(disk_mtime);
-    entry.ctime == entry_ctime && entry.mtime == entry_mtime
+    if entry.ctime != entry_ctime || entry.mtime != entry_mtime {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        entry.dev == metadata.dev() as u32
+            && entry.ino == metadata.ino() as u32
+            && entry.uid == metadata.uid()
+            && entry.gid == metadata.gid()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// The (ctime, mtime) pair of a metadata handle, following git-internal's
@@ -1062,5 +1571,176 @@ mod tests {
         )
         .expect("hash pinned descriptor");
         assert_eq!(actual, Some(Blob::from_content("original-bytes\n").id));
+    }
+
+    /// I660-11 AC1: when an ancestor directory component has been replaced by a
+    /// symlink pointing outside the worktree, `try_refresh_unchanged_tracked`
+    /// skips refreshing the entry without following the symlink.
+    #[cfg(unix)]
+    #[test]
+    fn try_refresh_skips_symlinked_parent_without_following() {
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::fs::write(outside.path().join("secret.txt"), "hello\n").expect("write outside");
+        std::os::unix::fs::symlink(outside.path(), workdir.path().join("sub"))
+            .expect("symlink parent");
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "sub/secret.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+
+        let outcome = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            workdir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect("symlinked parent must be skipped without error");
+        assert!(
+            outcome.refreshed.is_empty(),
+            "must not refresh through symlinked parent: {:?}",
+            outcome.refreshed
+        );
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        let entry = index.get("sub/secret.txt", 0).expect("entry retained");
+        assert_eq!(entry.mtime, zero, "stat must remain zeroed");
+        assert_eq!(entry.ctime, zero, "ctime must remain zeroed");
+    }
+
+    /// I660-11 AC2: when the index entry has mode `120000`, refresh uses
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` and `readlinkat` to record the symlink's
+    /// full platform stat without following the target (verified with a dangling
+    /// symlink target).
+    #[cfg(unix)]
+    #[test]
+    fn try_refresh_expected_symlink_uses_fstatat_nofollow() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let link_path = workdir.path().join("link");
+        let target = "does-not-exist-target.txt";
+        std::os::unix::fs::symlink(target, &link_path).expect("create dangling symlink");
+
+        let mut index = Index::new();
+        let mut sym = IndexEntry::new_from_blob(
+            "link".to_string(),
+            Blob::from_content_bytes(target.as_bytes().to_vec()).id,
+            target.len() as u32,
+        );
+        sym.mode = 0o120000;
+        index.add(sym);
+
+        let outcome = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            workdir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect("refreshing unchanged symlink must succeed");
+        assert_eq!(outcome.refreshed, vec![std::path::PathBuf::from("link")]);
+        assert!(outcome.index_changed);
+
+        let meta = std::fs::symlink_metadata(&link_path).expect("lstat symlink");
+        let (expected_ctime, expected_mtime) = super::stat_times(&meta);
+        let entry = index.get("link", 0).expect("symlink entry");
+        assert_eq!(entry.mode, 0o120000);
+        assert_eq!(entry.ctime, Time::from_system_time(expected_ctime));
+        assert_eq!(entry.mtime, Time::from_system_time(expected_mtime));
+        assert_eq!(entry.dev, meta.dev() as u32);
+        assert_eq!(entry.ino, meta.ino() as u32);
+        assert_eq!(entry.uid, meta.uid());
+        assert_eq!(entry.gid, meta.gid());
+        assert_eq!(entry.size, meta.len() as u32);
+    }
+
+    /// I660-11 AC3: when a regular-file (`100644`) index entry's final component
+    /// has been replaced by a symlink pointing to a file with identical bytes,
+    /// `openat(O_NOFOLLOW)` refuses to follow the symlink and leaves the entry
+    /// unrefreshed.
+    #[cfg(unix)]
+    #[test]
+    fn try_refresh_rejects_unexpected_final_symlink() {
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "matched\n").expect("write outside file");
+        std::os::unix::fs::symlink(&outside_file, workdir.path().join("plain.txt"))
+            .expect("replace regular file with symlink");
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "plain.txt".to_string(),
+            Blob::from_content("matched\n").id,
+            8,
+        ));
+
+        let outcome = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            workdir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect("type change to symlink must not follow and must not abort refresh");
+        assert!(
+            outcome.refreshed.is_empty(),
+            "must not refresh regular entry replaced by symlink: {:?}",
+            outcome.refreshed
+        );
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        let entry = index.get("plain.txt", 0).expect("plain entry");
+        assert_eq!(entry.mtime, zero, "stat must remain zeroed");
+        assert_eq!(entry.ctime, zero, "ctime must remain zeroed");
+    }
+
+    /// I660-11 AC8: on non-Unix platforms lacking `O_NOFOLLOW` descriptor
+    /// traversal, any symlink path component (ancestor or final) fails closed
+    /// with `Err` and never follows or refreshes the entry.
+    #[cfg(not(unix))]
+    #[test]
+    fn try_refresh_non_unix_symlink_component_returns_err() {
+        let workdir = tempfile::tempdir().expect("workdir tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "hello\n").expect("write outside");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_file, workdir.path().join("link.txt"))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "link.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+        let err = super::try_refresh_unchanged_tracked(
+            &mut index,
+            None,
+            &[],
+            workdir.path(),
+            true,
+            None,
+            false,
+        )
+        .expect_err("non-Unix symlink component must return Err");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        let entry = index.get("link.txt", 0).expect("entry preserved");
+        assert_eq!(entry.mtime, zero, "stat must remain zeroed");
     }
 }

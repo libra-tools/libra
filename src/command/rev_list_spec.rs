@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+};
 
 use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
 use serde::Serialize;
@@ -11,6 +14,249 @@ use crate::{
         util::{self, CommitBaseError},
     },
 };
+
+const HINT_SEPARATE_PATHS: &str = "use '--' to separate paths from revisions, like this: 'libra rev-list [<revision>...] -- [<file>...]'";
+const HINT_MISSING_PATH: &str =
+    "use 'libra rev-list -- <path>...' to specify paths that do not exist locally";
+
+/// Ordered argv token observed before `--` for `rev-list` disambiguation (RL-05 / ADR-RL-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RevListArgvItem {
+    Positional(String),
+    Option { raw: String, is_global: bool },
+}
+
+/// Outcome of probing whether a positional token parses as a revision expression.
+#[derive(Debug)]
+pub(super) enum RevProbeResult {
+    Valid,
+    NotFound,
+    Fatal(CliError),
+}
+
+#[cfg(debug_assertions)]
+fn injected_stat_failure(arg: &str) -> Option<&'static str> {
+    if std::env::var("LIBRA_TEST").as_deref() == Ok("1")
+        && std::env::var("LIBRA_TEST_REV_LIST_FAIL_STAT").as_deref() == Ok(arg)
+    {
+        return Some("injected by LIBRA_TEST_REV_LIST_FAIL_STAT");
+    }
+    None
+}
+
+#[cfg(not(debug_assertions))]
+fn injected_stat_failure(_arg: &str) -> Option<&'static str> {
+    None
+}
+
+/// Check whether `arg` exists relative to the process current directory using
+/// `symlink_metadata` (does not follow symlinks or read contents). `NotFound`
+/// and `NotADirectory` map to `Ok(false)`; any other I/O error fails closed
+/// with `LBR-IO-001` (exit 128), matching Git's `check_filename`.
+pub(super) fn check_worktree_path_exists(arg: &str) -> CliResult<bool> {
+    if let Some(detail) = injected_stat_failure(arg) {
+        return Err(CliError::fatal(format!("failed to stat '{arg}': {detail}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128));
+    }
+    match std::fs::symlink_metadata(arg) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(CliError::fatal(format!("failed to stat '{arg}': {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128)),
+    }
+}
+
+fn bad_revision_error(arg: &str) -> CliError {
+    CliError::fatal(format!("bad revision '{arg}'"))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_exit_code(129)
+}
+
+fn unknown_rev_or_path_error(arg: &str) -> CliError {
+    CliError::fatal(format!(
+        "ambiguous argument '{arg}': unknown revision or path not in the working tree."
+    ))
+    .with_stable_code(StableErrorCode::CliInvalidTarget)
+    .with_exit_code(129)
+    .with_hint(HINT_SEPARATE_PATHS)
+}
+
+fn both_rev_and_filename_error(arg: &str) -> CliError {
+    CliError::fatal(format!(
+        "ambiguous argument '{arg}': both revision and filename"
+    ))
+    .with_stable_code(StableErrorCode::CliInvalidTarget)
+    .with_exit_code(129)
+    .with_hint(HINT_SEPARATE_PATHS)
+}
+
+fn no_such_path_error(arg: &str) -> CliError {
+    CliError::fatal(format!("{arg}: no such path in the working tree."))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_exit_code(129)
+        .with_hint(HINT_MISSING_PATH)
+}
+
+fn option_after_path_error(raw: &str) -> CliError {
+    CliError::fatal(format!(
+        "option '{raw}' must come before non-option arguments"
+    ))
+    .with_stable_code(StableErrorCode::CliInvalidArguments)
+    .with_exit_code(129)
+}
+
+async fn probe_commit_endpoint(spec: &str) -> RevProbeResult {
+    match util::get_commit_base_typed(spec).await {
+        Ok(_) => RevProbeResult::Valid,
+        Err(CommitBaseError::InvalidReference(detail))
+            if detail.contains("cannot be peeled from ") || detail.contains("tag points to ") =>
+        {
+            RevProbeResult::Fatal(rev_list_target_error(
+                spec,
+                CommitBaseError::InvalidReference(detail),
+            ))
+        }
+        Err(CommitBaseError::InvalidReference(_)) => RevProbeResult::NotFound,
+        Err(other) => RevProbeResult::Fatal(rev_list_target_error(spec, other)),
+    }
+}
+
+async fn probe_revision_spec(input: String) -> RevProbeResult {
+    match parse_revision_term(&input) {
+        RevisionTerm::Include(spec) | RevisionTerm::Exclude(spec) => {
+            probe_commit_endpoint(spec).await
+        }
+        RevisionTerm::Range { start, end } => match probe_commit_endpoint(start).await {
+            RevProbeResult::Valid => probe_commit_endpoint(end).await,
+            other => other,
+        },
+        RevisionTerm::Symmetric { left, right } => match probe_commit_endpoint(left).await {
+            RevProbeResult::Valid => probe_commit_endpoint(right).await,
+            other => other,
+        },
+    }
+}
+
+/// Single-source-of-truth revision/path classifier for `rev-list` (RL-05 / ADR-RL-05).
+///
+/// Splits the ordered pre-`--` argv tokens into `(revisions, implicit_paths)`:
+/// - When `saw_dash_dash` is true, every positional before `--` must resolve as
+///   a revision (`bad revision '<arg>'` on missing name).
+/// - When `saw_dash_dash` is false:
+///   - Literal `".."` is treated as a parent-directory path before range parsing.
+///   - `^<x>` never falls back to a path (`bad revision '^<x>'` on missing name).
+///   - A resolvable revision that also exists in the working tree fails with
+///     `ambiguous argument '<arg>': both revision and filename`.
+///   - The first unresolvable positional that exists in the working tree enters
+///     implicit-path mode; every subsequent positional must exist in the working
+///     tree (`<arg>: no such path in the working tree.`), and any subsequent
+///     non-global option fails with `option '<raw>' must come before non-option arguments`.
+pub(super) async fn classify_rev_list_items<FRev, FutRev, FExists>(
+    items: &[RevListArgvItem],
+    saw_dash_dash: bool,
+    mut probe_rev: FRev,
+    mut check_exists: FExists,
+) -> CliResult<(Vec<String>, Vec<String>)>
+where
+    FRev: FnMut(String) -> FutRev,
+    FutRev: Future<Output = RevProbeResult>,
+    FExists: FnMut(&str) -> CliResult<bool>,
+{
+    let mut revisions = Vec::new();
+    let mut implicit_paths = Vec::new();
+    let mut in_implicit_paths = false;
+
+    for item in items {
+        match item {
+            RevListArgvItem::Option { raw, is_global } => {
+                if in_implicit_paths && !*is_global {
+                    return Err(option_after_path_error(raw));
+                }
+            }
+            RevListArgvItem::Positional(arg) => {
+                if saw_dash_dash {
+                    match probe_rev(arg.clone()).await {
+                        RevProbeResult::Valid => revisions.push(arg.clone()),
+                        RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
+                        RevProbeResult::Fatal(err) => return Err(err),
+                    }
+                    continue;
+                }
+
+                if in_implicit_paths {
+                    if check_exists(arg)? {
+                        implicit_paths.push(arg.clone());
+                    } else {
+                        return Err(no_such_path_error(arg));
+                    }
+                    continue;
+                }
+
+                if arg == ".." {
+                    if check_exists(arg)? {
+                        in_implicit_paths = true;
+                        implicit_paths.push(arg.clone());
+                        continue;
+                    }
+                    return Err(unknown_rev_or_path_error(arg));
+                }
+
+                if arg.starts_with('^') && arg.len() > 1 {
+                    match probe_rev(arg.clone()).await {
+                        RevProbeResult::Valid => revisions.push(arg.clone()),
+                        RevProbeResult::NotFound => return Err(bad_revision_error(arg)),
+                        RevProbeResult::Fatal(err) => return Err(err),
+                    }
+                    continue;
+                }
+
+                match probe_rev(arg.clone()).await {
+                    RevProbeResult::Valid => {
+                        if check_exists(arg)? {
+                            return Err(both_rev_and_filename_error(arg));
+                        }
+                        revisions.push(arg.clone());
+                    }
+                    RevProbeResult::NotFound => {
+                        if check_exists(arg)? {
+                            in_implicit_paths = true;
+                            implicit_paths.push(arg.clone());
+                        } else {
+                            return Err(unknown_rev_or_path_error(arg));
+                        }
+                    }
+                    RevProbeResult::Fatal(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    Ok((revisions, implicit_paths))
+}
+
+/// Classify `rev-list` pre-`--` argv items against the live repository and
+/// working tree.
+pub(super) async fn classify_positional_specs(
+    items: &[RevListArgvItem],
+    saw_dash_dash: bool,
+) -> CliResult<(Vec<String>, Vec<String>)> {
+    classify_rev_list_items(
+        items,
+        saw_dash_dash,
+        probe_revision_spec,
+        check_worktree_path_exists,
+    )
+    .await
+}
 
 pub(super) struct RevListSelection {
     pub(super) input: String,

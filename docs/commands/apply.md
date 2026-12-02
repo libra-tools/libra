@@ -25,7 +25,11 @@ are given), splits them into per-file sections, and for each file:
    (create), `+++ /dev/null` selects the stripped `---` path (delete), a
    shorter stripped `old` that is a prefix of `new` selects `old`, and
    otherwise the stripped `new` path is chosen (falling back to `old` when
-   `new` lacks enough components to strip);
+   `new` lacks enough components to strip). Leading quoted path prefixes such
+   as `"a/"sub/file1` and `"b/"sub/file1` are unquoted before `-p<n>` stripping
+   in both traditional and `diff --git` headers; unclosed or malformed quotes
+   and unsafe escaped targets fail closed with exit 128 before writing (full
+   C-style backslash-escaped quoted paths remain deferred);
 3. prepares the patched bytes in memory (so a multi-file patch fails before the
    first write), then atomically replaces each target.
 

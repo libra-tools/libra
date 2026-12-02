@@ -1671,7 +1671,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 默认启用非 ASCII `From`/`Subject` RFC 2047 Q 编码，按 `format.encodeEmailHeaders` 读取配置并支持 `--encode-email-headers`/`--no-encode-email-headers` 覆盖，按 Git `is_rfc2047_special` 区分 `Subject` 与 `Address` 特殊字符集合并将空格编为 `=20`；`tests/command/format_patch_test.rs` 新增 `encode_email_headers_default_on` 覆盖 AC1–AC7 并迁移 `encode_email_headers_q_encodes_nonascii_subject`；SQLite 完整 `format_patch_test` 与 Redb 双后端全过；EN/zh-CN/开发文档已更新，`COMPATIBILITY.md`/网站/`plan-status.md` 交协调者统一收口）
 
 **Description:** 按 `ADR-FPG-01` 默认对非 ASCII 邮件头做 RFC 2047 Q 编码（空格按 Git 编为 `=20`），支持 `format.encodeEmailHeaders` 配置，`--encode-email-headers`/`--no-encode-email-headers` 覆盖配置（自本卡拆出 `FPG-30` 处理纯 ASCII 省略 MIME 头）。
 
@@ -1749,7 +1749,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 新增 `format_subject_header` / `wrap_subject_plain` 与 76 列 RFC 2047 折行，对超过 78 显示列的 `Subject:` 按 RFC 2822 在词边界（Unicode 显示宽度）或编码字之间折行、续行前导单空格，短标题与多行首段短标题保持单行；`tests/command/format_patch_test.rs` 新增 `subject_header_folding`（AC1–AC5、AC7）并迁移 `encode_email_headers_splits_long_words_under_75_chars`，`tests/compat/format_patch_mail_roundtrip_test.rs` 新增 `folded_subject_roundtrips_with_git_am`（AC6）；SQLite 完整 `format_patch_test`、`compat_format_patch_mail_roundtrip` 与 Redb 双后端全过；EN/zh-CN/开发文档已更新，`COMPATIBILITY.md`/网站/`plan-status.md` 交协调者统一收口）
 
 **Description:** 自 `FPG-07` 拆出的独立轴：对超过 78 显示列的 `Subject:` 头（按 Git `strbuf_add_wrapped_bytes` 以 `utf8_width` 计宽，`git show 6de20f6092:pretty.c` 第 2115–2131 行）按 RFC 2822 在词间折行（续行前导单空格），非 ASCII 标题在 RFC 2047 编码字之间折行（依赖 `FPG-08` 的 `=20` 编码）；短标题保持单行。
 

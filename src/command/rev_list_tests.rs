@@ -8,10 +8,11 @@ use git_internal::{
 };
 
 use super::{
-    ParentCountFilter, RevListArgs, RevListObject, commit_matches_message,
-    commit_matches_parent_count, format_rev_list_object, format_rev_list_object_nul,
-    indent_commit_message, parent_count_filter, parse_rev_list_count, resolve_rev_list_counts,
-    rev_list_message_filter, sort_rev_list_commits, validate_disk_usage_format,
+    ParentCountFilter, RevListArgs, RevListArgvItem, RevListObject, RevProbeResult,
+    classify_rev_list_items, commit_matches_message, commit_matches_parent_count,
+    format_rev_list_object, format_rev_list_object_nul, indent_commit_message, parent_count_filter,
+    parse_rev_list_count, resolve_rev_list_counts, rev_list_message_filter, sort_rev_list_commits,
+    validate_disk_usage_format,
 };
 
 fn test_signature(timestamp: usize) -> Signature {
@@ -360,5 +361,35 @@ fn rl04_frame_root_tree() {
     assert_eq!(
         format_rev_list_object_nul(&obj, true),
         b"94cb0eb5dd7d7427095bdce335effc1f13582448\0"
+    );
+}
+
+#[tokio::test]
+async fn rl05_classify_rest_are_paths() {
+    let items = vec![
+        RevListArgvItem::Positional("HEAD".to_string()),
+        RevListArgvItem::Positional("wanted_file".to_string()),
+        RevListArgvItem::Positional("foo".to_string()),
+    ];
+    let classified = classify_rev_list_items(
+        &items,
+        false,
+        |spec| async move {
+            if spec == "HEAD" {
+                RevProbeResult::Valid
+            } else {
+                RevProbeResult::NotFound
+            }
+        },
+        |path| Ok(matches!(path, "wanted_file" | "foo")),
+    )
+    .await
+    .expect("classification should succeed");
+    assert_eq!(
+        classified,
+        (
+            vec!["HEAD".to_string()],
+            vec!["wanted_file".to_string(), "foo".to_string()]
+        )
     );
 }

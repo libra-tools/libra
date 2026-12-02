@@ -55,11 +55,12 @@ skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普�
 | `--directory` | 配合 `--others` 使用时，将完全未跟踪的目录折叠为单条 `<dir>/` 记录（部分已跟踪目录保持展开）。通配 pathspec 按带尾斜杠的目录记录匹配（与 Git 一致），嵌套仓库内部路径不泄漏；折叠目录条目在 `--json`/`--machine` 下为 `status="other"`、`-t` 为 `?`、`-z` 以 NUL 分隔。 |
 | `--no-empty-directory` | 配合 `--others --directory` 使用时，省略空未跟踪目录（含仅包含空子目录或在 `--exclude-standard` 下仅包含被忽略文件的目录）；未启用 `--directory` 时无效果。 |
 | `--cached`、`-c` | 显示索引中已暂存的文件。 |
-| `-i`、`--ignored` | 只显示被忽略的集合：`-i -o` 列出被忽略的未跟踪文件（`-o` 的反集），`-i -c` 列出匹配 exclude 模式的已跟踪文件。须配合 `-o`/`-c` 且需要 exclude 源——`--exclude-standard` 或显式 `-x`/`-X` pattern（否则退出码 128），与 git 一致。 |
+| `-i`、`--ignored` | 只显示被忽略的集合：`-i -o` 列出被忽略的未跟踪文件（`-o` 的反集），`-i -c` 列出匹配 exclude 模式的已跟踪文件。须配合 `-o`/`-c` 且需要 exclude 源——`--exclude-standard`、`--exclude-per-directory` 或显式 `-x`/`-X` pattern（否则退出码 128），与 git 一致。 |
 | `--exclude-standard` | 与 `--others` 一起使用时，遵循标准 Git/Libra ignore 来源（`.gitignore`、worktree 本地 `info/exclude`——`.libra/info/exclude`，Git 或双布局树还包括 `.git/info/exclude`——`core.excludesFile` 和 `.libraignore`）。 |
 | `-x`、`--exclude <pattern>` | 从 `--others` 列表中跳过匹配 `<pattern>`（gitignore 语法）的未跟踪文件。可重复；叠加 `--exclude-standard`。配合 `-i` 时该 pattern 改为定义 ignored 集。 |
 | `-X`、`--exclude-from <file>` | 从 `<file>` 读取额外 exclude 模式（每行一个；忽略 `#` 注释和空行）并按 `-x` 应用。可重复。 |
-| `--exclude-per-directory <file>` | 在 `--others` 遍历的每个目录中读取名为 `<file>` 的额外 exclude 规则文件（沿祖先目录链叠加生效、遵循父目录支配，支持 CRLF 换行与 `!` 取反）。来源优先级为 `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`。缺失规则文件、规则路径为目录及含未闭合 `[` 的规则行按 Git 语义跳过而不报错。 |
+| `--exclude-per-directory <file>` | 在 `--others` 遍历的每个目录中读取名为 `<file>` 的额外 exclude 规则文件（沿祖先目录链叠加生效、遵循父目录支配，支持 CRLF 换行与 `!` 取反）。来源优先级为 `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`；可与 `-i -o`、`-i -c` 及 `--directory`/`--no-empty-directory` 组合（保持目录折叠边界）。`<file>` 必须是单个正规路径组件（`Component::Normal`，否则以 `LBR-CLI-002` 拒绝）；规则文件经描述符锚定无跟随句柄（`O_NOFOLLOW`/`O_NONBLOCK`、16 MiB 上限）读取：缺失文件（`NotFound`）、真实目录及含未闭合 `[` 的规则行按 Git 语义跳过，而不可读（`EACCES`）、符号链接、非正规文件（如 FIFO）、超限或其它非白名单 IO 错误均 fail-closed 返回 `LBR-IO-001`。 |
+| `--deduplicate` | 仅输出文件名时抑制重复路径记录（如合并冲突的多 stage 或组合 `-c`/`-d`/`-m` 等多状态筛选产生的重复项），并保证 `--json`/`--machine` 的 `data` 与文本去重集合一致；启用 `-t`、`-s`/`--stage` 或 `-u`/`--unmerged` 时无效果（与 Git 一致）。 |
 | `--error-unmatch` | 先将已匹配的记录输出到 stdout（覆盖 cached 与 `--others`，且在 `--json`/`--machine` 下保留既有 `data` 信封），若任一显式正向 pathspec 无匹配，再以退出码 1 和 `LBR-CLI-003` 报错。 |
 | `--eol` | 为每个 cached 条目加前缀行尾信息 `i/<eol> w/<eol> attr/<attr>`：`<eol>` 为 index blob（`i/`）与工作树文件（`w/`）的 `lf`/`crlf`/`mixed`/`none`/`-text`（二进制）。与 `git ls-files --eol` 字节一致；line-ending attribute 报告尚未实现，因此 `attr/` 当前为空。 |
 | `-z` | 输出 NUL 分隔的文本记录而不是换行分隔；仅限文本模式，不能与 `--json` / `--machine` 组合。 |
@@ -80,6 +81,8 @@ libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # 未跟踪文件，排除 *.log
 libra ls-files -o -X .extra-excludes      # 从文件读取额外 exclude 模式
 libra ls-files -o --exclude-per-directory=.gitignore  # 按目录读取额外 exclude 规则文件
+libra ls-files -i -o --exclude-per-directory=.gitignore  # 经按目录规则列出被忽略的未跟踪文件
+libra ls-files -d -m --deduplicate          # 跨筛选/冲突 stage 抑制重复路径
 libra ls-files -i -o --exclude-standard   # 仅被忽略的未跟踪文件
 libra ls-files tracked-dir
 libra ls-files --others --exclude-standard others-dir
@@ -167,6 +170,8 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 带忽略规则的未跟踪列表 | `--others --exclude-standard` | 相同 | 模型不同 |
 | 显式 exclude pattern | `-x` / `--exclude <pattern>` | `-x` / `--exclude` | 模型不同 |
 | 显式 exclude 文件 | `-X` / `--exclude-from <file>` | `-X` / `--exclude-from` | 模型不同 |
+| 按目录 exclude 文件 | `--exclude-per-directory <file>`（支持 `-i -o`/`--directory` 与 fail-closed IO/包含边界） | `--exclude-per-directory=<file>` | 模型不同 |
+| 路径去重 | `--deduplicate`（`-t`/`-s`/`--stage`/`-u` 下无效果） | `--deduplicate` | 模型不同 |
 | Pathspec 过滤 | `<pathspec>...` | 支持 | 模型不同 |
 | 未命中 pathspec 报错 | `--error-unmatch` | `--error-unmatch` | 模型不同 |
 | 行尾信息 | `--eol`（`attr/` 恒空） | `--eol` | N/A |

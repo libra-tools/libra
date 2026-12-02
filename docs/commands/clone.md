@@ -731,7 +731,7 @@ not, because its operation-log model fetches all refs by design.
 | No checkout | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | Sparse checkout | `--sparse` | N/A | N/A |
 | Filter (partial clone) | `--filter=<spec>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
-| Bundle URI | `--bundle-uri=<uri>` | N/A | N/A |
+| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`) / `--no-bundle-uri` |
 | Vault signing bootstrap | N/A | N/A | Always enabled (matches init) |
 | SSH key detection | N/A | N/A | Automatic detection + hint |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
@@ -746,6 +746,7 @@ Every `CloneError` variant maps to an explicit `StableErrorCode` -- no message s
 | Scenario | Error Code | Exit | Hint |
 |----------|-----------|------|------|
 | Cannot infer destination path | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
+| `--bundle-uri` combined with `--depth` / `--shallow-since` / `--shallow-exclude` | `LBR-CLI-002` | 129 (Git exits 128) | None (`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`) |
 | Destination exists and is non-empty | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | Destination already contains a repo | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
 | Cannot create destination directory | `LBR-IO-002` | 128 | "check directory permissions and disk space" |
@@ -768,6 +769,17 @@ Every `CloneError` variant maps to an explicit `StableErrorCode` -- no message s
 Wire kind is capability-first: discovery reads `object-format` (default `sha1`) before validating OID width, so a 64-hex advertisement without the capability fails closed instead of inferring sha256. Libra↔Libra blake3 clones advertise/negotiate `object-format=blake3` and initialize the destination from the discovery kind. Format mismatch maps to `LBR-REPO-003` (exit 128) with a blake3-extension hint when either side is blake3. Covered by `blake3_clone_round_trip`, `clone_sha256_libra_local_remote_succeeds`, and `protocol_object_format_mismatch_error_contract`.
 
 **Local Git sha256 reject (B3-12):** a local-path Git source with `extensions.objectformat=sha256` is refused before any destination write (`LBR-CLI-002`, exit 129); create SHA-256/BLAKE3 Libra repositories with a fresh `libra init --object-format` instead. Unknown/corrupt source `objectformat` → `LBR-REPO-002`; unreadable config → `LBR-IO-001`. Network Git sha256 sources remain deferred (DEFER-B3-10). Covered by `clone_rejects_sha256_git_source` and `clone_rejects_unknown_git_source_format`.
+
+### `--bundle-uri=<uri>` and `--no-bundle-uri`
+
+`--bundle-uri=<uri>` reads a bundle from a local path or a file:// URI before fetching from the remote (repeatable, last value wins; cancelled by a later `--no-bundle-uri`). An empty value (`--bundle-uri=`) is accepted as a no-op, while combining `--bundle-uri` (including an empty value) with `--depth`, `--shallow-since`, or `--shallow-exclude` is refused before remote discovery or directory creation (`LBR-CLI-002`, exit `129`; Git exits `128`).
+
+Key behaviors and differences from Git:
+
+- Only regular local files and `file://` URIs are opened (non-blocking `O_NONBLOCK` + `fstat` regular-file check on Unix so FIFOs/pipes never block; bounded by `MAX_BUNDLE_BYTES`). Unsupported URL schemes (e.g. `https://`) emit a scheme warning and degrade to normal cloning.
+- All bundle failures (missing/non-regular file, non-bundle content, corrupt header/pack, incomplete object closure) degrade to redacted warnings (credentials stripped via `redact_url_credentials`) emitted in the clone summary warnings list, and cloning continues from the remote. Bundles whose prerequisites are not yet present in the repository are silently skipped.
+- Every installed bundle pack is verified under `PackInstallLock` to ensure all objects in the pack parse cleanly and their direct references exist with expected Git types; incomplete packs are removed before releasing the lock so `libra fsck` remains clean.
+- Libra does not persist `refs/bundles/*`; instead, `--json` / `--machine` includes an optional `data.bundle_uri` object (`{"uri": "<redacted>", "applied": [{"name": "...", "oid": "..."}]}`), omitted when `--bundle-uri` is absent, cancelled, or empty.
 
 **Cloud backup restore kind (B3-14):** `libra cloud restore` uses D1 `repositories.object_format` metadata only (never `o_id` length). See [`cloud.md`](cloud.md#object-format-b3-09--b3-14).
 

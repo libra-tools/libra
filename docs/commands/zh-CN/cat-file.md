@@ -252,8 +252,27 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 | AI 对象列出 | `--ai-list`, `--ai-list-types` | N/A | N/A |
 | JSON 输出 | `--json` | 无 | 无 |
 | 对象解析 | SHA-1/SHA-256、refs、`@`、`^N`/`~N`、typed/递归 peel、数字 reflog selector、`REV:path` | 完整 rev-parse 语法 | Change IDs、revsets |
-| `--filters` | 否 | `--filters`（与外部格式互转） | N/A |
-| `--textconv` | 否 | `--textconv` | N/A |
+| `--filters` | 显式拒绝（`LBR-UNSUPPORTED-001`） | `--filters`（与外部格式互转） | N/A |
+| `--textconv` | 显式拒绝（`LBR-UNSUPPORTED-001`） | `--textconv` | N/A |
+
+### 不支持的 Git 选项
+
+以下 Git `cat-file` 选项在 `--help` 中隐藏，并在其它参数校验与读取 stdin 之前以
+`LBR-UNSUPPORTED-001`（退出码 `128`、`error: option '<选项>' is not supported by libra cat-file`，
+提示 `see the cat-file row of COMPATIBILITY.md for the supported option set`）显式拒绝：
+
+- `--textconv`
+- `--filters`
+- `--path=<path>`
+- `--use-mailmap`
+- `--mailmap`
+- `--filter=<filter-spec>`
+- `--allow-unknown-type`
+- `--unordered`
+
+仅选择 Git 默认行为的六个否定形式作为隐藏无操作接受：`--no-use-mailmap`、
+`--no-mailmap`、`--no-unordered`、`--no-filter`、`--no-path` 与
+`--no-allow-unknown-type`。（Git 不存在 `--no-textconv` / `--no-filters`，不接受。）
 
 ## 错误处理
 

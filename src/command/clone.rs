@@ -284,6 +284,23 @@ pub struct CloneArgs {
     /// only; unbounded by default). Requires `--deps-of`.
     #[clap(long = "deps-depth-limit", value_name = "N", requires = "deps_of")]
     pub deps_depth_limit: Option<usize>,
+
+    /// Fetch a bundle from `<URI>` (local path or `file://` URI) before fetching
+    /// from the remote, matching `git clone --bundle-uri`. Repeatable (last one
+    /// wins); cancelled by a later `--no-bundle-uri`. Empty value is accepted as
+    /// a no-op (still incompatible with `--depth`/`--shallow-*`). Cannot be
+    /// combined with `--depth`, `--shallow-since`, or `--shallow-exclude`.
+    #[clap(
+        long = "bundle-uri",
+        value_name = "URI",
+        action = clap::ArgAction::Set,
+        overrides_with_all = ["bundle_uri", "no_bundle_uri"]
+    )]
+    pub bundle_uri: Option<String>,
+
+    /// Cancel an earlier `--bundle-uri` option, matching `git clone --no-bundle-uri`.
+    #[clap(long = "no-bundle-uri", overrides_with_all = ["bundle_uri", "no_bundle_uri"])]
+    pub no_bundle_uri: bool,
 }
 
 /// `--reject-shallow`: refuse a clone that ended up shallow without the user
@@ -1005,6 +1022,23 @@ pub struct CloneOutput {
     /// Bytes received in the fetch pack stream (Git sources only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_received: Option<usize>,
+    /// Summary of `--bundle-uri` application (omitted when not given or empty).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_uri: Option<CloneBundleUriOutput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloneBundleUriOutput {
+    /// Redacted bundle URI safe for human and structured outputs.
+    pub uri: String,
+    /// Applied bundle heads sorted by ref name.
+    pub applied: Vec<CloneBundleAppliedHead>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CloneBundleAppliedHead {
+    pub name: String,
+    pub oid: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1087,6 +1121,10 @@ pub enum CloneError {
         "refusing to clone a Mega2 traces locator with libra clone; traces history is not part of the code view"
     )]
     TracesLocatorRefused,
+    #[error(
+        "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together"
+    )]
+    BundleUriWithShallow,
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,6 +1257,8 @@ impl From<CloneError> for CliError {
                 .with_hint(
                     "clone the Mega2 code repository, then use `libra mega2 traces fetch` for an explicit traces stream",
                 ),
+            CloneError::BundleUriWithShallow => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
         }
     }
 }
@@ -2072,6 +2112,14 @@ async fn execute_clone_inner(
     original_dir: &Path,
     output: &OutputConfig,
 ) -> Result<CloneOutput, (CloneError, Option<String>)> {
+    if args.bundle_uri.is_some()
+        && (args.depth.is_some()
+            || args.shallow_since.is_some()
+            || !args.shallow_exclude.is_empty())
+    {
+        return Err((CloneError::BundleUriWithShallow, None));
+    }
+
     if is_removed_publish_restore_source(&args.remote_repo) {
         return Err((CloneError::RemovedPublishRestoreSource, None));
     }
@@ -2483,6 +2531,28 @@ async fn clone_into_destination(
         let _ = ConfigKv::add(key, value, false).await;
     }
 
+    // `--bundle-uri=<uri>` (CLN-05 / ADR-CLN-05): apply a local/file:// bundle
+    // after init and before fetching from the remote; all failures degrade to
+    // redacted warnings.
+    let mut bundle_warnings = Vec::new();
+    let bundle_uri_output = match args.bundle_uri.as_deref() {
+        Some(raw_uri) if !raw_uri.is_empty() => {
+            let applied =
+                crate::command::bundle::bundle_uri::apply_single_bundle_uri(raw_uri, original_dir)
+                    .await;
+            bundle_warnings.extend(applied.warnings);
+            Some(CloneBundleUriOutput {
+                uri: applied.uri,
+                applied: applied
+                    .applied
+                    .into_iter()
+                    .map(|(name, oid)| CloneBundleAppliedHead { name, oid })
+                    .collect(),
+            })
+        }
+        _ => None,
+    };
+
     // `--reference <R>` / `--reference-if-able <R>`: register the reference's
     // object store as an alternate of the fresh clone so its objects can be
     // borrowed. `--reference` requires the path to exist; `--reference-if-able`
@@ -2839,6 +2909,8 @@ async fn clone_into_destination(
             path: original_dir.to_path_buf(),
             source,
         })?;
+        let mut warnings = init_output.warnings.clone();
+        warnings.extend(bundle_warnings);
         return Ok(CloneOutput {
             path: local_path.to_string_lossy().into_owned(),
             bare: args.bare,
@@ -2850,12 +2922,13 @@ async fn clone_into_destination(
             vault_signing: init_output.vault_signing,
             ssh_key_detected: init_output.ssh_key_detected,
             shallow: fetch_depth.is_some(),
-            warnings: init_output.warnings.clone(),
+            warnings,
             gitignore_converted: Vec::new(),
             source_kind: None,
             cloud_site: None,
             objects_fetched: Some(fetch_result.objects_fetched),
             bytes_received: Some(fetch_result.bytes_received),
+            bundle_uri: bundle_uri_output,
         });
     }
 
@@ -2978,6 +3051,7 @@ async fn clone_into_destination(
     }
 
     let mut warnings = init_output.warnings.clone();
+    warnings.extend(bundle_warnings);
     warnings.extend(shared_warnings);
     warnings.extend(object_alternates_warning(args));
     warnings.extend(clone_fetch_option_warnings(args, local_clone));
@@ -3062,6 +3136,7 @@ async fn clone_into_destination(
         cloud_site: None,
         objects_fetched: Some(fetch_result.objects_fetched),
         bytes_received: Some(fetch_result.bytes_received),
+        bundle_uri: bundle_uri_output,
     })
 }
 
@@ -4421,6 +4496,7 @@ mod tests {
             cloud_site: None,
             objects_fetched: Some(42),
             bytes_received: Some(4096),
+            bundle_uri: None,
         };
 
         let value = serde_json::to_value(&output).expect("CloneOutput must serialize");
@@ -4493,6 +4569,7 @@ mod tests {
             cloud_site: None,
             objects_fetched: Some(0),
             bytes_received: Some(0),
+            bundle_uri: None,
         };
 
         let value = serde_json::to_value(&output).expect("CloneOutput must serialize");

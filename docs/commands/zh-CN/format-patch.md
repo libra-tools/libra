@@ -92,14 +92,15 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--signature-file <FILE>` | | 从普通文件原样读取 signature footer 文本（保留首尾空行，与 `--signature` 互斥，覆盖 `format.signature` 与 `format.signatureFile`） | |
 | `format.signature`（配置） | | 未传命令行签名选项时的默认签名文本；空字符串（`""`）禁用签名页脚；优先级高于 `format.signatureFile`。命令行 `--signature`、`--signature-file` 与 `--no-signature` 覆盖配置 | `libra <version>` |
 | `format.signatureFile`（配置） | | 未传命令行签名选项且未配置 `format.signature` 时，从该普通文件原样读取默认签名文本（不做 `~` 路径展开） | |
-| `--encode-email-headers` / `--no-encode-email-headers` | | 对包含非 ASCII 字符的 `From`/`Subject` header 值做 RFC 2047 Q-encode | off |
+| `--encode-email-headers` / `--no-encode-email-headers` | | 对包含非 ASCII 字符的 `From`/`Subject` 头做 RFC 2047 Q 编码（空格编码为 `=20`，按 Git 地址/主题类特殊字符规则）。默认开启，未指定时由 `format.encodeEmailHeaders` 控制，`--no-encode-email-headers` 保留原始 UTF-8 | 开启 |
+| `format.encodeEmailHeaders`（配置） | | 是否默认对非 ASCII 邮件头做 RFC 2047 编码（默认 `true`）；设为 `false` 保留原始 UTF-8，命令行 `--encode-email-headers`/`--no-encode-email-headers` 优先 | `true` |
 | `--numbered-files` | | 用裸序号命名输出文件（不应用 suffix） | false |
 
 ## 配置
 
 未给对应 CLI option 时，`format.subjectPrefix`、`format.signOff`、
-`format.outputDirectory`、`format.suffix`、`format.signature`、`format.signatureFile`、`format.notes` 按严格的 local →
-global → system 级联读取。CLI 值优先（包括 `--no-signoff`、`--no-signature`、`--signature`、`--signature-file` 与 `--no-notes`）；
+`format.outputDirectory`、`format.suffix`、`format.signature`、`format.signatureFile`、`format.encodeEmailHeaders`、`format.notes` 按严格的 local →
+global → system 级联读取。CLI 值优先（包括 `--no-signoff`、`--no-signature`、`--signature`、`--signature-file`、`--encode-email-headers`、`--no-encode-email-headers` 与 `--no-notes`）；
 `--stdout` 与 `--output` 不读取 `format.outputDirectory`。`format.signature=""` 与 `--signature=""` 会禁用签名页脚，`format.signature` 优先于 `format.signatureFile`。多行提交消息首段（首个空行前的全部非空行）会以单空格拼接作为 `Subject:` 与封面信提交列表（默认 shortlog、`modern`、`%s`），补丁正文从首个空行后开始，而补丁文件名 slug（`%f`）仍只取首行。`format.notes` 按级联
 顺序逐项求值：真值布尔启用默认 notes ref，假值或空串清空此前累积的 refs，其余
 值按出现顺序追加对应 notes ref。无效 Git boolean 或配置读取失败会明确报错，不会
@@ -171,7 +172,7 @@ unified diff
 <libra-version>
 ```
 
-`-- ` footer 默认为 `libra <version>`（与 `libra --version` 首行 / `libra -V` 一致）；`format.signature` 可配置默认签名（空串禁用），`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件原样读取 footer 文本（保留首尾换行），`--no-signature` 完全省略 footer。按 Git `print_signature` 语义，每个签名块在文本后按需补换行并追加一个尾随空行；`--stdout` / `--output` 仅在相邻两封补丁邮件之间插入一个分隔空行（封面信之后与最后一封邮件之后均不额外插入）。`--encode-email-headers` 会对包含非 ASCII 字符的 `From`/`Subject` header 值做 RFC 2047 Q-encode。Libra 默认关闭它（没有 `format.encodeEmailHeaders` config knob）；Git 的默认值来自该 config，而该 config 自身默认也是关闭，除非显式设置。
+`-- ` footer 默认为 `libra <version>`（与 `libra --version` 首行 / `libra -V` 一致）；`format.signature` 可配置默认签名（空串禁用），`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件原样读取 footer 文本（保留首尾换行），`--no-signature` 完全省略 footer。按 Git `print_signature` 语义，每个签名块在文本后按需补换行并追加一个尾随空行；`--stdout` / `--output` 仅在相邻两封补丁邮件之间插入一个分隔空行（封面信之后与最后一封邮件之后均不额外插入）。`--encode-email-headers` 对包含非 ASCII 字符的 `From`/`Subject` 头做 RFC 2047 Q 编码（空格编码为 `=20`，遵循 Git 地址类与主题类特殊字符规则），默认开启并由 `format.encodeEmailHeaders`（默认 `true`）控制，`--no-encode-email-headers` 可关闭编码保留原始 UTF-8。超过 78 显示列的长 `Subject:` 邮件头按 RFC 2822 在词边界或编码字之间折行（续行前导单空格），短标题保持单行。补丁的 unified diff hunk 头（`@@ ... @@ <func>`）使用默认函数头规则附带函数上下文（`format-patch` 不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。
 
 带 `--json` 或 `--machine` 时，`data.patches` 列出每个生成的输出。设置 `--cover-letter` 时，列表会在 commit patch records 前包含 record number `0` 的 cover letter。其文件名为带配置 suffix 的 `0000-cover-letter`（默认 `.patch`），或在 `--numbered-files` 下为 `0`。
 

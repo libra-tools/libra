@@ -5,7 +5,7 @@
 ## 用法
 
 ```
-libra diff-tree [-r] [-t] [-p] [--stat] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
+libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
                 [--name-only] [--name-status] [--exit-code] [--quiet] [-c] [--output=<file>]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
@@ -35,6 +35,7 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 | `--format=<fmt>`, `--pretty=<fmt>` | 单提交形式下渲染提交头；支持 `oneline`、含 `%` 的裸模板与 `format:` 字面量；未知裸预设以 `LBR-CLI-002` 拒绝。 | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | 输出补丁而非 raw 记录。 | `libra diff-tree -p a b` |
 | `--stat` | 输出 diffstat（隐含递归）；与 `-p` 组合时在单次 diff 后依次输出 diffstat、一个空行与补丁。 | `libra diff-tree --no-commit-id --stat -p HEAD` |
+| `--full-index` | 仅作用于补丁输出：在 patch 的 `index` 行输出完整前后 blob 对象 ID（raw、`--json`、`--machine` 不变；上游 `t4103` setup 结论以 DTR-05 钉版复跑为准）。 | `libra diff-tree --full-index -p HEAD` |
 | `-M[<n>]`, `--find-renames[=<n>]` | 按给定相似度阈值检测重命名（默认 `50%`）；未传入时即使 `diff.renames=true` 也不检测重命名。 | `libra diff-tree -M -r a b` |
 | `--raw` | 强制 raw 记录（默认）。 | `libra diff-tree --raw a b` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-tree --name-only a b` |

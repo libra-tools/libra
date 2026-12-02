@@ -28,6 +28,9 @@ use tempfile::NamedTempFile;
 /// Maximum journal size read into memory (16 MiB, ADR-I1041-04).
 pub const MAX_JOURNAL_BYTES: u64 = 16_777_216;
 
+/// Maximum epoch metadata file size read into memory (64 KiB).
+const MAX_EPOCH_BYTES: u64 = 65_536;
+
 /// Persisted epoch metadata for `<index>.index-tx-epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochState {
@@ -161,12 +164,72 @@ fn index_stat_signature(index_path: &Path) -> io::Result<(u64, i64, u32)> {
     Ok((meta.len(), secs, nanos))
 }
 
+enum BoundedReadError {
+    NotFound,
+    TooLarge(u64),
+    Io(io::Error),
+}
+
+fn read_bounded_beneath(path: &Path, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = path.file_name() else {
+        return Err(BoundedReadError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing file name",
+        )));
+    };
+    let root = match crate::utils::beneath::open_root(parent) {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(BoundedReadError::NotFound);
+        }
+        Err(err) => return Err(BoundedReadError::Io(err)),
+    };
+    let file =
+        match crate::utils::beneath::open_file_beneath_nonblocking(&root, Path::new(file_name)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(BoundedReadError::NotFound);
+            }
+            Err(err) => return Err(BoundedReadError::Io(err)),
+        };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::Io(io::Error::other(
+            "expected regular file",
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge(meta.len()));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge(buf.len() as u64));
+    }
+    Ok(buf)
+}
+
 fn read_epoch_state_locked(index_path: &Path) -> Option<EpochState> {
     let ep = epoch_path(index_path);
-    let bytes = match fs::read(&ep) {
+    let bytes = match read_bounded_beneath(&ep, MAX_EPOCH_BYTES) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(err) => {
+        Err(BoundedReadError::NotFound) => return None,
+        Err(BoundedReadError::TooLarge(bytes)) => {
+            tracing::warn!(
+                path = %ep.display(),
+                bytes,
+                limit = MAX_EPOCH_BYTES,
+                "index-tx epoch file exceeds size limit; treating epoch as 0"
+            );
+            return None;
+        }
+        Err(BoundedReadError::Io(err)) => {
             tracing::warn!(
                 path = %ep.display(),
                 error = %err,
@@ -188,53 +251,32 @@ fn read_epoch_state_locked(index_path: &Path) -> Option<EpochState> {
     }
 }
 
-/// Read `<index>.resolve-undo` with a hard 16 MiB cap (`MAX_JOURNAL_BYTES`).
-/// Missing, oversized, or corrupt journals are treated as empty (with a warning
-/// on oversize/corrupt input).
+/// Read `<index>.resolve-undo` with a hard 16 MiB cap (`MAX_JOURNAL_BYTES`)
+/// using symlink-safe `beneath` opening. Missing, oversized, or corrupt
+/// journals are treated as empty (with a warning on oversize/corrupt input).
 fn read_journal_raw_locked(index_path: &Path) -> Option<ResolveUndoJournal> {
     let jp = journal_path(index_path);
-    let file = match fs::File::open(&jp) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
-        Err(err) => {
+    let buf = match read_bounded_beneath(&jp, MAX_JOURNAL_BYTES) {
+        Ok(buf) => buf,
+        Err(BoundedReadError::NotFound) => return None,
+        Err(BoundedReadError::TooLarge(bytes)) => {
+            tracing::warn!(
+                path = %jp.display(),
+                bytes,
+                limit = MAX_JOURNAL_BYTES,
+                "resolve-undo journal exceeds 16 MiB limit; ignoring records"
+            );
+            return None;
+        }
+        Err(BoundedReadError::Io(err)) => {
             tracing::warn!(
                 path = %jp.display(),
                 error = %err,
-                "failed to open resolve-undo journal; treating as empty"
+                "failed to read resolve-undo journal; treating as empty"
             );
             return None;
         }
     };
-    if let Ok(meta) = file.metadata()
-        && meta.len() > MAX_JOURNAL_BYTES
-    {
-        tracing::warn!(
-            path = %jp.display(),
-            bytes = meta.len(),
-            limit = MAX_JOURNAL_BYTES,
-            "resolve-undo journal exceeds 16 MiB limit; ignoring records"
-        );
-        return None;
-    }
-    let mut buf = Vec::new();
-    let mut limited = file.take(MAX_JOURNAL_BYTES.saturating_add(1));
-    if let Err(err) = limited.read_to_end(&mut buf) {
-        tracing::warn!(
-            path = %jp.display(),
-            error = %err,
-            "failed to read resolve-undo journal; treating as empty"
-        );
-        return None;
-    }
-    if (buf.len() as u64) > MAX_JOURNAL_BYTES {
-        tracing::warn!(
-            path = %jp.display(),
-            bytes = buf.len(),
-            limit = MAX_JOURNAL_BYTES,
-            "resolve-undo journal exceeds 16 MiB limit; ignoring records"
-        );
-        return None;
-    }
     match serde_json::from_slice::<ResolveUndoJournal>(&buf) {
         Ok(journal) => Some(journal),
         Err(err) => {
@@ -438,8 +480,19 @@ pub fn publish_with_resolve_undo(
     updates: &[PendingResolveUndo],
 ) -> Result<EpochState, GitError> {
     let lock = acquire_lock(index_path).map_err(GitError::IOError)?;
+    publish_with_resolve_undo_locked(&lock, index, index_path, updates)
+}
+
+/// Publish an [`Index`] to `index_path` under an already-held [`IndexTxLock`],
+/// writing the supplied `updates` as the new epoch's resolve-undo records.
+pub fn publish_with_resolve_undo_locked(
+    lock: &IndexTxLock,
+    index: &Index,
+    index_path: &Path,
+    updates: &[PendingResolveUndo],
+) -> Result<EpochState, GitError> {
     let index_bytes = serialize_index_to_bytes(index, index_path)?;
-    publish_bytes_locked(&lock, &index_bytes, index_path, updates)
+    publish_bytes_locked(lock, &index_bytes, index_path, updates)
 }
 
 /// Publish pre-serialized index bytes to `index_path` under the same epoch lock.

@@ -106,6 +106,7 @@ const META_GENERATION_TABLE_NAME: &str = "meta_generation";
 const META_CROSS_STORE_INTENT_TABLE_NAME: &str = "meta_cross_store_intent";
 
 const SEQ_KEY_REFLOG: &str = "reflog";
+const SEQ_KEY_REF_GEN_PREFIX: &str = "ref_gen\0";
 const META_GENERATION_SINGLETON_KEY: &str = "singleton";
 
 const REF_TAG_LOCAL_HEAD_MAIN: u8 = 0;
@@ -661,6 +662,49 @@ fn next_reflog_id(wtx: &WriteTransaction) -> StorageResult<u64> {
     Ok(next)
 }
 
+fn encode_ref_gen_seq_key(key: &RefKey) -> String {
+    let (tag, p1, p2) = encode_ref_key(key);
+    format!("{SEQ_KEY_REF_GEN_PREFIX}{tag}\0{p1}\0{p2}")
+}
+
+fn read_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u64> {
+    let seq_table = wtx
+        .open_table(GIT_SEQ_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open git_sequences table for ref_gen read"))?;
+    let seq_key = encode_ref_gen_seq_key(key);
+    match seq_table
+        .get(seq_key.as_str())
+        .map_err(|err| map_redb_storage_err(err, "read per-ref generation counter"))?
+    {
+        Some(guard) => decode_seq_value(guard.value()),
+        None => Ok(0),
+    }
+}
+
+fn bump_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u64> {
+    let mut seq_table = wtx
+        .open_table(GIT_SEQ_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open git_sequences table for ref_gen bump"))?;
+    let seq_key = encode_ref_gen_seq_key(key);
+    let prev = match seq_table
+        .get(seq_key.as_str())
+        .map_err(|err| map_redb_storage_err(err, "read per-ref generation counter"))?
+    {
+        Some(guard) => decode_seq_value(guard.value())?,
+        None => 0,
+    };
+    let next = prev
+        .checked_add(1)
+        .ok_or_else(|| StorageBackendError::BackendInternal {
+            detail: "per-ref generation counter overflow".to_string(),
+        })?;
+    let encoded = encode_versioned(GIT_SEQ_CODEC_VERSION, &GitSequenceValue { last_id: next })?;
+    seq_table
+        .insert(seq_key.as_str(), encoded.as_slice())
+        .map_err(|err| map_redb_storage_err(err, "advance per-ref generation counter"))?;
+    Ok(next)
+}
+
 #[derive(Clone)]
 enum RedbGitHandle {
     ReadWrite(Arc<Database>),
@@ -1177,6 +1221,15 @@ impl RedbGitStore {
         Ok(gens)
     }
 
+    /// Advance the monotonic per-ref generation counter stored in `GIT_SEQ_TABLE`
+    /// inside an existing `git.redb` [`WriteTransaction`]. Callers that mutate
+    /// [`REFERENCE_TABLE`] directly inside a raw write transaction MUST invoke
+    /// this helper so ABA-safe CAS generation checks never miss a write.
+    pub fn bump_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u64> {
+        validate_ref_key(key)?;
+        bump_ref_gen_in_wtx(wtx, key)
+    }
+
     /// Execute a reference CAS + optional reflog + optional `agent_bridge_publication`
     /// binding inside an existing `git.redb` [`WriteTransaction`].
     pub(crate) fn apply_ref_cas_in_wtx(
@@ -1187,12 +1240,50 @@ impl RedbGitStore {
         reflogs: &[ReflogWrite],
         publication: Option<&BridgePublicationRecord>,
     ) -> StorageResult<(bool, RefCasOutcome)> {
+        let (applied, outcome, _written_ids, _ref_gen) =
+            Self::apply_ref_cas_with_reflog_ops_in_wtx(
+                wtx,
+                key,
+                expected,
+                None,
+                new_target,
+                None,
+                reflogs,
+                publication,
+            )?;
+        Ok((applied, outcome))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_ref_cas_with_reflog_ops_in_wtx(
+        wtx: &WriteTransaction,
+        key: &RefKey,
+        expected: Option<&RefTarget>,
+        expected_ref_gen: Option<u64>,
+        new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
+        reflogs: &[ReflogWrite],
+        publication: Option<&BridgePublicationRecord>,
+    ) -> StorageResult<(bool, RefCasOutcome, Vec<i64>, Option<u64>)> {
         validate_ref_key(key)?;
         if let Some(exp) = expected {
             validate_ref_target(key, exp)?;
         }
         if let Some(new_t) = new_target {
             validate_ref_target(key, new_t)?;
+        }
+        if let Some((del_ref_name, del_wt, _)) = delete_reflogs {
+            if del_ref_name.is_empty() || del_ref_name.contains('\0') {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "reflog ref_name must be non-empty".to_string(),
+                });
+            }
+            validate_worktree_filter(del_wt)?;
+            if del_ref_name != REFLOG_HEAD_REF_NAME && del_wt.is_some() {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "non-HEAD reflog mutations must not specify a worktree_id".to_string(),
+                });
+            }
         }
         validate_reflog_writes_for_key(key, reflogs)?;
         if let Some(pub_rec) = publication {
@@ -1211,8 +1302,16 @@ impl RedbGitStore {
             None => None,
         };
 
-        if actual.as_ref() != expected {
-            return Ok((false, RefCasOutcome::CasConflict { actual }));
+        let current_ref_gen = read_ref_gen_in_wtx(wtx, key)?;
+        if actual.as_ref() != expected
+            || expected_ref_gen.is_some_and(|want_gen| current_ref_gen != want_gen)
+        {
+            return Ok((
+                false,
+                RefCasOutcome::CasConflict { actual },
+                Vec::new(),
+                None,
+            ));
         }
 
         // Resolve symbolic `HEAD` when binding a bridge publication so switching
@@ -1358,28 +1457,66 @@ impl RedbGitStore {
             }
         }
 
-        // Apply reference mutation.
-        match new_target {
-            Some(target) => {
-                let encoded_val = encode_versioned(
-                    GIT_REF_CODEC_VERSION,
-                    &RefTargetStored {
-                        target: target.clone(),
-                    },
-                )?;
-                ref_table
-                    .insert(encoded_key, encoded_val.as_slice())
-                    .map_err(|err| map_redb_storage_err(err, "write reference entry"))?;
-            }
-            None => {
-                let _ = ref_table
-                    .remove(encoded_key)
-                    .map_err(|err| map_redb_storage_err(err, "delete reference entry"))?;
+        // Apply reference mutation and advance per-ref generation counter when
+        // the stored reference target actually changes.
+        let ref_changed = actual.as_ref() != new_target;
+        if ref_changed {
+            match new_target {
+                Some(target) => {
+                    let encoded_val = encode_versioned(
+                        GIT_REF_CODEC_VERSION,
+                        &RefTargetStored {
+                            target: target.clone(),
+                        },
+                    )?;
+                    ref_table
+                        .insert(encoded_key, encoded_val.as_slice())
+                        .map_err(|err| map_redb_storage_err(err, "write reference entry"))?;
+                }
+                None => {
+                    let _ = ref_table
+                        .remove(encoded_key)
+                        .map_err(|err| map_redb_storage_err(err, "delete reference entry"))?;
+                }
             }
         }
         drop(ref_table);
+        let final_ref_gen = if ref_changed {
+            bump_ref_gen_in_wtx(wtx, key)?
+        } else {
+            current_ref_gen
+        };
+
+        // Delete specific reflog entries atomically inside the same WriteTransaction.
+        if let Some((del_ref_name, del_wt, del_ids)) = delete_reflogs
+            && !del_ids.is_empty()
+        {
+            let wt_scope = del_wt.unwrap_or_default();
+            let mut idx_table = wtx
+                .open_table(REFLOG_BY_REF_INDEX)
+                .map_err(|err| map_redb_table_err(err, "open reflog_by_ref index for delete"))?;
+            let mut reflog_table = wtx
+                .open_table(REFLOG_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reflog table for delete"))?;
+            for &raw_id in del_ids {
+                if let Ok(id) = u64::try_from(raw_id) {
+                    let removed_idx = idx_table
+                        .remove((del_ref_name, wt_scope, id))
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "remove reflog_by_ref index entry")
+                        })?
+                        .is_some();
+                    if removed_idx {
+                        let _ = reflog_table.remove(id).map_err(|err| {
+                            map_redb_storage_err(err, "remove reflog primary row")
+                        })?;
+                    }
+                }
+            }
+        }
 
         // Append reflog entries atomically inside the same WriteTransaction.
+        let mut written_reflog_ids = Vec::with_capacity(reflogs.len());
         if !reflogs.is_empty() {
             let marker = encode_versioned(GIT_REFLOG_INDEX_CODEC_VERSION, &ReflogIndexMarker)?;
             let mut reflog_table = wtx
@@ -1390,6 +1527,10 @@ impl RedbGitStore {
                 .map_err(|err| map_redb_table_err(err, "open reflog_by_ref index"))?;
             for entry in reflogs {
                 let id = next_reflog_id(wtx)?;
+                let id_i64 =
+                    i64::try_from(id).map_err(|_| StorageBackendError::BackendInternal {
+                        detail: "reflog id overflowed i64".to_string(),
+                    })?;
                 let wt_scope = entry.worktree_id.clone().unwrap_or_default();
                 let ref_name_idx = entry.ref_name.clone();
                 let encoded = encode_versioned(
@@ -1415,6 +1556,7 @@ impl RedbGitStore {
                         marker.as_slice(),
                     )
                     .map_err(|err| map_redb_storage_err(err, "insert reflog_by_ref index"))?;
+                written_reflog_ids.push(id_i64);
             }
         }
 
@@ -1462,6 +1604,8 @@ impl RedbGitStore {
                 previous: actual,
                 current: new_target.cloned(),
             },
+            written_reflog_ids,
+            Some(final_ref_gen),
         ))
     }
 
@@ -2036,6 +2180,65 @@ impl GitStore for RedbGitStore {
             .await
     }
 
+    async fn update_ref_cas_with_reflog_ops(
+        &self,
+        key: &RefKey,
+        expected: Option<&RefTarget>,
+        expected_ref_gen: Option<u64>,
+        new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
+        append_reflogs: &[ReflogWrite],
+    ) -> StorageResult<(RefCasOutcome, Vec<i64>, Option<u64>)> {
+        validate_ref_key(key)?;
+        if let Some(exp) = expected {
+            validate_ref_target(key, exp)?;
+        }
+        if let Some(new_t) = new_target {
+            validate_ref_target(key, new_t)?;
+        }
+        if let Some((del_ref_name, del_wt, _)) = delete_reflogs {
+            if del_ref_name.is_empty() || del_ref_name.contains('\0') {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "reflog ref_name must be non-empty".to_string(),
+                });
+            }
+            validate_worktree_filter(del_wt)?;
+            if del_ref_name != REFLOG_HEAD_REF_NAME && del_wt.is_some() {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "non-HEAD reflog mutations must not specify a worktree_id".to_string(),
+                });
+            }
+        }
+        validate_reflog_writes_for_key(key, append_reflogs)?;
+
+        let key_owned = key.clone();
+        let expected_owned = expected.cloned();
+        let new_target_owned = new_target.cloned();
+        let delete_owned = delete_reflogs.map(|(ref_name, wt, ids)| {
+            (ref_name.to_string(), wt.map(str::to_string), ids.to_vec())
+        });
+        let append_owned = append_reflogs.to_vec();
+
+        self.run_write_conditional(move |wtx| {
+            let delete_ref = delete_owned
+                .as_ref()
+                .map(|(r, w, ids)| (r.as_str(), w.as_deref(), ids.as_slice()));
+            let (applied, outcome, written_ids, ref_gen) =
+                Self::apply_ref_cas_with_reflog_ops_in_wtx(
+                    wtx,
+                    &key_owned,
+                    expected_owned.as_ref(),
+                    expected_ref_gen,
+                    new_target_owned.as_ref(),
+                    delete_ref,
+                    &append_owned,
+                    None,
+                )?;
+            Ok((applied, (outcome, written_ids, ref_gen)))
+        })
+        .await
+    }
+
     async fn update_ref_cas_with_bridge_publication(
         &self,
         key: &RefKey,
@@ -2079,6 +2282,10 @@ impl GitStore for RedbGitStore {
                         detail: "LIBRA_TEST_TAG_FAIL_DELETE failpoint".to_string(),
                     });
                 }
+            }
+            drop(ref_table);
+            for key in &keys_owned {
+                bump_ref_gen_in_wtx(wtx, key)?;
             }
             Ok((true, ()))
         })
@@ -2247,6 +2454,16 @@ impl GitStore for RedbGitStore {
                     .map_err(|err| map_redb_storage_err(err, "update HEAD for renamed branch"))?;
             }
             drop(ref_table);
+
+            // Advance per-ref generation counters for every mutated ref key.
+            bump_ref_gen_in_wtx(wtx, &new_key)?;
+            bump_ref_gen_in_wtx(wtx, &old_key)?;
+            if update_current_head {
+                let current_head_key = RefKey::LocalHead {
+                    worktree_id: req_owned.current_worktree_id.clone(),
+                };
+                bump_ref_gen_in_wtx(wtx, &current_head_key)?;
+            }
 
             // Atomically migrate branch reflog entries inside the SAME WriteTransaction.
             let old_ref_name = format!("refs/heads/{}", req_owned.old_name);

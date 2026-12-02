@@ -417,18 +417,10 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         .with_stable_code(StableErrorCode::Unsupported));
     }
 
-    // M554-06: honor the repository's active hash kind (SHA-1 or SHA-256)
-    // selected by `CommandPreflight::repo_hash_kind_without_schema_guard`.
+    // M554-06 / M554-18: honor the repository's active hash kind (SHA-1 or
+    // SHA-256) selected by `CommandPreflight::repo_hash_kind_without_schema_guard`
+    // and refuse OID length/format mismatches before reading objects or merging.
     let hash_kind = git_internal::hash::get_hash_kind();
-
-    if !args.stdout {
-        return Err(CliError::fatal(
-            "merge-file --object-id without -p/--stdout is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
     let expected_hex_len = hash_kind.hex_len();
     for spec in [&current_spec, &base_spec, &other_spec] {
         if let ObjectIdSpec::FullOid(oid) = spec
@@ -441,6 +433,14 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
+    }
+
+    if !args.stdout {
+        return Err(CliError::fatal(
+            "merge-file --object-id without -p/--stdout is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
     }
 
     // M554-01 config validation still runs before merging.
@@ -463,15 +463,26 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     };
 
     let resolve_spec = |spec: ObjectIdSpec| -> CliResult<String> {
-        match spec {
-            ObjectIdSpec::FullOid(oid) => Ok(oid),
+        let oid = match spec {
+            ObjectIdSpec::FullOid(oid) => oid,
             ObjectIdSpec::IndexPath(rel_path) => match index.as_ref() {
-                Some(idx) => resolve_index_blob_oid(idx, &rel_path),
-                None => Err(CliError::fatal("index was not loaded for ':path' spec")
-                    .with_exit_code(128)
-                    .with_stable_code(StableErrorCode::InternalInvariant)),
+                Some(idx) => resolve_index_blob_oid(idx, &rel_path)?,
+                None => {
+                    return Err(CliError::fatal("index was not loaded for ':path' spec")
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::InternalInvariant));
+                }
             },
+        };
+        if oid.len() != expected_hex_len {
+            return Err(CliError::fatal(format!(
+                "resolved object id '{oid}' length ({}) does not match repository hash format ({hash_kind})",
+                oid.len()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
         }
+        Ok(oid)
     };
 
     let current_oid = resolve_spec(current_spec)?;
@@ -546,19 +557,16 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         BuiltinMergeOutcome::Conflict(bytes) => (bytes, true),
     };
 
-    if conflict {
-        return Err(CliError::fatal(
-            "merge-file --object-id conflict output is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
-
     io::stdout().write_all(&merged).map_err(|error| {
         CliError::fatal(format!("failed to write merged output: {error}"))
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
+    if conflict {
+        // M554-08: `--object-id -p` conflict output writes markers to stdout
+        // and exits 1 silently, matching file mode and Git.
+        return Err(CliError::silent_exit(1));
+    }
     Ok(())
 }
 

@@ -4235,32 +4235,172 @@ async fn resolve_push_remote_for_branch(branch_name: &str) -> Result<String, Com
     Ok("origin".to_string())
 }
 
-/// Minimal `@{push}` entry point with transitional fail-closed guards (BR-40).
-/// Checks `remote.<r>.push`, `remote.<r>.mirror`, and `push.default` in Git's
-/// `remote.c:1977-2004` order and returns a distinct diagnostic per guard until
-/// subsequent BR-25/BR-27/BR-26 cards implement each mode.
-async fn resolve_push_atom_typed(
-    branch_name: &str,
-    _display_name: &str,
-) -> Result<ResolvedAtom, CommitBaseError> {
-    let push_remote = resolve_push_remote_for_branch(branch_name).await?;
-    let remote_prefix = format!("remote.{push_remote}.");
+/// Match a single Git refspec pattern (either exact or containing a single `*`
+/// wildcard) against a full reference name.
+fn match_refspec_pattern(pattern: &str, refname: &str) -> bool {
+    let mut parts = pattern.split('*');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(exact), None, None) => exact == refname,
+        (Some(prefix), Some(suffix), None) => {
+            refname.len() >= prefix.len() + suffix.len()
+                && refname.starts_with(prefix)
+                && refname.ends_with(suffix)
+        }
+        _ => false,
+    }
+}
 
-    // 1. Custom push refspecs (`remote.<r>.push`, Git `remote.c:1977-1990`).
-    let push_refspecs = ConfigKv::get_var_all_case_insensitive(&remote_prefix, "push")
+/// Map `src_ref` through an ordered slice of Git refspecs (supporting leading
+/// `+` force flags, single-`*` wildcard patterns, and `^<pattern>` negative
+/// exclusions, matching Git `refspec.c` `query_refspecs`).
+fn query_refspec_dst(refspecs: &[String], src_ref: &str) -> Option<String> {
+    // Negative refspecs (`^<pattern>`) veto any positive match.
+    for raw in refspecs {
+        let trimmed = raw.trim();
+        if let Some(neg) = trimmed.strip_prefix('^')
+            && !neg.is_empty()
+            && match_refspec_pattern(neg, src_ref)
+        {
+            return None;
+        }
+    }
+
+    for raw in refspecs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let Some((src, dst)) = body.split_once(':') else {
+            continue;
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let mut src_parts = src.split('*');
+        let mut dst_parts = dst.split('*');
+        match (
+            src_parts.next(),
+            src_parts.next(),
+            src_parts.next(),
+            dst_parts.next(),
+            dst_parts.next(),
+            dst_parts.next(),
+        ) {
+            (Some(src_exact), None, None, Some(dst_exact), None, None) if src_exact == src_ref => {
+                return Some(dst_exact.to_string());
+            }
+            (
+                Some(src_prefix),
+                Some(src_suffix),
+                None,
+                Some(dst_prefix),
+                Some(dst_suffix),
+                None,
+            ) if src_ref.len() >= src_prefix.len() + src_suffix.len()
+                && src_ref.starts_with(src_prefix)
+                && src_ref.ends_with(src_suffix) =>
+            {
+                let matched = &src_ref[src_prefix.len()..src_ref.len() - src_suffix.len()];
+                return Some(format!("{dst_prefix}{matched}{dst_suffix}"));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Map a remote destination ref (e.g. `refs/heads/published`) on `remote` back
+/// to its local tracking ref using `remote.<remote>.fetch` refspecs (Git
+/// `remote.c` `tracking_for_push_dest`).
+async fn tracking_for_push_dest(remote: &str, dest_ref: &str) -> Result<String, CommitBaseError> {
+    let remote_prefix = format!("remote.{remote}.");
+    let fetch_entries = ConfigKv::get_var_all_case_insensitive(&remote_prefix, "fetch")
         .await
         .map_err(|error| {
             CommitBaseError::ReadFailure(format!(
-                "failed to read config 'remote.{push_remote}.push' while resolving @{{push}}: {error}"
+                "failed to read config 'remote.{remote}.fetch' while resolving @{{push}}: {error}"
             ))
         })?;
-    if push_refspecs
-        .iter()
-        .any(|entry| !entry.value.trim().is_empty())
-    {
-        return Err(CommitBaseError::InvalidReference(format!(
-            "@{{push}} is not yet supported for remote.{push_remote}.push"
-        )));
+    let fetch_refspecs: Vec<String> = fetch_entries
+        .into_iter()
+        .map(|entry| entry.value)
+        .filter(|value| !value.trim().is_empty())
+        .collect();
+    query_refspec_dst(&fetch_refspecs, dest_ref).ok_or_else(|| {
+        CommitBaseError::InvalidReference(format!(
+            "push destination '{dest_ref}' on remote '{remote}' has no local tracking branch"
+        ))
+    })
+}
+
+async fn resolve_push_tracking_atom_typed(
+    full_ref: &str,
+    display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    if full_ref.starts_with("refs/remotes/") {
+        return resolve_remote_branch_atom_typed(full_ref, display_name)
+            .await?
+            .ok_or_else(|| {
+                CommitBaseError::InvalidReference(format!("push branch '{full_ref}' not found"))
+            });
+    }
+    if let Some(local_branch) = full_ref.strip_prefix("refs/heads/") {
+        let storage = objects_storage()?;
+        let commit = resolve_branch_commit_typed(local_branch, None, display_name)
+            .await?
+            .ok_or_else(|| {
+                CommitBaseError::InvalidReference(format!("push branch '{full_ref}' not found"))
+            })?;
+        let object_id =
+            validate_referenced_object(&storage, commit, display_name, Some(ObjectType::Commit))?;
+        return Ok(ResolvedAtom {
+            object_id,
+            reflog_ref: Some(full_ref.to_string()),
+        });
+    }
+    resolve_object_atom_typed(full_ref).await
+}
+
+/// Resolve `@{push}` for `branch_name` following Git `remote.c:1975-2027`
+/// (`branch_get_push_1`):
+/// 1. Select push remote (`branch.<name>.pushRemote` -> `remote.pushDefault`
+///    -> `branch.<name>.remote` -> unique remote -> `origin`, BR-25).
+/// 2. Apply explicit `remote.<r>.push` refspecs when configured (BR-26).
+/// 3. Apply `remote.<r>.mirror=true` via `tracking_for_push_dest` (BR-26).
+/// 4. Dispatch on `push.default`: `nothing`/`matching`/`current` (BR-26),
+///    `upstream`/`tracking` (BR-25 — returns upstream directly without checking
+///    push remote), and `simple`/unset (kept fail-closed from BR-40 until
+///    BR-27 lands).
+async fn resolve_push_atom_typed(
+    branch_name: &str,
+    display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    let push_remote = resolve_push_remote_for_branch(branch_name).await?;
+    let remote_prefix = format!("remote.{push_remote}.");
+    let local_full_ref = format!("refs/heads/{branch_name}");
+
+    // 1. Custom push refspecs (`remote.<r>.push`, Git `remote.c:1977-1990`).
+    let push_refspecs: Vec<String> =
+        ConfigKv::get_var_all_case_insensitive(&remote_prefix, "push")
+            .await
+            .map_err(|error| {
+                CommitBaseError::ReadFailure(format!(
+                    "failed to read config 'remote.{push_remote}.push' while resolving @{{push}}: {error}"
+                ))
+            })?
+            .into_iter()
+            .map(|entry| entry.value)
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+    if !push_refspecs.is_empty() {
+        let dest_ref = query_refspec_dst(&push_refspecs, &local_full_ref).ok_or_else(|| {
+            CommitBaseError::InvalidReference(format!(
+                "push refspecs for '{push_remote}' do not include '{branch_name}'"
+            ))
+        })?;
+        let tracking_ref = tracking_for_push_dest(&push_remote, &dest_ref).await?;
+        return resolve_push_tracking_atom_typed(&tracking_ref, display_name).await;
     }
 
     // 2. Mirror remote (`remote.<r>.mirror=true`, Git `remote.c:1992-1993`).
@@ -4275,26 +4415,49 @@ async fn resolve_push_atom_typed(
         .as_ref()
         .is_some_and(|entry| parse_git_bool_truthy(&entry.value))
     {
-        return Err(CommitBaseError::InvalidReference(format!(
-            "@{{push}} is not yet supported for remote.{push_remote}.mirror"
-        )));
+        let tracking_ref = tracking_for_push_dest(&push_remote, &local_full_ref).await?;
+        return resolve_push_tracking_atom_typed(&tracking_ref, display_name).await;
     }
 
-    // 3. `push.default` mode (unset defaults to `simple`).
-    let push_default = ConfigKv::get_var_case_insensitive("push.", "default")
+    // 3. `push.default` mode (unset defaults to `simple`, Git `remote.c:1995-2026`).
+    let raw_push_default = ConfigKv::get_var_case_insensitive("push.", "default")
         .await
         .map_err(|error| {
             CommitBaseError::ReadFailure(format!(
                 "failed to read config 'push.default' while resolving @{{push}}: {error}"
             ))
         })?
-        .map(|entry| entry.value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
+        .map(|entry| entry.value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let push_default = raw_push_default
+        .as_deref()
+        .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "simple".to_string());
 
-    Err(CommitBaseError::InvalidReference(format!(
-        "@{{push}} is not yet supported for push.default={push_default}"
-    )))
+    match push_default.as_str() {
+        "nothing" => Err(CommitBaseError::InvalidReference(
+            "push has no destination (push.default is 'nothing')".to_string(),
+        )),
+        "matching" | "current" => {
+            let tracking_ref = tracking_for_push_dest(&push_remote, &local_full_ref).await?;
+            resolve_push_tracking_atom_typed(&tracking_ref, display_name).await
+        }
+        "upstream" | "tracking" => {
+            // Git `remote.c:2003-2004`: `upstream` returns the configured
+            // upstream directly without requiring pushRemote == upstream remote.
+            resolve_upstream_atom_typed(branch_name, display_name).await
+        }
+        "simple" => Err(CommitBaseError::InvalidReference(
+            "@{push} is not yet supported for push.default=simple".to_string(),
+        )),
+        _ => {
+            let shown = raw_push_default.as_deref().unwrap_or(push_default.as_str());
+            Err(CommitBaseError::InvalidReference(format!(
+                "malformed value for push.default: {shown}"
+            )))
+        }
+    }
 }
 
 async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, CommitBaseError> {
@@ -5783,16 +5946,39 @@ pub fn exclude_matcher_verdict(
 /// unbounded memory growth from huge or special files.
 const MAX_PER_DIR_EXCLUDE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Validate that `--exclude-per-directory=<file>` is a single normal path
+/// component (`Component::Normal`) without separators, `..`, `.`, or NUL bytes
+/// (LF-04B).
+fn validate_per_directory_rule_filename(rule_filename: &str) -> Result<(), String> {
+    if rule_filename.is_empty()
+        || rule_filename.contains('\0')
+        || rule_filename.contains('/')
+        || rule_filename.contains('\\')
+    {
+        return Err(format!(
+            "invalid --exclude-per-directory filename '{rule_filename}': must be a single normal filename component"
+        ));
+    }
+    let mut comps = Path::new(rule_filename).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) if name == OsStr::new(rule_filename) => Ok(()),
+        _ => Err(format!(
+            "invalid --exclude-per-directory filename '{rule_filename}': must be a single normal filename component"
+        )),
+    }
+}
+
 /// Cached per-directory exclude matcher for `ls-files --exclude-per-directory=<file>`
 /// (LF-04 / LF-04B).
 ///
 /// Opens rule files through a descriptor-pinned worktree root (`beneath`) with
-/// `O_NOFOLLOW` and bounded reads so symlink swaps cannot escape the worktree,
-/// compiling each directory's rule file at most once per listing.
+/// `O_NOFOLLOW` + `O_NONBLOCK` and bounded reads so symlink swaps, FIFOs,
+/// oversized files, and non-whitelisted IO errors fail closed instead of
+/// escaping the worktree or silently dropping rules.
 pub struct PerDirectoryMatcher {
     work_dir: PathBuf,
     rule_filename: String,
-    root_fd: Option<fs::File>,
+    root_fd: Result<fs::File, String>,
     cache: Mutex<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
 }
 
@@ -5819,8 +6005,9 @@ impl PerDirectoryMatcher {
     }
 
     fn read_and_compile_dir_file(&self, dir_rel: &Path) -> Result<Option<Arc<Gitignore>>, String> {
-        let Some(root_fd) = self.root_fd.as_ref() else {
-            return Ok(None);
+        let root_fd = match self.root_fd.as_ref() {
+            Ok(fd) => fd,
+            Err(err) => return Err(err.clone()),
         };
         let rel_file = if dir_rel.as_os_str().is_empty() {
             PathBuf::from(&self.rule_filename)
@@ -5828,35 +6015,89 @@ impl PerDirectoryMatcher {
             dir_rel.join(&self.rule_filename)
         };
 
+        // LF-04B: inspect via descriptor-pinned no-follow `lstat_beneath` first
+        // so we can distinguish Git's only two whitelisted non-errors
+        // (`NotFound` and real directories) from symlinks, FIFOs/special files,
+        // `EACCES`, and other IO errors that must fail closed.
+        let lstat = match crate::utils::beneath::lstat_beneath(root_fd, &rel_file) {
+            Ok(lstat) => lstat,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect per-directory exclude file '{}': {err}",
+                    rel_file.display()
+                ));
+            }
+        };
+        if lstat.is_symlink {
+            return Err(format!(
+                "per-directory exclude file '{}' is a symlink and cannot be followed beneath the worktree",
+                rel_file.display()
+            ));
+        }
+        if lstat.is_dir {
+            return Ok(None);
+        }
+        if !lstat.is_file {
+            return Err(format!(
+                "per-directory exclude file '{}' is not a regular file",
+                rel_file.display()
+            ));
+        }
+
         let file = match crate::utils::beneath::open_file_beneath_nonblocking(root_fd, &rel_file) {
             Ok(file) => file,
-            Err(_) => {
-                // LF-04: missing (`NotFound`), directory (`IsADirectory` /
-                // non-regular), or symlink/unreadable sources are skipped
-                // without following symlinks outside the pinned worktree root.
-                // LF-04B will tighten non-whitelisted IO & containment errors
-                // to `Err(...)` on this same signature.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.kind() == io::ErrorKind::IsADirectory =>
+            {
                 return Ok(None);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to open per-directory exclude file '{}': {err}",
+                    rel_file.display()
+                ));
             }
         };
 
-        if let Ok(meta) = file.metadata()
-            && (!meta.is_file() || meta.len() > MAX_PER_DIR_EXCLUDE_FILE_BYTES)
-        {
-            return Ok(None);
+        let meta = file.metadata().map_err(|err| {
+            format!(
+                "failed to stat per-directory exclude file '{}': {err}",
+                rel_file.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "per-directory exclude file '{}' is not a regular file",
+                rel_file.display()
+            ));
+        }
+        if meta.len() > MAX_PER_DIR_EXCLUDE_FILE_BYTES {
+            return Err(format!(
+                "per-directory exclude file '{}' exceeds maximum size of {} bytes",
+                rel_file.display(),
+                MAX_PER_DIR_EXCLUDE_FILE_BYTES
+            ));
         }
 
         let mut bytes = Vec::new();
-        if io::Read::read_to_end(
+        io::Read::read_to_end(
             &mut io::Read::take(file, MAX_PER_DIR_EXCLUDE_FILE_BYTES.saturating_add(1)),
             &mut bytes,
         )
-        .is_err()
-        {
-            return Ok(None);
-        }
+        .map_err(|err| {
+            format!(
+                "failed to read per-directory exclude file '{}': {err}",
+                rel_file.display()
+            )
+        })?;
         if (bytes.len() as u64) > MAX_PER_DIR_EXCLUDE_FILE_BYTES {
-            return Ok(None);
+            return Err(format!(
+                "per-directory exclude file '{}' exceeds maximum size of {} bytes",
+                rel_file.display(),
+                MAX_PER_DIR_EXCLUDE_FILE_BYTES
+            ));
         }
 
         let dir_abs = if dir_rel.as_os_str().is_empty() {
@@ -5877,17 +6118,31 @@ impl PerDirectoryMatcher {
         if !has_rule {
             return Ok(None);
         }
-        Ok(builder.build().ok().map(Arc::new))
+        builder.build().map(|gi| Some(Arc::new(gi))).map_err(|err| {
+            format!(
+                "failed to compile per-directory exclude file '{}': {err}",
+                rel_file.display()
+            )
+        })
     }
 }
 
 /// Construct a cached per-directory exclude matcher for `rule_filename` rooted
 /// at `work_dir` (LF-04 / LF-04B).
+///
+/// Rejects any `rule_filename` that is not a single `Component::Normal`
+/// filename component (mapped to `LBR-CLI-002` by `ls-files`).
 pub fn build_per_directory_matcher(
     work_dir: &Path,
     rule_filename: &str,
 ) -> Result<PerDirectoryMatcher, String> {
-    let root_fd = crate::utils::beneath::open_root(work_dir).ok();
+    validate_per_directory_rule_filename(rule_filename)?;
+    let root_fd = crate::utils::beneath::open_root(work_dir).map_err(|err| {
+        format!(
+            "failed to pin worktree root '{}' for --exclude-per-directory: {err}",
+            work_dir.display()
+        )
+    });
     Ok(PerDirectoryMatcher {
         work_dir: work_dir.to_path_buf(),
         rule_filename: rule_filename.to_string(),
@@ -5905,7 +6160,9 @@ pub fn build_per_directory_matcher(
 /// - Evaluates rules from deepest containing directory up to the worktree root
 ///   so deeper per-directory files override/negate shallower ones.
 /// - Returns `Ok(Some(true))` for excluded, `Ok(Some(false))` for explicitly
-///   negated/re-included, and `Ok(None)` when no per-directory rule matched.
+///   negated/re-included, `Ok(None)` when no per-directory rule matched, and
+///   `Err(...)` fail-closed on non-whitelisted IO, symlink, non-regular, or
+///   containment violations.
 pub fn per_directory_verdict(
     matcher: &PerDirectoryMatcher,
     work_dir: &Path,
@@ -5913,11 +6170,25 @@ pub fn per_directory_verdict(
     is_dir: bool,
 ) -> Result<Option<bool>, String> {
     let Ok(rel) = abs_path.strip_prefix(work_dir) else {
-        return Ok(None);
+        return Err(format!(
+            "path '{}' escapes worktree '{}'",
+            abs_path.display(),
+            work_dir.display()
+        ));
     };
     let comps: Vec<_> = rel.components().collect();
     if comps.is_empty() {
         return Ok(None);
+    }
+    if comps
+        .iter()
+        .any(|comp| !matches!(comp, Component::Normal(_)))
+    {
+        return Err(format!(
+            "path '{}' contains non-normal components relative to worktree '{}'",
+            abs_path.display(),
+            work_dir.display()
+        ));
     }
 
     let eval_chain = |ancestor_dirs: &[PathBuf],

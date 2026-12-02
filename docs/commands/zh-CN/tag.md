@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f]
+libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [-s | -u <key-id>]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -34,7 +34,7 @@ libra tag -d [<name>...]
 | `-F` | `--file` | `<file>` | 创建附注标签，从文件读取消息（`-` 表示 stdin）。与 `-m` 互斥。 |
 | `-e` | `--edit` | | 打开编辑器撰写或编辑附注标签消息。有 `-m`/`-F` 时编辑器以该消息预填，否则撰写新消息。单独使用 `-a` 走同一编辑器路径。注释行被剥离；结果为空则中止。 |
 | | `--trailer` | `<token>[(=|:)<value>]` | 向附注标签消息追加 trailer 行（可重复给出；隐含附注标签）。按 Git `trailer.c` token 文法规范化（首字符起由 ASCII 字母数字与 `-` 构成 token，其后允许空白再接 `=` 或 `:` 切分为 `<token>: <value>`，值为空时写作 `<token>:`；首字符为空白或分隔符前含其它字符时，整串去首尾空白作为 token 且值为空）。全部 `--trailer` 参数在任何写入与编辑器启动前校验（空串报 `empty --trailer argument`，分隔符在首位报 `invalid trailer '<arg>': missing key before separator`）。按 `append_trailers` 规则并入既有 trailer 块或另起一段；未提供 `-m`/`-F` 或同时给出 `-e` 时进入编辑器模板。不支持 `trailer.<token>.*` 配置。 |
-| `-f` | `--force` | | 覆盖已有标签 |
+| `-f` | `--force` | | 覆盖已有标签。未指定 `-f` 时，已存在检查先于读取 `-F` 消息文件与启动编辑器执行（已有标签立即报错而不启动编辑器）。使用 `-f` 走编辑器且未给 `-m`/`-F` 时，若被覆盖的是附注标签，会先用其经 `tag_message_without_signature` 剥离签名块后的正文预填编辑器模板，不改动即沿用原正文；被覆盖的是轻量标签时模板为空。覆盖导致 ref 值改变时，人类可读输出改为 `Updated tag '<name>' (was <旧值 7 位缩写>)`（ref 值不变时保留既有 `Created … tag …` 行；`--json` 结构不变）。 |
 | `-n` | `--n-lines` | `[<num>]` | 列出时显示的附注行数（`-n[<num>]` / `--n-lines[=<num>]`：值须紧贴，单独 `-n` 默认 1，`-n0` 只显示名称）。迁移提示：`-n 2` 现在把 `2` 当作 pattern，请写 `-n2` |
 | `-i` | `--ignore-case` | | 列表模式下对通配符模式匹配与排序按 ASCII 大小写不敏感处理（仅在列表模式生效，创建模式下忽略） |
 | | `--column` | `[options]` | 以多列布局列出标签。逗号/空格分隔的选项：启用 `always`/`auto`/`never`（缺省 = `always`）、填充顺序 `column`（自上而下，默认）/ `row`（自左而右）/ `plain`（单列）、列宽 `dense`（每列自适应）/ `nodense`（等宽，默认）。与 `git tag --column` 字节一致。不能与 `-n` 同用。 |
@@ -48,8 +48,9 @@ libra tag -d [<name>...]
 | | `--no-sort` | | 清空此前命令行给出的全部 `--sort` 键与已配置的 `tag.sort`（其后再给 `--sort` 会重新追加） |
 | | `--format` | `<format>` | 复用 [`for-each-ref`](for-each-ref.md) 格式引擎渲染列表或 `-v` 验证输出（支持 `%(refname)`、`%(refname:short)`、`%(objecttype)`、`%(*objecttype)`、`%(if)`…`%(end)`、`%(color:...)` 等 atom；尚未支持 `%(trailers)`、`%(ahead-behind:…)`、`%(tag)` 等 atom，会以 `error: unsupported for-each-ref format atom`、`LBR-CLI-002`、退出码 129 拒绝）。在枚举或验证标签前校验格式（无匹配或 `-v` 无名字时同样报错）；优先于 `-n`，可与 `--column` 组合，颜色由全局 `--color` 控制；验证模式中替代 `Good signature for tag '<name>'`；不改变模式（创建与删除时忽略），`--json` 忽略 `--format`。 |
 | | `--omit-empty` | | 跳过经 `--format` 渲染为空字符串的标签行（不输出空行）。 |
-| `-s` | `--sign` | | 用 vault PGP 密钥为附注标签签名（需要 `-m`；不与 Git GPG 互操作）。 |
-| | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效）。标签默认不签名，故单独使用时为 no-op。 |
+| `-s` | `--sign` | | 用仓库 vault PGP 密钥签名附注标签。隐含附注标签：可配合 `-m`、`-F` 使用，未提供消息时打开编辑器（不与 Git GPG 互操作）。 |
+| `-u` | `--local-user` | `<key-id>` | 隐含 `-s`/`--sign`，使用仓库 vault PGP 密钥签名。`<key-id>` 仅为兼容 Git CLI 而接受并忽略，且即使同时出现 `--no-sign` 仍执行签名。 |
+| | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效；不覆盖 `-u`/`--local-user`）。标签默认不签名，故单独使用时为 no-op。 |
 | `-v` | `--verify` | `[<name>...]` | 验证零个或多个具名附注标签的 vault PGP 签名（零个名字时成功且无输出；按命令行顺序逐个验证，良好签名输出 `Good signature for tag '<name>'`，失败按 `error:` 行报告并在任一失败时退出 1）。 |
 
 ### 标志示例
@@ -114,6 +115,7 @@ libra tag --json v1.0                 # 面向代理的结构化 JSON 输出
 - `libra tag v1.0`：`Created lightweight tag 'v1.0' at abc1234`
 - `libra tag v1.0 HEAD~1`：`Created lightweight tag 'v1.0' at <HEAD~1 的短 id>`
 - `libra tag -m "msg" v1.0`：`Created annotated tag 'v1.0' at abc1234`
+- `libra tag -f v1.0 HEAD~1`（ref 值变化时）：`Updated tag 'v1.0' (was abc1234)`（ref 值不变时保留既有 `Created lightweight/annotated tag 'v1.0' at abc1234`）
 - `libra tag -d v1.0`：`Deleted tag 'v1.0' (was abc1234)`
 - 默认创建路径保留当前人类可读输出
 
@@ -200,7 +202,7 @@ Git 的 `--sign` 用 GPG 生成嵌入标签对象的内联 PGP 签名。Libra **
 - **基于 Vault 的签名是预期路径**：Libra 架构围绕基于 vault 的签名模型设计（见 `libra init` 上的 `--vault`），加密操作委托给安全密钥存储，而不是要求每个开发者维护本地 GPG 密钥。这种方式集中信任并简化密钥轮换。
 - **通过 SQLite 保证标签完整性**：因为标签引用位于事务数据库而不是 loose 文件中，GPG 签名原本要缓解的篡改表面已经降低。未经授权的引用修改需要数据库访问，而不只是文件系统写入。
 
-`--no-sign` 撤销先前的 `-s`/`--sign`（最后出现者生效）；标签默认不签名，故单独使用时为 no-op。由于 Libra 的签名是 vault PGP 而非 Git GPG，签名不与 `git tag -v` 互操作。
+`-s`/`--sign` 隐含附注标签，支持 `-m`、`-F` 以及无消息时走编辑器；`-u`/`--local-user <key-id>` 隐含 `-s`（即使同时给出 `--no-sign` 仍签名），`<key-id>` 仅为兼容而接受并忽略。`--no-sign` 撤销先前的 `-s`/`--sign`（最后出现者生效）；标签默认不签名，故单独使用时为 no-op。Libra 有意**不读取** `GNUPGHOME`、`user.signingkey` 与 `gpg.program`，签名与验签全部仅通过仓库 vault 完成，签名失败只来自 vault 状态（如缺少 unseal key），不与 `git tag -v` 互操作。
 
 ### --verify
 
@@ -226,7 +228,7 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 多列布局 | `git tag --column[=<options>]` | `libra tag --column[=<options>]`（always/auto/never + column/row/plain + dense/nodense；`--no-column` 撤销） | N/A |
 | 删除 | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | 强制覆盖 | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>`（总是覆盖） |
-| 签名标签 | `git tag -s <name>` | `libra tag -s -m "msg" <name>`（vault PGP；`--no-sign` 撤销） | N/A |
+| 签名标签 | `git tag -s <name>` / `-u <key-id>` | `libra tag -s <name>` / `-u <key-id>`（vault PGP；隐含附注，支持 `-m`/`-F`/编辑器；`<key-id>` 被忽略；不与 Git GPG 互操作） | N/A |
 | 验证标签 | `git tag -v [<name>...]` | `libra tag -v [<name>...]`（vault PGP） | N/A |
 | 结构化输出 | 无 | `--json` / `--machine` | `--template` |
 
@@ -247,8 +249,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 删除时重复的已有标签名（`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`） | `LBR-CLI-002` | --（退出码 1；整批拒绝且一个都不删，`details.duplicates` 列出重复项） |
 | 无法解析的 `--points-at` 对象（`error: malformed object name '<x>'`） | `LBR-CLI-003` | --（退出码 129，与 Git 一致） |
 | 无法解析的 `--contains`/`--no-contains`/`--merged`/`--no-merged` 对象（`fatal: not a valid object name: '<x>'`） | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| --message/--file/--edit/--annotate/--trailer/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` / `--annotate` / `--trailer` 分别提示对应选项需要标签名） |
-| `-m`/`-F`/`-e`/`-a`/`--trailer` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag" |
+| --message/--file/--edit/--annotate/--trailer/--sign/--local-user/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（各选项分别提示需要标签名） |
+| `-m`/`-F`/`-e`/`-a`/`--trailer`/`-s`/`-u` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, --trailer, -s/--sign, and -u/--local-user are only valid when creating a tag" |
 | 空 `--trailer` 参数（`fatal: empty --trailer argument`） | `LBR-CLI-002` | --（退出码 129，Git 为 128；在任何写入与编辑器启动前校验） |
 | `--trailer` 分隔符前缺少 key（`fatal: invalid trailer '<arg>': missing key before separator`） | `LBR-CLI-002` | --（退出码 129，Git 为 128；在任何写入与编辑器启动前校验） |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` 与 `-d`/`-v` 同用："the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | --（退出码 129，Git 为 128；在打开仓库前的预检中按 Git 选项顺序检查，因此 `-d --points-at nosuch <tag>` 先报 `only allowed in list mode` 而非 `malformed object name`） |

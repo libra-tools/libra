@@ -847,3 +847,46 @@ fn multiline_subject_roundtrips_with_git_am() {
         "git am must restore joined subject and body"
     );
 }
+
+/// FPG-29 (AC6): a folded long `Subject:` patch formatted by `libra format-patch`
+/// applies cleanly with `git am` and restores the exact original subject.
+#[test]
+fn folded_subject_roundtrips_with_git_am() {
+    if Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|out| !out.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipped (install git to run the format-patch mbox round-trip gate)");
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let source = fixture.init_libra("folded-subject-source");
+    fixture.libra_commit(&source, "base\n", "base");
+    let long_subject = format!("{}end", "0123456789 ".repeat(46));
+    fixture.libra_commit(&source, "base\nfolded\n", &long_subject);
+
+    let patch = fixture.libra_success(&source, &["format-patch", "-1", "--stdout"]);
+    let patch_text = String::from_utf8(patch.stdout.clone()).expect("UTF-8 patch");
+    assert!(
+        patch_text.contains("\n 0123456789"),
+        "expected folded Subject continuation line in:\n{patch_text}"
+    );
+    let patch_path = fixture.root.join("folded.patch");
+    fs::write(&patch_path, &patch.stdout).expect("write folded patch");
+
+    let target = fixture.init_git("git-folded-subject-target");
+    fixture.git_commit(&target, "base\n", "base");
+    fixture.git_success(
+        &target,
+        &["am", patch_path.to_str().expect("UTF-8 patch path")],
+    );
+
+    assert_eq!(
+        stdout_trim(&fixture.git_success(&target, &["log", "-1", "--format=%s"])),
+        long_subject,
+        "git am must restore the full folded subject verbatim"
+    );
+}

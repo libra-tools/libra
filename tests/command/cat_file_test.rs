@@ -2138,7 +2138,7 @@ macro_rules! cat_file_refusal_gates {
     };
 
     (
-        xb
+        x
         msg_fn = $msg_fn:ident,
         code_fn = $code_fn:ident,
         exit_fn = $exit_fn:ident,
@@ -2146,9 +2146,7 @@ macro_rules! cat_file_refusal_gates {
         json_fn = $json_fn:ident,
         machine_lines_fn = $machine_lines_fn:ident,
         machine_json_fn = $machine_json_fn:ident,
-        hint_fn = $hint_fn:ident,
-        open_stdin_fn = $open_stdin_fn:ident,
-        eof_stdin_fn = $eof_stdin_fn:ident;
+        hint_fn = $hint_fn:ident;
         hint = $hint:expr,
         stdin = $stdin:expr,
         build = $build:expr
@@ -2288,6 +2286,38 @@ macro_rules! cat_file_refusal_gates {
                 "expected exactly one `{expected_line}` line in stderr:\n{stderr}"
             );
         }
+    };
+
+    (
+        xb
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_lines_fn = $machine_lines_fn:ident,
+        machine_json_fn = $machine_json_fn:ident,
+        hint_fn = $hint_fn:ident,
+        open_stdin_fn = $open_stdin_fn:ident,
+        eof_stdin_fn = $eof_stdin_fn:ident;
+        hint = $hint:expr,
+        stdin = $stdin:expr,
+        build = $build:expr
+    ) => {
+        cat_file_refusal_gates!(
+            x
+            msg_fn = $msg_fn,
+            code_fn = $code_fn,
+            exit_fn = $exit_fn,
+            stdout_fn = $stdout_fn,
+            json_fn = $json_fn,
+            machine_lines_fn = $machine_lines_fn,
+            machine_json_fn = $machine_json_fn,
+            hint_fn = $hint_fn;
+            hint = $hint,
+            stdin = $stdin,
+            build = $build
+        );
 
         #[test]
         #[allow(non_snake_case)]
@@ -4156,4 +4186,242 @@ fn cf09_no_follow_without_batch() {
     );
     assert_cli_success(&out, "cf09_no_follow_without_batch");
     assert_eq!(out.stdout, expected.stdout);
+}
+
+// ============================================================================
+// CF-10 (Issue #537): explicit classification of unimplemented Git options
+// ============================================================================
+
+const CF10_HINT: &str = "see the cat-file row of COMPATIBILITY.md for the supported option set";
+
+cat_file_refusal_gates!(
+    x
+    msg_fn = cf10_textconv__msg,
+    code_fn = cf10_textconv__code,
+    exit_fn = cf10_textconv__exit,
+    stdout_fn = cf10_textconv__stdout,
+    json_fn = cf10_textconv__json,
+    machine_lines_fn = cf10_textconv__machine_lines,
+    machine_json_fn = cf10_textconv__machine_json,
+    hint_fn = cf10_textconv__hint;
+    hint = CF10_HINT,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--textconv".into(), "HEAD:hello".into()],
+        "option '--textconv' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    x
+    msg_fn = cf10_filters__msg,
+    code_fn = cf10_filters__code,
+    exit_fn = cf10_filters__exit,
+    stdout_fn = cf10_filters__stdout,
+    json_fn = cf10_filters__json,
+    machine_lines_fn = cf10_filters__machine_lines,
+    machine_json_fn = cf10_filters__machine_json,
+    hint_fn = cf10_filters__hint;
+    hint = CF10_HINT,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--filters".into(), "HEAD:hello".into()],
+        "option '--filters' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    xb
+    msg_fn = cf10_path__msg,
+    code_fn = cf10_path__code,
+    exit_fn = cf10_path__exit,
+    stdout_fn = cf10_path__stdout,
+    json_fn = cf10_path__json,
+    machine_lines_fn = cf10_path__machine_lines,
+    machine_json_fn = cf10_path__machine_json,
+    hint_fn = cf10_path__hint,
+    open_stdin_fn = cf10_path__open_stdin,
+    eof_stdin_fn = cf10_path__eof_stdin;
+    hint = CF10_HINT,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--path=hello".into(), "--batch-check".into()],
+        "option '--path' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    x
+    msg_fn = cf10_use_mailmap__msg,
+    code_fn = cf10_use_mailmap__code,
+    exit_fn = cf10_use_mailmap__exit,
+    stdout_fn = cf10_use_mailmap__stdout,
+    json_fn = cf10_use_mailmap__json,
+    machine_lines_fn = cf10_use_mailmap__machine_lines,
+    machine_json_fn = cf10_use_mailmap__machine_json,
+    hint_fn = cf10_use_mailmap__hint;
+    hint = CF10_HINT,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--use-mailmap".into(), "-p".into(), "HEAD".into()],
+        "option '--use-mailmap' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    x
+    msg_fn = cf10_mailmap__msg,
+    code_fn = cf10_mailmap__code,
+    exit_fn = cf10_mailmap__exit,
+    stdout_fn = cf10_mailmap__stdout,
+    json_fn = cf10_mailmap__json,
+    machine_lines_fn = cf10_mailmap__machine_lines,
+    machine_json_fn = cf10_mailmap__machine_json,
+    hint_fn = cf10_mailmap__hint;
+    hint = CF10_HINT,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--mailmap".into(), "-p".into(), "HEAD".into()],
+        "option '--mailmap' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    xb
+    msg_fn = cf10_filter__msg,
+    code_fn = cf10_filter__code,
+    exit_fn = cf10_filter__exit,
+    stdout_fn = cf10_filter__stdout,
+    json_fn = cf10_filter__json,
+    machine_lines_fn = cf10_filter__machine_lines,
+    machine_json_fn = cf10_filter__machine_json,
+    hint_fn = cf10_filter__hint,
+    open_stdin_fn = cf10_filter__open_stdin,
+    eof_stdin_fn = cf10_filter__eof_stdin;
+    hint = CF10_HINT,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--filter=blob:none".into(), "--batch-check".into()],
+        "option '--filter' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    x
+    msg_fn = cf10_allow_unknown_type__msg,
+    code_fn = cf10_allow_unknown_type__code,
+    exit_fn = cf10_allow_unknown_type__exit,
+    stdout_fn = cf10_allow_unknown_type__stdout,
+    json_fn = cf10_allow_unknown_type__json,
+    machine_lines_fn = cf10_allow_unknown_type__machine_lines,
+    machine_json_fn = cf10_allow_unknown_type__machine_json,
+    hint_fn = cf10_allow_unknown_type__hint;
+    hint = CF10_HINT,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--allow-unknown-type".into(), "-t".into(), "HEAD".into()],
+        "option '--allow-unknown-type' is not supported by libra cat-file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    xb
+    msg_fn = cf10_unordered__msg,
+    code_fn = cf10_unordered__code,
+    exit_fn = cf10_unordered__exit,
+    stdout_fn = cf10_unordered__stdout,
+    json_fn = cf10_unordered__json,
+    machine_lines_fn = cf10_unordered__machine_lines,
+    machine_json_fn = cf10_unordered__machine_json,
+    hint_fn = cf10_unordered__hint,
+    open_stdin_fn = cf10_unordered__open_stdin,
+    eof_stdin_fn = cf10_unordered__eof_stdin;
+    hint = CF10_HINT,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec![
+            "cat-file".into(),
+            "--unordered".into(),
+            "--batch-check".into(),
+            "--batch-all-objects".into(),
+        ],
+        "option '--unordered' is not supported by libra cat-file".into(),
+    )
+);
+
+#[test]
+fn cf10_no_use_mailmap_noop() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&expected, "baseline cat-file -p HEAD");
+    let out = run_libra_command(&["cat-file", "--no-use-mailmap", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&out, "cf10_no_use_mailmap_noop");
+    assert_eq!(out.stdout, expected.stdout);
+}
+
+#[test]
+fn cf10_no_mailmap_noop() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&expected, "baseline cat-file -p HEAD");
+    let out = run_libra_command(&["cat-file", "--no-mailmap", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&out, "cf10_no_mailmap_noop");
+    assert_eq!(out.stdout, expected.stdout);
+}
+
+#[test]
+fn cf10_no_unordered_noop() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_command(
+        &["cat-file", "--batch-check", "--batch-all-objects"],
+        &f1.path,
+    );
+    assert_cli_success(
+        &expected,
+        "baseline cat-file --batch-check --batch-all-objects",
+    );
+    let out = run_libra_command(
+        &[
+            "cat-file",
+            "--no-unordered",
+            "--batch-check",
+            "--batch-all-objects",
+        ],
+        &f1.path,
+    );
+    assert_cli_success(&out, "cf10_no_unordered_noop");
+    assert_eq!(out.stdout, expected.stdout);
+}
+
+#[test]
+fn cf10_no_filter_noop() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b"HEAD\n");
+    assert_cli_success(&expected, "baseline cat-file --batch-check");
+    let out = run_libra_with_stdin_bytes(
+        &f1.path,
+        &["cat-file", "--no-filter", "--batch-check"],
+        b"HEAD\n",
+    );
+    assert_cli_success(&out, "cf10_no_filter_noop");
+    assert_eq!(out.stdout, expected.stdout);
+}
+
+#[test]
+fn cf10_no_path_noop() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["cat-file", "--no-path", "-t", "HEAD"], &f1.path);
+    assert_cli_success(&out, "cf10_no_path_noop");
+    assert_eq!(out.stdout, b"commit\n");
+}
+
+#[test]
+fn cf10_no_allow_unknown_type_noop() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(
+        &["cat-file", "--no-allow-unknown-type", "-t", "HEAD"],
+        &f1.path,
+    );
+    assert_cli_success(&out, "cf10_no_allow_unknown_type_noop");
+    assert_eq!(out.stdout, b"commit\n");
 }

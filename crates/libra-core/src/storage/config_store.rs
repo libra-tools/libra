@@ -1562,6 +1562,17 @@ impl ConfigStore for ScopeLockedConfigStore {
         self.inner.unset_all(key).await
     }
 
+    async fn cas_plaintext_values(
+        &self,
+        key: &str,
+        expected: &[String],
+        new_values: &[String],
+    ) -> StorageResult<bool> {
+        self.inner
+            .cas_plaintext_values(key, expected, new_values)
+            .await
+    }
+
     async fn remove_section(&self, section: &str) -> StorageResult<usize> {
         self.inner.remove_section(section).await
     }
@@ -3439,6 +3450,21 @@ pub trait ConfigStore: Send + Sync + std::fmt::Debug {
     /// Delete every entry for exact `key` and return the number removed.
     async fn unset_all(&self, key: &str) -> StorageResult<usize>;
 
+    /// Atomically compare all existing plaintext (non-encrypted) values for
+    /// exact `key` in ascending insertion order against `expected`, and replace
+    /// them with `new_values` inside a single write transaction when they
+    /// match (and no encrypted entries exist for `key`).
+    ///
+    /// Returns `Ok(true)` if the compare-and-swap applied (including when
+    /// `expected == new_values`), or `Ok(false)` on mismatch (leaving the store
+    /// untouched).
+    async fn cas_plaintext_values(
+        &self,
+        key: &str,
+        expected: &[String],
+        new_values: &[String],
+    ) -> StorageResult<bool>;
+
     /// Atomically remove every entry belonging to `section` (`key_in_section`).
     /// Returns `Err(NotFound)` when no keys belong to `section`.
     async fn remove_section(&self, section: &str) -> StorageResult<usize>;
@@ -3492,6 +3518,19 @@ pub trait MetadataStore: Send + Sync {
         target: &str,
         key: &str,
         expected: Option<&str>,
+        new_value: Option<(&str, &str)>,
+    ) -> StorageResult<MetadataCasOutcome>;
+
+    /// Atomically compare the full `(current.value, current.value_type)` pair
+    /// against `expected` (`None` = absent, `Some((value, value_type))` = exact
+    /// match on both value and value type) and either upsert
+    /// `new_value = Some((value, value_type))` or delete `new_value = None`.
+    async fn cas_metadata_typed(
+        &self,
+        scope: &str,
+        target: &str,
+        key: &str,
+        expected: Option<(&str, &str)>,
         new_value: Option<(&str, &str)>,
     ) -> StorageResult<MetadataCasOutcome>;
 
@@ -11744,6 +11783,118 @@ mod tests {
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&tomb, perms);
             }
+        }
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn dual_backend_cas_metadata_typed_enforces_value_and_type() {
+        use tempfile::tempdir;
+
+        use crate::storage::{redb::RedbConfigStore, sqlite::SqliteConfigStore};
+
+        let dir = tempdir().expect("tempdir");
+        let sqlite_store =
+            SqliteConfigStore::create(dir.path().join("repo.db"), DatabaseRole::Repository)
+                .await
+                .expect("create sqlite config store");
+        let redb_store =
+            RedbConfigStore::create(dir.path().join("config.redb"), DatabaseRole::Repository)
+                .expect("create redb config store");
+        let stores: [(&str, &dyn MetadataStore); 2] =
+            [("sqlite", &sqlite_store), ("redb", &redb_store)];
+
+        for (label, store) in stores {
+            store
+                .set_metadata("branch", "main", "typed_cas", "42", "text")
+                .await
+                .expect("seed typed_cas");
+
+            let type_mismatch_update = store
+                .cas_metadata_typed(
+                    "branch",
+                    "main",
+                    "typed_cas",
+                    Some(("42", "numeric")),
+                    Some(("99", "numeric")),
+                )
+                .await
+                .expect("typed cas update mismatch");
+            assert!(
+                matches!(
+                    type_mismatch_update,
+                    MetadataCasOutcome::Conflict { actual: Some(_) }
+                ),
+                "{label}: type mismatch on update must conflict"
+            );
+
+            let type_mismatch_del = store
+                .cas_metadata_typed("branch", "main", "typed_cas", Some(("42", "numeric")), None)
+                .await
+                .expect("typed cas delete mismatch");
+            assert!(
+                matches!(
+                    type_mismatch_del,
+                    MetadataCasOutcome::Conflict { actual: Some(_) }
+                ),
+                "{label}: type mismatch on delete must conflict"
+            );
+
+            let type_match_update = store
+                .cas_metadata_typed(
+                    "branch",
+                    "main",
+                    "typed_cas",
+                    Some(("42", "text")),
+                    Some(("42", "numeric")),
+                )
+                .await
+                .expect("typed cas update match");
+            assert!(
+                matches!(
+                    type_match_update,
+                    MetadataCasOutcome::Swapped {
+                        previous: Some(_),
+                        current: Some(_)
+                    }
+                ),
+                "{label}: exact (value, value_type) update must succeed"
+            );
+
+            let old_type_del = store
+                .cas_metadata_typed("branch", "main", "typed_cas", Some(("42", "text")), None)
+                .await
+                .expect("typed cas stale-type delete");
+            assert!(
+                matches!(
+                    old_type_del,
+                    MetadataCasOutcome::Conflict { actual: Some(_) }
+                ),
+                "{label}: stale value_type delete must conflict"
+            );
+
+            let exact_type_del = store
+                .cas_metadata_typed("branch", "main", "typed_cas", Some(("42", "numeric")), None)
+                .await
+                .expect("typed cas exact delete");
+            assert!(
+                matches!(
+                    exact_type_del,
+                    MetadataCasOutcome::Swapped {
+                        previous: Some(_),
+                        current: None
+                    }
+                ),
+                "{label}: exact (value, value_type) delete must succeed"
+            );
+            assert_eq!(
+                store
+                    .get_metadata("branch", "main", "typed_cas")
+                    .await
+                    .expect("get after delete"),
+                None,
+                "{label}"
+            );
         }
     }
 }

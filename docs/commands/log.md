@@ -18,7 +18,9 @@ JSON. Commits can be filtered by author, date range, and file paths. Diff output
 `--stat`, `--shortstat`, `--name-only`, `--name-status`) can be limited to specific paths.
 
 Human mode preserves the current `--oneline`, `--graph`, `--pretty`, `--stat`, `--patch`, and
-related output styles. `--quiet` suppresses human output but still validates the requested
+related output styles. Unified diff hunk headers emitted by `-p`/`--patch` include function
+context (`@@ ... @@ <func>`) using the default function-header rule (`log -p` does not read
+per-driver `diff.<driver>.xfuncname`, `DEFER-DIFF-15`). `--quiet` suppresses human output but still validates the requested
 history range.
 
 When stdout is piped and the downstream command exits early, `libra log` exits quietly without

@@ -431,7 +431,7 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | 不检出 | `-n` / `--no-checkout` | N/A | `--no-checkout` |
 | 稀疏检出 | `--sparse` | N/A | N/A |
 | Filter（部分克隆） | `--filter=<spec>` | `blob:none` 本地传输生效（只传提交/tree + promisor 配置 + 按需拉取）；`sparse:oid=` 仅校验；其余 `LBR-UNSUPPORTED-001` | 网络远端 filter 协商未实现；`--depth` 仍可叠加 |
-| Bundle URI | `--bundle-uri=<uri>` | N/A | N/A |
+| Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`） / `--no-bundle-uri` |
 | Vault 签名引导 | N/A | N/A | 始终启用（匹配 init） |
 | SSH key 检测 | N/A | N/A | 自动检测 + 提示 |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
@@ -446,6 +446,7 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 | 场景 | 错误码 | 退出 | 提示 |
 |------|--------|------|------|
 | 无法推断目标路径 | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
+| `--bundle-uri` 与 `--depth` / `--shallow-since` / `--shallow-exclude` 同用 | `LBR-CLI-002` | 129（Git 退出 128） | 无（`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`） |
 | 目标已存在且非空 | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | 目标已包含仓库 | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
 | 无法创建目标目录 | `LBR-IO-002` | 128 | "check directory permissions and disk space" |
@@ -467,6 +468,17 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 线格式为 capability-first：discovery 先读 `object-format`（缺省 `sha1`）再校验 OID 宽度；无 capability 的 64-hex 广告 fail-closed，不再按长度推断 sha256。Libra↔Libra blake3 clone 协商 `object-format=blake3`，并以 discovery kind 初始化目标仓。格式不匹配映射 `LBR-REPO-003`（退出码 128），任一侧为 blake3 时附带扩展提示。覆盖测试：`blake3_clone_round_trip`、`clone_sha256_libra_local_remote_succeeds`、`protocol_object_format_mismatch_error_contract`。
 
 **本地 Git sha256 拒绝门（B3-12）：** 本地路径 Git 源若 `extensions.objectformat=sha256`，在任何目标写入前拒绝（`LBR-CLI-002`，退出码 129）；SHA-256/BLAKE3 Libra 仓请用 `libra init --object-format` 新建。未知/损坏 `objectformat` → `LBR-REPO-002`；不可读 config → `LBR-IO-001`。网络 Git sha256 暂缓（DEFER-B3-10）。覆盖：`clone_rejects_sha256_git_source`、`clone_rejects_unknown_git_source_format`。
+
+### `--bundle-uri=<uri>` 与 `--no-bundle-uri`
+
+`--bundle-uri=<uri>` 在拉取远端之前从本地路径或 `file://` URI 读取单个 bundle（可重复，后者覆盖前者；可由后续 `--no-bundle-uri` 取消）。空值（`--bundle-uri=`）作为无操作接受；但给出 `--bundle-uri`（含空值）同时给出 `--depth`、`--shallow-since` 或 `--shallow-exclude` 时，在发现远端与创建目标目录前即拒绝（`LBR-CLI-002`，退出 `129`；Git 为 `128`）。
+
+关键语义与差异：
+
+- 仅读取本地普通文件与 `file://` URI（Unix 上先以 `O_NONBLOCK` 打开再检查 `fstat` 是否为普通文件，不会在 FIFO 上阻塞，且受 `MAX_BUNDLE_BYTES` 上限保护）；`https://` 等未支持 scheme 发出警告后降级为正常克隆。
+- 任何 bundle 读取、格式、解包或闭包完整性失败均降级为脱敏警告（凭据经 `redact_url_credentials` 脱敏，在克隆结束时随 `warnings` 输出），继续从远端克隆；前置条件缺失的 bundle 静默跳过。
+- 安装后的 pack 在同一把 `PackInstallLock` 内逐对象校验直接引用及对象类型，不完整即立即删除新安装的 pack/idx，保证 `libra fsck` 通过。
+- 暂不写入 `refs/bundles/*`，改为在 `--json`/`--machine` 中输出可选字段 `data.bundle_uri`（`{"uri":"<脱敏值>","applied":[{"name":"...","oid":"..."}]}`；未给出、已取消或为空值时省略）。
 
 **云备份恢复 kind（B3-14）：** `libra cloud restore` 只使用 D1 `repositories.object_format` 元数据（绝不按 `o_id` 长度推断）。见 [`cloud.md`](cloud.md#对象格式b3-09--b3-14)。
 

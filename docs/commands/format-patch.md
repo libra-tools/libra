@@ -106,15 +106,16 @@ body, and series metadata.
 | `--signature-file <FILE>` | | Read the signature footer text verbatim from a regular file (mutually exclusive with `--signature`; overrides `format.signature` and `format.signatureFile`) | |
 | `format.signature` (config) | | Default signature text placed after `-- ` when no CLI signature option is given. An empty value (`""`) suppresses the signature footer. Takes precedence over `format.signatureFile`; CLI `--signature`, `--signature-file`, and `--no-signature` override the config | `libra <version>` |
 | `format.signatureFile` (config) | | Path to a regular file whose verbatim contents supply the default signature when no CLI signature option and no `format.signature` are configured (no `~` path expansion) | |
-| `--encode-email-headers` / `--no-encode-email-headers` | | RFC 2047 Q-encode `From`/`Subject` header values that contain non-ASCII characters | off |
+| `--encode-email-headers` / `--no-encode-email-headers` | | RFC 2047 Q-encode `From`/`Subject` header values that contain non-ASCII characters (encoding spaces as `=20` and following Git's address vs subject special-character rules). Controlled by `format.encodeEmailHeaders` when omitted; `--no-encode-email-headers` preserves raw UTF-8 | on |
+| `format.encodeEmailHeaders` (config) | | Default for RFC 2047 email header encoding (`true` by default). Set to `false` to emit raw UTF-8 headers; CLI `--encode-email-headers` and `--no-encode-email-headers` override this setting | `true` |
 | `--numbered-files` | | Name output files by a bare sequence number (suffix not applied) | false |
 
 ## Configuration
 
 When the corresponding CLI option is absent, `format.subjectPrefix`,
 `format.signOff`, `format.outputDirectory`, `format.suffix`, `format.signature`,
-`format.signatureFile`, and `format.notes` are read through the strict local → global → system config cascade. CLI values
-win, including `--no-signoff`, `--no-signature`, `--signature`, `--signature-file`, and `--no-notes`; `--stdout` and `--output` do
+`format.signatureFile`, `format.encodeEmailHeaders`, and `format.notes` are read through the strict local → global → system config cascade. CLI values
+win, including `--no-signoff`, `--no-signature`, `--signature`, `--signature-file`, `--encode-email-headers`, `--no-encode-email-headers`, and `--no-notes`; `--stdout` and `--output` do
 not consult `format.outputDirectory`. Setting `format.signature=""` or `--signature=""` disables the signature footer; `format.signature` takes precedence over `format.signatureFile`. For `format.notes`, multi-value entries
 are evaluated in cascade order: Git boolean truthy values enable the default
 notes ref, falsy or empty values clear previously accumulated refs, and any
@@ -207,9 +208,16 @@ already ends with one) followed by one trailing blank line, and `--stdout` /
 `--output` inserts a single blank separator line only between consecutive patch
 emails (never after a cover letter or after the final email). `--encode-email-headers`
 RFC 2047 Q-encodes `From`/`Subject` header values that contain non-ASCII
-characters. It is off by default in Libra (which has no `format.encodeEmailHeaders`
-config knob); Git derives its default from that config, which is itself off
-unless set.
+characters (using `=20` for spaces and Git's `is_rfc2047_special` rules for
+address vs subject headers). It is **on by default** (controlled by
+`format.encodeEmailHeaders`, default `true`), and `--no-encode-email-headers`
+disables it to emit raw UTF-8. Long `Subject:` headers exceeding 78 display
+columns are folded across lines per RFC 2822 with a single leading space on
+continuation lines (word-boundary folding for plain headers, encoded-word
+folding under `--encode-email-headers`), while short subjects stay on a single
+line. Unified diff hunk headers (`@@ ... @@ <func>`) include function context
+using the default function-header rule (`format-patch` does not read per-driver
+`diff.<driver>.xfuncname`, `DEFER-DIFF-15`).
 
 With `--json` or `--machine`, `data.patches` lists every generated output.
 Each patch's mbox separator is `From <commit oid> Mon Sep 17 00:00:00 2001` (Git's

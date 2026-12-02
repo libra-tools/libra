@@ -52,6 +52,10 @@ rule when replacing a directory with a regular marker file. A non-empty
 directory is refused before any selected path is changed, so nested repository
 or user data is never recursively deleted.
 
+restore --merge rebuilds conflict stages from the per-index resolve-undo journal when its epoch still matches
+
+restore --merge does not revive stages after a later index publication
+
 LFS-managed files are automatically downloaded from the LFS server when restoring from a commit that references LFS pointers.
 
 Tracked symlinks are restored as symlinks on Unix for source tree, index, and

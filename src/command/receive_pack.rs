@@ -1698,22 +1698,38 @@ async fn apply_one_default_ref_cas_with_redb(
             }
         }
 
-        match new_target {
-            Some(target) => {
-                let encoded_val =
-                    encode_versioned(GIT_REF_CODEC_VERSION, &RedbRefTargetStored { target })
-                        .map_err(|err| db_err("encode redb reference target", err))?;
-                ref_table
-                    .insert(encoded_key, encoded_val.as_slice())
-                    .map_err(|err| db_err("write redb reference entry", err))?;
-            }
-            None => {
-                let _ = ref_table
-                    .remove(encoded_key)
-                    .map_err(|err| db_err("delete redb reference entry", err))?;
+        let ref_changed = actual.as_ref() != new_target.as_ref();
+        if ref_changed {
+            match new_target {
+                Some(target) => {
+                    let encoded_val =
+                        encode_versioned(GIT_REF_CODEC_VERSION, &RedbRefTargetStored { target })
+                            .map_err(|err| db_err("encode redb reference target", err))?;
+                    ref_table
+                        .insert(encoded_key, encoded_val.as_slice())
+                        .map_err(|err| db_err("write redb reference entry", err))?;
+                }
+                None => {
+                    let _ = ref_table
+                        .remove(encoded_key)
+                        .map_err(|err| db_err("delete redb reference entry", err))?;
+                }
             }
         }
         drop(ref_table);
+
+        if ref_changed {
+            let ref_key = match &default_ref {
+                DefaultNamespaceRef::Branch(name) => {
+                    crate::storage::git_store::RefKey::LocalBranch { name: name.clone() }
+                }
+                DefaultNamespaceRef::Tag(name) => {
+                    crate::storage::git_store::RefKey::Tag { name: name.clone() }
+                }
+            };
+            crate::storage::git_store::redb::RedbGitStore::bump_ref_gen_in_wtx(&wtx, &ref_key)
+                .map_err(|err| db_err("bump redb reference generation", err))?;
+        }
 
         wtx.commit()
             .map_err(|err| db_err("commit redb reference CAS transaction", err))?;

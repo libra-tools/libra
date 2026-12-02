@@ -5,12 +5,12 @@
 ## 概要
 
 ```bash
-libra rev-list [OPTIONS] [SPEC]
+libra rev-list [OPTIONS] [<revision>...] [[--] <path>...]
 ```
 
 ## 说明
 
-`libra rev-list` 会将修订输入解析为提交，遍历可达历史，应用可选的父提交数量过滤和计数/限制过滤，并按从新到旧的顺序打印提交 ID。省略 `<SPEC>` 时，命令默认为 `HEAD`。输出格式可以通过 `--parents` 增加父提交 ID，也可以通过 `--timestamp` 增加提交者时间戳。`--reverse` 将输出翻转为从旧到新（在提交限制之后应用）。
+`libra rev-list` 会将修订输入解析为提交，遍历可达历史，应用可选的父提交数量过滤和计数/限制过滤，并按从新到旧的顺序打印提交 ID。省略 `<revision>` 时，命令默认为 `HEAD`（包括仅给出隐式路径如 `libra rev-list wanted_file` 时）。未提供 `--` 时，按 Git 规则对位置参数做修订/路径消歧：字面量 `..` 优先视为父目录路径；首个不能解析为修订且在工作区存在（相对当前目录 `symlink_metadata`）的参数及其后全部位置参数均按路径处理；进入隐式路径模式后不得再出现非全局选项（报 `option '<opt>' must come before non-option arguments`，`--json`/`--machine` 等全局参数除外），且后续路径必须在工作区存在。若参数既是修订又是工作区文件（如与分支同名的文件 `main`），会报 `ambiguous argument '<arg>': both revision and filename`，需用 `--` 分隔（如 `libra rev-list main --` 或 `libra rev-list -- main`）。输出格式可以通过 `--parents` 增加父提交 ID，也可以通过 `--timestamp` 增加提交者时间戳。`--reverse` 将输出翻转为从旧到新（在提交限制之后应用）。
 
 裸的单一正向修订，且选项仅属于 `-n`/`--max-count`、`--skip`、`--first-parent`、`--date-order` 时，走与默认 `libra log` 相同的日期优先 walker；有限额与无限额同走 walker，因此 `rev-list -n N HEAD` 永远是 `rev-list HEAD` 的前缀。带过滤、范围、多 tip、`--count`、`--objects*`、`--boundary`、`--reverse`、`--all` 等全量选项的调用仍走「全量收集 + `sort_rev_list_commits`」（先过滤再限额），在偏斜历史上可能与带过滤的 `log` 顺序不同。
 
@@ -167,7 +167,8 @@ def5678901234567890abcdef12345678abc1234
 
 | 场景 | StableErrorCode | 退出码 |
 |----------|-----------------|------|
-| 无效目标引用 | `LBR-CLI-003` | 129 |
+| 修订/路径消歧失败或坏修订（`ambiguous argument '<arg>': unknown revision or path not in the working tree.`、`ambiguous argument '<arg>': both revision and filename`、`<arg>: no such path in the working tree.`、`--` 前或 `^<rev>` 的 `bad revision '<arg>'`；Git 为 128） | `LBR-CLI-003` | 129 |
+| 隐式路径之后出现非全局选项（`option '<opt>' must come before non-option arguments`；Git 为 128） | `LBR-CLI-002` | 129 |
 | 非整数计数选项（`'<v>': not an integer`；Git 为 128） | `LBR-CLI-002` | 129 |
 | 非法 `--disk-usage=<format>`（`invalid value for '--disk-usage=<format>': '<v>', the only allowed format is 'human'`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |
 | `-z` 不兼容组合（`-z option used with unsupported option`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |

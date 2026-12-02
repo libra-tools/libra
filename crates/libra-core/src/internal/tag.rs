@@ -118,6 +118,7 @@ pub struct TagTarget {
 pub struct CreateTagResult {
     pub name: String,
     pub target: ObjectHash,
+    pub previous_target: Option<String>,
     pub annotated: bool,
     pub message: Option<String>,
 }
@@ -274,6 +275,17 @@ pub async fn create_with_target(
         ref_target_id = target.id;
     };
 
+    let previous_target = match backend {
+        crate::storage::StorageBackendKind::Redb => redb_expected.as_ref().map(|t| match t {
+            crate::storage::RefTarget::Direct(s) | crate::storage::RefTarget::Symbolic(s) => {
+                s.clone()
+            }
+        }),
+        crate::storage::StorageBackendKind::Sqlite => {
+            sqlite_existing.as_ref().and_then(|m| m.commit.clone())
+        }
+    };
+
     // Save the reference in the database
     let ref_target = ref_target_id.to_string();
     match backend {
@@ -332,6 +344,7 @@ pub async fn create_with_target(
     Ok(CreateTagResult {
         name: name.to_string(),
         target: ref_target_id,
+        previous_target,
         annotated: create_message.is_some(),
         message: create_message,
     })
@@ -474,6 +487,9 @@ pub async fn create_lightweight_with_store(
     if existing.is_some() && !force {
         return Err(CreateTagError::AlreadyExists(name.to_string()));
     }
+    let previous_target = existing.as_ref().map(|t| match t {
+        crate::storage::RefTarget::Direct(s) | crate::storage::RefTarget::Symbolic(s) => s.clone(),
+    });
     let target = crate::storage::RefTarget::Direct(target_oid.to_string());
     match store
         .update_ref_cas(&key, existing.as_ref(), Some(&target), &[])
@@ -483,6 +499,7 @@ pub async fn create_lightweight_with_store(
         crate::storage::RefCasOutcome::Applied { .. } => Ok(CreateTagResult {
             name: name.to_string(),
             target: target_oid,
+            previous_target,
             annotated: false,
             message: None,
         }),

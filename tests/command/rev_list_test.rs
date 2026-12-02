@@ -193,7 +193,12 @@ fn test_rev_list_invalid_target_returns_cli_error_code() {
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
     assert_eq!(output.status.code(), Some(129));
-    assert!(stderr.contains("not a valid object name: 'badref'"));
+    assert!(
+        stderr.contains(
+            "ambiguous argument 'badref': unknown revision or path not in the working tree."
+        ),
+        "unexpected stderr: {stderr}"
+    );
     assert_eq!(report.error_code, "LBR-CLI-003");
 }
 

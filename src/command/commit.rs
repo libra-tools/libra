@@ -633,6 +633,9 @@ pub enum CommitError {
     #[error("failed to write auto-stage data '{target}': {detail}")]
     AutoStageWrite { target: String, detail: String },
 
+    #[error("failed to refresh '{path}': {detail} (index is not updated)")]
+    RefreshIo { path: String, detail: String },
+
     #[error("failed to calculate staged changes: {0}")]
     StagedChanges(String),
 
@@ -817,6 +820,9 @@ impl From<CommitError> for CliError {
             }
             CommitError::AutoStageWrite { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+            }
+            CommitError::RefreshIo { .. } => {
+                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             CommitError::StagedChanges(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::RepoCorrupt)
@@ -4551,27 +4557,31 @@ fn auto_stage_tracked_changes(
     // Git's `commit -a` (`add_files_to_cache`) also re-records the stat of
     // tracked paths whose stat changed but whose content did not; the
     // content-based status above never lists them, so refresh them silently
-    // (issues/479 TC-0044). Racily clean entries whose content differs are
-    // smudged first, so saving the index (which advances its mtime) cannot
-    // hide a same-size edit the stat-based scan above could not see. Only a
-    // real commit writes the index; this is a stat-only rewrite and does not
-    // count as auto-staged content.
-    let stat_refreshed = persist_objects && {
+    // (issues/479 TC-0044; issues/660 I660-27). Racily clean entries whose
+    // content differs are smudged first, so saving the index (which advances
+    // its mtime) cannot hide a same-size edit the stat-based scan above could
+    // not see. Uses single-pass descriptor-relative `refresh_unchanged_tracked_beneath`
+    // so unexpected I/O errors fail closed before mutating the index, reporting
+    // the repo-relative path and `"index is not updated"`. Only a real commit
+    // writes the index; this is a stat-only rewrite and does not count as
+    // auto-staged content.
+    let stat_refreshed = if persist_objects {
         let staged: Vec<PathBuf> = pending
             .modified
             .iter()
             .chain(pending.deleted.iter())
             .cloned()
             .collect();
-        crate::command::refresh::refresh_unchanged_tracked(
+        refresh_unchanged_tracked_beneath_filtered_for_commit(
             &mut index,
-            None,
             &staged,
             &workdir,
             file_mode,
             index_file_mtime,
-        )
+        )?
         .index_changed
+    } else {
+        false
     };
     if pending.modified.is_empty() && pending.deleted.is_empty() {
         if stat_refreshed {
@@ -4648,6 +4658,158 @@ fn auto_stage_tracked_changes(
             .map_err(|e| CommitError::IndexSave(format!("failed to save index: {}", e)))?;
     }
     Ok(touched)
+}
+
+fn clone_index_entry_for_commit(
+    existing: &git_internal::internal::index::IndexEntry,
+) -> git_internal::internal::index::IndexEntry {
+    git_internal::internal::index::IndexEntry {
+        ctime: existing.ctime.clone(),
+        mtime: existing.mtime.clone(),
+        dev: existing.dev,
+        ino: existing.ino,
+        mode: existing.mode,
+        uid: existing.uid,
+        gid: existing.gid,
+        size: existing.size,
+        hash: existing.hash,
+        flags: git_internal::internal::index::Flags {
+            assume_valid: existing.flags.assume_valid,
+            extended: existing.flags.extended,
+            stage: existing.flags.stage,
+            name_length: existing.flags.name_length,
+            skip_worktree: existing.flags.skip_worktree,
+            intent_to_add: existing.flags.intent_to_add,
+        },
+        name: existing.name.clone(),
+    }
+}
+
+fn map_commit_refresh_beneath_error(msg: String, candidates: &[String]) -> CommitError {
+    const PREFIXES: &[&str] = &[
+        "failed to stat symlink ",
+        "failed to read symlink ",
+        "failed to stat ",
+        "failed to open ",
+        "failed to read ",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            for name in candidates {
+                if let Some(detail) = rest
+                    .strip_prefix(name.as_str())
+                    .and_then(|tail| tail.strip_prefix(": "))
+                {
+                    return CommitError::RefreshIo {
+                        path: name.clone(),
+                        detail: detail.to_string(),
+                    };
+                }
+            }
+            if let Some((path, detail)) = rest.split_once(": ") {
+                return CommitError::RefreshIo {
+                    path: path.to_string(),
+                    detail: detail.to_string(),
+                };
+            }
+        }
+    }
+    let detail = msg
+        .strip_prefix("failed to open working directory: ")
+        .unwrap_or(&msg)
+        .to_string();
+    CommitError::RefreshIo {
+        path: ".".to_string(),
+        detail,
+    }
+}
+
+/// Single-pass, descriptor-relative unchanged-tracked stat refresh for `commit -a`
+/// (`issues/660` I660-27).
+///
+/// Filters stage-0 candidates (excluding unmerged, intent-to-add, and `exclude`
+/// entries about to be auto-staged) into a staging [`Index`] and delegates to
+/// [`crate::command::refresh::refresh_unchanged_tracked_beneath`] so each file
+/// is opened, stated, and hashed through a single descriptor-relative handle
+/// without a pathname-reopen TOCTOU window. Unexpected I/O errors (or the
+/// `LIBRA_TEST` + `LIBRA_TEST_RESET_FAIL_STAT_REFRESH` fault-injection seam)
+/// abort without mutating `index` and report the repo-relative path with
+/// `"index is not updated"`.
+fn refresh_unchanged_tracked_beneath_filtered_for_commit(
+    index: &mut Index,
+    exclude: &[PathBuf],
+    workdir: &std::path::Path,
+    file_mode: bool,
+    index_file_mtime: Option<std::time::SystemTime>,
+) -> Result<crate::command::refresh::UnchangedRefresh, CommitError> {
+    let exclude_set: std::collections::HashSet<&std::path::Path> =
+        exclude.iter().map(PathBuf::as_path).collect();
+    let mut sub_index = Index::new();
+    let mut candidate_names: Vec<String> = Vec::new();
+    let mut first_non_skip_worktree: Option<String> = None;
+
+    for entry in index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            continue;
+        }
+        if [1u8, 2, 3]
+            .iter()
+            .any(|stage| index.get(&entry.name, *stage).is_some())
+        {
+            continue;
+        }
+        let rel = std::path::Path::new(&entry.name);
+        if exclude_set.contains(rel) {
+            continue;
+        }
+        candidate_names.push(entry.name.clone());
+        sub_index.update(clone_index_entry_for_commit(entry));
+    }
+
+    if candidate_names.is_empty() {
+        return Ok(crate::command::refresh::UnchangedRefresh::default());
+    }
+    candidate_names.sort();
+    for name in &candidate_names {
+        if sub_index
+            .get(name, 0)
+            .is_some_and(|entry| !entry.flags.skip_worktree)
+        {
+            first_non_skip_worktree = Some(name.clone());
+            break;
+        }
+    }
+
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && let Some(mode) = std::env::var_os("LIBRA_TEST_RESET_FAIL_STAT_REFRESH")
+    {
+        let mode = mode.to_string_lossy();
+        if !mode.is_empty()
+            && mode != "0"
+            && let Some(name) = first_non_skip_worktree
+        {
+            return Err(CommitError::RefreshIo {
+                path: name,
+                detail: format!("injected stat refresh failure ({mode})"),
+            });
+        }
+    }
+
+    let outcome = crate::command::refresh::refresh_unchanged_tracked_beneath(
+        &mut sub_index,
+        workdir,
+        file_mode,
+        index_file_mtime,
+    )
+    .map_err(|msg| map_commit_refresh_beneath_error(msg, &candidate_names))?;
+
+    for name in &candidate_names {
+        if let Some(updated) = sub_index.remove(name, 0) {
+            index.update(updated);
+        }
+    }
+
+    Ok(outcome)
 }
 
 fn blob_from_file(

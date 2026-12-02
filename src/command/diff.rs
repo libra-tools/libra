@@ -5344,8 +5344,23 @@ fn truncate_funcname_like_git(line: &str) -> &str {
 /// Append Git's function-context suffix to each hunk header using the shared
 /// `utils::funcname` rule (ADR-LG-08 item 2 / M-GCTX X5).
 fn append_function_context(hunks: String, old_text: &str) -> String {
+    append_function_context_with_regex(hunks, old_text, None, false)
+}
+
+/// Append (or replace when `replace_existing` is true) Git's function-context
+/// suffix on each `@@ ... @@` hunk header using `regex` when configured, or the
+/// default `utils::funcname` rule otherwise (DIFF-11 / #913).
+pub(crate) fn append_function_context_with_regex(
+    hunks: String,
+    old_text: &str,
+    regex: Option<&regex::Regex>,
+    replace_existing: bool,
+) -> String {
+    if !hunks.contains("@@ ") {
+        return hunks;
+    }
     let lines: Vec<&str> = old_text.lines().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(hunks.len() + 64);
     for line in hunks.split_inclusive('\n') {
         let (content, newline) = match line.strip_suffix('\n') {
             Some(content) => (content, "\n"),
@@ -5353,23 +5368,29 @@ fn append_function_context(hunks: String, old_text: &str) -> String {
         };
         if let Some(rest) = content.strip_prefix("@@ ")
             && let Some((spans, suffix)) = rest.split_once(" @@")
-            && suffix.trim().is_empty()
+            && (replace_existing || suffix.trim().is_empty())
             && let Some(old_span) = spans
                 .split_whitespace()
                 .find_map(|span| span.strip_prefix('-'))
             && let Some(old_start) = parse_hunk_range(old_span)
             && let Some(old_count) = parse_hunk_range_count(old_span)
-            && let Some(index) = if old_count == 0 {
+        {
+            let candidate_idx = if old_count == 0 {
                 old_start.checked_sub(1)
             } else {
                 old_start.checked_sub(2)
+            };
+            let found = candidate_idx
+                .and_then(|index| crate::utils::funcname::function_name_with(regex, &lines, index));
+            if let Some(raw_name) = found {
+                let name = truncate_funcname_like_git(&raw_name);
+                if !name.is_empty() {
+                    out.push_str(&format!("@@ {spans} @@ {name}{newline}"));
+                    continue;
+                }
             }
-            && let Some(raw_name) =
-                crate::utils::funcname::function_name_for_path("", &lines, index)
-        {
-            let name = truncate_funcname_like_git(&raw_name);
-            if !name.is_empty() {
-                out.push_str(&format!("@@ {spans} @@ {name}{newline}"));
+            if replace_existing && !suffix.is_empty() {
+                out.push_str(&format!("@@ {spans} @@{newline}"));
                 continue;
             }
         }

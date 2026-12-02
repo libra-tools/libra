@@ -743,6 +743,55 @@ pub(crate) async fn run_diff(
         }
     }
 
+    // DIFF-11 (#913): ensure every text hunk header carries Git's function
+    // context (`@@ ... @@ <func>`), resolving `.gitattributes` `diff=<driver>`
+    // + `diff.<driver>.xfuncname`/`funcname` per file path when configured, and
+    // falling back to the default `utils::funcname` rule.
+    if external_command.is_none() && !args.check {
+        let mut funcname_cache: HashMap<String, Option<regex::Regex>> = HashMap::new();
+        for file in files.iter_mut() {
+            if file.binary.is_some()
+                || textconv_paths.contains(&file.path)
+                || !file.raw_diff.contains("\n@@ ")
+            {
+                continue;
+            }
+            let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
+            let old_key = PathBuf::from(old_path);
+            let old_text = match first_map.get(&old_key) {
+                Some(hash) => {
+                    let bytes = worktree_cache
+                        .borrow()
+                        .get(&(old_key.clone(), *hash))
+                        .cloned()
+                        .or_else(|| repo_cache.borrow().get(hash).cloned());
+                    bytes
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default()
+                }
+                None => String::new(),
+            };
+            if old_text.is_empty() {
+                continue;
+            }
+            let regex = if let Some(cached) = funcname_cache.get(&file.path) {
+                cached.as_ref()
+            } else {
+                let resolved = crate::utils::funcname::configured_funcname_regex(&file.path).await;
+                funcname_cache.insert(file.path.clone(), resolved);
+                funcname_cache.get(&file.path).and_then(Option::as_ref)
+            };
+            let replace_existing = regex.is_some();
+            file.raw_diff = append_function_context_with_regex(
+                std::mem::take(&mut file.raw_diff),
+                &old_text,
+                regex,
+                replace_existing,
+            );
+            file.hunks = parse_diff_hunks(&file.raw_diff);
+        }
+    }
+
     apply_pickaxe(
         &mut files,
         pickaxe,

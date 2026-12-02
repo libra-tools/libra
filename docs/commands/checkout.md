@@ -12,6 +12,7 @@ libra checkout -b <name> [<start-point>]
 libra checkout -B <name> [<start-point>]
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
 libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
 
@@ -68,7 +69,9 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the checkout is still refused. |
 | | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. |
 | | `--overlay` | | Check out paths in overlay mode (the default, matching Git): only create or update paths present in the source; tracked paths absent from the source are left alone. Last-wins toggle with `--no-overlay`. Rejected with `LBR-CLI-002` when combined with `-p`/`--patch` (`options '-p' and '--overlay' cannot be used together`) or when switching branches. |
-| | `--no-overlay` | | Do not check out paths in overlay mode: tracked paths missing from the source are removed from both the working tree and the index. Last-wins toggle with `--overlay`. Rejected with `LBR-CLI-002` when switching branches. |
+| | `--no-overlay` | | Do not check out paths in overlay mode: tracked paths missing from the source are removed from both the working tree and the index. When combined with `--ours`/`--theirs`, removes unmerged working-tree paths that lack the requested conflict stage. Last-wins toggle with `--overlay`. Rejected with `LBR-CLI-002` when switching branches. |
+| `-2` | `--ours` | | Check out stage #2 (ours) from the unmerged index into the working tree for matching paths, leaving the index unmerged. Mutually exclusive with `--theirs`, `<tree-ish>`, `-b`, `-B`, `--orphan`, `--detach`, and `-p`/`--patch` (`LBR-CLI-002`). |
+| `-3` | `--theirs` | | Check out stage #3 (theirs) from the unmerged index into the working tree for matching paths, leaving the index unmerged. Combined with `--no-overlay`, removes working-tree files that have no stage #3 version. Mutually exclusive with `--ours`, `<tree-ish>`, `-b`, `-B`, `--orphan`, `--detach`, and `-p`/`--patch` (`LBR-CLI-002`). |
 | `-p` | `--patch` | | Interactively select hunks to check out (`checkout -p`). Without `<tree-ish>`, restores selected hunks from the index to the worktree only; with `<tree-ish>` (including `HEAD` or another commit), updates both index and worktree. Mutually exclusive with `-b`, `-B`, and `--orphan` (`LBR-CLI-002`). |
 | | `--auto-advance` | | Automatically advance to the next hunk/file after each decision in patch mode (the default). Overrides `--no-auto-advance` (last wins). Accepted without `-p` (Git parity). |
 | | `--no-auto-advance` | | Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<` file navigation. Overrides `--auto-advance` (last wins). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |

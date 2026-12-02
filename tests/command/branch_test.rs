@@ -7601,3 +7601,1458 @@ fn issue_553_if_validation_shared() {
         root,
     );
 }
+
+// ---------------------------------------------------------------------------
+// BR-11 (plan-20261117-branch.md / #690): `branch --copy` copies reflog and
+// all non-encrypted `branch.*` config atomically with rollback on failure
+// ---------------------------------------------------------------------------
+
+fn setup_br11_fixture(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let repo = setup_br09_fixture(env);
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.rebase", "true"], root, env),
+        "config rebase",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.pushRemote", "upstream"],
+            root,
+            env,
+        ),
+        "config pushRemote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.dummy", "Hello"], root, env),
+        "config dummy",
+    );
+    repo
+}
+
+#[test]
+fn copy_preserves_reflog_and_all_config() {
+    let env: &[(&str, &str)] = &[];
+    let repo = setup_br11_fixture(env);
+    let root = repo.path();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before = br09_read_snap(root);
+
+    let pre_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&pre_reflog_json, "pre reflog show topic");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre_reflog_json.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("entries array");
+    assert!(
+        pre_entries.len() >= 3,
+        "precondition: topic reflog must have at least 3 entries, got {}",
+        pre_entries.len()
+    );
+
+    let copy_out = run_libra_command(&["branch", "-c", "topic", "copy"], root);
+    assert_cli_success(&copy_out, "branch -c topic copy");
+
+    // Verify copied reflog & config via CLI (works on both SQLite and Redb).
+    let copy_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/copy"], root);
+    assert_cli_success(&copy_reflog_json, "post reflog show copy");
+    let copy_json: serde_json::Value =
+        serde_json::from_slice(&copy_reflog_json.stdout).expect("parse copy reflog json");
+    let copy_entries = copy_json["data"]["entries"]
+        .as_array()
+        .expect("copy entries array");
+    assert_eq!(copy_entries.len(), pre_entries.len() + 1);
+    assert_eq!(
+        copy_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/topic to refs/heads/copy"),
+        "AC2 newest reflog entry message"
+    );
+
+    // Source reflog remains intact.
+    let topic_reflog_after =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&topic_reflog_after, "post reflog show topic");
+    let topic_json_after: serde_json::Value =
+        serde_json::from_slice(&topic_reflog_after.stdout).expect("parse topic after reflog json");
+    assert_eq!(
+        topic_json_after["data"]["entries"]
+            .as_array()
+            .expect("topic entries after")
+            .len(),
+        pre_entries.len(),
+        "AC3 source topic reflog count unchanged"
+    );
+
+    // All non-encrypted branch.copy.* config keys (including dummy, custom-key, multi).
+    let multi_copy = run_libra_command(&["config", "get", "--all", "branch.copy.multi"], root);
+    assert_cli_success(&multi_copy, "config get --all branch.copy.multi");
+    assert_eq!(
+        String::from_utf8_lossy(&multi_copy.stdout),
+        "a\nb\na\n",
+        "AC4 multi-value order and duplicates preserved"
+    );
+    for (key, expected) in [
+        ("branch.copy.remote", "origin"),
+        ("branch.copy.merge", "refs/heads/topic"),
+        ("branch.copy.description", "keep"),
+        ("branch.copy.rebase", "true"),
+        ("branch.copy.pushRemote", "upstream"),
+        ("branch.copy.dummy", "Hello"),
+        ("branch.copy.custom-key", "x"),
+        ("branch.topic.dummy", "Hello"),
+        ("branch.topic.custom-key", "x"),
+    ] {
+        let out = run_libra_command(&["config", "get", key], root);
+        assert_cli_success(&out, key);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "config {key}"
+        );
+    }
+
+    // Current branch stays `topic`.
+    let current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&current, "branch --show-current");
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "topic");
+
+    // Full SQLite 5-table assertions for AC1–AC6.
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after = br09_read_snap(root);
+
+        let topic_before: Vec<_> = snap_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let topic_after: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let copy_after_all: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/copy")
+            .collect();
+        assert_eq!(copy_after_all.len(), topic_before.len() + 1);
+
+        // AC1: 8-field comparison of all copied rows excluding the appended last row.
+        let copy_prefix: Vec<_> = copy_after_all[..copy_after_all.len() - 1]
+            .iter()
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        assert_eq!(
+            copy_prefix, topic_before,
+            "AC1 copied reflog entries must match pre-copy 8 fields"
+        );
+
+        // AC2: last reflog row message.
+        let last_row = copy_after_all.last().expect("last reflog row");
+        assert_eq!(
+            last_row.7, "Branch: copied refs/heads/topic to refs/heads/copy",
+            "AC2 final reflog message"
+        );
+
+        // AC3: source reflog rows field-for-field unchanged.
+        assert_eq!(
+            topic_after, topic_before,
+            "AC3 source topic reflog rows must be unchanged"
+        );
+
+        // AC4: exact id-ordered non-encrypted branch.copy.* config_kv sequence.
+        let expected_copy_cfg: Vec<(String, String, i64)> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.topic."))
+            .map(|(k, v, enc)| {
+                let suffix = k.strip_prefix("branch.topic.").unwrap();
+                (format!("branch.copy.{suffix}"), v.clone(), *enc)
+            })
+            .collect();
+        let actual_copy_cfg: Vec<(String, String, i64)> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.copy."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_copy_cfg, expected_copy_cfg,
+            "AC4 id-ordered non-encrypted branch.copy.* config_kv sequence"
+        );
+
+        // AC5: branch.topic.* rows field-for-field unchanged.
+        let topic_cfg_before: Vec<_> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, _)| k.starts_with("branch.topic."))
+            .cloned()
+            .collect();
+        let topic_cfg_after: Vec<_> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, _)| k.starts_with("branch.topic."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            topic_cfg_after, topic_cfg_before,
+            "AC5 branch.topic.* rows must be unchanged"
+        );
+
+        // AC6: reference table equality (all rows including HEAD + new `copy` branch).
+        let topic_commit = snap_before
+            .reference
+            .iter()
+            .find(|(name, kind, _, remote)| {
+                name.as_deref() == Some("topic") && kind == "Branch" && remote.is_none()
+            })
+            .expect("topic branch row")
+            .2
+            .clone();
+        let mut expected_refs: Vec<_> = snap_before.reference.clone();
+        expected_refs.push((
+            Some("copy".to_string()),
+            "Branch".to_string(),
+            topic_commit,
+            None,
+        ));
+        expected_refs.sort();
+        let mut actual_refs: Vec<_> = snap_after.reference.clone();
+        actual_refs.sort();
+        assert_eq!(
+            actual_refs, expected_refs,
+            "AC6 reference table must equal pre-copy rows plus copy branch"
+        );
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn copy_partial_failure_rollback() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let repo = setup_br11_fixture(&env);
+    let root = repo.path();
+
+    // Install SQLite trigger FI on `BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/copy'`.
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE TRIGGER br_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/copy' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;".to_string(),
+        ))
+        .await
+        .expect("install br_fi trigger");
+        db.close().await.ok();
+    });
+
+    let snap_before = br09_read_snap(root);
+    let out = run_libra_command_with_env(&["branch", "-c", "topic", "copy"], root, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "AC7 copy must fail when reflog insert fails"
+    );
+    assert!(
+        stderr.contains("br-fi"),
+        "AC7 stderr must contain injected failure marker 'br-fi': {stderr}"
+    );
+    let snap_after = br09_read_snap(root);
+    assert_eq!(
+        snap_after, snap_before,
+        "AC7 SNAP before and after failed copy must be identical"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-12 (plan-20261117-branch.md / #691): `branch -c` same-name branch copy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn copy_same_name_succeeds() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m2"], root),
+        "branch --create-reflog m2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.m2.dummy", "Hello"], root),
+        "config branch.m2.dummy Hello",
+    );
+
+    // AC1 / AC3 / AC5: explicit `libra branch -c m2 m2` while on `main`.
+    let pre1_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&pre1_reflog, "pre1 reflog show m2");
+    let pre1_json: serde_json::Value =
+        serde_json::from_slice(&pre1_reflog.stdout).expect("parse pre1 reflog json");
+    let pre1_entries = pre1_json["data"]["entries"]
+        .as_array()
+        .expect("pre1 entries")
+        .clone();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap1_before = br09_read_snap(root);
+
+    let out1 = run_libra_command(&["branch", "-c", "m2", "m2"], root);
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "AC1 `branch -c m2 m2` must exit 0, stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let post1_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&post1_reflog, "post1 reflog show m2");
+    let post1_json: serde_json::Value =
+        serde_json::from_slice(&post1_reflog.stdout).expect("parse post1 reflog json");
+    let post1_entries = post1_json["data"]["entries"]
+        .as_array()
+        .expect("post1 entries");
+    assert_eq!(post1_entries.len(), pre1_entries.len() + 1);
+    assert_eq!(
+        post1_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/m2 to refs/heads/m2"),
+        "AC5 newest entry message"
+    );
+    let dummy1 = run_libra_command(&["config", "get", "branch.m2.dummy"], root);
+    assert_cli_success(&dummy1, "config get branch.m2.dummy after AC1");
+    assert_eq!(String::from_utf8_lossy(&dummy1.stdout).trim(), "Hello");
+
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap1_after = br09_read_snap(root);
+        assert_eq!(
+            snap1_after.reference, snap1_before.reference,
+            "AC3 reference"
+        );
+        assert_eq!(
+            snap1_after.config_kv, snap1_before.config_kv,
+            "AC3 config_kv"
+        );
+        assert_eq!(snap1_after.config, snap1_before.config, "AC3 config");
+        assert_eq!(
+            snap1_after.metadata_kv, snap1_before.metadata_kv,
+            "AC3 metadata_kv"
+        );
+        let before_rows: Vec<_> = snap1_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        let after_rows: Vec<_> = snap1_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        assert_eq!(after_rows.len(), before_rows.len() + 1, "AC5 reflog len");
+        assert_eq!(
+            &after_rows[..before_rows.len()],
+            before_rows.as_slice(),
+            "AC5 existing reflog rows unchanged"
+        );
+        assert_eq!(
+            after_rows.last().expect("last row").7,
+            "Branch: copied refs/heads/m2 to refs/heads/m2",
+            "AC5 appended reflog message"
+        );
+    }
+
+    // AC2 / AC4 / AC6: implicit `libra branch -c m2` while on `m2`.
+    assert_cli_success(&run_libra_command(&["switch", "m2"], root), "switch m2");
+
+    let pre2_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&pre2_reflog, "pre2 reflog show m2");
+    let pre2_json: serde_json::Value =
+        serde_json::from_slice(&pre2_reflog.stdout).expect("parse pre2 reflog json");
+    let pre2_entries = pre2_json["data"]["entries"]
+        .as_array()
+        .expect("pre2 entries")
+        .clone();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap2_before = br09_read_snap(root);
+
+    let out2 = run_libra_command(&["branch", "-c", "m2"], root);
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "AC2 `branch -c m2` on m2 must exit 0, stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let post2_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&post2_reflog, "post2 reflog show m2");
+    let post2_json: serde_json::Value =
+        serde_json::from_slice(&post2_reflog.stdout).expect("parse post2 reflog json");
+    let post2_entries = post2_json["data"]["entries"]
+        .as_array()
+        .expect("post2 entries");
+    assert_eq!(post2_entries.len(), pre2_entries.len() + 1);
+    assert_eq!(
+        post2_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/m2 to refs/heads/m2"),
+        "AC6 newest entry message"
+    );
+    let dummy2 = run_libra_command(&["config", "get", "branch.m2.dummy"], root);
+    assert_cli_success(&dummy2, "config get branch.m2.dummy after AC2");
+    assert_eq!(String::from_utf8_lossy(&dummy2.stdout).trim(), "Hello");
+
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap2_after = br09_read_snap(root);
+        assert_eq!(
+            snap2_after.reference, snap2_before.reference,
+            "AC4 reference"
+        );
+        assert_eq!(
+            snap2_after.config_kv, snap2_before.config_kv,
+            "AC4 config_kv"
+        );
+        assert_eq!(snap2_after.config, snap2_before.config, "AC4 config");
+        assert_eq!(
+            snap2_after.metadata_kv, snap2_before.metadata_kv,
+            "AC4 metadata_kv"
+        );
+        let before_rows: Vec<_> = snap2_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        let after_rows: Vec<_> = snap2_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        assert_eq!(after_rows.len(), before_rows.len() + 1, "AC6 reflog len");
+        assert_eq!(
+            &after_rows[..before_rows.len()],
+            before_rows.as_slice(),
+            "AC6 existing reflog rows unchanged"
+        );
+        assert_eq!(
+            after_rows.last().expect("last row").7,
+            "Branch: copied refs/heads/m2 to refs/heads/m2",
+            "AC6 appended reflog message"
+        );
+    }
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_preserves_destination_reflog_config_and_metadata() {
+    let repo = tempdir().expect("create redb copy rollback repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    // Create source branch `topic` with its own commit, reflog, config, and metadata.
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+    assert_ne!(c1, c2);
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.remote", "origin"],
+            root,
+            &redb_env,
+        ),
+        "config topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "config topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+
+    // Return to main and create destination branches `dst` and `dst2` at `c1`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+    for dst_name in ["dst", "dst2"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.remote"), "upstream"],
+                root,
+                &redb_env,
+            ),
+            "config dst.remote",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.keep"), "dst-only"],
+                root,
+                &redb_env,
+            ),
+            "config dst.keep",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    let read_reflog = |branch: &str| -> Vec<serde_json::Value> {
+        let out = run_libra_command_with_env(
+            &["--json", "reflog", "show", &format!("refs/heads/{branch}")],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("reflog show {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse reflog json");
+        parsed["data"]["entries"]
+            .as_array()
+            .expect("entries array")
+            .clone()
+    };
+
+    let read_metadata = |branch: &str| -> serde_json::Value {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"].clone()
+    };
+
+    // Case 1: `-c` CAS conflict must roll back copied config and metadata cleanly.
+    let race_c_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c1.as_str()),
+    ];
+    let out_c =
+        run_libra_command_with_env(&["branch", "-c", "topic", "raced-dst"], root, &race_c_env);
+    assert!(!out_c.status.success(), "Redb -c must fail on CAS conflict");
+    assert!(
+        !run_libra_command_with_env(
+            &["config", "get", "branch.raced-dst.remote"],
+            root,
+            &redb_env
+        )
+        .status
+        .success(),
+        "Redb -c rollback must remove branch.raced-dst.remote"
+    );
+    assert!(
+        !run_libra_command_with_env(
+            &["config", "get", "branch.raced-dst.custom"],
+            root,
+            &redb_env
+        )
+        .status
+        .success(),
+        "Redb -c rollback must remove branch.raced-dst.custom"
+    );
+    assert_eq!(
+        read_metadata("raced-dst")["entries"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "Redb -c rollback must clear copied metadata on raced-dst"
+    );
+
+    // Case 2: `-C` CAS conflict must preserve prior destination reflog, config, and metadata.
+    let dst_reflog_before = read_reflog("dst");
+    assert!(
+        !dst_reflog_before.is_empty(),
+        "dst must have pre-existing reflog entries"
+    );
+    let dst_meta_before = read_metadata("dst");
+
+    let race_force_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c2.as_str()),
+    ];
+    let out_cf =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst"], root, &race_force_env);
+    assert!(
+        !out_cf.status.success(),
+        "Redb -C must fail on CAS conflict"
+    );
+    assert_eq!(
+        read_reflog("dst"),
+        dst_reflog_before,
+        "Redb -C CAS conflict must preserve destination reflog history"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "upstream",
+        "Redb -C CAS conflict must restore branch.dst.remote"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst.keep"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "dst-only",
+        "Redb -C CAS conflict must restore branch.dst.keep"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst.custom"], root, &redb_env)
+            .status
+            .success(),
+        "Redb -C CAS conflict must remove copied branch.dst.custom"
+    );
+    assert_eq!(
+        read_metadata("dst"),
+        dst_meta_before,
+        "Redb -C CAS conflict must restore destination metadata"
+    );
+
+    // Case 3: `-C` post-CAS stale reflog cleanup failure must roll back ref,
+    // remove newly appended reflog rows, and preserve original destination
+    // reflog, config, and metadata.
+    let dst2_reflog_before = read_reflog("dst2");
+    assert!(
+        !dst2_reflog_before.is_empty(),
+        "dst2 must have pre-existing reflog entries"
+    );
+    let dst2_meta_before = read_metadata("dst2");
+    let fail_cleanup_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_cleanup_fail =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst2"], root, &fail_cleanup_env);
+    assert!(
+        !out_cleanup_fail.status.success(),
+        "Redb -C must fail when stale reflog cleanup fails"
+    );
+    let dst2_oid_after_fail = run_libra_command_with_env(&["rev-parse", "dst2"], root, &redb_env);
+    assert_cli_success(&dst2_oid_after_fail, "rev-parse dst2 after cleanup failure");
+    assert_eq!(
+        String::from_utf8_lossy(&dst2_oid_after_fail.stdout).trim(),
+        c1,
+        "Redb -C cleanup failure must revert dst2 ref to original commit"
+    );
+    assert_eq!(
+        read_reflog("dst2"),
+        dst2_reflog_before,
+        "Redb -C cleanup failure must preserve original dst2 reflog and drop appended rows"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "upstream"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.keep"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "dst-only"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst2.custom"], root, &redb_env)
+            .status
+            .success()
+    );
+    assert_eq!(read_metadata("dst2"), dst2_meta_before);
+
+    // Case 4: `-C` happy path on Redb replaces destination reflog/config/metadata cleanly.
+    let topic_reflog = read_reflog("topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "-C", "topic", "dst2"], root, &redb_env),
+        "Redb branch -C topic dst2 happy path",
+    );
+    let dst2_oid_after_ok = run_libra_command_with_env(&["rev-parse", "dst2"], root, &redb_env);
+    assert_cli_success(&dst2_oid_after_ok, "rev-parse dst2 after ok");
+    assert_eq!(
+        String::from_utf8_lossy(&dst2_oid_after_ok.stdout).trim(),
+        c2
+    );
+    let dst2_reflog_after_ok = read_reflog("dst2");
+    assert_eq!(
+        dst2_reflog_after_ok.len(),
+        topic_reflog.len() + 1,
+        "Redb -C happy path must prune stale dst2 reflogs and retain topic reflog + copy entry"
+    );
+    assert_eq!(
+        dst2_reflog_after_ok[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/topic to refs/heads/dst2")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.custom"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "src-val"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst2.keep"], root, &redb_env)
+            .status
+            .success()
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_preserves_concurrent_edits_and_reflog_history() {
+    let repo = tempdir().expect("create redb copy concurrency repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+
+    fs::write(root.join("extra.txt"), "extra\n").expect("write extra");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "extra.txt"], root, &redb_env),
+        "add extra",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c3", "--no-verify"], root, &redb_env),
+        "commit c3",
+    );
+    let c3_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c3_out, "rev-parse c3");
+    let c3 = String::from_utf8_lossy(&c3_out.stdout).trim().to_string();
+
+    // Reset `topic` back to `c2` while keeping `c3` as a valid commit OID.
+    assert_cli_success(
+        &run_libra_command_with_env(&["reset", "--hard", &c2], root, &redb_env),
+        "reset topic to c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+
+    let cfg_get = |key: &str| -> Option<String> {
+        let out = run_libra_command_with_env(&["config", "get", key], root, &redb_env);
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            None
+        }
+    };
+
+    let meta_get = |branch: &str, key: &str| -> Option<String> {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"]["entries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|e| e["key"].as_str() == Some(key))
+                .and_then(|e| e["value"].as_str())
+                .map(str::to_string)
+        })
+    };
+
+    let read_reflog = |branch: &str| -> Vec<serde_json::Value> {
+        let out = run_libra_command_with_env(
+            &["--json", "reflog", "show", &format!("refs/heads/{branch}")],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("reflog show {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse reflog json");
+        parsed["data"]["entries"]
+            .as_array()
+            .expect("entries array")
+            .clone()
+    };
+
+    // Seed source `topic` and destination branches `dst_cas`, `dst_post`, `dst_same_oid`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.remote", "origin"],
+            root,
+            &redb_env,
+        ),
+        "config topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "config topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+    for dst_name in ["dst_cas", "dst_post", "dst_same_oid"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.remote"), "upstream"],
+                root,
+                &redb_env,
+            ),
+            "config dst.remote",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.keep"), "dst-only"],
+                root,
+                &redb_env,
+            ),
+            "config dst.keep",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    // 1) Pre-CAS conflict with concurrent source + destination config & metadata edits:
+    // Ref CAS runs BEFORE config/metadata mutation, so neither source nor destination
+    // concurrent edits are ever overwritten.
+    let pre_cas_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_EDITS", "1"),
+    ];
+    let out_pre =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst_cas"], root, &pre_cas_env);
+    assert!(!out_pre.status.success(), "pre-CAS race must fail");
+    assert_eq!(
+        cfg_get("branch.topic.custom").as_deref(),
+        Some("src-concurrent")
+    );
+    assert_eq!(
+        cfg_get("branch.dst_cas.remote").as_deref(),
+        Some("dst-concurrent")
+    );
+    assert_eq!(
+        meta_get("topic", "owner").as_deref(),
+        Some("src-concurrent")
+    );
+    assert_eq!(
+        meta_get("dst_cas", "owner").as_deref(),
+        Some("dst-concurrent")
+    );
+
+    // Restore `topic` config/metadata for the next subcases.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "restore topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "restore topic.owner",
+    );
+
+    // 2) Post-CAS stale-reflog cleanup failure with concurrent source edits,
+    // concurrent destination edits, AND a concurrent destination ref+reflog update:
+    // - Concurrent source config/metadata edits are untouched (copy rollback never touches source).
+    // - Concurrent destination config/metadata edits + newly added keys are preserved via CAS.
+    // - Unedited destination keys written by the failed copy ARE reverted.
+    // - Concurrent destination ref (`c3`) and its reflog entry are preserved (atomic ref+reflog CAS).
+    let post_cas_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "ref-and-edits"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_post =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst_post"], root, &post_cas_env);
+    assert!(
+        !out_post.status.success(),
+        "post-CAS cleanup failure must fail"
+    );
+
+    // Source concurrent edits preserved:
+    assert_eq!(
+        cfg_get("branch.topic.custom").as_deref(),
+        Some("src-post-cas")
+    );
+    assert_eq!(meta_get("topic", "owner").as_deref(), Some("src-post-cas"));
+
+    // Destination concurrent edits + newly added keys preserved:
+    assert_eq!(
+        cfg_get("branch.dst_post.remote").as_deref(),
+        Some("dst-post-cas")
+    );
+    assert_eq!(
+        cfg_get("branch.dst_post.extra").as_deref(),
+        Some("dst-extra-live")
+    );
+    assert_eq!(
+        meta_get("dst_post", "owner").as_deref(),
+        Some("dst-post-cas")
+    );
+    assert_eq!(
+        meta_get("dst_post", "extra").as_deref(),
+        Some("dst-extra-live")
+    );
+
+    // Unedited destination keys written/cleared by the failed copy were reverted:
+    assert_eq!(cfg_get("branch.dst_post.keep").as_deref(), Some("dst-only"));
+    assert_eq!(cfg_get("branch.dst_post.custom"), None);
+    assert_eq!(meta_get("dst_post", "tier").as_deref(), Some("prod"));
+
+    // Concurrent destination ref update and reflog row were preserved:
+    let dst_post_oid = run_libra_command_with_env(&["rev-parse", "dst_post"], root, &redb_env);
+    assert_cli_success(&dst_post_oid, "rev-parse dst_post");
+    assert_eq!(String::from_utf8_lossy(&dst_post_oid.stdout).trim(), c3);
+    let dst_post_reflog = read_reflog("dst_post");
+    assert!(
+        dst_post_reflog
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent post-cas branch update")),
+        "concurrent post-CAS reflog entry must never be deleted on rollback: {dst_post_reflog:?}"
+    );
+
+    // 3) Post-CAS stale-reflog cleanup failure with a concurrent SAME-OID reflog
+    // append: compensating ref CAS SUCCEEDS (reverts ref to `c1`), deletes ONLY
+    // the exact reflog IDs written by THIS copy, and preserves BOTH the original
+    // pre-copy reflog AND the concurrent same-OID reflog row!
+    let same_oid_before = read_reflog("dst_same_oid");
+    let same_oid_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "same-oid-reflog"),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_same_oid = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_same_oid"],
+        root,
+        &same_oid_env,
+    );
+    assert!(
+        !out_same_oid.status.success(),
+        "same-oid cleanup failure must fail"
+    );
+    let dst_same_oid = run_libra_command_with_env(&["rev-parse", "dst_same_oid"], root, &redb_env);
+    assert_cli_success(&dst_same_oid, "rev-parse dst_same_oid");
+    assert_eq!(
+        String::from_utf8_lossy(&dst_same_oid.stdout).trim(),
+        c1,
+        "compensating ref CAS must revert dst_same_oid to original commit c1"
+    );
+    let same_oid_after = read_reflog("dst_same_oid");
+    assert_eq!(
+        same_oid_after.len(),
+        same_oid_before.len() + 1,
+        "rollback must delete ONLY exact copy reflog IDs, preserving original + concurrent rows: {same_oid_after:?}"
+    );
+    assert_eq!(
+        same_oid_after[0]["message"].as_str(),
+        Some("concurrent same-oid reflog entry"),
+        "concurrent same-oid reflog row must be preserved"
+    );
+    assert!(
+        !same_oid_after.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Branch: copied "))
+        }),
+        "failed copy's own reflog row must be removed"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_detects_aba_ref_update_and_preserves_reflog() {
+    let repo = tempdir().expect("create redb copy ABA repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+
+    fs::write(root.join("extra.txt"), "extra\n").expect("write extra");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "extra.txt"], root, &redb_env),
+        "add extra",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c3", "--no-verify"], root, &redb_env),
+        "commit c3",
+    );
+    let c3_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c3_out, "rev-parse c3");
+    let c3 = String::from_utf8_lossy(&c3_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["reset", "--hard", &c2], root, &redb_env),
+        "reset topic to c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "dst_aba"], root, &redb_env),
+        "create dst_aba at c1",
+    );
+
+    // Concurrent ABA race: after Step 1 moves `dst_aba` from `c1` -> `c2`,
+    // a concurrent writer moves `dst_aba` `c2` -> `c3` and back `c3` -> `c2`
+    // before Step 4 fails. Compensation must detect the per-ref generation
+    // mismatch (ABA) and leave BOTH the ref (`c2`) AND its reflog rows intact.
+    let aba_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "ref-aba"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out = run_libra_command_with_env(&["branch", "-C", "topic", "dst_aba"], root, &aba_env);
+    assert!(!out.status.success(), "post-CAS cleanup failure must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("concurrent modification"),
+        "expected ABA rollback conflict to be surfaced in stderr, got: {stderr}"
+    );
+
+    let dst_oid_out = run_libra_command_with_env(&["rev-parse", "dst_aba"], root, &redb_env);
+    assert_cli_success(&dst_oid_out, "rev-parse dst_aba");
+    let dst_oid = String::from_utf8_lossy(&dst_oid_out.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        dst_oid, c1,
+        "ABA rollback must NOT clobber dst_aba back to c1"
+    );
+    assert_eq!(
+        dst_oid, c2,
+        "dst_aba must remain at the concurrent ABA target c2"
+    );
+
+    let reflog_out = run_libra_command_with_env(
+        &["--json", "reflog", "show", "refs/heads/dst_aba"],
+        root,
+        &redb_env,
+    );
+    assert_cli_success(&reflog_out, "reflog show dst_aba");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&reflog_out.stdout).expect("parse reflog json");
+    let entries = parsed["data"]["entries"].as_array().expect("entries array");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent aba move away")),
+        "concurrent ABA move-away reflog entry must be preserved: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent aba move back")),
+        "concurrent ABA move-back reflog entry must be preserved: {entries:?}"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_and_rollback_preserve_concurrent_type_only_metadata_edits() {
+    let repo = tempdir().expect("create redb metadata type-only concurrency repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+
+    for dst_name in ["dst_copy_type", "dst_rb_type"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    let meta_get_typed = |branch: &str, key: &str| -> Option<(String, String)> {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"]["entries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|e| e["key"].as_str() == Some(key))
+                .and_then(|e| {
+                    Some((
+                        e["value"].as_str()?.to_string(),
+                        e["value_type"].as_str()?.to_string(),
+                    ))
+                })
+        })
+    };
+
+    // 1) Concurrent type-only edits BEFORE Step 2 metadata CAS:
+    // `tier` changes ("prod", "text") -> ("prod", "json") (copy wants to delete it),
+    // `owner` changes ("bob", "text") -> ("bob", "json") (copy wants to overwrite it).
+    // Full `(value, value_type)` CAS must detect both type-only changes and leave
+    // BOTH keys untouched!
+    let pre_meta_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_PRE_META_RACE", "type-only-edit"),
+    ];
+    let copy_out = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_copy_type"],
+        root,
+        &pre_meta_env,
+    );
+    assert_cli_success(&copy_out, "branch -C topic dst_copy_type");
+    assert_eq!(
+        meta_get_typed("dst_copy_type", "tier"),
+        Some(("prod".to_string(), "json".to_string())),
+        "copy Step 2 deletion CAS must NOT delete a key whose value_type changed concurrently"
+    );
+    assert_eq!(
+        meta_get_typed("dst_copy_type", "owner"),
+        Some(("bob".to_string(), "json".to_string())),
+        "copy Step 2 upsert CAS must NOT overwrite a key whose value_type changed concurrently"
+    );
+
+    // 2) Concurrent type-only edit AFTER Step 2 writes `owner = ("alice", "text")`
+    // and BEFORE Step 4 fails and triggers rollback:
+    // `owner` changes ("alice", "text") -> ("alice", "json").
+    // Rollback's full `(value, value_type)` CAS must detect the conflict and
+    // preserve `("alice", "json")`, while reverting untouched `tier` back to
+    // `("prod", "text")`.
+    let post_meta_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        (
+            "LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE",
+            "meta-type-only-edit",
+        ),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let rb_out = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_rb_type"],
+        root,
+        &post_meta_env,
+    );
+    assert!(
+        !rb_out.status.success(),
+        "post-CAS cleanup failure must fail"
+    );
+    assert_eq!(
+        meta_get_typed("dst_rb_type", "owner"),
+        Some(("alice".to_string(), "json".to_string())),
+        "rollback CAS must NOT overwrite a key whose value_type changed concurrently"
+    );
+    assert_eq!(
+        meta_get_typed("dst_rb_type", "tier"),
+        Some(("prod".to_string(), "text".to_string())),
+        "rollback CAS must still restore untouched destination metadata keys"
+    );
+}

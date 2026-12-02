@@ -2266,29 +2266,191 @@ async fn restore_conflict_stage(
 /// `restore --merge` / `--conflict=<style>`: for each matched unmerged path,
 /// rebuild the conflict markers from the index stages (ours = stage 2, theirs =
 /// stage 3, base = stage 1) and write them to the working tree, leaving the index
-/// unmerged. `diff3` additionally emits the base block. Restore rebuilds the
-/// markers independently from the index stages as a single whole-file `ours`
-/// block / `theirs` block, with generic `ours`/`theirs` labels (the index stages
-/// carry
-/// no commit names) — not Git's line-level 3-way merge.
+/// unmerged. When a matched path is not currently unmerged in the index, if the
+/// per-index resolve-undo journal's epoch, `(len, mtime)`, `HEAD`, and stage 0
+/// entry still match (ADR-I1041-04 / I1041-05 / I1041-10), drop stage 0, restore
+/// the saved conflict stages into the index via `index_tx`, remove the consumed
+/// path from the journal, and materialize the conflict markers. `diff3`
+/// additionally emits the base block. Restore rebuilds the markers independently
+/// from the index stages as a single whole-file `ours` block / `theirs` block,
+/// with generic `ours`/`theirs` labels (the index stages carry no commit names)
+/// — not Git's line-level 3-way merge.
 async fn restore_conflict_merge(
     pathspecs: &PathspecSet,
     diff3: bool,
 ) -> Result<Vec<String>, RestoreError> {
-    let index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
+    let index_path = path::index();
+    let lock =
+        crate::utils::index_tx::acquire_lock(&index_path).map_err(|_| RestoreError::ReadIndex)?;
+    let mut index = Index::load(&index_path).map_err(|_| RestoreError::ReadIndex)?;
     let unmerged = collect_unmerged_paths(&index);
-    let matched = filter_paths(&unmerged, pathspecs);
-    if matched.is_empty() {
-        if let Some(unmatched) = pathspecs.unmatched_positive(&unmerged) {
-            return Err(RestoreError::PathspecNotMatched(unmatched.to_string()));
+    let matched_unmerged = filter_paths(&unmerged, pathspecs);
+    let unmerged_set: HashSet<PathBuf> = unmerged.iter().cloned().collect();
+
+    let valid_journal = crate::utils::index_tx::load_valid_journal_locked(&lock, &index_path);
+    let mut eligible_undo_paths = Vec::new();
+    if let Some(journal) = valid_journal.as_ref()
+        && !journal.records.is_empty()
+    {
+        let current_head = Head::current_commit()
+            .await
+            .unwrap_or_else(|| ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind()))
+            .to_string();
+        for (path_str, record) in &journal.records {
+            let pb = PathBuf::from(path_str);
+            if unmerged_set.contains(&pb) {
+                continue;
+            }
+            if record.head != current_head {
+                continue;
+            }
+            let Some(stage0) = index.get(path_str, 0) else {
+                continue;
+            };
+            if stage0.mode != record.stage0_mode || stage0.hash.to_string() != record.stage0_hash {
+                continue;
+            }
+            if record.stage1.is_none() && record.stage2.is_none() && record.stage3.is_none() {
+                continue;
+            }
+            eligible_undo_paths.push(pb);
         }
-        return Err(RestoreError::PathspecNotMatched(String::new()));
     }
-    preflight_conflict_merge_worktree(&matched)?;
+    let matched_undo = filter_paths(&eligible_undo_paths, pathspecs);
+
+    if matched_unmerged.is_empty() && matched_undo.is_empty() {
+        drop(lock);
+        // No active conflict stages and no valid resolve-undo record matched:
+        // fall back to restoring matched stage-0 tracked files from the index
+        // without touching the index or reviving any conflict stages (I1041-10).
+        let stage0_blobs: Vec<(PathBuf, RestoreTarget)> = index
+            .tracked_entries(0)
+            .into_iter()
+            .map(|entry| {
+                (
+                    PathBuf::from(&entry.name),
+                    RestoreTarget::new(entry.hash, index_mode_to_tree_item_mode(entry.mode)),
+                )
+            })
+            .collect();
+        let stage0_paths: Vec<PathBuf> = stage0_blobs.iter().map(|(p, _)| p.clone()).collect();
+        let matched_stage0 = filter_paths(&stage0_paths, pathspecs);
+        if matched_stage0.is_empty() {
+            if let Some(unmatched) = pathspecs.unmatched_positive(&stage0_paths) {
+                return Err(RestoreError::PathspecNotMatched(unmatched.to_string()));
+            }
+            return Err(RestoreError::PathspecNotMatched(String::new()));
+        }
+        let (restored, _, _) =
+            restore_worktree_tracked(pathspecs, &stage0_blobs, false, &[], None).await?;
+        return Ok(restored);
+    }
+
+    let mut all_matched = matched_unmerged;
+    let mut consumed_undo_keys: HashSet<String> = HashSet::new();
+    for path in &matched_undo {
+        let path_str = path_to_utf8_typed(path)?;
+        consumed_undo_keys.insert(path_str.to_string());
+        all_matched.push(path.clone());
+    }
+
+    let workdir = util::working_dir();
+    let workdir_root =
+        crate::utils::beneath::open_root(&workdir).map_err(|_| RestoreError::ReadWorktree)?;
+
+    // Preflight worktree targets before any index or worktree mutation.
+    preflight_conflict_merge_worktree(&workdir_root, &all_matched)?;
+
+    if !consumed_undo_keys.is_empty() {
+        let Some(journal) = valid_journal.as_ref() else {
+            return Err(RestoreError::ReadIndex);
+        };
+        // Validate every matched resolve-undo record (no gitlinks, valid OIDs,
+        // loadable stage blobs) before writing either the index or worktree.
+        struct ParsedResolveUndo {
+            path: String,
+            stages: Vec<(u8, u32, ObjectHash)>,
+        }
+        let mut parsed_stages: Vec<ParsedResolveUndo> = Vec::with_capacity(matched_undo.len());
+        for path in &matched_undo {
+            let path_str = path_to_utf8_typed(path)?;
+            let Some(record) = journal.records.get(path_str) else {
+                return Err(RestoreError::ReadIndex);
+            };
+            let mut stages = Vec::new();
+            for (stage_num, maybe_stage) in [
+                (1u8, &record.stage1),
+                (2u8, &record.stage2),
+                (3u8, &record.stage3),
+            ] {
+                if let Some(stage_rec) = maybe_stage {
+                    if stage_rec.mode == 0o160000 {
+                        return Err(RestoreError::InvalidPathspec(format!(
+                            "cannot rebuild conflict markers for gitlink '{path_str}'"
+                        )));
+                    }
+                    let oid = crate::internal::object_format::parse_repo_oid(&stage_rec.hash)
+                        .map_err(|_| RestoreError::ReadIndex)?;
+                    if stage_num == 2 || stage_num == 3 || (diff3 && stage_num == 1) {
+                        let _ = load_object::<Blob>(&oid).map_err(|_| RestoreError::ReadObject)?;
+                    }
+                    stages.push((stage_num, stage_rec.mode, oid));
+                }
+            }
+            parsed_stages.push(ParsedResolveUndo {
+                path: path_str.to_string(),
+                stages,
+            });
+        }
+
+        // Apply index stage restoration in memory: drop stage 0 and re-insert
+        // the saved conflict stages (1..=3).
+        for ParsedResolveUndo {
+            path: path_str,
+            stages,
+        } in parsed_stages
+        {
+            index.remove(&path_str, 0);
+            for (stage_num, mode, oid) in stages {
+                let mut entry = IndexEntry::new_from_blob(path_str.clone(), oid, 0);
+                entry.mode = mode;
+                entry.flags.stage = stage_num;
+                index.add(entry);
+            }
+        }
+
+        // Preserve any remaining unconsumed resolve-undo records for other
+        // paths while removing the consumed paths from the journal.
+        let remaining_undo: Vec<crate::utils::index_tx::PendingResolveUndo> = journal
+            .records
+            .iter()
+            .filter(|(path_str, _)| !consumed_undo_keys.contains(*path_str))
+            .map(
+                |(path_str, rec)| crate::utils::index_tx::PendingResolveUndo {
+                    path: path_str.clone(),
+                    head: rec.head.clone(),
+                    stage0_mode: rec.stage0_mode,
+                    stage0_hash: rec.stage0_hash.clone(),
+                    stage1: rec.stage1.clone(),
+                    stage2: rec.stage2.clone(),
+                    stage3: rec.stage3.clone(),
+                },
+            )
+            .collect();
+
+        crate::utils::index_tx::publish_with_resolve_undo_locked(
+            &lock,
+            &index,
+            &index_path,
+            &remaining_undo,
+        )
+        .map_err(|_| RestoreError::WriteWorktree)?;
+    }
+    drop(lock);
 
     let eol = if cfg!(windows) { "\r\n" } else { "\n" };
     let mut restored = Vec::new();
-    for path in &matched {
+    for path in &all_matched {
         let path_str = path_to_utf8_typed(path)?;
         let ours = stage_payload(&index, path_str, 2)?;
         let theirs = stage_payload(&index, path_str, 3)?;
@@ -2299,41 +2461,274 @@ async fn restore_conflict_merge(
         };
         let content =
             build_conflict_markers(ours.as_deref(), theirs.as_deref(), base.as_deref(), eol);
-        let path_abs = util::workdir_to_absolute(path);
-        if let Some(parent) = path_abs.parent() {
-            fs::create_dir_all(parent).map_err(|_| RestoreError::WriteWorktree)?;
-        }
-        remove_existing_empty_directory(&path_abs)?;
         let executable = conflict_payload_is_executable(&index, path_str);
-        write_worktree_blob(&path_abs, content.as_bytes(), executable)
-            .map_err(|_| RestoreError::WriteWorktree)?;
+        write_worktree_blob_beneath(
+            &workdir,
+            &workdir_root,
+            path,
+            content.as_bytes(),
+            executable,
+        )?;
         restored.push(path.display().to_string());
     }
     Ok(restored)
 }
 
-fn preflight_conflict_merge_worktree(paths: &[PathBuf]) -> Result<(), RestoreError> {
+fn parse_worktree_rel_components(
+    path: &Path,
+) -> Result<(Vec<std::ffi::OsString>, std::ffi::OsString), RestoreError> {
+    use std::path::Component;
+
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => components.push(part.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RestoreError::WriteWorktree);
+            }
+        }
+    }
+    if components.is_empty()
+        || components[0]
+            .to_string_lossy()
+            .eq_ignore_ascii_case(util::ROOT_DIR)
+    {
+        return Err(RestoreError::WriteWorktree);
+    }
+    let leaf = components.pop().ok_or(RestoreError::WriteWorktree)?;
+    Ok((components, leaf))
+}
+
+fn preflight_conflict_merge_worktree(
+    workdir_root: &fs::File,
+    paths: &[PathBuf],
+) -> Result<(), RestoreError> {
     for path in paths {
-        let absolute = util::workdir_to_absolute(path);
-        let metadata = match fs::symlink_metadata(&absolute) {
+        let (parents, leaf) = parse_worktree_rel_components(path)?;
+        let mut current_dir = crate::utils::beneath::open_beneath(workdir_root, Path::new("."))
+            .map_err(|_| RestoreError::ReadWorktree)?;
+        let mut missing_ancestor = false;
+        for parent in &parents {
+            match crate::utils::beneath::open_beneath(&current_dir, Path::new(parent)) {
+                Ok(next_dir) => {
+                    current_dir = next_dir;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing_ancestor = true;
+                    break;
+                }
+                Err(_) => {
+                    // Reject symlinked, non-directory, or unreadable ancestors fail-closed
+                    // before mutating the index or resolve-undo journal.
+                    return Err(RestoreError::WriteWorktree);
+                }
+            }
+        }
+        if missing_ancestor {
+            continue;
+        }
+        let metadata = match crate::utils::beneath::lstat_beneath(&current_dir, Path::new(&leaf)) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return Err(RestoreError::ReadWorktree),
         };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir || metadata.is_symlink {
             continue;
         }
-        if fs::read_dir(&absolute)
-            .map_err(|_| RestoreError::ReadWorktree)?
-            .next()
-            .is_some()
-        {
-            return Err(RestoreError::NonEmptyWorktreeDirectory(
-                path.display().to_string(),
-            ));
+        let leaf_dir = crate::utils::beneath::open_beneath(&current_dir, Path::new(&leaf))
+            .map_err(|_| RestoreError::ReadWorktree)?;
+        let mut entries =
+            crate::utils::beneath::read_dir_fd(leaf_dir).map_err(|_| RestoreError::ReadWorktree)?;
+        match entries.next() {
+            Some(Ok(_)) => {
+                return Err(RestoreError::NonEmptyWorktreeDirectory(
+                    path.display().to_string(),
+                ));
+            }
+            Some(Err(_)) => return Err(RestoreError::ReadWorktree),
+            None => {}
         }
     }
     Ok(())
+}
+
+/// Atomically materialize a worktree regular file beneath `workdir_root` using
+/// pinned, no-follow directory handles from the worktree root through every
+/// parent component, so a symlinked parent can never be traversed to create
+/// directories or overwrite files outside the worktree.
+fn write_worktree_blob_beneath(
+    workdir: &Path,
+    workdir_root: &fs::File,
+    rel_path: &Path,
+    content: &[u8],
+    executable: bool,
+) -> Result<(), RestoreError> {
+    let (parents, leaf) = parse_worktree_rel_components(rel_path)?;
+
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd, RawFd},
+                unix::ffi::OsStrExt,
+            },
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        static RESTORE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempFileInDirGuard {
+            dir_fd: RawFd,
+            name: CString,
+            armed: bool,
+        }
+
+        impl Drop for TempFileInDirGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: `dir_fd` remains open for the lifetime of this guard
+                    // (declared after `current_dir`) and `name` is a valid CString.
+                    unsafe {
+                        libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+
+        let _ = workdir;
+        let mut current_dir = crate::utils::beneath::open_beneath(workdir_root, Path::new("."))
+            .map_err(|_| RestoreError::ReadWorktree)?;
+
+        for parent in &parents {
+            let c_parent =
+                CString::new(parent.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+            // SAFETY: `current_dir` is a valid open directory fd and `c_parent` is a
+            // single NUL-terminated component name. `mkdirat` does not follow symlinks.
+            let mk_rc = unsafe { libc::mkdirat(current_dir.as_raw_fd(), c_parent.as_ptr(), 0o777) };
+            if mk_rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(RestoreError::WriteWorktree);
+                }
+            }
+            // Pin the directory via no-follow beneath open: rejects symlinks and non-dirs.
+            current_dir = crate::utils::beneath::open_beneath(&current_dir, Path::new(parent))
+                .map_err(|_| RestoreError::WriteWorktree)?;
+        }
+
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| RestoreError::WriteWorktree)?;
+        match crate::utils::beneath::lstat_beneath(&current_dir, Path::new(&leaf)) {
+            Ok(meta) if meta.is_dir && !meta.is_symlink => {
+                // SAFETY: `current_dir` is a verified pinned directory fd and `c_leaf`
+                // is a single component name. `AT_REMOVEDIR` only removes empty directories.
+                let rc = unsafe {
+                    libc::unlinkat(current_dir.as_raw_fd(), c_leaf.as_ptr(), libc::AT_REMOVEDIR)
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+                        return Err(RestoreError::NonEmptyWorktreeDirectory(
+                            rel_path.display().to_string(),
+                        ));
+                    }
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(RestoreError::WriteWorktree);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(RestoreError::ReadWorktree),
+        }
+
+        let mode: libc::mode_t = if executable { 0o777 } else { 0o666 };
+        let pid = std::process::id();
+        let mut created: Option<(fs::File, CString)> = None;
+        for _ in 0..64 {
+            let seq = RESTORE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".libra-restore-tmp-{pid}-{seq}");
+            let c_tmp = CString::new(tmp_name).map_err(|_| RestoreError::WriteWorktree)?;
+            // SAFETY: `current_dir` is a verified pinned directory fd, `c_tmp` is a
+            // valid single-component CString, and `O_CREAT | O_EXCL | O_NOFOLLOW`
+            // creates a fresh regular file strictly inside `current_dir`.
+            let raw_fd = unsafe {
+                libc::openat(
+                    current_dir.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    mode as libc::c_uint,
+                )
+            };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd` is a newly opened exclusive file descriptor.
+                let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+                created = Some((file, c_tmp));
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(RestoreError::WriteWorktree);
+            }
+        }
+        let (mut tmp_file, c_tmp) = created.ok_or(RestoreError::WriteWorktree)?;
+        let mut guard = TempFileInDirGuard {
+            dir_fd: current_dir.as_raw_fd(),
+            name: c_tmp,
+            armed: true,
+        };
+        tmp_file
+            .write_all(content)
+            .and_then(|()| tmp_file.flush())
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        drop(tmp_file);
+
+        // SAFETY: both `guard.name` and `c_leaf` are single-component CStrings
+        // inside the same pinned directory fd `current_dir`. POSIX `renameat`
+        // replaces a regular file or symlink leaf without following it.
+        let rename_rc = unsafe {
+            libc::renameat(
+                current_dir.as_raw_fd(),
+                guard.name.as_ptr(),
+                current_dir.as_raw_fd(),
+                c_leaf.as_ptr(),
+            )
+        };
+        if rename_rc != 0 {
+            return Err(RestoreError::WriteWorktree);
+        }
+        guard.armed = false;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = (workdir, executable);
+        crate::utils::beneath::write_regular_file_atomic_beneath_windows(
+            workdir_root,
+            &parents,
+            &leaf,
+            content,
+        )
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::DirectoryNotEmpty {
+                RestoreError::NonEmptyWorktreeDirectory(rel_path.display().to_string())
+            } else {
+                RestoreError::WriteWorktree
+            }
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (workdir, workdir_root, parents, leaf, content, executable);
+        Err(RestoreError::WriteWorktree)
+    }
 }
 
 /// Load the blob content for a conflict stage, rendered for inclusion in a
@@ -3559,5 +3954,58 @@ mod tests {
         let error = restore_target_index_size(missing_target, Some(&mut cache))
             .expect_err("missing blob on cache miss must return ReadObject");
         assert!(matches!(error, RestoreError::ReadObject));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_worktree_blob_beneath_rejects_symlink_parent_without_preflight() {
+        use std::os::unix::fs::symlink;
+
+        let workdir = tempdir().expect("workdir");
+        let outside = tempdir().expect("outside");
+        let outside_file = outside.path().join("target.txt");
+        fs::write(&outside_file, "outside-secret\n").expect("write outside target");
+
+        // Replace `sub` inside workdir with a symlink to `outside`.
+        symlink(outside.path(), workdir.path().join("sub")).expect("create parent symlink");
+
+        let root = crate::utils::beneath::open_root(workdir.path()).expect("open workdir root");
+
+        // Preflight must fail closed on symlinked parent.
+        let preflight_err =
+            preflight_conflict_merge_worktree(&root, &[PathBuf::from("sub/target.txt")])
+                .expect_err("preflight must reject symlinked parent");
+        assert!(matches!(preflight_err, RestoreError::WriteWorktree));
+
+        // Even bypassing preflight (simulating TOCTOU parent swap), direct write
+        // must fail closed without touching the outside file or creating outside subdirs.
+        let write_err = write_worktree_blob_beneath(
+            workdir.path(),
+            &root,
+            Path::new("sub/target.txt"),
+            b"overwritten\n",
+            false,
+        )
+        .expect_err("write must reject symlinked parent");
+        assert!(matches!(write_err, RestoreError::WriteWorktree));
+        assert_eq!(
+            fs::read_to_string(&outside_file).expect("read outside file"),
+            "outside-secret\n",
+            "outside target must remain untouched"
+        );
+
+        let nested_err = write_worktree_blob_beneath(
+            workdir.path(),
+            &root,
+            Path::new("sub/newdir/nested.txt"),
+            b"escaped\n",
+            false,
+        )
+        .expect_err("nested write through symlinked parent must fail");
+        assert!(matches!(nested_err, RestoreError::WriteWorktree));
+        assert!(
+            !outside.path().join("newdir").exists(),
+            "mkdirat must not follow symlinked parent outside worktree"
+        );
     }
 }

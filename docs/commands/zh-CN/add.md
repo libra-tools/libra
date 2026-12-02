@@ -81,7 +81,7 @@ libra add -u src/
 libra add --refresh
 ```
 
-与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。若刷新已跟踪条目时发生非 `NotFound` 的 stat/读取 I/O 错误，`add` 会在写入磁盘前 fail-closed 并以非零状态退出，报告出错的仓库相对路径并明确提示“索引未更新”（CLI 英文文案含 `index is not updated`），同时保持 `.libra/index` 字节不变。
+与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。对符号链接条目，`add -u` 与 `add --refresh` 按索引模式以无跟随句柄遍历：未变符号链接会刷新 stat；真实目标或类型变更仍会报告（且绝不跟随祖先符号链接越出工作树）；非 Unix 上，路径中的符号链接分量返回错误并且不跟随。若刷新已跟踪条目时发生非 `NotFound` 的 stat/读取 I/O 错误，`add` 会在写入磁盘前 fail-closed 并以非零状态退出，报告出错的仓库相对路径并明确提示“索引未更新”（CLI 英文文案含 `index is not updated`），同时保持 `.libra/index` 字节不变。
 
 ### `-N, --intent-to-add`
 

@@ -228,21 +228,43 @@ impl SqliteGitStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_ref_cas_inner(
         &self,
         key: &RefKey,
         expected: Option<&RefTarget>,
+        expected_ref_gen: Option<u64>,
         new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
         reflogs: &[ReflogWrite],
         publication: Option<&BridgePublicationRecord>,
-    ) -> StorageResult<RefCasOutcome> {
+    ) -> StorageResult<(RefCasOutcome, Vec<i64>, Option<u64>)> {
         self.ensure_writable()?;
+        if expected_ref_gen.is_some() {
+            return Err(StorageBackendError::UnsupportedBackend {
+                requested: "sqlite".to_string(),
+                detail: "per-ref expected_ref_gen CAS is not supported on SQLite because SQLite reference writers update rows in place; use a single SQLite write transaction instead".to_string(),
+            });
+        }
         validate_ref_key(key)?;
         if let Some(exp) = expected {
             validate_ref_target(key, exp)?;
         }
         if let Some(new_t) = new_target {
             validate_ref_target(key, new_t)?;
+        }
+        if let Some((del_ref_name, del_wt, _)) = delete_reflogs {
+            if del_ref_name.is_empty() || del_ref_name.contains('\0') {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "reflog ref_name must be non-empty".to_string(),
+                });
+            }
+            validate_worktree_filter(del_wt)?;
+            if del_ref_name != REFLOG_HEAD_REF_NAME && del_wt.is_some() {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "non-HEAD reflog mutations must not specify a worktree_id".to_string(),
+                });
+            }
         }
         validate_reflog_writes_for_key(key, reflogs)?;
         if let Some(pub_rec) = publication {
@@ -266,9 +288,13 @@ impl SqliteGitStore {
 
         if actual_target.as_ref() != expected {
             drop(txn);
-            return Ok(RefCasOutcome::CasConflict {
-                actual: actual_target,
-            });
+            return Ok((
+                RefCasOutcome::CasConflict {
+                    actual: actual_target,
+                },
+                Vec::new(),
+                None,
+            ));
         }
 
         // Resolve symbolic `HEAD` when binding a bridge publication so switching
@@ -372,32 +398,54 @@ impl SqliteGitStore {
             }
         }
 
-        // Apply ref mutation.
-        match (existing_model, new_target) {
-            (Some(model), Some(target)) => {
-                let (name_col, commit_col) = encode_columns_for_update(key, target);
-                let mut active: reference::ActiveModel = model.into();
-                active.name = Set(name_col);
-                active.commit = Set(commit_col);
-                active.update(&txn).await.map_err(|err| {
-                    map_sqlite_db_err(DatabaseRole::Repository, "update reference row", err)
-                })?;
+        // Apply ref mutation. Replace existing rows via delete+insert inside the
+        // same write transaction when the target actually changes so SQLite's
+        // AUTOINCREMENT `reference.id` monotonically advances for ABA safety.
+        let ref_changed = actual_target.as_ref() != new_target;
+        if ref_changed {
+            match (existing_model, new_target) {
+                (Some(model), Some(target)) => {
+                    let (name_col, commit_col) = encode_columns_for_update(key, target);
+                    let mut active: reference::ActiveModel = model.into();
+                    active.name = Set(name_col);
+                    active.commit = Set(commit_col);
+                    active.update(&txn).await.map_err(|err| {
+                        map_sqlite_db_err(DatabaseRole::Repository, "update reference row", err)
+                    })?;
+                }
+                (None, Some(target)) => {
+                    let active = build_insert_model(key, target);
+                    active.insert(&txn).await.map_err(|err| {
+                        map_sqlite_db_err(DatabaseRole::Repository, "insert reference row", err)
+                    })?;
+                }
+                (Some(model), None) => {
+                    model.delete(&txn).await.map_err(|err| {
+                        map_sqlite_db_err(DatabaseRole::Repository, "delete reference row", err)
+                    })?;
+                }
+                (None, None) => {}
             }
-            (None, Some(target)) => {
-                let active = build_insert_model(key, target);
-                active.insert(&txn).await.map_err(|err| {
-                    map_sqlite_db_err(DatabaseRole::Repository, "insert reference row", err)
-                })?;
-            }
-            (Some(model), None) => {
-                model.delete(&txn).await.map_err(|err| {
-                    map_sqlite_db_err(DatabaseRole::Repository, "delete reference row", err)
-                })?;
-            }
-            (None, None) => {}
+        }
+
+        // Delete specific reflog entries atomically inside the same transaction.
+        if let Some((del_ref_name, del_wt, del_ids)) = delete_reflogs
+            && !del_ids.is_empty()
+        {
+            let mut del = reflog::Entity::delete_many()
+                .filter(reflog::Column::RefName.eq(del_ref_name))
+                .filter(reflog::Column::Id.is_in(del_ids.iter().copied()));
+            del = match del_wt {
+                Some(wt) => del.filter(reflog::Column::WorktreeId.eq(wt)),
+                None => del.filter(reflog::Column::WorktreeId.is_null()),
+            };
+            del.exec(&txn).await.map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "delete reflog rows in cas", err)
+            })?;
         }
 
         // Append reflog entries atomically in the same transaction.
+        let mut written_reflog_ids = Vec::with_capacity(reflogs.len());
         for entry in reflogs {
             let active = reflog::ActiveModel {
                 ref_name: Set(entry.ref_name.clone()),
@@ -411,9 +459,10 @@ impl SqliteGitStore {
                 worktree_id: Set(entry.worktree_id.clone()),
                 ..Default::default()
             };
-            active.insert(&txn).await.map_err(|err| {
+            let inserted = active.insert(&txn).await.map_err(|err| {
                 map_sqlite_db_err(DatabaseRole::Repository, "insert reflog row", err)
             })?;
+            written_reflog_ids.push(inserted.id);
         }
 
         // Bind `agent_bridge_publication` atomically in the same transaction.
@@ -477,10 +526,14 @@ impl SqliteGitStore {
             )
         })?;
 
-        Ok(RefCasOutcome::Applied {
-            previous: actual_target,
-            current: new_target.cloned(),
-        })
+        Ok((
+            RefCasOutcome::Applied {
+                previous: actual_target,
+                current: new_target.cloned(),
+            },
+            written_reflog_ids,
+            None,
+        ))
     }
 }
 
@@ -788,8 +841,31 @@ impl GitStore for SqliteGitStore {
         new_target: Option<&RefTarget>,
         reflogs: &[ReflogWrite],
     ) -> StorageResult<RefCasOutcome> {
-        self.update_ref_cas_inner(key, expected, new_target, reflogs, None)
-            .await
+        let (outcome, _, _) = self
+            .update_ref_cas_inner(key, expected, None, new_target, None, reflogs, None)
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn update_ref_cas_with_reflog_ops(
+        &self,
+        key: &RefKey,
+        expected: Option<&RefTarget>,
+        expected_ref_gen: Option<u64>,
+        new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
+        append_reflogs: &[ReflogWrite],
+    ) -> StorageResult<(RefCasOutcome, Vec<i64>, Option<u64>)> {
+        self.update_ref_cas_inner(
+            key,
+            expected,
+            expected_ref_gen,
+            new_target,
+            delete_reflogs,
+            append_reflogs,
+            None,
+        )
+        .await
     }
 
     async fn update_ref_cas_with_bridge_publication(
@@ -800,8 +876,18 @@ impl GitStore for SqliteGitStore {
         reflogs: &[ReflogWrite],
         publication: &BridgePublicationRecord,
     ) -> StorageResult<RefCasOutcome> {
-        self.update_ref_cas_inner(key, expected, new_target, reflogs, Some(publication))
-            .await
+        let (outcome, _, _) = self
+            .update_ref_cas_inner(
+                key,
+                expected,
+                None,
+                new_target,
+                None,
+                reflogs,
+                Some(publication),
+            )
+            .await?;
+        Ok(outcome)
     }
 
     async fn delete_refs_batch_atomic(
@@ -971,43 +1057,56 @@ impl GitStore for SqliteGitStore {
         }
 
         if let Some(dst_row) = existing_new {
-            let mut active: reference::ActiveModel = dst_row.into();
-            active.commit = Set(Some(old_commit.clone()));
-            active.update(&txn).await.map_err(|err| {
+            let dst_active: reference::ActiveModel = dst_row.into();
+            dst_active.delete(&txn).await.map_err(|err| {
                 map_sqlite_db_err(
                     DatabaseRole::Repository,
-                    "update destination branch row",
-                    err,
-                )
-            })?;
-        } else {
-            let active = reference::ActiveModel {
-                name: Set(Some(req.new_name.clone())),
-                kind: Set(ConfigKind::Branch),
-                commit: Set(Some(old_commit.clone())),
-                remote: Set(None),
-                worktree_id: Set(None),
-                ..Default::default()
-            };
-            active.insert(&txn).await.map_err(|err| {
-                map_sqlite_db_err(
-                    DatabaseRole::Repository,
-                    "insert destination branch row",
+                    "replace destination branch row (delete)",
                     err,
                 )
             })?;
         }
+        let active = reference::ActiveModel {
+            name: Set(Some(req.new_name.clone())),
+            kind: Set(ConfigKind::Branch),
+            commit: Set(Some(old_commit.clone())),
+            remote: Set(None),
+            worktree_id: Set(None),
+            ..Default::default()
+        };
+        active.insert(&txn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "insert destination branch row",
+                err,
+            )
+        })?;
         let old_active: reference::ActiveModel = old_row.into();
         old_active.delete(&txn).await.map_err(|err| {
             map_sqlite_db_err(DatabaseRole::Repository, "delete source branch row", err)
         })?;
         if let Some(head_row) = current_head_row {
-            let mut active: reference::ActiveModel = head_row.into();
-            active.name = Set(Some(req.new_name.clone()));
-            active.update(&txn).await.map_err(|err| {
+            let wt = head_row.worktree_id.clone();
+            let head_active: reference::ActiveModel = head_row.into();
+            head_active.delete(&txn).await.map_err(|err| {
                 map_sqlite_db_err(
                     DatabaseRole::Repository,
-                    "update HEAD for renamed branch",
+                    "replace HEAD for renamed branch (delete)",
+                    err,
+                )
+            })?;
+            let new_head = reference::ActiveModel {
+                name: Set(Some(req.new_name.clone())),
+                kind: Set(ConfigKind::Head),
+                commit: Set(None),
+                remote: Set(None),
+                worktree_id: Set(wt),
+                ..Default::default()
+            };
+            new_head.insert(&txn).await.map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert HEAD for renamed branch",
                     err,
                 )
             })?;

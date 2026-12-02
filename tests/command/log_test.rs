@@ -11250,3 +11250,86 @@ fn log_issue1040_graph_limit() {
     let subjects = i1040_extract_graph_subjects(&out.stdout);
     assert_eq!(subjects, vec!["M", "B2"]);
 }
+
+/// DIFF-11 (V3 / AC3–AC4; #913): `libra show HEAD` and `libra log -p -1` emit
+/// Git-compatible hunk-header function context (`@@ -4,3 +4,6 @@ C`).
+#[test]
+fn log_p_and_show_emit_hunk_function_context() {
+    use std::process::Command;
+
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+    };
+
+    let extract_hunk_lines = |output: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(output)
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let libra_repo = tempfile::tempdir().expect("libra F11 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    std::fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    std::fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write libra C2");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+
+    let git_repo = tempfile::tempdir().expect("git F11 tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success());
+    assert!(run_git(&["config", "user.name", "T"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+    std::fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write git C1");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C1"]).status.success());
+    std::fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write git C2");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C2"]).status.success());
+
+    // AC3: `libra show HEAD`
+    let g_show = run_git(&["show", "HEAD"]);
+    assert!(g_show.status.success(), "git show HEAD");
+    let l_show = run_libra_command(&["show", "HEAD"], lp);
+    assert_cli_success(&l_show, "DIFF-11 AC3 libra show HEAD");
+    let l_show_hunks = extract_hunk_lines(&l_show.stdout);
+    let g_show_hunks = extract_hunk_lines(&g_show.stdout);
+    assert_eq!(l_show_hunks, vec!["@@ -4,3 +4,6 @@ C".to_string()]);
+    assert_eq!(
+        l_show_hunks, g_show_hunks,
+        "DIFF-11 AC3 show HEAD hunk header must match Git"
+    );
+
+    // AC4: `libra log -p -1`
+    let g_log = run_git(&["log", "-p", "-1"]);
+    assert!(g_log.status.success(), "git log -p -1");
+    let l_log = run_libra_command(&["log", "-p", "-1"], lp);
+    assert_cli_success(&l_log, "DIFF-11 AC4 libra log -p -1");
+    let l_log_hunks = extract_hunk_lines(&l_log.stdout);
+    let g_log_hunks = extract_hunk_lines(&g_log.stdout);
+    assert_eq!(l_log_hunks, vec!["@@ -4,3 +4,6 @@ C".to_string()]);
+    assert_eq!(
+        l_log_hunks, g_log_hunks,
+        "DIFF-11 AC4 log -p -1 hunk header must match Git"
+    );
+}

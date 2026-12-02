@@ -82,7 +82,9 @@ extracting a specific blob from a tree at a given revision.
 In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
 
 For commits the output includes the header (author, committer, date, message)
-followed by a unified diff (the "patch"). Flags such as `--no-patch`, `--stat`,
+followed by a unified diff (the "patch") whose hunk headers (`@@ ... @@ <func>`)
+include function context using the default function-header rule (`show` does not
+read per-driver `diff.<driver>.xfuncname`, `DEFER-DIFF-15`). Flags such as `--no-patch`, `--stat`,
 and `--name-only` control how much diff context is shown. For annotated tags the
 tagger metadata and message are printed, followed by the target object. Trees
 list their entries and blobs print their text content (or a binary summary).

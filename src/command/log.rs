@@ -6809,7 +6809,10 @@ pub(crate) async fn generate_diff_with_options(
         });
     }
     for item in &mut diffs {
-        let path = PathBuf::from(&item.path);
+        let path = match options.relative.as_deref() {
+            Some(prefix) => PathBuf::from(format!("{prefix}/{}", item.path)),
+            None => PathBuf::from(&item.path),
+        };
         if options.context_lines != 3 && item.data.contains("\n@@ ") {
             let old_text = old_map
                 .get(&path)
@@ -6845,6 +6848,21 @@ pub(crate) async fn generate_diff_with_options(
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             item.data = diff::rewrite_unified_diff_histogram(&item.data, &old_text, &new_text);
+        }
+        // DIFF-11 (#913): attach default hunk-header function context for
+        // `format-patch`, `show`, and `log -p` (per-driver `xfuncname` remains
+        // deferred in DEFER-DIFF-15).
+        if item.data.contains("\n@@ ")
+            && let Some(old_hash) = old_map.get(&path)
+        {
+            let old_bytes = load_commit_blob_content(old_hash)?;
+            let old_text = String::from_utf8_lossy(&old_bytes);
+            item.data = diff::append_function_context_with_regex(
+                std::mem::take(&mut item.data),
+                &old_text,
+                None,
+                false,
+            );
         }
         if options.full_index {
             rewrite_commit_diff_index(

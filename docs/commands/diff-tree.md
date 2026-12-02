@@ -7,7 +7,7 @@ rename defaults.
 ## Synopsis
 
 ```
-libra diff-tree [-r] [-t] [-p] [--stat] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
+libra diff-tree [-r] [-t] [-p] [--stat] [--full-index] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
                 [--name-only] [--name-status] [--exit-code] [--quiet] [-c] [--output=<file>]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
@@ -51,6 +51,7 @@ recursion).
 | `--format=<fmt>`, `--pretty=<fmt>` | Render a commit header in the single-commit form. `oneline`, bare `%` templates, and `format:` literals are supported; unknown bare presets fail with `LBR-CLI-002`. | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | Emit a patch instead of raw records. | `libra diff-tree -p a b` |
 | `--stat` | Generate a diffstat (implies recursion). Combined with `-p`, emits diffstat, a blank line, and then the patch from a single diff pass. | `libra diff-tree --no-commit-id --stat -p HEAD` |
+| `--full-index` | Show full pre- and post-image blob object names on patch `index` lines instead of abbreviated hashes (patch output only; raw, `--json`, and `--machine` output are unchanged; upstream `t4103` setup status is tracked by DTR-05). | `libra diff-tree --full-index -p HEAD` |
 | `-M[<n>]`, `--find-renames[=<n>]` | Detect renames at or above the similarity threshold (default `50%`). Plumbing disables rename detection by default even when `diff.renames=true`. | `libra diff-tree -M -r a b` |
 | `--raw` | Force raw records (the default). | `libra diff-tree --raw a b` |
 | `--name-only` | Print changed path names only. | `libra diff-tree --name-only a b` |
@@ -88,6 +89,9 @@ libra diff-tree -p HEAD~1 HEAD
 
 # Diffstat followed by patch without commit header (t4150)
 libra diff-tree --no-commit-id --stat -p HEAD
+
+# Patch with full blob object IDs on index lines
+libra diff-tree --full-index -p HEAD
 
 # Detect renames across two trees
 libra diff-tree -M -r HEAD~1 HEAD

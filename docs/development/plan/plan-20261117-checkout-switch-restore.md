@@ -788,7 +788,7 @@ PY
 ### Task CSR-04: 支持 `checkout --theirs` / `--ours` 合并端选项（#703）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted（2026-12-01：`src/command/checkout.rs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`），更新 `index_matches_path` 覆盖冲突阶段 `1..=3`，`restore_checkout_paths` 透传 `ours`/`theirs` 与 `overlay = !args.no_overlay` 至 `restore::execute_to_output` 支持 `--theirs --no-overlay` 删除无 stage 3 的路径，并与 `<tree-ish>`/`-b`/`-B`/`--orphan`/`--detach`/`-p`/分支切换互斥返回 `LBR-CLI-002`；`tests/command/checkout_test.rs` 新增 `checkout_ours_theirs_write_stage` 与 `checkout_ours_theirs_rejections` 覆盖 AC1–AC7；SQLite 完整 `checkout_test` 与 Redb 双后端全过；EN/zh-CN/开发文档已更新，`COMPATIBILITY.md`/网站/`plan-status.md` 交协调者统一收口）
 **Description:** 解决 Issue #703：在 `CheckoutArgs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`），复用 `restore` 的冲突阶段写出逻辑（`RestoreArgs.ours/theirs`），含 `--theirs --no-overlay` 对无 stage 3 路径删除工作区文件；与 `<tree-ish>`、`-b`、`-B` 联用时按 Git 拒绝。
 **Out of scope:** `-m`/`--merge`（`CSR-12`）；拒绝路径按 Git 的两个 die 分支各取一例：与 tree-ish 联用（`checkout.c:590-592`，以 `--ours HEAD` 覆盖，`--theirs HEAD` 同分支）与切换分支联用（`checkout.c:1697-1704`，以 `--theirs -b` 覆盖，`-B` 与 `--ours` 同分支）。
 **Current evidence:**
