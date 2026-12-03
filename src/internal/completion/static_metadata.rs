@@ -203,12 +203,12 @@ pub const CREATION_NAME_ARG_KEYS: &[StaticMetadataKey] = &[
 pub const NON_PATH_EXCLUDED_ARG_KEYS: &[StaticMetadataKey] = &[
     // Revision / object selectors
     metadata_key("restore", "source"),
-    metadata_key("cat-file", "object"),
+    metadata_key("cat-file", "objects"),
     metadata_key("rev-parse", "spec"),
     metadata_key("checkout", "branch"),
     metadata_key("cherry-pick", "commits"),
     metadata_key("show", "object"),
-    metadata_key("blame", "commit"),
+    metadata_key("blame", "positionals"),
     // Free-text messages & patterns
     metadata_key("commit", "message"),
     metadata_key("tag", "message"),
@@ -353,7 +353,7 @@ pub fn registered_static_metadata() -> &'static [StaticMetadataEntry] {
         file_path_key("dirty", "paths"),
         file_path_key("log", "output"),
         file_path_key("show", "pathspec"),
-        file_path_key("blame", "file"),
+        file_path_key("blame", "after_dash_dash"),
         file_path_key("ls-tree", "paths"),
         file_path_key("rev-list", "pathspecs"),
         dir_path_key("format-patch", "output_directory"),
