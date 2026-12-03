@@ -1,7 +1,9 @@
 name: Cancel closed pull request runs
 
+# pull_request_target is required so fork PR closures receive the base-repository
+# write token. This workflow is API-only and never checks out or executes PR code.
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
 
 permissions:
@@ -33,7 +35,18 @@ jobs:
             echo "No unfinished runs found."
             exit 0
           fi
+          failed=0
           for run_id in "${run_ids[@]}"; do
+            if [[ "${run_id}" == "${GITHUB_RUN_ID}" ]]; then
+              echo "Skipping the current cleanup run ${run_id}"
+              continue
+            fi
             echo "Cancelling run ${run_id}"
-            gh api --method POST "repos/${REPO}/actions/runs/${run_id}/cancel" || true
+            if ! gh api --method POST "repos/${REPO}/actions/runs/${run_id}/cancel"; then
+              echo "::error::Failed to cancel run ${run_id}" >&2
+              failed=1
+            fi
           done
+          if ((failed != 0)); then
+            exit 1
+          fi
