@@ -1,0 +1,39 @@
+name: Cancel closed pull request runs
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel-unfinished:
+    name: cancel-unfinished-runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Cancel unfinished runs for closed pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "Closing PR #${PR_NUMBER} (${HEAD_SHA}); cancelling unfinished runs"
+          mapfile -t run_ids < <(
+            gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=100" \
+              --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress") | .id'
+          )
+          if ((${#run_ids[@]} == 0)); then
+            echo "No unfinished runs found."
+            exit 0
+          fi
+          for run_id in "${run_ids[@]}"; do
+            echo "Cancelling run ${run_id}"
+            gh api --method POST "repos/${REPO}/actions/runs/${run_id}/cancel" || true
+          done
