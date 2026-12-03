@@ -4,7 +4,7 @@ default-members = [".", "crates/libra-model", "crates/libra-core", "crates/libra
 resolver = "3"
 
 [workspace.package]
-version = "0.30.805"
+version = "0.30.806"
 edition = "2024"
 
 [package]

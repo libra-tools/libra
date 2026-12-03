@@ -287,7 +287,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | Stable code | Meaning |
 | --- | --- |
 | `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a `cherry-pick` empty replay stop exits 1) |
-| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state (including managed cloud storage server conflicts and gate/quota blocks: `SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`) |
+| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state (including managed cloud storage server conflicts and gate/quota blocks: `SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) |
 | `LBR-POLICY-001` | Branch policy (protect/archive metadata) blocked the ref update. |
 | `LBR-CASE-001` | Paths that differ only by case collide on a case-insensitive filesystem. |
 | `LBR-LAYER-001` | A layer overlay path collided with tracked content; a layer may only add untracked paths. |
@@ -548,12 +548,12 @@ without allocating new `LBR-*` stable codes:
 
 | Stable code | Exit | Managed storage meaning |
 | --- | --- | --- |
-| `LBR-CONFLICT-002` | `128` | Preserves the server's exact `409`/`413`/`422`/`503` wire code in `details.managed_code` (`SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`) and forwards sanitized `reason`, `scope`, and quota fields (`limit_bytes`, `used_bytes`, `reserved_bytes`) in the message. |
+| `LBR-CONFLICT-002` | `128` | Preserves the server's exact `400`/`409`/`413`/`422`/`503` wire code in `details.managed_code` (`SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) and forwards sanitized `reason`, `scope`, and quota fields (`limit_bytes`, `used_bytes`, `reserved_bytes`) in the message. A repository name refusal (`REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) also carries the `reason` of the server's answer, when it has one, in `details.reason`. |
 | `LBR-NET-002` | `128` | `PROTOCOL_UNSUPPORTED` / `DIALECT_UNSUPPORTED`, unfrozen server capability (`frozen_doc_sha256: null`) on managed write sync, refused HTTP redirects, oversized JSON/error bodies, mismatched negotiate/stage responses, or discovery pagination cursor cycles / >1,024 pages. |
 | `LBR-NET-001` | `128` | Transport, TLS, connect, or streaming idle timeout failures. When bounded retries are exhausted, diagnostics include only opaque `upload_id` and/or `idempotency_key` (never bearer tokens or local secret paths). |
 | `LBR-REPO-002` | `128` | `INTEGRITY_MISMATCH` (including `stage_digest` or `seal` `manifest_root` mismatch, object length change during streaming PUT, or restore verification failure). |
 | `LBR-AUTH-001` / `LBR-AUTH-002` | `128` | Missing, expired, or revoked website CLI login session (`LBR-AUTH-001`) versus subject role or account authorization denial (`ROLE_REQUIRED`, `FORBIDDEN`, `ACCOUNT_DISABLED`; `LBR-AUTH-002`). |
-| `LBR-CLI-002` | `129` | Invalid or missing CLI flags, or missing explicit confirmation (`EXTERNAL_WRITES_NOT_CONFIRMED`, `CONFIRM_DELETE_REQUIRED`, `CONFIRM_ACTIVATE_REQUIRED`). |
+| `LBR-CLI-002` | `129` | Invalid or missing CLI flags, or missing explicit confirmation (`EXTERNAL_WRITES_NOT_CONFIRMED`, `CONFIRM_DELETE_REQUIRED`, `CONFIRM_ACTIVATE_REQUIRED`). A `--display-name` that breaks the managed repository naming rule is refused here before any capture or request, with the broken part of the rule (`length`, `characters`, `hyphen_edge` or `reserved_prefix`) in `details.reason`. |
 
 ## Architecture
 
