@@ -6173,6 +6173,18 @@ mod tests {
                 "the repository SQLite database; ref/object inventory lives in its tables, not in on-disk object files",
             ),
             (
+                "libra.redb",
+                "the Redb repository database; ref/object inventory lives in its tables, not in file-joined object paths",
+            ),
+            (
+                "redb",
+                "the Redb backend directory; its database files are read through the storage backend, not as file-backed GC roots",
+            ),
+            (
+                "storage-format.json",
+                "the storage backend manifest; it records backend metadata and digests, not object roots",
+            ),
+            (
                 "private",
                 "repository-private capture key material and worker advisory locks; no object ids",
             ),
