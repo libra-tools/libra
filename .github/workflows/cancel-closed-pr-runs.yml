@@ -1,0 +1,52 @@
+name: Cancel closed pull request runs
+
+# pull_request_target is required so fork PR closures receive the base-repository
+# write token. This workflow is API-only and never checks out or executes PR code.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cancel-unfinished:
+    name: cancel-unfinished-runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Cancel unfinished runs for closed pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "Closing PR #${PR_NUMBER} (${HEAD_SHA}); cancelling unfinished runs"
+          mapfile -t run_ids < <(
+            gh api --paginate "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&per_page=100" \
+              --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress") | .id'
+          )
+          if ((${#run_ids[@]} == 0)); then
+            echo "No unfinished runs found."
+            exit 0
+          fi
+          failed=0
+          for run_id in "${run_ids[@]}"; do
+            if [[ "${run_id}" == "${GITHUB_RUN_ID}" ]]; then
+              echo "Skipping the current cleanup run ${run_id}"
+              continue
+            fi
+            echo "Cancelling run ${run_id}"
+            if ! gh api --method POST "repos/${REPO}/actions/runs/${run_id}/cancel"; then
+              echo "::error::Failed to cancel run ${run_id}" >&2
+              failed=1
+            fi
+          done
+          if ((failed != 0)); then
+            exit 1
+          fi
