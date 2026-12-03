@@ -9126,6 +9126,7 @@ fn br13_setup_fixture() -> tempfile::TempDir {
 }
 
 #[cfg(not(feature = "storage-redb"))]
+#[allow(clippy::type_complexity)]
 fn br13_assert_sqlite_snap_equiv(lhs_root: &Path, rhs_root: &Path, label: &str) {
     let lhs = br09_read_snap(lhs_root);
     let rhs = br09_read_snap(rhs_root);
@@ -10941,5 +10942,970 @@ fn urm01_remote_head_select_failure() {
         snapshot(),
         before,
         "branch create SELECT error must write zero refs/reflogs"
+    );
+}
+
+// =========================================================================
+// Issue #556 — SY-04: `branch -d` / `-D` deleting `refs/heads/*` symrefs
+// =========================================================================
+
+#[test]
+fn sy04_delete_dangling_symref_output() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/dangling-symref", "nowhere"],
+            root,
+        ),
+        "seed dangling-symref",
+    );
+
+    let out = run_libra_command(&["branch", "-d", "dangling-symref"], root);
+    assert_cli_success(&out, "branch -d dangling-symref");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Deleted branch dangling-symref (was nowhere).\n"
+    );
+
+    let after = run_libra_command(&["symbolic-ref", "refs/heads/dangling-symref"], root);
+    assert_eq!(after.status.code(), Some(128));
+}
+
+#[test]
+fn sy04_delete_self_symref_output() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/self-reference",
+                "refs/heads/self-reference",
+            ],
+            root,
+        ),
+        "seed self-reference",
+    );
+
+    let out = run_libra_command(&["branch", "-d", "self-reference"], root);
+    assert_cli_success(&out, "branch -d self-reference");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Deleted branch self-reference (was refs/heads/self-reference).\n"
+    );
+
+    let after = run_libra_command(
+        &["symbolic-ref", "--no-recurse", "refs/heads/self-reference"],
+        root,
+    );
+    assert_eq!(after.status.code(), Some(128));
+}
+
+#[test]
+fn sy04_delete_does_not_touch_target() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "real-target"], root),
+        "create real-target branch",
+    );
+    let target_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/real-target"], root).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/alias-branch",
+                "refs/heads/real-target",
+            ],
+            root,
+        ),
+        "seed alias-branch",
+    );
+
+    let del = run_libra_command(&["branch", "-d", "alias-branch"], root);
+    assert_cli_success(&del, "branch -d alias-branch");
+    assert_eq!(
+        String::from_utf8_lossy(&del.stdout),
+        "Deleted branch alias-branch (was refs/heads/real-target).\n"
+    );
+
+    // Target branch must remain completely intact at its original commit.
+    let target_after = run_libra_command(&["rev-parse", "refs/heads/real-target"], root);
+    assert_cli_success(&target_after, "real-target must still exist");
+    assert_eq!(
+        String::from_utf8_lossy(&target_after.stdout).trim(),
+        target_oid
+    );
+}
+
+#[test]
+fn sy04_force_delete_same_symbolic_path() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "kept-target"], root),
+        "create kept-target",
+    );
+    let kept_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/kept-target"], root).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/force-sym",
+                "refs/heads/kept-target",
+            ],
+            root,
+        ),
+        "seed force-sym",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/force-dangling", "nowhere"],
+            root,
+        ),
+        "seed force-dangling",
+    );
+
+    let d1 = run_libra_command(&["branch", "-D", "force-sym"], root);
+    assert_cli_success(&d1, "branch -D force-sym");
+    assert_eq!(
+        String::from_utf8_lossy(&d1.stdout),
+        "Deleted branch force-sym (was refs/heads/kept-target).\n"
+    );
+
+    let d2 = run_libra_command(&["branch", "-D", "force-dangling"], root);
+    assert_cli_success(&d2, "branch -D force-dangling");
+    assert_eq!(
+        String::from_utf8_lossy(&d2.stdout),
+        "Deleted branch force-dangling (was nowhere).\n"
+    );
+
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/kept-target"], root).stdout
+        )
+        .trim(),
+        kept_oid
+    );
+}
+
+#[test]
+fn sy04_delete_fault_is_atomic_and_silent() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "target-branch"], root),
+        "create target-branch",
+    );
+    let target_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/target-branch"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/fault-del",
+                "refs/heads/target-branch",
+            ],
+            root,
+        ),
+        "seed fault-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.fault-del.dummy", "keep"], root),
+        "seed config",
+    );
+
+    let db_path = root.join(".libra").join("libra.db");
+    if db_path.exists() {
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+
+        // Seed a reflog row on `refs/heads/fault-del` and inject a fault on
+        // `BEFORE DELETE ON reflog` so the outer write transaction MUST roll
+        // back the preceding `symbolic_reference` DELETE too!
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url.clone());
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!(
+                    "INSERT INTO reflog (ref_name, old_oid, new_oid, committer_name, committer_email, timestamp, action, message) \
+                     VALUES ('refs/heads/fault-del', '{target_oid}', '{target_oid}', 't', 't@t', 1700000000, 'branch', 'seed')"
+                ),
+            ))
+            .await
+            .expect("seed reflog row");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "CREATE TRIGGER sy04_reflog_fault BEFORE DELETE ON reflog WHEN OLD.ref_name = 'refs/heads/fault-del' \
+                 BEGIN SELECT RAISE(ABORT, 'sy04-reflog-delete-fault'); END;"
+                    .to_string(),
+            ))
+            .await
+            .expect("install reflog delete fault trigger");
+            let _ = db.close().await;
+        });
+
+        let out = run_libra_command(&["branch", "-d", "fault-del"], root);
+        assert!(
+            !out.status.success(),
+            "branch -d must fail under reflog fault"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("Deleted branch"),
+            "failed delete must not print Deleted branch, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("sy04-reflog-delete-fault"),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Drop trigger and verify ALL state rolled back atomically.
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "DROP TRIGGER sy04_reflog_fault".to_string(),
+            ))
+            .await
+            .expect("drop fault trigger");
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT COUNT(*) AS cnt FROM reflog WHERE ref_name = 'refs/heads/fault-del'"
+                        .to_string(),
+                ))
+                .await
+                .expect("count reflog")
+                .expect("count row");
+            let cnt: i64 = row.try_get("", "cnt").unwrap();
+            assert_eq!(cnt, 1, "reflog row must remain intact after rollback");
+            let _ = db.close().await;
+        });
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let redb_dir = root.join(".libra").join("redb");
+            let git_redb = std::fs::read_dir(&redb_dir)
+                .expect("read redb dir")
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("git.") && n.ends_with(".redb"))
+                })
+                .expect("locate git.*.redb");
+            let orig_mode = std::fs::metadata(&git_redb).unwrap().permissions().mode();
+            std::fs::set_permissions(&git_redb, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 0444");
+            let out = run_libra_command(&["branch", "-d", "fault-del"], root);
+            std::fs::set_permissions(&git_redb, std::fs::Permissions::from_mode(orig_mode))
+                .expect("restore permissions");
+            assert!(!out.status.success());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("Deleted branch"));
+        }
+    }
+
+    // Symbolic ref, target branch, and config remain untouched.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/fault-del"], root).stdout
+        ),
+        "refs/heads/target-branch\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/target-branch"], root).stdout
+        )
+        .trim(),
+        target_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.fault-del.dummy"], root).stdout
+        )
+        .trim(),
+        "keep"
+    );
+}
+
+#[test]
+fn sy04_upstream_fixture_map() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // TC-0228 chain: symbolic-ref -> branch -d -> exact output -> missing read.
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/dangling-symref", "nowhere"],
+            root,
+        ),
+        "TC-0228 create",
+    );
+    let d1 = run_libra_command(&["branch", "-d", "dangling-symref"], root);
+    assert_cli_success(&d1, "TC-0228 branch -d");
+    assert_eq!(
+        String::from_utf8_lossy(&d1.stdout),
+        "Deleted branch dangling-symref (was nowhere).\n"
+    );
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/dangling-symref"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+
+    // TC-0229 chain: self-reference -> branch -d -> exact output -> missing read.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/self-reference",
+                "refs/heads/self-reference",
+            ],
+            root,
+        ),
+        "TC-0229 create",
+    );
+    let d2 = run_libra_command(&["branch", "-d", "self-reference"], root);
+    assert_cli_success(&d2, "TC-0229 branch -d");
+    assert_eq!(
+        String::from_utf8_lossy(&d2.stdout),
+        "Deleted branch self-reference (was refs/heads/self-reference).\n"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["symbolic-ref", "--no-recurse", "refs/heads/self-reference"],
+            root
+        )
+        .status
+        .code(),
+        Some(128)
+    );
+}
+
+// =========================================================================
+// Issue #556 — SY-05: `branch -m` symref source rejection & destination replace
+// =========================================================================
+
+#[test]
+fn sy05_rename_source_symref_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "seed topic symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(out.status.code(), Some(128), "must exit 128");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("fatal: branch rename failed"),
+        "expected fatal: branch rename failed, stderr: {stderr}"
+    );
+}
+
+#[test]
+fn sy05_rename_source_rejection_zero_write() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let main_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "seed topic symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(out.status.code(), Some(128));
+
+    // Source symref unchanged, destination does not exist, main unchanged.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/topic"], root).stdout
+        ),
+        "refs/heads/main\n"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/new-topic"], root)
+            .status
+            .success()
+    );
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/new-topic"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout)
+            .trim(),
+        main_oid
+    );
+}
+
+#[test]
+fn sy05_rename_self_source_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/self-ref", "refs/heads/self-ref"],
+            root,
+        ),
+        "seed self-ref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "self-ref", "renamed-self"], root);
+    assert_eq!(out.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "error: refname refs/heads/self-ref is a symbolic ref, renaming it is not supported"
+        ),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("fatal: branch rename failed"));
+
+    // Self-ref row still intact via `--no-recurse`.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["symbolic-ref", "--no-recurse", "refs/heads/self-ref"],
+                root
+            )
+            .stdout
+        ),
+        "refs/heads/self-ref\n"
+    );
+}
+
+#[test]
+fn sy05_rename_direct_to_symref_destination() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    let m_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "m", "broken_symref"], root);
+    assert_cli_success(&out, "branch -m m broken_symref");
+
+    // Source `m` is gone, destination `broken_symref` is a direct branch at `m`'s commit,
+    // and `refs/heads/broken_symref` is no longer a symbolic ref.
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/m"], root)
+            .status
+            .success()
+    );
+    let dst_oid = run_libra_command(&["rev-parse", "refs/heads/broken_symref"], root);
+    assert_cli_success(&dst_oid, "broken_symref must now resolve as direct branch");
+    assert_eq!(String::from_utf8_lossy(&dst_oid.stdout).trim(), m_oid);
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/broken_symref"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+}
+
+#[test]
+fn sy05_rename_moves_destination_reflog() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m with reflog",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "branch -m m broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "reflog exists refs/heads/broken_symref",
+    );
+    let show = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/broken_symref"],
+        root,
+    );
+    assert_cli_success(&show, "reflog show broken_symref");
+    let json = parse_json_stdout(&show);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty(), "destination reflog must have entries");
+    assert_eq!(
+        entries[0]["message"].as_str(),
+        Some("Branch: renamed refs/heads/m to refs/heads/broken_symref")
+    );
+
+    // Old source reflog no longer exists.
+    let old_exists = run_libra_command(&["reflog", "exists", "refs/heads/m"], root);
+    assert!(
+        !old_exists.status.success(),
+        "source reflog refs/heads/m must no longer exist"
+    );
+}
+
+#[test]
+fn sy05_rename_does_not_move_to_dangling_target() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "branch -m m broken_symref",
+    );
+
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "dangling target reflog must NOT exist"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "dangling target branch must NOT exist"
+    );
+}
+
+#[test]
+fn sy05_rename_fault_rolls_back_all_state() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    let m_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.m.custom", "keep-me"], root),
+        "set branch.m.custom",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "m", "owner", "alice"],
+            root,
+        ),
+        "set branch metadata",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    let assert_all_intact = |label: &str| {
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout
+            )
+            .trim(),
+            m_oid,
+            "{label}: source branch m must remain intact"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["symbolic-ref", "refs/heads/broken_symref"], root).stdout
+            ),
+            "refs/heads/i_am_broken\n",
+            "{label}: destination symref must remain intact"
+        );
+        assert_cli_success(
+            &run_libra_command(&["reflog", "exists", "refs/heads/m"], root),
+            &format!("{label}: source reflog must remain"),
+        );
+        assert!(
+            !run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root)
+                .status
+                .success(),
+            "{label}: destination reflog must not exist"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["config", "get", "branch.m.custom"], root).stdout
+            )
+            .trim(),
+            "keep-me",
+            "{label}: source config must remain"
+        );
+        assert!(
+            !run_libra_command(&["config", "get", "branch.broken_symref.custom"], root)
+                .status
+                .success(),
+            "{label}: destination config must not exist"
+        );
+        let meta = run_libra_command(&["metadata", "get", "--branch", "m", "owner"], root);
+        assert_cli_success(&meta, &format!("{label}: source metadata must remain"));
+        assert_eq!(String::from_utf8_lossy(&meta.stdout).trim(), "alice");
+    };
+
+    // Fault point 1 (both SQLite & Redb): built-in pre-commit failpoint.
+    let fail_env = [
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+    ];
+    let pre_commit_fail =
+        run_libra_command_with_env(&["branch", "-m", "m", "broken_symref"], root, &fail_env);
+    assert!(
+        !pre_commit_fail.status.success(),
+        "before-commit failpoint must fail"
+    );
+    assert_all_intact("before-commit");
+
+    // Fault points 2–6 (SQLite triggers on symbolic_reference delete, reference
+    // insert, reference delete, reflog insert, and metadata_kv update).
+    let db_path = root.join(".libra").join("libra.db");
+    if db_path.exists() {
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let trigger_cases = [
+            (
+                "symref-delete",
+                "CREATE TRIGGER sy05_fi BEFORE DELETE ON symbolic_reference WHEN OLD.name = 'refs/heads/broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-symdel'); END;",
+            ),
+            (
+                "branch-insert",
+                "CREATE TRIGGER sy05_fi BEFORE INSERT ON reference WHEN NEW.kind = 'Branch' AND NEW.name = 'broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-brins'); END;",
+            ),
+            (
+                "metadata-update",
+                "CREATE TRIGGER sy05_fi BEFORE UPDATE ON metadata_kv WHEN NEW.target_id = 'broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-meta'); END;",
+            ),
+            (
+                "reflog-insert",
+                "CREATE TRIGGER sy05_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-reflog'); END;",
+            ),
+            (
+                "branch-delete",
+                "CREATE TRIGGER sy05_fi BEFORE DELETE ON reference WHEN OLD.kind = 'Branch' AND OLD.name = 'm' BEGIN SELECT RAISE(ABORT, 'sy05-fi-brdel'); END;",
+            ),
+        ];
+
+        for (label, create_sql) in trigger_cases {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut opts = sea_orm::ConnectOptions::new(url.clone());
+                opts.sqlx_logging(false);
+                let db = Database::connect(opts).await.expect("connect sqlite");
+                db.execute_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    create_sql.to_string(),
+                ))
+                .await
+                .expect("install fault trigger");
+                let _ = db.close().await;
+            });
+
+            let out = run_libra_command(&["branch", "-m", "m", "broken_symref"], root);
+            assert!(
+                !out.status.success(),
+                "{label}: rename must fail under injected trigger fault"
+            );
+
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut opts = sea_orm::ConnectOptions::new(url.clone());
+                opts.sqlx_logging(false);
+                let db = Database::connect(opts).await.expect("connect sqlite");
+                db.execute_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "DROP TRIGGER IF EXISTS sy05_fi".to_string(),
+                ))
+                .await
+                .expect("drop fault trigger");
+                let _ = db.close().await;
+            });
+
+            assert_all_intact(label);
+        }
+    }
+}
+
+#[test]
+fn sy05_upstream_fixture_map() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // TC-0251: symbolic ref source `topic -> refs/heads/main` refused.
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "TC-0251 seed topic",
+    );
+    let tc251 = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(tc251.status.code(), Some(128));
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/topic"], root).stdout
+        ),
+        "refs/heads/main\n"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/new-topic"], root)
+            .status
+            .success()
+    );
+
+    // TC-0239: direct `m` -> dangling `broken_symref -> refs/heads/i_am_broken`,
+    // verifying both `reflog exists` assertions.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "TC-0239 seed m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "TC-0239 seed broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "TC-0239 branch -m m broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "TC-0239 destination reflog must exist",
+    );
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "TC-0239 dangling target reflog must NOT exist"
+    );
+}
+
+#[test]
+fn sy05_git_reference_diagnostics() {
+    use std::process::Command;
+
+    let git_check = Command::new("git").arg("--version").output();
+    let Ok(ver) = git_check else {
+        panic!("system git is required for sy05_git_reference_diagnostics");
+    };
+    assert!(ver.status.success(), "git --version must succeed");
+
+    // 1. Fresh isolated external Git repo verifying diagnostic punctuation & destination reflog.
+    let git_dir = tempdir().expect("tempdir for external git reference repo");
+    let g = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(git_dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(g(&["init", "-b", "main"]).status.success());
+    assert!(g(&["config", "user.name", "Ref Tester"]).status.success());
+    assert!(
+        g(&["config", "user.email", "ref@example.com"])
+            .status
+            .success()
+    );
+    fs::write(git_dir.path().join("f.txt"), "x\n").unwrap();
+    assert!(g(&["add", "f.txt"]).status.success());
+    assert!(g(&["commit", "-m", "c1"]).status.success());
+    assert!(
+        g(&["symbolic-ref", "refs/heads/topic", "refs/heads/main"])
+            .status
+            .success()
+    );
+
+    let git_src_err = g(&["branch", "-m", "topic", "new-topic"]);
+    assert_eq!(git_src_err.status.code(), Some(128));
+    let git_stderr = String::from_utf8_lossy(&git_src_err.stderr);
+    assert!(
+        git_stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "git stderr={git_stderr}"
+    );
+    assert!(
+        git_stderr.contains("fatal: branch rename failed"),
+        "git stderr={git_stderr}"
+    );
+
+    assert!(g(&["branch", "m"]).status.success());
+    assert!(
+        g(&[
+            "symbolic-ref",
+            "refs/heads/broken_symref",
+            "refs/heads/i_am_broken",
+        ])
+        .status
+        .success()
+    );
+    assert!(g(&["branch", "-m", "m", "broken_symref"]).status.success());
+    assert!(
+        g(&["reflog", "exists", "refs/heads/broken_symref"])
+            .status
+            .success()
+    );
+    assert!(
+        !g(&["reflog", "exists", "refs/heads/i_am_broken"])
+            .status
+            .success()
+    );
+
+    // 2. Compare Libra's exact diagnostic lines & reflog behavior in its own isolated repo.
+    let libra_repo = create_committed_repo_via_cli();
+    let root = libra_repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "libra seed topic",
+    );
+    let libra_src_err = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(libra_src_err.status.code(), git_src_err.status.code());
+    let libra_stderr = String::from_utf8_lossy(&libra_src_err.stderr);
+    assert!(
+        libra_stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "libra stderr={libra_stderr}"
+    );
+    assert!(
+        libra_stderr.contains("fatal: branch rename failed"),
+        "libra stderr={libra_stderr}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "libra seed m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "libra seed broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "libra branch -m m broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "libra destination reflog exists",
+    );
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success()
     );
 }

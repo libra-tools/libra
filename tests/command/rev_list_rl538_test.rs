@@ -236,6 +236,17 @@ fn expected_x_json(msg: &str, hint: &str) -> serde_json::Value {
     })
 }
 
+fn expected_e_json(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "error",
+        "message": msg,
+    })
+}
+
 /// GC-RL-05 refusal gate family generator.
 /// - U / T / I expand into 7 independent single-predicate test functions
 ///   (`__msg`, `__code`, `__exit`, `__stdout`, `__json`, `__machine_lines`, `__machine_json`).
@@ -736,6 +747,84 @@ macro_rules! rl_refusal_gates {
                 matches, 1,
                 "expected exactly one '{expected}' line, stderr was:\n{stderr}"
             );
+        }
+    };
+    (
+        E,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        $msg:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-CLI-003", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run(&["--json", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_e_json($msg));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_e_json($msg));
         }
     };
 }
@@ -5164,3 +5253,1008 @@ fn rl14_count_unchanged() {
     assert_cli_success(&out, "rev-list --cherry-mark --left-right --count F...E");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\t2\t0\n");
 }
+
+// --- RL-15: `--full-history` selection & parent rewriting (32 integration gates) ---
+
+/// GC-RL-04 fixture `rl_f4()`: t6013 shape with `one` (`root`), `two`, side
+/// branch `three`, `merge` (tree == `two`, parents `two`, `three`), `five`
+/// (changes `foo`), `six` (adds `g`), `seven` (changes `foo`).
+fn rl_f4() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f4 tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let fixture = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(
+        &fixture.run(&["init", "--initial-branch=main"]),
+        "init rl_f4",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.name", "RL Tester"]),
+        "config user.name",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.email", "rl@example.com"]),
+        "config user.email",
+    );
+
+    let base_ts: u64 = 1_700_000_000;
+
+    // one (also tag `root`)
+    fs::write(fixture.repo_dir.join("foo"), "one\n").expect("write foo one");
+    assert_cli_success(&fixture.run(&["add", "foo"]), "add foo one");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "one", "--no-verify"], base_ts + 10),
+        "commit one",
+    );
+    assert_cli_success(&fixture.run(&["tag", "root"]), "tag root");
+    assert_cli_success(&fixture.run(&["tag", "one"]), "tag one");
+
+    // two on main
+    fs::write(fixture.repo_dir.join("foo"), "two\n").expect("write foo two");
+    assert_cli_success(&fixture.run(&["add", "foo"]), "add foo two");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "two", "--no-verify"], base_ts + 20),
+        "commit two",
+    );
+    assert_cli_success(&fixture.run(&["tag", "two"]), "tag two");
+
+    // side branch from one -> three
+    assert_cli_success(&fixture.run(&["branch", "side", "one"]), "branch side");
+    assert_cli_success(&fixture.run(&["switch", "side"]), "switch side");
+    fs::write(fixture.repo_dir.join("foo"), "three\n").expect("write foo three");
+    assert_cli_success(&fixture.run(&["add", "foo"]), "add foo three");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "three", "--no-verify"], base_ts + 30),
+        "commit three",
+    );
+    assert_cli_success(&fixture.run(&["tag", "three"]), "tag three");
+
+    // merge on main with two's tree and parents (two, three)
+    assert_cli_success(&fixture.run(&["switch", "main"]), "switch main");
+    let two_tree = fixture.rev_parse("two^{tree}");
+    let two_oid = fixture.rev_parse("two");
+    let three_oid = fixture.rev_parse("three");
+    let merge_out = fixture.run_with_dates(
+        &[
+            "commit-tree",
+            &two_tree,
+            "-p",
+            &two_oid,
+            "-p",
+            &three_oid,
+            "-m",
+            "merge",
+        ],
+        base_ts + 40,
+    );
+    assert_cli_success(&merge_out, "commit-tree merge");
+    let merge_oid = String::from_utf8_lossy(&merge_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &fixture.run(&["reset", "--hard", &merge_oid]),
+        "reset main to merge",
+    );
+    assert_cli_success(&fixture.run(&["tag", "merge"]), "tag merge");
+
+    // five: modify foo
+    fs::write(fixture.repo_dir.join("foo"), "five\n").expect("write foo five");
+    assert_cli_success(&fixture.run(&["add", "foo"]), "add foo five");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "five", "--no-verify"], base_ts + 50),
+        "commit five",
+    );
+    assert_cli_success(&fixture.run(&["tag", "five"]), "tag five");
+
+    // six: add g only
+    fs::write(fixture.repo_dir.join("g"), "g\n").expect("write g");
+    assert_cli_success(&fixture.run(&["add", "g"]), "add g");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "six", "--no-verify"], base_ts + 60),
+        "commit six",
+    );
+    assert_cli_success(&fixture.run(&["tag", "six"]), "tag six");
+
+    // seven: modify foo
+    fs::write(fixture.repo_dir.join("foo"), "seven\n").expect("write foo seven");
+    assert_cli_success(&fixture.run(&["add", "foo"]), "add foo seven");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "seven", "--no-verify"], base_ts + 70),
+        "commit seven",
+    );
+    assert_cli_success(&fixture.run(&["tag", "seven"]), "tag seven");
+
+    fixture
+}
+
+/// GC-RL-04 fixture `rl_f4e()`: `rl_f4()` plus `eight` (adds executable bit to `foo`).
+fn rl_f4e() -> RlFixture {
+    let fixture = rl_f4();
+    let base_ts: u64 = 1_700_000_000;
+    assert_cli_success(
+        &fixture.run(&["update-index", "--chmod=+x", "foo"]),
+        "chmod +x foo",
+    );
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "eight", "--no-verify"], base_ts + 80),
+        "commit eight",
+    );
+    assert_cli_success(&fixture.run(&["tag", "eight"]), "tag eight");
+    fixture
+}
+
+/// GC-RL-04 fixture `rl_f4n()`: `rl_f4e()` plus `nine` (converts `foo` to symlink with same blob).
+fn rl_f4n() -> RlFixture {
+    let fixture = rl_f4e();
+    let base_ts: u64 = 1_700_000_000;
+    let foo_blob = fixture.rev_parse("seven:foo");
+    let cacheinfo = format!("120000,{foo_blob},foo");
+    assert_cli_success(
+        &fixture.run(&["update-index", "--cacheinfo", &cacheinfo]),
+        "cacheinfo symlink foo",
+    );
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "nine", "--no-verify"], base_ts + 90),
+        "commit nine",
+    );
+    assert_cli_success(&fixture.run(&["tag", "nine"]), "tag nine");
+    fixture
+}
+
+rl_refusal_gates!(
+    X,
+    (
+        rl15_children__msg,
+        rl15_children__code,
+        rl15_children__exit,
+        rl15_children__stdout,
+        rl15_children__json,
+        rl15_children__machine_lines,
+        rl15_children__machine_json,
+        rl15_children__hint
+    ),
+    rl_f4(),
+    [
+        "rev-list",
+        "--children",
+        "--full-history",
+        "main",
+        "--",
+        "foo"
+    ],
+    "--children with --full-history and a pathspec is not supported by libra rev-list",
+    "drop the option, or run without a pathspec"
+);
+
+rl_refusal_gates!(
+    X,
+    (
+        rl15_first_parent__msg,
+        rl15_first_parent__code,
+        rl15_first_parent__exit,
+        rl15_first_parent__stdout,
+        rl15_first_parent__json,
+        rl15_first_parent__machine_lines,
+        rl15_first_parent__machine_json,
+        rl15_first_parent__hint
+    ),
+    rl_f4(),
+    [
+        "rev-list",
+        "--first-parent",
+        "--full-history",
+        "main",
+        "--",
+        "foo"
+    ],
+    "--first-parent with --full-history and a pathspec is not supported by libra rev-list",
+    "drop the option, or run without a pathspec"
+);
+
+#[test]
+fn rl15_parents() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--parents",
+        "--full-history",
+        "main",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(&out, "rev-list --parents --full-history main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{seven} {five}\n{five} {merge}\n{merge} {two} {three}\n{three} {one}\n{two} {one}\n{one}\n"
+        )
+    );
+}
+
+#[test]
+fn rl15_plain() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&["rev-list", "--full-history", "main", "--", "foo"]);
+    assert_cli_success(&out, "rev-list --full-history main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven}\n{five}\n{merge}\n{three}\n{two}\n{one}\n")
+    );
+}
+
+#[test]
+fn rl15_reverse_parents() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--reverse",
+        "--parents",
+        "--full-history",
+        "main",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --reverse --parents --full-history main -- foo",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{one}\n{two} {one}\n{three} {one}\n{merge} {two} {three}\n{five} {merge}\n{seven} {five}\n"
+        )
+    );
+}
+
+#[test]
+fn rl15_boundary() {
+    let fx = rl_f4();
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--boundary",
+        "--parents",
+        "--full-history",
+        "main",
+        "^five",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --boundary --parents --full-history main ^five -- foo",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven} {five}\n-{five} {merge}\n")
+    );
+}
+
+#[test]
+fn rl15_boundary_reverse() {
+    let fx = rl_f4();
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--boundary",
+        "--reverse",
+        "--parents",
+        "--full-history",
+        "main",
+        "^five",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --boundary --reverse --parents --full-history main ^five -- foo",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("-{five} {merge}\n{seven} {five}\n")
+    );
+}
+
+#[test]
+fn rl15_no_pathspec_noop() {
+    let fx = rl_f4();
+    let plain = fx.run(&["rev-list", "main"]);
+    assert_cli_success(&plain, "rev-list main");
+    let full = fx.run(&["rev-list", "--full-history", "main"]);
+    assert_cli_success(&full, "rev-list --full-history main");
+    assert_eq!(full.stdout, plain.stdout);
+}
+
+#[test]
+fn rl15_rewrite_ignores_grep() {
+    let fx = rl_f4();
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--parents",
+        "--grep=seven",
+        "main",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --full-history --parents --grep=seven main -- foo",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven} {five}\n")
+    );
+}
+
+#[test]
+fn rl15_rewrite_ignores_max_count() {
+    let fx = rl_f4();
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--parents",
+        "-1",
+        "main",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(&out, "rev-list --full-history --parents -1 main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven} {five}\n")
+    );
+}
+
+#[test]
+fn rl15_rewrite_stops_at_uninteresting() {
+    let fx = rl_f4();
+    let six = fx.rev_parse("six");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--parents",
+        "main",
+        "^six",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(&out, "rev-list --full-history --parents main ^six -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven} {six}\n")
+    );
+}
+
+#[test]
+fn rl15_boundary_uninteresting() {
+    let fx = rl_f4();
+    let five = fx.rev_parse("five");
+    let six = fx.rev_parse("six");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--boundary",
+        "--parents",
+        "main",
+        "^six",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --full-history --boundary --parents main ^six -- foo",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven} {six}\n-{six} {five}\n")
+    );
+}
+
+#[test]
+fn rl15_treesame_merge_kept() {
+    let fx = rl_f4();
+    let merge = fx.rev_parse("merge");
+    let six = fx.rev_parse("six");
+    let out = fx.run(&["rev-list", "--full-history", "--parents", "main", "--", "g"]);
+    assert_cli_success(&out, "rev-list --full-history --parents main -- g");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{six} {merge}\n{merge}\n")
+    );
+}
+
+#[test]
+fn rl15_treesame_merge_dropped() {
+    let fx = rl_f4();
+    let six = fx.rev_parse("six");
+    let out = fx.run(&["rev-list", "--full-history", "main", "--", "g"]);
+    assert_cli_success(&out, "rev-list --full-history main -- g");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{six}\n"));
+}
+
+#[test]
+fn rl15_bottom_is_relevant() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let six = fx.rev_parse("six");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--parents",
+        "main",
+        "^side",
+        "--",
+        "g",
+    ]);
+    assert_cli_success(&out, "rev-list --full-history --parents main ^side -- g");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{six} {merge}\n{merge} {one} {three}\n")
+    );
+}
+
+#[test]
+fn rl15_boundary_without_parents() {
+    let fx = rl_f4();
+    let five = fx.rev_parse("five");
+    let six = fx.rev_parse("six");
+    let out = fx.run(&[
+        "rev-list",
+        "--full-history",
+        "--boundary",
+        "main",
+        "--",
+        "g",
+    ]);
+    assert_cli_success(&out, "rev-list --full-history --boundary main -- g");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{six}\n-{five}\n")
+    );
+}
+
+#[test]
+fn rl15_mode_change() {
+    let fx = rl_f4e();
+    let eight = fx.rev_parse("eight");
+    let out = fx.run(&["rev-list", "--full-history", "main", "--", "foo"]);
+    assert_cli_success(&out, "rev-list --full-history main -- foo (rl_f4e)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().next(), Some(eight.as_str()));
+}
+
+#[test]
+fn rl15_symlink_transition() {
+    let fx = rl_f4n();
+    let nine = fx.rev_parse("nine");
+    let out = fx.run(&["rev-list", "--full-history", "main", "--", "foo"]);
+    assert_cli_success(&out, "rev-list --full-history main -- foo (rl_f4n)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().next(), Some(nine.as_str()));
+}
+
+// --- RL-16: `--ancestry-path[=<commit>]` (46 integration gates) ---
+
+/// GC-RL-04 fixture `rl_f5()`: t6019 criss-cross — `A`, `xb` (`B`), `xc` (`C`),
+/// `xbc` (`commit-tree -p B -p C`), `xcb` (`commit-tree -p C -p B`), `main` (`D`).
+/// Lightweight tags `A`, `B`, `C`, `D` and branches `xb`, `xc`, `xbc`, `xcb`, `main`.
+fn rl_f5() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f5 tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let fixture = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(
+        &fixture.run(&["init", "--initial-branch=main"]),
+        "init rl_f5",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.name", "RL Tester"]),
+        "config user.name",
+    );
+    assert_cli_success(
+        &fixture.run(&["config", "user.email", "rl@example.com"]),
+        "config user.email",
+    );
+
+    let base_ts: u64 = 1_700_000_000;
+
+    // A on main
+    fs::write(fixture.repo_dir.join("a"), "A\n").expect("write a");
+    assert_cli_success(&fixture.run(&["add", "a"]), "add a");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "A", "--no-verify"], base_ts + 10),
+        "commit A",
+    );
+    assert_cli_success(&fixture.run(&["tag", "A"]), "tag A");
+
+    // xb -> B
+    assert_cli_success(&fixture.run(&["branch", "xb", "A"]), "branch xb");
+    assert_cli_success(&fixture.run(&["switch", "xb"]), "switch xb");
+    fs::write(fixture.repo_dir.join("b"), "B\n").expect("write b");
+    assert_cli_success(&fixture.run(&["add", "b"]), "add b");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "B", "--no-verify"], base_ts + 20),
+        "commit B",
+    );
+    assert_cli_success(&fixture.run(&["tag", "B"]), "tag B");
+
+    // xc -> C
+    assert_cli_success(&fixture.run(&["branch", "xc", "A"]), "branch xc");
+    assert_cli_success(&fixture.run(&["switch", "xc"]), "switch xc");
+    fs::write(fixture.repo_dir.join("c"), "C\n").expect("write c");
+    assert_cli_success(&fixture.run(&["add", "c"]), "add c");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "C", "--no-verify"], base_ts + 30),
+        "commit C",
+    );
+    assert_cli_success(&fixture.run(&["tag", "C"]), "tag C");
+
+    let b_tree = fixture.rev_parse("B^{tree}");
+    let b_oid = fixture.rev_parse("B");
+    let c_oid = fixture.rev_parse("C");
+
+    // xbc = commit-tree -p B -p C
+    let xbc_out = fixture.run_with_dates(
+        &[
+            "commit-tree",
+            &b_tree,
+            "-p",
+            &b_oid,
+            "-p",
+            &c_oid,
+            "-m",
+            "xbc",
+        ],
+        base_ts + 40,
+    );
+    assert_cli_success(&xbc_out, "commit-tree xbc");
+    let xbc_oid = String::from_utf8_lossy(&xbc_out.stdout).trim().to_string();
+    assert_cli_success(&fixture.run(&["branch", "xbc", &xbc_oid]), "branch xbc");
+
+    // xcb = commit-tree -p C -p B
+    let xcb_out = fixture.run_with_dates(
+        &[
+            "commit-tree",
+            &b_tree,
+            "-p",
+            &c_oid,
+            "-p",
+            &b_oid,
+            "-m",
+            "xcb",
+        ],
+        base_ts + 50,
+    );
+    assert_cli_success(&xcb_out, "commit-tree xcb");
+    let xcb_oid = String::from_utf8_lossy(&xcb_out.stdout).trim().to_string();
+    assert_cli_success(&fixture.run(&["branch", "xcb", &xcb_oid]), "branch xcb");
+
+    // main -> D
+    assert_cli_success(&fixture.run(&["switch", "main"]), "switch main");
+    fs::write(fixture.repo_dir.join("d"), "D\n").expect("write d");
+    assert_cli_success(&fixture.run(&["add", "d"]), "add d");
+    assert_cli_success(
+        &fixture.run_with_dates(&["commit", "-m", "D", "--no-verify"], base_ts + 60),
+        "commit D",
+    );
+    assert_cli_success(&fixture.run(&["tag", "D"]), "tag D");
+
+    fixture
+}
+
+rl_refusal_gates!(
+    U,
+    (
+        rl16_no_bottom__msg,
+        rl16_no_bottom__code,
+        rl16_no_bottom__exit,
+        rl16_no_bottom__stdout,
+        rl16_no_bottom__json,
+        rl16_no_bottom__machine_lines,
+        rl16_no_bottom__machine_json
+    ),
+    rl_f5(),
+    ["rev-list", "--ancestry-path", "xbc"],
+    "--ancestry-path given but there are no bottom commits"
+);
+
+rl_refusal_gates!(
+    E,
+    (
+        rl16_bad_commit__msg,
+        rl16_bad_commit__code,
+        rl16_bad_commit__exit,
+        rl16_bad_commit__stdout,
+        rl16_bad_commit__json,
+        rl16_bad_commit__machine_lines,
+        rl16_bad_commit__machine_json
+    ),
+    rl_f5(),
+    ["rev-list", "--ancestry-path=nosuch", "A..xbc"],
+    "could not get commit for --ancestry-path argument nosuch"
+);
+
+rl_refusal_gates!(
+    X,
+    (
+        rl16_children_pathspec__msg,
+        rl16_children_pathspec__code,
+        rl16_children_pathspec__exit,
+        rl16_children_pathspec__stdout,
+        rl16_children_pathspec__json,
+        rl16_children_pathspec__machine_lines,
+        rl16_children_pathspec__machine_json,
+        rl16_children_pathspec__hint
+    ),
+    rl_f4(),
+    [
+        "rev-list",
+        "--children",
+        "--ancestry-path=root",
+        "main",
+        "--",
+        "foo"
+    ],
+    "--children with --ancestry-path and a pathspec is not supported by libra rev-list",
+    "drop the option, or run without a pathspec"
+);
+
+rl_refusal_gates!(
+    X,
+    (
+        rl16_first_parent_pathspec__msg,
+        rl16_first_parent_pathspec__code,
+        rl16_first_parent_pathspec__exit,
+        rl16_first_parent_pathspec__stdout,
+        rl16_first_parent_pathspec__json,
+        rl16_first_parent_pathspec__machine_lines,
+        rl16_first_parent_pathspec__machine_json,
+        rl16_first_parent_pathspec__hint
+    ),
+    rl_f4(),
+    [
+        "rev-list",
+        "--first-parent",
+        "--ancestry-path=root",
+        "main",
+        "--",
+        "foo"
+    ],
+    "--first-parent with --ancestry-path and a pathspec is not supported by libra rev-list",
+    "drop the option, or run without a pathspec"
+);
+
+#[test]
+fn rl16_cb_bc() {
+    let fx = rl_f5();
+    let out = fx.run(&["rev-list", "--ancestry-path", "xcb..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path xcb..xbc");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl16_all_not_cb() {
+    let fx = rl_f5();
+    let out = fx.run(&["rev-list", "--ancestry-path", "--all", "^xcb"]);
+    assert_cli_success(&out, "rev-list --ancestry-path --all ^xcb");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl16_a_bc() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let c = fx.rev_parse("C");
+    let b = fx.rev_parse("B");
+    let out = fx.run(&["rev-list", "--ancestry-path", "A..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path A..xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc}\n{c}\n{b}\n")
+    );
+}
+
+#[test]
+fn rl16_b_bc() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let out = fx.run(&["rev-list", "--ancestry-path", "B..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path B..xbc");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{xbc}\n"));
+}
+
+#[test]
+fn rl16_commit_arg() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let b = fx.rev_parse("B");
+    let out = fx.run(&["rev-list", "--ancestry-path=B", "A..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=B A..xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc}\n{b}\n")
+    );
+}
+
+#[test]
+fn rl16_parents() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let b = fx.rev_parse("B");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&["rev-list", "--ancestry-path", "--parents", "B..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path --parents B..xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc} {b} {c}\n")
+    );
+}
+
+#[test]
+fn rl16_count() {
+    let fx = rl_f5();
+    let out = fx.run(&["rev-list", "--ancestry-path", "--count", "A..xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path --count A..xbc");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n");
+}
+
+#[test]
+fn rl16_anchor_without_bottom() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let b = fx.rev_parse("B");
+    let a = fx.rev_parse("A");
+    let out = fx.run(&["rev-list", "--ancestry-path=B", "xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=B xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc}\n{b}\n{a}\n")
+    );
+}
+
+#[test]
+fn rl16_anchor_union() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let c = fx.rev_parse("C");
+    let b = fx.rev_parse("B");
+    let out = fx.run(&[
+        "rev-list",
+        "--ancestry-path=B",
+        "--ancestry-path=C",
+        "A..xbc",
+    ]);
+    assert_cli_success(&out, "rev-list --ancestry-path=B --ancestry-path=C A..xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc}\n{c}\n{b}\n")
+    );
+}
+
+#[test]
+fn rl16_pathspec_full_history() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&["rev-list", "--ancestry-path=root", "main", "--", "foo"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=root main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven}\n{five}\n{merge}\n{three}\n{two}\n{one}\n")
+    );
+}
+
+#[test]
+fn rl16_pathspec_parents() {
+    let fx = rl_f4();
+    let one = fx.rev_parse("one");
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&[
+        "rev-list",
+        "--ancestry-path=root",
+        "--parents",
+        "main",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(&out, "rev-list --ancestry-path=root --parents main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{seven} {five}\n{five} {merge}\n{merge} {two} {three}\n{three} {one}\n{two} {one}\n{one}\n"
+        )
+    );
+}
+
+#[test]
+fn rl16_range_pathspec() {
+    let fx = rl_f4();
+    let two = fx.rev_parse("two");
+    let three = fx.rev_parse("three");
+    let merge = fx.rev_parse("merge");
+    let five = fx.rev_parse("five");
+    let seven = fx.rev_parse("seven");
+    let out = fx.run(&["rev-list", "--ancestry-path", "root..main", "--", "foo"]);
+    assert_cli_success(&out, "rev-list --ancestry-path root..main -- foo");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{seven}\n{five}\n{merge}\n{three}\n{two}\n")
+    );
+}
+
+#[test]
+fn rl16_boundary_without_parents() {
+    let fx = rl_f4();
+    let five = fx.rev_parse("five");
+    let six = fx.rev_parse("six");
+    let out = fx.run(&[
+        "rev-list",
+        "--ancestry-path=root",
+        "--boundary",
+        "main",
+        "--",
+        "g",
+    ]);
+    assert_cli_success(&out, "rev-list --ancestry-path=root --boundary main -- g");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{six}\n-{five}\n")
+    );
+}
+
+#[test]
+fn rl16_anchor_outside_walk_descendant() {
+    let fx = rl_f5();
+    let out = fx.run(&["rev-list", "--ancestry-path=B", "C"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=B C");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl16_anchor_outside_walk_ancestor() {
+    let fx = rl_f5();
+    let out = fx.run(&["rev-list", "--ancestry-path=xbc", "B"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=xbc B");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl16_mixed_forms() {
+    let fx = rl_f5();
+    let xbc = fx.rev_parse("xbc");
+    let b = fx.rev_parse("B");
+    let a = fx.rev_parse("A");
+    let out = fx.run(&["rev-list", "--ancestry-path=B", "--ancestry-path", "xbc"]);
+    assert_cli_success(&out, "rev-list --ancestry-path=B --ancestry-path xbc");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{xbc}\n{b}\n{a}\n")
+    );
+}
+
+// --- RL-17: `--use-bitmap-index` no-op & `-z` rejection (9 integration gates) ---
+
+rl_refusal_gates!(
+    U,
+    (
+        rl17_bitmap_z__msg,
+        rl17_bitmap_z__code,
+        rl17_bitmap_z__exit,
+        rl17_bitmap_z__stdout,
+        rl17_bitmap_z__json,
+        rl17_bitmap_z__machine_lines,
+        rl17_bitmap_z__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--use-bitmap-index", "HEAD"],
+    "-z option used with unsupported option"
+);
+
+#[test]
+fn rl17_bitmap_noop() {
+    let fx = rl_f2();
+    let plain = fx.run(&["rev-list", "HEAD"]);
+    assert_cli_success(&plain, "rev-list HEAD");
+    let bitmap = fx.run(&["rev-list", "--use-bitmap-index", "HEAD"]);
+    assert_cli_success(&bitmap, "rev-list --use-bitmap-index HEAD");
+    assert_eq!(bitmap.stdout, plain.stdout);
+}
+
+#[test]
+fn rl17_bitmap_objects() {
+    let fx = rl_f2();
+    let plain = fx.run(&["rev-list", "--objects", "HEAD"]);
+    assert_cli_success(&plain, "rev-list --objects HEAD");
+    let bitmap = fx.run(&["rev-list", "--objects", "--use-bitmap-index", "HEAD"]);
+    assert_cli_success(&bitmap, "rev-list --objects --use-bitmap-index HEAD");
+    assert_eq!(bitmap.stdout, plain.stdout);
+}
+
+// --- RL-20: `--unpacked` explicit unsupported classification (8 integration gates) ---
+
+rl_refusal_gates!(
+    X,
+    (
+        rl20_unpacked__msg,
+        rl20_unpacked__code,
+        rl20_unpacked__exit,
+        rl20_unpacked__stdout,
+        rl20_unpacked__json,
+        rl20_unpacked__machine_lines,
+        rl20_unpacked__machine_json,
+        rl20_unpacked__hint
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--unpacked", "HEAD"],
+    "option '--unpacked' is not supported by libra rev-list",
+    "see the rev-list row of COMPATIBILITY.md for the supported option set"
+);

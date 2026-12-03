@@ -164,8 +164,9 @@ libra branch --json --show-current      # 面向代理的结构化 JSON 输出
 
 - List：按 refname 打印分支列表，用 `*` 标记当前分支；`-v`/`-vv` 按最长名对齐名称列。颜色启用时（`--color`/`--color=always`，或缺省 `auto` 且 stdout 为终端），普通与 `-v`/`-vv` 列表读取 `color.branch.current`（默认 `green`）、`color.branch.local`（默认无起始序列，仍带复位 `\x1b[m`）与 `color.branch.remote`（默认 `red`），按 Git 颜色名解析并在复位 `\x1b[m` 之前完成 `-v` 名称列填充（`color.branch`/`color.ui` 级联、`upstream`/`plain` 槽及 unborn/detached/`--column` 着色暂未实现）。
 - 安全删除：`Deleted branch feature (was abc123...)`
+- 符号分支删除（对 `refs/heads/<name>` 符号引用执行 `-d` / `-D`）：在单写事务内原子删除符号引用及其 reflog 而不触碰目标分支，按原样目标输出 `Deleted branch <name> (was <target>).`（例如 `Deleted branch dangling-symref (was nowhere).` 或 `Deleted branch self-reference (was refs/heads/self-reference).`）
 - 远程跟踪分支删除（`-r -d` / `-r -D`）：`Deleted remote-tracking branch origin/feat (was abc1234).`
-- 重命名：`Renamed branch 'old' to 'new'`
+- 重命名：`Renamed branch 'old' to 'new'`（源分支为符号引用时以退出码 `128` 拒绝，输出 `error: refname refs/heads/<old> is a symbolic ref, renaming it is not supported` 与 `fatal: branch rename failed` 且零写入；将直接分支重命名到悬空/损坏符号引用目标时，在单写事务内原子替换目标符号引用并迁移 reflog，不触碰原悬空目标）
 - 复制：`Copied branch 'old' to 'new'`
 - `--show-current`：打印当前分支名（含未出生分支）；detached HEAD 时保持静默（空 stdout/stderr、退出 0，`--json` 仍保留 `detached: true`）
 

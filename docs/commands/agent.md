@@ -237,7 +237,7 @@ libra agent workspace show <workspace-id>
 libra agent push [--remote <name>] [--force-rewrite]
 libra agent rpc <subcommand>
 libra agent bridge --stdio
-libra agent mcp --stdio
+libra agent mcp --stdio [--allow-write --actor <id>]
 ```
 
 ## Description
@@ -523,11 +523,23 @@ native-origin gates remain required.
 
 ## MCP server
 
-`libra agent mcp --stdio` is the repository MCP server for external clients. The client configuration shape is `command` = `libra`, `args` = `["agent", "mcp", "--stdio"]`, and `"cwd"` set to the repository directory:
+`libra agent mcp --stdio` is the repository MCP server for external clients. By default it serves read-only tools only. The client configuration shape is `command` = `libra`, `args` = `["agent", "mcp", "--stdio"]`, and `"cwd"` set to the repository directory:
 
 ```json
 {"command":"libra","args":["agent","mcp","--stdio"],"cwd":"/path/to/repo"}
 ```
+
+To enable write tools on Unix, start the server with `--allow-write --actor <id>` (for example `workbuddy` for WorkBuddy or `grok` for a Grok Bot server):
+
+```sh
+libra agent mcp --stdio --allow-write --actor workbuddy
+```
+
+`--allow-write` requires an explicit `--actor` matching `[A-Za-z0-9._-]{1,64}` (invalid values or omitting `--actor` fail with `LBR-CLI-002`; non-Unix platforms reject `--allow-write` with `LBR-CLI-002`). Each write-enabled server holds a private actor write lock under `<shared_storage>/mcp/actors/<actor>.write.lock` across linked worktrees (a second concurrent writer for the same actor fails with `LBR-CLI-002`) and acquires the repository-wide write lock `<shared_storage>/mcp/repo.write.lock` around each write (waiting up to 30 s before returning `LBR-AGENT-036`). Every actor operates inside a stable repository-scoped session `mcp~<actor>` (`worktree_id = NULL`), while each write applies to the worktree where the server runs.
+
+Every write tool requires a client `operation_id` (`1..=128` bytes, `[A-Za-z0-9._:-]`, no `~`; invalid values return `LBR-AGENT-027`). The first request records its normalized intent in `agent_mcp_intent` (normalized UTF-8 byte length > 256 KiB returns `LBR-AGENT-034`), and replays reuse that original request to return the original result without creating duplicate state; sending undeclared or mismatched arguments fails with `LBR-AGENT-027` without modifying the recorded intent. Write calls execute serially with a 120 s hard deadline (exceeding it terminates the server with a non-zero exit code to release all locks). On startup, leftover `pending` operations are reconciled when a deterministic reconciler exists (such as `libra_checkpoint_create`) and otherwise marked `quarantined`; replaying a `quarantined` operation returns tool error `LBR-AGENT-035` — inspect repository state and retry with a fresh `operation_id`.
+
+MCP writes share a repository-wide write quota across all actors: at most `10000` operation groups and `512 MiB` of recorded `request_json`/`result_json` payload bytes (including failed and `quarantined` groups, plus reserved result/settlement headroom; SQLite pages, indexes, WAL, and the object store are not counted). Exceeding the quota fails with tool error `LBR-AGENT-035` (`structuredContent.reason = "write_quota"`) without writing any rows, while replays of existing operations still succeed. Libra does not auto-delete MCP records when the quota is reached (cleanup is deferred to DEFER-MC-10).
 
 The server speaks legacy MCP `2025-11-25` and `2025-06-18`. An unrecognized `protocolVersion` is answered as `2025-11-25`. `capabilities` is only `tools` with `listChanged: false`. JSON-RPC batches are rejected. Input that does not match a tool's schema returns tool error `LBR-AGENT-027`.
 
@@ -540,7 +552,10 @@ Tool calls (`tools/call`) share a transport-agnostic process-level token bucket 
 | Tool | Access | Description |
 |------|--------|-------------|
 | `libra_status` | Read-only | Return bounded repository status matching `libra --json status` `data` (scan budget 100 000 paths, up to 1 000 entries per dynamic array; `omitted_count` appears only when entries are omitted, so unabridged output has the exact CLI `data` shape, including on an unborn HEAD). Takes no parameters (`additionalProperties: false`). |
-| `libra_diff` | Read-only | Return a bounded, redacted diff for `mode` (`worktree` or `staged`) with optional repository-relative `paths` (invalid mode or escaping path returns `LBR-AGENT-027`). Per-file patches are omitted (`patch_omitted: true`, `omitted_reason: "too_large"`) when old+new bytes exceed 1 MiB or old+new lines exceed 10 000; MCP diff disables rename detection (renames appear as a delete and an add). Under global patch/file budgets (`omitted_reason: "budget"`, `files_omitted`) or when patches are trimmed to keep the full JSON-RPC response ≤ 256 KiB, `truncated` is set to `true`. |
+| `libra_diff` | Read-only | Return a bounded, redacted diff for `mode` (`worktree`, `staged`, or `checkpoint`) with optional repository-relative `paths` (invalid mode or escaping path returns `LBR-AGENT-027`). When `mode = "checkpoint"`, `checkpoint_id` must name a checkpoint owned by the server's `mcp~<actor>` session (foreign or missing checkpoints return `LBR-AGENT-032`) and compares that checkpoint's target commit against the working tree. Per-file patches are omitted (`patch_omitted: true`, `omitted_reason: "too_large"`) when old+new bytes exceed 1 MiB or old+new lines exceed 10 000; MCP diff disables rename detection (renames appear as a delete and an add). Under global patch/file budgets (`omitted_reason: "budget"`, `files_omitted`) or when patches are trimmed to keep the full JSON-RPC response ≤ 256 KiB, `truncated` is set to `true`. |
+| `libra_checkpoint_list` | Read-only | List checkpoints created by the server's actor session (`mcp~<actor>`), excluding checkpoints from other actors and Harness bridge sessions (keyset pagination capped at 100 per page). |
+| `libra_checkpoint_show` | Read-only | Show one checkpoint owned by `mcp~<actor>`, returning its `target_oid` and metadata; unknown or foreign-actor checkpoint IDs return `LBR-AGENT-032`. |
+| `libra_checkpoint_create` | Write (`--allow-write`) | Create an idempotent checkpoint pinning the current worktree HEAD for `mcp~<actor>` (required `operation_id`; unborn HEAD returns `LBR-AGENT-035`). Checkpoint ID is `<actor>~ck~<operation_id>`. |
 
 ### Upgrade notes
 
@@ -1346,8 +1361,9 @@ libra agent rpc invoke <slug> <method> --params '<json>'
 # feed it a fixture and read one frame per response on stdout
 libra agent bridge --stdio < bridge-initialize.ndjson
 
-# Serve legacy MCP on stdio. stdout carries only JSON-RPC.
+# Serve legacy MCP on stdio (read-only by default, or write-enabled with explicit actor).
 libra agent mcp --stdio
+libra agent mcp --stdio --allow-write --actor workbuddy
 
 # Structured JSON envelope for agents
 libra agent --json status

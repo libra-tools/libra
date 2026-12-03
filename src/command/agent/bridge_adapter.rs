@@ -110,11 +110,55 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
             message: Some(req.message),
             signoff: req.signoff,
             allow_empty: req.allow_empty,
+            expected_parent: req.expected_parent,
+            expected_head_ref: req.expected_head_ref,
+            expected_tree: req.expected_tree,
             ..CommitArgs::default()
         };
-        let output = run_commit(args, &service_output())
-            .await
-            .map_err(map_commit_error)?;
+        let output = if crate::internal::operation::current_operation_id().is_none()
+            && let Some(scope) = crate::internal::worktree_scope::WorktreeScope::request_scope()
+        {
+            let meta = crate::internal::operation::OperationMetaV2 {
+                command_name: Some("commit".to_string()),
+                description: Some("agent commit".to_string()),
+                ..crate::internal::operation::OperationMetaV2::default()
+            };
+            let captured_err = std::cell::RefCell::new(None);
+            let outcome = Box::pin(crate::internal::operation::run_with_operation(
+                &scope,
+                meta,
+                crate::internal::operation::MutationClass::RepoMutation,
+                |_txn| {
+                    let captured_err = &captured_err;
+                    Box::pin(async move {
+                        match Box::pin(run_commit(args, &service_output())).await {
+                            Ok(out) => Ok(out),
+                            Err(err) => {
+                                let msg = err.to_string();
+                                *captured_err.borrow_mut() = Some(err);
+                                Err(crate::internal::operation::OperationError::Cli(
+                                    crate::utils::error::CliError::failure(msg),
+                                ))
+                            }
+                        }
+                    })
+                },
+            ))
+            .await;
+            match outcome {
+                Ok(res) => res.value,
+                Err(op_err) => {
+                    if let Some(err) = captured_err.into_inner() {
+                        return Err(map_commit_error(err));
+                    }
+                    return Err(BridgeCommitError::Other(op_err.to_string()));
+                }
+            }
+        } else {
+            Box::pin(run_commit(args, &service_output()))
+                .await
+                .map_err(map_commit_error)?
+        };
         Ok(BridgeCommitOutcome {
             commit: output.commit,
             short_id: output.short_id,

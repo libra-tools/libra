@@ -11333,3 +11333,102 @@ fn log_p_and_show_emit_hunk_function_context() {
         "DIFF-11 AC4 log -p -1 hunk header must match Git"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-05): Root `-c` compatibility with `log` dual clap parse
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg05_patch_then_no_patch() {
+    let repo = lo_f1_repo();
+    let baseline = run_libra_command(
+        &["log", "-n", "1", "--format=%s", "-p", "--no-patch"],
+        repo.path(),
+    );
+    assert_cli_success(&baseline, "baseline log -p --no-patch");
+
+    let output = run_libra_command(
+        &[
+            "-c",
+            "test.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-p",
+            "--no-patch",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&output, "root -c + log -p --no-patch");
+    assert_eq!(output.stdout, baseline.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), "fourth");
+    assert!(
+        !stdout.contains("diff --git") && !stdout.contains("@@"),
+        "trailing --no-patch must clear earlier -p: {stdout}"
+    );
+}
+
+#[test]
+fn cfg05_no_patch_then_patch() {
+    let repo = lo_f1_repo();
+    let baseline = run_libra_command(&["log", "-n", "1", "--format=%s", "-s", "-p"], repo.path());
+    assert_cli_success(&baseline, "baseline log -s -p");
+
+    let output = run_libra_command(
+        &[
+            "-ctest.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-s",
+            "-p",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&output, "joined root -c + log -s -p");
+    assert_eq!(output.stdout, baseline.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("fourth\n"),
+        "expected commit subject first, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("diff --git") && stdout.contains("@@"),
+        "trailing -p after -s must render patch: {stdout}"
+    );
+}
+
+#[test]
+fn cfg05_override_log_conflict() {
+    let repo = lo_f1_repo();
+    let output = run_libra_command(
+        &[
+            "-c",
+            "test.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_eq!(output.status.code(), Some(129));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("fatal: {LO01_REFUSAL_MESSAGE}");
+    assert_eq!(
+        stderr.lines().next(),
+        Some(expected.as_str()),
+        "expected original log conflict message rather than secondary parse error: {stderr}"
+    );
+    assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002"));
+    assert!(
+        !stderr.contains("failed to recover log option order"),
+        "must not fail secondary clap parse: {stderr}"
+    );
+}

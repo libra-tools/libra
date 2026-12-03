@@ -76,14 +76,10 @@ fn running_as_libra_binary() -> bool {
         .unwrap_or(false)
 }
 
-fn invoke_locally(name: &str, arguments: &Value) -> Result<Value, String> {
-    match tools::invoke_in_worker(name, arguments) {
+fn invoke_locally(name: &str, arguments: &Value, actor: &str) -> Result<Value, String> {
+    match tools::invoke_in_worker_with_actor(name, arguments, actor) {
         Ok(structured) => Ok(protocol::tool_success_result(&structured)),
-        Err(message) => Ok(protocol::tool_error_result(
-            "LBR-AGENT-027",
-            &message,
-            false,
-        )),
+        Err(error) => Ok(error.to_tool_error_result()),
     }
 }
 
@@ -114,13 +110,22 @@ pub fn read_deadline() -> Duration {
     output::READ_DEADLINE
 }
 
-/// Run one read tool in a worker process. The returned value is a tool result.
+/// Run one read tool in a worker process with the default read-only actor.
 pub fn execute_read_tool(name: &str, arguments: &Value) -> Result<Value, String> {
+    execute_read_tool_for_actor(name, arguments, super::session::DEFAULT_READONLY_ACTOR)
+}
+
+/// Run one read tool in a worker process scoped to server-trusted `actor`.
+pub fn execute_read_tool_for_actor(
+    name: &str,
+    arguments: &Value,
+    actor: &str,
+) -> Result<Value, String> {
     let is_libra = running_as_libra_binary();
     // Library callers inside a test binary are not the `libra` executable.
     // The stdio server is, and that is the process which spawns workers.
     if !is_libra {
-        return invoke_locally(name, arguments);
+        return invoke_locally(name, arguments, actor);
     }
     let slot = slots().acquire();
     let exe =
@@ -177,7 +182,7 @@ pub fn execute_read_tool(name: &str, arguments: &Value) -> Result<Value, String>
         drop(slot);
         return Err("read worker memory limit could not be applied".to_string());
     }
-    let request = json!({"name": name, "arguments": arguments});
+    let request = json!({"name": name, "arguments": arguments, "actor": actor});
     let bytes = serde_json::to_vec(&request)
         .map_err(|_| "read worker request could not be encoded".to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -578,7 +583,10 @@ fn parse_worker_result(stdout: &[u8]) -> Result<Value, String> {
         .get("retryable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok(protocol::tool_error_result(code, message, retryable))
+    let reason = parsed.get("reason").and_then(Value::as_str);
+    Ok(protocol::tool_error_result_reason(
+        code, message, retryable, reason,
+    ))
 }
 
 pub fn line_starts_read_tool(line: &protocol::InboundLine) -> bool {
@@ -626,10 +634,10 @@ pub fn line_starts_read_tool(line: &protocol::InboundLine) -> bool {
 /// Hidden worker: one server-built request in, one JSON result out.
 pub async fn run_read_worker() -> CliResult<()> {
     crate::internal::worktree_io::executor::set_in_process_only_for_process();
-    let (name, arguments) = match read_worker_request().await {
+    let (name, arguments, actor) = match read_worker_request().await {
         Ok(request) => request,
         Err(message) => {
-            write_worker_error("LBR-AGENT-037", &message, false)?;
+            write_worker_error("LBR-AGENT-037", &message, false, None)?;
             return Ok(());
         }
     };
@@ -646,17 +654,22 @@ pub async fn run_read_worker() -> CliResult<()> {
         let storage = crate::utils::util::try_get_storage_path(None)
             .map_err(|_| CliError::fatal("read worker could not find a repository".to_string()))?;
         if let Err(message) = prepare_read_only_repository(&storage).await {
-            write_worker_error("LBR-AGENT-037", &message, false)?;
+            write_worker_error("LBR-AGENT-037", &message, false, None)?;
             return Ok(());
         }
     }
-    match tools::invoke_in_worker(&name, &arguments) {
+    match tools::invoke_in_worker_with_actor(&name, &arguments, &actor) {
         Ok(structured) => write_worker_success(&structured),
-        Err(message) => write_worker_error("LBR-AGENT-027", &message, false),
+        Err(error) => write_worker_error(
+            error.stable_code,
+            &error.message,
+            error.retryable,
+            error.reason,
+        ),
     }
 }
 
-async fn read_worker_request() -> Result<(String, Value), String> {
+async fn read_worker_request() -> Result<(String, Value, String), String> {
     let mut line = String::new();
     let read = std::io::stdin()
         .read_line(&mut line)
@@ -675,7 +688,12 @@ async fn read_worker_request() -> Result<(String, Value), String> {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    Ok((name, arguments))
+    let actor = request
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or(super::session::DEFAULT_READONLY_ACTOR)
+        .to_string();
+    Ok((name, arguments, actor))
 }
 
 /// Verify repository schema version and configure the active Git hash algorithm
@@ -817,14 +835,24 @@ fn write_worker_success(structured: &Value) -> CliResult<()> {
     Ok(())
 }
 
-fn write_worker_error(code: &str, message: &str, retryable: bool) -> CliResult<()> {
-    let line = serde_json::to_string(&json!({
+fn write_worker_error(
+    code: &str,
+    message: &str,
+    retryable: bool,
+    reason: Option<&str>,
+) -> CliResult<()> {
+    let mut payload = json!({
         "ok": false,
         "stable_code": code,
         "message": message,
         "retryable": retryable
-    }))
-    .map_err(|error| CliError::fatal(format!("read worker could not encode its error: {error}")))?;
+    });
+    if let Some(reason) = reason {
+        payload["reason"] = Value::String(reason.to_string());
+    }
+    let line = serde_json::to_string(&payload).map_err(|error| {
+        CliError::fatal(format!("read worker could not encode its error: {error}"))
+    })?;
     println!("{line}");
     Ok(())
 }

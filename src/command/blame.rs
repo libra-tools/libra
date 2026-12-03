@@ -15,12 +15,21 @@
 //!   (mutated as the BFS progresses) and the queued
 //!   `(commit, parent_lines)` work items.
 
+use std::sync::Arc;
+
 use chrono::DateTime;
 use clap::Parser;
 use git_internal::{
     diff::compute_diff,
+    errors::GitError,
     hash::ObjectHash,
-    internal::object::{blob::Blob, commit::Commit, tree::Tree},
+    internal::object::{
+        ObjectTrait,
+        blob::Blob,
+        commit::Commit,
+        tree::{Tree, TreeItem, TreeItemMode},
+        types::ObjectType,
+    },
 };
 use regex::Regex;
 use serde::Serialize;
@@ -30,7 +39,6 @@ use crate::{
     internal::shallow::ShallowSet,
     utils::{
         error::{CliError, CliResult, StableErrorCode},
-        object_ext::TreeExt,
         output::{OutputConfig, emit_json_data},
         pager::Pager,
         util,
@@ -41,12 +49,15 @@ const BLAME_EXAMPLES: &str = "\
 EXAMPLES:
     libra blame src/main.rs                Blame a file at HEAD
     libra blame HEAD -- src/main.rs        Blame a file at an explicit revision
+    libra blame ^HEAD~3 -- src/main.rs     Stop blame traversal at an excluded boundary commit
+    libra blame -b ^HEAD~3 -- src/main.rs  Blank hash column for boundary commits
     libra blame abc1234 src/main.rs        Blame a file at a specific commit (Git order)
     libra blame src/main.rs abc1234        Blame a file at a specific commit (legacy order)
     libra blame -L 10,20 src/main.rs       Blame lines 10-20
     libra blame -L 10,+5 src/main.rs       Blame 5 lines starting at line 10
     libra blame -L 10,-5 src/main.rs       Blame 5 lines ending at line 10 (lines 6-10)
     libra blame -L '/fn main/,/^}/' src/main.rs  Blame from a regex match to a regex match
+    libra blame -f -C -C1 HEAD -- copy.rs  Follow whole-file copies across commits
     libra blame -l src/main.rs             Show full commit hashes
     libra blame -s src/main.rs             Suppress the author and date columns
     libra blame -w src/main.rs             Ignore whitespace-only changes when attributing lines
@@ -56,11 +67,11 @@ EXAMPLES:
 #[command(after_help = BLAME_EXAMPLES)]
 pub struct BlameArgs {
     /// Positional revision and/or file arguments before `--`.
-    /// Accepts `[<rev>] <file>` (Git order) or legacy `<file> <rev>`.
+    /// Accepts `[<rev>] [^<rev>] <file>` (Git order) or legacy `<file> <rev>`.
     #[arg(value_name = "ARG")]
     pub positionals: Vec<String>,
 
-    /// File path after an explicit `--` separator (`[<rev>] -- <file>`).
+    /// File path after an explicit `--` separator (`[<rev>] [^<rev>] -- <file>`).
     #[arg(last = true, value_name = "FILE")]
     pub after_dash_dash: Vec<String>,
 
@@ -125,7 +136,10 @@ pub struct BlameArgs {
     #[clap(short = 'M', value_name = "SCORE", num_args = 0..=1, default_missing_value = "")]
     pub detect_moves: Option<String>,
 
-    /// Detect lines copied from other files (`-C[<score>]`). Repeatable.
+    /// Detect lines copied from other files (`-C[<score>]`). Repeatable:
+    /// `-C` checks files modified in the same commit, `-C -C` also checks all
+    /// files when the blamed file is created, `-C -C -C` checks all files in
+    /// every commit.
     #[clap(short = 'C', value_name = "SCORE", num_args = 0..=1, default_missing_value = "", action = clap::ArgAction::Append)]
     pub detect_copies: Vec<String>,
 
@@ -139,8 +153,8 @@ pub struct BlameArgs {
     #[clap(long = "incremental")]
     pub incremental: bool,
 
-    /// Show the filename in the original commit (after the hash column). Libra
-    /// does not follow renames/copies, so every line shows the blamed file.
+    /// Show the filename in the original commit (after the hash column).
+    /// Also shown automatically when `-C` attributes lines from another file.
     #[clap(short = 'f', long = "show-name")]
     pub show_name: bool,
 
@@ -206,7 +220,7 @@ fn normalize_for_whitespace(line: &str) -> String {
 /// Parsed positional selection for `libra blame`.
 ///
 /// Captures the optional positive starting revision, any excluded boundary
-/// revisions (reserved for B548-03), and the target file path.
+/// revisions (`^<rev>`), and the target file path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlameTargetSpec {
     pub positive: Option<String>,
@@ -226,10 +240,18 @@ pub struct BlameLine {
     /// Raw author timestamp (epoch seconds); surfaced for `-t` and JSON callers.
     pub timestamp: i64,
     pub content: String,
+    /// 1-based line number in the attributing commit's `source_file`.
+    /// Skipped during JSON serialization to preserve the `BlameLine` schema.
+    #[serde(skip)]
+    pub orig_line_number: usize,
     #[serde(skip)]
     pub author_tz: String,
     #[serde(skip)]
     pub boundary: bool,
+    /// True when the line stopped at an explicitly excluded boundary commit
+    /// (`^<rev>`), which remains a boundary even under `--root` / `blame.showRoot`.
+    #[serde(skip)]
+    pub excluded_boundary: bool,
     #[serde(skip)]
     pub source_file: String,
 }
@@ -247,6 +269,7 @@ pub struct BlameOutput {
 /// text — the final value is the line's introducing commit.
 struct LineBlame {
     line_number: usize,
+    orig_line_number: usize,
     commit_id: ObjectHash,
     author: String,
     author_email: String,
@@ -254,6 +277,7 @@ struct LineBlame {
     timestamp: i64,
     content: String,
     boundary: bool,
+    excluded_boundary: bool,
     source_file: String,
 }
 
@@ -308,6 +332,18 @@ enum BlameError {
         lines: usize,
         plural: &'static str,
     },
+
+    /// History walk hit the step safety bound rather than emitting partial attribution.
+    #[error("blame history walk exceeded limit of {0} steps")]
+    WalkLimitExceeded(usize),
+
+    /// Cross-file copy detection (`-C`) exceeded its cumulative byte-scan budget.
+    #[error("blame copy detection exceeded scan budget of {0} bytes")]
+    CopySearchLimitExceeded(usize),
+
+    /// Tree enumeration exceeded its entry-count, byte-footprint, or nesting limit.
+    #[error("blame tree enumeration exceeded limit: {0}")]
+    TreeLimitExceeded(String),
 }
 
 impl From<std::io::Error> for BlameError {
@@ -354,6 +390,18 @@ impl From<BlameError> for CliError {
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
                     .with_exit_code(128)
             }
+            BlameError::WalkLimitExceeded(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(128)
+                .with_hint("narrow the history range with ^<rev> or -L"),
+            BlameError::CopySearchLimitExceeded(_) | BlameError::TreeLimitExceeded(_) => {
+                CliError::fatal(message)
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    .with_exit_code(128)
+                    .with_hint(
+                        "narrow the history range with ^<rev> or -L, or reduce -C copy-search depth",
+                    )
+            }
         }
     }
 }
@@ -396,11 +444,17 @@ async fn blame_config_bool(key: &str) -> bool {
 /// Display options for formatting the commit hash column in human output.
 struct HashColumnStyle {
     has_caret_boundary: bool,
-    show_root: bool,
     blank_boundary: bool,
     long: bool,
     no_abbrev: bool,
     abbrev: Option<usize>,
+}
+
+/// Returns whether a blamed line renders as a boundary commit after applying
+/// `--root` / `blame.showRoot`. Explicitly excluded revisions (`^rev`) always
+/// remain boundaries even when `--root` is set, matching Git.
+fn is_effective_boundary(blame: &BlameLine, show_root: bool) -> bool {
+    blame.excluded_boundary || (blame.boundary && !show_root)
 }
 
 /// Format the commit hash column matching Git's `builtin/blame.c` alignment
@@ -408,7 +462,7 @@ struct HashColumnStyle {
 fn format_hash_column(
     full_hash: &str,
     short_hash: &str,
-    is_boundary: bool,
+    effective_boundary: bool,
     style: &HashColumnStyle,
 ) -> String {
     let hexsz = full_hash.chars().count();
@@ -420,7 +474,8 @@ fn format_hash_column(
         // boundary prefix only when the requested abbrev is strictly shorter
         // than the full OID length (so --abbrev=30 -> 31, --abbrev=40 -> 40,
         // --abbrev=9000 -> 9000 which clamps non-boundary to 40 and boundary
-        // to `^` + 40 = 41 for SHA-1, or 64 / 65 for SHA-256).
+        // to `^` + 40 = 41 for SHA-1, or 64 / 65 for SHA-256). Under `-b`,
+        // `has_caret_boundary` is false so `-b --abbrev=9000` clamps to `hexsz`.
         let effective = n.max(4);
         let width = if style.has_caret_boundary && effective < hexsz {
             effective.saturating_add(1)
@@ -432,7 +487,7 @@ fn format_hash_column(
         (short_hash.chars().count(), true)
     };
 
-    if is_boundary {
+    if effective_boundary {
         if style.blank_boundary {
             let blank_width = if use_default_short {
                 col_width
@@ -440,12 +495,6 @@ fn format_hash_column(
                 col_width.min(hexsz)
             };
             " ".repeat(blank_width)
-        } else if style.show_root {
-            if use_default_short {
-                short_hash.to_string()
-            } else {
-                full_hash.chars().take(col_width.min(hexsz)).collect()
-            }
         } else {
             let digits = col_width.saturating_sub(1).min(hexsz);
             format!("^{}", full_hash.chars().take(digits).collect::<String>())
@@ -516,7 +565,7 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
     let show_root = args.root || blame_config_bool("blame.showRoot").await;
 
     if args.incremental && !args.porcelain && !args.line_porcelain {
-        return render_blame_incremental(&result, &result.file);
+        return render_blame_incremental(&result, show_root);
     }
     if args.porcelain || args.line_porcelain {
         return render_blame_porcelain(&result, &result.file, args.line_porcelain, show_root);
@@ -529,10 +578,11 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 
     let blank_boundary = args.blank_boundary || blame_config_bool("blame.blankBoundary").await;
     let hash_style = HashColumnStyle {
-        has_caret_boundary: !show_root
-            && !blank_boundary
-            && result.lines.iter().any(|l| l.boundary),
-        show_root,
+        has_caret_boundary: !blank_boundary
+            && result
+                .lines
+                .iter()
+                .any(|l| is_effective_boundary(l, show_root)),
         blank_boundary,
         long: args.long,
         no_abbrev: args.no_abbrev,
@@ -546,6 +596,25 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         .unwrap_or(1)
         .to_string()
         .len();
+
+    // Show the filename column whenever `-f`/`--show-name` is set or any line
+    // was attributed to a different source file via `-C`, padded to the widest
+    // filename across displayed lines (matching Git).
+    let show_filename_col = args.show_name
+        || result
+            .lines
+            .iter()
+            .any(|blame| blame.source_file != result.file);
+    let filename_width = if show_filename_col {
+        result
+            .lines
+            .iter()
+            .map(|blame| blame.source_file.chars().count())
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     // Author/email column width follows the longest value in this output.
     let display_authors: Vec<String> = result
@@ -567,13 +636,16 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 
     let mut output = String::new();
     for (index, blame) in result.lines.iter().enumerate() {
-        let hash_col =
-            format_hash_column(&blame.hash, &blame.short_hash, blame.boundary, &hash_style);
+        let effective_boundary = is_effective_boundary(blame, show_root);
+        let hash_col = format_hash_column(
+            &blame.hash,
+            &blame.short_hash,
+            effective_boundary,
+            &hash_style,
+        );
 
-        // `-f`/`--show-name` inserts the filename right after the hash column.
-        // Libra does not follow renames, so it is the blamed file on every line.
-        let name_col = if args.show_name {
-            format!(" {}", result.file)
+        let name_col = if show_filename_col {
+            format!(" {:<filename_width$}", blame.source_file)
         } else {
             String::new()
         };
@@ -605,8 +677,51 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
     Ok(())
 }
 
-/// Validate positional token arity and reject unsupported syntax (`^rev` is
-/// reserved for B548-03) before touching repository state.
+/// Partition revision tokens into at most one positive revision and at most
+/// one `^<rev>` excluded boundary revision, rejecting unsupported revision
+/// syntax fail-closed.
+fn partition_revision_tokens(
+    tokens: &[String],
+) -> Result<(Option<String>, Vec<String>), BlameError> {
+    let mut positive: Option<String> = None;
+    let mut excluded: Vec<String> = Vec::new();
+    for tok in tokens {
+        if let Some(rev) = tok.strip_prefix('^') {
+            if rev.is_empty() {
+                return Err(BlameError::InvalidArguments(
+                    "empty excluded revision '^'".to_string(),
+                ));
+            }
+            if rev.contains("..") {
+                return Err(BlameError::InvalidArguments(format!(
+                    "unsupported revision range syntax '{tok}'"
+                )));
+            }
+            if !excluded.is_empty() {
+                return Err(BlameError::InvalidArguments(
+                    "multiple excluded revisions are not supported".to_string(),
+                ));
+            }
+            excluded.push(rev.to_string());
+        } else {
+            if tok.contains("..") {
+                return Err(BlameError::InvalidArguments(format!(
+                    "unsupported revision range syntax '{tok}'"
+                )));
+            }
+            if positive.is_some() {
+                return Err(BlameError::InvalidArguments(
+                    "too many revision arguments".to_string(),
+                ));
+            }
+            positive = Some(tok.clone());
+        }
+    }
+    Ok((positive, excluded))
+}
+
+/// Validate positional token arity and revision-token shape before touching
+/// repository state.
 fn validate_positional_structure(
     positionals: &[String],
     after_dash_dash: &[String],
@@ -618,23 +733,34 @@ fn validate_positional_structure(
     }
     if positionals.is_empty() && after_dash_dash.is_empty() {
         return Err(BlameError::InvalidArguments(
-            "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+            "missing file path; usage: libra blame [<rev>] [^<rev>] [--] <file>".to_string(),
         ));
     }
-    if !after_dash_dash.is_empty() && positionals.len() > 1 {
-        return Err(BlameError::InvalidArguments(
-            "too many revision arguments before '--'".to_string(),
-        ));
+    if !after_dash_dash.is_empty() {
+        let _ = partition_revision_tokens(positionals)?;
+        return Ok(());
     }
-    if after_dash_dash.is_empty() && positionals.len() > 2 {
+
+    if positionals.iter().any(|arg| arg.starts_with('^')) {
+        if positionals.len() < 2 {
+            return Err(BlameError::InvalidArguments(
+                "missing file path; usage: libra blame [<rev>] [^<rev>] [--] <file>".to_string(),
+            ));
+        }
+        if positionals.last().is_some_and(|last| last.starts_with('^')) {
+            return Err(BlameError::InvalidArguments(
+                "file path must follow excluded revision (or use '-- <file>')".to_string(),
+            ));
+        }
+        let rev_tokens = &positionals[..positionals.len() - 1];
+        let _ = partition_revision_tokens(rev_tokens)?;
+        return Ok(());
+    }
+
+    if positionals.len() > 2 {
         return Err(BlameError::InvalidArguments(format!(
             "too many positional arguments (expected [<rev>] <file>, got {})",
             positionals.len()
-        )));
-    }
-    if let Some(excluded) = positionals.iter().find(|arg| arg.starts_with('^')) {
-        return Err(BlameError::InvalidArguments(format!(
-            "excluded revision '{excluded}' is not supported yet"
         )));
     }
     Ok(())
@@ -655,18 +781,24 @@ where
     validate_positional_structure(positionals, after_dash_dash)?;
 
     if let [path] = after_dash_dash {
-        let positive = match positionals {
-            [] => None,
-            [rev] => Some(rev.clone()),
-            _ => {
-                return Err(BlameError::InvalidArguments(
-                    "too many revision arguments before '--'".to_string(),
-                ));
-            }
-        };
+        let (positive, excluded) = partition_revision_tokens(positionals)?;
         return Ok(BlameTargetSpec {
             positive,
-            excluded: Vec::new(),
+            excluded,
+            path: path.clone(),
+        });
+    }
+
+    if positionals.iter().any(|arg| arg.starts_with('^')) {
+        let Some((path, rev_tokens)) = positionals.split_last() else {
+            return Err(BlameError::InvalidArguments(
+                "missing file path; usage: libra blame [<rev>] [^<rev>] [--] <file>".to_string(),
+            ));
+        };
+        let (positive, excluded) = partition_revision_tokens(rev_tokens)?;
+        return Ok(BlameTargetSpec {
+            positive,
+            excluded,
             path: path.clone(),
         });
     }
@@ -705,7 +837,7 @@ where
             }
         }
         _ => Err(BlameError::InvalidArguments(
-            "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+            "missing file path; usage: libra blame [<rev>] [^<rev>] [--] <file>".to_string(),
         )),
     }
 }
@@ -727,33 +859,43 @@ async fn path_exists_in_head_or_workdir(file_path: &str) -> bool {
     tree_contains_path(&head_commit, file_path)
 }
 
-/// Check whether `commit`'s tree contains `file_path`.
-fn tree_contains_path(commit: &Commit, file_path: &str) -> bool {
-    let Ok(tree) = load_object::<Tree>(&commit.tree_id) else {
-        return false;
-    };
-    let Ok(plain_items) = tree.get_plain_items() else {
-        return false;
-    };
+/// Check whether `commit`'s tree contains `file_path`, propagating any
+/// object-store load/corruption errors.
+fn tree_contains_path_checked(commit: &Commit, file_path: &str) -> Result<bool, BlameError> {
     let target_path = util::to_workdir_path(file_path);
-    plain_items.iter().any(|(path, _)| path == &target_path)
+    Ok(lookup_blob_in_tree_direct(&RepoObjectStore, &commit.tree_id, &target_path)?.is_some())
+}
+
+/// Best-effort check whether `commit`'s tree contains `file_path`, used only
+/// for CLI argument disambiguation heuristics.
+fn tree_contains_path(commit: &Commit, file_path: &str) -> bool {
+    tree_contains_path_checked(commit, file_path).unwrap_or(false)
 }
 
 /// Resolve `BlameArgs` positionals against the current repository, returning
-/// both the structured [`BlameTargetSpec`] and the resolved target commit OID.
+/// the structured [`BlameTargetSpec`], resolved positive commit OID, and any
+/// resolved excluded boundary commit OIDs.
 async fn resolve_blame_target(
     positionals: &[String],
     after_dash_dash: &[String],
-) -> Result<(BlameTargetSpec, ObjectHash), BlameError> {
+) -> Result<(BlameTargetSpec, ObjectHash, Vec<ObjectHash>), BlameError> {
     validate_positional_structure(positionals, after_dash_dash)?;
 
-    if !after_dash_dash.is_empty() || positionals.len() == 1 {
+    let has_excluded = positionals.iter().any(|arg| arg.starts_with('^'));
+    if !after_dash_dash.is_empty() || positionals.len() == 1 || has_excluded {
         let spec = resolve_target_spec_with(positionals, after_dash_dash, |_| false, |_| false)?;
         let rev_label = spec.positive.as_deref().unwrap_or("HEAD");
         let commit_id = get_target_commit(rev_label)
             .await
             .map_err(|_| BlameError::InvalidRevision(rev_label.to_string()))?;
-        return Ok((spec, commit_id));
+        let mut excluded_ids = Vec::with_capacity(spec.excluded.len());
+        for excl_rev in &spec.excluded {
+            let excl_id = get_target_commit(excl_rev)
+                .await
+                .map_err(|_| BlameError::InvalidRevision(excl_rev.clone()))?;
+            excluded_ids.push(excl_id);
+        }
+        return Ok((spec, commit_id, excluded_ids));
     }
 
     if let [first, second] = positionals {
@@ -764,7 +906,7 @@ async fn resolve_blame_target(
                 |tok| tok == first,
                 |_| false,
             )?;
-            return Ok((spec, first_oid));
+            return Ok((spec, first_oid, Vec::new()));
         }
         if let Ok(second_oid) = get_target_commit(second).await {
             let spec = resolve_target_spec_with(
@@ -773,7 +915,7 @@ async fn resolve_blame_target(
                 |tok| tok == second,
                 |_| false,
             )?;
-            return Ok((spec, second_oid));
+            return Ok((spec, second_oid, Vec::new()));
         }
         let first_is_path = path_exists_in_head_or_workdir(first).await;
         let _ = resolve_target_spec_with(
@@ -785,46 +927,1516 @@ async fn resolve_blame_target(
     }
 
     Err(BlameError::InvalidArguments(
-        "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+        "missing file path; usage: libra blame [<rev>] [^<rev>] [--] <file>".to_string(),
     ))
+}
+
+/// Returns whether a bounded object read error indicates that the object
+/// exceeded `limit` before materializing its payload (rather than being
+/// missing or corrupt).
+fn is_bounded_read_too_large(err: &GitError, limit: u64) -> bool {
+    use crate::utils::client_storage::{ClientStorage, ObjectReadFailure};
+
+    if matches!(
+        ClientStorage::classify_read_failure(err),
+        ObjectReadFailure::TooLarge
+    ) {
+        return true;
+    }
+    match err {
+        GitError::InvalidObjectInfo(detail) => {
+            detail.contains(&format!("exceeds {limit} bytes"))
+                || (detail.starts_with("compressed object ") && detail.contains(" exceeds "))
+        }
+        _ => false,
+    }
+}
+
+/// Object-store abstraction used by the blame cache and history walk so
+/// unit tests can inject deterministic commit/tree/blob graphs and storage
+/// failures without touching process CWD or the filesystem.
+trait BlameObjectStore {
+    fn resolve_tree_path(&self, file_path: &str) -> std::path::PathBuf;
+    fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError>;
+    fn load_tree(&self, id: &ObjectHash) -> Result<Tree, BlameError>;
+    fn load_tree_bounded(&self, id: &ObjectHash, max_bytes: u64) -> Result<Tree, BlameError> {
+        let _ = max_bytes;
+        self.load_tree(id)
+    }
+    fn blob_size(&self, id: &ObjectHash) -> Result<Option<u64>, BlameError>;
+    fn load_blob(&self, id: &ObjectHash) -> Result<Blob, BlameError>;
+
+    /// Load a blob only if its size does not exceed `max_bytes`.
+    ///
+    /// Returns `Ok(None)` when the object exceeds `max_bytes` WITHOUT reading
+    /// or allocating the oversized payload; missing/corrupt objects still fail
+    /// closed with `Err(BlameError::ObjectLoad)`.
+    fn load_blob_bounded(
+        &self,
+        id: &ObjectHash,
+        max_bytes: usize,
+    ) -> Result<Option<Blob>, BlameError> {
+        if let Some(size) = self.blob_size(id)?
+            && size > max_bytes as u64
+        {
+            return Ok(None);
+        }
+        let blob = self.load_blob(id)?;
+        if blob.data.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(blob))
+    }
+}
+
+struct RepoObjectStore;
+
+impl BlameObjectStore for RepoObjectStore {
+    fn resolve_tree_path(&self, file_path: &str) -> std::path::PathBuf {
+        util::to_workdir_path(file_path)
+    }
+
+    fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError> {
+        load_object::<Commit>(id).map_err(|e| BlameError::ObjectLoad {
+            kind: "commit",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    fn load_tree(&self, id: &ObjectHash) -> Result<Tree, BlameError> {
+        self.load_tree_bounded(id, MAX_TREE_OBJECT_BYTES)
+    }
+
+    fn load_tree_bounded(&self, id: &ObjectHash, max_bytes: u64) -> Result<Tree, BlameError> {
+        let cap = max_bytes.min(MAX_TREE_OBJECT_BYTES);
+        let resolved = super::replace::resolve(*id);
+        let storage = util::try_objects_storage().map_err(|e| BlameError::ObjectLoad {
+            kind: "tree",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })?;
+        let (data, obj_type) = storage.get_typed_with_limit(&resolved, cap).map_err(|e| {
+            if is_bounded_read_too_large(&e, cap) {
+                BlameError::TreeLimitExceeded(format!("raw tree object '{id}' exceeds {cap} bytes"))
+            } else {
+                BlameError::ObjectLoad {
+                    kind: "tree",
+                    object_id: id.to_string(),
+                    detail: e.to_string(),
+                }
+            }
+        })?;
+        if obj_type != ObjectType::Tree {
+            return Err(BlameError::ObjectLoad {
+                kind: "tree",
+                object_id: id.to_string(),
+                detail: format!("expected tree object, found {obj_type}"),
+            });
+        }
+        Tree::from_bytes(&data, resolved).map_err(|e| BlameError::ObjectLoad {
+            kind: "tree",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    fn blob_size(&self, id: &ObjectHash) -> Result<Option<u64>, BlameError> {
+        let resolved = super::replace::resolve(*id);
+        let storage = util::try_objects_storage().map_err(|e| BlameError::ObjectLoad {
+            kind: "blob",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })?;
+        storage
+            .decoded_object_size(&resolved)
+            .map_err(|e| BlameError::ObjectLoad {
+                kind: "blob",
+                object_id: id.to_string(),
+                detail: e.to_string(),
+            })
+    }
+
+    fn load_blob(&self, id: &ObjectHash) -> Result<Blob, BlameError> {
+        load_object::<Blob>(id).map_err(|e| BlameError::ObjectLoad {
+            kind: "blob",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    fn load_blob_bounded(
+        &self,
+        id: &ObjectHash,
+        max_bytes: usize,
+    ) -> Result<Option<Blob>, BlameError> {
+        let resolved = super::replace::resolve(*id);
+        let storage = util::try_objects_storage().map_err(|e| BlameError::ObjectLoad {
+            kind: "blob",
+            object_id: id.to_string(),
+            detail: e.to_string(),
+        })?;
+        let limit = max_bytes as u64;
+        match storage.get_typed_with_limit(&resolved, limit) {
+            Ok((data, obj_type)) => {
+                if obj_type != ObjectType::Blob {
+                    return Err(BlameError::ObjectLoad {
+                        kind: "blob",
+                        object_id: id.to_string(),
+                        detail: format!("expected blob object, found {obj_type}"),
+                    });
+                }
+                if data.len() > max_bytes {
+                    return Ok(None);
+                }
+                Ok(Some(Blob { id: resolved, data }))
+            }
+            Err(err) if is_bounded_read_too_large(&err, limit) => Ok(None),
+            Err(err) => Err(BlameError::ObjectLoad {
+                kind: "blob",
+                object_id: id.to_string(),
+                detail: err.to_string(),
+            }),
+        }
+    }
+}
+
+/// Resolve a single workdir-relative path inside `root_tree_id` by descending
+/// only through the matching directory components (`O(path depth)`), avoiding
+/// full-tree materialization for single-file lookups.
+fn lookup_blob_in_tree_direct(
+    store: &dyn BlameObjectStore,
+    root_tree_id: &ObjectHash,
+    target_path: &std::path::Path,
+) -> Result<Option<ObjectHash>, BlameError> {
+    use std::{collections::HashSet, path::Component};
+
+    let mut components: Vec<&str> = Vec::new();
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os_str) => {
+                let Some(name) = os_str.to_str() else {
+                    let _ = store.load_tree(root_tree_id)?;
+                    return Ok(None);
+                };
+                components.push(name);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                let _ = store.load_tree(root_tree_id)?;
+                return Ok(None);
+            }
+        }
+    }
+    if components.len() > MAX_TREE_DEPTH {
+        return Err(BlameError::TreeLimitExceeded(format!(
+            "maximum nesting depth of {MAX_TREE_DEPTH} while resolving '{}'",
+            target_path.display()
+        )));
+    }
+
+    let mut current_tree_id = *root_tree_id;
+    let mut visited: HashSet<ObjectHash> = HashSet::new();
+    visited.insert(current_tree_id);
+    let mut current_tree = store.load_tree(&current_tree_id)?;
+
+    let Some((leaf_name, dir_names)) = components.split_last() else {
+        return Ok(None);
+    };
+
+    for &dir_name in dir_names {
+        let Some(item) = current_tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == dir_name)
+        else {
+            return Ok(None);
+        };
+        if item.mode != TreeItemMode::Tree {
+            return Ok(None);
+        }
+        if !visited.insert(item.id) {
+            return Err(BlameError::ObjectLoad {
+                kind: "tree",
+                object_id: item.id.to_string(),
+                detail: format!("cycle detected while resolving tree '{}'", item.id),
+            });
+        }
+        current_tree_id = item.id;
+        current_tree = store.load_tree(&current_tree_id)?;
+    }
+
+    let found = current_tree
+        .tree_items
+        .iter()
+        .find(|item| item.name == *leaf_name)
+        .and_then(|item| match item.mode {
+            TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => Some(item.id),
+            TreeItemMode::Tree | TreeItemMode::Commit => None,
+        });
+    Ok(found)
+}
+
+fn estimate_tree_item_bytes(item: &TreeItem) -> usize {
+    std::mem::size_of::<TreeItem>().saturating_add(item.name.len())
+}
+
+fn estimate_tree_items_bytes(items: &[TreeItem]) -> usize {
+    items
+        .iter()
+        .fold(std::mem::size_of::<TreeWalkFrame>(), |acc, item| {
+            acc.saturating_add(estimate_tree_item_bytes(item))
+        })
+}
+
+struct TreeWalkFrame {
+    tree_id: ObjectHash,
+    prefix: std::path::PathBuf,
+    depth: usize,
+    items: Vec<TreeItem>,
+    items_bytes: usize,
+    next_index: usize,
+}
+
+/// Iteratively flatten a tree via `store.load_tree_bounded`, enforcing
+/// entry-count, cumulative byte-footprint (including decoded `Vec<TreeItem>`
+/// frames retained on the DFS stack), nesting-depth, and cycle bounds DURING
+/// traversal so oversized trees fail closed without materializing remaining
+/// subtrees.
+fn load_tree_entries_bounded(
+    store: &dyn BlameObjectStore,
+    root_tree_id: &ObjectHash,
+    limits: BlameLimits,
+) -> Result<(Vec<(std::path::PathBuf, ObjectHash)>, usize), BlameError> {
+    use std::collections::HashSet;
+
+    let tree_obj_cap = (limits.max_tree_cache_bytes as u64).min(MAX_TREE_OBJECT_BYTES);
+    let root = store.load_tree_bounded(root_tree_id, tree_obj_cap)?;
+    let root_items_bytes = estimate_tree_items_bytes(&root.tree_items);
+    if root_items_bytes > limits.max_tree_cache_bytes {
+        return Err(BlameError::TreeLimitExceeded(format!(
+            "memory budget of {} bytes while decoding root tree '{root_tree_id}'",
+            limits.max_tree_cache_bytes
+        )));
+    }
+    let mut entries: Vec<(std::path::PathBuf, ObjectHash)> = Vec::new();
+    let mut retained_bytes: usize = 0;
+    let mut stack_prefix_bytes: usize = 0;
+    let mut stack_items_bytes: usize = root_items_bytes;
+    let mut visited_subtrees: usize = 0;
+    let mut ancestors: HashSet<ObjectHash> = HashSet::new();
+    ancestors.insert(*root_tree_id);
+
+    let mut stack = vec![TreeWalkFrame {
+        tree_id: *root_tree_id,
+        prefix: std::path::PathBuf::new(),
+        depth: 0,
+        items: root.tree_items,
+        items_bytes: root_items_bytes,
+        next_index: 0,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(item) = frame.items.get(frame.next_index) else {
+            if let Some(done) = stack.pop() {
+                ancestors.remove(&done.tree_id);
+                stack_prefix_bytes =
+                    stack_prefix_bytes.saturating_sub(done.prefix.as_os_str().len());
+                stack_items_bytes = stack_items_bytes.saturating_sub(done.items_bytes);
+            }
+            continue;
+        };
+        frame.next_index += 1;
+
+        let item_mode = item.mode;
+        let item_id = item.id;
+        let item_path = if frame.prefix.as_os_str().is_empty() {
+            std::path::PathBuf::from(&item.name)
+        } else {
+            frame.prefix.join(&item.name)
+        };
+        let frame_depth = frame.depth;
+
+        match item_mode {
+            TreeItemMode::Tree => {
+                if ancestors.contains(&item_id) {
+                    return Err(BlameError::ObjectLoad {
+                        kind: "tree",
+                        object_id: item_id.to_string(),
+                        detail: format!("cycle detected while expanding tree '{item_id}'"),
+                    });
+                }
+                let next_depth = frame_depth.saturating_add(1);
+                if next_depth > MAX_TREE_DEPTH {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "maximum nesting depth of {MAX_TREE_DEPTH} while expanding tree '{item_id}'"
+                    )));
+                }
+                if visited_subtrees >= limits.max_tree_entries {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "maximum of {} subtree entries while expanding tree '{root_tree_id}'",
+                        limits.max_tree_entries
+                    )));
+                }
+                let prefix_len = item_path.as_os_str().len();
+                let next_stack_bytes = stack_prefix_bytes.saturating_add(prefix_len);
+                let used_before_child = retained_bytes
+                    .saturating_add(next_stack_bytes)
+                    .saturating_add(stack_items_bytes);
+                if used_before_child > limits.max_tree_cache_bytes {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "memory budget of {} bytes while expanding tree '{root_tree_id}'",
+                        limits.max_tree_cache_bytes
+                    )));
+                }
+                let remaining_tree_bytes = (limits.max_tree_cache_bytes - used_before_child) as u64;
+                visited_subtrees += 1;
+                let subtree =
+                    store.load_tree_bounded(&item_id, remaining_tree_bytes.min(tree_obj_cap))?;
+                let child_items_bytes = estimate_tree_items_bytes(&subtree.tree_items);
+                let next_stack_items_bytes = stack_items_bytes.saturating_add(child_items_bytes);
+                if retained_bytes
+                    .saturating_add(next_stack_bytes)
+                    .saturating_add(next_stack_items_bytes)
+                    > limits.max_tree_cache_bytes
+                {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "memory budget of {} bytes while retaining DFS frame for tree '{item_id}'",
+                        limits.max_tree_cache_bytes
+                    )));
+                }
+                ancestors.insert(item_id);
+                stack_prefix_bytes = next_stack_bytes;
+                stack_items_bytes = next_stack_items_bytes;
+                stack.push(TreeWalkFrame {
+                    tree_id: item_id,
+                    prefix: item_path,
+                    depth: next_depth,
+                    items: subtree.tree_items,
+                    items_bytes: child_items_bytes,
+                    next_index: 0,
+                });
+            }
+            TreeItemMode::Commit => {
+                // Submodule gitlinks reference commit objects, not blobs.
+                continue;
+            }
+            TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                if entries.len() >= limits.max_tree_entries {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "maximum of {} entries while expanding tree '{root_tree_id}'",
+                        limits.max_tree_entries
+                    )));
+                }
+                let entry_bytes = estimate_tree_entry_bytes(&item_path);
+                let next_bytes = retained_bytes.saturating_add(entry_bytes);
+                if next_bytes
+                    .saturating_add(stack_prefix_bytes)
+                    .saturating_add(stack_items_bytes)
+                    > limits.max_tree_cache_bytes
+                {
+                    return Err(BlameError::TreeLimitExceeded(format!(
+                        "memory budget of {} bytes while expanding tree '{root_tree_id}'",
+                        limits.max_tree_cache_bytes
+                    )));
+                }
+                retained_bytes = next_bytes;
+                entries.push((item_path, item_id));
+            }
+        }
+    }
+
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok((entries, retained_bytes))
+}
+
+/// Iteratively collect all commits reachable from `excluded_roots` (inclusive),
+/// respecting `.libra/shallow` via `ShallowSet::parents_for_walk`, enforcing
+/// `max_walk_steps`, and propagating object-store read failures.
+fn collect_excluded_ancestors(
+    store: &dyn BlameObjectStore,
+    excluded_roots: &[ObjectHash],
+    shallow: &ShallowSet,
+    max_walk_steps: usize,
+) -> Result<std::collections::HashSet<ObjectHash>, BlameError> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut excluded: HashSet<ObjectHash> = HashSet::new();
+    let mut queue: VecDeque<ObjectHash> = VecDeque::new();
+    for &root in excluded_roots {
+        if excluded.insert(root) {
+            if excluded.len() > max_walk_steps {
+                return Err(BlameError::WalkLimitExceeded(max_walk_steps));
+            }
+            queue.push_back(root);
+        }
+    }
+    let mut steps: usize = 0;
+    while let Some(id) = queue.pop_front() {
+        steps = steps.saturating_add(1);
+        if steps > max_walk_steps {
+            return Err(BlameError::WalkLimitExceeded(max_walk_steps));
+        }
+        let commit = store.load_commit(&id)?;
+        for &parent_id in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
+            if excluded.insert(parent_id) {
+                if excluded.len() > max_walk_steps {
+                    return Err(BlameError::WalkLimitExceeded(max_walk_steps));
+                }
+                queue.push_back(parent_id);
+            }
+        }
+    }
+    Ok(excluded)
+}
+
+const DEFAULT_MOVE_COPY_SCORE: usize = 20;
+const MAX_CACHED_TREES: usize = 256;
+const MAX_TREE_ENTRIES: usize = 65_536;
+const MAX_TREE_DEPTH: usize = 4096;
+const MAX_TREE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TREE_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CACHED_BLOBS: usize = 512;
+const MAX_BLOB_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SKIPPED_CANDIDATE_OIDS: usize = 4096;
+const MAX_COPY_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COPY_SCAN_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const COPY_CANDIDATE_METADATA_COST_BYTES: usize = 64;
+const MAX_LINE_OCCURRENCES_PER_CANDIDATE: usize = 64;
+const MAX_WALK_STEPS: usize = 100_000;
+
+/// Resource limits enforced during `blame` execution.
+#[derive(Debug, Clone, Copy)]
+struct BlameLimits {
+    max_walk_steps: usize,
+    max_cached_trees: usize,
+    max_tree_entries: usize,
+    max_tree_cache_bytes: usize,
+    max_cached_blobs: usize,
+    max_blob_cache_bytes: usize,
+    max_candidate_blob_bytes: usize,
+    max_copy_scan_bytes: usize,
+}
+
+impl Default for BlameLimits {
+    fn default() -> Self {
+        Self {
+            max_walk_steps: MAX_WALK_STEPS,
+            max_cached_trees: MAX_CACHED_TREES,
+            max_tree_entries: MAX_TREE_ENTRIES,
+            max_tree_cache_bytes: MAX_TREE_CACHE_BYTES,
+            max_cached_blobs: MAX_CACHED_BLOBS,
+            max_blob_cache_bytes: MAX_BLOB_CACHE_BYTES,
+            max_candidate_blob_bytes: MAX_COPY_CANDIDATE_BYTES,
+            max_copy_scan_bytes: MAX_COPY_SCAN_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Cumulative byte budget enforced across `-C` copy-detection scans in one
+/// blame invocation so neither RAM nor CPU work can grow unbounded.
+#[derive(Debug, Clone, Copy)]
+struct CopyScanBudget {
+    used_bytes: usize,
+    limit_bytes: usize,
+}
+
+impl CopyScanBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            limit_bytes,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), BlameError> {
+        let next = self.used_bytes.saturating_add(bytes);
+        if next > self.limit_bytes {
+            return Err(BlameError::CopySearchLimitExceeded(self.limit_bytes));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+}
+
+/// Parsed move/copy detection configuration from `-M[<score>]` and repeated
+/// `-C[<score>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyMoveConfig {
+    move_threshold: Option<usize>,
+    copy_level: usize,
+    copy_threshold: usize,
+}
+
+fn parse_move_score(raw: &str, default: usize) -> Result<usize, BlameError> {
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| BlameError::InvalidLineRange(format!("invalid move/copy score '{raw}'")))?;
+    if parsed == 0 { Ok(default) } else { Ok(parsed) }
+}
+
+/// Parse `-M[<score>]` and repeatable `-C[<score>]` flags matching Git's
+/// precedence rules: repeated `-C` increments copy-search depth (1 = modified
+/// files in the same commit, 2 = all files when the file was created, 3+ = all
+/// files in every commit), and the last explicit numeric score wins while a
+/// bare `-C` preserves any earlier explicit score.
+fn parse_copy_move_config(
+    move_score: Option<&str>,
+    copy_scores: &[String],
+) -> Result<CopyMoveConfig, BlameError> {
+    let move_threshold = match move_score {
+        Some(raw) => Some(parse_move_score(raw, DEFAULT_MOVE_COPY_SCORE)?),
+        None => None,
+    };
+    let copy_level = copy_scores.len();
+    let mut copy_threshold = DEFAULT_MOVE_COPY_SCORE;
+    for raw in copy_scores {
+        if !raw.is_empty() {
+            copy_threshold = parse_move_score(raw, DEFAULT_MOVE_COPY_SCORE)?;
+        }
+    }
+    Ok(CopyMoveConfig {
+        move_threshold,
+        copy_level,
+        copy_threshold,
+    })
+}
+
+/// Recover a file path greedily consumed as the optional score of a trailing
+/// bare `-C` or `-M` (e.g. `libra blame -C tres`, `libra blame -L2 -C1 -C tres`,
+/// or `libra blame -M f.txt`) when no positional arguments remain and the
+/// token refers to an existing file in `HEAD` or the working tree.
+async fn normalize_stolen_score_positional(
+    args: &BlameArgs,
+) -> (Vec<String>, Option<String>, Vec<String>) {
+    let mut positionals = args.positionals.clone();
+    let mut detect_moves = args.detect_moves.clone();
+    let mut detect_copies = args.detect_copies.clone();
+
+    if positionals.is_empty() && args.after_dash_dash.is_empty() {
+        if let Some(last) = detect_copies.last_mut()
+            && !last.is_empty()
+            && !last.bytes().all(|b| b.is_ascii_digit())
+            && path_exists_in_head_or_workdir(last).await
+        {
+            positionals.push(std::mem::take(last));
+            return (positionals, detect_moves, detect_copies);
+        }
+        if let Some(val) = detect_moves.as_mut()
+            && !val.is_empty()
+            && !val.bytes().all(|b| b.is_ascii_digit())
+            && path_exists_in_head_or_workdir(val).await
+        {
+            positionals.push(std::mem::take(val));
+        }
+    }
+
+    (positionals, detect_moves, detect_copies)
+}
+
+fn estimate_tree_entry_bytes(path: &std::path::Path) -> usize {
+    std::mem::size_of::<(std::path::PathBuf, ObjectHash)>().saturating_add(path.as_os_str().len())
+}
+
+fn tree_entry_scan_cost(path: &std::path::Path) -> usize {
+    std::mem::size_of::<ObjectHash>()
+        .saturating_add(path.as_os_str().len())
+        .max(COPY_CANDIDATE_METADATA_COST_BYTES)
+}
+
+fn oversized_probe_cost(max_candidate_blob_bytes: usize) -> usize {
+    if max_candidate_blob_bytes == 0 {
+        COPY_CANDIDATE_METADATA_COST_BYTES
+    } else {
+        max_candidate_blob_bytes
+    }
+}
+
+fn estimate_lines_bytes(lines: &[String], raw_bytes: usize) -> usize {
+    let line_storage: usize = lines
+        .iter()
+        .map(|line| std::mem::size_of::<String>().saturating_add(line.len()))
+        .sum();
+    line_storage.max(raw_bytes)
+}
+
+struct CachedTree {
+    entries: Arc<[(std::path::PathBuf, ObjectHash)]>,
+    retained_bytes: usize,
+}
+
+struct CachedBlob {
+    lines: Arc<[String]>,
+    raw_bytes: usize,
+    is_binary: bool,
+    retained_bytes: usize,
+}
+
+/// Entry- and byte-bounded cache of flattened tree entries and decoded blob
+/// lines used during the blame walk and `-M`/`-C` candidate scans.
+struct BlameObjectCache {
+    limits: BlameLimits,
+    trees: std::collections::HashMap<ObjectHash, CachedTree>,
+    tree_order: std::collections::VecDeque<ObjectHash>,
+    tree_cache_bytes: usize,
+    blobs: std::collections::HashMap<ObjectHash, CachedBlob>,
+    blob_order: std::collections::VecDeque<ObjectHash>,
+    blob_cache_bytes: usize,
+    skipped_candidates: std::collections::HashSet<ObjectHash>,
+}
+
+impl BlameObjectCache {
+    fn with_limits(limits: BlameLimits) -> Self {
+        Self {
+            limits,
+            trees: std::collections::HashMap::new(),
+            tree_order: std::collections::VecDeque::new(),
+            tree_cache_bytes: 0,
+            blobs: std::collections::HashMap::new(),
+            blob_order: std::collections::VecDeque::new(),
+            blob_cache_bytes: 0,
+            skipped_candidates: std::collections::HashSet::new(),
+        }
+    }
+
+    fn insert_tree(&mut self, tree_id: ObjectHash, entry: CachedTree) {
+        if self.trees.contains_key(&tree_id) {
+            return;
+        }
+        if self.limits.max_cached_trees == 0
+            || entry.retained_bytes > self.limits.max_tree_cache_bytes
+        {
+            return;
+        }
+        while self.trees.len() >= self.limits.max_cached_trees
+            || self.tree_cache_bytes.saturating_add(entry.retained_bytes)
+                > self.limits.max_tree_cache_bytes
+        {
+            let Some(oldest) = self.tree_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.trees.remove(&oldest) {
+                self.tree_cache_bytes =
+                    self.tree_cache_bytes.saturating_sub(removed.retained_bytes);
+            }
+        }
+        self.tree_cache_bytes = self.tree_cache_bytes.saturating_add(entry.retained_bytes);
+        self.trees.insert(tree_id, entry);
+        self.tree_order.push_back(tree_id);
+    }
+
+    fn insert_blob(&mut self, blob_hash: ObjectHash, entry: CachedBlob) {
+        if self.blobs.contains_key(&blob_hash) {
+            return;
+        }
+        if self.limits.max_cached_blobs == 0
+            || entry.retained_bytes > self.limits.max_blob_cache_bytes
+        {
+            return;
+        }
+        while self.blobs.len() >= self.limits.max_cached_blobs
+            || self.blob_cache_bytes.saturating_add(entry.retained_bytes)
+                > self.limits.max_blob_cache_bytes
+        {
+            let Some(oldest) = self.blob_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.blobs.remove(&oldest) {
+                self.blob_cache_bytes =
+                    self.blob_cache_bytes.saturating_sub(removed.retained_bytes);
+            }
+        }
+        self.blob_cache_bytes = self.blob_cache_bytes.saturating_add(entry.retained_bytes);
+        self.blobs.insert(blob_hash, entry);
+        self.blob_order.push_back(blob_hash);
+    }
+
+    fn remember_skipped_candidate(&mut self, blob_hash: ObjectHash) {
+        if self.skipped_candidates.len() >= MAX_SKIPPED_CANDIDATE_OIDS {
+            self.skipped_candidates.clear();
+        }
+        self.skipped_candidates.insert(blob_hash);
+    }
+
+    fn tree_entries(
+        &mut self,
+        store: &dyn BlameObjectStore,
+        tree_id: &ObjectHash,
+    ) -> Result<Arc<[(std::path::PathBuf, ObjectHash)]>, BlameError> {
+        if let Some(cached) = self.trees.get(tree_id) {
+            return Ok(Arc::clone(&cached.entries));
+        }
+        let (plain_items, retained_bytes) = load_tree_entries_bounded(store, tree_id, self.limits)?;
+        let entries: Arc<[(std::path::PathBuf, ObjectHash)]> = plain_items.into();
+        self.insert_tree(
+            *tree_id,
+            CachedTree {
+                entries: Arc::clone(&entries),
+                retained_bytes,
+            },
+        );
+        Ok(entries)
+    }
+
+    fn lookup_blob_in_tree(
+        &mut self,
+        store: &dyn BlameObjectStore,
+        tree_id: &ObjectHash,
+        file_path: &str,
+    ) -> Result<Option<ObjectHash>, BlameError> {
+        let target_path = store.resolve_tree_path(file_path);
+        if let Some(cached) = self.trees.get(tree_id) {
+            return Ok(cached
+                .entries
+                .binary_search_by(|(path, _)| path.cmp(&target_path))
+                .ok()
+                .and_then(|idx| cached.entries.get(idx).map(|(_, hash)| *hash)));
+        }
+        lookup_blob_in_tree_direct(store, tree_id, &target_path)
+    }
+
+    fn blob_lines(
+        &mut self,
+        store: &dyn BlameObjectStore,
+        blob_hash: &ObjectHash,
+    ) -> Result<Arc<[String]>, BlameError> {
+        if let Some(cached) = self.blobs.get(blob_hash) {
+            return Ok(Arc::clone(&cached.lines));
+        }
+        let blob = store.load_blob(blob_hash)?;
+        let raw_bytes = blob.data.len();
+        let is_binary = blob.data.contains(&0);
+        if raw_bytes > self.limits.max_candidate_blob_bytes || is_binary {
+            self.remember_skipped_candidate(*blob_hash);
+        }
+        let lines: Arc<[String]> = String::from_utf8_lossy(&blob.data)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into();
+        let retained_bytes = estimate_lines_bytes(&lines, raw_bytes);
+        self.insert_blob(
+            *blob_hash,
+            CachedBlob {
+                lines: Arc::clone(&lines),
+                raw_bytes,
+                is_binary,
+                retained_bytes,
+            },
+        );
+        Ok(lines)
+    }
+
+    /// Load a candidate blob for `-C` copy detection, checking object size
+    /// BEFORE loading its payload and charging `copy_budget` on every path
+    /// (cache hits, repeated skip hits, oversized probes, binary blobs, and
+    /// decoded text blobs — doubled when `-w` normalizes whitespace).
+    ///
+    /// Returns `Ok(None)` ONLY when the blob is intentionally skipped by the
+    /// per-blob byte limit (`max_candidate_blob_bytes`) or binary content rule
+    /// (enforced on BOTH cache hits and cache misses). Object-store load,
+    /// missing-object, corruption, or budget-exceeded failures are always
+    /// propagated as `Err`.
+    fn candidate_blob_lines(
+        &mut self,
+        store: &dyn BlameObjectStore,
+        blob_hash: &ObjectHash,
+        copy_budget: &mut CopyScanBudget,
+        ignore_whitespace: bool,
+    ) -> Result<Option<Arc<[String]>>, BlameError> {
+        if let Some(cached) = self.blobs.get(blob_hash) {
+            if cached.raw_bytes > self.limits.max_candidate_blob_bytes {
+                copy_budget.charge(oversized_probe_cost(self.limits.max_candidate_blob_bytes))?;
+                return Ok(None);
+            }
+            if cached.is_binary {
+                copy_budget.charge(cached.raw_bytes.max(COPY_CANDIDATE_METADATA_COST_BYTES))?;
+                return Ok(None);
+            }
+            let base_cost = cached
+                .retained_bytes
+                .max(cached.raw_bytes)
+                .max(COPY_CANDIDATE_METADATA_COST_BYTES);
+            let scan_bytes = if ignore_whitespace {
+                base_cost.saturating_mul(2)
+            } else {
+                base_cost
+            };
+            copy_budget.charge(scan_bytes)?;
+            return Ok(Some(Arc::clone(&cached.lines)));
+        }
+        if self.skipped_candidates.contains(blob_hash) {
+            copy_budget.charge(COPY_CANDIDATE_METADATA_COST_BYTES)?;
+            return Ok(None);
+        }
+        let Some(blob) =
+            store.load_blob_bounded(blob_hash, self.limits.max_candidate_blob_bytes)?
+        else {
+            copy_budget.charge(oversized_probe_cost(self.limits.max_candidate_blob_bytes))?;
+            self.remember_skipped_candidate(*blob_hash);
+            return Ok(None);
+        };
+        let raw_bytes = blob.data.len();
+        if raw_bytes > self.limits.max_candidate_blob_bytes {
+            copy_budget.charge(oversized_probe_cost(self.limits.max_candidate_blob_bytes))?;
+            self.remember_skipped_candidate(*blob_hash);
+            return Ok(None);
+        }
+        let is_binary = blob.data.contains(&0);
+        if is_binary {
+            copy_budget.charge(raw_bytes.max(COPY_CANDIDATE_METADATA_COST_BYTES))?;
+            self.remember_skipped_candidate(*blob_hash);
+            return Ok(None);
+        }
+        let pre_base = raw_bytes.max(COPY_CANDIDATE_METADATA_COST_BYTES);
+        let pre_scan_bytes = if ignore_whitespace {
+            pre_base.saturating_mul(2)
+        } else {
+            pre_base
+        };
+        if copy_budget.used_bytes.saturating_add(pre_scan_bytes) > copy_budget.limit_bytes {
+            return Err(BlameError::CopySearchLimitExceeded(copy_budget.limit_bytes));
+        }
+        let lines: Arc<[String]> = String::from_utf8_lossy(&blob.data)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into();
+        let retained_bytes = estimate_lines_bytes(&lines, raw_bytes);
+        let base_cost = retained_bytes
+            .max(raw_bytes)
+            .max(COPY_CANDIDATE_METADATA_COST_BYTES);
+        let scan_bytes = if ignore_whitespace {
+            base_cost.saturating_mul(2)
+        } else {
+            base_cost
+        };
+        copy_budget.charge(scan_bytes)?;
+        self.insert_blob(
+            *blob_hash,
+            CachedBlob {
+                lines: Arc::clone(&lines),
+                raw_bytes,
+                is_binary,
+                retained_bytes,
+            },
+        );
+        Ok(Some(lines))
+    }
+}
+
+fn canonical_tree_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn alnum_count(line: &str) -> usize {
+    line.chars().filter(|ch| ch.is_alphanumeric()).count()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CandidateMatch {
+    score: usize,
+    len: usize,
+    cand_idx: usize,
+    cur_start: usize,
+    cand_start: usize,
+}
+
+/// Score one candidate file against all active disjoint `pending_ranges`,
+/// updating `best_per_range` in place with exact Git/greedy tie-breaking.
+/// Returns whether `cand_lines` shared at least one line with `needed_lines`
+/// (so non-overlapping files can be skipped in subsequent sub-range rounds).
+#[allow(clippy::too_many_arguments)]
+fn score_candidate_against_ranges(
+    cand_idx: usize,
+    cand_lines: &[String],
+    norm_cur: &[String],
+    alnum_cur: &[usize],
+    pending_ranges: &[(usize, usize)],
+    needed_lines: &std::collections::HashSet<&str>,
+    threshold: usize,
+    ignore_whitespace: bool,
+    best_per_range: &mut [Option<CandidateMatch>],
+) -> bool {
+    let owned_norm_cand: Vec<String>;
+    let norm_cand: &[String] = if ignore_whitespace {
+        owned_norm_cand = cand_lines
+            .iter()
+            .map(|l| normalize_for_whitespace(l))
+            .collect();
+        &owned_norm_cand
+    } else {
+        cand_lines
+    };
+
+    let mut index: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (pos, key) in norm_cand.iter().enumerate() {
+        let key_str = key.as_str();
+        if !needed_lines.contains(key_str) {
+            continue;
+        }
+        let positions = index.entry(key_str).or_default();
+        if positions.len() < MAX_LINE_OCCURRENCES_PER_CANDIDATE {
+            positions.push(pos);
+        }
+    }
+    if index.is_empty() {
+        return false;
+    }
+
+    for (range_idx, &(r_start, r_end)) in pending_ranges.iter().enumerate() {
+        let best = &mut best_per_range[range_idx];
+        for cur_pos in r_start..r_end {
+            let Some(positions) = index.get(norm_cur[cur_pos].as_str()) else {
+                continue;
+            };
+            for &cand_pos in positions {
+                // Skip matches that are strict suffixes of an earlier start.
+                if cur_pos > r_start
+                    && cand_pos > 0
+                    && norm_cur[cur_pos - 1] == norm_cand[cand_pos - 1]
+                {
+                    continue;
+                }
+                let mut len = 0usize;
+                let mut score = 0usize;
+                while cur_pos + len < r_end
+                    && cand_pos + len < norm_cand.len()
+                    && norm_cur[cur_pos + len] == norm_cand[cand_pos + len]
+                {
+                    score = score.saturating_add(alnum_cur[cur_pos + len]);
+                    len += 1;
+                }
+                if score >= threshold
+                    && len > 0
+                    && best.is_none_or(|b| (score, len) > (b.score, b.len))
+                {
+                    *best = Some(CandidateMatch {
+                        score,
+                        len,
+                        cand_idx,
+                        cur_start: cur_pos,
+                        cand_start: cand_pos,
+                    });
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Migrate remaining lines attributed to `(current_id, current_file)` to the
+/// highest-scoring contiguous matching blocks streamed one candidate at a time
+/// (for `-M` or `-C`), keeping peak working memory O(single candidate file)
+/// while delegating candidate filtering and `CopyScanBudget` accounting to
+/// `load_candidate`.
+#[allow(clippy::too_many_arguments)]
+fn migrate_chunks_streaming<FName, FLoad>(
+    blame_lines: &mut [LineBlame],
+    current_id: ObjectHash,
+    current_file: &str,
+    current_lines: &[String],
+    parent_id: ObjectHash,
+    parent_commit: &Commit,
+    candidate_count: usize,
+    candidate_name: FName,
+    mut load_candidate: FLoad,
+    threshold: usize,
+    ignore_whitespace: bool,
+) -> Result<Vec<String>, BlameError>
+where
+    FName: Fn(usize) -> String,
+    FLoad: FnMut(usize) -> Result<Option<Arc<[String]>>, BlameError>,
+{
+    use std::collections::{BTreeSet, HashSet};
+
+    let unattributed_indices: BTreeSet<usize> = blame_lines
+        .iter()
+        .filter(|b| b.commit_id == current_id && b.source_file == current_file)
+        .filter_map(|b| {
+            let idx = b.orig_line_number.checked_sub(1)?;
+            (idx < current_lines.len()).then_some(idx)
+        })
+        .collect();
+    if unattributed_indices.is_empty() || candidate_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Group unattributed line indices into contiguous disjoint ranges `[start, end)`.
+    let mut pending_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut iter = unattributed_indices.into_iter();
+    if let Some(first) = iter.next() {
+        let mut r_start = first;
+        let mut r_end = first + 1;
+        for idx in iter {
+            if idx == r_end {
+                r_end += 1;
+            } else {
+                pending_ranges.push((r_start, r_end));
+                r_start = idx;
+                r_end = idx + 1;
+            }
+        }
+        pending_ranges.push((r_start, r_end));
+    }
+
+    let owned_norm_cur: Vec<String>;
+    let norm_cur: &[String] = if ignore_whitespace {
+        owned_norm_cur = current_lines
+            .iter()
+            .map(|l| normalize_for_whitespace(l))
+            .collect();
+        &owned_norm_cur
+    } else {
+        current_lines
+    };
+    let alnum_cur: Vec<usize> = current_lines.iter().map(|l| alnum_count(l)).collect();
+
+    // Round 1 streams directly over `0..candidate_count` without allocating a
+    // full `Vec<usize>` of all candidate indices; subsequent sub-range rounds
+    // only revisit the subset that shared at least one line with `pending_ranges`.
+    let mut active_candidates: Option<Vec<usize>> = None;
+    let mut migrated_files: BTreeSet<String> = BTreeSet::new();
+
+    while !pending_ranges.is_empty() {
+        if active_candidates.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+        let needed_lines: HashSet<&str> = pending_ranges
+            .iter()
+            .flat_map(|&(r_start, r_end)| norm_cur[r_start..r_end].iter().map(String::as_str))
+            .collect();
+        let mut best_per_range: Vec<Option<CandidateMatch>> = vec![None; pending_ranges.len()];
+        let mut next_active_candidates: Vec<usize> = Vec::new();
+
+        let mut process_candidate = |cand_idx: usize| -> Result<(), BlameError> {
+            let Some(candidate_lines) = load_candidate(cand_idx)? else {
+                return Ok(());
+            };
+            if candidate_lines.is_empty() {
+                return Ok(());
+            }
+            let had_overlap = score_candidate_against_ranges(
+                cand_idx,
+                &candidate_lines,
+                norm_cur,
+                &alnum_cur,
+                &pending_ranges,
+                &needed_lines,
+                threshold,
+                ignore_whitespace,
+                &mut best_per_range,
+            );
+            if had_overlap {
+                next_active_candidates.push(cand_idx);
+            }
+            Ok(())
+        };
+
+        match &active_candidates {
+            None => {
+                for cand_idx in 0..candidate_count {
+                    process_candidate(cand_idx)?;
+                }
+            }
+            Some(indices) => {
+                for &cand_idx in indices {
+                    process_candidate(cand_idx)?;
+                }
+            }
+        }
+
+        let mut next_pending_ranges: Vec<(usize, usize)> = Vec::new();
+        for (&(r_start, r_end), maybe_best) in pending_ranges.iter().zip(best_per_range) {
+            let Some(best) = maybe_best else {
+                continue;
+            };
+            let best_file = candidate_name(best.cand_idx);
+            let mut moved_any = false;
+            for blame in blame_lines.iter_mut() {
+                if blame.commit_id != current_id || blame.source_file != current_file {
+                    continue;
+                }
+                let Some(cur_idx) = blame.orig_line_number.checked_sub(1) else {
+                    continue;
+                };
+                if cur_idx >= best.cur_start && cur_idx < best.cur_start + best.len {
+                    let offset = cur_idx - best.cur_start;
+                    blame.commit_id = parent_id;
+                    blame.source_file = best_file.clone();
+                    blame.orig_line_number = best.cand_start + offset + 1;
+                    blame.author = parent_commit.author.name.clone();
+                    blame.author_email = parent_commit.author.email.clone();
+                    blame.author_tz = parent_commit.author.timezone.clone();
+                    blame.timestamp = parent_commit.author.timestamp as i64;
+                    moved_any = true;
+                }
+            }
+            if moved_any {
+                migrated_files.insert(best_file);
+            }
+            if best.cur_start > r_start {
+                next_pending_ranges.push((r_start, best.cur_start));
+            }
+            if best.cur_start + best.len < r_end {
+                next_pending_ranges.push((best.cur_start + best.len, r_end));
+            }
+        }
+
+        pending_ranges = next_pending_ranges;
+        active_candidates = Some(next_active_candidates);
+    }
+
+    Ok(migrated_files.into_iter().collect())
+}
+
+/// Core BFS blame history walk over `store`, propagating all object-store
+/// failures and failing closed when `limits.max_walk_steps` or
+/// `limits.max_copy_scan_bytes` is exceeded.
+#[allow(clippy::too_many_arguments)]
+fn walk_blame_history(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    commit_id: ObjectHash,
+    commit_obj: &Commit,
+    target_file: &str,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    limits: BlameLimits,
+) -> Result<(), BlameError> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut queue: VecDeque<(ObjectHash, Commit, String)> = VecDeque::new();
+    let mut in_queue: HashSet<(ObjectHash, String)> = HashSet::new();
+    let mut total_steps = 0usize;
+    let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
+
+    let start_key = (commit_id, target_file.to_string());
+    in_queue.insert(start_key);
+    queue.push_back((commit_id, commit_obj.clone(), target_file.to_string()));
+
+    while let Some((current_id, current_commit, current_file)) = queue.pop_front() {
+        let node_key = (current_id, current_file.clone());
+        in_queue.remove(&node_key);
+
+        if excluded_commits.contains(&current_id) {
+            continue;
+        }
+        if !blame_lines
+            .iter()
+            .any(|b| b.commit_id == current_id && b.source_file == current_file)
+        {
+            continue;
+        }
+
+        let parent_ids = shallow.parents_for_walk(&current_id, &current_commit.parent_commit_ids);
+        if parent_ids.is_empty() {
+            continue;
+        }
+
+        total_steps += 1;
+        if total_steps > limits.max_walk_steps {
+            return Err(BlameError::WalkLimitExceeded(limits.max_walk_steps));
+        }
+
+        let Some(current_blob_id) =
+            cache.lookup_blob_in_tree(store, &current_commit.tree_id, &current_file)?
+        else {
+            continue;
+        };
+        let current_lines = cache.blob_lines(store, &current_blob_id)?;
+        if current_lines.is_empty() {
+            continue;
+        }
+
+        let mut cur_to_final: Vec<Vec<usize>> = vec![Vec::new(); current_lines.len()];
+        for (final_idx, blame) in blame_lines.iter().enumerate() {
+            if blame.commit_id == current_id
+                && blame.source_file == current_file
+                && let Some(line_idx) = blame.orig_line_number.checked_sub(1)
+                && let Some(slot) = cur_to_final.get_mut(line_idx)
+            {
+                slot.push(final_idx);
+            }
+        }
+
+        let mut loaded_parents: Vec<(ObjectHash, Commit, Option<ObjectHash>)> = Vec::new();
+        for &parent_id in parent_ids {
+            if parent_id == current_id {
+                continue;
+            }
+            let parent_commit = store.load_commit(&parent_id)?;
+            let parent_blob =
+                cache.lookup_blob_in_tree(store, &parent_commit.tree_id, &current_file)?;
+
+            if let Some(parent_blob_id) = parent_blob {
+                let parent_lines = cache.blob_lines(store, &parent_blob_id)?;
+                if !parent_lines.is_empty() {
+                    let owned_diff_parent: Vec<String>;
+                    let owned_diff_current: Vec<String>;
+                    let (diff_parent, diff_current): (&[String], &[String]) = if ignore_whitespace {
+                        owned_diff_parent = parent_lines
+                            .iter()
+                            .map(|l| normalize_for_whitespace(l))
+                            .collect();
+                        owned_diff_current = current_lines
+                            .iter()
+                            .map(|l| normalize_for_whitespace(l))
+                            .collect();
+                        (&owned_diff_parent, &owned_diff_current)
+                    } else {
+                        (&parent_lines, &current_lines)
+                    };
+                    let equal_pairs = if minimal {
+                        raw_myers_equal_pairs(diff_parent, diff_current)
+                    } else {
+                        compute_equal_pairs(compute_diff(diff_parent, diff_current))
+                    };
+                    let mut migrated_any = false;
+                    for (old_line, new_line) in equal_pairs {
+                        let Some(final_indices) = new_line
+                            .checked_sub(1)
+                            .and_then(|idx| cur_to_final.get(idx))
+                        else {
+                            continue;
+                        };
+                        let parent_line = old_line
+                            .checked_sub(1)
+                            .and_then(|idx| parent_lines.get(idx));
+                        for &final_idx in final_indices {
+                            if let Some(blame) = blame_lines.get_mut(final_idx)
+                                && blame.commit_id == current_id
+                                && blame.source_file == current_file
+                            {
+                                let is_match = if ignore_whitespace {
+                                    let blame_key = normalize_for_whitespace(&blame.content);
+                                    parent_line.map(|l| normalize_for_whitespace(l))
+                                        == Some(blame_key)
+                                } else {
+                                    parent_line == Some(&blame.content)
+                                };
+                                if is_match {
+                                    blame.commit_id = parent_id;
+                                    blame.orig_line_number = old_line;
+                                    blame.author = parent_commit.author.name.clone();
+                                    blame.author_email = parent_commit.author.email.clone();
+                                    blame.author_tz = parent_commit.author.timezone.clone();
+                                    blame.timestamp = parent_commit.author.timestamp as i64;
+                                    migrated_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if migrated_any {
+                        let next_key = (parent_id, current_file.clone());
+                        if in_queue.insert(next_key) {
+                            queue.push_back((
+                                parent_id,
+                                parent_commit.clone(),
+                                current_file.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            loaded_parents.push((parent_id, parent_commit, parent_blob));
+        }
+
+        // Pass 2: `-M` (same-file moved lines) and `-C` / `-C -C` / `-C -C -C`
+        // (cross-file copied lines) for lines still attributed to `(current_id, current_file)`.
+        if copy_move.move_threshold.is_none() && copy_move.copy_level == 0 {
+            continue;
+        }
+        if !blame_lines
+            .iter()
+            .any(|b| b.commit_id == current_id && b.source_file == current_file)
+        {
+            continue;
+        }
+
+        if let Some(move_thresh) = copy_move.move_threshold {
+            for (parent_id, parent_commit, parent_blob) in &loaded_parents {
+                let Some(parent_blob_id) = parent_blob else {
+                    continue;
+                };
+                let parent_lines = cache.blob_lines(store, parent_blob_id)?;
+                if parent_lines.is_empty() {
+                    continue;
+                }
+                let migrated = migrate_chunks_streaming(
+                    blame_lines,
+                    current_id,
+                    &current_file,
+                    &current_lines,
+                    *parent_id,
+                    parent_commit,
+                    1,
+                    |_| current_file.clone(),
+                    |_| Ok(Some(Arc::clone(&parent_lines))),
+                    move_thresh,
+                    ignore_whitespace,
+                )?;
+                for migrated_file in migrated {
+                    let next_key = (*parent_id, migrated_file.clone());
+                    if in_queue.insert(next_key) {
+                        queue.push_back((*parent_id, parent_commit.clone(), migrated_file));
+                    }
+                }
+            }
+        }
+
+        if copy_move.copy_level > 0
+            && blame_lines
+                .iter()
+                .any(|b| b.commit_id == current_id && b.source_file == current_file)
+        {
+            let current_workdir_path = store.resolve_tree_path(&current_file);
+            let needs_current_tree = copy_move.copy_level < 3
+                && loaded_parents.iter().any(|(_, _, parent_blob)| {
+                    !(copy_move.copy_level == 2 && parent_blob.is_none())
+                });
+            let current_entries: Option<Arc<[(std::path::PathBuf, ObjectHash)]>> =
+                if needs_current_tree {
+                    Some(cache.tree_entries(store, &current_commit.tree_id)?)
+                } else {
+                    None
+                };
+            let current_tree_map: Option<std::collections::HashMap<&std::path::Path, ObjectHash>> =
+                current_entries.as_deref().map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(path, hash)| (path.as_path(), *hash))
+                        .collect()
+                });
+
+            for (parent_id, parent_commit, parent_blob) in &loaded_parents {
+                if !blame_lines
+                    .iter()
+                    .any(|b| b.commit_id == current_id && b.source_file == current_file)
+                {
+                    break;
+                }
+                let created_in_commit = parent_blob.is_none();
+                let scan_all_files =
+                    copy_move.copy_level >= 3 || (copy_move.copy_level == 2 && created_in_commit);
+
+                let parent_entries = cache.tree_entries(store, &parent_commit.tree_id)?;
+                if parent_entries.is_empty() {
+                    continue;
+                }
+
+                let migrated = migrate_chunks_streaming(
+                    blame_lines,
+                    current_id,
+                    &current_file,
+                    &current_lines,
+                    *parent_id,
+                    parent_commit,
+                    parent_entries.len(),
+                    |idx| canonical_tree_path(&parent_entries[idx].0),
+                    |idx| {
+                        let (path, blob_hash) = &parent_entries[idx];
+                        copy_budget.charge(tree_entry_scan_cost(path))?;
+                        if path == &current_workdir_path {
+                            return Ok(None);
+                        }
+                        if !scan_all_files
+                            && current_tree_map
+                                .as_ref()
+                                .is_some_and(|map| map.get(path.as_path()) == Some(blob_hash))
+                        {
+                            return Ok(None);
+                        }
+                        cache.candidate_blob_lines(
+                            store,
+                            blob_hash,
+                            &mut copy_budget,
+                            ignore_whitespace,
+                        )
+                    },
+                    copy_move.copy_threshold,
+                    ignore_whitespace,
+                )?;
+                for migrated_file in migrated {
+                    let next_key = (*parent_id, migrated_file.clone());
+                    if in_queue.insert(next_key) {
+                        queue.push_back((*parent_id, parent_commit.clone(), migrated_file));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Compute the per-line attribution.
 ///
 /// Functional scope:
-/// - Resolves positional revision/path arguments and reads the file's lines at
-///   that revision.
-/// - Initialises one [`LineBlame`] per line, blaming everything to the start
-///   commit, then BFS-walks parents. For each `Equal` chunk in the diff to a
-///   parent, lines whose content still matches inherit the parent's commit
-///   id, author, and timestamp.
-/// - Applies the optional `-L` filter as a final pass.
-///
-/// Boundary conditions:
-/// - Empty target file -> returns an empty [`BlameOutput`] without walking
-///   history.
-/// - Shallow-boundary commits are treated as roots via [`ShallowSet`]; failed
-///   parent loads below a missing shallow file are still skipped so blame can
-///   produce a partial answer.
-/// - Bad `-L` ranges produce [`BlameError::InvalidLineRange`] or
-///   [`BlameError::LineRangeFatal`].
+/// - Resolves positional revision/path arguments (including `^<rev>` excluded
+///   boundaries) and reads the file's lines at the positive start revision.
+/// - Applies optional `-L` range selection before walking history so only
+///   selected lines are tracked (while diffs run on full file contents so
+///   `orig_line_number` stays exact).
+/// - Iteratively BFS-walks parents via `ShallowSet::parents_for_walk`, stopping
+///   at shallow roots and excluded boundary commits (`^<rev>`).
+/// - Runs same-file `-M` and 3-level cross-file `-C` / `-C -C` / `-C -C -C`
+///   copy detection during the walk so copied blocks continue tracing through
+///   their source file's history.
 async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
-    validate_positional_structure(&args.positionals, &args.after_dash_dash)?;
+    run_blame_with_limits(args, BlameLimits::default()).await
+}
+
+async fn run_blame_with_limits(
+    args: &BlameArgs,
+    limits: BlameLimits,
+) -> Result<BlameOutput, BlameError> {
+    let maybe_stolen_score = args.positionals.is_empty()
+        && args.after_dash_dash.is_empty()
+        && (args
+            .detect_copies
+            .last()
+            .is_some_and(|v| !v.is_empty() && !v.bytes().all(|b| b.is_ascii_digit()))
+            || args
+                .detect_moves
+                .as_deref()
+                .is_some_and(|v| !v.is_empty() && !v.bytes().all(|b| b.is_ascii_digit())));
+    if !maybe_stolen_score {
+        validate_positional_structure(&args.positionals, &args.after_dash_dash)?;
+    }
+
     util::require_repo().map_err(|_| BlameError::NotInRepo)?;
+    let (positionals, detect_moves, detect_copies) = normalize_stolen_score_positional(args).await;
+    validate_positional_structure(&positionals, &args.after_dash_dash)?;
+    let copy_move = parse_copy_move_config(detect_moves.as_deref(), &detect_copies)?;
+
     let shallow = ShallowSet::load().map_err(|error| BlameError::Shallow(error.to_string()))?;
 
-    let (target, commit_id) =
-        resolve_blame_target(&args.positionals, &args.after_dash_dash).await?;
+    let (target, commit_id, excluded_ids) =
+        resolve_blame_target(&positionals, &args.after_dash_dash).await?;
     let target_file = &target.path;
     let target_rev_label = target.positive.as_deref().unwrap_or("HEAD");
 
-    let commit_obj = load_object::<Commit>(&commit_id).map_err(|e| BlameError::ObjectLoad {
-        kind: "commit",
-        object_id: commit_id.to_string(),
-        detail: e.to_string(),
-    })?;
+    let store = RepoObjectStore;
+    let commit_obj = store.load_commit(&commit_id)?;
 
-    let target_lines = get_file_lines(&commit_obj, target_file, target_rev_label)?;
+    let mut cache = BlameObjectCache::with_limits(limits);
+    let target_blob_id = cache
+        .lookup_blob_in_tree(&store, &commit_obj.tree_id, target_file)?
+        .ok_or_else(|| BlameError::FileNotFound {
+            path: target_file.clone(),
+            revision: target_rev_label.to_string(),
+        })?;
+    let target_lines = cache.blob_lines(&store, &target_blob_id)?;
 
     if target_lines.is_empty() {
         return Ok(BlameOutput {
@@ -834,11 +2446,12 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
         });
     }
 
-    let mut blame_lines: Vec<LineBlame> = target_lines
+    let all_blame_lines: Vec<LineBlame> = target_lines
         .iter()
         .enumerate()
         .map(|(idx, content)| LineBlame {
             line_number: idx + 1,
+            orig_line_number: idx + 1,
             commit_id,
             author: commit_obj.author.name.clone(),
             author_email: commit_obj.author.email.clone(),
@@ -846,177 +2459,79 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
             timestamp: commit_obj.author.timestamp as i64,
             content: content.clone(),
             boundary: false,
+            excluded_boundary: false,
             source_file: target_file.clone(),
         })
         .collect();
 
-    use std::collections::VecDeque;
-    // One BFS frame: a commit, its version of the file, and the line-number
-    // mapping from that version to the final target file.
-    type WalkFrame = (ObjectHash, Commit, Vec<String>, Vec<Option<usize>>);
-    // Each queue entry carries `cur_to_final`: for every line of that commit's
-    // version of the file, the index of the line it became in the final target
-    // file (or `None` if it does not survive to the target). Diff line numbers
-    // are positions in the *current* commit, so they must be remapped through
-    // this table to reach the right `blame_lines` slot — a direct `new_line - 1`
-    // index is wrong once an intervening commit inserts or deletes lines above.
-    let init_map: Vec<Option<usize>> = (0..target_lines.len()).map(Some).collect();
-    let mut queue: VecDeque<WalkFrame> = VecDeque::new();
-    queue.push_back((commit_id, commit_obj.clone(), target_lines, init_map));
-
-    while let Some((current_id, current_commit, current_lines, cur_to_final)) = queue.pop_front() {
-        if !blame_lines.iter().any(|b| b.commit_id == current_id) {
-            continue;
-        }
-
-        for parent_id in shallow.parents_for_walk(&current_id, &current_commit.parent_commit_ids) {
-            let parent_commit = match load_object::<Commit>(parent_id) {
-                Ok(obj) => obj,
-                Err(_) => continue,
-            };
-
-            let parent_revision = parent_id.to_string();
-            let parent_lines = match get_file_lines(&parent_commit, target_file, &parent_revision) {
-                Ok(lines) if !lines.is_empty() => lines,
-                _ => continue,
-            };
-
-            // Carry the final-line mapping back to the parent: a line that is
-            // `Equal` between parent and current keeps the same final position.
-            let mut parent_to_final: Vec<Option<usize>> = vec![None; parent_lines.len()];
-
-            // With `-w`, diff on whitespace-normalized copies so a line that
-            // differs only in whitespace is treated as unchanged and attributed
-            // to the parent. The default path diffs the borrowed line vectors
-            // directly (no copy); the original lines are always kept for display.
-            let (diff_parent, diff_current): (Vec<String>, Vec<String>) = if args.ignore_whitespace
-            {
-                (
-                    parent_lines
-                        .iter()
-                        .map(|l| normalize_for_whitespace(l))
-                        .collect(),
-                    current_lines
-                        .iter()
-                        .map(|l| normalize_for_whitespace(l))
-                        .collect(),
-                )
-            } else {
-                (parent_lines.clone(), current_lines.clone())
-            };
-            // `--minimal` swaps the bounded Myers for `similar`'s minimum-edit
-            // RawMyers; only the equal-line pairs are consumed below.
-            let equal_pairs = if args.minimal {
-                raw_myers_equal_pairs(&diff_parent, &diff_current)
-            } else {
-                compute_equal_pairs(compute_diff(&diff_parent, &diff_current))
-            };
-            for (old_line, new_line) in equal_pairs {
-                {
-                    // Remap the current-commit line number to the final target
-                    // line via this commit's mapping (identity for the target).
-                    let Some(Some(final_idx)) = cur_to_final.get(new_line - 1).copied() else {
-                        continue;
-                    };
-                    if let Some(slot) = parent_to_final.get_mut(old_line - 1) {
-                        *slot = Some(final_idx);
-                    }
-                    if let Some(blame) = blame_lines.get_mut(final_idx)
-                        && blame.commit_id == current_id
-                    {
-                        // Compare the parent line against the blamed line using
-                        // the same normalization the diff used, so `-w` matches
-                        // whitespace-only differences. The default path compares
-                        // borrowed strings directly (no allocation per line).
-                        let parent_line = parent_lines.get(old_line - 1);
-                        let is_match = if args.ignore_whitespace {
-                            let blame_key = normalize_for_whitespace(&blame.content);
-                            parent_line.map(|l| normalize_for_whitespace(l)) == Some(blame_key)
-                        } else {
-                            parent_line == Some(&blame.content)
-                        };
-                        if is_match {
-                            blame.commit_id = *parent_id;
-                            blame.author = parent_commit.author.name.clone();
-                            blame.author_email = parent_commit.author.email.clone();
-                            blame.author_tz = parent_commit.author.timezone.clone();
-                            blame.timestamp = parent_commit.author.timestamp as i64;
-                        }
-                    }
-                }
-            }
-            queue.push_back((
-                *parent_id,
-                parent_commit.clone(),
-                parent_lines,
-                parent_to_final,
-            ));
-        }
-    }
-
-    if args.detect_moves.is_some() || !args.detect_copies.is_empty() {
-        detect_moved_lines(
-            &mut blame_lines,
-            &commit_obj,
-            target_file,
-            &shallow,
-            args.detect_moves.as_deref(),
-            &args.detect_copies,
-            args.ignore_whitespace,
-        )?;
-    }
-
-    let mut filtered_lines = if args.line_range.is_empty() {
-        blame_lines
+    // Restrict tracked lines to `-L` before walking history (matching Git's
+    // blame scoreboard), while keeping full blobs for diff alignment.
+    let mut blame_lines = if args.line_range.is_empty() {
+        all_blame_lines
     } else {
         let mut selected: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for range in &args.line_range {
             let (start, end) =
-                parse_line_range(range, &blame_lines).map_err(|error| match error {
+                parse_line_range(range, &all_blame_lines).map_err(|error| match error {
                     LineRangeError::Invalid(message) => BlameError::InvalidLineRange(message),
                     LineRangeError::Fatal(message) => BlameError::LineRangeFatal(message),
                     LineRangeError::StartOutOfBounds => BlameError::LineRangeStartOutOfBounds {
                         path: target_file.clone(),
-                        lines: blame_lines.len(),
-                        plural: if blame_lines.len() == 1 { "" } else { "s" },
+                        lines: all_blame_lines.len(),
+                        plural: if all_blame_lines.len() == 1 { "" } else { "s" },
                     },
                 })?;
             selected.extend(start..=end);
         }
-        blame_lines
+        all_blame_lines
             .into_iter()
             .filter(|b| selected.contains(&b.line_number))
             .collect::<Vec<_>>()
     };
 
-    // Boundary commits: roots of the (shallow) walk. Resolve once per commit.
-    let mut boundary_cache: std::collections::HashMap<ObjectHash, bool> =
+    let excluded_commits =
+        collect_excluded_ancestors(&store, &excluded_ids, &shallow, limits.max_walk_steps)?;
+
+    walk_blame_history(
+        &store,
+        &mut cache,
+        commit_id,
+        &commit_obj,
+        target_file,
+        &mut blame_lines,
+        &excluded_commits,
+        &shallow,
+        copy_move,
+        args.ignore_whitespace,
+        args.minimal,
+        limits,
+    )?;
+
+    // Boundary commits: roots of the (shallow) walk OR excluded `^<rev>`
+    // commits. Resolve once per attributing commit.
+    let mut root_cache: std::collections::HashMap<ObjectHash, bool> =
         std::collections::HashMap::new();
-    for line in &mut filtered_lines {
-        let is_boundary = match boundary_cache.get(&line.commit_id) {
-            Some(boundary) => *boundary,
+    for line in &mut blame_lines {
+        let is_excluded_boundary = excluded_commits.contains(&line.commit_id);
+        let is_root = match root_cache.get(&line.commit_id) {
+            Some(is_root) => *is_root,
             None => {
-                let commit = load_object::<Commit>(&line.commit_id).map_err(|error| {
-                    BlameError::ObjectLoad {
-                        kind: "commit",
-                        object_id: line.commit_id.to_string(),
-                        detail: error.to_string(),
-                    }
-                })?;
-                let boundary = shallow
+                let commit = store.load_commit(&line.commit_id)?;
+                let root = shallow
                     .parents_for_walk(&commit.id, &commit.parent_commit_ids)
                     .is_empty();
-                boundary_cache.insert(line.commit_id, boundary);
-                boundary
+                root_cache.insert(line.commit_id, root);
+                root
             }
         };
-        line.boundary = is_boundary;
+        line.excluded_boundary = is_excluded_boundary;
+        line.boundary = is_excluded_boundary || is_root;
     }
 
     Ok(BlameOutput {
         file: target_file.clone(),
         revision: commit_id.to_string(),
-        lines: filtered_lines
+        lines: blame_lines
             .into_iter()
             .map(|line| {
                 let hash = line.commit_id.to_string();
@@ -1029,69 +2544,38 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
                     date: format_blame_date(line.timestamp, args.date.as_deref()),
                     timestamp: line.timestamp,
                     content: line.content,
+                    orig_line_number: line.orig_line_number,
                     author_tz: line.author_tz,
                     boundary: line.boundary,
+                    excluded_boundary: line.excluded_boundary,
                     source_file: line.source_file,
                 }
             })
             .collect(),
     })
 }
-/// Read `file_path` at `commit` and return its lines (without trailing
-/// newlines).
-///
-/// Boundary conditions:
-/// - Returns [`BlameError::FileNotFound`] if the path is absent in the tree.
-/// - Non-UTF-8 blobs are decoded with `from_utf8_lossy`, replacing invalid
-///   sequences with U+FFFD.
-fn get_file_lines(
-    commit: &Commit,
-    file_path: &str,
-    revision: &str,
-) -> Result<Vec<String>, BlameError> {
-    let tree = load_object::<Tree>(&commit.tree_id).map_err(|e| BlameError::ObjectLoad {
-        kind: "tree",
-        object_id: commit.tree_id.to_string(),
-        detail: e.to_string(),
-    })?;
 
-    let plain_items = tree.get_plain_items()?;
-    let target_path = util::to_workdir_path(file_path);
-
-    let blob_hash = plain_items
-        .iter()
-        .find(|(path, _)| path == &target_path)
-        .map(|(_, hash)| hash)
-        .ok_or_else(|| BlameError::FileNotFound {
-            path: file_path.to_string(),
-            revision: revision.to_string(),
-        })?;
-
-    let blob = load_object::<Blob>(blob_hash).map_err(|e| BlameError::ObjectLoad {
-        kind: "blob",
-        object_id: blob_hash.to_string(),
-        detail: e.to_string(),
-    })?;
-
-    let content = String::from_utf8_lossy(&blob.data);
-    Ok(content.lines().map(|s| s.to_string()).collect())
+/// Returns whether two adjacent output lines belong to the same contiguous
+/// porcelain / incremental group: identical commit OID, identical source file,
+/// and both original and final line numbers incrementing by exactly 1.
+fn is_contiguous_porcelain_group(prev: &BlameLine, curr: &BlameLine) -> bool {
+    curr.hash == prev.hash
+        && curr.source_file == prev.source_file
+        && prev.orig_line_number.checked_add(1) == Some(curr.orig_line_number)
+        && prev.line_number.checked_add(1) == Some(curr.line_number)
 }
 
-/// Format an epoch second as RFC 3339 (UTC). Falls back to the raw integer
-/// when the timestamp is outside chrono's representable range.
 /// Render blame output in Git's porcelain format. With `line_porcelain`, the
 /// commit metadata header is repeated for every line; otherwise it is printed
-/// once per commit (subsequent lines from that commit print only the SHA header
-/// and the content). The commit metadata is read by reloading each attributing
-/// commit. NOTE: the original line number is approximated by the final line
-/// number — the blame walk does not track per-commit origin line numbers.
+/// once per commit (subsequent groups from the same commit omit metadata unless
+/// `source_file` changed, in which case `filename` is re-emitted).
 fn render_blame_porcelain(
     result: &BlameOutput,
     _file: &str,
     line_porcelain: bool,
     show_root: bool,
 ) -> CliResult<()> {
-    use std::{collections::HashSet, io::Write};
+    use std::{collections::HashMap, io::Write};
 
     let shallow = ShallowSet::load().map_err(|error| {
         CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
@@ -1101,31 +2585,31 @@ fn render_blame_porcelain(
             )
     })?;
     let lines = &result.lines;
-    // For each line, record the group size when it starts a new consecutive run
-    // of lines from the same commit (Git prints this count on the group's first
-    // line only).
+    // Record group size on the first line of each contiguous run (same OID,
+    // same source file, and consecutive orig + final line numbers).
     let mut group_start_size: Vec<Option<usize>> = vec![None; lines.len()];
     let mut i = 0;
     while i < lines.len() {
         let mut j = i + 1;
-        while j < lines.len() && lines[j].hash == lines[i].hash {
+        while j < lines.len() && is_contiguous_porcelain_group(&lines[j - 1], &lines[j]) {
             j += 1;
         }
         group_start_size[i] = Some(j - i);
         i = j;
     }
 
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut emitted_filename: HashMap<String, String> = HashMap::new();
     let mut buf = String::new();
     for (idx, line) in lines.iter().enumerate() {
         // Header: "<sha> <orig-line> <final-line> [<group-size>]".
-        let (orig, final_no) = (line.line_number, line.line_number);
+        let (orig, final_no) = (line.orig_line_number, line.line_number);
         match group_start_size[idx] {
             Some(n) => buf.push_str(&format!("{} {orig} {final_no} {n}\n", line.hash)),
             None => buf.push_str(&format!("{} {orig} {final_no}\n", line.hash)),
         }
 
-        if line_porcelain || emitted.insert(line.hash.clone()) {
+        let first_for_commit = !emitted_filename.contains_key(&line.hash);
+        if line_porcelain || first_for_commit {
             let hash =
                 crate::internal::object_format::parse_repo_oid(&line.hash).map_err(|_| {
                     CliError::fatal(format!("invalid blame commit hash '{}'", line.hash))
@@ -1152,18 +2636,31 @@ fn render_blame_porcelain(
             buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
             buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
             buf.push_str(&format!("summary {summary}\n"));
-            if line.boundary && !show_root {
+            let effective_boundary = is_effective_boundary(line, show_root);
+            if effective_boundary {
                 buf.push_str("boundary\n");
             } else if !line.boundary
                 && let Some(parent_id) = shallow
                     .parents_for_walk(&commit.id, &commit.parent_commit_ids)
                     .first()
-                && let Ok(parent_commit) = load_object::<Commit>(parent_id)
-                && tree_contains_path(&parent_commit, &line.source_file)
             {
-                buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                let parent_commit = load_object::<Commit>(parent_id).map_err(|e| {
+                    CliError::fatal(format!("failed to load commit {parent_id}: {e}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                if tree_contains_path_checked(&parent_commit, &line.source_file)
+                    .map_err(CliError::from)?
+                {
+                    buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                }
             }
             buf.push_str(&format!("filename {}\n", line.source_file));
+            emitted_filename.insert(line.hash.clone(), line.source_file.clone());
+        } else if emitted_filename.get(&line.hash).map(String::as_str)
+            != Some(line.source_file.as_str())
+        {
+            buf.push_str(&format!("filename {}\n", line.source_file));
+            emitted_filename.insert(line.hash.clone(), line.source_file.clone());
         }
         buf.push_str(&format!("\t{}\n", line.content));
     }
@@ -1179,25 +2676,32 @@ fn render_blame_porcelain(
     }
 }
 
-/// Git's `--incremental` format: one header + metadata block per consecutive
+/// Git's `--incremental` format: one header + metadata block per contiguous
 /// group, `boundary` for boundary commits, and a single trailing `filename`.
-fn render_blame_incremental(result: &BlameOutput, file: &str) -> CliResult<()> {
+fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<()> {
     use std::{collections::HashSet, io::Write};
 
+    let shallow = ShallowSet::load().map_err(|error| {
+        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint(
+                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
+            )
+    })?;
     let lines = &result.lines;
     let mut buf = String::new();
     let mut emitted: HashSet<String> = HashSet::new();
     let mut index = 0;
     while index < lines.len() {
         let mut end = index + 1;
-        while end < lines.len() && lines[end].hash == lines[index].hash {
+        while end < lines.len() && is_contiguous_porcelain_group(&lines[end - 1], &lines[end]) {
             end += 1;
         }
         let line = &lines[index];
         buf.push_str(&format!(
             "{} {} {} {}\n",
             line.hash,
-            line.line_number,
+            line.orig_line_number,
             line.line_number,
             end - index
         ));
@@ -1222,13 +2726,23 @@ fn render_blame_incremental(result: &BlameOutput, file: &str) -> CliResult<()> {
             buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
             buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
             buf.push_str(&format!("summary {summary}\n"));
-            if line.boundary {
+            let effective_boundary = is_effective_boundary(line, show_root);
+            if effective_boundary {
                 buf.push_str("boundary\n");
-            }
-            // Porcelain prints the recorded parent line (SHALLOW-DISPLAY).
-            if let Some(parent) = commit.parent_commit_ids.first() {
-                // SHALLOW-DISPLAY: recorded parent, not walk edge.
-                buf.push_str(&format!("previous {parent} {file}\n"));
+            } else if !line.boundary
+                && let Some(parent_id) = shallow
+                    .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                    .first()
+            {
+                let parent_commit = load_object::<Commit>(parent_id).map_err(|e| {
+                    CliError::fatal(format!("failed to load commit {parent_id}: {e}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                if tree_contains_path_checked(&parent_commit, &line.source_file)
+                    .map_err(CliError::from)?
+                {
+                    buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                }
             }
         }
         buf.push_str(&format!("filename {}\n", line.source_file));
@@ -1251,123 +2765,6 @@ fn format_blame_date(timestamp: i64, mode: Option<&str>) -> String {
         Some(mode) => crate::internal::log::formatter::format_timestamp_with(timestamp, mode),
         None => format_blame_timestamp(timestamp),
     }
-}
-
-/// Re-attribute lines that were moved or copied from another file in a parent
-/// revision. One step deep; repeated `-C` widens nothing further (documented
-/// narrowing of Git's recursive detection).
-fn parse_move_score(raw: Option<&str>) -> Result<usize, BlameError> {
-    match raw {
-        None | Some("") => Ok(20),
-        Some(value) => value.parse::<usize>().map_err(|_| {
-            BlameError::InvalidLineRange(format!("invalid move/copy score '{value}'"))
-        }),
-    }
-}
-
-fn alnum_count(line: &str) -> usize {
-    line.chars().filter(|ch| ch.is_alphanumeric()).count()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn detect_moved_lines(
-    blame_lines: &mut [LineBlame],
-    commit: &Commit,
-    file: &str,
-    shallow: &ShallowSet,
-    move_score: Option<&str>,
-    copy_scores: &[String],
-    ignore_whitespace: bool,
-) -> Result<(), BlameError> {
-    use std::collections::HashMap;
-
-    let target_path = util::to_workdir_path(file);
-    let move_threshold = parse_move_score(move_score)?;
-    let copy_threshold = copy_scores
-        .iter()
-        .map(|score| parse_move_score(Some(score)))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .unwrap_or(20);
-    let detect_copies = !copy_scores.is_empty();
-
-    let normalize = |line: &str| -> String {
-        if ignore_whitespace {
-            normalize_for_whitespace(line)
-        } else {
-            line.to_string()
-        }
-    };
-    struct ContentOwner {
-        id: ObjectHash,
-        name: String,
-        email: String,
-        tz: String,
-        timestamp: i64,
-        source_file: String,
-    }
-    let mut content_owner: HashMap<String, ContentOwner> = HashMap::new();
-    for parent_id in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
-        let parent = match load_object::<Commit>(parent_id) {
-            Ok(parent) => parent,
-            Err(_) => continue,
-        };
-        let tree =
-            load_object::<Tree>(&parent.tree_id).map_err(|error| BlameError::ObjectLoad {
-                kind: "tree",
-                object_id: parent.tree_id.to_string(),
-                detail: error.to_string(),
-            })?;
-        for (path, blob_hash) in tree.get_plain_items()? {
-            let same_file = path == target_path;
-            if !same_file && !detect_copies {
-                continue;
-            }
-            let Ok(blob) = load_object::<Blob>(&blob_hash) else {
-                continue;
-            };
-            let source_file = path.display().to_string();
-            for line in String::from_utf8_lossy(&blob.data).lines() {
-                content_owner
-                    .entry(normalize(line))
-                    .or_insert_with(|| ContentOwner {
-                        id: *parent_id,
-                        name: parent.author.name.clone(),
-                        email: parent.author.email.clone(),
-                        tz: parent.author.timezone.clone(),
-                        timestamp: parent.author.timestamp as i64,
-                        source_file: source_file.clone(),
-                    });
-            }
-        }
-    }
-
-    for blame in blame_lines.iter_mut() {
-        if blame.commit_id != commit.id {
-            continue;
-        }
-        let threshold = if content_owner
-            .get(&normalize(&blame.content))
-            .is_some_and(|owner| owner.source_file == file)
-        {
-            move_threshold
-        } else {
-            copy_threshold
-        };
-        if alnum_count(&blame.content) < threshold {
-            continue;
-        }
-        if let Some(owner) = content_owner.get(&normalize(&blame.content)) {
-            blame.commit_id = owner.id;
-            blame.author = owner.name.clone();
-            blame.author_email = owner.email.clone();
-            blame.author_tz = owner.tz.clone();
-            blame.timestamp = owner.timestamp;
-            blame.source_file = owner.source_file.clone();
-        }
-    }
-    Ok(())
 }
 
 fn format_blame_timestamp(timestamp: i64) -> String {
@@ -1585,6 +2982,7 @@ mod tests {
         (1..=count)
             .map(|n| LineBlame {
                 line_number: n,
+                orig_line_number: n,
                 commit_id: oid,
                 author: "Author".to_string(),
                 author_email: "author@example.com".to_string(),
@@ -1592,6 +2990,7 @@ mod tests {
                 timestamp: 1_700_000_000,
                 content: n.to_string(),
                 boundary: false,
+                excluded_boundary: false,
                 source_file: "nine_lines".to_string(),
             })
             .collect()
@@ -1676,7 +3075,7 @@ mod tests {
         assert_eq!(spec.positive.as_deref(), Some("ambig"));
         assert_eq!(spec.path, "other.txt");
 
-        // Invalid arity & excluded revision fail closed
+        // Invalid arity fails closed
         assert!(matches!(
             resolve_target_spec_with(&[], &[], rev, path),
             Err(BlameError::InvalidArguments(_))
@@ -1689,53 +3088,270 @@ mod tests {
             resolve_target_spec_with(&["a".into(), "b".into(), "c".into()], &[], rev, path),
             Err(BlameError::InvalidArguments(_))
         ));
-        assert!(matches!(
-            resolve_target_spec_with(&["^HEAD".into()], &["file.txt".into()], rev, path),
-            Err(BlameError::InvalidArguments(_))
-        ));
+    }
+
+    #[test]
+    fn resolve_target_spec_parses_excluded_revisions_and_rejects_invalid_forms() {
+        let rev = |s: &str| matches!(s, "HEAD" | "HEAD~1");
+        let path = |s: &str| s == "file.txt";
+
+        // B548-03 AC1 & AC2: `^HEAD file` -> positive=None (defaults to HEAD), excluded=[HEAD]
+        let spec = resolve_target_spec_with(&["^HEAD".into(), "file.txt".into()], &[], rev, path)
+            .expect("^HEAD file");
+        assert_eq!(
+            spec,
+            BlameTargetSpec {
+                positive: None,
+                excluded: vec!["HEAD".into()],
+                path: "file.txt".into(),
+            }
+        );
+
+        // B548-03 AC3 & AC4: `^HEAD -- file` -> positive=None (defaults to HEAD), excluded=[HEAD]
+        let spec = resolve_target_spec_with(&["^HEAD".into()], &["file.txt".into()], rev, path)
+            .expect("^HEAD -- file");
+        assert_eq!(
+            spec,
+            BlameTargetSpec {
+                positive: None,
+                excluded: vec!["HEAD".into()],
+                path: "file.txt".into(),
+            }
+        );
+
+        // B548-03 AC5 & AC6: `HEAD ^HEAD -- file` -> positive=Some(HEAD), excluded=[HEAD]
+        let spec = resolve_target_spec_with(
+            &["HEAD".into(), "^HEAD".into()],
+            &["file.txt".into()],
+            rev,
+            path,
+        )
+        .expect("HEAD ^HEAD -- file");
+        assert_eq!(
+            spec,
+            BlameTargetSpec {
+                positive: Some("HEAD".into()),
+                excluded: vec!["HEAD".into()],
+                path: "file.txt".into(),
+            }
+        );
+
+        // Order variations: `^HEAD~1 HEAD -- file` and `HEAD ^HEAD~1 file`
+        let spec = resolve_target_spec_with(
+            &["^HEAD~1".into(), "HEAD".into()],
+            &["file.txt".into()],
+            rev,
+            path,
+        )
+        .expect("^HEAD~1 HEAD -- file");
+        assert_eq!(spec.positive.as_deref(), Some("HEAD"));
+        assert_eq!(spec.excluded, vec!["HEAD~1".to_string()]);
+        assert_eq!(spec.path, "file.txt");
+
+        let spec = resolve_target_spec_with(
+            &["HEAD".into(), "^HEAD~1".into(), "file.txt".into()],
+            &[],
+            rev,
+            path,
+        )
+        .expect("HEAD ^HEAD~1 file");
+        assert_eq!(spec.positive.as_deref(), Some("HEAD"));
+        assert_eq!(spec.excluded, vec!["HEAD~1".to_string()]);
+        assert_eq!(spec.path, "file.txt");
+
+        // Reject unsupported forms fail-closed
+        for (pos, dd) in [
+            (vec!["^HEAD"], vec![]),
+            (vec!["file.txt", "^HEAD"], vec![]),
+            (vec!["^"], vec!["file.txt"]),
+            (vec!["^HEAD", "^HEAD~1"], vec!["file.txt"]),
+            (vec!["HEAD", "HEAD~1"], vec!["file.txt"]),
+            (vec!["HEAD~1..HEAD"], vec!["file.txt"]),
+        ] {
+            let pos: Vec<String> = pos.into_iter().map(str::to_string).collect();
+            let dd: Vec<String> = dd.into_iter().map(str::to_string).collect();
+            assert!(
+                matches!(
+                    resolve_target_spec_with(&pos, &dd, rev, path),
+                    Err(BlameError::InvalidArguments(_))
+                ),
+                "expected InvalidArguments for pos={pos:?} dd={dd:?}"
+            );
+        }
     }
 
     #[test]
     fn format_hash_column_matches_git_abbrev_widths() {
         let full = "0123456789abcdef0123456789abcdef01234567";
         let short = &full[..8];
-        let style = |abbrev: Option<usize>, has_caret_boundary: bool| HashColumnStyle {
-            has_caret_boundary,
-            show_root: false,
-            blank_boundary: false,
-            long: false,
-            no_abbrev: false,
-            abbrev,
+        let style = |abbrev: Option<usize>, has_caret_boundary: bool, blank_boundary: bool| {
+            HashColumnStyle {
+                has_caret_boundary,
+                blank_boundary,
+                long: false,
+                no_abbrev: false,
+                abbrev,
+            }
         };
 
         assert_eq!(
-            format_hash_column(full, short, true, &style(Some(30), true)).len(),
+            format_hash_column(full, short, true, &style(Some(30), true, false)).len(),
             31
         );
         assert_eq!(
-            format_hash_column(full, short, false, &style(Some(30), true)).len(),
+            format_hash_column(full, short, false, &style(Some(30), true, false)).len(),
             31
         );
         assert_eq!(
-            format_hash_column(full, short, true, &style(Some(40), true)).len(),
+            format_hash_column(full, short, true, &style(Some(40), true, false)).len(),
             40
         );
         assert_eq!(
-            format_hash_column(full, short, false, &style(Some(40), true)).len(),
+            format_hash_column(full, short, false, &style(Some(40), true, false)).len(),
             40
         );
         assert_eq!(
-            format_hash_column(full, short, true, &style(Some(9000), true)).len(),
+            format_hash_column(full, short, true, &style(Some(9000), true, false)).len(),
             41
         );
         assert_eq!(
-            format_hash_column(full, short, false, &style(Some(9000), true)).len(),
+            format_hash_column(full, short, false, &style(Some(9000), true, false)).len(),
             40
         );
         assert_eq!(
-            format_hash_column(full, short, false, &style(Some(12), false)).len(),
+            format_hash_column(full, short, false, &style(Some(12), false, false)).len(),
             12
         );
+        // `-b --abbrev=10` and `-b --abbrev=9000` clamp blank width to OID length (40 / 64).
+        assert_eq!(
+            format_hash_column(full, short, true, &style(Some(10), false, true)),
+            " ".repeat(10)
+        );
+        assert_eq!(
+            format_hash_column(full, short, true, &style(Some(9000), false, true)),
+            " ".repeat(40)
+        );
+        let full_sha256 = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            format_hash_column(
+                &full_sha256,
+                &full_sha256[..8],
+                true,
+                &style(Some(9000), false, true)
+            ),
+            " ".repeat(64)
+        );
+    }
+
+    #[test]
+    fn is_contiguous_porcelain_group_enforces_oid_file_orig_and_final() {
+        let mk = |hash: &str, source_file: &str, orig: usize, final_no: usize| BlameLine {
+            line_number: final_no,
+            orig_line_number: orig,
+            short_hash: hash[..8].to_string(),
+            hash: hash.to_string(),
+            author: "A".to_string(),
+            author_email: "a@example.com".to_string(),
+            date: "2026-01-01T00:00:00+00:00".to_string(),
+            timestamp: 1_700_000_000,
+            content: "x".to_string(),
+            author_tz: "+0000".to_string(),
+            boundary: false,
+            excluded_boundary: false,
+            source_file: source_file.to_string(),
+        };
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Both orig and final increment by 1, same hash and file -> grouped
+        assert!(is_contiguous_porcelain_group(
+            &mk(a, "f", 1, 2),
+            &mk(a, "f", 2, 3)
+        ));
+        // Orig gap (1 -> 3) while final is contiguous (1 -> 2) -> split
+        assert!(!is_contiguous_porcelain_group(
+            &mk(a, "f", 1, 1),
+            &mk(a, "f", 3, 2)
+        ));
+        // Final gap (1 -> 3) while orig is contiguous (1 -> 2) -> split
+        assert!(!is_contiguous_porcelain_group(
+            &mk(a, "f", 1, 1),
+            &mk(a, "f", 2, 3)
+        ));
+        // Different source_file -> split
+        assert!(!is_contiguous_porcelain_group(
+            &mk(a, "a.txt", 1, 1),
+            &mk(a, "b.txt", 2, 2)
+        ));
+        // Different OID -> split
+        assert!(!is_contiguous_porcelain_group(
+            &mk(a, "f", 1, 1),
+            &mk(b, "f", 2, 2)
+        ));
+    }
+
+    #[test]
+    fn parse_copy_move_config_follows_git_stacking_and_score_precedence() {
+        assert_eq!(
+            parse_copy_move_config(None, &["1".into()]).expect("-C1"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 1,
+                copy_threshold: 1,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(None, &["".into(), "1".into()]).expect("-C -C1"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 2,
+                copy_threshold: 1,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(None, &["".into(), "".into(), "1".into()]).expect("-C -C -C1"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 3,
+                copy_threshold: 1,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(None, &["1".into(), "".into()]).expect("-C1 -C"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 2,
+                copy_threshold: 1,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(None, &["40".into(), "1".into()]).expect("-C40 -C1"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 2,
+                copy_threshold: 1,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(None, &["1".into(), "40".into()]).expect("-C1 -C40"),
+            CopyMoveConfig {
+                move_threshold: None,
+                copy_level: 2,
+                copy_threshold: 40,
+            }
+        );
+        assert_eq!(
+            parse_copy_move_config(Some("0"), &["0".into()]).expect("-M0 -C0"),
+            CopyMoveConfig {
+                move_threshold: Some(20),
+                copy_level: 1,
+                copy_threshold: 20,
+            }
+        );
+        assert!(matches!(
+            parse_copy_move_config(None, &["abc".into()]),
+            Err(BlameError::InvalidLineRange(_))
+        ));
     }
 
     /// `-w` normalization strips only ASCII whitespace (Git's `isspace` set),
@@ -1785,6 +3401,18 @@ mod tests {
             BlameError::InvalidLineRange("10,5".to_string()).to_string(),
             "invalid line range: 10,5",
         );
+        assert_eq!(
+            BlameError::WalkLimitExceeded(100_000).to_string(),
+            "blame history walk exceeded limit of 100000 steps",
+        );
+        assert_eq!(
+            BlameError::CopySearchLimitExceeded(1024).to_string(),
+            "blame copy detection exceeded scan budget of 1024 bytes",
+        );
+        assert_eq!(
+            BlameError::TreeLimitExceeded("maximum of 65536 entries".to_string()).to_string(),
+            "blame tree enumeration exceeded limit: maximum of 65536 entries",
+        );
     }
 
     /// Scenario: object-store failures must surface as `RepoCorrupt` so that
@@ -1810,5 +3438,1191 @@ mod tests {
             revision: "HEAD".to_string(),
         });
         assert_eq!(error.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    /// Scenario: exceeding walk-step or copy-scan safety budgets fails closed
+    /// with `RepoStateInvalid` (exit 128) and actionable hints instead of
+    /// silently returning partial attribution.
+    #[test]
+    fn blame_error_mapping_reports_repo_state_invalid_for_limits() {
+        let walk_err = CliError::from(BlameError::WalkLimitExceeded(MAX_WALK_STEPS));
+        assert_eq!(walk_err.stable_code(), StableErrorCode::RepoStateInvalid);
+        assert_eq!(walk_err.exit_code(), 128);
+        assert!(
+            walk_err
+                .hints()
+                .iter()
+                .any(|h| h.as_str().contains("^<rev>") && h.as_str().contains("-L")),
+            "walk limit hint should mention ^<rev> and -L: {:?}",
+            walk_err.hints()
+        );
+
+        let copy_err = CliError::from(BlameError::CopySearchLimitExceeded(
+            MAX_COPY_SCAN_TOTAL_BYTES,
+        ));
+        assert_eq!(copy_err.stable_code(), StableErrorCode::RepoStateInvalid);
+        assert_eq!(copy_err.exit_code(), 128);
+        assert!(
+            copy_err.hints().iter().any(|h| h.as_str().contains("-C")),
+            "copy search limit hint should mention -C: {:?}",
+            copy_err.hints()
+        );
+
+        let tree_err = CliError::from(BlameError::TreeLimitExceeded(
+            "maximum of 65536 entries".to_string(),
+        ));
+        assert_eq!(tree_err.stable_code(), StableErrorCode::RepoStateInvalid);
+        assert_eq!(tree_err.exit_code(), 128);
+        assert!(
+            tree_err.hints().iter().any(|h| h.as_str().contains("-C")),
+            "tree limit hint should mention -C: {:?}",
+            tree_err.hints()
+        );
+    }
+
+    #[derive(Default)]
+    struct MockObjectStore {
+        commits: std::collections::HashMap<ObjectHash, Commit>,
+        trees: std::collections::HashMap<ObjectHash, Tree>,
+        blobs: std::collections::HashMap<ObjectHash, Blob>,
+        next_subtree_seed: u64,
+        load_blob_calls: std::cell::RefCell<Vec<ObjectHash>>,
+        blob_size_calls: std::cell::RefCell<Vec<ObjectHash>>,
+        load_tree_calls: std::cell::RefCell<Vec<ObjectHash>>,
+    }
+
+    impl MockObjectStore {
+        fn oid(seed: u64) -> ObjectHash {
+            let hex = format!("{seed:040x}");
+            hex.parse::<ObjectHash>().expect("valid synthetic sha1")
+        }
+
+        fn insert_blob(&mut self, seed: u64, data: Vec<u8>) -> ObjectHash {
+            let id = Self::oid(seed);
+            self.blobs.insert(id, Blob { id, data });
+            id
+        }
+
+        fn insert_raw_tree(&mut self, id: ObjectHash, tree_items: Vec<TreeItem>) -> ObjectHash {
+            self.trees.insert(id, Tree { id, tree_items });
+            id
+        }
+
+        fn insert_tree(&mut self, seed: u64, entries: Vec<(&str, ObjectHash)>) -> ObjectHash {
+            use std::collections::BTreeMap;
+
+            #[derive(Default)]
+            struct DirNode {
+                files: BTreeMap<String, ObjectHash>,
+                subdirs: BTreeMap<String, DirNode>,
+            }
+
+            fn insert_path(node: &mut DirNode, parts: &[&str], blob_id: ObjectHash) {
+                let Some((first, rest)) = parts.split_first() else {
+                    return;
+                };
+                if rest.is_empty() {
+                    node.files.insert((*first).to_string(), blob_id);
+                } else {
+                    let child = node.subdirs.entry((*first).to_string()).or_default();
+                    insert_path(child, rest, blob_id);
+                }
+            }
+
+            fn build_tree(
+                store: &mut MockObjectStore,
+                node: DirNode,
+                forced_id: Option<ObjectHash>,
+            ) -> ObjectHash {
+                let mut items = Vec::with_capacity(node.files.len() + node.subdirs.len());
+                for (name, blob_id) in node.files {
+                    items.push(TreeItem::new(TreeItemMode::Blob, blob_id, name));
+                }
+                for (name, sub_node) in node.subdirs {
+                    let sub_id = build_tree(store, sub_node, None);
+                    items.push(TreeItem::new(TreeItemMode::Tree, sub_id, name));
+                }
+                let id = forced_id.unwrap_or_else(|| {
+                    store.next_subtree_seed += 1;
+                    MockObjectStore::oid(0x8000_0000_0000_0000u64 + store.next_subtree_seed)
+                });
+                store.insert_raw_tree(id, items)
+            }
+
+            let mut root = DirNode::default();
+            for (path, blob_id) in entries {
+                let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+                insert_path(&mut root, &parts, blob_id);
+            }
+            build_tree(self, root, Some(Self::oid(seed)))
+        }
+
+        fn insert_commit(
+            &mut self,
+            author_name: &str,
+            tree_id: ObjectHash,
+            parents: Vec<ObjectHash>,
+            message: &str,
+        ) -> Commit {
+            use git_internal::internal::object::signature::{Signature, SignatureType};
+            let author = Signature::new(
+                SignatureType::Author,
+                author_name.to_string(),
+                format!("{author_name}@example.com"),
+            );
+            let committer = Signature::new(
+                SignatureType::Committer,
+                author_name.to_string(),
+                format!("{author_name}@example.com"),
+            );
+            let commit = Commit::new(author, committer, tree_id, parents, message);
+            self.commits.insert(commit.id, commit.clone());
+            commit
+        }
+    }
+
+    impl BlameObjectStore for MockObjectStore {
+        fn resolve_tree_path(&self, file_path: &str) -> std::path::PathBuf {
+            std::path::PathBuf::from(file_path)
+        }
+
+        fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError> {
+            self.commits
+                .get(id)
+                .cloned()
+                .ok_or_else(|| BlameError::ObjectLoad {
+                    kind: "commit",
+                    object_id: id.to_string(),
+                    detail: "missing mock commit".to_string(),
+                })
+        }
+
+        fn load_tree(&self, id: &ObjectHash) -> Result<Tree, BlameError> {
+            self.load_tree_calls.borrow_mut().push(*id);
+            self.trees
+                .get(id)
+                .cloned()
+                .ok_or_else(|| BlameError::ObjectLoad {
+                    kind: "tree",
+                    object_id: id.to_string(),
+                    detail: "missing mock tree".to_string(),
+                })
+        }
+
+        fn blob_size(&self, id: &ObjectHash) -> Result<Option<u64>, BlameError> {
+            self.blob_size_calls.borrow_mut().push(*id);
+            self.blobs
+                .get(id)
+                .map(|blob| Some(blob.data.len() as u64))
+                .ok_or_else(|| BlameError::ObjectLoad {
+                    kind: "blob",
+                    object_id: id.to_string(),
+                    detail: "missing mock blob".to_string(),
+                })
+        }
+
+        fn load_blob(&self, id: &ObjectHash) -> Result<Blob, BlameError> {
+            self.load_blob_calls.borrow_mut().push(*id);
+            self.blobs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| BlameError::ObjectLoad {
+                    kind: "blob",
+                    object_id: id.to_string(),
+                    detail: "missing mock blob".to_string(),
+                })
+        }
+    }
+
+    fn init_blame_lines(commit: &Commit, file: &str, lines: &[&str]) -> Vec<LineBlame> {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(idx, content)| LineBlame {
+                line_number: idx + 1,
+                orig_line_number: idx + 1,
+                commit_id: commit.id,
+                author: commit.author.name.clone(),
+                author_email: commit.author.email.clone(),
+                author_tz: commit.author.timezone.clone(),
+                timestamp: commit.author.timestamp as i64,
+                content: (*content).to_string(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: file.to_string(),
+            })
+            .collect()
+    }
+
+    /// Finding #5 + #6(a): `candidate_blob_lines` propagates object-store
+    /// errors as `Err` (never `Ok(None)`), and enforces the per-blob size and
+    /// binary checks on BOTH cache hits and cache misses (including blobs
+    /// previously cached by `blob_lines`).
+    #[test]
+    fn candidate_blob_lines_propagates_errors_and_enforces_limits_on_cache_hits() {
+        let mut store = MockObjectStore::default();
+        let small_oid = store.insert_blob(1, b"hello world\n".to_vec());
+        let oversized_oid = store.insert_blob(2, vec![b'a'; MAX_COPY_CANDIDATE_BYTES + 1]);
+        let binary_oid = store.insert_blob(3, b"abc\0def\n".to_vec());
+        let missing_oid = MockObjectStore::oid(999);
+
+        let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+        let mut budget = CopyScanBudget::new(MAX_COPY_SCAN_TOTAL_BYTES);
+
+        // Missing/corrupt blob MUST return Err(ObjectLoad), never Ok(None).
+        let missing_err = cache.candidate_blob_lines(&store, &missing_oid, &mut budget, false);
+        assert!(
+            matches!(
+                missing_err,
+                Err(BlameError::ObjectLoad { kind: "blob", .. })
+            ),
+            "missing candidate blob must fail closed, got: {:?}",
+            missing_err.err()
+        );
+
+        // Pre-populate cache via `blob_lines` (normal blame path) with an
+        // oversized (> 4 MiB) blob and a binary blob.
+        let _ = cache
+            .blob_lines(&store, &oversized_oid)
+            .expect("normal blob_lines loads >4 MiB file");
+        assert!(
+            cache.blobs.contains_key(&oversized_oid),
+            "4 MiB+1 single-line blob fits in 16 MiB cache and is now cached"
+        );
+        let _ = cache
+            .blob_lines(&store, &binary_oid)
+            .expect("normal blob_lines loads binary file");
+        assert!(cache.blobs.contains_key(&binary_oid));
+
+        // Cache hits MUST still enforce per-blob size and binary rules AND charge budget.
+        let before_oversized = budget.used_bytes;
+        assert!(
+            cache
+                .candidate_blob_lines(&store, &oversized_oid, &mut budget, false)
+                .expect("oversized cached blob returns Ok(None)")
+                .is_none(),
+            "cached oversized blob must not bypass MAX_COPY_CANDIDATE_BYTES"
+        );
+        assert!(
+            budget.used_bytes > before_oversized,
+            "skipped cached oversized blob must charge CopyScanBudget"
+        );
+
+        let before_binary = budget.used_bytes;
+        assert!(
+            cache
+                .candidate_blob_lines(&store, &binary_oid, &mut budget, false)
+                .expect("binary cached blob returns Ok(None)")
+                .is_none(),
+            "cached binary blob must be skipped on cache hit"
+        );
+        assert!(
+            budget.used_bytes > before_binary,
+            "skipped cached binary blob must charge CopyScanBudget"
+        );
+
+        // Small valid text blob succeeds on miss and hit.
+        let cand_miss = cache
+            .candidate_blob_lines(&store, &small_oid, &mut budget, false)
+            .expect("valid text blob")
+            .expect("non-skipped candidate");
+        assert_eq!(cand_miss.as_ref(), &["hello world".to_string()]);
+        let cand_hit = cache
+            .candidate_blob_lines(&store, &small_oid, &mut budget, false)
+            .expect("valid cached text blob")
+            .expect("non-skipped cached candidate");
+        assert_eq!(cand_hit.as_ref(), &["hello world".to_string()]);
+    }
+
+    /// Finding #6(b): `BlameObjectCache` strictly enforces total retained byte
+    /// caps on both blobs and trees via FIFO eviction, and never inserts a
+    /// single entry larger than the cache byte cap.
+    #[test]
+    fn object_cache_enforces_retained_byte_caps_for_blobs_and_trees() {
+        let mut store = MockObjectStore::default();
+        let limits = BlameLimits {
+            max_cached_trees: 64,
+            max_tree_cache_bytes: 1024,
+            max_cached_blobs: 64,
+            max_blob_cache_bytes: 256,
+            max_candidate_blob_bytes: 1024,
+            ..BlameLimits::default()
+        };
+        let mut cache = BlameObjectCache::with_limits(limits);
+
+        for idx in 1u64..=20 {
+            let oid = store.insert_blob(idx, format!("blob-{idx:02}-payload-text\n").into_bytes());
+            let _ = cache.blob_lines(&store, &oid).expect("load blob");
+            assert!(
+                cache.blob_cache_bytes <= limits.max_blob_cache_bytes,
+                "blob cache exceeded byte limit: {} > {}",
+                cache.blob_cache_bytes,
+                limits.max_blob_cache_bytes
+            );
+            let accounted: usize = cache.blobs.values().map(|b| b.retained_bytes).sum();
+            assert_eq!(cache.blob_cache_bytes, accounted);
+            assert_eq!(cache.blob_order.len(), cache.blobs.len());
+        }
+
+        // A blob larger than `max_blob_cache_bytes` is returned without being
+        // retained in the cache.
+        let big_oid = store.insert_blob(100, vec![b'x'; 512]);
+        let big_lines = cache.blob_lines(&store, &big_oid).expect("load big blob");
+        assert_eq!(big_lines.len(), 1);
+        assert!(!cache.blobs.contains_key(&big_oid));
+        assert!(cache.blob_cache_bytes <= limits.max_blob_cache_bytes);
+
+        // Tree cache enforces `max_tree_cache_bytes` identically.
+        let leaf = MockObjectStore::oid(1);
+        for idx in 200u64..=220 {
+            let tree_id = store.insert_tree(idx, vec![("dir/sub/file.txt", leaf)]);
+            let _ = cache.tree_entries(&store, &tree_id).expect("load tree");
+            assert!(
+                cache.tree_cache_bytes <= limits.max_tree_cache_bytes,
+                "tree cache exceeded byte limit: {} > {}",
+                cache.tree_cache_bytes,
+                limits.max_tree_cache_bytes
+            );
+            let accounted: usize = cache.trees.values().map(|t| t.retained_bytes).sum();
+            assert_eq!(cache.tree_cache_bytes, accounted);
+            assert_eq!(cache.tree_order.len(), cache.trees.len());
+        }
+    }
+
+    /// Finding #5: corrupt/missing candidate blobs, parent trees, and excluded
+    /// ancestor commits propagate `BlameError::ObjectLoad` instead of silently
+    /// producing incomplete attribution.
+    #[test]
+    fn walk_propagates_corrupt_candidate_blob_parent_tree_and_excluded_ancestors() {
+        let shallow = ShallowSet::empty();
+        let copy_all = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 3,
+            copy_threshold: 1,
+        };
+
+        // Case 1: parent tree references a missing candidate blob under `-C -C -C1`.
+        {
+            let mut store = MockObjectStore::default();
+            let missing_cand_blob = MockObjectStore::oid(500);
+            let dst_blob = store.insert_blob(10, b"copied content line\n".to_vec());
+            let t1 = store.insert_tree(100, vec![("corrupt_src.txt", missing_cand_blob)]);
+            let c1 = store.insert_commit("Alice", t1, vec![], "c1");
+            let t2 = store.insert_tree(
+                101,
+                vec![
+                    ("corrupt_src.txt", missing_cand_blob),
+                    ("dst.txt", dst_blob),
+                ],
+            );
+            let c2 = store.insert_commit("Bob", t2, vec![c1.id], "c2");
+
+            let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+            let mut lines = init_blame_lines(&c2, "dst.txt", &["copied content line"]);
+            let res = walk_blame_history(
+                &store,
+                &mut cache,
+                c2.id,
+                &c2,
+                "dst.txt",
+                &mut lines,
+                &std::collections::HashSet::new(),
+                &shallow,
+                copy_all,
+                false,
+                false,
+                BlameLimits::default(),
+            );
+            assert!(
+                matches!(res, Err(BlameError::ObjectLoad { kind: "blob", .. })),
+                "missing candidate blob must return ObjectLoad, got: {res:?}"
+            );
+        }
+
+        // Case 2: parent commit references a missing/corrupt tree.
+        {
+            let mut store = MockObjectStore::default();
+            let missing_parent_tree = MockObjectStore::oid(600);
+            let dst_blob = store.insert_blob(11, b"copied content line\n".to_vec());
+            let c1 = store.insert_commit("Alice", missing_parent_tree, vec![], "c1");
+            let t2 = store.insert_tree(102, vec![("dst.txt", dst_blob)]);
+            let c2 = store.insert_commit("Bob", t2, vec![c1.id], "c2");
+
+            let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+            let mut lines = init_blame_lines(&c2, "dst.txt", &["copied content line"]);
+            let res = walk_blame_history(
+                &store,
+                &mut cache,
+                c2.id,
+                &c2,
+                "dst.txt",
+                &mut lines,
+                &std::collections::HashSet::new(),
+                &shallow,
+                copy_all,
+                false,
+                false,
+                BlameLimits::default(),
+            );
+            assert!(
+                matches!(res, Err(BlameError::ObjectLoad { kind: "tree", .. })),
+                "corrupt parent tree must return ObjectLoad, got: {res:?}"
+            );
+        }
+
+        // Case 3: excluded boundary commit has a missing ancestor commit.
+        {
+            let mut store = MockObjectStore::default();
+            let missing_parent = MockObjectStore::oid(700);
+            let t1 = store.insert_tree(103, vec![]);
+            let excl = store.insert_commit("Alice", t1, vec![missing_parent], "excl");
+            let res = collect_excluded_ancestors(&store, &[excl.id], &shallow, MAX_WALK_STEPS);
+            assert!(
+                matches!(res, Err(BlameError::ObjectLoad { kind: "commit", .. })),
+                "missing excluded ancestor must return ObjectLoad, got: {res:?}"
+            );
+        }
+    }
+
+    /// Finding #6(b): streaming candidate scoring attributes multi-file splits
+    /// accurately (skipping oversized & binary files) while enforcing the hard
+    /// cumulative copy-scan byte budget (including `-w` normalized copies).
+    #[test]
+    fn streaming_copy_attribution_splits_across_files_and_enforces_scan_budget() {
+        let mut store = MockObjectStore::default();
+        let alpha_blob = store.insert_blob(1, b"alpha_one_12345\nalpha_two_67890\n".to_vec());
+        let beta_blob = store.insert_blob(2, b"beta_three_12345\nbeta_four_67890\n".to_vec());
+        let huge_blob = store.insert_blob(
+            3,
+            b"alpha_one_12345\n".repeat(40), // > custom 200-byte per-blob candidate cap
+        );
+        let bin_blob = store.insert_blob(4, b"beta_three_12345\0binary\n".to_vec());
+        let target_blob = store.insert_blob(
+            5,
+            b"alpha_one_12345\nalpha_two_67890\nbeta_three_12345\nbeta_four_67890\n".to_vec(),
+        );
+
+        let t1 = store.insert_tree(
+            10,
+            vec![
+                ("alpha.txt", alpha_blob),
+                ("beta.txt", beta_blob),
+                ("huge.txt", huge_blob),
+                ("bin.dat", bin_blob),
+            ],
+        );
+        let c1 = store.insert_commit("Origin", t1, vec![], "origin");
+        let t2 = store.insert_tree(
+            11,
+            vec![
+                ("alpha.txt", alpha_blob),
+                ("beta.txt", beta_blob),
+                ("huge.txt", huge_blob),
+                ("bin.dat", bin_blob),
+                ("target.txt", target_blob),
+            ],
+        );
+        let c2 = store.insert_commit("Copier", t2, vec![c1.id], "copy");
+
+        let copy_cfg = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 3,
+            copy_threshold: 5,
+        };
+        let shallow = ShallowSet::empty();
+
+        // Generous scan budget with 200-byte per-blob cap: huge.txt and bin.dat
+        // are skipped; target.txt splits cleanly across alpha.txt and beta.txt.
+        let ok_limits = BlameLimits {
+            max_candidate_blob_bytes: 200,
+            max_copy_scan_bytes: 64 * 1024,
+            ..BlameLimits::default()
+        };
+        let mut cache = BlameObjectCache::with_limits(ok_limits);
+        let mut lines = init_blame_lines(
+            &c2,
+            "target.txt",
+            &[
+                "alpha_one_12345",
+                "alpha_two_67890",
+                "beta_three_12345",
+                "beta_four_67890",
+            ],
+        );
+        walk_blame_history(
+            &store,
+            &mut cache,
+            c2.id,
+            &c2,
+            "target.txt",
+            &mut lines,
+            &std::collections::HashSet::new(),
+            &shallow,
+            copy_cfg,
+            false,
+            false,
+            ok_limits,
+        )
+        .expect("streaming copy attribution succeeds");
+
+        assert_eq!(lines[0].commit_id, c1.id);
+        assert_eq!(lines[0].source_file, "alpha.txt");
+        assert_eq!(lines[1].commit_id, c1.id);
+        assert_eq!(lines[1].source_file, "alpha.txt");
+        assert_eq!(lines[2].commit_id, c1.id);
+        assert_eq!(lines[2].source_file, "beta.txt");
+        assert_eq!(lines[3].commit_id, c1.id);
+        assert_eq!(lines[3].source_file, "beta.txt");
+
+        // Tight cumulative copy-scan budget fails closed with CopySearchLimitExceeded.
+        let tight_limits = BlameLimits {
+            max_candidate_blob_bytes: 200,
+            max_copy_scan_bytes: 100,
+            ..BlameLimits::default()
+        };
+        let mut tight_cache = BlameObjectCache::with_limits(tight_limits);
+        let mut tight_lines = init_blame_lines(
+            &c2,
+            "target.txt",
+            &[
+                "alpha_one_12345",
+                "alpha_two_67890",
+                "beta_three_12345",
+                "beta_four_67890",
+            ],
+        );
+        let err = walk_blame_history(
+            &store,
+            &mut tight_cache,
+            c2.id,
+            &c2,
+            "target.txt",
+            &mut tight_lines,
+            &std::collections::HashSet::new(),
+            &shallow,
+            copy_cfg,
+            false,
+            false,
+            tight_limits,
+        );
+        assert!(
+            matches!(err, Err(BlameError::CopySearchLimitExceeded(100))),
+            "expected CopySearchLimitExceeded(100), got: {err:?}"
+        );
+    }
+
+    /// Finding #9: hitting `max_walk_steps` returns `BlameError::WalkLimitExceeded`
+    /// rather than silently emitting partial/mis-attributed lines.
+    #[test]
+    fn walk_blame_history_errors_when_walk_step_limit_exceeded() {
+        let mut store = MockObjectStore::default();
+        let mut parent: Option<ObjectHash> = None;
+        let mut commits = Vec::new();
+        for idx in 1u64..=5 {
+            let content = (1..=idx).map(|n| format!("line-{n}\n")).collect::<String>();
+            let blob = store.insert_blob(idx, content.into_bytes());
+            let tree = store.insert_tree(100 + idx, vec![("chain.txt", blob)]);
+            let commit = store.insert_commit(
+                &format!("Author{idx}"),
+                tree,
+                parent.into_iter().collect(),
+                &format!("commit {idx}"),
+            );
+            parent = Some(commit.id);
+            commits.push(commit);
+        }
+
+        let head = commits.last().expect("5 commits");
+        let root = commits.first().expect("root commit");
+        let shallow = ShallowSet::empty();
+        let no_copy = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 0,
+            copy_threshold: DEFAULT_MOVE_COPY_SCORE,
+        };
+
+        // Limit of 2 steps on a 5-commit chain MUST fail with WalkLimitExceeded(2).
+        let tight = BlameLimits {
+            max_walk_steps: 2,
+            ..BlameLimits::default()
+        };
+        let mut cache = BlameObjectCache::with_limits(tight);
+        let mut lines = init_blame_lines(
+            head,
+            "chain.txt",
+            &["line-1", "line-2", "line-3", "line-4", "line-5"],
+        );
+        let err = walk_blame_history(
+            &store,
+            &mut cache,
+            head.id,
+            head,
+            "chain.txt",
+            &mut lines,
+            &std::collections::HashSet::new(),
+            &shallow,
+            no_copy,
+            false,
+            false,
+            tight,
+        );
+        assert!(
+            matches!(err, Err(BlameError::WalkLimitExceeded(2))),
+            "expected WalkLimitExceeded(2), got: {err:?}"
+        );
+
+        // Limit of 4 steps walks c5 -> c4 -> c3 -> c2 -> c1 (root) cleanly.
+        let sufficient = BlameLimits {
+            max_walk_steps: 4,
+            ..BlameLimits::default()
+        };
+        let mut ok_cache = BlameObjectCache::with_limits(sufficient);
+        let mut ok_lines = init_blame_lines(
+            head,
+            "chain.txt",
+            &["line-1", "line-2", "line-3", "line-4", "line-5"],
+        );
+        walk_blame_history(
+            &store,
+            &mut ok_cache,
+            head.id,
+            head,
+            "chain.txt",
+            &mut ok_lines,
+            &std::collections::HashSet::new(),
+            &shallow,
+            no_copy,
+            false,
+            false,
+            sufficient,
+        )
+        .expect("4 walk steps covers 5-commit chain");
+        assert_eq!(ok_lines[0].commit_id, root.id);
+        assert_eq!(ok_lines[4].commit_id, head.id);
+    }
+
+    /// Excluded `^<rev>` ancestor closure MUST enforce `max_walk_steps`, failing
+    /// closed with `BlameError::WalkLimitExceeded` before loading deeper commits.
+    #[test]
+    fn collect_excluded_ancestors_errors_when_walk_step_limit_exceeded() {
+        let mut store = MockObjectStore::default();
+        let tree = store.insert_tree(500, vec![]);
+        let mut parent: Option<ObjectHash> = None;
+        let mut commits = Vec::new();
+        for idx in 1u64..=5 {
+            let commit = store.insert_commit(
+                &format!("ExclAuthor{idx}"),
+                tree,
+                parent.into_iter().collect(),
+                &format!("excl commit {idx}"),
+            );
+            parent = Some(commit.id);
+            commits.push(commit);
+        }
+
+        let tip = commits.last().expect("5 excluded commits").id;
+        let shallow = ShallowSet::empty();
+
+        // Empty excluded roots always succeed even with a zero limit.
+        assert!(
+            collect_excluded_ancestors(&store, &[], &shallow, 0)
+                .expect("empty excluded roots")
+                .is_empty()
+        );
+
+        // Tight limit of 2 on a 5-commit chain MUST fail with WalkLimitExceeded(2).
+        let err = collect_excluded_ancestors(&store, &[tip], &shallow, 2);
+        assert!(
+            matches!(err, Err(BlameError::WalkLimitExceeded(2))),
+            "expected WalkLimitExceeded(2), got: {err:?}"
+        );
+
+        // Exact limit of 5 walks the full 5-commit excluded chain cleanly.
+        let ok = collect_excluded_ancestors(&store, &[tip], &shallow, 5)
+            .expect("limit 5 covers 5-commit excluded chain");
+        assert_eq!(ok.len(), 5);
+        for c in &commits {
+            assert!(ok.contains(&c.id));
+        }
+
+        // Proves traversal stops before loading ancestors beyond `max_walk_steps`:
+        // attach a missing parent 3 hops below `broken_tip` and verify limit=2
+        // fails with `WalkLimitExceeded(2)` instead of `ObjectLoad`.
+        let missing_deep_parent = MockObjectStore::oid(999);
+        let c_mid = store.insert_commit("Mid", tree, vec![missing_deep_parent], "mid");
+        let c_top = store.insert_commit("Top", tree, vec![c_mid.id], "top");
+        let bounded_err = collect_excluded_ancestors(&store, &[c_top.id], &shallow, 2);
+        assert!(
+            matches!(bounded_err, Err(BlameError::WalkLimitExceeded(2))),
+            "must fail with WalkLimitExceeded(2) before loading deeper missing commit, got: {bounded_err:?}"
+        );
+    }
+
+    /// Finding #2: oversized candidate blobs (`> max_candidate_blob_bytes`) are
+    /// rejected via pre-load size inspection WITHOUT ever calling `load_blob`,
+    /// AND oversized, repeated-skipped, and binary candidates all charge
+    /// `CopyScanBudget` so they still fail closed with `CopySearchLimitExceeded`.
+    #[test]
+    fn oversized_candidate_rejected_before_load_blob_and_charges_copy_budget() {
+        // Sub-case 1: direct `candidate_blob_lines` pre-load size rejection and
+        // budget accounting across oversized, repeated-skip, binary, and `-w` text blobs.
+        {
+            let mut store = MockObjectStore::default();
+            let oversized_oid = store.insert_blob(1, vec![b'x'; 512]);
+            let binary_oid = store.insert_blob(2, b"header\0".repeat(15)); // 105 bytes
+            let text_oid = store.insert_blob(3, b"small line payload\n".to_vec());
+
+            let limits = BlameLimits {
+                max_candidate_blob_bytes: 128,
+                max_copy_scan_bytes: 512,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let mut budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
+
+            // First oversized inspection probes size and rejects WITHOUT calling `load_blob`.
+            assert!(
+                cache
+                    .candidate_blob_lines(&store, &oversized_oid, &mut budget, false)
+                    .expect("first oversized candidate returns Ok(None)")
+                    .is_none()
+            );
+            assert!(
+                store.blob_size_calls.borrow().contains(&oversized_oid),
+                "pre-load size probe must have inspected oversized OID"
+            );
+            assert!(
+                !store.load_blob_calls.borrow().contains(&oversized_oid),
+                "load_blob must NEVER be called for an oversized candidate blob"
+            );
+            assert_eq!(
+                budget.used_bytes, 128,
+                "oversized candidate must charge capped probe cost (max_candidate_blob_bytes)"
+            );
+            assert!(cache.skipped_candidates.contains(&oversized_oid));
+
+            // Repeated skip check hits `skipped_candidates`, does NOT call `load_blob`,
+            // and still charges a nonzero metadata inspection cost.
+            let size_calls_before = store.blob_size_calls.borrow().len();
+            assert!(
+                cache
+                    .candidate_blob_lines(&store, &oversized_oid, &mut budget, false)
+                    .expect("repeated skipped candidate returns Ok(None)")
+                    .is_none()
+            );
+            assert_eq!(
+                store.blob_size_calls.borrow().len(),
+                size_calls_before,
+                "repeated skip check should be served from skipped_candidates"
+            );
+            assert!(
+                !store.load_blob_calls.borrow().contains(&oversized_oid),
+                "load_blob must still never be called on repeated skip"
+            );
+            assert_eq!(budget.used_bytes, 128 + COPY_CANDIDATE_METADATA_COST_BYTES);
+
+            // Binary blob charges raw_bytes BEFORE returning Ok(None).
+            let before_bin = budget.used_bytes;
+            assert!(
+                cache
+                    .candidate_blob_lines(&store, &binary_oid, &mut budget, false)
+                    .expect("binary candidate returns Ok(None)")
+                    .is_none()
+            );
+            assert_eq!(budget.used_bytes, before_bin + 105);
+
+            // `-w` text blob charges double scan cost compared to non-`-w`.
+            let mut plain_budget = CopyScanBudget::new(10_000);
+            let mut ws_budget = CopyScanBudget::new(10_000);
+            let _ = cache
+                .candidate_blob_lines(&store, &text_oid, &mut plain_budget, false)
+                .expect("plain text")
+                .expect("loaded text");
+            let _ = cache
+                .candidate_blob_lines(&store, &text_oid, &mut ws_budget, true)
+                .expect("-w text")
+                .expect("loaded -w text");
+            assert_eq!(ws_budget.used_bytes, plain_budget.used_bytes * 2);
+
+            // Repeated skipped checks exhaust the remaining 512-byte budget cleanly.
+            let mut hit_limit = false;
+            for _ in 0..16 {
+                match cache.candidate_blob_lines(&store, &oversized_oid, &mut budget, false) {
+                    Ok(None) => {}
+                    Err(BlameError::CopySearchLimitExceeded(512)) => {
+                        hit_limit = true;
+                        break;
+                    }
+                    other => panic!("unexpected result: {other:?}"),
+                }
+            }
+            assert!(
+                hit_limit,
+                "repeated skipped candidates must hit CopySearchLimitExceeded(512)"
+            );
+            assert!(
+                !store.load_blob_calls.borrow().contains(&oversized_oid),
+                "oversized OID must never have been passed to load_blob"
+            );
+        }
+
+        // Sub-case 2: full `walk_blame_history` with `-C -C -C` over multiple
+        // oversized candidates never calls `load_blob` on them and fails closed
+        // with `CopySearchLimitExceeded`.
+        {
+            let mut store = MockObjectStore::default();
+            let oversized_1 = store.insert_blob(10, vec![b'a'; 500]);
+            let oversized_2 = store.insert_blob(11, vec![b'b'; 500]);
+            let oversized_3 = store.insert_blob(12, vec![b'c'; 500]);
+            let target_blob = store.insert_blob(13, b"unmatched_target_line_0123456789\n".to_vec());
+
+            let t1 = store.insert_tree(
+                100,
+                vec![
+                    ("big1.txt", oversized_1),
+                    ("big2.txt", oversized_2),
+                    ("big3.txt", oversized_3),
+                ],
+            );
+            let c1 = store.insert_commit("Origin", t1, vec![], "c1");
+            let t2 = store.insert_tree(
+                101,
+                vec![
+                    ("big1.txt", oversized_1),
+                    ("big2.txt", oversized_2),
+                    ("big3.txt", oversized_3),
+                    ("target.txt", target_blob),
+                ],
+            );
+            let c2 = store.insert_commit("Copier", t2, vec![c1.id], "c2");
+
+            let limits = BlameLimits {
+                max_candidate_blob_bytes: 128,
+                max_copy_scan_bytes: 400,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let mut lines =
+                init_blame_lines(&c2, "target.txt", &["unmatched_target_line_0123456789"]);
+            let err = walk_blame_history(
+                &store,
+                &mut cache,
+                c2.id,
+                &c2,
+                "target.txt",
+                &mut lines,
+                &std::collections::HashSet::new(),
+                &ShallowSet::empty(),
+                CopyMoveConfig {
+                    move_threshold: None,
+                    copy_level: 3,
+                    copy_threshold: 5,
+                },
+                false,
+                false,
+                limits,
+            );
+            assert!(
+                matches!(err, Err(BlameError::CopySearchLimitExceeded(400))),
+                "multiple oversized candidates must trip CopySearchLimitExceeded(400), got: {err:?}"
+            );
+            let loaded = store.load_blob_calls.borrow();
+            for oid in [oversized_1, oversized_2, oversized_3] {
+                assert!(
+                    !loaded.contains(&oid),
+                    "load_blob must never be called for oversized candidate {oid}"
+                );
+            }
+        }
+
+        // Sub-case 3: full `walk_blame_history` with only binary candidates still
+        // hits `CopySearchLimitExceeded`.
+        {
+            let mut store = MockObjectStore::default();
+            let bin_1 = store.insert_blob(20, [b"bin1\0".as_slice(), &[b'z'; 115]].concat());
+            let bin_2 = store.insert_blob(21, [b"bin2\0".as_slice(), &[b'y'; 115]].concat());
+            let bin_3 = store.insert_blob(22, [b"bin3\0".as_slice(), &[b'x'; 115]].concat());
+            let target_blob = store.insert_blob(23, b"unmatched_target_line_0123456789\n".to_vec());
+
+            let t1 = store.insert_tree(
+                200,
+                vec![("b1.bin", bin_1), ("b2.bin", bin_2), ("b3.bin", bin_3)],
+            );
+            let c1 = store.insert_commit("Origin", t1, vec![], "c1");
+            let t2 = store.insert_tree(
+                201,
+                vec![
+                    ("b1.bin", bin_1),
+                    ("b2.bin", bin_2),
+                    ("b3.bin", bin_3),
+                    ("target.txt", target_blob),
+                ],
+            );
+            let c2 = store.insert_commit("Copier", t2, vec![c1.id], "c2");
+
+            let limits = BlameLimits {
+                max_candidate_blob_bytes: 1024,
+                max_copy_scan_bytes: 400,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let mut lines =
+                init_blame_lines(&c2, "target.txt", &["unmatched_target_line_0123456789"]);
+            let err = walk_blame_history(
+                &store,
+                &mut cache,
+                c2.id,
+                &c2,
+                "target.txt",
+                &mut lines,
+                &std::collections::HashSet::new(),
+                &ShallowSet::empty(),
+                CopyMoveConfig {
+                    move_threshold: None,
+                    copy_level: 3,
+                    copy_threshold: 5,
+                },
+                false,
+                false,
+                limits,
+            );
+            assert!(
+                matches!(err, Err(BlameError::CopySearchLimitExceeded(400))),
+                "multiple binary candidates must trip CopySearchLimitExceeded(400), got: {err:?}"
+            );
+        }
+    }
+
+    /// Finding #3: bounded iterative DFS tree enumeration enforces BOTH
+    /// `max_tree_entries` (leaf entries and visited subtrees) and
+    /// `max_tree_cache_bytes` DURING traversal, failing closed before loading
+    /// or materializing the remaining subtrees, and detects cycles fail-closed.
+    #[test]
+    fn tree_enumeration_fails_closed_on_entry_and_byte_limits_during_traversal() {
+        let leaf = MockObjectStore::oid(1);
+
+        // Sub-case 1: exceeding `max_tree_entries` aborts before loading later subtrees.
+        {
+            let mut store = MockObjectStore::default();
+            let sub_a = store.insert_raw_tree(
+                MockObjectStore::oid(10),
+                vec![
+                    TreeItem::new(TreeItemMode::Blob, leaf, "a1.txt".to_string()),
+                    TreeItem::new(TreeItemMode::Blob, leaf, "a2.txt".to_string()),
+                ],
+            );
+            let sub_b = store.insert_raw_tree(
+                MockObjectStore::oid(11),
+                vec![
+                    TreeItem::new(TreeItemMode::Blob, leaf, "b1.txt".to_string()),
+                    TreeItem::new(TreeItemMode::Blob, leaf, "b2.txt".to_string()),
+                ],
+            );
+            let sub_c = store.insert_raw_tree(
+                MockObjectStore::oid(12),
+                vec![
+                    TreeItem::new(TreeItemMode::Blob, leaf, "c1.txt".to_string()),
+                    TreeItem::new(TreeItemMode::Blob, leaf, "c2.txt".to_string()),
+                ],
+            );
+            let root = store.insert_raw_tree(
+                MockObjectStore::oid(13),
+                vec![
+                    TreeItem::new(TreeItemMode::Tree, sub_a, "dir_a".to_string()),
+                    TreeItem::new(TreeItemMode::Tree, sub_b, "dir_b".to_string()),
+                    TreeItem::new(TreeItemMode::Tree, sub_c, "dir_c".to_string()),
+                ],
+            );
+
+            let limits = BlameLimits {
+                max_tree_entries: 3,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let err = cache.tree_entries(&store, &root);
+            assert!(
+                matches!(err, Err(BlameError::TreeLimitExceeded(ref msg)) if msg.contains("entries")),
+                "expected TreeLimitExceeded for entry cap, got: {err:?}"
+            );
+            let loaded_trees = store.load_tree_calls.borrow();
+            assert!(loaded_trees.contains(&root));
+            assert!(loaded_trees.contains(&sub_a));
+            assert!(loaded_trees.contains(&sub_b));
+            assert!(
+                !loaded_trees.contains(&sub_c),
+                "traversal must fail closed before loading remaining subtree sub_c: {loaded_trees:?}"
+            );
+        }
+
+        // Sub-case 2: exceeding `max_tree_cache_bytes` aborts before loading later subtrees.
+        {
+            let mut store = MockObjectStore::default();
+            let long_name = "x".repeat(120);
+            let sub_a = store.insert_raw_tree(
+                MockObjectStore::oid(20),
+                vec![TreeItem::new(TreeItemMode::Blob, leaf, long_name.clone())],
+            );
+            let sub_b = store.insert_raw_tree(
+                MockObjectStore::oid(21),
+                vec![TreeItem::new(TreeItemMode::Blob, leaf, long_name.clone())],
+            );
+            let sub_c = store.insert_raw_tree(
+                MockObjectStore::oid(22),
+                vec![TreeItem::new(TreeItemMode::Blob, leaf, long_name)],
+            );
+            let root = store.insert_raw_tree(
+                MockObjectStore::oid(23),
+                vec![
+                    TreeItem::new(TreeItemMode::Tree, sub_a, "dir_a".to_string()),
+                    TreeItem::new(TreeItemMode::Tree, sub_b, "dir_b".to_string()),
+                    TreeItem::new(TreeItemMode::Tree, sub_c, "dir_c".to_string()),
+                ],
+            );
+
+            let root_frame_bytes = estimate_tree_items_bytes(&[
+                TreeItem::new(TreeItemMode::Tree, sub_a, "dir_a".to_string()),
+                TreeItem::new(TreeItemMode::Tree, sub_b, "dir_b".to_string()),
+                TreeItem::new(TreeItemMode::Tree, sub_c, "dir_c".to_string()),
+            ]);
+            let child_frame_bytes = estimate_tree_items_bytes(&[TreeItem::new(
+                TreeItemMode::Blob,
+                leaf,
+                "x".repeat(120),
+            )]);
+            let one_entry_bytes = estimate_tree_entry_bytes(std::path::Path::new(&format!(
+                "dir_a/{}",
+                "x".repeat(120)
+            )));
+            let limits = BlameLimits {
+                max_tree_entries: 100,
+                max_tree_cache_bytes: root_frame_bytes + child_frame_bytes + one_entry_bytes + 32,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let err = cache.tree_entries(&store, &root);
+            assert!(
+                matches!(err, Err(BlameError::TreeLimitExceeded(ref msg)) if msg.contains("memory budget")),
+                "expected TreeLimitExceeded for memory budget, got: {err:?}"
+            );
+            let loaded_trees = store.load_tree_calls.borrow();
+            assert!(loaded_trees.contains(&sub_a));
+            assert!(loaded_trees.contains(&sub_b));
+            assert!(
+                !loaded_trees.contains(&sub_c),
+                "traversal must abort on byte cap before loading sub_c: {loaded_trees:?}"
+            );
+        }
+
+        // Sub-case 2b: decoded `Vec<TreeItem>` frames retained on the DFS stack
+        // (including root frame) count against `max_tree_cache_bytes`.
+        {
+            let mut store = MockObjectStore::default();
+            let deep_sub = store.insert_raw_tree(
+                MockObjectStore::oid(25),
+                vec![TreeItem::new(TreeItemMode::Blob, leaf, "b".repeat(200))],
+            );
+            let mid_sub = store.insert_raw_tree(
+                MockObjectStore::oid(26),
+                vec![
+                    TreeItem::new(TreeItemMode::Tree, deep_sub, "deep".to_string()),
+                    TreeItem::new(TreeItemMode::Blob, leaf, "m".repeat(200)),
+                ],
+            );
+            let root = store.insert_raw_tree(
+                MockObjectStore::oid(27),
+                vec![
+                    TreeItem::new(TreeItemMode::Tree, mid_sub, "mid".to_string()),
+                    TreeItem::new(TreeItemMode::Blob, leaf, "r".repeat(200)),
+                ],
+            );
+            let root_only_bytes = estimate_tree_items_bytes(&[
+                TreeItem::new(TreeItemMode::Tree, mid_sub, "mid".to_string()),
+                TreeItem::new(TreeItemMode::Blob, leaf, "r".repeat(200)),
+            ]);
+            // Even before any leaf entry is pushed, a root frame exceeding the
+            // byte cap must fail closed.
+            let mut tiny_cache = BlameObjectCache::with_limits(BlameLimits {
+                max_tree_entries: 100,
+                max_tree_cache_bytes: root_only_bytes - 1,
+                ..BlameLimits::default()
+            });
+            let root_err = tiny_cache.tree_entries(&store, &root);
+            assert!(
+                matches!(root_err, Err(BlameError::TreeLimitExceeded(ref msg)) if msg.contains("decoding root tree")),
+                "oversized root frame must fail closed, got: {root_err:?}"
+            );
+            assert_eq!(store.load_tree_calls.borrow().as_slice(), &[root]);
+
+            // When root fits but root + mid_sub retained DFS frames exceed the
+            // byte cap, traversal aborts before ever loading deep_sub.
+            store.load_tree_calls.borrow_mut().clear();
+            let mut stack_cache = BlameObjectCache::with_limits(BlameLimits {
+                max_tree_entries: 100,
+                max_tree_cache_bytes: root_only_bytes + 32,
+                ..BlameLimits::default()
+            });
+            let stack_err = stack_cache.tree_entries(&store, &root);
+            assert!(
+                matches!(stack_err, Err(BlameError::TreeLimitExceeded(ref msg)) if msg.contains("retaining DFS frame")),
+                "oversized stacked DFS frame must fail closed, got: {stack_err:?}"
+            );
+            let loaded = store.load_tree_calls.borrow();
+            assert!(loaded.contains(&root));
+            assert!(loaded.contains(&mid_sub));
+            assert!(
+                !loaded.contains(&deep_sub),
+                "DFS stack byte budget must abort before loading deep_sub: {loaded:?}"
+            );
+        }
+
+        // Sub-case 3: empty subtrees still count toward `max_tree_entries` so
+        // empty-directory floods cannot bypass the bound.
+        {
+            let mut store = MockObjectStore::default();
+            let empty_subs: Vec<ObjectHash> = (30u64..35)
+                .map(|seed| store.insert_raw_tree(MockObjectStore::oid(seed), vec![]))
+                .collect();
+            let root = store.insert_raw_tree(
+                MockObjectStore::oid(39),
+                empty_subs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &oid)| TreeItem::new(TreeItemMode::Tree, oid, format!("e{idx}")))
+                    .collect(),
+            );
+            let limits = BlameLimits {
+                max_tree_entries: 2,
+                ..BlameLimits::default()
+            };
+            let mut cache = BlameObjectCache::with_limits(limits);
+            let err = cache.tree_entries(&store, &root);
+            assert!(
+                matches!(err, Err(BlameError::TreeLimitExceeded(ref msg)) if msg.contains("subtree")),
+                "expected TreeLimitExceeded for empty-subtree cap, got: {err:?}"
+            );
+            let loaded_trees = store.load_tree_calls.borrow();
+            assert!(!loaded_trees.contains(&empty_subs[2]));
+            assert!(!loaded_trees.contains(&empty_subs[4]));
+        }
+
+        // Sub-case 4: cyclic tree fails closed as ObjectLoad (RepoCorrupt).
+        {
+            let mut store = MockObjectStore::default();
+            let cycle_id = MockObjectStore::oid(40);
+            store.insert_raw_tree(
+                cycle_id,
+                vec![TreeItem::new(
+                    TreeItemMode::Tree,
+                    cycle_id,
+                    "loop".to_string(),
+                )],
+            );
+            let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+            let err = cache.tree_entries(&store, &cycle_id);
+            assert!(
+                matches!(err, Err(BlameError::ObjectLoad { kind: "tree", .. })),
+                "cyclic tree must fail closed as ObjectLoad, got: {err:?}"
+            );
+        }
     }
 }

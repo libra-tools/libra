@@ -24,7 +24,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -722,6 +724,13 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_with_conn`].
     pub async fn get(key: &str) -> Result<Option<ConfigKvEntry>> {
+        if let Some(entry) = current_cli_config_override_last(key) {
+            return Ok(Some(ConfigKvEntry {
+                key: entry.raw_key,
+                value: entry.value,
+                encrypted: false,
+            }));
+        }
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = get_db_conn_instance().await;
@@ -738,6 +747,13 @@ impl ConfigKv {
 
     /// Non-panicking counterpart of [`Self::get`].
     pub async fn get_best_effort(key: &str) -> Result<Option<ConfigKvEntry>> {
+        if let Some(entry) = current_cli_config_override_last(key) {
+            return Ok(Some(ConfigKvEntry {
+                key: entry.raw_key,
+                value: entry.value,
+                encrypted: false,
+            }));
+        }
         let storage_dir = try_get_storage_path(None)
             .map_err(|err| anyhow!("not inside a libra repository: {err}"))?;
         match crate::storage::runtime::detect_repo_backend(&storage_dir)
@@ -766,18 +782,28 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_all_with_conn`].
     pub async fn get_all(key: &str) -> Result<Vec<ConfigKvEntry>> {
-        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+        let mut entries = match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| anyhow!(err))?
+        {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = get_db_conn_instance().await;
-                Self::get_all_with_conn(&db, key).await
+                Self::get_all_with_conn(&db, key).await?
             }
             crate::storage::StorageBackendKind::Redb => {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                Self::get_all_with_store(store.as_ref(), key).await
+                Self::get_all_with_store(store.as_ref(), key).await?
             }
+        };
+        for entry in current_cli_config_override_all(key) {
+            entries.push(ConfigKvEntry {
+                key: entry.raw_key,
+                value: entry.value,
+                encrypted: false,
+            });
         }
+        Ok(entries)
     }
 
     /// Pool-acquiring counterpart of
@@ -786,26 +812,36 @@ impl ConfigKv {
         prefix: &str,
         variable: &str,
     ) -> Result<Vec<ConfigKvEntry>> {
-        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+        let mut entries = match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| anyhow!(err))?
+        {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = get_db_conn_instance().await;
-                Self::get_var_all_case_insensitive_with_conn(&db, prefix, variable).await
+                Self::get_var_all_case_insensitive_with_conn(&db, prefix, variable).await?
             }
             crate::storage::StorageBackendKind::Redb => {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
                 let rows = Self::get_by_prefix_with_store(store.as_ref(), prefix).await?;
-                Ok(rows
-                    .into_iter()
+                rows.into_iter()
                     .filter(|row| {
                         row.key
                             .strip_prefix(prefix)
                             .is_some_and(|name| name.eq_ignore_ascii_case(variable))
                     })
-                    .collect())
+                    .collect()
             }
+        };
+        let requested = format!("{prefix}{variable}");
+        for entry in current_cli_config_override_all(&requested) {
+            entries.push(ConfigKvEntry {
+                key: entry.raw_key,
+                value: entry.value,
+                encrypted: false,
+            });
         }
+        Ok(entries)
     }
 
     /// Pool-acquiring counterpart of [`Self::set_with_conn`].
@@ -874,34 +910,46 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::list_all_with_conn`].
     pub async fn list_all() -> Result<Vec<ConfigKvEntry>> {
-        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+        let mut entries = match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| anyhow!(err))?
+        {
             crate::storage::StorageBackendKind::Sqlite => {
-                let db = get_db_conn_instance().await;
-                Self::list_all_with_conn(&db).await
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::list_all_with_conn(&db).await?
             }
             crate::storage::StorageBackendKind::Redb => {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                Self::list_all_with_store(store.as_ref()).await
+                Self::list_all_with_store(store.as_ref()).await?
             }
-        }
+        };
+        append_cli_config_overrides(&mut entries, None);
+        Ok(entries)
     }
 
     /// Pool-acquiring counterpart of [`Self::get_by_prefix_with_conn`].
     pub async fn get_by_prefix(prefix: &str) -> Result<Vec<ConfigKvEntry>> {
-        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+        let mut entries = match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| anyhow!(err))?
+        {
             crate::storage::StorageBackendKind::Sqlite => {
-                let db = get_db_conn_instance().await;
-                Self::get_by_prefix_with_conn(&db, prefix).await
+                let db = crate::internal::worktree_scope::request_db()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_by_prefix_with_conn(&db, prefix).await?
             }
             crate::storage::StorageBackendKind::Redb => {
                 let store = crate::storage::runtime::open_current_repo_config_store_read_only()
                     .await
                     .map_err(|err| anyhow!(err))?;
-                Self::get_by_prefix_with_store(store.as_ref(), prefix).await
+                Self::get_by_prefix_with_store(store.as_ref(), prefix).await?
             }
-        }
+        };
+        append_cli_config_overrides(&mut entries, Some(prefix));
+        Ok(entries)
     }
 
     /// Storage-trait counterpart of [`Self::get_var_case_insensitive_with_conn`].
@@ -925,6 +973,14 @@ impl ConfigKv {
         prefix: &str,
         variable: &str,
     ) -> Result<Option<ConfigKvEntry>> {
+        let requested = format!("{prefix}{variable}");
+        if let Some(entry) = current_cli_config_override_last(&requested) {
+            return Ok(Some(ConfigKvEntry {
+                key: entry.raw_key,
+                value: entry.value,
+                encrypted: false,
+            }));
+        }
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = get_db_conn_instance().await;
@@ -1162,11 +1218,16 @@ impl ConfigKv {
         let mut configs = Vec::new();
         for name in remote_names {
             let url_key = format!("remote.{name}.url");
-            if let Some(entry) = entries.iter().find(|e| e.key == url_key) {
-                configs.push(RemoteConfig {
-                    name: name.clone(),
-                    url: entry.value.clone(),
+            let url = current_cli_config_override_last(&url_key)
+                .map(|entry| entry.value)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| e.key == url_key)
+                        .map(|e| e.value.clone())
                 });
+            if let Some(url) = url {
+                configs.push(RemoteConfig { name, url });
             }
         }
         Ok(configs)
@@ -2252,6 +2313,11 @@ pub async fn read_cascaded_config_value(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key)
+        && let Some(value) = trim_non_empty_config_value(entry.value)
+    {
+        return Ok(Some(value));
+    }
     if let Some(value) = local_config_value_for_target(local_target, key).await? {
         return Ok(Some(value));
     }
@@ -2339,6 +2405,10 @@ pub async fn read_cascaded_config_value_strict(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key) {
+        return Ok(Some(entry.value));
+    }
+
     if let Some(entry) = local_config_entry_for_target_case_insensitive(local_target, key).await? {
         return Ok(Some(
             decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?,
@@ -2421,6 +2491,10 @@ pub async fn read_protocol_policy_config_value_strict(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key) {
+        return Ok(Some(entry.value));
+    }
+
     if let Some(entry) = local_config_entry_for_target_case_insensitive(local_target, key).await? {
         return Ok(Some(
             decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?,
@@ -2457,6 +2531,10 @@ pub async fn read_protocol_policy_config_value_strict_from_sources(
     sources: ProtocolPolicyConfigSources<'_>,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key) {
+        return Ok(Some(entry.value));
+    }
+
     if let Some(entry) = local_config_entry_for_target_case_insensitive(sources.local, key).await? {
         return Ok(Some(
             decrypt_strict_config_entry(entry, StrictConfigScope::Local(sources.local)).await?,
@@ -2570,6 +2648,10 @@ pub async fn read_cascaded_config_values_strict(
         );
     }
 
+    for entry in current_cli_config_override_all(key) {
+        values.push(entry.value);
+    }
+
     Ok(values)
 }
 
@@ -2679,6 +2761,17 @@ async fn read_cascaded_config_entries_strict_from_sources(
         let value =
             decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?;
         result.push((matched_key, value));
+    }
+
+    if let Some(overrides) = current_cli_config_overrides() {
+        for entry in overrides.entries() {
+            if let Some(&matched_key) = keys
+                .iter()
+                .find(|&&requested| entry.identity.matches_key(requested))
+            {
+                result.push((matched_key.to_string(), entry.value.clone()));
+            }
+        }
     }
 
     Ok(result)
@@ -2883,6 +2976,14 @@ pub async fn read_cascaded_config_keys_by_prefix_strict(
         }
     }
 
+    if let Some(overrides) = current_cli_config_overrides() {
+        for entry in overrides.entries() {
+            if config_key_has_prefix(&entry.raw_key, prefix) {
+                keys.insert(entry.raw_key.clone());
+            }
+        }
+    }
+
     Ok(keys)
 }
 
@@ -2999,6 +3100,17 @@ pub async fn read_cascaded_subsection_values_strict(
 ) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
 
+    if let Some(overrides) = current_cli_config_overrides() {
+        for entry in overrides.entries() {
+            if let Some(subsection) = entry.identity.subsection()
+                && entry.identity.section().eq_ignore_ascii_case(section)
+                && entry.identity.variable().eq_ignore_ascii_case(variable)
+            {
+                values.insert(subsection.to_string(), entry.value.clone());
+            }
+        }
+    }
+
     let local_path = match local_target {
         LocalIdentityTarget::CurrentRepo => match try_get_storage_path(None) {
             Ok(storage) => Some(storage.join(DATABASE)),
@@ -3015,9 +3127,12 @@ pub async fn read_cascaded_subsection_values_strict(
             read_subsection_entries_from_db_path(&path, section, variable, DatabaseRole::Repository)
                 .await?
         {
+            if values.contains_key(&subsection) {
+                continue;
+            }
             let value =
                 decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?;
-            values.entry(subsection).or_insert(value);
+            values.insert(subsection, value);
         }
     }
 
@@ -3032,9 +3147,12 @@ pub async fn read_cascaded_subsection_values_strict(
         {
             Ok(entries) => {
                 for (subsection, entry) in entries {
+                    if values.contains_key(&subsection) {
+                        continue;
+                    }
                     let value =
                         decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?;
-                    values.entry(subsection).or_insert(value);
+                    values.insert(subsection, value);
                 }
             }
             Err(error) => skip_global_scope_if_schema_future(&path, error).await?,
@@ -3052,9 +3170,12 @@ pub async fn read_cascaded_subsection_values_strict(
         {
             Ok(entries) => {
                 for (subsection, entry) in entries {
+                    if values.contains_key(&subsection) {
+                        continue;
+                    }
                     match decrypt_strict_config_entry(entry, StrictConfigScope::System).await {
                         Ok(value) => {
-                            values.entry(subsection).or_insert(value);
+                            values.insert(subsection, value);
                         }
                         Err(error) => {
                             tracing::debug!(
@@ -3269,6 +3390,11 @@ pub async fn read_cascaded_config_value_decrypted(
     local_target: LocalIdentityTarget<'_>,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key)
+        && let Some(value) = trim_non_empty_config_value(entry.value)
+    {
+        return Ok(Some(value));
+    }
     if let Some(value) = local_config_decrypted_value_for_target(local_target, key).await? {
         return Ok(Some(value));
     }
@@ -3657,6 +3783,11 @@ async fn skip_global_scope_if_schema_future(db_path: &Path, error: anyhow::Error
 /// optional plaintext keys such as `core.excludesFile` and is best-effort
 /// by contract.
 pub async fn read_cascaded_config_value_fresh_conn(key: &str) -> Option<String> {
+    if let Some(entry) = current_cli_config_override_last(key)
+        && let Some(value) = trim_non_empty_config_value(entry.value)
+    {
+        return Some(value);
+    }
     let storage_dir = match try_get_storage_path(None) {
         Ok(storage) => Some(storage),
         // Not inside a repository: local scope is genuinely absent.
@@ -4492,6 +4623,484 @@ fn git_config_key_matches(stored: &str, requested: &str) -> bool {
     stored_section.eq_ignore_ascii_case(requested_section)
         && stored_subsection == requested_subsection
         && stored_variable.eq_ignore_ascii_case(requested_variable)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Invocation-scoped CLI `-c <key>=<value>` override parsing & snapshot
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Failure returned when parsing a CLI `-c <key>=<value>` override token.
+///
+/// Error formatting never includes the override value so protected-key
+/// diagnostics stay leak-free even on malformed keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOverrideParseError {
+    /// Raw operand contained no `=` delimiter (`-c key` without `=value`).
+    MissingEquals,
+    /// Key contained no `.` separating section and variable.
+    MissingDot,
+    /// Section segment before the first `.` was empty.
+    EmptySection,
+    /// Section segment did not start with an ASCII letter (`A-Z` / `a-z`).
+    InvalidSectionStart,
+    /// Section segment contained a character outside ASCII alphanumeric and `-`.
+    InvalidSectionChar,
+    /// Variable segment after the last `.` was empty.
+    EmptyVariable,
+    /// Variable segment did not start with an ASCII letter (`A-Z` / `a-z`).
+    InvalidVariableStart,
+    /// Variable segment contained a character outside ASCII alphanumeric and `-`.
+    InvalidVariableChar,
+    /// Optional subsection between the first and last `.` was empty (e.g. `core..var`).
+    EmptySubsection,
+    /// Optional subsection contained a control character.
+    InvalidSubsectionControlChar,
+    /// Key belongs to a protected/reserved namespace and cannot be overridden via `-c`.
+    ///
+    /// Display formatting never echoes the override value.
+    ProtectedKey { key: String },
+}
+
+impl std::fmt::Display for ConfigOverrideParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingEquals => write!(
+                f,
+                "invalid configuration override: expected '<key>=<value>' (missing '=')"
+            ),
+            Self::MissingDot => write!(
+                f,
+                "invalid configuration key: expected '<section>[.<subsection>].<variable>'"
+            ),
+            Self::EmptySection => write!(
+                f,
+                "invalid configuration key: section name must not be empty"
+            ),
+            Self::InvalidSectionStart => write!(
+                f,
+                "invalid configuration key: section name must start with an ASCII letter"
+            ),
+            Self::InvalidSectionChar => write!(
+                f,
+                "invalid configuration key: section name may contain only ASCII letters, digits, and '-'"
+            ),
+            Self::EmptyVariable => write!(
+                f,
+                "invalid configuration key: variable name must not be empty"
+            ),
+            Self::InvalidVariableStart => write!(
+                f,
+                "invalid configuration key: variable name must start with an ASCII letter"
+            ),
+            Self::InvalidVariableChar => write!(
+                f,
+                "invalid configuration key: variable name may contain only ASCII letters, digits, and '-'"
+            ),
+            Self::EmptySubsection => write!(
+                f,
+                "invalid configuration key: subsection name must not be empty"
+            ),
+            Self::InvalidSubsectionControlChar => write!(
+                f,
+                "invalid configuration key: subsection name must not contain control characters"
+            ),
+            Self::ProtectedKey { key } => {
+                let reason = protected_cli_override_reason(key)
+                    .unwrap_or("protected key cannot be overridden via '-c'");
+                write!(f, "configuration key '{key}' is protected: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigOverrideParseError {}
+
+/// Classify whether a raw CLI `-c` config key is protected/reserved and cannot
+/// be overridden via `-c`, returning a fixed diagnostic reason that never
+/// includes any value.
+///
+/// Called on the raw key (after splitting at the first `=`) BEFORE general key
+/// syntax validation so legacy internal names containing `_` (such as
+/// `vault.roottoken_enc` and `vault.gpg.seckey_enc`) fail closed as
+/// [`ConfigOverrideParseError::ProtectedKey`] without echoing the value.
+///
+/// Reuses [`is_vault_internal_key`] and [`is_sensitive_key`] directly without
+/// duplicating secret keyword lists.
+pub fn protected_cli_override_reason(key: &str) -> Option<&'static str> {
+    let (section, _, _) = split_git_config_key(key)?;
+    if section.is_empty() {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    if lower == "core.objectformat" {
+        return Some("repository object format is fixed at init and cannot be overridden via '-c'");
+    }
+    if lower.starts_with("upgrade.") {
+        return Some(
+            "reserved 'upgrade.*' settings are managed via `libra config --global` and cannot be overridden via '-c'",
+        );
+    }
+    if lower.starts_with("include.") || lower.starts_with("includeif.") {
+        return Some("conditional/file config includes are not supported via '-c'");
+    }
+    if lower == "core.askpass" {
+        return Some("credential askpass key cannot be overridden via '-c'");
+    }
+    if lower.starts_with("vault.roottoken") || is_vault_internal_key(key) {
+        return Some(
+            "vault/auth credential key cannot be overridden via '-c'; manage it via `libra config` or `libra auth`",
+        );
+    }
+    if is_sensitive_key(key) {
+        return Some(
+            "sensitive key cannot be overridden via '-c'; store secrets via `libra config set` instead of command-line arguments",
+        );
+    }
+    None
+}
+
+/// Returns `true` if `key` cannot be overridden via root `-c <key>=<value>`.
+pub fn is_protected_cli_override_key(key: &str) -> bool {
+    protected_cli_override_reason(key).is_some()
+}
+
+/// Split a raw `-c <key>=<value>` operand on the first `=` without validating
+/// the key or copying the value.
+pub fn split_cli_config_override(raw: &str) -> Result<(&str, &str), ConfigOverrideParseError> {
+    raw.split_once('=')
+        .ok_or(ConfigOverrideParseError::MissingEquals)
+}
+
+fn is_valid_config_key_first_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+}
+
+fn is_valid_config_key_rest_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-'
+}
+
+fn validate_config_key_identifier(
+    part: &str,
+    empty_err: ConfigOverrideParseError,
+    start_err: ConfigOverrideParseError,
+    rest_err: ConfigOverrideParseError,
+) -> Result<(), ConfigOverrideParseError> {
+    let mut chars = part.chars();
+    let Some(first) = chars.next() else {
+        return Err(empty_err);
+    };
+    if !is_valid_config_key_first_char(first) {
+        return Err(start_err);
+    }
+    if !chars.all(is_valid_config_key_rest_char) {
+        return Err(rest_err);
+    }
+    Ok(())
+}
+
+/// Canonical identity of a validated `<section>[.<subsection>].<variable>`
+/// configuration key.
+///
+/// `section` and `variable` are ASCII case-insensitive (stored lowercased),
+/// while `subsection` is preserved verbatim and compared case-sensitively.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfigKeyIdentity {
+    section: String,
+    subsection: Option<String>,
+    variable: String,
+}
+
+impl ConfigKeyIdentity {
+    /// Parse and validate a dotted configuration key.
+    pub fn parse(key: &str) -> Result<Self, ConfigOverrideParseError> {
+        let Some((section, remainder)) = key.split_once('.') else {
+            return Err(ConfigOverrideParseError::MissingDot);
+        };
+        validate_config_key_identifier(
+            section,
+            ConfigOverrideParseError::EmptySection,
+            ConfigOverrideParseError::InvalidSectionStart,
+            ConfigOverrideParseError::InvalidSectionChar,
+        )?;
+        let (subsection, variable) = match remainder.rsplit_once('.') {
+            Some((sub, var)) => {
+                if sub.is_empty() {
+                    return Err(ConfigOverrideParseError::EmptySubsection);
+                }
+                if sub.chars().any(char::is_control) {
+                    return Err(ConfigOverrideParseError::InvalidSubsectionControlChar);
+                }
+                (Some(sub), var)
+            }
+            None => (None, remainder),
+        };
+        validate_config_key_identifier(
+            variable,
+            ConfigOverrideParseError::EmptyVariable,
+            ConfigOverrideParseError::InvalidVariableStart,
+            ConfigOverrideParseError::InvalidVariableChar,
+        )?;
+        Ok(Self {
+            section: section.to_ascii_lowercase(),
+            subsection: subsection.map(str::to_string),
+            variable: variable.to_ascii_lowercase(),
+        })
+    }
+
+    /// Canonical ASCII-lowercased section name.
+    pub fn section(&self) -> &str {
+        &self.section
+    }
+
+    /// Exact case-sensitive subsection name, if present.
+    pub fn subsection(&self) -> Option<&str> {
+        self.subsection.as_deref()
+    }
+
+    /// Canonical ASCII-lowercased variable name.
+    pub fn variable(&self) -> &str {
+        &self.variable
+    }
+
+    /// Format the canonical key (`section.variable` or `section.subsection.variable`).
+    pub fn canonical_key(&self) -> String {
+        match self.subsection.as_deref() {
+            Some(sub) => format!("{}.{}.{}", self.section, sub, self.variable),
+            None => format!("{}.{}", self.section, self.variable),
+        }
+    }
+
+    /// Check whether this key identity matches a requested dotted key string
+    /// (ASCII case-insensitive section/variable, case-sensitive subsection).
+    pub fn matches_key(&self, requested: &str) -> bool {
+        let Some((req_section, req_subsection, req_variable)) = split_git_config_key(requested)
+        else {
+            return false;
+        };
+        self.section.eq_ignore_ascii_case(req_section)
+            && self.subsection.as_deref() == req_subsection
+            && self.variable.eq_ignore_ascii_case(req_variable)
+    }
+
+    /// Check whether this key identity matches a dotted key prefix under Git's
+    /// case-folding rules: the section and variable portions match ASCII
+    /// case-insensitively, while any subsection portion matches verbatim
+    /// (case-sensitively).
+    pub fn matches_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        let Some((pref_section, rest)) = prefix.split_once('.') else {
+            return self
+                .section
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+        };
+        if !self.section.eq_ignore_ascii_case(pref_section) {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        match self.subsection.as_deref() {
+            None => self
+                .variable
+                .get(..rest.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(rest)),
+            Some(sub) => {
+                if let Some(after_sub) = rest.strip_prefix(sub) {
+                    if after_sub.is_empty() {
+                        return true;
+                    }
+                    let Some(var_prefix) = after_sub.strip_prefix('.') else {
+                        return false;
+                    };
+                    self.variable
+                        .get(..var_prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(var_prefix))
+                } else {
+                    sub.starts_with(rest)
+                }
+            }
+        }
+    }
+}
+
+/// One validated `-c <key>=<value>` override entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOverrideEntry {
+    /// Raw key spelling as supplied on the command line.
+    pub raw_key: String,
+    /// Validated canonical key identity.
+    pub identity: ConfigKeyIdentity,
+    /// Verbatim value after the first `=` (empty string for present-empty).
+    pub value: String,
+}
+
+impl ConfigOverrideEntry {
+    /// Parse a single `-c` operand (`<key>=<value>`) into a validated entry.
+    ///
+    /// Splits at the first `=` and checks protected-key classification BEFORE
+    /// general key syntax validation so legacy internal names containing `_`
+    /// (e.g. `vault.roottoken_enc`, `vault.gpg.seckey_enc`) fail closed with
+    /// [`ConfigOverrideParseError::ProtectedKey`] and zero value leakage.
+    pub fn parse(raw: &str) -> Result<Self, ConfigOverrideParseError> {
+        let (raw_key, value) = split_cli_config_override(raw)?;
+        if is_protected_cli_override_key(raw_key) {
+            return Err(ConfigOverrideParseError::ProtectedKey {
+                key: raw_key.to_string(),
+            });
+        }
+        let identity = ConfigKeyIdentity::parse(raw_key)?;
+        Ok(Self {
+            raw_key: raw_key.to_string(),
+            identity,
+            value: value.to_string(),
+        })
+    }
+}
+
+/// Immutable, ordered snapshot of CLI `-c` configuration overrides for one
+/// invocation. Later entries for the same key identity win.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliConfigOverrides {
+    entries: Vec<ConfigOverrideEntry>,
+}
+
+impl CliConfigOverrides {
+    /// Parse an ordered sequence of raw `-c` operands into an immutable snapshot.
+    pub fn parse_all<I, S>(raw_entries: I) -> Result<Self, ConfigOverrideParseError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut entries = Vec::new();
+        for raw in raw_entries {
+            entries.push(ConfigOverrideEntry::parse(raw.as_ref())?);
+        }
+        Ok(Self { entries })
+    }
+
+    /// Ordered entries in invocation order.
+    pub fn entries(&self) -> &[ConfigOverrideEntry] {
+        &self.entries
+    }
+
+    /// Returns `true` when no `-c` overrides were supplied.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of `-c` override entries in this snapshot.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Look up the last override matching `key` (ASCII case-insensitive
+    /// section/variable, case-sensitive subsection).
+    pub fn get_last(&self, key: &str) -> Option<&ConfigOverrideEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.identity.matches_key(key))
+    }
+
+    /// Iterate over all overrides matching `key` in invocation (argv) order
+    /// (ASCII case-insensitive section/variable, case-sensitive subsection).
+    pub fn get_all<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'a ConfigOverrideEntry> + 'a {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.identity.matches_key(key))
+    }
+
+    /// Iterate over all overrides matching `prefix` in invocation (argv) order
+    /// (ASCII case-insensitive section/variable, case-sensitive subsection).
+    pub fn get_by_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a ConfigOverrideEntry> + 'a {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.identity.matches_prefix(prefix))
+    }
+}
+
+tokio::task_local! {
+    static CLI_CONFIG_OVERRIDES: Arc<CliConfigOverrides>;
+}
+
+/// Bind an invocation-scoped [`CliConfigOverrides`] snapshot for the duration
+/// of `fut`.
+///
+/// Strictly task-local with NO process-global fallback: concurrent tasks each
+/// see only their own snapshot, unbound callers and newly spawned tasks see
+/// `None`, and the binding is revoked automatically on return, error, panic,
+/// or future cancellation.
+pub async fn with_cli_config_overrides<F, T>(overrides: Arc<CliConfigOverrides>, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    CLI_CONFIG_OVERRIDES.scope(overrides, fut).await
+}
+
+/// Return the active invocation's CLI `-c` overrides snapshot, if bound on the
+/// current task.
+pub fn current_cli_config_overrides() -> Option<Arc<CliConfigOverrides>> {
+    CLI_CONFIG_OVERRIDES.try_with(Arc::clone).ok()
+}
+
+/// Look up the last active CLI `-c` override matching `key` on the current task.
+pub fn current_cli_config_override_last(key: &str) -> Option<ConfigOverrideEntry> {
+    CLI_CONFIG_OVERRIDES
+        .try_with(|overrides| overrides.get_last(key).cloned())
+        .ok()
+        .flatten()
+}
+
+/// Return all active CLI `-c` overrides matching `key` in argv order on the
+/// current task.
+pub fn current_cli_config_override_all(key: &str) -> Vec<ConfigOverrideEntry> {
+    CLI_CONFIG_OVERRIDES
+        .try_with(|overrides| overrides.get_all(key).cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Append active task-local CLI `-c` overrides to `entries` in argv order.
+///
+/// When `prefix` is `Some(prefix)`, only overrides matching `prefix` (ASCII
+/// case-insensitive section/variable, case-sensitive subsection) are appended.
+/// Emitted entries carry canonical keys (`section[.subsection].variable` with
+/// lowercased section/variable and verbatim subsection) and `encrypted: false`,
+/// matching persisted multi-value evaluation order (persisted first, CLI last).
+fn append_cli_config_overrides(entries: &mut Vec<ConfigKvEntry>, prefix: Option<&str>) {
+    let Some(overrides) = current_cli_config_overrides() else {
+        return;
+    };
+    if overrides.is_empty() {
+        return;
+    }
+    let push_entry = |entries: &mut Vec<ConfigKvEntry>, entry: &ConfigOverrideEntry| {
+        entries.push(ConfigKvEntry {
+            key: entry.identity.canonical_key(),
+            value: entry.value.clone(),
+            encrypted: false,
+        });
+    };
+    match prefix {
+        Some(prefix) => {
+            for entry in overrides.get_by_prefix(prefix) {
+                push_entry(entries, entry);
+            }
+        }
+        None => {
+            for entry in overrides.entries() {
+                push_entry(entries, entry);
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -6504,20 +7113,91 @@ mod tests {
             Some("hx".to_string())
         );
 
-        //    (b) Unmigrated legacy SQLite `config.db` under Redb runtime fails closed
-        //        (never silently returns empty config!).
-        let unmigrated_sys = tmp.path().join("system-legacy-sqlite");
-        std::fs::create_dir_all(&unmigrated_sys).expect("mkdir unmigrated system");
-        std::fs::write(unmigrated_sys.join("config.db"), b"SQLite format 3\0").expect("seed db");
-        let err = ConfigKv::get_in_config_scope(
-            &unmigrated_sys,
-            DatabaseRole::SystemConfig,
-            StorageBackendKind::Redb,
-            "core.editor",
-        )
-        .await
-        .expect_err("pure-redb runtime must fail closed on unmigrated SQLite SystemConfig");
-        assert_eq!(err.stable_code_str(), "LBR-CLI-003");
+        //    (b) Unmigrated legacy SQLite `config.db` under Redb runtime follows
+        //        `ADR-RB-02` #2 Branch B:
+        //        - Pure `storage-redb`: fail closed `LBR-CLI-003` (never empty).
+        //        - Dual-feature (`storage-sqlite` + `storage-redb`): transparent
+        //          read-only fallback on a valid legacy `config.db`, write reject
+        //          `LBR-CLI-003`, and fail-closed `LBR-IO-001` on corrupt `config.db`.
+        #[cfg(not(feature = "storage-sqlite"))]
+        {
+            let unmigrated_sys = tmp.path().join("system-legacy-sqlite");
+            std::fs::create_dir_all(&unmigrated_sys).expect("mkdir unmigrated system");
+            std::fs::write(unmigrated_sys.join("config.db"), b"SQLite format 3\0")
+                .expect("seed db");
+            let err = ConfigKv::get_in_config_scope(
+                &unmigrated_sys,
+                DatabaseRole::SystemConfig,
+                StorageBackendKind::Redb,
+                "core.editor",
+            )
+            .await
+            .expect_err("pure-redb runtime must fail closed on unmigrated SQLite SystemConfig");
+            assert_eq!(err.stable_code_str(), "LBR-CLI-003");
+        }
+        #[cfg(feature = "storage-sqlite")]
+        {
+            use crate::storage::{
+                ConfigStore as _,
+                config_store::{config_redb_path_in_scope_dir, config_sqlite_path_in_scope_dir},
+                sqlite::SqliteConfigStore,
+            };
+
+            let unmigrated_sys = tmp.path().join("system-legacy-sqlite");
+            std::fs::create_dir_all(&unmigrated_sys).expect("mkdir unmigrated system");
+            {
+                let seed = SqliteConfigStore::create(
+                    config_sqlite_path_in_scope_dir(&unmigrated_sys),
+                    DatabaseRole::SystemConfig,
+                )
+                .await
+                .expect("seed legacy sqlite system config");
+                seed.set("core.editor", "nano", false)
+                    .await
+                    .expect("seed system core.editor");
+            }
+            assert_eq!(
+                ConfigKv::get_in_config_scope(
+                    &unmigrated_sys,
+                    DatabaseRole::SystemConfig,
+                    StorageBackendKind::Redb,
+                    "core.editor",
+                )
+                .await
+                .expect(
+                    "dual-feature redb runtime must fall back read-only to legacy SQLite SystemConfig"
+                )
+                .map(|e| e.value),
+                Some("nano".to_string())
+            );
+            assert!(
+                !config_redb_path_in_scope_dir(&unmigrated_sys).exists(),
+                "read-only fallback must not synthesize config.redb"
+            );
+            let write_err = open_or_create_locked_config_scope_for_write(
+                &unmigrated_sys,
+                DatabaseRole::SystemConfig,
+                StorageBackendKind::Redb,
+                crate::storage::DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT,
+            )
+            .await
+            .expect_err("redb runtime write must fail closed on unmigrated SQLite SystemConfig");
+            assert_eq!(write_err.stable_code_str(), "LBR-CLI-003");
+
+            let corrupt_sys = tmp.path().join("system-corrupt-sqlite");
+            std::fs::create_dir_all(&corrupt_sys).expect("mkdir corrupt system");
+            std::fs::write(corrupt_sys.join("config.db"), b"SQLite format 3\0")
+                .expect("seed corrupt db");
+            let corrupt_err = ConfigKv::get_in_config_scope(
+                &corrupt_sys,
+                DatabaseRole::SystemConfig,
+                StorageBackendKind::Redb,
+                "core.editor",
+            )
+            .await
+            .expect_err("corrupt legacy SQLite SystemConfig must fail closed, never return empty");
+            assert_eq!(corrupt_err.stable_code_str(), "LBR-IO-001");
+        }
     }
 
     #[tokio::test]
@@ -6874,6 +7554,1291 @@ mod tests {
         .await
         .expect_err("newer-schema global DB must fail closed");
         assert_eq!(future_err.scope, FailClosedConfigScope::Global);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 (CO-06 / CO-19 / CO-22..CO-26): CLI `-c` override parser tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfg06_first_equals() {
+        let entry =
+            ConfigOverrideEntry::parse("core.expr=a=b=c").expect("split on first '=' must succeed");
+        assert_eq!(entry.raw_key, "core.expr");
+        assert_eq!(entry.identity.section(), "core");
+        assert_eq!(entry.identity.subsection(), None);
+        assert_eq!(entry.identity.variable(), "expr");
+        assert_eq!(entry.value, "a=b=c");
+    }
+
+    #[test]
+    fn cfg06_empty() {
+        let entry =
+            ConfigOverrideEntry::parse("core.empty=").expect("empty value must be present-empty");
+        assert_eq!(entry.raw_key, "core.empty");
+        assert_eq!(entry.value, "");
+        let snapshot = CliConfigOverrides::parse_all(["core.empty="]).expect("snapshot");
+        let hit = snapshot
+            .get_last("core.empty")
+            .expect("present-empty must hit");
+        assert_eq!(hit.value, "");
+    }
+
+    #[test]
+    fn cfg19_last_wins() {
+        let snapshot = CliConfigOverrides::parse_all([
+            "core.sample=first",
+            "core.sample=second",
+            "core.sample=third",
+        ])
+        .expect("repeated overrides parse");
+        assert_eq!(snapshot.len(), 3);
+        assert_eq!(
+            snapshot.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("third")
+        );
+    }
+
+    #[test]
+    fn cfg19_section_case() {
+        let snapshot = CliConfigOverrides::parse_all(["Core.sample=first", "CORE.sample=second"])
+            .expect("case-varying section overrides parse");
+        assert_eq!(
+            snapshot.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("second")
+        );
+        assert_eq!(
+            snapshot.get_last("cOrE.sample").map(|e| e.value.as_str()),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn cfg19_variable_case() {
+        let snapshot = CliConfigOverrides::parse_all(["core.fileMode=true", "core.FILEMODE=false"])
+            .expect("case-varying variable overrides parse");
+        assert_eq!(
+            snapshot.get_last("core.filemode").map(|e| e.value.as_str()),
+            Some("false")
+        );
+        assert_eq!(
+            snapshot.get_last("core.fileMode").map(|e| e.value.as_str()),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn cfg19_subsection_case() {
+        let snapshot = CliConfigOverrides::parse_all([
+            "remote.Origin.url=https://upper.example/repo",
+            "remote.origin.url=https://lower.example/repo",
+        ])
+        .expect("case-sensitive subsections parse");
+        assert_eq!(
+            snapshot
+                .get_last("remote.Origin.url")
+                .map(|e| e.value.as_str()),
+            Some("https://upper.example/repo")
+        );
+        assert_eq!(
+            snapshot
+                .get_last("remote.origin.url")
+                .map(|e| e.value.as_str()),
+            Some("https://lower.example/repo")
+        );
+        assert!(snapshot.get_last("remote.ORIGIN.url").is_none());
+    }
+
+    #[test]
+    fn cfg19_dotted_subsection() {
+        let snapshot = CliConfigOverrides::parse_all(["Branch.feature.v1.2.Remote=upstream"])
+            .expect("dotted subsection parses");
+        let hit = snapshot
+            .get_last("branch.feature.v1.2.remote")
+            .expect("dotted subsection matches");
+        assert_eq!(hit.identity.section(), "branch");
+        assert_eq!(hit.identity.subsection(), Some("feature.v1.2"));
+        assert_eq!(hit.identity.variable(), "remote");
+        assert_eq!(hit.value, "upstream");
+    }
+
+    #[test]
+    fn cfg22_empty() {
+        assert_eq!(
+            ConfigOverrideEntry::parse(".var=1"),
+            Err(ConfigOverrideParseError::EmptySection)
+        );
+    }
+
+    #[test]
+    fn cfg22_upper() {
+        let entry = ConfigOverrideEntry::parse("Core.var=1").expect("uppercase section start");
+        assert_eq!(entry.identity.section(), "core");
+    }
+
+    #[test]
+    fn cfg22_lower() {
+        let entry = ConfigOverrideEntry::parse("core.var=1").expect("lowercase section start");
+        assert_eq!(entry.identity.section(), "core");
+    }
+
+    #[test]
+    fn cfg22_digit() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("1core.var=1"),
+            Err(ConfigOverrideParseError::InvalidSectionStart)
+        );
+    }
+
+    #[test]
+    fn cfg22_hyphen() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("-core.var=1"),
+            Err(ConfigOverrideParseError::InvalidSectionStart)
+        );
+    }
+
+    #[test]
+    fn cfg22_punctuation() {
+        for raw in ["_core.var=1", "@core.var=1", "!core.var=1", "/core.var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionStart),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg22_control() {
+        for raw in [
+            " core.var=1",
+            "\tcore.var=1",
+            "\ncore.var=1",
+            "\0core.var=1",
+        ] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionStart),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg22_non_ascii() {
+        for raw in ["écore.var=1", "中core.var=1", "αcore.var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionStart),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg23_empty() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("core.=1"),
+            Err(ConfigOverrideParseError::EmptyVariable)
+        );
+        assert_eq!(
+            ConfigOverrideEntry::parse("core.sub.=1"),
+            Err(ConfigOverrideParseError::EmptyVariable)
+        );
+    }
+
+    #[test]
+    fn cfg23_upper() {
+        let entry = ConfigOverrideEntry::parse("core.Var=1").expect("uppercase variable start");
+        assert_eq!(entry.identity.variable(), "var");
+    }
+
+    #[test]
+    fn cfg23_lower() {
+        let entry = ConfigOverrideEntry::parse("core.var=1").expect("lowercase variable start");
+        assert_eq!(entry.identity.variable(), "var");
+    }
+
+    #[test]
+    fn cfg23_digit() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("core.1var=1"),
+            Err(ConfigOverrideParseError::InvalidVariableStart)
+        );
+    }
+
+    #[test]
+    fn cfg23_hyphen() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("core.-var=1"),
+            Err(ConfigOverrideParseError::InvalidVariableStart)
+        );
+    }
+
+    #[test]
+    fn cfg23_punctuation() {
+        for raw in ["core._var=1", "core.@var=1", "core.!var=1", "core./var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableStart),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg23_control() {
+        for raw in [
+            "core. var=1",
+            "core.\tvar=1",
+            "core.\nvar=1",
+            "core.\0var=1",
+        ] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableStart),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg23_non_ascii() {
+        for raw in ["core.évar=1", "core.中var=1", "core.αvar=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableStart),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg24_upper() {
+        let entry = ConfigOverrideEntry::parse("aB.var=1").expect("uppercase section tail");
+        assert_eq!(entry.identity.section(), "ab");
+    }
+
+    #[test]
+    fn cfg24_lower() {
+        let entry = ConfigOverrideEntry::parse("ab.var=1").expect("lowercase section tail");
+        assert_eq!(entry.identity.section(), "ab");
+    }
+
+    #[test]
+    fn cfg24_digit() {
+        let entry = ConfigOverrideEntry::parse("a1.var=1").expect("digit section tail");
+        assert_eq!(entry.identity.section(), "a1");
+    }
+
+    #[test]
+    fn cfg24_hyphen() {
+        let entry = ConfigOverrideEntry::parse("a-b.var=1").expect("hyphen section tail");
+        assert_eq!(entry.identity.section(), "a-b");
+    }
+
+    #[test]
+    fn cfg24_underscore() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("a_b.var=1"),
+            Err(ConfigOverrideParseError::InvalidSectionChar)
+        );
+    }
+
+    #[test]
+    fn cfg24_punctuation() {
+        for raw in ["a/b.var=1", "a@b.var=1", "a:b.var=1", "a+b.var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionChar),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg24_control() {
+        for raw in ["a b.var=1", "a\tb.var=1", "a\nb.var=1", "a\0b.var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionChar),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg24_non_ascii() {
+        for raw in ["aéb.var=1", "a中b.var=1", "aαb.var=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSectionChar),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg25_upper() {
+        let entry = ConfigOverrideEntry::parse("core.aB=1").expect("uppercase variable tail");
+        assert_eq!(entry.identity.variable(), "ab");
+    }
+
+    #[test]
+    fn cfg25_lower() {
+        let entry = ConfigOverrideEntry::parse("core.ab=1").expect("lowercase variable tail");
+        assert_eq!(entry.identity.variable(), "ab");
+    }
+
+    #[test]
+    fn cfg25_digit() {
+        let entry = ConfigOverrideEntry::parse("core.a1=1").expect("digit variable tail");
+        assert_eq!(entry.identity.variable(), "a1");
+    }
+
+    #[test]
+    fn cfg25_hyphen() {
+        let entry = ConfigOverrideEntry::parse("core.a-b=1").expect("hyphen variable tail");
+        assert_eq!(entry.identity.variable(), "a-b");
+    }
+
+    #[test]
+    fn cfg25_underscore() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("core.a_b=1"),
+            Err(ConfigOverrideParseError::InvalidVariableChar)
+        );
+    }
+
+    #[test]
+    fn cfg25_punctuation() {
+        for raw in ["core.a/b=1", "core.a@b=1", "core.a:b=1", "core.a+b=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableChar),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg25_control() {
+        for raw in ["core.a b=1", "core.a\tb=1", "core.a\nb=1", "core.a\0b=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableChar),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg25_non_ascii() {
+        for raw in ["core.aéb=1", "core.a中b=1", "core.aαb=1"] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidVariableChar),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg26_absent() {
+        let entry = ConfigOverrideEntry::parse("core.bare=true").expect("two-segment key");
+        assert_eq!(entry.identity.section(), "core");
+        assert_eq!(entry.identity.subsection(), None);
+        assert_eq!(entry.identity.variable(), "bare");
+        assert_eq!(entry.value, "true");
+    }
+
+    #[test]
+    fn cfg26_empty() {
+        assert_eq!(
+            ConfigOverrideEntry::parse("core..bare=true"),
+            Err(ConfigOverrideParseError::EmptySubsection)
+        );
+    }
+
+    #[test]
+    fn cfg26_control() {
+        for raw in [
+            "remote.bad\nname.url=x",
+            "remote.bad\rname.url=x",
+            "remote.bad\tname.url=x",
+            "remote.bad\0name.url=x",
+            "remote.bad\x7fname.url=x",
+        ] {
+            assert_eq!(
+                ConfigOverrideEntry::parse(raw),
+                Err(ConfigOverrideParseError::InvalidSubsectionControlChar),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg26_non_ascii() {
+        let entry = ConfigOverrideEntry::parse("remote.日本語-É.url=https://example.com")
+            .expect("non-ASCII subsection preserved");
+        assert_eq!(entry.identity.section(), "remote");
+        assert_eq!(entry.identity.subsection(), Some("日本語-É"));
+        assert_eq!(entry.identity.variable(), "url");
+        assert_eq!(entry.value, "https://example.com");
+    }
+
+    #[test]
+    fn cfg26_dotted() {
+        let entry =
+            ConfigOverrideEntry::parse("url.https://git.example.com.insteadOf=git://example.com")
+                .expect("dotted subsection keeps all segments");
+        assert_eq!(entry.identity.section(), "url");
+        assert_eq!(entry.identity.subsection(), Some("https://git.example.com"));
+        assert_eq!(entry.identity.variable(), "insteadof");
+        assert_eq!(entry.value, "git://example.com");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 (CO-13 / CO-14 / CO-27 / CO-28 / CO-02): Protected keys,
+    // task-local override scope, and cascade reader integration tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfg27_protected_keys_rejected_before_syntax_and_redacted() {
+        const CANARY: &str = "SECRET_CANARY_9f3c7a";
+        let protected_keys = [
+            "vault.env.foo",
+            "vault.env.GEMINI_API_KEY",
+            "VAULT.ENV.UPPER_KEY",
+            "vault.unsealkey",
+            "Vault.UnsealKey",
+            "vault.roottoken",
+            "vault.roottoken_enc",
+            "VAULT.ROOTTOKEN_ENC",
+            "vault.roottoken.extra",
+            "vault.gpg.seckey_enc",
+            "Vault.Gpg.Seckey_Enc",
+            "vault.ssh.origin.privkey",
+            "custom.MySub.PRIVKEY",
+            "auth.token.example",
+            "Auth.Token.github.com",
+            "core.askpass",
+            "core.askPass",
+            "CORE.ASKPASS",
+            "core.objectformat",
+            "Core.ObjectFormat",
+            "upgrade.mode",
+            "UPGRADE.channel",
+            "include.path",
+            "includeIf.onbranch:main.path",
+            "user.secret",
+            "user.secretkey",
+            "user.token",
+            "user.password",
+            "user.credential",
+            "user.privatekey",
+            "user.accesskey",
+            "user.apikey",
+            "user.api_key",
+            "vault.env.publickey",
+            "auth.token.publickey",
+        ];
+
+        for key in protected_keys {
+            let raw = format!("{key}={CANARY}");
+            let err = ConfigOverrideEntry::parse(&raw)
+                .expect_err(&format!("{key} must be rejected as protected"));
+            assert_eq!(
+                err,
+                ConfigOverrideParseError::ProtectedKey {
+                    key: key.to_string(),
+                },
+                "expected ProtectedKey for {key} (before syntax validation)"
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains(CANARY),
+                "ProtectedKey Display must NEVER echo value for {key}: {rendered}"
+            );
+            assert!(
+                rendered.contains(key),
+                "ProtectedKey Display should name key {key}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg28_public_key_exemption() {
+        for (raw, expected_section, expected_sub, expected_var, expected_val) in [
+            (
+                "user.publickey=ssh-ed25519 AAAA",
+                "user",
+                None,
+                "publickey",
+                "ssh-ed25519 AAAA",
+            ),
+            (
+                "vault.ssh.origin.pubkey=ssh-ed25519 BBBB",
+                "vault",
+                Some("ssh.origin"),
+                "pubkey",
+                "ssh-ed25519 BBBB",
+            ),
+            (
+                "vault.gpg.pubkey=armored-public",
+                "vault",
+                Some("gpg"),
+                "pubkey",
+                "armored-public",
+            ),
+            ("user.my-public-key=ok", "user", None, "my-public-key", "ok"),
+        ] {
+            let entry = ConfigOverrideEntry::parse(raw)
+                .unwrap_or_else(|err| panic!("public key exemption must allow {raw}: {err}"));
+            assert_eq!(entry.identity.section(), expected_section);
+            assert_eq!(entry.identity.subsection(), expected_sub);
+            assert_eq!(entry.identity.variable(), expected_var);
+            assert_eq!(entry.value, expected_val);
+        }
+    }
+
+    #[tokio::test]
+    async fn cfg13_concurrent_requests() {
+        assert!(current_cli_config_overrides().is_none());
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+
+        let ov_a = Arc::new(
+            CliConfigOverrides::parse_all(["user.name=Alice", "core.task=one"]).expect("parse a"),
+        );
+        let ov_b = Arc::new(
+            CliConfigOverrides::parse_all(["user.name=Bob", "core.task=two"]).expect("parse b"),
+        );
+
+        let b1 = Arc::clone(&barrier);
+        let task_a = tokio::spawn(with_cli_config_overrides(ov_a, async move {
+            b1.wait().await;
+            let got = current_cli_config_override_last("user.name").map(|e| e.value);
+            let nested_unbound = tokio::spawn(async { current_cli_config_overrides().is_none() })
+                .await
+                .expect("nested unbound join");
+            b1.wait().await;
+            let after = current_cli_config_override_last("core.task").map(|e| e.value);
+            (got, nested_unbound, after)
+        }));
+
+        let b2 = Arc::clone(&barrier);
+        let task_b = tokio::spawn(with_cli_config_overrides(ov_b, async move {
+            b2.wait().await;
+            let got = current_cli_config_override_last("user.name").map(|e| e.value);
+            b2.wait().await;
+            let after = current_cli_config_override_last("core.task").map(|e| e.value);
+            (got, after)
+        }));
+
+        let b3 = Arc::clone(&barrier);
+        let task_unbound = tokio::spawn(async move {
+            b3.wait().await;
+            let got = current_cli_config_overrides();
+            b3.wait().await;
+            got
+        });
+
+        let (a_name, nested_unbound, a_task) = task_a.await.expect("task_a join");
+        let (b_name, b_task) = task_b.await.expect("task_b join");
+        let unbound_got = task_unbound.await.expect("task_unbound join");
+
+        assert_eq!(a_name.as_deref(), Some("Alice"));
+        assert!(
+            nested_unbound,
+            "spawned task must NOT inherit task-local overrides implicitly"
+        );
+        assert_eq!(a_task.as_deref(), Some("one"));
+        assert_eq!(b_name.as_deref(), Some("Bob"));
+        assert_eq!(b_task.as_deref(), Some("two"));
+        assert!(unbound_got.is_none());
+        assert!(current_cli_config_overrides().is_none());
+    }
+
+    #[tokio::test]
+    async fn cfg13_scope_revoked_on_return_panic_and_cancel() {
+        let ov = Arc::new(CliConfigOverrides::parse_all(["core.revoked=yes"]).expect("parse"));
+
+        // 1. Return revocation.
+        let inside = with_cli_config_overrides(Arc::clone(&ov), async {
+            current_cli_config_override_last("core.revoked").map(|e| e.value)
+        })
+        .await;
+        assert_eq!(inside.as_deref(), Some("yes"));
+        assert!(current_cli_config_overrides().is_none());
+
+        // 2. Panic revocation.
+        let panic_handle = tokio::spawn(with_cli_config_overrides(Arc::clone(&ov), async {
+            assert_eq!(
+                current_cli_config_override_last("core.revoked")
+                    .map(|e| e.value)
+                    .as_deref(),
+                Some("yes")
+            );
+            panic!("intentional panic inside override scope");
+        }));
+        let join_err = panic_handle
+            .await
+            .expect_err("panicking task must fail join");
+        assert!(join_err.is_panic());
+        assert!(current_cli_config_overrides().is_none());
+
+        // 3. Cancellation revocation.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancel_handle = tokio::spawn(with_cli_config_overrides(ov, async move {
+            let val = current_cli_config_override_last("core.revoked").map(|e| e.value);
+            let _ = tx.send(val);
+            std::future::pending::<()>().await;
+        }));
+        let observed = rx.await.expect("task reached pending point");
+        assert_eq!(observed.as_deref(), Some("yes"));
+        cancel_handle.abort();
+        let cancel_err = cancel_handle.await.expect_err("aborted task must cancel");
+        assert!(cancel_err.is_cancelled());
+        assert!(current_cli_config_overrides().is_none());
+    }
+
+    #[tokio::test]
+    async fn cfg02_precedence_empty_no_decrypt_and_miss() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1branch", "persisted-main", false)
+            .await
+            .expect("set branch");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1empty", "persisted-nonempty", false)
+            .await
+            .expect("set empty");
+        // Undecryptable ciphertext with encrypted=true and no vault present.
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1enc", "deadbeef", true)
+            .await
+            .expect("set encrypted");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1other", "persisted-other", false)
+            .await
+            .expect("set other");
+        loc_db.close().await.expect("close local db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+
+        // Baseline without override: persisted values win, and encrypted key fails decryption.
+        assert_eq!(
+            read_cascaded_config_value_strict(target, "custom.scfx1branch")
+                .await
+                .expect("baseline branch")
+                .as_deref(),
+            Some("persisted-main")
+        );
+        assert!(
+            read_cascaded_config_value_strict(target, "custom.scfx1enc")
+                .await
+                .is_err(),
+            "unshadowed encrypted row without vault must fail decryption"
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.scfx1branch=first",
+                "CUSTOM.SCFX1BRANCH=trunk",
+                "custom.scfx1empty=",
+                "custom.scfx1enc=plain-override",
+            ])
+            .expect("parse overrides"),
+        );
+
+        with_cli_config_overrides(overrides, async {
+            // Precedence + case-insensitive last-wins.
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.scfx1branch")
+                    .await
+                    .expect("override branch")
+                    .as_deref(),
+                Some("trunk")
+            );
+            // Present-empty must NOT fall back to persisted scope.
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.scfx1empty")
+                    .await
+                    .expect("present-empty override")
+                    .as_deref(),
+                Some("")
+            );
+            // Shadowed persisted encrypted value must NOT be decrypted.
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.scfx1enc")
+                    .await
+                    .expect("shadowed encrypted override must not decrypt")
+                    .as_deref(),
+                Some("plain-override")
+            );
+            // Miss delegates verbatim to persisted cascade.
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.scfx1other")
+                    .await
+                    .expect("unshadowed key")
+                    .as_deref(),
+                Some("persisted-other")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg02_multivalue_cascaded_appends_cli_in_argv_order() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::add_with_conn(&loc_db, "custom.scfx1multi", "l1", false)
+            .await
+            .expect("add l1");
+        ConfigKv::add_with_conn(&loc_db, "custom.scfx1multi", "l2", false)
+            .await
+            .expect("add l2");
+        loc_db.close().await.expect("close local db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.scfx1multi=c1",
+                "custom.scfx1other=o1",
+                "CUSTOM.SCFX1MULTI=c2",
+            ])
+            .expect("parse overrides"),
+        );
+
+        with_cli_config_overrides(overrides, async {
+            let values = read_cascaded_config_values_strict(target, "custom.scfx1multi")
+                .await
+                .expect("read multi values");
+            assert_eq!(values, vec!["l1", "l2", "c1", "c2"]);
+
+            let entries = read_cascaded_config_entries_strict_from_sources(
+                target,
+                None,
+                None,
+                &["custom.scfx1multi", "custom.scfx1other"],
+            )
+            .await
+            .expect("read multi entries");
+            assert_eq!(
+                entries,
+                vec![
+                    ("custom.scfx1multi".to_string(), "l1".to_string()),
+                    ("custom.scfx1multi".to_string(), "l2".to_string()),
+                    ("custom.scfx1multi".to_string(), "c1".to_string()),
+                    ("custom.scfx1other".to_string(), "o1".to_string()),
+                    ("custom.scfx1multi".to_string(), "c2".to_string()),
+                ]
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg10_non_strict_decrypted_prefix_and_subsection_shadow() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1nonstrict", "persisted-ns", false)
+            .await
+            .expect("set nonstrict");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1blank", "persisted-blank", false)
+            .await
+            .expect("set blank");
+        ConfigKv::set_with_conn(&loc_db, "custom.scfx1dec", "deadbeef", true)
+            .await
+            .expect("set encrypted dec");
+        ConfigKv::set_with_conn(&loc_db, "merge.scfx1broken.driver", "deadbeef", true)
+            .await
+            .expect("set encrypted subsection");
+        ConfigKv::set_with_conn(&loc_db, "merge.scfx1plain.driver", "plain-cmd", false)
+            .await
+            .expect("set plain subsection");
+        loc_db.close().await.expect("close local db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.scfx1nonstrict=  override-ns  ",
+                "custom.scfx1blank=   ",
+                "custom.scfx1dec=override-dec",
+                "Merge.scfx1broken.Driver=override-cmd",
+                "merge.Scfx1Case.driver=upper-cmd",
+                "merge.scfx1case.driver=lower-cmd",
+                "mergetool.scfx1tool.cmd=tool-cmd",
+            ])
+            .expect("parse overrides"),
+        );
+
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value(target, "custom.scfx1nonstrict")
+                    .await
+                    .expect("non-strict hit")
+                    .as_deref(),
+                Some("override-ns")
+            );
+            // Non-strict whitespace-only falls back to persisted scope.
+            assert_eq!(
+                read_cascaded_config_value(target, "custom.scfx1blank")
+                    .await
+                    .expect("non-strict blank fallback")
+                    .as_deref(),
+                Some("persisted-blank")
+            );
+            // Decrypted non-empty override bypasses vault decryption.
+            assert_eq!(
+                read_cascaded_config_value_decrypted(target, "custom.scfx1dec")
+                    .await
+                    .expect("decrypted hit must not decrypt")
+                    .as_deref(),
+                Some("override-dec")
+            );
+            // Prefix aggregate includes matching CLI raw key.
+            let prefix_keys =
+                read_cascaded_config_keys_by_prefix_strict(target, "MERGETOOL.scfx1tool.")
+                    .await
+                    .expect("prefix aggregate");
+            assert!(prefix_keys.contains("mergetool.scfx1tool.cmd"));
+            // Subsection aggregate shadows encrypted row BEFORE decryption and preserves case.
+            let drivers = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection aggregate must skip shadowed encrypted row");
+            assert_eq!(
+                drivers.get("scfx1broken").map(String::as_str),
+                Some("override-cmd")
+            );
+            assert_eq!(
+                drivers.get("scfx1plain").map(String::as_str),
+                Some("plain-cmd")
+            );
+            assert_eq!(
+                drivers.get("Scfx1Case").map(String::as_str),
+                Some("upper-cmd")
+            );
+            assert_eq!(
+                drivers.get("scfx1case").map(String::as_str),
+                Some("lower-cmd")
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn cfg_matches_prefix_case_folding_and_subsections() {
+        let remote_url = ConfigKeyIdentity::parse("REMOTE.temp.URL").expect("parse remote url");
+        for matching in [
+            "",
+            "rem",
+            "REM",
+            "remote",
+            "remote.",
+            "REMOTE.",
+            "remote.te",
+            "remote.temp",
+            "remote.temp.",
+            "REMOTE.temp.",
+            "remote.temp.u",
+            "remote.temp.U",
+            "remote.temp.url",
+            "REMOTE.temp.URL",
+        ] {
+            assert!(
+                remote_url.matches_prefix(matching),
+                "expected {remote_url:?} to match prefix {matching:?}"
+            );
+        }
+        for non_matching in [
+            "remotex",
+            "other.",
+            "remote.Temp.",
+            "remote.TEMP.",
+            "remote.TE",
+            "remote.temp2.",
+            "remote.temp.urlx",
+            "remote.temp.url.",
+            "remote.temp..url",
+        ] {
+            assert!(
+                !remote_url.matches_prefix(non_matching),
+                "expected {remote_url:?} NOT to match prefix {non_matching:?}"
+            );
+        }
+
+        let dotted_sub = ConfigKeyIdentity::parse("Remote.corp.Prod.URL").expect("parse dotted");
+        assert!(dotted_sub.matches_prefix("remote.corp."));
+        assert!(dotted_sub.matches_prefix("REMOTE.corp.Prod."));
+        assert!(dotted_sub.matches_prefix("remote.corp.Prod.U"));
+        assert!(!dotted_sub.matches_prefix("remote.Corp."));
+        assert!(!dotted_sub.matches_prefix("remote.corp.prod."));
+
+        let two_part = ConfigKeyIdentity::parse("Remote.pushDefault").expect("parse 2-part");
+        assert!(two_part.matches_prefix("remote."));
+        assert!(two_part.matches_prefix("REMOTE.PUSH"));
+        assert!(two_part.matches_prefix("remote.pushdefault"));
+        assert!(!two_part.matches_prefix("remote.pushdefault."));
+        assert!(!two_part.matches_prefix("remote.temp."));
+
+        let non_ascii =
+            ConfigKeyIdentity::parse("Remote.日本語-É.Url").expect("parse non-ascii subsection");
+        assert!(non_ascii.matches_prefix("remote.日本"));
+        assert!(non_ascii.matches_prefix("REMOTE.日本語-É."));
+        assert!(non_ascii.matches_prefix("remote.日本語-É.URL"));
+        assert!(!non_ascii.matches_prefix("remote.日本語-é."));
+    }
+
+    #[tokio::test]
+    async fn cfg_pooled_get_by_prefix_and_list_all_merge_cli_overrides_sqlite() {
+        use crate::internal::{
+            db::create_database,
+            worktree_scope::{RequestScope, with_request_scope},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let dot_libra = repo_root.join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join(DATABASE);
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create sqlite repo db");
+        ConfigKv::set_with_conn(
+            &db,
+            "remote.origin.url",
+            "https://persisted.invalid/origin.git",
+            false,
+        )
+        .await
+        .expect("seed remote.origin.url");
+        ConfigKv::add_with_conn(
+            &db,
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+            false,
+        )
+        .await
+        .expect("seed remote.origin.fetch");
+        ConfigKv::set_with_conn(&db, "user.name", "Persisted User", false)
+            .await
+            .expect("seed user.name");
+
+        let scope = RequestScope::resolve(repo_root).expect("resolve sqlite repo scope");
+
+        // Baseline without active CLI overrides: persisted rows only.
+        let baseline_prefix = with_request_scope(Some(scope.clone()), async {
+            ConfigKv::get_by_prefix("remote.temp.").await
+        })
+        .await
+        .expect("baseline get_by_prefix");
+        assert!(baseline_prefix.is_empty());
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "REMOTE.temp.URL=https://example.invalid/repo.git",
+                "remote.Temp.url=https://cased.invalid/repo.git",
+                "remote.origin.fetch=+refs/tags/*:refs/tags/*",
+                "REMOTE.origin.URL=https://override.invalid/origin.git",
+                "USER.NAME=Override User",
+            ])
+            .expect("parse overrides"),
+        );
+
+        with_request_scope(Some(scope.clone()), async {
+            with_cli_config_overrides(Arc::clone(&overrides), async {
+                // Case-insensitive section/variable + case-sensitive subsection.
+                let temp_entries = ConfigKv::get_by_prefix("remote.temp.")
+                    .await
+                    .expect("get_by_prefix remote.temp.");
+                assert_eq!(
+                    temp_entries,
+                    vec![ConfigKvEntry {
+                        key: "remote.temp.url".to_string(),
+                        value: "https://example.invalid/repo.git".to_string(),
+                        encrypted: false,
+                    }]
+                );
+
+                let cased_entries = ConfigKv::get_by_prefix("REMOTE.Temp.")
+                    .await
+                    .expect("get_by_prefix REMOTE.Temp.");
+                assert_eq!(
+                    cased_entries,
+                    vec![ConfigKvEntry {
+                        key: "remote.Temp.url".to_string(),
+                        value: "https://cased.invalid/repo.git".to_string(),
+                        encrypted: false,
+                    }]
+                );
+
+                // Multi-value order: persisted rows first, matching CLI overrides appended in argv order.
+                let origin_entries = ConfigKv::get_by_prefix("remote.origin.")
+                    .await
+                    .expect("get_by_prefix remote.origin.");
+                let fetch_values: Vec<&str> = origin_entries
+                    .iter()
+                    .filter(|e| e.key == "remote.origin.fetch")
+                    .map(|e| e.value.as_str())
+                    .collect();
+                assert_eq!(
+                    fetch_values,
+                    vec![
+                        "+refs/heads/*:refs/remotes/origin/*",
+                        "+refs/tags/*:refs/tags/*",
+                    ]
+                );
+
+                // list_all merges all active CLI overrides after persisted rows with canonical keys.
+                let all_entries = ConfigKv::list_all().await.expect("list_all with overrides");
+                let persisted_count = ConfigKv::list_all_with_conn(&db)
+                    .await
+                    .expect("list_all_with_conn")
+                    .len();
+                assert_eq!(all_entries.len(), persisted_count + 5);
+                let tail: Vec<(&str, &str, bool)> = all_entries[persisted_count..]
+                    .iter()
+                    .map(|e| (e.key.as_str(), e.value.as_str(), e.encrypted))
+                    .collect();
+                assert_eq!(
+                    tail,
+                    vec![
+                        ("remote.temp.url", "https://example.invalid/repo.git", false),
+                        ("remote.Temp.url", "https://cased.invalid/repo.git", false),
+                        ("remote.origin.fetch", "+refs/tags/*:refs/tags/*", false),
+                        (
+                            "remote.origin.url",
+                            "https://override.invalid/origin.git",
+                            false,
+                        ),
+                        ("user.name", "Override User", false),
+                    ]
+                );
+
+                // Low-level persisted-only helper remains unaffected.
+                assert!(
+                    ConfigKv::get_by_prefix_with_conn(&db, "remote.temp.")
+                        .await
+                        .expect("get_by_prefix_with_conn")
+                        .is_empty()
+                );
+
+                // all_remote_configs sees CLI-only remotes and prefers CLI override URL for existing remote.
+                let remotes = ConfigKv::all_remote_configs()
+                    .await
+                    .expect("all_remote_configs");
+                let remote_pairs: Vec<(&str, &str)> = remotes
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.url.as_str()))
+                    .collect();
+                assert_eq!(
+                    remote_pairs,
+                    vec![
+                        ("origin", "https://override.invalid/origin.git"),
+                        ("temp", "https://example.invalid/repo.git"),
+                        ("Temp", "https://cased.invalid/repo.git"),
+                    ]
+                );
+            })
+            .await;
+        })
+        .await;
+
+        // Task isolation: concurrent tasks pinned to the same repo see only their own `-c` overrides.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let scope_a = scope.clone();
+        let b_a = Arc::clone(&barrier);
+        let ov_a = Arc::new(
+            CliConfigOverrides::parse_all(["remote.taska.url=https://a.invalid/repo.git"])
+                .expect("parse a"),
+        );
+        let task_a = tokio::spawn(with_request_scope(
+            Some(scope_a),
+            with_cli_config_overrides(ov_a, async move {
+                b_a.wait().await;
+                let a_prefix = ConfigKv::get_by_prefix("remote.taska.")
+                    .await
+                    .expect("task_a own prefix");
+                let b_prefix = ConfigKv::get_by_prefix("remote.taskb.")
+                    .await
+                    .expect("task_a foreign prefix");
+                let all = ConfigKv::list_all().await.expect("task_a list_all");
+                b_a.wait().await;
+                (a_prefix, b_prefix, all)
+            }),
+        ));
+
+        let scope_b = scope.clone();
+        let b_b = Arc::clone(&barrier);
+        let ov_b = Arc::new(
+            CliConfigOverrides::parse_all(["remote.taskb.url=https://b.invalid/repo.git"])
+                .expect("parse b"),
+        );
+        let task_b = tokio::spawn(with_request_scope(
+            Some(scope_b),
+            with_cli_config_overrides(ov_b, async move {
+                b_b.wait().await;
+                let a_prefix = ConfigKv::get_by_prefix("remote.taska.")
+                    .await
+                    .expect("task_b foreign prefix");
+                let b_prefix = ConfigKv::get_by_prefix("remote.taskb.")
+                    .await
+                    .expect("task_b own prefix");
+                b_b.wait().await;
+                (a_prefix, b_prefix)
+            }),
+        ));
+
+        let scope_c = scope.clone();
+        let b_c = Arc::clone(&barrier);
+        let task_unbound = tokio::spawn(with_request_scope(Some(scope_c), async move {
+            b_c.wait().await;
+            let a_prefix = ConfigKv::get_by_prefix("remote.taska.")
+                .await
+                .expect("unbound prefix a");
+            let b_prefix = ConfigKv::get_by_prefix("remote.taskb.")
+                .await
+                .expect("unbound prefix b");
+            b_c.wait().await;
+            (a_prefix, b_prefix)
+        }));
+
+        let (a_own, a_foreign, a_all) = task_a.await.expect("join task_a");
+        let (b_foreign, b_own) = task_b.await.expect("join task_b");
+        let (u_a, u_b) = task_unbound.await.expect("join unbound");
+
+        assert_eq!(a_own.len(), 1);
+        assert_eq!(a_own[0].key, "remote.taska.url");
+        assert!(a_foreign.is_empty());
+        assert!(a_all.iter().any(|e| e.key == "remote.taska.url"));
+        assert!(!a_all.iter().any(|e| e.key == "remote.taskb.url"));
+        assert!(b_foreign.is_empty());
+        assert_eq!(b_own.len(), 1);
+        assert_eq!(b_own[0].key, "remote.taskb.url");
+        assert!(u_a.is_empty());
+        assert!(u_b.is_empty());
+
+        // After scope exits, nothing was persisted.
+        let post = with_request_scope(Some(scope), async {
+            ConfigKv::get_by_prefix("remote.temp.").await
+        })
+        .await
+        .expect("post get_by_prefix");
+        assert!(post.is_empty());
+        db.close().await.expect("close sqlite db");
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn cfg_pooled_get_by_prefix_and_list_all_merge_cli_overrides_redb() {
+        use crate::{
+            internal::worktree_scope::{RequestScope, with_request_scope},
+            storage::runtime::{init_redb_repository_storage, open_repo_config_store_read_write},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let dot_libra = repo_root.join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let _paths = init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init pure redb repo");
+
+        {
+            let store = open_repo_config_store_read_write(&dot_libra)
+                .await
+                .expect("open redb config rw");
+            ConfigKv::set_with_store(
+                store.as_ref(),
+                "remote.origin.url",
+                "https://persisted.invalid/origin.git",
+                false,
+            )
+            .await
+            .expect("seed redb remote.origin.url");
+            ConfigKv::set_with_store(store.as_ref(), "user.name", "Redb User", false)
+                .await
+                .expect("seed redb user.name");
+        }
+
+        let scope = RequestScope::resolve(repo_root).expect("resolve redb repo scope");
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "REMOTE.temp.URL=https://example.invalid/repo.git",
+                "remote.Temp.url=https://cased.invalid/repo.git",
+                "remote.origin.url=https://override.invalid/origin.git",
+            ])
+            .expect("parse overrides"),
+        );
+
+        with_request_scope(Some(scope.clone()), async {
+            with_cli_config_overrides(overrides, async {
+                let temp_entries = ConfigKv::get_by_prefix("remote.temp.")
+                    .await
+                    .expect("redb get_by_prefix remote.temp.");
+                assert_eq!(
+                    temp_entries,
+                    vec![ConfigKvEntry {
+                        key: "remote.temp.url".to_string(),
+                        value: "https://example.invalid/repo.git".to_string(),
+                        encrypted: false,
+                    }]
+                );
+
+                let all_entries = ConfigKv::list_all()
+                    .await
+                    .expect("redb list_all with overrides");
+                assert!(all_entries.iter().any(|e| {
+                    e.key == "remote.temp.url"
+                        && e.value == "https://example.invalid/repo.git"
+                        && !e.encrypted
+                }));
+                assert!(all_entries.iter().any(|e| {
+                    e.key == "remote.Temp.url"
+                        && e.value == "https://cased.invalid/repo.git"
+                        && !e.encrypted
+                }));
+
+                let remotes = ConfigKv::all_remote_configs()
+                    .await
+                    .expect("redb all_remote_configs");
+                let remote_pairs: Vec<(&str, &str)> = remotes
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.url.as_str()))
+                    .collect();
+                assert_eq!(
+                    remote_pairs,
+                    vec![
+                        ("origin", "https://override.invalid/origin.git"),
+                        ("temp", "https://example.invalid/repo.git"),
+                        ("Temp", "https://cased.invalid/repo.git"),
+                    ]
+                );
+            })
+            .await;
+
+            // Persisted store remains untouched after override scope exits.
+            let post = ConfigKv::get_by_prefix("remote.temp.")
+                .await
+                .expect("redb post get_by_prefix");
+            assert!(post.is_empty());
+        })
+        .await;
     }
 }
 

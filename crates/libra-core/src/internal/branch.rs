@@ -296,14 +296,35 @@ async fn query_symbolic_ref_target<C>(db: &C, name: &str) -> Result<Option<Strin
 where
     C: ConnectionTrait,
 {
-    let row = db
+    let canonical = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT target FROM symbolic_reference WHERE name = ? AND worktree_id IS NULL LIMIT 1",
+            [name.into()],
+        ))
+        .await;
+    match canonical {
+        Ok(Some(row)) => return Ok(row.try_get::<String>("", "target").ok()),
+        Ok(None) => {}
+        Err(err)
+            if err
+                .to_string()
+                .contains("no such table: symbolic_reference") => {}
+        Err(err) => return Err(err),
+    }
+
+    let legacy = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             "SELECT target FROM symbolic_ref WHERE name = ? LIMIT 1",
             [name.into()],
         ))
-        .await?;
-    Ok(row.and_then(|row| row.try_get::<String>("", "target").ok()))
+        .await;
+    match legacy {
+        Ok(row) => Ok(row.and_then(|row| row.try_get::<String>("", "target").ok())),
+        Err(err) if err.to_string().contains("no such table: symbolic_ref") => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 async fn query_reference_with_conn<C>(
@@ -985,7 +1006,47 @@ impl Branch {
                 let store = crate::storage::runtime::open_current_git_store_read_only()
                     .await
                     .map_err(|err| BranchStoreError::Query(err.to_string()))?;
-                Self::find_branch_result_with_store(store.as_ref(), branch_name, remote).await
+                if let Some(branch) =
+                    Self::find_branch_result_with_store(store.as_ref(), branch_name, remote).await?
+                {
+                    return Ok(Some(branch));
+                }
+                if remote.is_some() {
+                    return Ok(None);
+                }
+                #[cfg(feature = "storage-redb")]
+                {
+                    let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let git_path =
+                        crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let redb_store = crate::storage::RedbGitStore::open_read_only(&git_path)
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let Some(target) = redb_store
+                        .get_symbolic_ref(&format!("refs/heads/{branch_name}"), None)
+                        .await
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(local) = target.strip_prefix("refs/heads/") {
+                        return Self::find_branch_result_with_store(store.as_ref(), local, None)
+                            .await;
+                    }
+                    if let Some(rest) = target.strip_prefix("refs/remotes/") {
+                        let Some((target_remote, target_branch)) = rest.split_once('/') else {
+                            return Ok(None);
+                        };
+                        return Self::find_branch_result_with_store(
+                            store.as_ref(),
+                            target_branch,
+                            Some(target_remote),
+                        )
+                        .await;
+                    }
+                }
+                Ok(None)
             }
         }
     }

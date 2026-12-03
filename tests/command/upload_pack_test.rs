@@ -1,20 +1,24 @@
 //! Integration tests for hidden `libra upload-pack` (`I1048-08`) and
 //! `ext::` + `--namespace` roundtrip / TC-2198 verification (`I1048-07`).
 
+#[cfg(feature = "storage-sqlite")]
+use std::process::Command;
 use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
 use tempfile::tempdir;
 
+use super::{assert_cli_success, base_libra_command, run_libra_command};
+#[cfg(feature = "storage-sqlite")]
 use super::{
-    assert_cli_success, base_libra_command, create_committed_sqlite_repo_via_cli,
-    init_sqlite_repo_via_cli, run_libra_command, run_libra_command_with_env,
+    create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli, run_libra_command_with_env,
 };
 
+#[cfg(feature = "storage-sqlite")]
 fn pkt_line(payload: &str) -> Vec<u8> {
     let len = payload.len() + 4;
     let mut out = format!("{len:04x}").into_bytes();
@@ -79,6 +83,7 @@ fn parse_advertised_refs(lines: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn new_empty_sqlite_target_dir(parent: &Path, name: &str) -> PathBuf {
     let dir = parent.join(name);
     fs::create_dir_all(&dir).expect("create target dir");
@@ -88,6 +93,7 @@ fn new_empty_sqlite_target_dir(parent: &Path, name: &str) -> PathBuf {
 
 /// Build an `ext::` URL invoking the compiled `libra` binary directly, escaping
 /// any spaces in its path with `% ` per `git-remote-ext`.
+#[cfg(feature = "storage-sqlite")]
 fn ext_libra_url(extra_args: &str, repo_arg: &str) -> String {
     let bin = env!("CARGO_BIN_EXE_libra").replace(' ', "% ");
     let escaped_repo = repo_arg.replace(' ', "% ");
@@ -98,6 +104,7 @@ fn ext_libra_url(extra_args: &str, repo_arg: &str) -> String {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn push_into_namespace(
     src_repo: &Path,
     target_rel: &str,
@@ -126,6 +133,7 @@ fn upload_pack_hidden_command_registered() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_advertisement_namespace() {
     let root = tempdir().expect("tempdir");
@@ -186,6 +194,7 @@ fn upload_pack_issue1048_advertisement_namespace() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_advertisement_full_namespaced_refs() {
     let root = tempdir().expect("tempdir");
@@ -232,6 +241,7 @@ fn upload_pack_issue1048_advertisement_full_namespaced_refs() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_advertisement_empty_namespace() {
     let root = tempdir().expect("tempdir");
@@ -296,6 +306,7 @@ fn upload_pack_issue1048_advertisement_empty_namespace() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_fetch_pack_protocol() {
     let root = tempdir().expect("tempdir");
@@ -373,6 +384,7 @@ fn upload_pack_issue1048_fetch_pack_protocol() {
     assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "commit");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_advertisement_disconnect_read_only() {
     let root = tempdir().expect("tempdir");
@@ -411,6 +423,7 @@ fn upload_pack_issue1048_advertisement_disconnect_read_only() {
     assert_eq!(before_ls.stdout, after_ls.stdout);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_reloads_refs_per_process() {
     let root = tempdir().expect("tempdir");
@@ -453,6 +466,7 @@ fn upload_pack_issue1048_reloads_refs_per_process() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_rejects_malformed_request() {
     let root = tempdir().expect("tempdir");
@@ -577,6 +591,7 @@ fn upload_pack_default_namespace_works_on_current_backend() {
 // I1048-07: `ext::` + `--namespace` roundtrip & TC-2198 verification
 // ============================================================================
 
+#[cfg(feature = "storage-sqlite")]
 struct ExtNamespaceFixture {
     _root: tempfile::TempDir,
     pusher: PathBuf,
@@ -586,6 +601,7 @@ struct ExtNamespaceFixture {
     ann_tag_oid: String,
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn setup_ext_namespace_fixture() -> ExtNamespaceFixture {
     let root = tempdir().expect("tempdir");
     let pusher = root.path().join("pusher");
@@ -658,6 +674,7 @@ fn setup_ext_namespace_fixture() -> ExtNamespaceFixture {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn push_issue1048_ext_namespace_branch() {
     let fx = setup_ext_namespace_fixture();
@@ -676,6 +693,7 @@ fn push_issue1048_ext_namespace_branch() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn push_issue1048_ext_namespace_tag() {
     let fx = setup_ext_namespace_fixture();
@@ -705,6 +723,7 @@ fn push_issue1048_ext_namespace_tag() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn ls_remote_issue1048_ext_namespace_stripped() {
     let fx = setup_ext_namespace_fixture();
@@ -723,6 +742,7 @@ fn ls_remote_issue1048_ext_namespace_stripped() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn ls_remote_issue1048_ext_namespace_env() {
     let fx = setup_ext_namespace_fixture();
@@ -744,6 +764,7 @@ fn ls_remote_issue1048_ext_namespace_env() {
     assert_eq!(env_out.stdout, flag_out.stdout);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn ls_remote_issue1048_ext_namespace_flag_overrides_env() {
     let fx = setup_ext_namespace_fixture();
@@ -762,6 +783,7 @@ fn ls_remote_issue1048_ext_namespace_flag_overrides_env() {
     assert_eq!(stdout.trim(), format!("{}\trefs/heads/main", fx.main_oid));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn ls_remote_issue1048_ext_namespace_empty() {
     let fx = setup_ext_namespace_fixture();
@@ -780,6 +802,7 @@ fn ls_remote_issue1048_ext_namespace_empty() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn ls_remote_issue1048_ext_roundtrip_no_namespace_full_namespaced_refs() {
     let fx = setup_ext_namespace_fixture();
@@ -824,7 +847,7 @@ fn ls_remote_issue1048_ext_roundtrip_no_namespace_full_namespaced_refs() {
 /// `ext::git --namespace=namespace %s ../pushee`, runs push, `push --tags`,
 /// `ls-remote` (flag, `GIT_NAMESPACE`, override, missing), `fetch` via `ext::`,
 /// and unnamespaced `ls-remote ../pushee`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[test]
 fn tc2198_t5509_libra_ext_namespace_push_tags_and_ls_remote_end_to_end() {
     use std::os::unix::fs::PermissionsExt;
@@ -935,6 +958,7 @@ fn tc2198_t5509_libra_ext_namespace_push_tags_and_ls_remote_end_to_end() {
 }
 
 /// Parse sequential pkt-lines from `bytes` until raw `PACK` header starts (or EOF).
+#[cfg(feature = "storage-sqlite")]
 fn parse_pkt_lines_before_pack(bytes: &[u8]) -> (Vec<String>, &[u8]) {
     let mut pos = 0usize;
     let mut lines = Vec::new();
@@ -957,6 +981,7 @@ fn parse_pkt_lines_before_pack(bytes: &[u8]) -> (Vec<String>, &[u8]) {
 }
 
 /// Unpack raw pack bytes into a fresh bare Git repository via `git index-pack --stdin`.
+#[cfg(feature = "storage-sqlite")]
 fn unpack_into_bare_git_repo(parent: &Path, name: &str, pack_bytes: &[u8]) -> PathBuf {
     let verify_repo = parent.join(name);
     assert!(
@@ -988,6 +1013,7 @@ fn unpack_into_bare_git_repo(parent: &Path, name: &str, pack_bytes: &[u8]) -> Pa
     verify_repo
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn write_annotated_tag_object(
     repo: &Path,
     target_oid_hex: &str,
@@ -1030,6 +1056,7 @@ fn write_annotated_tag_object(
     tag.id.to_string()
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn insert_sqlite_tag_ref(repo: &Path, tag_name: &str, target_oid_hex: &str) {
     use sea_orm::{ActiveModelTrait, Set};
 
@@ -1054,6 +1081,7 @@ fn insert_sqlite_tag_ref(repo: &Path, tag_name: &str, target_oid_hex: &str) {
     });
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_namespaced_have_does_not_leak_other_namespace_objects() {
     let root = tempdir().expect("tempdir");
@@ -1221,6 +1249,7 @@ fn upload_pack_issue1048_namespaced_have_does_not_leak_other_namespace_objects()
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_include_tag_sends_full_nested_tag_chain() {
     use git_internal::internal::object::types::ObjectType;
@@ -1298,6 +1327,7 @@ fn upload_pack_issue1048_include_tag_sends_full_nested_tag_chain() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn upload_pack_issue1048_deep_tag_chain_fails_closed() {
     use git_internal::internal::object::types::ObjectType;

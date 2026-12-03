@@ -13,21 +13,21 @@ use std::{
 };
 
 use bytes::BytesMut;
-use libra::{
-    git_protocol::{add_pkt_line_string, read_pkt_line},
-    internal::{
-        db::get_db_conn_instance_for_path,
-        protocol::namespace::{
-            cas_update_namespace_ref_with_conn, get_namespace_ref_with_conn, parse_namespace,
-        },
+use libra::git_protocol::{add_pkt_line_string, read_pkt_line};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{
+    db::get_db_conn_instance_for_path,
+    protocol::namespace::{
+        cas_update_namespace_ref_with_conn, get_namespace_ref_with_conn, parse_namespace,
     },
 };
 use tempfile::TempDir;
 
 use super::{
-    assert_cli_success, create_committed_repo_via_cli, create_committed_sqlite_repo_via_cli,
-    init_repo_via_cli, init_sqlite_repo_via_cli, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, init_repo_via_cli, run_libra_command,
 };
+#[cfg(feature = "storage-sqlite")]
+use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
 
 fn run_libra_with_stdin_bytes(cwd: &Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
     let home = cwd.join(".libra-receive-pack-test-home");
@@ -99,6 +99,7 @@ fn decode_pkt_lines(raw: &[u8]) -> Vec<Vec<Vec<u8>>> {
     sections
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn make_second_commit(repo: &Path) -> String {
     fs::write(repo.join("second.txt"), "second commit payload\n").expect("write second.txt");
     assert_cli_success(
@@ -114,6 +115,7 @@ fn make_second_commit(repo: &Path) -> String {
         .to_string()
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn new_empty_sqlite_target() -> TempDir {
     let dir = tempfile::tempdir().expect("create target tempdir");
     init_sqlite_repo_via_cli(dir.path());
@@ -154,6 +156,7 @@ fn receive_pack_hidden_command_registered() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_namespace_advertisement() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -225,6 +228,7 @@ async fn receive_pack_namespace_advertisement() {
     assert_eq!(lines[1], format!("{oid} refs/tags/v1\n"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_branch_update_report_status() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -292,6 +296,7 @@ async fn receive_pack_branch_update_report_status() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_malformed_command_writes_no_refs() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -346,6 +351,7 @@ async fn receive_pack_malformed_command_writes_no_refs() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_stale_ref_cas() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -409,6 +415,7 @@ async fn receive_pack_stale_ref_cas() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_rejects_bad_packet_without_ref_write() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -501,6 +508,7 @@ fn receive_pack_command_doc_guard() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn receive_pack_invalid_refname_writes_no_refs() {
     let src = create_committed_sqlite_repo_via_cli();
@@ -1115,8 +1123,11 @@ fn receive_pack_rejects_df_branch_namespace_conflicts_on_default_and_sqlite_back
     assert_df_branch_conflicts_on_target(src.path(), &oid, &pack, default_target.path());
 
     // Explicit SQLite target (ensures SQLite parity is verified even under `--features storage-redb`).
-    let sqlite_target = new_empty_sqlite_target();
-    assert_df_branch_conflicts_on_target(src.path(), &oid, &pack, sqlite_target.path());
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let sqlite_target = new_empty_sqlite_target();
+        assert_df_branch_conflicts_on_target(src.path(), &oid, &pack, sqlite_target.path());
+    }
 }
 
 #[cfg(unix)]

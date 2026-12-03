@@ -2,7 +2,7 @@
 //!
 //! stdout receives one JSON-RPC message per line. Diagnostics stay off stdout.
 
-use std::{collections::VecDeque, io::ErrorKind, path::Path};
+use std::{collections::VecDeque, io::ErrorKind, path::Path, sync::Arc};
 
 use serde_json::Value;
 use tokio::{
@@ -11,7 +11,26 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::protocol::{self, InboundLine, MAX_LINE_BYTES, Session};
+use super::{
+    protocol::{self, InboundLine, MAX_LINE_BYTES, Session},
+    session::{DEFAULT_READONLY_ACTOR, McpWriteSession},
+};
+
+/// Server options passed to [`serve_with_options`].
+#[derive(Debug, Clone)]
+pub struct McpServeOptions {
+    pub actor: String,
+    pub write_session: Option<Arc<McpWriteSession>>,
+}
+
+impl Default for McpServeOptions {
+    fn default() -> Self {
+        Self {
+            actor: DEFAULT_READONLY_ACTOR.to_string(),
+            write_session: None,
+        }
+    }
+}
 
 /// Read the repository identifier (`libra.repoid`) from a backend-agnostic
 /// [`crate::storage::ConfigStore`], falling back to `"unavailable"` when
@@ -94,13 +113,29 @@ async fn repository_id() -> String {
     repository_id_for_storage(&storage).await
 }
 
-pub async fn serve<R, W>(reader: R, mut writer: W) -> std::io::Result<()>
+pub async fn serve<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    serve_with_options(reader, writer, McpServeOptions::default()).await
+}
+
+pub async fn serve_with_options<R, W>(
+    reader: R,
+    mut writer: W,
+    options: McpServeOptions,
+) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
     let mut reader = reader;
-    let mut session = Session::with_repository_id(repository_id().await);
+    let repo_id = match options.write_session.as_ref() {
+        Some(ws) => ws.repository_id().to_string(),
+        None => repository_id().await,
+    };
+    let mut session = Session::with_options(repo_id, options.actor, options.write_session);
     let (sender, mut incoming) = mpsc::channel(8);
     tokio::spawn(async move {
         loop {
@@ -155,7 +190,38 @@ where
                     while !inflight.is_empty() {
                         write_finished(&mut writer, &mut inflight).await?;
                     }
-                    if let Some(response) = protocol::handle_message(&mut session, &line) {
+                    let response = if session.initialized && session.allow_write() {
+                        // Run serial non-read requests (including write tools)
+                        // on a dedicated thread with an explicit stack budget so
+                        // deep VCS/operation futures never overflow Tokio's 2 MiB
+                        // blocking-pool stack while remaining strictly serial.
+                        let mut local = session.duplicate();
+                        let hash_kind = git_internal::hash::get_hash_kind();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::thread::Builder::new()
+                            .name("mcp-write-exec".to_string())
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn(move || {
+                                git_internal::hash::set_hash_kind(hash_kind);
+                                let resp = protocol::handle_message(&mut local, &line);
+                                let _ = tx.send((local, resp));
+                            })
+                            .map_err(|err| {
+                                std::io::Error::other(format!(
+                                    "failed to spawn MCP write worker thread: {err}"
+                                ))
+                            })?;
+                        let (updated, response) = rx.await.map_err(|_| {
+                            std::io::Error::other(
+                                "MCP write tool task failed before it produced a response",
+                            )
+                        })?;
+                        session = updated;
+                        response
+                    } else {
+                        protocol::handle_message(&mut session, &line)
+                    };
+                    if let Some(response) = response {
                         let response = super::output::finalize_tool_result(response);
                         write_message(&mut writer, &response).await?;
                     }

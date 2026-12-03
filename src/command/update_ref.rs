@@ -2454,6 +2454,7 @@ mod tests {
     /// their `HEAD` reflogs must write ONLY to the pinned scope, leaving the
     /// main (cwd) scope's `HEAD` row and `HEAD` reflog untouched.
     #[tokio::test]
+    #[serial_test::serial(cwd)]
     async fn urh01_pinned_request_scope_overrides_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let main_dir = temp.path().join("main");
@@ -2463,6 +2464,7 @@ mod tests {
         fs::create_dir_all(storage_dir.join("objects")).expect("objects dir");
         fs::create_dir_all(&wt_gitdir).expect("worktree gitdir");
         fs::create_dir_all(&linked_dir).expect("linked dir");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(&main_dir);
 
         let linked_id = "wt-pinned-scope";
         fs::write(wt_gitdir.join("commondir"), "../..\n").expect("commondir");

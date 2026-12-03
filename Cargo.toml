@@ -699,6 +699,16 @@ path = "tests/sequencer_snapshot_roundtrip.rs"
 name = "agent_shell_operation"
 path = "tests/agent_shell_operation.rs"
 
+# plan-20261019 MC-18 / MC-24 / MC-28: fenced commit atomic HEAD CAS race gates.
+[[test]]
+name = "commit_fenced_race_test"
+path = "tests/commit_fenced_race_test.rs"
+
+# plan-20261019 MC-23: task-local repository hook refuse policy & CLI/Harness regressions.
+[[test]]
+name = "repo_hook_policy_test"
+path = "tests/repo_hook_policy_test.rs"
+
 # plan-20260822 CH-02: change projection and prefix-resolution contracts.
 [[test]]
 name = "change_id_resolution"

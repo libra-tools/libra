@@ -559,6 +559,7 @@ async fn setup_repo_with_hash(
     object_format: &str,
 ) -> test::ChangeDirGuard {
     test::setup_clean_testing_env_in(temp.path());
+    let guard = test::ChangeDirGuard::new(temp.path());
     init::init(InitArgs {
         bare: false,
         initial_branch: None,
@@ -576,7 +577,6 @@ async fn setup_repo_with_hash(
     })
     .await
     .unwrap();
-    let guard = test::ChangeDirGuard::new(temp.path());
     ConfigKv::set("user.name", "Blame Test User", false)
         .await
         .unwrap();
@@ -1271,7 +1271,13 @@ fn test_blame_move_copy_detection_matrix() {
         format!("{long_c}\n{long_d}\n{long_b}\n"),
     )
     .unwrap();
-    // M2: copy a line from another file into a new file in the same commit.
+    // M2: copy a line from another file modified in the same commit into a new file
+    // (single `-C` searches files modified in the same commit, matching Git & ADR-LG-11 M2).
+    fs::write(
+        repo.path().join("src.txt"),
+        format!("{long_a}\nmodified-in-same-commit\n"),
+    )
+    .unwrap();
     fs::write(repo.path().join("copy.txt"), format!("{long_a}\n")).unwrap();
     assert_cli_success(&run_libra_command(&["add", "-A"], repo.path()), "add moved");
     assert_cli_success(
@@ -1772,9 +1778,10 @@ fn issue_548_negative_range() {
     );
 }
 
-/// B548-02 (post-B548-18 migration): `--`-preserving positional parsing for
-/// `HEAD -- file`, `-- file`, legacy `<FILE> <COMMIT>`, and transitional
-/// fail-closed rejection of `^rev` (held until B548-03).
+/// B548-02 (post-B548-18/B548-03 migration): `--`-preserving positional parsing
+/// for `HEAD -- file`, `-- file`, and legacy `<FILE> <COMMIT>` (`HEAD file`
+/// migrated to `issue_548_git_bare_positions` in B548-18; `^rev` migrated to
+/// `issue_548_excluded_revision` in B548-03 and `issue_548_excluded_boundary` in B548-19).
 #[test]
 fn issue_548_basic_positions() {
     let repo = tempdir().expect("tempdir");
@@ -1834,23 +1841,6 @@ fn issue_548_basic_positions() {
     assert_eq!(legacy_json["data"]["file"], "file.txt");
     assert_eq!(legacy_json["data"]["revision"], c1);
     assert_eq!(legacy_json["data"]["lines"][0]["content"], "v1");
-
-    // AC8: `^rev` remains fail-closed (non-zero, zero stdout) until B548-03.
-    for excluded_args in [
-        &["blame", "^HEAD", "--", "file.txt"][..],
-        &["blame", "^HEAD", "file.txt"][..],
-        &["blame", "HEAD", "^HEAD", "--", "file.txt"][..],
-    ] {
-        let out = run_libra_command(excluded_args, p);
-        assert!(
-            !out.status.success(),
-            "excluded rev must fail closed: {excluded_args:?}"
-        );
-        assert!(
-            out.stdout.is_empty(),
-            "excluded rev must emit zero stdout: {excluded_args:?}"
-        );
-    }
 }
 
 /// B548-39: fail-closed positional error contract and `--json` structured error
@@ -2168,4 +2158,1340 @@ fn issue_548_ambiguous_positions() {
     let s256_json = parse_json_stdout(&s256_bare);
     assert_eq!(s256_json["data"]["revision"], s256_oid);
     assert_eq!(s256_json["data"]["file"], "s.txt");
+}
+
+/// Write `files` into both paired repos and commit with an explicit author
+/// identity, timestamp, and message so paired Libra and Git commits produce
+/// identical commit OIDs.
+fn commit_paired_with_author(
+    libra_dir: &std::path::Path,
+    git_dir: &std::path::Path,
+    files: &[(&str, &str)],
+    author_name: &str,
+    author_email: &str,
+    message: &str,
+    date: &str,
+) -> (String, String) {
+    for (rel, content) in files {
+        let lp = libra_dir.join(rel);
+        if let Some(parent) = lp.parent() {
+            fs::create_dir_all(parent).expect("create parent in libra");
+        }
+        fs::write(&lp, content).expect("write file in libra");
+
+        let gp = git_dir.join(rel);
+        if let Some(parent) = gp.parent() {
+            fs::create_dir_all(parent).expect("create parent in git");
+        }
+        fs::write(&gp, content).expect("write file in git");
+    }
+
+    let verbatim_msg = if message.ends_with('\n') {
+        message.to_string()
+    } else {
+        format!("{message}\n")
+    };
+    let author_spec = format!("{author_name} <{author_email}>");
+    let env = [
+        ("GIT_AUTHOR_NAME", author_name),
+        ("GIT_AUTHOR_EMAIL", author_email),
+        ("GIT_AUTHOR_DATE", date),
+        ("GIT_COMMITTER_NAME", author_name),
+        ("GIT_COMMITTER_EMAIL", author_email),
+        ("GIT_COMMITTER_DATE", date),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "-A"], libra_dir, &env),
+        "libra add -A",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "--author",
+                &author_spec,
+                "-m",
+                &verbatim_msg,
+                "--no-verify",
+            ],
+            libra_dir,
+            &env,
+        ),
+        "libra commit with author",
+    );
+    let libra_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], libra_dir).stdout)
+            .trim()
+            .to_string();
+
+    assert!(
+        run_isolated_git(&["add", "-A"], git_dir, &env)
+            .status
+            .success()
+    );
+    let gc = run_isolated_git(
+        &["commit", "-q", "--cleanup=verbatim", "-m", &verbatim_msg],
+        git_dir,
+        &env,
+    );
+    assert!(
+        gc.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let git_oid =
+        String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "HEAD"], git_dir, &[]).stdout)
+            .trim()
+            .to_string();
+
+    (libra_oid, git_oid)
+}
+
+/// Extract `(sha, orig_line, final_line, group_size)` headers from porcelain
+/// blame output (`<40/64-hex> <orig> <final> [<group>]`).
+fn parse_porcelain_headers(porcelain: &str) -> Vec<(String, usize, usize, Option<usize>)> {
+    let mut headers = Vec::new();
+    for line in porcelain.lines() {
+        if line.starts_with('\t') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(' ').collect();
+        if (parts.len() == 3 || parts.len() == 4)
+            && (parts[0].len() == 40 || parts[0].len() == 64)
+            && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+            && let (Ok(orig), Ok(final_no)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+        {
+            let group_size = parts.get(3).and_then(|s| s.parse::<usize>().ok());
+            headers.push((parts[0].to_string(), orig, final_no, group_size));
+        }
+    }
+    headers
+}
+
+/// B548-03 (post-B548-19 migration): excluded boundary revision parsing &
+/// selection (`^HEAD file`, `^HEAD -- file`, `HEAD ^HEAD -- file`, TC-3045
+/// `--abbrev=9000 ^HEAD abbrev.t`, and fail-closed rejection of unsupported
+/// revision syntax). Transitional CLI rejection of `^rev` was migrated to
+/// `issue_548_excluded_boundary` in B548-19.
+#[test]
+fn issue_548_excluded_revision() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\n")],
+        "c1",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "c1 OID parity");
+
+    let (c2_l, c2_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\nline2\n")],
+        "c2",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "c2 OID parity");
+
+    // AC1–AC6: `^HEAD file`, `^HEAD -- file`, `HEAD ^HEAD -- file` (plus order variants)
+    // all select positive=HEAD (c2) and excluded=HEAD (c2) and match Git byte-for-byte.
+    let selection_cases: &[(&str, &[&str])] = &[
+        ("AC1/2 ^HEAD file", &["blame", "^HEAD", "abbrev.t"]),
+        ("AC3/4 ^HEAD -- file", &["blame", "^HEAD", "--", "abbrev.t"]),
+        (
+            "AC5/6 HEAD ^HEAD -- file",
+            &["blame", "HEAD", "^HEAD", "--", "abbrev.t"],
+        ),
+        (
+            "^HEAD HEAD -- file",
+            &["blame", "^HEAD", "HEAD", "--", "abbrev.t"],
+        ),
+        ("HEAD ^HEAD file", &["blame", "HEAD", "^HEAD", "abbrev.t"]),
+    ];
+
+    for (label, args) in selection_cases {
+        // Verify JSON positive start & file selection.
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let j_out = run_libra_command(&json_args, libra_repo.path());
+        assert_cli_success(&j_out, label);
+        let json = parse_json_stdout(&j_out);
+        assert_eq!(json["data"]["revision"], c2_l, "{label}: positive=HEAD");
+        assert_eq!(json["data"]["file"], "abbrev.t", "{label}: path=abbrev.t");
+        let lines = json["data"]["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 2, "{label}: 2 lines");
+        assert!(
+            lines.iter().all(|l| l["hash"] == c2_l),
+            "{label}: excluded HEAD stops walk at HEAD"
+        );
+
+        // Verify porcelain boundary header and byte-for-byte Git parity.
+        let mut porc_args = vec!["blame", "--porcelain"];
+        porc_args.extend_from_slice(&args[1..]);
+        let l_porc = run_libra_command(&porc_args, libra_repo.path());
+        let g_porc = run_isolated_git(&porc_args, git_repo.path(), &[]);
+        assert_cli_success(&l_porc, &format!("{label} porcelain"));
+        assert_eq!(
+            l_porc.stdout,
+            g_porc.stdout,
+            "{label} porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l_porc.stdout),
+            String::from_utf8_lossy(&g_porc.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&l_porc.stdout).contains("\nboundary\n"),
+            "{label}: expected boundary marker"
+        );
+    }
+
+    // TC-3045: `blame --abbrev=9000 ^HEAD abbrev.t` matches Git 2.56.0 byte-for-byte.
+    let g_3045 = run_isolated_git(
+        &["blame", "--abbrev=9000", "^HEAD", "abbrev.t"],
+        git_repo.path(),
+        &[],
+    );
+    let l_3045 = run_libra_command(
+        &["blame", "--abbrev=9000", "^HEAD", "abbrev.t"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_3045, "TC-3045 blame --abbrev=9000 ^HEAD abbrev.t");
+    assert_eq!(
+        l_3045.stdout,
+        g_3045.stdout,
+        "TC-3045 stdout mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_3045.stdout),
+        String::from_utf8_lossy(&g_3045.stdout)
+    );
+
+    // Unsupported revision forms remain fail-closed (non-zero, zero stdout).
+    for (label, bad_args, expected_code) in [
+        (
+            "multiple excluded",
+            &["blame", "^HEAD", "^HEAD~1", "--", "abbrev.t"][..],
+            "LBR-CLI-002",
+        ),
+        (
+            "empty caret",
+            &["blame", "^", "--", "abbrev.t"][..],
+            "LBR-CLI-002",
+        ),
+        (
+            "path before excluded",
+            &["blame", "abbrev.t", "^HEAD"][..],
+            "LBR-CLI-002",
+        ),
+        (
+            "two-dot range before --",
+            &["blame", "HEAD~1..HEAD", "--", "abbrev.t"][..],
+            "LBR-CLI-002",
+        ),
+        (
+            "unknown excluded rev",
+            &["blame", "^no-such-rev", "--", "abbrev.t"][..],
+            "LBR-CLI-003",
+        ),
+    ] {
+        let out = run_libra_command(bad_args, libra_repo.path());
+        assert!(!out.status.success(), "{label} must fail closed");
+        assert!(out.stdout.is_empty(), "{label} must emit zero stdout");
+        let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, expected_code, "{label} error code");
+    }
+}
+
+/// B548-19: excluded boundary walk (`^HEAD`, `^HEAD~1`, ancestor positive,
+/// `--root` interaction) and `-b --abbrev=10` / `-b --abbrev=9000` (TC-3046,
+/// TC-3047) with byte-for-byte parity vs Git 2.56.0 and bounded output width
+/// on both SHA-1 and SHA-256 repositories.
+#[test]
+fn issue_548_excluded_boundary() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\n")],
+        "c1",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "c1 OID parity");
+
+    let (c2_l, c2_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\nline2\n")],
+        "c2",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "c2 OID parity");
+
+    let (c3_l, c3_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\nline2\nline3\n")],
+        "c3",
+        "1700000200 +0000",
+    );
+    assert_eq!(c3_l, c3_g, "c3 OID parity");
+
+    // AC1: `^HEAD`, `^HEAD~1`, `C2 ^C3` (positive is ancestor of excluded),
+    // and `--root ^HEAD~1` (excluded boundary stays boundary under `--root`).
+    let parity_cases: Vec<(&str, Vec<&str>)> = vec![
+        ("AC1 ^HEAD human", vec!["blame", "^HEAD", "--", "abbrev.t"]),
+        (
+            "AC1 ^HEAD~1 human",
+            vec!["blame", "^HEAD~1", "--", "abbrev.t"],
+        ),
+        (
+            "AC1 ^HEAD~1 porcelain",
+            vec!["blame", "--porcelain", "^HEAD~1", "--", "abbrev.t"],
+        ),
+        (
+            "AC1 C2 ^C3 human",
+            vec!["blame", c2_l.as_str(), "^HEAD", "--", "abbrev.t"],
+        ),
+        (
+            "AC1 --root ^HEAD~1 human",
+            vec!["blame", "--root", "^HEAD~1", "--", "abbrev.t"],
+        ),
+        (
+            "AC1 --root ^HEAD~1 porcelain",
+            vec![
+                "blame",
+                "--porcelain",
+                "--root",
+                "^HEAD~1",
+                "--",
+                "abbrev.t",
+            ],
+        ),
+        // AC2 (TC-3046): `-b --abbrev=10`
+        (
+            "AC2 TC-3046 -b --abbrev=10 ^HEAD",
+            vec!["blame", "-b", "--abbrev=10", "^HEAD", "--", "abbrev.t"],
+        ),
+        (
+            "AC2 -b --abbrev=10 ^HEAD~1",
+            vec!["blame", "-b", "--abbrev=10", "^HEAD~1", "--", "abbrev.t"],
+        ),
+        // AC3 (TC-3047): `-b --abbrev=9000`
+        (
+            "AC3 TC-3047 -b --abbrev=9000 ^HEAD",
+            vec!["blame", "-b", "--abbrev=9000", "^HEAD", "--", "abbrev.t"],
+        ),
+        (
+            "AC3 -b --abbrev=9000 ^HEAD~1",
+            vec!["blame", "-b", "--abbrev=9000", "^HEAD~1", "--", "abbrev.t"],
+        ),
+    ];
+
+    for (label, args) in &parity_cases {
+        let g = run_isolated_git(args, git_repo.path(), &[]);
+        let l = run_libra_command(args, libra_repo.path());
+        assert_cli_success(&l, label);
+        assert_eq!(l.status.code(), g.status.code(), "{label} exit code");
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "{label} stdout mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    // AC4: `-b --abbrev=9000` output width is bounded by actual OID length (40 for SHA-1).
+    let l_9000 = run_libra_command(
+        &["blame", "-b", "--abbrev=9000", "^HEAD", "--", "abbrev.t"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_9000, "AC4 sha1 -b --abbrev=9000");
+    let sha1_text = String::from_utf8_lossy(&l_9000.stdout);
+    for line in sha1_text.lines() {
+        let prefix_len = line.find('(').expect("expected '(' author column");
+        // 40 blank hash columns + 1 space before `(`.
+        assert_eq!(
+            prefix_len, 41,
+            "AC4 SHA-1 blank hash column must clamp to 40 + 1 space, got {prefix_len}: {line:?}"
+        );
+        assert!(
+            line.len() < 120,
+            "AC4 output bytes must not expand to 9000: len={}",
+            line.len()
+        );
+    }
+
+    // AC4 on SHA-256 repository (isolated tempdir): blank hash column clamps to 64 + 1 space.
+    let sha256_repo = tempdir().expect("tempdir sha256");
+    let s256 = sha256_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format", "sha256"], s256),
+        "init sha256",
+    );
+    configure_identity_via_cli(s256);
+    fs::write(s256.join("abbrev.t"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "abbrev.t"], s256), "add s256");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "s1", "--no-verify"], s256),
+        "commit s1",
+    );
+    fs::write(s256.join("abbrev.t"), "one\ntwo\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "abbrev.t"], s256), "add s256 2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "s2", "--no-verify"], s256),
+        "commit s2",
+    );
+
+    let s256_out = run_libra_command(
+        &["blame", "-b", "--abbrev=9000", "^HEAD", "--", "abbrev.t"],
+        s256,
+    );
+    assert_cli_success(&s256_out, "AC4 sha256 -b --abbrev=9000");
+    let s256_text = String::from_utf8_lossy(&s256_out.stdout);
+    assert_eq!(s256_text.lines().count(), 2);
+    for line in s256_text.lines() {
+        let prefix_len = line.find('(').expect("expected '(' author column");
+        assert_eq!(
+            prefix_len, 65,
+            "AC4 SHA-256 blank hash column must clamp to 64 + 1 space, got {prefix_len}: {line:?}"
+        );
+        assert!(line.len() < 160, "AC4 SHA-256 bounded line length");
+    }
+}
+
+/// B548-09: multi-range human output (`--no-abbrev -s -L1,1 -L3,3 $split giraffe`,
+/// TC-3048) and non-contiguous porcelain grouping (splits on orig-line gap,
+/// final-line gap, or different OID; merges when same OID and both orig & final
+/// increment contiguously).
+#[test]
+fn issue_548_disjoint_groups() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    // Fixture 1 (TC-3048): `giraffe` where commit 2 modifies line 2 (`$split`),
+    // leaving lines 1 and 3 attributed to commit 1.
+    let (base_l, base_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            ("giraffe", "g1\ng2\ng3\n"),
+            ("orig_gap.txt", "a\nb\nc\nd\n"),
+            ("shift.txt", "p1\np2\n"),
+        ],
+        "base",
+        "1700000000 +0000",
+    );
+    assert_eq!(base_l, base_g, "base OID parity");
+
+    let (split_l, split_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            ("giraffe", "g1\ng2-mod\ng3\n"),
+            // Delete `b` (orig 2) and insert `X` between `c` (orig 3) and `d` (orig 4):
+            // line 1 (`a`, orig 1, final 1, base) & line 2 (`c`, orig 3, final 2, base)
+            // share OID and contiguous final lines, but orig jumps 1 -> 3!
+            ("orig_gap.txt", "a\nc\nX\nd\n"),
+            // Prepend `top`: lines 2..3 (`p1`, `p2`) shift to final 2..3 with orig 1..2
+            // (both contiguous -> single group of size 2!).
+            ("shift.txt", "top\np1\np2\n"),
+        ],
+        "split",
+        "1700000100 +0000",
+    );
+    assert_eq!(split_l, split_g, "split OID parity");
+
+    // AC1, AC2, AC3: TC-3048 human `--no-abbrev -s -L1,1 -L3,3 $split giraffe`
+    let g_human = run_isolated_git(
+        &[
+            "blame",
+            "--no-abbrev",
+            "-s",
+            "-L1,1",
+            "-L3,3",
+            &split_g,
+            "giraffe",
+        ],
+        git_repo.path(),
+        &[],
+    );
+    let l_human = run_libra_command(
+        &[
+            "blame",
+            "--no-abbrev",
+            "-s",
+            "-L1,1",
+            "-L3,3",
+            &split_l,
+            "giraffe",
+        ],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_human, "AC1-3 TC-3048 human");
+    assert_eq!(
+        l_human.stdout,
+        g_human.stdout,
+        "AC1-3 human mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_human.stdout),
+        String::from_utf8_lossy(&g_human.stdout)
+    );
+    let human_lines: Vec<&str> = std::str::from_utf8(&l_human.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(human_lines.len(), 2, "AC1: exactly 2 output lines");
+    assert!(human_lines[0].ends_with(" 1) g1"), "AC2: line 1 -> g1");
+    assert!(human_lines[1].ends_with(" 3) g3"), "AC3: line 3 -> g3");
+
+    // AC5: Same OID, final line numbers non-contiguous (1 -> 3) -> two porcelain groups.
+    let g_final_gap = run_isolated_git(
+        &[
+            "blame",
+            "--porcelain",
+            "-L1,1",
+            "-L3,3",
+            &split_g,
+            "giraffe",
+        ],
+        git_repo.path(),
+        &[],
+    );
+    let l_final_gap = run_libra_command(
+        &[
+            "blame",
+            "--porcelain",
+            "-L1,1",
+            "-L3,3",
+            &split_l,
+            "giraffe",
+        ],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_final_gap, "AC5 final-line gap porcelain");
+    assert_eq!(
+        l_final_gap.stdout,
+        g_final_gap.stdout,
+        "AC5 porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_final_gap.stdout),
+        String::from_utf8_lossy(&g_final_gap.stdout)
+    );
+    let final_gap_headers =
+        parse_porcelain_headers(std::str::from_utf8(&l_final_gap.stdout).expect("utf8"));
+    assert_eq!(
+        final_gap_headers,
+        vec![
+            (base_l.clone(), 1, 1, Some(1)),
+            (base_l.clone(), 3, 3, Some(1)),
+        ],
+        "AC5: final gap splits into two groups of size 1"
+    );
+
+    // AC4 & AC7: Same OID with orig-line gap (1 -> 3 while final is 1 -> 2) splits
+    // into two groups; different OID lines (`X` in split vs `d` in base) do not group.
+    let g_orig_gap = run_isolated_git(
+        &["blame", "--porcelain", &split_g, "orig_gap.txt"],
+        git_repo.path(),
+        &[],
+    );
+    let l_orig_gap = run_libra_command(
+        &["blame", "--porcelain", &split_l, "orig_gap.txt"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_orig_gap, "AC4/7 orig-line gap porcelain");
+    assert_eq!(
+        l_orig_gap.stdout,
+        g_orig_gap.stdout,
+        "AC4/7 porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_orig_gap.stdout),
+        String::from_utf8_lossy(&g_orig_gap.stdout)
+    );
+    let orig_gap_headers =
+        parse_porcelain_headers(std::str::from_utf8(&l_orig_gap.stdout).expect("utf8"));
+    assert_eq!(
+        orig_gap_headers,
+        vec![
+            (base_l.clone(), 1, 1, Some(1)),
+            (base_l.clone(), 3, 2, Some(1)),
+            (split_l.clone(), 3, 3, Some(1)),
+            (base_l.clone(), 4, 4, Some(1)),
+        ],
+        "AC4/7: orig gap and different OIDs split cleanly"
+    );
+
+    // AC6: Same OID with BOTH orig (1 -> 2) and final (2 -> 3) contiguous keeps group size 2.
+    let g_shift = run_isolated_git(
+        &["blame", "--porcelain", &split_g, "shift.txt"],
+        git_repo.path(),
+        &[],
+    );
+    let l_shift = run_libra_command(
+        &["blame", "--porcelain", &split_l, "shift.txt"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_shift, "AC6 contiguous shifted porcelain");
+    assert_eq!(
+        l_shift.stdout,
+        g_shift.stdout,
+        "AC6 porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_shift.stdout),
+        String::from_utf8_lossy(&g_shift.stdout)
+    );
+    let shift_headers =
+        parse_porcelain_headers(std::str::from_utf8(&l_shift.stdout).expect("utf8"));
+    assert_eq!(
+        shift_headers,
+        vec![
+            (split_l.clone(), 1, 1, Some(1)),
+            (base_l.clone(), 1, 2, Some(2)),
+            (base_l, 2, 3, None),
+        ],
+        "AC6: shifted contiguous run preserves group of size 2"
+    );
+}
+
+/// B548-37: porcelain `<orig-line>`, `<final-line>`, and `<group-size>` header
+/// verification across insertions & deletions, plus `--json` `BlameLine` schema
+/// compatibility (zero unreviewed fields) and consistency with human output.
+#[test]
+fn issue_548_disjoint_group_headers() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("doc.txt", "a\nb\nc\nd\ne\nf\n")],
+        "c1",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "c1 OID parity");
+
+    // Prepend 2 lines (`top1`, `top2`), delete `b` (orig 2) and `e` (orig 5),
+    // and insert `mid` between `d` (orig 4) and `f` (orig 6).
+    let (c2_l, c2_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("doc.txt", "top1\ntop2\na\nc\nd\nmid\nf\n")],
+        "c2",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "c2 OID parity");
+
+    // AC1, AC2, AC3: `--porcelain` and `--line-porcelain` match Git 2.56.0 byte-for-byte
+    // on every `<orig-line>`, `<final-line>`, and `<group-size>`.
+    for flag in ["--porcelain", "--line-porcelain"] {
+        let g = run_isolated_git(&["blame", flag, "doc.txt"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", flag, "doc.txt"], libra_repo.path());
+        assert_cli_success(&l, &format!("blame {flag} doc.txt"));
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "{flag} mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+
+        let g_headers = parse_porcelain_headers(std::str::from_utf8(&g.stdout).expect("utf8"));
+        let l_headers = parse_porcelain_headers(std::str::from_utf8(&l.stdout).expect("utf8"));
+        assert_eq!(l_headers.len(), 7, "{flag}: 7 lines");
+        assert_eq!(
+            l_headers.iter().map(|h| h.1).collect::<Vec<_>>(),
+            g_headers.iter().map(|h| h.1).collect::<Vec<_>>(),
+            "AC1: <orig-line> matches Git ({flag})"
+        );
+        assert_eq!(
+            l_headers.iter().map(|h| h.2).collect::<Vec<_>>(),
+            g_headers.iter().map(|h| h.2).collect::<Vec<_>>(),
+            "AC2: <final-line> matches Git ({flag})"
+        );
+        assert_eq!(
+            l_headers.iter().map(|h| h.3).collect::<Vec<_>>(),
+            g_headers.iter().map(|h| h.3).collect::<Vec<_>>(),
+            "AC3: group size matches Git ({flag})"
+        );
+    }
+
+    // Also verify exact expected header sequence on `--porcelain`:
+    //   top1,top2 -> c2 (orig 1,2; final 1,2; group 2)
+    //   a         -> c1 (orig 1; final 3; group 1)
+    //   c,d       -> c1 (orig 3,4; final 4,5; group 2)
+    //   mid       -> c2 (orig 6; final 6; group 1)
+    //   f         -> c1 (orig 6; final 7; group 1)
+    let l_porc = run_libra_command(&["blame", "--porcelain", "doc.txt"], libra_repo.path());
+    let headers = parse_porcelain_headers(std::str::from_utf8(&l_porc.stdout).expect("utf8"));
+    assert_eq!(
+        headers,
+        vec![
+            (c2_l.clone(), 1, 1, Some(2)),
+            (c2_l.clone(), 2, 2, None),
+            (c1_l.clone(), 1, 3, Some(1)),
+            (c1_l.clone(), 3, 4, Some(2)),
+            (c1_l.clone(), 4, 5, None),
+            (c2_l.clone(), 6, 6, Some(1)),
+            (c1_l.clone(), 6, 7, Some(1)),
+        ]
+    );
+
+    // AC4, AC5, AC6: `--json` keeps exact `BlameLine` schema and matches human output.
+    let l_json_out = run_libra_command(&["--json", "blame", "doc.txt"], libra_repo.path());
+    assert_cli_success(&l_json_out, "AC4-6 --json blame doc.txt");
+    let json = parse_json_stdout(&l_json_out);
+    let json_lines = json["data"]["lines"].as_array().expect("lines array");
+    assert_eq!(json_lines.len(), 7);
+
+    let expected_keys = vec![
+        "author",
+        "author_email",
+        "content",
+        "date",
+        "hash",
+        "line_number",
+        "short_hash",
+        "timestamp",
+    ];
+    for entry in json_lines {
+        let mut keys: Vec<&str> = entry
+            .as_object()
+            .expect("line entry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys, expected_keys,
+            "AC4: BlameLine JSON schema must not gain unreviewed fields"
+        );
+    }
+
+    let l_human = run_libra_command(
+        &["blame", "--no-abbrev", "-s", "doc.txt"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_human, "human --no-abbrev -s doc.txt");
+    let human_stdout = String::from_utf8_lossy(&l_human.stdout);
+    let human_rows: Vec<(String, usize)> = human_stdout
+        .lines()
+        .map(|row| {
+            let mut parts = row.split_whitespace();
+            let raw_hash = parts.next().expect("hash token");
+            let line_tok = parts.next().expect("line_no) token");
+            let line_no = line_tok
+                .trim_end_matches(')')
+                .parse::<usize>()
+                .expect("numeric line_no");
+            (raw_hash.trim_start_matches('^').to_string(), line_no)
+        })
+        .collect();
+    assert_eq!(human_rows.len(), 7);
+
+    for (idx, entry) in json_lines.iter().enumerate() {
+        let json_line_no = entry["line_number"].as_u64().expect("line_number") as usize;
+        let json_hash = entry["hash"].as_str().expect("hash");
+        assert_eq!(
+            json_line_no, human_rows[idx].1,
+            "AC5: JSON line_number must match human output at index {idx}"
+        );
+        // Boundary lines in `--no-abbrev` print `^` + 39 hex chars; verify prefix match.
+        assert!(
+            json_hash.starts_with(&human_rows[idx].0),
+            "AC6: JSON attribution {json_hash} must match human {} at index {idx}",
+            human_rows[idx].0
+        );
+    }
+}
+
+/// B548-10: `-C1`, `-C -C1`, and `-C -C -C1` copy-score combinations on
+/// appended lines (`t8003 #9/#10/#11`, TC-3051/3052/3053).
+#[test]
+fn issue_548_copy_score_combinations() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    // Commit 1 (`Initial`): creates `uno` and `tres`.
+    let (c1_l, c1_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("uno", "1\n2\n3\n4\n"), ("tres", "a\n")],
+        "Initial",
+        "init@example.com",
+        "Initial",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "Initial OID parity");
+
+    // Commit 2 (`Second`): appends line `"2"` (from unmodified `uno`) to existing `tres`.
+    let (c2_l, c2_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("tres", "a\n2\n")],
+        "Second",
+        "second@example.com",
+        "Second",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "Second OID parity");
+
+    // AC1 & AC2 (TC-3051): `-L2 -C1 tres` parses `-C1` and attributes line 2 to `Second`.
+    let l_c1 = run_libra_command(&["blame", "-L2", "-C1", "tres"], libra_repo.path());
+    assert_cli_success(&l_c1, "AC1/2 blame -L2 -C1 tres");
+    let l_c1_text = String::from_utf8_lossy(&l_c1.stdout);
+    assert!(
+        l_c1_text.contains("(Second "),
+        "AC2: -L2 -C1 tres must attribute to Second, got: {l_c1_text}"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["blame", "--porcelain", "-L2", "-C1", "tres"],
+            libra_repo.path()
+        )
+        .stdout,
+        run_isolated_git(
+            &["blame", "--porcelain", "-L2", "-C1", "tres"],
+            git_repo.path(),
+            &[]
+        )
+        .stdout,
+        "TC-3051 porcelain parity"
+    );
+
+    // AC3 (TC-3052): `-L2 -C -C1 tres` still attributes line 2 to `Second`
+    // (`tres` already existed in Initial, and `uno` was not modified in Second).
+    let l_cc1 = run_libra_command(&["blame", "-L2", "-C", "-C1", "tres"], libra_repo.path());
+    assert_cli_success(&l_cc1, "AC3 blame -L2 -C -C1 tres");
+    let l_cc1_text = String::from_utf8_lossy(&l_cc1.stdout);
+    assert!(
+        l_cc1_text.contains("(Second "),
+        "AC3: -L2 -C -C1 tres must attribute to Second, got: {l_cc1_text}"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["blame", "--porcelain", "-L2", "-C", "-C1", "tres"],
+            libra_repo.path()
+        )
+        .stdout,
+        run_isolated_git(
+            &["blame", "--porcelain", "-L2", "-C", "-C1", "tres"],
+            git_repo.path(),
+            &[]
+        )
+        .stdout,
+        "TC-3052 porcelain parity"
+    );
+
+    // AC4 (TC-3053): `-L2 -C -C -C1 tres` searches all files in every commit
+    // and attributes line 2 to `Initial` (from `uno`), matching Git byte-for-byte.
+    let g_ccc1 = run_isolated_git(
+        &["blame", "-L2", "-C", "-C", "-C1", "tres"],
+        git_repo.path(),
+        &[],
+    );
+    let l_ccc1 = run_libra_command(
+        &["blame", "-L2", "-C", "-C", "-C1", "tres"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ccc1, "AC4 blame -L2 -C -C -C1 tres");
+    assert_eq!(
+        l_ccc1.stdout,
+        g_ccc1.stdout,
+        "AC4 TC-3053 stdout mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_ccc1.stdout),
+        String::from_utf8_lossy(&g_ccc1.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&l_ccc1.stdout).contains("uno (Initial "),
+        "AC4: expected uno (Initial ...)"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["blame", "--porcelain", "-L2", "-C", "-C", "-C1", "tres"],
+            libra_repo.path()
+        )
+        .stdout,
+        run_isolated_git(
+            &["blame", "--porcelain", "-L2", "-C", "-C", "-C1", "tres"],
+            git_repo.path(),
+            &[]
+        )
+        .stdout,
+        "TC-3053 porcelain parity"
+    );
+
+    // Score precedence checks: `-C1 -C -C` preserves score 1 -> `Initial`;
+    // `-C -C -C40` sets score 40 (too high for 1-char `"2"`) -> stays `Second`.
+    let l_preserve = run_libra_command(
+        &["blame", "-L2", "-C1", "-C", "-C", "tres"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_preserve, "blame -L2 -C1 -C -C tres");
+    assert!(
+        String::from_utf8_lossy(&l_preserve.stdout).contains("uno (Initial "),
+        "bare trailing -C must preserve earlier -C1 score"
+    );
+
+    let l_high = run_libra_command(
+        &["blame", "-L2", "-C", "-C", "-C40", "tres"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_high, "blame -L2 -C -C -C40 tres");
+    assert!(
+        String::from_utf8_lossy(&l_high.stdout).contains("(Second "),
+        "-C40 score must keep 1-char line at Second"
+    );
+}
+
+/// B548-20: whole-file copy attribution with explicit revision
+/// (`blame -f -C -C1 HEAD^ -- cow` and `blame -f -C -C1 HEAD -- cow`,
+/// `t8003 #12/#13`, TC-3027/3028), matching Git 2.56.0 byte-for-byte.
+#[test]
+fn issue_548_copy_score_wholesale() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\n")],
+        "Initial",
+        "init@example.com",
+        "Initial",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "Initial OID parity");
+
+    let (c2_l, c2_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\ntwo\n")],
+        "Second",
+        "second@example.com",
+        "Second",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "Second OID parity");
+
+    let (c3_l, c3_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\ntwo\nthree\n")],
+        "Third",
+        "third@example.com",
+        "Third",
+        "1700000200 +0000",
+    );
+    assert_eq!(c3_l, c3_g, "Third OID parity");
+
+    // Commit 4 (`Fourth`, `HEAD^`): whole-file copy of unmodified `mouse` into new file `cow`.
+    let (c4_l, c4_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("cow", "one\ntwo\nthree\n")],
+        "Fourth",
+        "fourth@example.com",
+        "Fourth",
+        "1700000300 +0000",
+    );
+    assert_eq!(c4_l, c4_g, "Fourth OID parity");
+
+    // Commit 5 (`Fifth`, `HEAD`): insert a new line into `cow`.
+    let (c5_l, c5_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("cow", "one\ntwo\ninserted\nthree\n")],
+        "Fifth",
+        "fifth@example.com",
+        "Fifth",
+        "1700000400 +0000",
+    );
+    assert_eq!(c5_l, c5_g, "Fifth OID parity");
+
+    // AC1, AC2, AC3 (TC-3027): `blame -f -C -C1 HEAD^ -- cow`
+    let g_head_parent = run_isolated_git(
+        &["blame", "-f", "-C", "-C1", "HEAD^", "--", "cow"],
+        git_repo.path(),
+        &[],
+    );
+    let l_head_parent = run_libra_command(
+        &["blame", "-f", "-C", "-C1", "HEAD^", "--", "cow"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_head_parent, "TC-3027 blame -f -C -C1 HEAD^ -- cow");
+    assert_eq!(
+        l_head_parent.stdout,
+        g_head_parent.stdout,
+        "TC-3027 stdout mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_head_parent.stdout),
+        String::from_utf8_lossy(&g_head_parent.stdout)
+    );
+    let hp_lines: Vec<&str> = std::str::from_utf8(&l_head_parent.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(hp_lines.len(), 3);
+    assert!(
+        hp_lines[0].contains(" mouse (Initial "),
+        "AC1: mouse-Initial"
+    );
+    assert!(hp_lines[1].contains(" mouse (Second "), "AC2: mouse-Second");
+    assert!(hp_lines[2].contains(" mouse (Third "), "AC3: mouse-Third");
+
+    // AC4, AC5, AC6, AC7 (TC-3028): `blame -f -C -C1 HEAD -- cow`
+    let g_head = run_isolated_git(
+        &["blame", "-f", "-C", "-C1", "HEAD", "--", "cow"],
+        git_repo.path(),
+        &[],
+    );
+    let l_head = run_libra_command(
+        &["blame", "-f", "-C", "-C1", "HEAD", "--", "cow"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_head, "TC-3028 blame -f -C -C1 HEAD -- cow");
+    assert_eq!(
+        l_head.stdout,
+        g_head.stdout,
+        "TC-3028 stdout mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_head.stdout),
+        String::from_utf8_lossy(&g_head.stdout)
+    );
+    let h_lines: Vec<&str> = std::str::from_utf8(&l_head.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(h_lines.len(), 4);
+    assert!(
+        h_lines[0].contains(" mouse (Initial "),
+        "AC4: mouse-Initial"
+    );
+    assert!(h_lines[1].contains(" mouse (Second "), "AC5: mouse-Second");
+    assert!(h_lines[2].contains(" cow   (Fifth "), "AC6: cow-Fifth");
+    assert!(h_lines[3].contains(" mouse (Third "), "AC7: mouse-Third");
+
+    // Porcelain parity for wholesale copy (`filename mouse`, `filename cow`, orig lines, `previous`).
+    let g_porc = run_isolated_git(
+        &["blame", "--porcelain", "-C", "-C1", "HEAD", "--", "cow"],
+        git_repo.path(),
+        &[],
+    );
+    let l_porc = run_libra_command(
+        &["blame", "--porcelain", "-C", "-C1", "HEAD", "--", "cow"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_porc, "porcelain -C -C1 HEAD -- cow");
+    assert_eq!(
+        l_porc.stdout,
+        g_porc.stdout,
+        "wholesale porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_porc.stdout),
+        String::from_utf8_lossy(&g_porc.stdout)
+    );
+
+    // Single `-C1` does NOT scan unmodified `mouse`, so all lines stay at `Fourth` (`cow`).
+    let l_single_c = run_libra_command(
+        &["blame", "-f", "-C1", "HEAD^", "--", "cow"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_single_c, "blame -f -C1 HEAD^ -- cow");
+    assert!(
+        String::from_utf8_lossy(&l_single_c.stdout)
+            .lines()
+            .all(|line| line.contains(" cow (Fourth ")),
+        "single -C1 must not copy from unmodified mouse: {}",
+        String::from_utf8_lossy(&l_single_c.stdout)
+    );
+
+    // Copy attribution respects excluded boundary (`^HEAD~2` stops at Third as boundary).
+    let g_bound = run_isolated_git(
+        &["blame", "-f", "-C", "-C1", "^HEAD~2", "HEAD^", "--", "cow"],
+        git_repo.path(),
+        &[],
+    );
+    let l_bound = run_libra_command(
+        &["blame", "-f", "-C", "-C1", "^HEAD~2", "HEAD^", "--", "cow"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_bound, "blame -f -C -C1 ^HEAD~2 HEAD^ -- cow");
+    assert_eq!(
+        l_bound.stdout,
+        g_bound.stdout,
+        "copy + excluded boundary mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_bound.stdout),
+        String::from_utf8_lossy(&g_bound.stdout)
+    );
+}
+
+/// Regression test (Finding #5): corrupt/missing candidate blobs or parent
+/// trees under `-C` copy detection MUST fail closed with `LBR-REPO-002`
+/// (`RepoCorrupt`, exit 128, zero stdout) rather than silently treating
+/// unreadable objects as absent.
+#[test]
+fn test_blame_copy_detection_propagates_corrupt_candidate_blob_and_parent_tree() {
+    // Sub-case 1: missing/corrupt candidate blob in parent tree.
+    {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+
+        fs::write(p.join("src.txt"), "copied-source-payload-line-0123456789\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "src.txt"], p), "add src");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+            "commit c1",
+        );
+
+        fs::write(p.join("dst.txt"), "copied-source-payload-line-0123456789\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "dst.txt"], p), "add dst");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+            "commit c2",
+        );
+
+        // Sanity check: copy attribution succeeds before corruption.
+        let healthy = run_libra_command(&["blame", "-f", "-C", "-C1", "dst.txt"], p);
+        assert_cli_success(&healthy, "healthy blame -C -C1");
+        assert!(
+            String::from_utf8_lossy(&healthy.stdout).contains(" src.txt "),
+            "expected healthy -C -C1 to attribute from src.txt: {}",
+            String::from_utf8_lossy(&healthy.stdout)
+        );
+
+        // Locate src.txt's blob OID in HEAD~1 and delete its loose object.
+        let ls_tree = run_libra_command(&["ls-tree", "HEAD~1"], p);
+        assert_cli_success(&ls_tree, "ls-tree HEAD~1");
+        let src_blob_oid = String::from_utf8_lossy(&ls_tree.stdout)
+            .lines()
+            .find(|line| line.ends_with("\tsrc.txt"))
+            .and_then(|line| line.split_whitespace().nth(2))
+            .expect("src.txt entry in HEAD~1 tree")
+            .to_string();
+        fs::remove_file(loose_object_path(p, &src_blob_oid))
+            .expect("delete src.txt loose blob object");
+
+        // Blaming dst.txt with `-C -C1` must now fail closed as RepoCorrupt.
+        let corrupt = run_libra_command(&["blame", "-f", "-C", "-C1", "dst.txt"], p);
+        assert_eq!(corrupt.status.code(), Some(128), "corrupt blob exits 128");
+        assert!(
+            corrupt.stdout.is_empty(),
+            "corrupt blob must emit zero stdout, got: {}",
+            String::from_utf8_lossy(&corrupt.stdout)
+        );
+        let (stderr, report) = parse_cli_error_stderr(&corrupt.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002", "stderr: {stderr}");
+        assert!(
+            stderr.contains("failed to load blob"),
+            "expected blob load diagnostic, got: {stderr}"
+        );
+    }
+
+    // Sub-case 2: corrupt/missing parent tree object under `-C -C1`.
+    {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+
+        fs::write(p.join("src.txt"), "copied-source-payload-line-0123456789\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "src.txt"], p), "add src");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+            "commit c1",
+        );
+
+        fs::write(p.join("dst.txt"), "copied-source-payload-line-0123456789\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "dst.txt"], p), "add dst");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+            "commit c2",
+        );
+
+        let cat = run_libra_command(&["cat-file", "-p", "HEAD~1"], p);
+        assert_cli_success(&cat, "cat-file -p HEAD~1");
+        let parent_tree_oid = String::from_utf8_lossy(&cat.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("tree "))
+            .expect("tree header in HEAD~1 commit")
+            .trim()
+            .to_string();
+        fs::remove_file(loose_object_path(p, &parent_tree_oid))
+            .expect("delete parent loose tree object");
+
+        let corrupt = run_libra_command(&["blame", "-f", "-C", "-C1", "dst.txt"], p);
+        assert_eq!(corrupt.status.code(), Some(128), "corrupt tree exits 128");
+        assert!(
+            corrupt.stdout.is_empty(),
+            "corrupt tree must emit zero stdout, got: {}",
+            String::from_utf8_lossy(&corrupt.stdout)
+        );
+        let (stderr, report) = parse_cli_error_stderr(&corrupt.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002", "stderr: {stderr}");
+        assert!(
+            stderr.contains("failed to load tree"),
+            "expected tree load diagnostic, got: {stderr}"
+        );
+    }
+}
+
+/// Regression test (Finding #6a): an oversized (> 4 MiB) blob that is already
+/// cached during the normal blame diff pass must STILL be skipped on cache hit
+/// when `-C -C -C` considers another file referencing that same blob hash.
+#[test]
+fn test_blame_copy_detection_skips_cached_oversized_blob() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Construct a > 4 MiB text blob (~4.2 MiB): filler lines + a unique marker
+    // at the bottom. Both `a.txt` and `b.txt` share the exact same blob OID in
+    // commit 1 so loading `a.txt` during Pass 1 caches that blob before Pass 2
+    // checks `b.txt` as a `-C -C -C` copy candidate.
+    let filler = "filler-line-payload-0123456789abcdef0123\n"; // 41 bytes
+    let mut big_v1 = String::with_capacity(filler.len() * 105_000 + 64);
+    for _ in 0..105_000 {
+        big_v1.push_str(filler);
+    }
+    big_v1.push_str("unique-oversized-marker-line-0123456789\n");
+    assert!(
+        big_v1.len() > 4 * 1024 * 1024,
+        "fixture must exceed 4 MiB per-blob candidate limit"
+    );
+
+    fs::write(p.join("a.txt"), &big_v1).unwrap();
+    fs::write(p.join("b.txt"), &big_v1).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "c1",
+                "--author",
+                "Origin <origin@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit c1",
+    );
+
+    // Commit 2: place the marker at line 1 of `a.txt` (Myers diff treats line 1
+    // as inserted in c2, leaving it for `-C -C -C1` to inspect `b.txt`).
+    let mut big_v2 = String::with_capacity(big_v1.len());
+    big_v2.push_str("unique-oversized-marker-line-0123456789\n");
+    for _ in 0..105_000 {
+        big_v2.push_str(filler);
+    }
+    fs::write(p.join("a.txt"), &big_v2).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "c2",
+                "--author",
+                "Mover <mover@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit c2",
+    );
+
+    let out = run_libra_command(&["blame", "-f", "-L1,1", "-C", "-C", "-C1", "a.txt"], p);
+    assert_cli_success(&out, "blame -f -L1,1 -C -C -C1 a.txt");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(" a.txt (Mover "),
+        "cached >4 MiB candidate b.txt must be skipped so line 1 stays on a.txt (Mover), got: {stdout}"
+    );
+    assert!(
+        !stdout.contains(" b.txt "),
+        "cached >4 MiB candidate b.txt must not bypass size cap, got: {stdout}"
+    );
+}
+
+/// Regression test (Codex R2 Findings #2 + #3): an uncached oversized (> 4 MiB)
+/// loose blob in a parent tree is skipped via bounded pre-load size rejection
+/// while `-C -C1` still streams nested-tree candidates and attributes lines
+/// copied from a small sibling file.
+#[test]
+fn test_blame_copy_detection_skips_uncached_oversized_candidate_and_streams_nested_trees() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Commit 1: an oversized (> 4 MiB) blob that contains the target marker AND
+    // a small nested blob in `nested/dir/small_src.txt` with a second marker.
+    let filler = "oversized-uncached-filler-0123456789abcd\n"; // 41 bytes
+    let mut huge = String::with_capacity(filler.len() * 105_000 + 64);
+    for _ in 0..105_000 {
+        huge.push_str(filler);
+    }
+    huge.push_str("only-in-huge-candidate-line-0123456789\n");
+    assert!(
+        huge.len() > 4 * 1024 * 1024,
+        "fixture must exceed 4 MiB candidate limit"
+    );
+
+    fs::create_dir_all(p.join("nested/dir")).unwrap();
+    fs::write(p.join("huge.txt"), &huge).unwrap();
+    fs::write(
+        p.join("nested/dir/small_src.txt"),
+        "small-nested-source-line-0123456789\n",
+    )
+    .unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "c1",
+                "--author",
+                "Origin <origin@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit c1",
+    );
+
+    // Commit 2: create `dst.txt` copying one line from `huge.txt` (must NOT be
+    // attributed because `huge.txt` > 4 MiB) and one line from `nested/dir/small_src.txt`
+    // (MUST be attributed to Origin / `nested/dir/small_src.txt`).
+    fs::write(
+        p.join("dst.txt"),
+        "only-in-huge-candidate-line-0123456789\nsmall-nested-source-line-0123456789\n",
+    )
+    .unwrap();
+    assert_cli_success(&run_libra_command(&["add", "dst.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "c2",
+                "--author",
+                "Copier <copier@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit c2",
+    );
+
+    let out = run_libra_command(&["blame", "-f", "-C", "-C1", "dst.txt"], p);
+    assert_cli_success(&out, "blame -f -C -C1 dst.txt");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 blamed lines, got: {stdout}");
+    assert!(
+        lines[0].contains(" dst.txt") && lines[0].contains("(Copier "),
+        "line 1 from uncached >4 MiB huge.txt must stay on dst.txt (Copier), got: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(" nested/dir/small_src.txt") && lines[1].contains("(Origin "),
+        "line 2 must stream-attribute to nested/dir/small_src.txt (Origin), got: {}",
+        lines[1]
+    );
 }

@@ -143,6 +143,8 @@ pub enum BranchOutput {
         force: bool,
         #[serde(skip_serializing)]
         remote: bool,
+        #[serde(skip_serializing)]
+        symbolic_target: Option<String>,
     },
     /// `-m` succeeded. Both names are recorded so callers can update local
     /// state references.
@@ -1458,6 +1460,9 @@ enum BranchError {
     #[error("cannot force-rename onto the currently checked-out branch '{0}'")]
     RenameOntoCurrentBranch(String),
 
+    #[error("refname {0} is a symbolic ref, renaming it is not supported")]
+    RenameSymbolicRef(String),
+
     #[error("branch name required")]
     RenameMissingName,
 
@@ -1658,6 +1663,11 @@ impl From<BranchError> for CliError {
             ))
             .with_stable_code(StableErrorCode::RepoStateInvalid)
             .with_hint("switch to a different branch first, or rename to a different name"),
+            BranchError::RenameSymbolicRef(ref_name) => CliError::failure(format!(
+                "refname {ref_name} is a symbolic ref, renaming it is not supported\nfatal: branch rename failed"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget),
             BranchError::RenameMissingName => CliError::fatal("branch name required")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_exit_code(128),
@@ -3082,6 +3092,57 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
         return Err(BranchError::Locked(branch_name));
     }
 
+    // SY-04: recognize `refs/heads/<branch_name>` generic symbolic refs BEFORE
+    // direct-branch lookup and BEFORE merge reachability checks. Both `-d` and
+    // `-D` take the same atomic symbolic delete path without touching the
+    // target ref, and print the stored target verbatim.
+    let full_sym_ref = format!("refs/heads/{branch_name}");
+    match crate::internal::symbolic_ref::find_symbolic_ref(&full_sym_ref, &WorktreeScope::Main)
+        .await
+    {
+        Ok(Some(_)) => {
+            let head = Head::current_result()
+                .await
+                .map_err(map_head_commit_store_error)?;
+            if let Head::Branch(name) = &head
+                && name == &branch_name
+            {
+                return Err(BranchError::DeleteCurrent(branch_name));
+            }
+            if let Some(other) = checked_out_elsewhere_or_refuse(&branch_name).await? {
+                return Err(BranchError::CheckedOutElsewhere(
+                    "delete",
+                    branch_name,
+                    other,
+                ));
+            }
+            let deleted_target =
+                crate::internal::symbolic_ref::delete_branch_symbolic_ref_with_reflog(&branch_name)
+                    .await
+                    .map_err(|err| BranchError::RefUpdateFailed {
+                        branch: branch_name.clone(),
+                        detail: err.to_string(),
+                    })?
+                    .ok_or_else(|| BranchError::DeleteNotFound {
+                        name: branch_name.clone(),
+                        similar: Vec::new(),
+                    })?;
+            return Ok(BranchOutput::Delete {
+                name: branch_name,
+                commit: deleted_target.clone(),
+                force,
+                remote: false,
+                symbolic_target: Some(deleted_target),
+            });
+        }
+        Ok(None)
+        | Err(crate::internal::symbolic_ref::SymbolicRefError::InvalidName { .. })
+        | Err(crate::internal::symbolic_ref::SymbolicRefError::ReservedName { .. }) => {}
+        Err(err) => {
+            return Err(BranchError::StorageQueryFailed(err.to_string()));
+        }
+    }
+
     let branch = match require_existing_local_branch(&branch_name).await {
         Ok(branch) => branch,
         Err(BranchError::NotFound { name, similar }) => {
@@ -3139,6 +3200,7 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
         commit: branch.commit.to_string(),
         force,
         remote: false,
+        symbolic_target: None,
     })
 }
 
@@ -3246,6 +3308,7 @@ async fn delete_remote_branch_impl(spec: String, force: bool) -> Result<BranchOu
         commit: commit.to_string(),
         force,
         remote: true,
+        symbolic_target: None,
     })
 }
 
@@ -3648,10 +3711,68 @@ async fn rename_branch_impl(
         }
     }
 
-    let destination_exists = Branch::find_branch_result(&new_name, None)
+    // SY-05: refuse to rename a symbolic ref source (`refs/heads/<old_name>`)
+    // without recursion or writes (covers self-references too).
+    let old_sym_ref = format!("refs/heads/{old_name}");
+    match crate::internal::symbolic_ref::find_symbolic_ref(&old_sym_ref, &WorktreeScope::Main).await
+    {
+        Ok(Some(_)) => return Err(BranchError::RenameSymbolicRef(old_sym_ref)),
+        Ok(None)
+        | Err(crate::internal::symbolic_ref::SymbolicRefError::InvalidName { .. })
+        | Err(crate::internal::symbolic_ref::SymbolicRefError::ReservedName { .. }) => {}
+        Err(err) => return Err(BranchError::StorageQueryFailed(err.to_string())),
+    }
+
+    let mut destination_exists = Branch::find_branch_result(&new_name, None)
         .await
         .map_err(map_branch_store_error)?
         .is_some();
+
+    // SY-05: check whether destination `refs/heads/<new_name>` is a symbolic
+    // ref. A live symref requires `-M` (`force`), while a broken/dangling/self
+    // symref can be replaced directly even with `-m` (matching Git TC-0239).
+    if !destination_exists {
+        let new_sym_ref = format!("refs/heads/{new_name}");
+        match crate::internal::symbolic_ref::find_symbolic_ref(&new_sym_ref, &WorktreeScope::Main)
+            .await
+        {
+            Ok(Some(_)) => {
+                match crate::internal::symbolic_ref::resolve_symbolic_ref(
+                    &new_sym_ref,
+                    &WorktreeScope::Main,
+                    true,
+                )
+                .await
+                {
+                    Ok(resolved) if resolved.target_is_direct => {
+                        destination_exists = true;
+                    }
+                    Ok(_)
+                    | Err(crate::internal::symbolic_ref::SymbolicRefResolveError::NotSymbolic {
+                        ..
+                    })
+                    | Err(crate::internal::symbolic_ref::SymbolicRefResolveError::Cycle {
+                        ..
+                    })
+                    | Err(
+                        crate::internal::symbolic_ref::SymbolicRefResolveError::MaxDepthExceeded {
+                            ..
+                        },
+                    )
+                    | Err(
+                        crate::internal::symbolic_ref::SymbolicRefResolveError::DetachedHeadTarget {
+                            ..
+                        },
+                    ) => {}
+                    Err(err) => return Err(BranchError::StorageQueryFailed(err.to_string())),
+                }
+            }
+            Ok(None)
+            | Err(crate::internal::symbolic_ref::SymbolicRefError::InvalidName { .. })
+            | Err(crate::internal::symbolic_ref::SymbolicRefError::ReservedName { .. }) => {}
+            Err(err) => return Err(BranchError::StorageQueryFailed(err.to_string())),
+        }
+    }
 
     // ADR-BM-02: `-M` may rename a non-locked branch onto a MISSING `main`,
     // but must never overwrite an EXISTING `main`; plain `-m` keeps refusing
@@ -4058,6 +4179,24 @@ async fn rename_branch_impl(
                         }
                     }
                 }
+                // SY-05: re-verify source is not a symbolic ref inside the
+                // write transaction (zero TOCTOU).
+                match crate::internal::symbolic_ref::find_with_conn(
+                    &txn,
+                    &old_ref_name,
+                    &WorktreeScope::Main,
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        return Err(BranchError::RenameSymbolicRef(old_ref_name.clone()));
+                    }
+                    Ok(None)
+                    | Err(crate::internal::symbolic_ref::SymbolicRefError::InvalidName { .. })
+                    | Err(crate::internal::symbolic_ref::SymbolicRefError::ReservedName { .. }) => {}
+                    Err(err) => return Err(BranchError::StorageQueryFailed(err.to_string())),
+                }
+
                 let live_old_branch = Branch::find_branch_result_with_conn(&txn, &old_name, None)
                     .await
                     .map_err(map_branch_store_error)?
@@ -4092,6 +4231,61 @@ async fn rename_branch_impl(
                         .await
                         .map_err(map_branch_store_error)?
                         .is_some();
+                // SY-05: check destination symbolic_reference row inside the
+                // same write transaction. Live symrefs require `-M`; broken
+                // symrefs (dangling/self/cycle) are replaced atomically.
+                let mut live_dst_is_symref = false;
+                if !live_destination_exists {
+                    match crate::internal::symbolic_ref::find_with_conn(
+                        &txn,
+                        &new_ref_name,
+                        &WorktreeScope::Main,
+                    )
+                    .await
+                    {
+                        Ok(Some(_)) => {
+                            let is_live = match crate::internal::symbolic_ref::resolve_symbolic_ref_with_conn(
+                                &txn,
+                                &new_ref_name,
+                                &WorktreeScope::Main,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(resolved) => resolved.target_is_direct,
+                                Err(
+                                    crate::internal::symbolic_ref::SymbolicRefResolveError::NotSymbolic {
+                                        ..
+                                    }
+                                    | crate::internal::symbolic_ref::SymbolicRefResolveError::Cycle {
+                                        ..
+                                    }
+                                    | crate::internal::symbolic_ref::SymbolicRefResolveError::MaxDepthExceeded {
+                                        ..
+                                    }
+                                    | crate::internal::symbolic_ref::SymbolicRefResolveError::DetachedHeadTarget {
+                                        ..
+                                    },
+                                ) => false,
+                                Err(err) => {
+                                    return Err(BranchError::StorageQueryFailed(err.to_string()));
+                                }
+                            };
+                            if is_live && !force {
+                                return Err(BranchError::AlreadyExists(new_name.clone()));
+                            }
+                            live_dst_is_symref = true;
+                        }
+                        Ok(None)
+                        | Err(
+                            crate::internal::symbolic_ref::SymbolicRefError::InvalidName { .. },
+                        )
+                        | Err(
+                            crate::internal::symbolic_ref::SymbolicRefError::ReservedName { .. },
+                        ) => {}
+                        Err(err) => return Err(BranchError::StorageQueryFailed(err.to_string())),
+                    }
+                }
                 if branch::is_locked_branch(&new_name) && (!force || live_destination_exists) {
                     return Err(BranchError::Locked(new_name.clone()));
                 }
@@ -4147,6 +4341,22 @@ async fn rename_branch_impl(
                         message: format!("Branch: renamed {old_ref_name} to {new_ref_name}"),
                     },
                 };
+
+                // SY-05: remove replaced destination symbolic_reference row
+                // inside the same write transaction BEFORE inserting the new
+                // direct branch row so the SY-14 trigger accepts the insert.
+                if live_dst_is_symref {
+                    crate::internal::symbolic_ref::delete_with_conn(
+                        &txn,
+                        &new_ref_name,
+                        &WorktreeScope::Main,
+                    )
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: format!("could not replace destination symbolic ref: {e}"),
+                    })?;
+                }
 
                 Branch::update_branch_with_conn(&txn, &new_name, &live_commit_hash, None)
                     .await
@@ -4234,10 +4444,10 @@ async fn rename_branch_impl(
 
                 // Migrate source branch reflog to the new branch and append the
                 // Git-compatible rename record inside the same write transaction.
-                crate::internal::reflog::Reflog::rename_reflog_with_conn(
+                crate::internal::reflog::Reflog::rename_branch_with_conn(
                     &txn,
-                    &old_ref_name,
-                    &new_ref_name,
+                    &old_name,
+                    &new_name,
                     Some(&live_rename_reflog_context),
                 )
                 .await
@@ -6109,8 +6319,11 @@ async fn render_branch_output(
             commit,
             force: _,
             remote,
+            symbolic_target,
         } => {
-            if *remote {
+            if let Some(sym_target) = symbolic_target {
+                println!("Deleted branch {name} (was {sym_target}).");
+            } else if *remote {
                 println!(
                     "Deleted remote-tracking branch {name} (was {}).",
                     short_display_hash(commit)

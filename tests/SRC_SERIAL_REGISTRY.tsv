@@ -636,3 +636,16 @@ src/command/refresh.rs	try_refresh_preserves_assume_valid	lane:env	I660-02: shar
 src/command/refresh.rs	refresh_unchanged_tracked_delegates_to_try_refresh	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
 src/command/refresh.rs	try_refresh_stat_error_does_not_write_zero	lane:env	I660-02: shares env lock with LIBRA_TEST_REFRESH_SIMULATE_NON_UNIX tests in refresh.rs
 crates/libra-core/src/utils/util.rs	message_search_enforces_cumulative_budget_and_chargeback_across_chained_searches	lane:cwd+env	unkeyed+touch;env:setup_with_new_libra_in;cwd;callees:message_search_enforces_cumulative_budget_and_chargeback_across_chained_searches
+src/cli.rs	read_tree_dry_run_routes_to_read_only_without_schema_upgrade	lane:hash_kind+cwd	RT-03 preflight unit test uses ChangeDirGuard and command_preflight hash_kind setup
+src/command/update_ref.rs	urh01_pinned_request_scope_overrides_cwd	lane:cwd	URH-01 pinned request scope unit test uses ChangeDirGuard to place ambient cwd in main worktree
+src/command/commit.rs	expected_parent_match_commits	lane:cwd	MC-18 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_parent_mismatch_errors	lane:cwd	MC-18 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_parent_mismatch_detached	lane:cwd	MC-18 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_head_ref_detached_to_branch_mismatch	lane:cwd	MC-18 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_head_ref_match_commits	lane:cwd	MC-18 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_tree_mismatch_errors	lane:cwd	MC-24 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_tree_mismatch_keeps_ref	lane:cwd	MC-24 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_tree_match_commits_that_tree	lane:cwd	MC-24 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_unborn_commits_root	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_unborn_with_existing_ref_errors	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/command/commit.rs	expected_unborn_with_existing_ref_keeps_ref	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo

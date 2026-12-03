@@ -615,6 +615,8 @@ const SYMBOLIC_REF_VERSION: i64 = 2026111702;
 const SYMBOLIC_REFERENCE_VERSION: i64 = 2026120101;
 const NAMESPACE_REFERENCE_VERSION: i64 = 2026120102;
 const AGENT_MCP_STORE_VERSION: i64 = 2026120201;
+const SYMBOLIC_REFERENCE_CANONICAL_VERSION: i64 = 2026120301;
+const SYMBOLIC_REFERENCE_TRIGGERS_VERSION: i64 = 2026120302;
 const AGENT_KIND_WITH_PI: &[&str] = &[
     "claude_code",
     "cursor",
@@ -3659,6 +3661,36 @@ pub(crate) fn repository_migrations() -> Vec<Migration> {
                 "/sql/migrations/2026120201_agent_mcp_store_down.sql"
             )),
         ),
+        // SY-09 / GC-13 (issues/556, ADR-SY-01): Normalize unambiguous legacy
+        // full-name `Branch` rows, install `canonical_reference` view, and
+        // enforce partial unique remote `Head` index on `reference`.
+        sql_migration(
+            SYMBOLIC_REFERENCE_CANONICAL_VERSION,
+            "symbolic_reference_canonical",
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120301_symbolic_reference_canonical.sql"
+            )),
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120301_symbolic_reference_canonical_down.sql"
+            )),
+        ),
+        // SY-14 / GC-13 (issues/556, ADR-SY-01): Cross-table occupancy, `/`
+        // parent/child hierarchy, and non-canonical `Branch` write triggers on
+        // `reference` and `symbolic_reference` with supporting partial indexes.
+        sql_migration(
+            SYMBOLIC_REFERENCE_TRIGGERS_VERSION,
+            "symbolic_reference_triggers",
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120302_symbolic_reference_triggers.sql"
+            )),
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120302_symbolic_reference_triggers_down.sql"
+            )),
+        ),
     ]
 }
 
@@ -4120,9 +4152,9 @@ mod tests {
         // `builtin_migrations()` so silent registry regressions surface
         // here in addition to `tests/db_migration_test.rs`.
         let runner = builtin_runner().expect("CEX-12.5 builtin registry must build clean");
-        assert_eq!(runner.len(), 77);
+        assert_eq!(runner.len(), 79);
         assert!(!runner.is_empty());
-        assert_eq!(runner.max_registered_version(), Some(2026120201));
+        assert_eq!(runner.max_registered_version(), Some(2026120302));
     }
 
     #[test]

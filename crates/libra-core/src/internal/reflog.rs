@@ -667,6 +667,20 @@ impl Reflog {
         Self::rename_reflog_with_conn(db, old_ref_name, new_ref_name, None).await
     }
 
+    /// Rename a local branch's reflog (`refs/heads/<old_branch>` ->
+    /// `refs/heads/<new_branch>`) inside the caller's existing write
+    /// transaction, optionally appending `append_context` (SY-05).
+    pub async fn rename_branch_with_conn<C: ConnectionTrait>(
+        db: &C,
+        old_branch: &str,
+        new_branch: &str,
+        append_context: Option<&ReflogContext>,
+    ) -> Result<(), ReflogError> {
+        let old_ref = format!("refs/heads/{old_branch}");
+        let new_ref = format!("refs/heads/{new_branch}");
+        Self::rename_reflog_with_conn(db, &old_ref, &new_ref, append_context).await
+    }
+
     /// Copy all reflog entries from `src_ref_name` to `dst_ref_name` inside an
     /// existing connection/transaction, preserving every non-ID field in
     /// ascending `id` order and optionally appending a final `append_context`

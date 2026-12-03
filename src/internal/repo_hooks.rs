@@ -26,6 +26,49 @@ const HOOK_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const HOOK_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const LIBRA_NO_HOOKS_ENV: &str = "LIBRA_NO_HOOKS";
 
+/// Task-local execution policy for repository hooks (plan-20261019 MC-23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HookPolicy {
+    /// Default behavior: run configured hooks inside the workspace sandbox.
+    #[default]
+    Allow,
+    /// Refuse to spawn any runnable hook process within this async scope.
+    Refuse,
+}
+
+/// Outcome of an advisory post-operation hook invocation (plan-20261019 MC-23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvisoryOutcome {
+    /// No runnable hook was present (absent, disabled via `LIBRA_NO_HOOKS`, or shipped no-op).
+    NotRun,
+    /// The hook ran and exited with status 0 without timing out.
+    Ran,
+    /// A runnable hook was present but refused by [`HookPolicy::Refuse`]; no process was spawned.
+    RefusedByPolicy,
+    /// The hook failed to launch, timed out, or exited non-zero (warning already emitted).
+    Failed,
+}
+
+tokio::task_local! {
+    static CURRENT_HOOK_POLICY: HookPolicy;
+}
+
+/// Run `fut` under the given repository-hook execution policy.
+pub async fn with_hook_policy<F, T>(policy: HookPolicy, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    CURRENT_HOOK_POLICY.scope(policy, fut).await
+}
+
+/// Return the active repository-hook policy for the current async task
+/// (defaults to [`HookPolicy::Allow`] outside any explicit scope).
+pub fn current_hook_policy() -> HookPolicy {
+    CURRENT_HOOK_POLICY
+        .try_with(|policy| *policy)
+        .unwrap_or(HookPolicy::Allow)
+}
+
 /// Repository-hook lifecycle names. `as_str()` is also the exact canonical
 /// filename under `.libra/hooks`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,31 +172,38 @@ pub enum RepoHookError {
     },
     #[error("sandboxed repository hook '{path}' could not run: {detail}")]
     Sandbox { path: PathBuf, detail: String },
+    #[error("repository hook '{}' refused by active hook policy", hook.as_str())]
+    RefusedByPolicy { hook: RepoHook },
 }
 
-/// Run one repository hook if its canonical file exists.
+/// Return the commit-lifecycle hooks (`pre-commit`, `prepare-commit-msg`,
+/// `commit-msg`, `post-commit`) that would execute for the current repository.
 ///
-/// Resolution is deterministic: the extensionless Git-shaped name wins, then
-/// the platform compatibility suffix (`.sh` on Unix, `.ps1` on Windows). Only
-/// one file runs. A present but unsafe higher-precedence candidate is an error;
-/// it never silently falls through to a different script.
-pub async fn run_repo_hook(
-    hook: RepoHook,
-    args: &[String],
-) -> Result<Option<RepoHookOutput>, RepoHookError> {
-    run_repo_hook_with_io(hook, args, None, None).await
+/// Shares the exact same resolution logic as [`run_repo_hook_with_io`] without
+/// copying or spawning any hook process.
+pub fn runnable_commit_hooks() -> Result<Vec<RepoHook>, RepoHookError> {
+    const COMMIT_HOOKS: [RepoHook; 4] = [
+        RepoHook::PreCommit,
+        RepoHook::PrepareCommitMsg,
+        RepoHook::CommitMsg,
+        RepoHook::PostCommit,
+    ];
+    let mut runnable = Vec::new();
+    for hook in COMMIT_HOOKS {
+        if resolve_runnable_hook(hook)?.is_some() {
+            runnable.push(hook);
+        }
+    }
+    Ok(runnable)
 }
 
-/// Run one repository hook with optional stdin and a single writable commit
-/// message file. The exception is deliberately fixed to the current
-/// worktree's `COMMIT_EDITMSG`; callers cannot use this API to make arbitrary
-/// `.libra` metadata writable inside the hook sandbox.
-pub async fn run_repo_hook_with_io(
-    hook: RepoHook,
-    args: &[String],
-    stdin: Option<&[u8]>,
-    writable_message_file: Option<&Path>,
-) -> Result<Option<RepoHookOutput>, RepoHookError> {
+struct ResolvedHookContext {
+    repo_root: PathBuf,
+    worktree_gitdir: PathBuf,
+    hook_path: PathBuf,
+}
+
+fn resolve_runnable_hook(hook: RepoHook) -> Result<Option<ResolvedHookContext>, RepoHookError> {
     if repo_hooks_disabled() {
         return Ok(None);
     }
@@ -180,6 +230,50 @@ pub async fn run_repo_hook_with_io(
     let Some(hook_path) = resolve_hook_path(&hooks_dir, hook)? else {
         return Ok(None);
     };
+    if hook == RepoHook::PreCommit && is_shipped_noop_pre_commit_source(&hook_path)? {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedHookContext {
+        repo_root,
+        worktree_gitdir,
+        hook_path,
+    }))
+}
+
+/// Run one repository hook if its canonical file exists.
+///
+/// Resolution is deterministic: the extensionless Git-shaped name wins, then
+/// the platform compatibility suffix (`.sh` on Unix, `.ps1` on Windows). Only
+/// one file runs. A present but unsafe higher-precedence candidate is an error;
+/// it never silently falls through to a different script.
+pub async fn run_repo_hook(
+    hook: RepoHook,
+    args: &[String],
+) -> Result<Option<RepoHookOutput>, RepoHookError> {
+    run_repo_hook_with_io(hook, args, None, None).await
+}
+
+/// Run one repository hook with optional stdin and a single writable commit
+/// message file. The exception is deliberately fixed to the current
+/// worktree's `COMMIT_EDITMSG`; callers cannot use this API to make arbitrary
+/// `.libra` metadata writable inside the hook sandbox.
+pub async fn run_repo_hook_with_io(
+    hook: RepoHook,
+    args: &[String],
+    stdin: Option<&[u8]>,
+    writable_message_file: Option<&Path>,
+) -> Result<Option<RepoHookOutput>, RepoHookError> {
+    let Some(resolved) = resolve_runnable_hook(hook)? else {
+        return Ok(None);
+    };
+    if current_hook_policy() == HookPolicy::Refuse {
+        return Err(RepoHookError::RefusedByPolicy { hook });
+    }
+    let ResolvedHookContext {
+        repo_root,
+        worktree_gitdir,
+        hook_path,
+    } = resolved;
     let execution_dir = tempfile::Builder::new()
         .prefix("hook-run-")
         .tempdir_in(&worktree_gitdir)
@@ -387,7 +481,7 @@ pub async fn run_advisory_repo_hook(
     args: &[String],
     stdin: Option<&[u8]>,
     output: &OutputConfig,
-) {
+) -> AdvisoryOutcome {
     match run_repo_hook_with_io(hook, args, stdin, None).await {
         Ok(Some(hook_output)) => {
             if let Err(detail) = replay_repo_hook_output(&hook_output, output) {
@@ -402,6 +496,7 @@ pub async fn run_advisory_repo_hook(
                         hook_output.path.display()
                     ),
                 );
+                AdvisoryOutcome::Failed
             } else if hook_output.exit_code != 0 {
                 warn_advisory_hook(
                     output,
@@ -412,10 +507,23 @@ pub async fn run_advisory_repo_hook(
                         hook_output.exit_code
                     ),
                 );
+                AdvisoryOutcome::Failed
+            } else {
+                AdvisoryOutcome::Ran
             }
         }
-        Ok(None) => {}
-        Err(error) => warn_advisory_hook(output, hook, &error.to_string()),
+        Ok(None) => AdvisoryOutcome::NotRun,
+        Err(RepoHookError::RefusedByPolicy { hook: refused }) => {
+            tracing::warn!(
+                hook = refused.as_str(),
+                "advisory repository hook skipped by active hook policy"
+            );
+            AdvisoryOutcome::RefusedByPolicy
+        }
+        Err(error) => {
+            warn_advisory_hook(output, hook, &error.to_string());
+            AdvisoryOutcome::Failed
+        }
     }
 }
 
@@ -503,6 +611,40 @@ fn copy_hook_for_execution(
         })?;
     }
     Ok(destination)
+}
+
+fn is_shipped_noop_pre_commit_source(path: &Path) -> Result<bool, RepoHookError> {
+    let mut file = open_hook_without_following_symlinks(path).map_err(|source| {
+        RepoHookError::HookMetadata {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| RepoHookError::HookMetadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if !metadata.is_file() {
+        return Err(RepoHookError::HookNotFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let sh_template = include_bytes!("../../template/pre-commit.sh");
+    let ps1_template = include_bytes!("../../template/pre-commit.ps1");
+    let max_len = sh_template.len().max(ps1_template.len()) as u64;
+    if metadata.len() != sh_template.len() as u64 && metadata.len() != ps1_template.len() as u64 {
+        return Ok(false);
+    }
+    let mut contents = Vec::new();
+    Read::take(&mut file, max_len + 1)
+        .read_to_end(&mut contents)
+        .map_err(|source| RepoHookError::HookMetadata {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(contents == sh_template || contents == ps1_template)
 }
 
 fn is_shipped_noop_pre_commit(path: &Path) -> Result<bool, RepoHookError> {

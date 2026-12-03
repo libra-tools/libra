@@ -662,6 +662,66 @@ pub enum UpdateRefBatchOutcome {
     },
 }
 
+/// Expected scoped `HEAD` reference state verified inside
+/// [`GitStore::publish_commit_fenced_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencedExpectedHeadRef {
+    /// Scoped `HEAD` must be symbolically attached to this local branch short
+    /// name (without `refs/heads/`).
+    Branch(String),
+    /// Scoped `HEAD` must be detached.
+    Detached,
+}
+
+/// Expected prior parent commit state verified inside
+/// [`GitStore::publish_commit_fenced_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencedExpectedParent {
+    /// The selected branch (or detached `HEAD`) must currently point to this exact OID.
+    Commit(String),
+    /// Scoped `HEAD` must be symbolically attached to an unborn branch (no branch ref row exists).
+    Unborn,
+}
+
+/// Request payload for an atomic single-transaction fenced commit publication
+/// ([`GitStore::publish_commit_fenced_atomic`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedCommitRequest {
+    /// Pinned worktree scope (`None` = main worktree, `Some(id)` = linked worktree).
+    pub worktree_id: Option<String>,
+    /// Repository object hash kind captured on the caller thread.
+    pub hash_kind: HashKind,
+    /// Optional symbolic/detached `HEAD` fence verified inside the write transaction.
+    pub expected_head_ref: Option<FencedExpectedHeadRef>,
+    /// Optional parent/unborn fence verified inside the write transaction.
+    pub expected_parent: Option<FencedExpectedParent>,
+    /// New commit OID to publish.
+    pub commit_id: String,
+    /// Reflog identity and message metadata used to emit the scoped `HEAD` reflog
+    /// and (when attached) `refs/heads/<branch>` reflog inside the SAME write
+    /// transaction. `old_oid` is resolved live inside the write transaction.
+    pub reflog_meta: UpdateRefLogMeta,
+}
+
+/// Atomic outcome of [`GitStore::publish_commit_fenced_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencedCommitOutcome {
+    /// All fences matched; reference update and reflog entries committed
+    /// atomically inside a single database write transaction.
+    Applied {
+        /// Updated local branch short name (`Some(name)` when attached, `None` when detached).
+        branch: Option<String>,
+        /// Prior commit OID observed inside the write transaction (`None` on unborn branch).
+        previous_oid: Option<String>,
+    },
+    /// Scoped `HEAD` reference or expected parent/unborn precondition drifted;
+    /// write transaction aborted with zero reference or reflog writes.
+    FenceChanged { detail: String },
+    /// Attached branch is also checked out in another worktree; write
+    /// transaction aborted with zero reference or reflog writes.
+    CheckedOutElsewhere { branch: String, worktree: String },
+}
+
 /// Result of an atomic compare-and-swap reference update (`RB-04` AC1–AC3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefCasOutcome {
@@ -1091,6 +1151,20 @@ pub(crate) fn validate_worktree_filter(worktree_id: Option<&str>) -> StorageResu
     Ok(())
 }
 
+/// Validate a [`FencedCommitRequest`] before opening a write transaction.
+pub(crate) fn validate_fenced_commit_request(req: &FencedCommitRequest) -> StorageResult<()> {
+    validate_worktree_filter(req.worktree_id.as_deref())?;
+    validate_non_empty_identifier(&req.commit_id, "fenced commit_id")?;
+    if let Some(FencedExpectedHeadRef::Branch(name)) = &req.expected_head_ref {
+        validate_non_empty_identifier(name, "expected_head_ref branch name")?;
+    }
+    if let Some(FencedExpectedParent::Commit(oid)) = &req.expected_parent {
+        validate_non_empty_identifier(oid, "expected_parent commit OID")?;
+    }
+    validate_non_empty_identifier(&req.reflog_meta.action, "reflog action")?;
+    Ok(())
+}
+
 /// Validate all inputs of an atomic `update-ref` batch before entering a transaction.
 pub(crate) fn validate_update_ref_batch_commands(
     worktree_id: Option<&str>,
@@ -1450,6 +1524,19 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         &self,
         req: &UpdateRefBatchRequest,
     ) -> StorageResult<UpdateRefBatchOutcome>;
+
+    /// Atomically verify scoped `HEAD` (`expected_head_ref`) and parent/unborn
+    /// (`expected_parent`) preconditions, advance either the attached local branch
+    /// or detached `HEAD` to `req.commit_id`, and append the scoped `HEAD` reflog
+    /// (plus `refs/heads/<branch>` reflog when attached) inside ONE single
+    /// database write transaction.
+    ///
+    /// On any fence mismatch or cross-worktree checkout conflict, aborts the
+    /// write transaction with ZERO reference or reflog writes.
+    async fn publish_commit_fenced_atomic(
+        &self,
+        req: &FencedCommitRequest,
+    ) -> StorageResult<FencedCommitOutcome>;
 
     /// List reflog entries for `(ref_name, worktree_id)` ordered newest-first
     /// (`id DESC`, matching `HEAD@{0}` at index 0).
@@ -6178,5 +6265,723 @@ mod tests {
             !has_metadata,
             "missing metadata_kv must NEVER be recreated on a damaged database"
         );
+    }
+
+    async fn verify_publish_commit_fenced_atomic_semantics(store: &dyn GitStore) {
+        let head_key = RefKey::LocalHead { worktree_id: None };
+        let main_key = RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let other_key = RefKey::LocalBranch {
+            name: "other".to_string(),
+        };
+        let c1 = oid(101);
+        let c2 = oid(102);
+        let c3 = oid(103);
+        let c4 = oid(104);
+        let zero = ObjectHash::zero_str(HashKind::Sha1);
+
+        let log_meta = |msg: &str| UpdateRefLogMeta {
+            committer_name: Some("Fence Tester".to_string()),
+            committer_email: Some("fence@example.com".to_string()),
+            timestamp: 1_795_361_000,
+            action: "commit".to_string(),
+            message: msg.to_string(),
+        };
+
+        // 1. Unborn attached branch: HEAD -> main (no refs/heads/main row yet).
+        store
+            .update_ref_cas(
+                &head_key,
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("set unborn symbolic HEAD");
+
+        let unborn_req = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+            expected_parent: Some(FencedExpectedParent::Unborn),
+            commit_id: c1.clone(),
+            reflog_meta: log_meta("root commit"),
+        };
+        assert_eq!(
+            store
+                .publish_commit_fenced_atomic(&unborn_req)
+                .await
+                .expect("unborn commit"),
+            FencedCommitOutcome::Applied {
+                branch: Some("main".to_string()),
+                previous_oid: None,
+            }
+        );
+        assert_eq!(
+            store.get_ref(&main_key).await.expect("get main"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+        let head_logs = store
+            .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+            .await
+            .expect("list HEAD reflog");
+        assert_eq!(head_logs.len(), 1);
+        assert_eq!(head_logs[0].old_oid, zero);
+        assert_eq!(head_logs[0].new_oid, c1);
+        assert_eq!(head_logs[0].message, "root commit");
+        let main_logs = store
+            .list_reflog("refs/heads/main", None, None)
+            .await
+            .expect("list main reflog");
+        assert_eq!(main_logs.len(), 1);
+        assert_eq!(main_logs[0].old_oid, zero);
+        assert_eq!(main_logs[0].new_oid, c1);
+
+        // 2. Unborn fence now fails closed because main exists; zero ref or reflog writes.
+        let stale_unborn = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+            expected_parent: Some(FencedExpectedParent::Unborn),
+            commit_id: c2.clone(),
+            reflog_meta: log_meta("stale unborn"),
+        };
+        assert!(matches!(
+            store
+                .publish_commit_fenced_atomic(&stale_unborn)
+                .await
+                .expect("stale unborn publish"),
+            FencedCommitOutcome::FenceChanged { .. }
+        ));
+        assert_eq!(
+            store.get_ref(&main_key).await.expect("main untouched"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+        assert_eq!(
+            store
+                .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+                .await
+                .expect("HEAD reflog untouched")
+                .len(),
+            1
+        );
+
+        // 3. Same-OID symbolic HEAD switch (`main` -> `other`, BOTH pointing to `c1`):
+        //    fenced publish expecting `Branch("main")` + `Commit(c1)` MUST return
+        //    `FenceChanged` and leave BOTH branches and ALL reflogs completely untouched.
+        store
+            .update_ref_cas(&other_key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+            .await
+            .expect("create other at c1");
+        store
+            .update_ref_cas(
+                &head_key,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                Some(&RefTarget::Symbolic("other".to_string())),
+                &[],
+            )
+            .await
+            .expect("switch HEAD to other at same OID");
+
+        let drifted_head_req = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+            expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+            commit_id: c2.clone(),
+            reflog_meta: log_meta("must-not-land"),
+        };
+        assert!(matches!(
+            store
+                .publish_commit_fenced_atomic(&drifted_head_req)
+                .await
+                .expect("same-OID HEAD drift check"),
+            FencedCommitOutcome::FenceChanged { .. }
+        ));
+        assert_eq!(
+            store.get_ref(&head_key).await.expect("HEAD stays other"),
+            Some(RefTarget::Symbolic("other".to_string()))
+        );
+        assert_eq!(
+            store.get_ref(&main_key).await.expect("main stays c1"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+        assert_eq!(
+            store.get_ref(&other_key).await.expect("other stays c1"),
+            Some(RefTarget::Direct(c1.clone()))
+        );
+        assert_eq!(
+            store
+                .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+                .await
+                .expect("HEAD reflog len")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_reflog("refs/heads/main", None, None)
+                .await
+                .expect("main reflog len")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_reflog("refs/heads/other", None, None)
+                .await
+                .expect("other reflog len")
+                .len(),
+            0
+        );
+
+        // 4. Detached HEAD fencing:
+        //    - Unborn parent must fail closed.
+        //    - Branch("other") head ref at same OID must fail closed.
+        //    - Matching Detached + Commit(c1) succeeds and updates HEAD + HEAD reflog.
+        store
+            .update_ref_cas(
+                &head_key,
+                Some(&RefTarget::Symbolic("other".to_string())),
+                Some(&RefTarget::Direct(c1.clone())),
+                &[],
+            )
+            .await
+            .expect("detach HEAD at c1");
+
+        let detached_unborn = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Detached),
+            expected_parent: Some(FencedExpectedParent::Unborn),
+            commit_id: c2.clone(),
+            reflog_meta: log_meta("detached unborn"),
+        };
+        assert!(matches!(
+            store
+                .publish_commit_fenced_atomic(&detached_unborn)
+                .await
+                .expect("detached unborn rejected"),
+            FencedCommitOutcome::FenceChanged { .. }
+        ));
+
+        let detached_wrong_ref = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("other".to_string())),
+            expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+            commit_id: c2.clone(),
+            reflog_meta: log_meta("detached vs branch"),
+        };
+        assert!(matches!(
+            store
+                .publish_commit_fenced_atomic(&detached_wrong_ref)
+                .await
+                .expect("detached vs branch rejected"),
+            FencedCommitOutcome::FenceChanged { .. }
+        ));
+
+        let detached_ok = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Detached),
+            expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+            commit_id: c2.clone(),
+            reflog_meta: log_meta("detached ok"),
+        };
+        assert_eq!(
+            store
+                .publish_commit_fenced_atomic(&detached_ok)
+                .await
+                .expect("detached publish"),
+            FencedCommitOutcome::Applied {
+                branch: None,
+                previous_oid: Some(c1.clone()),
+            }
+        );
+        assert_eq!(
+            store.get_ref(&head_key).await.expect("HEAD advanced to c2"),
+            Some(RefTarget::Direct(c2.clone()))
+        );
+        let head_logs_after = store
+            .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+            .await
+            .expect("HEAD reflog after detached");
+        assert_eq!(head_logs_after.len(), 2);
+        assert_eq!(head_logs_after[0].old_oid, c1);
+        assert_eq!(head_logs_after[0].new_oid, c2);
+        assert_eq!(head_logs_after[0].message, "detached ok");
+
+        // 5. Detached -> Branch mismatch at same OID (`expected_head_ref = Detached`, live = Branch).
+        store
+            .update_ref_cas(
+                &main_key,
+                Some(&RefTarget::Direct(c1.clone())),
+                Some(&RefTarget::Direct(c2.clone())),
+                &[],
+            )
+            .await
+            .expect("move main to c2");
+        store
+            .update_ref_cas(
+                &head_key,
+                Some(&RefTarget::Direct(c2.clone())),
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("reattach HEAD to main at c2");
+        let attached_vs_detached = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Detached),
+            expected_parent: Some(FencedExpectedParent::Commit(c2.clone())),
+            commit_id: c3.clone(),
+            reflog_meta: log_meta("attached vs detached"),
+        };
+        assert!(matches!(
+            store
+                .publish_commit_fenced_atomic(&attached_vs_detached)
+                .await
+                .expect("attached vs detached rejected"),
+            FencedCommitOutcome::FenceChanged { .. }
+        ));
+        assert_eq!(
+            store.get_ref(&main_key).await.expect("main stays c2"),
+            Some(RefTarget::Direct(c2.clone()))
+        );
+
+        // 6. Matching attached publish advances branch and writes both HEAD and branch reflogs.
+        let attached_ok = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+            expected_parent: Some(FencedExpectedParent::Commit(c2.clone())),
+            commit_id: c3.clone(),
+            reflog_meta: log_meta("attached ok"),
+        };
+        assert_eq!(
+            store
+                .publish_commit_fenced_atomic(&attached_ok)
+                .await
+                .expect("attached publish"),
+            FencedCommitOutcome::Applied {
+                branch: Some("main".to_string()),
+                previous_oid: Some(c2.clone()),
+            }
+        );
+        assert_eq!(
+            store.get_ref(&main_key).await.expect("main at c3"),
+            Some(RefTarget::Direct(c3.clone()))
+        );
+        let main_logs_after = store
+            .list_reflog("refs/heads/main", None, None)
+            .await
+            .expect("main reflog after attached");
+        assert_eq!(main_logs_after.len(), 2);
+        assert_eq!(main_logs_after[0].old_oid, c2);
+        assert_eq!(main_logs_after[0].new_oid, c3);
+
+        // 7. Linked-worktree HEAD isolation: publishing from a linked worktree updates
+        //    only its own branch and scoped HEAD reflog, without touching main's HEAD reflog.
+        let wt_head_key = RefKey::LocalHead {
+            worktree_id: Some("wt-2".to_string()),
+        };
+        store
+            .update_ref_cas(
+                &wt_head_key,
+                None,
+                Some(&RefTarget::Symbolic("other".to_string())),
+                &[],
+            )
+            .await
+            .expect("attach linked wt-2 to other");
+        let wt_commit = FencedCommitRequest {
+            worktree_id: Some("wt-2".to_string()),
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("other".to_string())),
+            expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+            commit_id: c4.clone(),
+            reflog_meta: log_meta("wt-2 commit"),
+        };
+        assert_eq!(
+            store
+                .publish_commit_fenced_atomic(&wt_commit)
+                .await
+                .expect("wt-2 commit"),
+            FencedCommitOutcome::Applied {
+                branch: Some("other".to_string()),
+                previous_oid: Some(c1),
+            }
+        );
+        assert_eq!(
+            store.get_ref(&other_key).await.expect("other at c4"),
+            Some(RefTarget::Direct(c4.clone()))
+        );
+        let wt_head_logs = store
+            .list_reflog(REFLOG_HEAD_REF_NAME, Some("wt-2"), None)
+            .await
+            .expect("wt-2 HEAD reflog");
+        assert_eq!(wt_head_logs.len(), 1);
+        assert_eq!(wt_head_logs[0].new_oid, c4);
+        assert_eq!(
+            store
+                .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+                .await
+                .expect("main HEAD reflog unchanged by wt-2")
+                .len(),
+            3
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_publish_commit_fenced_atomic_semantics_and_concurrent_head_switch() {
+        use std::sync::Arc;
+
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create redb fenced commit tempdir");
+        let store =
+            RedbGitStore::create(dir.path().join("git.redb")).expect("create redb git store");
+        verify_publish_commit_fenced_atomic_semantics(&store).await;
+
+        // Concurrent linearizability test: race `publish_commit_fenced_atomic`
+        // (expecting `Branch("main")` at `c1`) against `update_ref_cas` switching
+        // symbolic `HEAD` to `Branch("other")` pointing at the SAME OID `c1`.
+        for iter in 0..12u64 {
+            let iter_dir = tempdir().expect("create redb race iter tempdir");
+            let race_store = Arc::new(
+                RedbGitStore::create(iter_dir.path().join("git.redb"))
+                    .expect("create race redb store"),
+            );
+            let head_key = RefKey::LocalHead { worktree_id: None };
+            let main_key = RefKey::LocalBranch {
+                name: "main".to_string(),
+            };
+            let other_key = RefKey::LocalBranch {
+                name: "other".to_string(),
+            };
+            let c1 = oid(1000 + iter * 2);
+            let c2 = oid(1000 + iter * 2 + 1);
+
+            race_store
+                .update_ref_cas(&main_key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+                .await
+                .expect("seed main");
+            race_store
+                .update_ref_cas(&other_key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+                .await
+                .expect("seed other");
+            race_store
+                .update_ref_cas(
+                    &head_key,
+                    None,
+                    Some(&RefTarget::Symbolic("main".to_string())),
+                    &[],
+                )
+                .await
+                .expect("seed HEAD -> main");
+
+            let publish_store = Arc::clone(&race_store);
+            let switch_store = Arc::clone(&race_store);
+            let req = FencedCommitRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+                expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+                commit_id: c2.clone(),
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name: Some("Race".to_string()),
+                    committer_email: Some("race@example.com".to_string()),
+                    timestamp: 1_795_362_000,
+                    action: "commit".to_string(),
+                    message: format!("race-{iter}"),
+                },
+            };
+
+            let publish_task =
+                tokio::spawn(async move { publish_store.publish_commit_fenced_atomic(&req).await });
+            let switch_task = tokio::spawn(async move {
+                switch_store
+                    .update_ref_cas(
+                        &RefKey::LocalHead { worktree_id: None },
+                        Some(&RefTarget::Symbolic("main".to_string())),
+                        Some(&RefTarget::Symbolic("other".to_string())),
+                        &[],
+                    )
+                    .await
+            });
+
+            let publish_out = publish_task
+                .await
+                .expect("publish join")
+                .expect("publish result");
+            let switch_out = switch_task
+                .await
+                .expect("switch join")
+                .expect("switch result");
+            assert!(
+                matches!(switch_out, RefCasOutcome::Applied { .. }),
+                "switch CAS must succeed: {switch_out:?}"
+            );
+
+            let final_main = race_store.get_ref(&main_key).await.expect("final main");
+            let final_other = race_store.get_ref(&other_key).await.expect("final other");
+            let final_head = race_store.get_ref(&head_key).await.expect("final head");
+            let head_logs = race_store
+                .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+                .await
+                .expect("final HEAD logs");
+            let main_logs = race_store
+                .list_reflog("refs/heads/main", None, None)
+                .await
+                .expect("final main logs");
+
+            assert_eq!(final_head, Some(RefTarget::Symbolic("other".to_string())));
+            assert_eq!(final_other, Some(RefTarget::Direct(c1.clone())));
+            match publish_out {
+                FencedCommitOutcome::Applied {
+                    branch: Some(ref b),
+                    previous_oid: Some(ref prev),
+                } if b == "main" && prev == &c1 => {
+                    assert_eq!(final_main, Some(RefTarget::Direct(c2.clone())));
+                    assert_eq!(head_logs.len(), 1);
+                    assert_eq!(main_logs.len(), 1);
+                }
+                FencedCommitOutcome::FenceChanged { .. } => {
+                    assert_eq!(final_main, Some(RefTarget::Direct(c1.clone())));
+                    assert!(
+                        head_logs.is_empty(),
+                        "fenced commit must write zero HEAD logs"
+                    );
+                    assert!(
+                        main_logs.is_empty(),
+                        "fenced commit must write zero branch logs"
+                    );
+                }
+                other => panic!("unexpected publish outcome in race iter {iter}: {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn sqlite_publish_commit_fenced_atomic_semantics() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create sqlite fenced commit tempdir");
+        let store = SqliteGitStore::create(&dir.path().join("libra.db"))
+            .await
+            .expect("create sqlite git store");
+        verify_publish_commit_fenced_atomic_semantics(&store).await;
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn sqlite_publish_commit_fenced_atomic_propagates_config_kv_error_and_rolls_back() {
+        use sea_orm::{ConnectionTrait, Statement};
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create sqlite fenced config error tempdir");
+        let db_path = dir.path().join("libra.db");
+        let conn = crate::internal::db::schema::create_database_for_role(
+            db_path.to_str().expect("utf8 db path"),
+            crate::internal::db::schema::DatabaseRole::Repository,
+        )
+        .await
+        .expect("create repository sqlite database");
+        let store = SqliteGitStore::from_connection(conn.clone(), false);
+
+        let head_key = RefKey::LocalHead { worktree_id: None };
+        let main_key = RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let c1 = oid(201);
+        let c2 = oid(202);
+        let c3 = oid(203);
+
+        store
+            .update_ref_cas(
+                &head_key,
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed symbolic HEAD -> main");
+        store
+            .update_ref_cas(&main_key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+            .await
+            .expect("seed refs/heads/main -> c1");
+
+        // Intact DB with unset `user.name`/`user.email` falls back to default identity on `Ok(None)`.
+        let default_req = FencedCommitRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+            expected_parent: Some(FencedExpectedParent::Commit(c1.clone())),
+            commit_id: c2.clone(),
+            reflog_meta: UpdateRefLogMeta {
+                committer_name: None,
+                committer_email: None,
+                timestamp: 1_795_363_000,
+                action: "commit".to_string(),
+                message: "default identity commit".to_string(),
+            },
+        };
+        assert_eq!(
+            store
+                .publish_commit_fenced_atomic(&default_req)
+                .await
+                .expect("publish with Ok(None) config fallback"),
+            FencedCommitOutcome::Applied {
+                branch: Some("main".to_string()),
+                previous_oid: Some(c1),
+            }
+        );
+        let initial_head_logs = store
+            .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+            .await
+            .expect("list HEAD reflog after default commit");
+        assert_eq!(initial_head_logs.len(), 1);
+        assert_eq!(initial_head_logs[0].committer_name, "mega");
+        assert_eq!(initial_head_logs[0].committer_email, "admin@mega.org");
+
+        // Simulate a corrupt `config_kv` table whose `id` column still lets
+        // `begin_write_transaction` acquire the write lock and mutate `reference`,
+        // then fails inside `ConfigKv::get_with_conn`: both `user.name` and
+        // `user.email` lookup errors MUST fail closed and roll back the
+        // reference update and reflog.
+        conn.execute_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "DROP TABLE config_kv".to_string(),
+        ))
+        .await
+        .expect("drop config_kv table");
+        conn.execute_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "CREATE TABLE config_kv (id INTEGER PRIMARY KEY)".to_string(),
+        ))
+        .await
+        .expect("create corrupt config_kv table");
+
+        for (label, committer_name, committer_email, expected_key) in [
+            ("missing user.name lookup", None, None, "user.name"),
+            (
+                "missing user.email lookup",
+                Some("Explicit".to_string()),
+                None,
+                "user.email",
+            ),
+        ] {
+            let failing_req = FencedCommitRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                expected_head_ref: Some(FencedExpectedHeadRef::Branch("main".to_string())),
+                expected_parent: Some(FencedExpectedParent::Commit(c2.clone())),
+                commit_id: c3.clone(),
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name,
+                    committer_email,
+                    timestamp: 1_795_363_001,
+                    action: "commit".to_string(),
+                    message: format!("must rollback: {label}"),
+                },
+            };
+            let err = store
+                .publish_commit_fenced_atomic(&failing_req)
+                .await
+                .expect_err("missing config_kv table must propagate error");
+            assert!(
+                err.to_string().contains(expected_key),
+                "{label}: expected error mentioning {expected_key}, got: {err}"
+            );
+            assert_eq!(
+                store
+                    .get_ref(&main_key)
+                    .await
+                    .expect("get main after rollback"),
+                Some(RefTarget::Direct(c2.clone())),
+                "{label}: refs/heads/main must roll back to c2"
+            );
+            assert_eq!(
+                store
+                    .list_reflog(REFLOG_HEAD_REF_NAME, None, None)
+                    .await
+                    .expect("list HEAD reflog after rollback")
+                    .len(),
+                1,
+                "{label}: HEAD reflog must have zero new entries"
+            );
+            assert_eq!(
+                store
+                    .list_reflog("refs/heads/main", None, None)
+                    .await
+                    .expect("list main reflog after rollback")
+                    .len(),
+                1,
+                "{label}: refs/heads/main reflog must have zero new entries"
+            );
+        }
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_sy14_custom_ref_conflicts_with_symbolic_reference() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create redb sy14 custom ref tempdir");
+        let store =
+            RedbGitStore::create(dir.path().join("git.redb")).expect("create redb git store");
+
+        let custom_direct = RefKey::LocalBranch {
+            name: "refs/custom/foo".to_string(),
+        };
+        store
+            .update_ref_cas(
+                &custom_direct,
+                None,
+                Some(&RefTarget::Direct(oid(301))),
+                &[],
+            )
+            .await
+            .expect("seed direct custom ref refs/custom/foo");
+
+        // Writing a symbolic_reference that collides (exact, child, or parent)
+        // with an existing direct custom ref in `REF_TAG_LOCAL_BRANCH` MUST fail.
+        for conflicting_sym in ["refs/custom/foo", "refs/custom/foo/bar", "refs/custom"] {
+            let err = store
+                .upsert_symbolic_ref(conflicting_sym, "refs/heads/main", None)
+                .await
+                .expect_err("custom direct ref must block colliding symbolic_reference");
+            assert!(
+                err.to_string().contains("SY-14 guard"),
+                "expected SY-14 guard error for {conflicting_sym}, got: {err}"
+            );
+        }
+
+        // Unrelated custom symbolic_reference succeeds cleanly.
+        store
+            .upsert_symbolic_ref("refs/symonly/sym", "refs/heads/main", None)
+            .await
+            .expect("insert non-colliding custom symbolic_reference");
+
+        // Reverse direction: writing a direct custom ref that collides (exact,
+        // child, or parent) with `refs/symonly/sym` MUST also fail with SY-14.
+        for conflicting_direct in ["refs/symonly/sym", "refs/symonly/sym/bar", "refs/symonly"] {
+            let key = RefKey::LocalBranch {
+                name: conflicting_direct.to_string(),
+            };
+            let err = store
+                .update_ref_cas(&key, None, Some(&RefTarget::Direct(oid(302))), &[])
+                .await
+                .expect_err("custom symbolic_reference must block colliding direct custom ref");
+            assert!(
+                err.to_string().contains("SY-14 guard"),
+                "expected SY-14 guard error for direct {conflicting_direct}, got: {err}"
+            );
+        }
     }
 }

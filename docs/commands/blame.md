@@ -5,7 +5,7 @@ Trace each line of a file to the commit that last introduced it.
 ## Synopsis
 
 ```
-libra blame [<rev>] [--] <file> [-L <range>]...
+libra blame [<rev>] [^<rev>] [--] <file> [-L <range>]...
 libra blame <file> <commit> [-L <range>]...
 ```
 
@@ -25,24 +25,24 @@ For large files, the `-L` option restricts output to a specific line range, redu
 
 | Option | Short | Long | Description |
 |--------|-------|------|-------------|
-| Revision | | positional (optional) | The revision to start blame from. Defaults to `HEAD`. Accepted in Git order (`<rev> [--] <file>`) or legacy order (`<file> <commit>`). When two bare arguments are given and the first resolves as a valid revision (even if it is also a file path), Git `<rev> <file>` order wins; pass `-- <file>` to force path interpretation. Excluded revisions (`^rev`) are not yet supported and fail closed (`LBR-CLI-002`). |
+| Revision | | positional (optional) | Optional positive starting revision (defaults to `HEAD`) and/or at most one excluded boundary revision (`^<rev>`). Accepted in Git order (`[<rev>] [^<rev>] [--] <file>`) or legacy order (`<file> <commit>` when no `^<rev>` is present). An excluded `^<rev>` stops history traversal at that commit and its ancestors and marks them as boundaries (even under `--root` / `blame.showRoot`). When two bare arguments are given without `^<rev>` and the first resolves as a valid revision (even if it is also a file path), Git `<rev> <file>` order wins; pass `-- <file>` to force path interpretation. Unsupported revision forms (multiple `^<rev>`, empty `^`, `file ^<rev>`, or `A..B` ranges) fail closed (`LBR-CLI-002`). |
 | File | | positional (required) | The file to blame. Must exist in the specified revision. May follow `--` to disambiguate paths that also match a revision name or start with `-`. |
 | Line range | `-L` | `-L <RANGE>` | Restrict blame to a line range. Repeatable; ranges are merged. See formats below. |
 | Show email | `-e` | `--show-email` | Show the author email (as `<email>`) instead of the author name in the default output. |
 | Long hash | `-l` | | Show the full commit hash instead of the abbreviated one. |
 | No abbrev | | `--no-abbrev` | Show the full commit hash (countermands `--abbrev`; equivalent to `-l`). |
 | Suppress | `-s` | | Suppress the author name and timestamp columns (show only hash + line). |
-| Show name | `-f` | `--show-name` | Show the filename after the hash column on each line. Libra does not follow renames/copies, so it is the blamed file on every line. Human output only (porcelain already prints `filename`). |
+| Show name | `-f` | `--show-name` | Show the source filename in the attributing commit after the hash column, padded to the widest displayed filename. Also enabled automatically when `-C` attributes any line from another file. Human output only (porcelain already prints `filename`). |
 | Raw time | `-t` | | Show the raw author timestamp (epoch seconds) instead of a formatted date. |
 | Abbrev | | `--abbrev <N>` | Use N hex digits for the abbreviated commit hash (minimum 4; `0` shows full hash; adds 1 column for `^` boundary when `N < full_len` and clamps to full hash width, matching Git; ignored with `-l` / `--no-abbrev`). |
-| Root | | `--root` | Do not treat root commits as boundaries (suppresses the `^` prefix; mirrors `blame.showRoot`). |
-| Blank boundary | `-b` | `--blank-boundary` | Show blank hash columns for boundary commits (mirrors `blame.blankBoundary`). |
+| Root | | `--root` | Do not treat root commits as boundaries (suppresses the `^` prefix on root commits; mirrors `blame.showRoot`). Excluded `^<rev>` commits still render as boundaries. |
+| Blank boundary | `-b` | `--blank-boundary` | Show blank hash columns for boundary commits including excluded `^<rev>` boundaries (mirrors `blame.blankBoundary`). Blank width clamps to the repository OID length (40 for SHA-1, 64 for SHA-256) even with oversized `--abbrev` (e.g. `--abbrev=9000`). |
 | Ignore whitespace | `-w` | `--ignore-whitespace` | Ignore whitespace when comparing the parent's and child's versions of a line, so a whitespace-only change is attributed to the older commit. Matches Git's `-w` (ignore-all-whitespace) semantics. |
-| Detect moves | `-M[<score>]` | | Re-attribute lines moved within the file from a parent revision (default score 20 alphanumeric characters). |
-| Detect copies | `-C[<score>]` | | Detect lines copied from other files (repeatable; extra levels currently share the same parent-tree scan). Porcelain `filename` points at the source file. |
+| Detect moves | `-M[<score>]` | | Re-attribute contiguous line blocks moved within the file across parent revisions (default score 20 alphanumeric characters; `0` uses default). |
+| Detect copies | `-C[<score>]` | | Detect contiguous line blocks copied from other files and continue tracing through the source file's history. Repeatable: `-C` searches files modified/deleted in the same commit; `-C -C` also searches all parent files when the blamed file is created; `-C -C -C` searches all parent files in every commit. The last explicit numeric score wins (bare `-C` preserves an earlier explicit score; default 20). |
 | Date mode | | `--date=<MODE>` | Date rendering mode for the author column (`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`). |
-| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers, commit metadata, `boundary`, and a trailing `filename`; no content lines. |
-| Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output (commit metadata once per commit). |
+| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. |
+| Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output with true `<orig-line> <final-line> [<group-size>]` headers; groups split whenever OID, source file, original line number, or final line number is non-contiguous (commit metadata once per commit, re-emitting `filename` when a commit's source file changes). |
 | JSON | | `--json` | Emit structured JSON output. |
 | Quiet | | `--quiet` | Validate inputs but suppress all blame output. |
 
@@ -86,13 +86,18 @@ libra blame -L 100,+5 src/main.rs
 # Blame a file at HEAD
 libra blame src/main.rs
 
-# Blame with explicit `--` separator
+# Blame with explicit `--` separator or excluded boundary revision
 libra blame -- src/main.rs
 libra blame HEAD -- src/main.rs
+libra blame ^HEAD~3 -- src/main.rs
+libra blame -b --abbrev=10 ^HEAD -- src/main.rs
 
 # Blame at a specific commit (Git order or legacy order)
 libra blame abc1234 src/main.rs
 libra blame src/main.rs abc1234
+
+# Blame non-contiguous line ranges in porcelain format
+libra blame --porcelain -L1,1 -L3,3 src/main.rs
 
 # Blame lines 10-20
 libra blame -L 10,20 src/main.rs
@@ -100,6 +105,10 @@ libra blame -L 10,20 src/main.rs
 # Blame 5 lines from line 10, or 5 lines ending at line 10
 libra blame -L 10,+5 src/main.rs
 libra blame -L 10,-5 src/main.rs
+
+# Detect lines copied from other files across commits (`-C`, `-C -C`, `-C -C -C`)
+libra blame -f -C -C1 HEAD -- cow
+libra blame -L2 -C -C -C1 tres
 
 # Ignore whitespace-only changes when attributing lines
 libra blame -w src/main.rs
@@ -150,7 +159,7 @@ Output is automatically paged when connected to a terminal.
 }
 ```
 
-The `revision` field contains the full commit hash that was used as the blame starting point. Each line entry includes both the `short_hash` (8 characters) and full `hash` for programmatic use.
+The `revision` field contains the full commit hash that was used as the blame starting point. Each line entry keeps the stable 8-field `BlameLine` schema (`line_number`, `short_hash`, `hash`, `author`, `author_email`, `date`, `timestamp`, `content`) for programmatic use (internal tracking fields such as original line number and boundary flags are omitted from JSON).
 
 When the file is empty, the `lines` array is empty and human output shows "File is empty".
 
@@ -170,18 +179,19 @@ Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame
 
 ### Positional revision and file arguments
 
-`libra blame` accepts Git's `[<rev>] [--] <file>` syntax — including `-- <file>`, `<rev> -- <file>`, and bare `<rev> <file>` — while preserving compatibility with Libra's legacy `<file> <commit>` order:
+`libra blame` accepts Git's `[<rev>] [^<rev>] [--] <file>` syntax — including `-- <file>`, `<rev> -- <file>`, `^<rev> <file>`, `^<rev> -- <file>`, `<rev> ^<rev> -- <file>`, and bare `<rev> <file>` — while preserving compatibility with Libra's legacy `<file> <commit>` order:
 
-- After `--`, there must be exactly one `<file>` path, with at most one `<rev>` before `--`.
-- With two bare arguments (`<arg1> <arg2>`), if `<arg1>` resolves as a valid revision (even if it is also a file path), Git's `<rev> <file>` order is chosen. If `<arg1>` is not a revision and `<arg2>` is a revision, legacy `<file> <commit>` order is used. Use `-- <file>` whenever a file name collides with a revision.
-- Missing paths (0 arguments), multiple paths after `--` (`-- a b`), extra bare arguments (`a b c`), or unsupported excluded revisions (`^rev`) fail closed with `LBR-CLI-002` (exit 129, zero stdout, and a structured JSON error under `--json`).
+- After `--`, there must be exactly one `<file>` path, with at most one positive `<rev>` and at most one excluded `^<rev>` before `--`.
+- When `^<rev>` is present without `--`, the `<file>` path must appear last (`^<rev> <file>`, `<rev> ^<rev> <file>`, or `^<rev> <rev> <file>`); if no positive `<rev>` is given, blame starts from `HEAD` and stops at the excluded commit and its ancestors.
+- With two bare arguments (`<arg1> <arg2>`) and no `^<rev>`, if `<arg1>` resolves as a valid revision (even if it is also a file path), Git's `<rev> <file>` order is chosen. If `<arg1>` is not a revision and `<arg2>` is a revision, legacy `<file> <commit>` order is used. Use `-- <file>` whenever a file name collides with a revision.
+- Missing paths (0 arguments), multiple paths after `--` (`-- a b`), extra bare arguments (`a b c`), multiple excluded revisions (`^A ^B`), empty `^`, `<file> ^<rev>`, or unsupported range syntax (`A..B`) fail closed with `LBR-CLI-002` (exit 129, zero stdout, and a structured JSON error under `--json`).
 
 ## Parameter Comparison: Libra vs Git vs jj
 
 | Parameter | Libra | Git | jj |
 |-----------|-------|-----|----|
-| File | `[<rev>] [--] <file>` or legacy `<file> <commit>` | `[<rev>] [--] <file>` | N/A (jj has no blame; use `jj annotate`) |
-| Revision | `[<rev>]` (positional, default HEAD; `^rev` not yet supported) | `<rev>` (positional, default HEAD) | `-r <revision>` (in `jj annotate`) |
+| File | `[<rev>] [^<rev>] [--] <file>` or legacy `<file> <commit>` | `[<rev>] [--] <file>` | N/A (jj has no blame; use `jj annotate`) |
+| Revision | `[<rev>]` (default HEAD) + single excluded boundary `^<rev>` | `<rev>` / `^<rev>` / revision ranges | `-r <revision>` (in `jj annotate`) |
 | Line range (numeric) | `-L N,M` / `-L N,+C` / `-L N,-M` / `-L N` (repeatable) | `-L <start>,<end>` | N/A |
 | Line range (regex) | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | Line range (funcname) | Not supported | `-L :<funcname>` | N/A |
@@ -190,16 +200,16 @@ Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame
 | Long hash | `-l` | `-l` | N/A |
 | No abbrev | `--no-abbrev` | `--no-abbrev` | N/A |
 | Suppress author/date | `-s` | `-s` | N/A |
-| Show filename | `-f` / `--show-name` | `-f` / `--show-name` | N/A |
+| Show filename | `-f` / `--show-name` (padded source filename; auto-shown on cross-file `-C`) | `-f` / `--show-name` | N/A |
 | Show timestamp | `-t` (raw epoch; formatted by default) | `-t` (raw timestamp) | N/A |
-| Abbrev length | `--abbrev <N>` (Git width & boundary alignment) | `--abbrev=<N>` | N/A |
-| Don't treat root as boundary | `--root` / `blame.showRoot` | `--root` | N/A |
+| Abbrev length | `--abbrev <N>` (Git width & boundary alignment; `-b` clamps to OID width) | `--abbrev=<N>` | N/A |
+| Don't treat root as boundary | `--root` / `blame.showRoot` (excluded `^<rev>` remains boundary) | `--root` | N/A |
 | Blank boundary | `-b` / `--blank-boundary` / `blame.blankBoundary` | `-b` | N/A |
 | Ignore whitespace | `-w` / `--ignore-whitespace` (ignore-all-whitespace) | `-w` | N/A |
 | Minimal line mapping | `--minimal` / `--no-minimal` (last flag wins; minimum-edit-script mapping via `similar`'s RawMyers) | `--minimal` / `--no-minimal` | N/A |
-| Porcelain format | `-p` / `--porcelain` / `--line-porcelain` (`boundary` and first-parent same-path `previous`; original line numbers approximated as final line numbers) | `-p` / `--porcelain` / `--line-porcelain` | N/A |
-| Incremental output | `--incremental` (header/metadata/boundary/filename, no content lines) | `--incremental` | N/A |
-| Move/copy detection | `-M[<score>]` / `-C[<score>]` (single-parent tree scan) | `-M` / `-C` (move/copy detection) | N/A |
+| Porcelain format | `-p` / `--porcelain` / `--line-porcelain` (true `<orig-line> <final-line>` headers, non-contiguous group splitting, `boundary`, and first-parent same-path `previous`) | `-p` / `--porcelain` / `--line-porcelain` | N/A |
+| Incremental output | `--incremental` (true `<orig-line> <final-line> <count>` groups, metadata/`boundary`/`previous`/`filename`, no content lines) | `--incremental` | N/A |
+| Move/copy detection | `-M[<score>]` / `-C[<score>]` (3-level `-C`/`-C -C`/`-C -C -C` with multi-commit source history tracing; staged-only new files not yet supported) | `-M` / `-C` (move/copy detection) | N/A |
 | Ignore revisions | Not supported | `--ignore-rev` / `--ignore-revs-file` | N/A |
 | Working tree contents | Not supported | `--contents <file>` | N/A |
 | Date format | `--date=<mode>` | `--date <format>` | N/A |
@@ -213,7 +223,7 @@ Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame
 | Scenario | StableErrorCode | Exit |
 |----------|-----------------|------|
 | Outside a repository | `LBR-REPO-001` | 128 |
-| Missing path, extra positionals (`-- a b`, `a b c`), or unsupported `^rev` | `LBR-CLI-002` | 129 |
+| Missing path, extra positionals (`-- a b`, `a b c`), or unsupported revision syntax (`^A ^B`, `^`, `<file> ^<rev>`, `A..B`) | `LBR-CLI-002` | 129 |
 | Invalid revision or missing file | `LBR-CLI-003` | 129 |
 | Invalid `-L` syntax or non-numeric count | `LBR-CLI-002` | 129 |
 | Empty `-L` range (`+0`/`-0`) or invalid line number (`0` / negative start) | `LBR-CLI-002` | 128 |

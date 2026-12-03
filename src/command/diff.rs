@@ -293,6 +293,11 @@ pub struct DiffArgs {
     #[clap(short = 'S', value_name = "STRING", conflicts_with = "pickaxe_regex")]
     pub pickaxe_string: Option<String>,
 
+    /// Treat the `-S` search string as an extended regular expression rather
+    /// than a literal byte string (Git `--pickaxe-regex`).
+    #[clap(long = "pickaxe-regex")]
+    pub pickaxe_regex_mode: bool,
+
     /// Show only file pairs whose added or removed patch lines match REGEX (Git
     /// pickaxe `-G`). The regex is validated before scanning the working tree.
     #[clap(short = 'G', value_name = "REGEX")]
@@ -321,13 +326,16 @@ pub struct DiffArgs {
     #[clap(long = "inter-hunk-context", value_name = "N")]
     pub inter_hunk_context: Option<usize>,
 
+    /// Ignore changes whose all lines match REGEX (`-I <regex>`,
+    /// `--ignore-matching-lines=<regex>`). Repeatable; a change group is
+    /// suppressed when every changed line matches at least one supplied pattern.
     #[clap(
         short = 'I',
         long = "ignore-matching-lines",
         value_name = "REGEX",
-        hide = true
+        action = clap::ArgAction::Append
     )]
-    pub ignore_matching_lines: Option<String>,
+    pub ignore_matching_lines: Vec<String>,
 
     /// Break complete rewrite changes into pairs of delete and create (`-B`,
     /// `--break-rewrites`), using Git's default thresholds (50% break, 60% merge,
@@ -813,8 +821,11 @@ pub enum DiffError {
     #[error("invalid argument to diff-filter: '{0}'")]
     InvalidDiffFilter(String),
 
-    #[error("invalid -G regex '{pattern}': {detail}")]
+    #[error("invalid pickaxe regex '{pattern}': {detail}")]
     InvalidPickaxeRegex { pattern: String, detail: String },
+
+    #[error("invalid -I/--ignore-matching-lines regex '{pattern}': {detail}")]
+    InvalidIgnoreMatchingLinesRegex { pattern: String, detail: String },
 
     #[error("textconv filter '{command}' failed: {detail}")]
     TextconvFailed { command: String, detail: String },
@@ -915,7 +926,10 @@ impl From<DiffError> for CliError {
                 .with_hint("use status letters A,C,D,M,R,T,U,X,B; lowercase excludes, and '*' selects all when any requested kind matches"),
             DiffError::InvalidPickaxeRegex { .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("use a valid regular expression after -G, for example: libra diff -G'handler_[0-9]+'"),
+                .with_hint("use a valid regular expression with -G or -S --pickaxe-regex, for example: libra diff -G'handler_[0-9]+'"),
+            DiffError::InvalidIgnoreMatchingLinesRegex { .. } => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("use a valid regular expression with -I / --ignore-matching-lines"),
             DiffError::TextconvFailed { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint(
@@ -963,17 +977,12 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
             "the diffstat name column has a fixed-width layout; per-file name widths are not implemented",
         ),
         (
-            "--ignore-matching-lines/-I",
-            "hunk suppression by changed-line pattern is not implemented",
-        ),
-        (
             "--break-rewrites/-B",
             "explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
         ),
     ] {
         let requested = match flag {
             "--stat-name-width" => args.stat_name_width.is_some(),
-            "--ignore-matching-lines/-I" => args.ignore_matching_lines.is_some(),
             _ => args
                 .break_rewrites
                 .as_deref()
@@ -1027,6 +1036,8 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     let diff_algorithm = resolve_diff_algorithm(&args).map_err(CliError::from)?;
     parse_diff_filter(args.diff_filter.as_deref()).map_err(CliError::from)?;
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
+    let ignore_regexes =
+        parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
     let orderfile_patterns = args
@@ -1035,9 +1046,16 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         .map(read_orderfile)
         .transpose()
         .map_err(CliError::from)?;
-    let mut result = run_diff(&args, output, &config, pickaxe.as_ref(), &diff_algorithm)
-        .await
-        .map_err(CliError::from)?;
+    let mut result = run_diff(
+        &args,
+        output,
+        &config,
+        pickaxe.as_ref(),
+        &ignore_regexes,
+        &diff_algorithm,
+    )
+    .await
+    .map_err(CliError::from)?;
     // lore.md 2.2: read-only sparse view — scope ONLY the working-tree diff
     // (unstaged: new side is the worktree, not `--staged`, not rev-vs-rev), the
     // one that is pure browsing. `--staged` (index-vs-HEAD, commit-authoritative)
@@ -1095,6 +1113,8 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
+    let ignore_regexes =
+        parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
     options::resolve_cli_rename_limit(args).map_err(CliError::from)?;
     let orderfile_patterns = args
         .orderfile
@@ -1187,6 +1207,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
                 &diff_algorithm,
                 ws_normalize,
                 ignore_blank,
+                if args.check { &[] } else { &ignore_regexes },
                 function_context,
                 inter_hunk_context,
             );
@@ -1361,6 +1382,7 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
     resolve_positional_revisions(&mut args).await?;
     let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
+    let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let config = resolve_diff_config(&args).await?;
     // A quiet, non-paged, machine-mode config: `run_diff` uses it only for
     // progress/hook I/O decisions, and every one of those must stay silent for
@@ -1374,7 +1396,15 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
         progress: ProgressMode::None,
         progress_preference: crate::utils::output::ProgressPreference::None,
     };
-    let mut result = run_diff(&args, &output, &config, pickaxe.as_ref(), &diff_algorithm).await?;
+    let mut result = run_diff(
+        &args,
+        &output,
+        &config,
+        pickaxe.as_ref(),
+        &ignore_regexes,
+        &diff_algorithm,
+    )
+    .await?;
     // The CLI applies these after `run_diff`; service callers need the same
     // rewriting so `--src-prefix`/`--dst-prefix` reach the rendered patch.
     if !result.external_diff_applied {
@@ -1454,6 +1484,7 @@ pub(crate) async fn run_diff_for_service_word_diff(
         .map_err(CliError::from)?;
     let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
+    let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
     // `quiet` stays false: `apply_word_diff` skips the rewrite for a quiet
@@ -1473,9 +1504,16 @@ pub(crate) async fn run_diff_for_service_word_diff(
         progress: ProgressMode::None,
         progress_preference: crate::utils::output::ProgressPreference::None,
     };
-    let mut result = run_diff(&args, &output, &config, pickaxe.as_ref(), &diff_algorithm)
-        .await
-        .map_err(CliError::from)?;
+    let mut result = run_diff(
+        &args,
+        &output,
+        &config,
+        pickaxe.as_ref(),
+        &ignore_regexes,
+        &diff_algorithm,
+    )
+    .await
+    .map_err(CliError::from)?;
     if !result.external_diff_applied {
         if word_diff.mode.is_some() {
             apply_word_diff(&args, &word_diff, &mut result, &output, false)?;
@@ -2840,26 +2878,81 @@ pub(crate) fn apply_diff_filter(files: &mut Vec<DiffFileStat>, filter: &DiffFilt
     }
 }
 
+const DIFF_REGEX_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+const DIFF_REGEX_DFA_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+
+fn compile_diff_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(DIFF_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(DIFF_REGEX_DFA_SIZE_LIMIT)
+        .build()
+}
+
+fn compile_diff_bytes_regex(pattern: &str) -> Result<regex::bytes::Regex, regex::Error> {
+    regex::bytes::RegexBuilder::new(pattern)
+        .multi_line(true)
+        .size_limit(DIFF_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(DIFF_REGEX_DFA_SIZE_LIMIT)
+        .build()
+}
+
+pub(crate) fn parse_ignore_matching_lines(
+    patterns: &[String],
+) -> Result<Vec<regex::Regex>, DiffError> {
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let regex = compile_diff_regex(pattern).map_err(|error| {
+            DiffError::InvalidIgnoreMatchingLinesRegex {
+                pattern: pattern.clone(),
+                detail: error.to_string(),
+            }
+        })?;
+        compiled.push(regex);
+    }
+    Ok(compiled)
+}
+
 #[derive(Debug)]
 pub(crate) enum DiffPickaxe {
     StringCount(Vec<u8>),
+    RegexCount(regex::bytes::Regex),
     DiffRegex(regex::Regex),
 }
 
 fn parse_diff_pickaxe(args: &DiffArgs) -> Result<Option<DiffPickaxe>, DiffError> {
     if let Some(string) = &args.pickaxe_string {
+        if args.pickaxe_regex_mode {
+            if string.is_empty() {
+                return Ok(Some(DiffPickaxe::StringCount(Vec::new())));
+            }
+            return compile_diff_bytes_regex(string)
+                .map(DiffPickaxe::RegexCount)
+                .map(Some)
+                .map_err(|error| DiffError::InvalidPickaxeRegex {
+                    pattern: string.clone(),
+                    detail: error.to_string(),
+                });
+        }
         return Ok(Some(DiffPickaxe::StringCount(string.as_bytes().to_vec())));
     }
     let Some(pattern) = &args.pickaxe_regex else {
         return Ok(None);
     };
-    regex::Regex::new(pattern)
+    compile_diff_regex(pattern)
         .map(DiffPickaxe::DiffRegex)
         .map(Some)
         .map_err(|error| DiffError::InvalidPickaxeRegex {
             pattern: pattern.clone(),
             detail: error.to_string(),
         })
+}
+
+fn count_pickaxe_occurrences(haystack: &[u8], pickaxe: &DiffPickaxe) -> Option<usize> {
+    match pickaxe {
+        DiffPickaxe::StringCount(needle) => Some(count_literal_occurrences(haystack, needle)),
+        DiffPickaxe::RegexCount(regex) => Some(regex.find_iter(haystack).count()),
+        DiffPickaxe::DiffRegex(_) => None,
+    }
 }
 
 /// Count non-overlapping byte-string occurrences in linear time. Git's `-S`
@@ -2943,10 +3036,7 @@ fn apply_pickaxe(
         files.retain(|file| changed_diff_line_matches(&file.raw_diff, regex));
         return Ok(());
     }
-    let DiffPickaxe::StringCount(needle) = pickaxe else {
-        return Ok(());
-    };
-    if needle.is_empty() {
+    if matches!(pickaxe, DiffPickaxe::StringCount(needle) if needle.is_empty()) {
         files.clear();
         return Ok(());
     }
@@ -2978,9 +3068,14 @@ fn apply_pickaxe(
         }
         let old = load(old_path, first_map)?;
         let new = load(&file.path, second_map)?;
-        keep.push(
-            count_literal_occurrences(&old, needle) != count_literal_occurrences(&new, needle),
-        );
+        let changed = match (
+            count_pickaxe_occurrences(&old, pickaxe),
+            count_pickaxe_occurrences(&new, pickaxe),
+        ) {
+            (Some(old_count), Some(new_count)) => old_count != new_count,
+            _ => true,
+        };
+        keep.push(changed);
     }
     let mut index = 0usize;
     files.retain(|_| {
@@ -3642,6 +3737,10 @@ fn apply_unmerged_worktree_diff(
 fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffError> {
     let path = entry.path.to_string_lossy().into_owned();
     let raw_diff = render_unmerged_combined_diff(entry)?;
+    let worktree_mode = std::fs::symlink_metadata(util::workdir_to_absolute(&entry.path))
+        .ok()
+        .filter(|meta| !meta.is_dir())
+        .map(|meta| index_mode_from_metadata(&meta));
     Ok(DiffFileStat {
         path,
         status: "modified".to_string(),
@@ -3656,10 +3755,14 @@ fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffE
         old_id: None,
         new_id: None,
         old_mode: None,
-        new_mode: None,
+        new_mode: worktree_mode,
         patch_omitted: false,
         omitted_reason: None,
-        combined_parents: None,
+        combined_parents: Some(vec![CombinedParentMeta {
+            mode: None,
+            id: None,
+            status: 'U',
+        }]),
     })
 }
 
@@ -3897,6 +4000,7 @@ fn build_rename_or_copy_entry(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
     function_context: bool,
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
@@ -3925,6 +4029,7 @@ fn build_rename_or_copy_entry(
             diff_algorithm,
             ws_normalize,
             ignore_blank,
+            ignore_regexes,
             function_context,
             inter_hunk_context,
         );
@@ -4147,10 +4252,11 @@ fn apply_textconv(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
     function_context: bool,
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
-    pickaxe_needle: Option<&[u8]>,
+    pickaxe: Option<&DiffPickaxe>,
 ) -> Result<TextconvOutcome, DiffError> {
     // `None` = the side is absent from its map (a created/deleted side) and must
     // stay raw-empty — NOT fed through textconv (a converter that emits text for
@@ -4185,6 +4291,7 @@ fn apply_textconv(
             diff_algorithm,
             ws_normalize,
             ignore_blank,
+            ignore_regexes,
             function_context,
             inter_hunk_context,
         )
@@ -4224,18 +4331,15 @@ fn apply_textconv(
         converted.insert(file.path.clone(), (old_text, new_text));
     }
 
-    let pickaxe_counts = pickaxe_needle
-        .map(|needle| {
+    let pickaxe_counts = pickaxe
+        .filter(|p| matches!(p, DiffPickaxe::StringCount(_) | DiffPickaxe::RegexCount(_)))
+        .map(|pickaxe| {
             converted
                 .iter()
-                .map(|(path, (old, new))| {
-                    (
-                        path.clone(),
-                        (
-                            count_literal_occurrences(old.as_bytes(), needle),
-                            count_literal_occurrences(new.as_bytes(), needle),
-                        ),
-                    )
+                .filter_map(|(path, (old, new))| {
+                    let old_count = count_pickaxe_occurrences(old.as_bytes(), pickaxe)?;
+                    let new_count = count_pickaxe_occurrences(new.as_bytes(), pickaxe)?;
+                    Some((path.clone(), (old_count, new_count)))
                 })
                 .collect()
         })
@@ -5961,6 +6065,50 @@ struct DiffChangeGroup {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn mark_ignored_change_groups(
+    groups: &mut [DiffChangeGroup],
+    old_recs: &[&str],
+    new_recs: &[&str],
+    cmp_old: &[String],
+    cmp_new: &[String],
+    has_normalize: bool,
+    ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
+) {
+    let raw_blank = |recs: &[&str]| recs.iter().all(|l| l.trim().is_empty());
+    let line_matches_regex = |line: &str| ignore_regexes.iter().any(|re| re.is_match(line));
+    for g in groups.iter_mut() {
+        let blank_ignored = if ignore_blank {
+            let (old_blank, new_blank) = if has_normalize {
+                (
+                    raw_blank(&old_recs[g.i1..g.i1 + g.chg1]),
+                    raw_blank(&new_recs[g.i2..g.i2 + g.chg2]),
+                )
+            } else {
+                (
+                    cmp_old[g.i1..g.i1 + g.chg1].iter().all(|l| l.is_empty()),
+                    cmp_new[g.i2..g.i2 + g.chg2].iter().all(|l| l.is_empty()),
+                )
+            };
+            old_blank && new_blank
+        } else {
+            false
+        };
+        let regex_ignored = if !blank_ignored && !ignore_regexes.is_empty() {
+            old_recs[g.i1..g.i1 + g.chg1]
+                .iter()
+                .all(|l| line_matches_regex(l))
+                && new_recs[g.i2..g.i2 + g.chg2]
+                    .iter()
+                    .all(|l| line_matches_regex(l))
+        } else {
+            false
+        };
+        g.ignore = blank_ignored || regex_ignored;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_unified_hunks_with_options(
     old_text: &str,
     new_text: &str,
@@ -5968,6 +6116,7 @@ pub(crate) fn compute_unified_hunks_with_options(
     diff_algorithm: &DiffAlgorithm,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
     function_context: bool,
     inter_hunk_context: usize,
 ) -> String {
@@ -5980,8 +6129,9 @@ pub(crate) fn compute_unified_hunks_with_options(
             diff_algorithm,
             ws_normalize,
             ignore_blank,
+            ignore_regexes,
         )
-    } else if ignore_blank {
+    } else if ignore_blank || !ignore_regexes.is_empty() {
         compute_unified_hunks_ignore_blank_inner(
             old_text,
             new_text,
@@ -5989,6 +6139,8 @@ pub(crate) fn compute_unified_hunks_with_options(
             inter_hunk_context,
             diff_algorithm,
             ws_normalize,
+            ignore_blank,
+            ignore_regexes,
         )
     } else if let Some(normalize) = ws_normalize {
         compute_unified_hunks_normalized(
@@ -6054,6 +6206,7 @@ fn extend_hunk_group(
 /// (`-W` / `--function-context`), porting Git's `xdl_emit_diff`
 /// `XDL_EMIT_FUNCCONTEXT` expansion using `utils::funcname`'s default header
 /// rule and composing with `--ignore-blank-lines` and whitespace normalizers.
+#[allow(clippy::too_many_arguments)]
 fn compute_unified_hunks_function_context_inner(
     old_text: &str,
     new_text: &str,
@@ -6062,6 +6215,7 @@ fn compute_unified_hunks_function_context_inner(
     diff_algorithm: &DiffAlgorithm,
     normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
 ) -> String {
     let old_lines: Vec<&str> = if old_text.is_empty() {
         Vec::new()
@@ -6154,22 +6308,18 @@ fn compute_unified_hunks_function_context_inner(
         groups.push(g);
     }
 
-    if ignore_blank {
-        let raw_blank = |recs: &[&str]| recs.iter().all(|l| l.trim().is_empty());
-        for g in groups.iter_mut() {
-            let (old_blank, new_blank) = if normalize.is_some() {
-                (
-                    raw_blank(&old_recs[g.i1..g.i1 + g.chg1]),
-                    raw_blank(&new_recs[g.i2..g.i2 + g.chg2]),
-                )
-            } else {
-                (
-                    cmp_old[g.i1..g.i1 + g.chg1].iter().all(|l| l.is_empty()),
-                    cmp_new[g.i2..g.i2 + g.chg2].iter().all(|l| l.is_empty()),
-                )
-            };
-            g.ignore = old_blank && new_blank;
-        }
+    let has_ignore_rules = ignore_blank || !ignore_regexes.is_empty();
+    if has_ignore_rules {
+        mark_ignored_change_groups(
+            &mut groups,
+            old_recs,
+            new_recs,
+            &cmp_old,
+            &cmp_new,
+            normalize.is_some(),
+            ignore_blank,
+            ignore_regexes,
+        );
     }
 
     let is_func_line = |idx: usize| -> bool {
@@ -6190,7 +6340,7 @@ fn compute_unified_hunks_function_context_inner(
     let mut start = 0usize;
 
     while start < groups.len() {
-        if ignore_blank {
+        if has_ignore_rules {
             let mut p = start;
             while p < groups.len() && groups[p].ignore {
                 let cur = &groups[p];
@@ -6394,7 +6544,16 @@ fn compute_unified_hunks_ignore_blank(
     context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
-    compute_unified_hunks_ignore_blank_inner(old_text, new_text, context, 0, diff_algorithm, None)
+    compute_unified_hunks_ignore_blank_inner(
+        old_text,
+        new_text,
+        context,
+        0,
+        diff_algorithm,
+        None,
+        true,
+        &[],
+    )
 }
 
 /// `--ignore-blank-lines` composed with a whitespace normalizer (see
@@ -6414,9 +6573,12 @@ fn compute_unified_hunks_ignore_blank_normalized(
         0,
         diff_algorithm,
         Some(normalize),
+        true,
+        &[],
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_unified_hunks_ignore_blank_inner(
     old_text: &str,
     new_text: &str,
@@ -6424,6 +6586,8 @@ fn compute_unified_hunks_ignore_blank_inner(
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
 ) -> String {
     // Raw records: split on '\n' WITHOUT trimming '\r', so a `\r`-only CRLF blank
     // line is non-empty (Git does not treat it as blank without a whitespace flag),
@@ -6534,21 +6698,16 @@ fn compute_unified_hunks_ignore_blank_inner(
     // diff models lines by content only and does not track line terminators, so
     // Git's terminator-dependent `size<=1` quirk for an unterminated final line
     // is intentionally NOT emulated — see the limitation note below.
-    let raw_blank = |recs: &[&str]| recs.iter().all(|l| l.trim().is_empty());
-    for g in groups.iter_mut() {
-        let (old_blank, new_blank) = if normalize.is_some() {
-            (
-                raw_blank(&old_recs[g.i1..g.i1 + g.chg1]),
-                raw_blank(&new_recs[g.i2..g.i2 + g.chg2]),
-            )
-        } else {
-            (
-                cmp_old[g.i1..g.i1 + g.chg1].iter().all(|l| l.is_empty()),
-                cmp_new[g.i2..g.i2 + g.chg2].iter().all(|l| l.is_empty()),
-            )
-        };
-        g.ignore = old_blank && new_blank;
-    }
+    mark_ignored_change_groups(
+        &mut groups,
+        old_recs,
+        new_recs,
+        &cmp_old,
+        &cmp_new,
+        normalize.is_some(),
+        ignore_blank,
+        ignore_regexes,
+    );
 
     let max_ignorable = context;
     let mut out = String::with_capacity(((old_text.len() + new_text.len()) / 16).max(256));
@@ -6940,7 +7099,7 @@ async fn diff_text(
         patch_with_stat: false,
         stat_name_width: None,
         inter_hunk_context: None,
-        ignore_matching_lines: None,
+        ignore_matching_lines: Vec::new(),
         break_rewrites: None,
         combined_diff: false,
         function_context: false,
@@ -6948,6 +7107,7 @@ async fn diff_text(
         compact_summary: false,
         diff_filter: None,
         pickaxe_string: None,
+        pickaxe_regex_mode: false,
         pickaxe_regex: None,
         shortstat: false,
         exit_code: false,
@@ -6993,6 +7153,7 @@ async fn diff_text(
         &OutputConfig::default(),
         &config,
         None,
+        &[],
         &DiffAlgorithm::Myers,
     )
     .await?;
@@ -7647,6 +7808,96 @@ mod test {
         assert!(
             DiffArgs::try_parse_from(["diff", "-S", "needle", "-G", "needle"]).is_err(),
             "-S and -G are mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn pickaxe_regex_mode_parses_counts_and_enforces_size_limit() {
+        let args = DiffArgs::try_parse_from(["diff", "-S", "foo[0-9]+", "--pickaxe-regex"])
+            .expect("clap accepts -S --pickaxe-regex");
+        let pickaxe = parse_diff_pickaxe(&args)
+            .expect("valid pickaxe regex")
+            .expect("pickaxe should be active");
+        assert_eq!(
+            count_pickaxe_occurrences(b"foo1\nfoo22\nfoo\n", &pickaxe),
+            Some(2)
+        );
+        assert_eq!(count_pickaxe_occurrences(b"foo[0-9]+\n", &pickaxe), Some(0));
+
+        let bad = DiffArgs::try_parse_from(["diff", "-S", "foo[", "--pickaxe-regex"])
+            .expect("clap accepts pattern");
+        assert!(matches!(
+            parse_diff_pickaxe(&bad),
+            Err(DiffError::InvalidPickaxeRegex { pattern, .. }) if pattern == "foo["
+        ));
+
+        // Pathological huge repetition must hit the bounded regex compiler limit
+        // rather than OOMing.
+        let huge = "a{1000000}".to_string();
+        let huge_s = DiffArgs::try_parse_from(["diff", "-S", &huge, "--pickaxe-regex"])
+            .expect("clap accepts huge regex");
+        assert!(matches!(
+            parse_diff_pickaxe(&huge_s),
+            Err(DiffError::InvalidPickaxeRegex { .. })
+        ));
+        let huge_g = DiffArgs::try_parse_from(["diff", "-G", &huge]).expect("clap accepts -G");
+        assert!(matches!(
+            parse_diff_pickaxe(&huge_g),
+            Err(DiffError::InvalidPickaxeRegex { .. })
+        ));
+    }
+
+    #[test]
+    fn ignore_matching_lines_validates_bounds_and_group_rules() {
+        let bad = parse_ignore_matching_lines(&["^[124-9".to_string()]);
+        assert!(matches!(
+            bad,
+            Err(DiffError::InvalidIgnoreMatchingLinesRegex { pattern, .. }) if pattern == "^[124-9"
+        ));
+
+        let huge = parse_ignore_matching_lines(&["a{1000000}".to_string()]);
+        assert!(matches!(
+            huge,
+            Err(DiffError::InvalidIgnoreMatchingLinesRegex { .. })
+        ));
+
+        // Multiple -I patterns combine within the same change group, whereas a
+        // blank line + -I line in the same group is NOT ignored (matches Git).
+        let res = parse_ignore_matching_lines(&["foo".to_string(), "bar".to_string()])
+            .expect("valid -I regexes");
+        let old = "a\nb\nc\nd\ne\nf\ng\n";
+        let both_regex = "a\nb\nfoo\nbar\nc\nd\ne\nf\ng\n";
+        let body = compute_unified_hunks_with_options(
+            old,
+            both_regex,
+            3,
+            &DiffAlgorithm::Myers,
+            None,
+            true,
+            &res,
+            false,
+            0,
+        );
+        assert!(
+            body.is_empty(),
+            "change group where every line matches at least one -I regex must be suppressed: {body}"
+        );
+
+        let blank_plus_regex = "a\nb\n\nfoo\nc\nd\ne\nf\ng\n";
+        let body_mixed = compute_unified_hunks_with_options(
+            old,
+            blank_plus_regex,
+            3,
+            &DiffAlgorithm::Myers,
+            None,
+            true,
+            &res,
+            false,
+            0,
+        );
+        assert!(
+            body_mixed.contains("+\n+foo\n"),
+            "blank line + -I line in same group must not be suppressed: {body_mixed}"
         );
     }
 

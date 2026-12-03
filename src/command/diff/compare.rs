@@ -186,6 +186,7 @@ pub(crate) async fn run_diff(
     output: &OutputConfig,
     config: &ResolvedDiffConfig,
     pickaxe: Option<&DiffPickaxe>,
+    ignore_regexes: &[regex::Regex],
     diff_algorithm: &DiffAlgorithm,
 ) -> Result<DiffOutput, DiffError> {
     util::require_repo().map_err(|_| DiffError::NotInRepo)?;
@@ -567,6 +568,7 @@ pub(crate) async fn run_diff(
         requested_ws_normalize
     };
     let ignore_blank = !args.check && args.ignore_blank_lines;
+    let effective_ignore_regexes: &[regex::Regex] = if args.check { &[] } else { ignore_regexes };
     let function_context = !args.check && args.function_context;
     let inter_hunk_context = if args.check {
         0
@@ -575,6 +577,7 @@ pub(crate) async fn run_diff(
     };
     let rediffs = ws_normalize.is_some()
         || ignore_blank
+        || !effective_ignore_regexes.is_empty()
         || function_context
         || inter_hunk_context > 0
         || diff_algorithm.needs_backend_rediff();
@@ -614,6 +617,7 @@ pub(crate) async fn run_diff(
             regen_context,
             ws_normalize,
             ignore_blank,
+            effective_ignore_regexes,
             function_context,
             inter_hunk_context,
             diff_algorithm,
@@ -653,6 +657,22 @@ pub(crate) async fn run_diff(
     // stat-invalid entry as `M`, so the authoritative object metadata wins
     // whenever both sides' presence is known.
     refresh_status_from_modes(&mut files);
+
+    // Git's `diffcore_rename` populates worktree filespec OIDs (including
+    // unmerged `U` entries) whenever rename detection runs alongside at least
+    // one deleted entry. Mirror that so `--raw` reports the hashed worktree OID
+    // for unmerged paths in mixed delete+conflict diffs (e.g. `t4013:664`).
+    if config.rename_threshold.is_some() && files.iter().any(|f| f.status == "deleted") {
+        for file in &mut files {
+            if file.raw_diff.starts_with("diff --cc ")
+                && file.new_mode.is_some()
+                && file.new_id.is_none()
+                && let Ok(bytes) = read_worktree_blob_content(&PathBuf::from(&file.path))
+            {
+                file.new_id = Some(calculate_object_hash(ObjectType::Blob, &bytes));
+            }
+        }
+    }
 
     // Textconv (`--textconv`, on by default unless `--no-textconv`): re-diff the
     // output of each file's `diff.<driver>.textconv` command instead of the raw
@@ -698,13 +718,11 @@ pub(crate) async fn run_diff(
                 regen_context,
                 ws_normalize,
                 ignore_blank,
+                effective_ignore_regexes,
                 function_context,
                 inter_hunk_context,
                 diff_algorithm,
-                match pickaxe {
-                    Some(DiffPickaxe::StringCount(needle)) => Some(needle.as_slice()),
-                    _ => None,
-                },
+                pickaxe,
             )?
         }
     } else {
@@ -817,9 +835,23 @@ pub(crate) async fn run_diff(
                     diff_algorithm,
                     ws_normalize,
                     ignore_blank,
+                    effective_ignore_regexes,
                     function_context,
                     inter_hunk_context,
                 );
+                // When `-I` inspects worktree files, Git populates the
+                // filespec OID from the hashed worktree content so `--raw`
+                // prints the abbreviated blob OID instead of `0000000`.
+                let populate_worktree_ids = |file: &mut DiffFileStat| {
+                    if !effective_ignore_regexes.is_empty() {
+                        if first_is_worktree && file.old_id.is_none() {
+                            file.old_id = first_map.get(&path).copied();
+                        }
+                        if second_is_worktree && file.new_id.is_none() {
+                            file.new_id = second_map.get(&path).copied();
+                        }
+                    }
+                };
                 // No change survives the rule. Git still reports an added/deleted
                 // filepair or mode change (header, zero counts, no hunk) even when
                 // its only content is blank lines — only a content-only
@@ -838,12 +870,14 @@ pub(crate) async fn run_diff(
                     if !keep_header {
                         return false;
                     }
+                    populate_worktree_ids(file);
                     file.insertions = 0;
                     file.deletions = 0;
                     file.hunks = Vec::new();
                     file.raw_diff = strip_unified_diff_body(&file.raw_diff);
                     return true;
                 }
+                populate_worktree_ids(file);
                 let (insertions, deletions) = count_body_changes(&body);
                 file.insertions = insertions;
                 file.deletions = deletions;
@@ -1172,8 +1206,14 @@ pub(crate) fn get_worktree_diff_files(index: &Index) -> Result<Vec<PathBuf>, Dif
             continue;
         }
         let absolute = util::workdir_to_absolute(&file);
-        if std::fs::symlink_metadata(&absolute).is_ok() {
-            files.push(file);
+        if let Ok(meta) = std::fs::symlink_metadata(&absolute) {
+            let is_gitlink = file
+                .to_str()
+                .and_then(|name| index.get(name, 0))
+                .is_some_and(|entry| entry.mode == 0o160000);
+            if !meta.is_dir() || is_gitlink {
+                files.push(file);
+            }
         }
     }
 
@@ -1516,6 +1556,7 @@ pub(crate) fn apply_break_and_rename_detection(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
     function_context: bool,
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
@@ -1535,6 +1576,7 @@ pub(crate) fn apply_break_and_rename_detection(
                 context,
                 ws_normalize,
                 ignore_blank,
+                ignore_regexes,
                 function_context,
                 inter_hunk_context,
                 diff_algorithm,
@@ -1792,6 +1834,7 @@ pub(crate) fn apply_break_and_rename_detection(
                     context,
                     ws_normalize,
                     ignore_blank,
+                    ignore_regexes,
                     function_context,
                     inter_hunk_context,
                     diff_algorithm,
@@ -1856,6 +1899,7 @@ pub(crate) fn apply_rename_detection(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
     function_context: bool,
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
@@ -2118,6 +2162,7 @@ pub(crate) fn apply_rename_detection(
             context,
             ws_normalize,
             ignore_blank,
+            ignore_regexes,
             function_context,
             inter_hunk_context,
             diff_algorithm,

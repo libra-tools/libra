@@ -13279,3 +13279,313 @@ fn cg02_post_default_read_modifier_orders_20() {
     );
     assert_eq!(env.list_local(), before);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-18): Root `-c` preserves CG-01 hyphen-leading positional values
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg21_hyphen_legacy() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&[
+            "-c",
+            "test.override=1",
+            "config",
+            "custom.hyphen",
+            "-trailing-space",
+        ]),
+        "root -c + legacy config hyphen-leading value",
+    );
+    assert_cli_success(
+        &env.run(&["-ctest.override=1", "config", "custom.flaglike", "--no-ff"]),
+        "joined root -c + legacy config flag-like value",
+    );
+
+    let out_hyphen = env.run(&["config", "get", "custom.hyphen"]);
+    assert_cli_success(&out_hyphen, "read custom.hyphen");
+    assert_eq!(
+        String::from_utf8_lossy(&out_hyphen.stdout),
+        "-trailing-space\n"
+    );
+
+    let out_flaglike = env.run(&["config", "get", "custom.flaglike"]);
+    assert_cli_success(&out_flaglike, "read custom.flaglike");
+    assert_eq!(String::from_utf8_lossy(&out_flaglike.stdout), "--no-ff\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-13 / CO-02): End-to-end `-c` override propagation tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg02_init_default_and_flag_and_present_empty() {
+    let env = CgEnv::new_outside();
+
+    // Seed global `init.defaultBranch = global-main` so we prove `-c` beats persisted scopes.
+    let set_global = env.run_in(
+        &[
+            "config",
+            "set",
+            "--global",
+            "init.defaultBranch",
+            "global-main",
+        ],
+        &env.outside,
+    );
+    assert_cli_success(&set_global, "set global init.defaultBranch");
+
+    // 1. Single `-c init.defaultBranch=trunk` overrides global scope and does not persist.
+    let repo_trunk = env.outside.join("repo-trunk");
+    let init_trunk = env.run_in(
+        &[
+            "-c",
+            "init.defaultBranch=trunk",
+            "init",
+            "--vault=false",
+            repo_trunk.to_str().expect("utf8 path"),
+        ],
+        &env.outside,
+    );
+    assert_cli_success(&init_trunk, "init with -c init.defaultBranch=trunk");
+    let head_trunk = env.run_in(&["symbolic-ref", "HEAD"], &repo_trunk);
+    assert_cli_success(&head_trunk, "symbolic-ref HEAD on repo-trunk");
+    assert_eq!(
+        String::from_utf8_lossy(&head_trunk.stdout).trim(),
+        "refs/heads/trunk"
+    );
+    let local_check = env.run_in(
+        &["config", "get", "--local", "init.defaultBranch"],
+        &repo_trunk,
+    );
+    assert!(
+        !local_check.status.success(),
+        "-c init.defaultBranch must NOT be persisted in local config"
+    );
+
+    // 2. Repeated case-insensitive `-c`: last occurrence wins.
+    let repo_release = env.outside.join("repo-release");
+    let init_release = env.run_in(
+        &[
+            "-c",
+            "init.defaultBranch=trunk",
+            "-cINIT.DEFAULTBRANCH=release",
+            "init",
+            "--vault=false",
+            repo_release.to_str().expect("utf8 path"),
+        ],
+        &env.outside,
+    );
+    assert_cli_success(&init_release, "init with repeated -c init.defaultBranch");
+    let head_release = env.run_in(&["symbolic-ref", "HEAD"], &repo_release);
+    assert_cli_success(&head_release, "symbolic-ref HEAD on repo-release");
+    assert_eq!(
+        String::from_utf8_lossy(&head_release.stdout).trim(),
+        "refs/heads/release"
+    );
+
+    // 3. Explicit CLI flag `-b` still takes precedence over `-c`.
+    let repo_explicit = env.outside.join("repo-explicit");
+    let init_explicit = env.run_in(
+        &[
+            "-c",
+            "init.defaultBranch=trunk",
+            "init",
+            "--vault=false",
+            "-b",
+            "explicit",
+            repo_explicit.to_str().expect("utf8 path"),
+        ],
+        &env.outside,
+    );
+    assert_cli_success(&init_explicit, "init with -c and explicit -b");
+    let head_explicit = env.run_in(&["symbolic-ref", "HEAD"], &repo_explicit);
+    assert_cli_success(&head_explicit, "symbolic-ref HEAD on repo-explicit");
+    assert_eq!(
+        String::from_utf8_lossy(&head_explicit.stdout).trim(),
+        "refs/heads/explicit"
+    );
+
+    // 4. Present-empty `-c init.defaultBranch=` does NOT fall back to global `global-main`.
+    let repo_empty = env.outside.join("repo-empty");
+    let init_empty = env.run_in(
+        &[
+            "-c",
+            "init.defaultBranch=",
+            "init",
+            "--vault=false",
+            repo_empty.to_str().expect("utf8 path"),
+        ],
+        &env.outside,
+    );
+    assert!(
+        !init_empty.status.success(),
+        "present-empty -c init.defaultBranch= must not fall back to global-main"
+    );
+    let empty_stderr = String::from_utf8_lossy(&init_empty.stderr);
+    assert!(
+        empty_stderr.contains("init.defaultBranch"),
+        "expected invalid init.defaultBranch diagnostic, got: {empty_stderr}"
+    );
+
+    // 5. Subsequent invocation without `-c` still reads persisted global scope.
+    let repo_plain = env.outside.join("repo-plain");
+    let init_plain = env.run_in(
+        &[
+            "init",
+            "--vault=false",
+            repo_plain.to_str().expect("utf8 path"),
+        ],
+        &env.outside,
+    );
+    assert_cli_success(&init_plain, "plain init without -c");
+    let head_plain = env.run_in(&["symbolic-ref", "HEAD"], &repo_plain);
+    assert_cli_success(&head_plain, "symbolic-ref HEAD on repo-plain");
+    assert_eq!(
+        String::from_utf8_lossy(&head_plain.stdout).trim(),
+        "refs/heads/global-main"
+    );
+}
+
+#[test]
+fn cfg02_status_and_core_abbrev_end_to_end() {
+    let env = CgEnv::new_repo();
+    std::fs::write(env.repo.join("hello.txt"), "hello\n").expect("write hello.txt");
+    assert_cli_success(&env.run(&["add", "hello.txt"]), "add hello.txt");
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Test User"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "test@example.com"]),
+        "set user.email",
+    );
+    assert_cli_success(
+        &env.run(&["commit", "-m", "initial commit", "--no-verify"]),
+        "initial commit",
+    );
+
+    // Baseline `status --short` has no branch header; `-c status.branch=true` enables it.
+    let baseline_status = env.run(&["status", "--short"]);
+    assert_cli_success(&baseline_status, "baseline status --short");
+    assert!(
+        !String::from_utf8_lossy(&baseline_status.stdout).contains("## "),
+        "baseline short status should not include branch header"
+    );
+
+    let override_status = env.run(&["-c", "status.branch=true", "status", "--short"]);
+    assert_cli_success(&override_status, "-c status.branch=true status --short");
+    let status_out = String::from_utf8_lossy(&override_status.stdout);
+    assert!(
+        status_out.starts_with("## main"),
+        "expected `## main` header from -c status.branch=true, got: {status_out}"
+    );
+
+    // `-c core.abbrev=12 branch -v` renders a 12-hex-char OID instead of default 7.
+    let abbrev_out = env.run(&["-c", "core.abbrev=12", "branch", "-v"]);
+    assert_cli_success(&abbrev_out, "-c core.abbrev=12 branch -v");
+    let branch_line = String::from_utf8_lossy(&abbrev_out.stdout);
+    let tokens: Vec<&str> = branch_line.split_whitespace().collect();
+    assert!(
+        tokens.len() >= 3 && tokens[0] == "*" && tokens[1] == "main",
+        "unexpected branch -v output: {branch_line}"
+    );
+    assert_eq!(
+        tokens[2].len(),
+        12,
+        "expected 12-char abbreviated hash from -c core.abbrev=12, got: {branch_line}"
+    );
+    assert!(
+        tokens[2].chars().all(|c| c.is_ascii_hexdigit()),
+        "expected hex OID token, got: {}",
+        tokens[2]
+    );
+
+    // Neither override was persisted.
+    assert!(
+        !env.run(&["config", "get", "status.branch"])
+            .status
+            .success()
+    );
+    assert!(!env.run(&["config", "get", "core.abbrev"]).status.success());
+}
+
+#[test]
+fn cfg02_remote_get_url_and_list_with_cli_override() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+
+    // Ephemeral remote defined solely via `-c` must be visible to `remote get-url`.
+    let get_url = env.run(&[
+        "-c",
+        "remote.temp.url=https://example.invalid/repo.git",
+        "remote",
+        "get-url",
+        "temp",
+    ]);
+    assert_cli_success(&get_url, "-c remote.temp.url=... remote get-url temp");
+    assert_eq!(
+        String::from_utf8_lossy(&get_url.stdout),
+        "https://example.invalid/repo.git\n"
+    );
+
+    // Section and variable names match ASCII case-insensitively.
+    let get_url_upper = env.run(&[
+        "-c",
+        "REMOTE.temp.URL=https://upper.invalid/repo.git",
+        "remote",
+        "get-url",
+        "temp",
+    ]);
+    assert_cli_success(&get_url_upper, "-c REMOTE.temp.URL=... remote get-url temp");
+    assert_eq!(
+        String::from_utf8_lossy(&get_url_upper.stdout),
+        "https://upper.invalid/repo.git\n"
+    );
+
+    // Subsection names stay case-sensitive: `Temp` does not satisfy `temp`.
+    let mismatch = env.run(&[
+        "-c",
+        "remote.Temp.url=https://cased.invalid/repo.git",
+        "remote",
+        "get-url",
+        "temp",
+    ]);
+    assert!(
+        !mismatch.status.success(),
+        "remote.Temp.url must not satisfy `remote get-url temp`"
+    );
+    let exact_case = env.run(&[
+        "-c",
+        "remote.Temp.url=https://cased.invalid/repo.git",
+        "remote",
+        "get-url",
+        "Temp",
+    ]);
+    assert_cli_success(&exact_case, "-c remote.Temp.url=... remote get-url Temp");
+    assert_eq!(
+        String::from_utf8_lossy(&exact_case.stdout),
+        "https://cased.invalid/repo.git\n"
+    );
+
+    // `remote -v` also discovers ephemeral `-c` remotes via `ConfigKv::get_by_prefix`.
+    let list_v = env.run(&[
+        "-c",
+        "remote.temp.url=https://example.invalid/repo.git",
+        "remote",
+        "-v",
+    ]);
+    assert_cli_success(&list_v, "-c remote.temp.url=... remote -v");
+    let list_stdout = String::from_utf8_lossy(&list_v.stdout);
+    assert!(
+        list_stdout.contains("temp\thttps://example.invalid/repo.git (fetch)"),
+        "expected ephemeral remote in `remote -v` output, got: {list_stdout}"
+    );
+
+    // Persistent repository config must remain completely untouched.
+    assert_eq!(env.list_local(), before);
+    assert!(
+        !env.run(&["remote", "get-url", "temp"]).status.success(),
+        "ephemeral -c remote must not persist into repository config"
+    );
+}

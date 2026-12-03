@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra blame [<rev>] [--] <file> [-L <range>]...
+libra blame [<rev>] [^<rev>] [--] <file> [-L <range>]...
 libra blame <file> <commit> [-L <range>]...
 ```
 
@@ -23,24 +23,24 @@ libra blame <file> <commit> [-L <range>]...
 
 | 选项 | 短选项 | 长选项 | 说明 |
 |--------|-------|------|-------------|
-| 修订 | | 位置参数（可选） | blame 的起始修订，默认为 `HEAD`。支持 Git 顺序（`<rev> [--] <file>`）与旧顺序（`<file> <commit>`）。给出两个裸参数且首项可解析为合法修订（即使同时也存在同名文件）时，按 Git `<rev> <file>` 顺序优先；使用 `-- <file>` 强制按路径解析。排除修订（`^rev`）尚未支持，会以 `LBR-CLI-002` fail-closed 拒绝。 |
+| 修订 | | 位置参数（可选） | 可选的正起始修订（默认为 `HEAD`）以及/或最多一个排除边界修订（`^<rev>`）。支持 Git 顺序（`[<rev>] [^<rev>] [--] <file>`）与旧顺序（无 `^<rev>` 时的 `<file> <commit>`）。排除修订 `^<rev>` 会使遍历停在该提交及其祖先并保留边界标记（即使设置了 `--root`/`blame.showRoot`）。不含 `^<rev>` 且给出两个裸参数时，若首项可解析为合法修订（即使同时存在同名文件），按 Git `<rev> <file>` 顺序优先；使用 `-- <file>` 强制按路径解析。不支持的修订形式（多个 `^<rev>`、空 `^`、`<file> ^<rev>` 或 `A..B` 范围）以 `LBR-CLI-002` fail-closed 拒绝。 |
 | 文件 | | 位置参数（必需） | 要 blame 的文件。必须存在于指定修订中。可置于 `--` 之后以消除与修订名或 `-` 前缀的歧义。 |
 | Line range | `-L` | `-L <RANGE>` | 将 blame 限制到一个行范围。可重复传入并自动合并范围。格式见下方。 |
 | 显示 email | `-e` | `--show-email` | 默认输出中以 `<email>` 显示作者邮箱代替作者名。 |
 | 完整 hash | `-l` | | 显示完整提交 hash 取代缩写。 |
 | 禁用缩写 | | `--no-abbrev` | 显示完整提交 hash（覆盖更早的 `--abbrev`，等价于 `-l`）。 |
 | 隐藏作者/日期 | `-s` | | 隐藏作者名与时间戳列（仅保留 hash + 行号）。 |
-| 显示文件名 | `-f` | `--show-name` | 在每行 hash 列后显示文件名。Libra 不跟踪 rename/copy，故每行都是被 blame 的文件。仅人类格式（porcelain 已打印 `filename`）。 |
+| 显示文件名 | `-f` | `--show-name` | 在每行 hash 列后显示归属提交中的来源文件名，并按最长文件名对齐；当 `-C` 将任意行归因到其它文件时也会自动显示。仅人类格式（porcelain 已打印 `filename`）。 |
 | 原始时间戳 | `-t` | | 在日期列显示原始 author 时间戳（epoch 秒）取代格式化日期。 |
 | 缩写位数 | | `--abbrev <N>` | 缩写 hash 使用 N 位 hex（最小 4 位；`0` 表示完整 hash；含 `^` 边界且 `N < full_len` 时额外加 1 列宽并夹取到完整 hash 长度，与 Git 一致；与 `-l`/`--no-abbrev` 同时给出时忽略）。 |
-| Root | | `--root` | 不把 root 提交当作边界（抑制 `^` 前缀；对应 `blame.showRoot` 配置）。 |
-| 空白边界 | `-b` | `--blank-boundary` | 对边界提交显示空白 hash 列（对应 `blame.blankBoundary` 配置）。 |
+| Root | | `--root` | 不把 root 提交当作边界（抑制 root 提交的 `^` 前缀；对应 `blame.showRoot` 配置）。显式排除的 `^<rev>` 提交仍按边界显示。 |
+| 空白边界 | `-b` | `--blank-boundary` | 对边界提交（含 `^<rev>` 排除边界）显示空白 hash 列（对应 `blame.blankBoundary` 配置）。即使配合超大 `--abbrev`（如 `--abbrev=9000`），空白列宽也夹取到仓库实际 OID 长度（SHA-1 为 40、SHA-256 为 64）。 |
 | 忽略空白 | `-w` | `--ignore-whitespace` | 比较父子两版行时忽略全部空白，使仅空白变更的行归属到更早的提交。与 Git `-w`（ignore-all-whitespace）语义一致。 |
-| 移动检测 | `-M[<score>]` | | 重新归因同文件内从父提交移动的行（默认阈值 20 个字母数字字符）。 |
-| 复制检测 | `-C[<score>]` | | 检测从父提交其它文件复制的行（可重复；当前共享单父树扫描）。porcelain 的 `filename` 指向来源文件。 |
+| 移动检测 | `-M[<score>]` | | 在历史遍历中重新归因同文件内从父提交移动过来的连续行块（默认阈值 20 个字母数字字符；`0` 取默认值）。 |
+| 复制检测 | `-C[<score>]` | | 检测从其它文件复制的连续行块并沿来源文件历史继续追溯。可重复叠加：单次 `-C` 搜索同提交修改/删除的其它文件；两次 `-C -C` 在文件创建提交扩展到父提交全部文件；三次 `-C -C -C` 在每次提交均搜索父提交全部文件。末次显式数字分数生效（裸 `-C` 保留先前的显式分数；默认 20）。 |
 | 日期格式 | | `--date=<MODE>` | 作者日期列渲染模式（`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`）。 |
-| 增量输出 | | `--incremental` | 输出 Git 增量格式（`<oid> <orig-line> <final-line> <count>` 头部、提交元数据、`boundary` 与末尾 `filename`，不含内容行）。 |
-| Porcelain | `-p` | `--porcelain` | 机器可读 porcelain 输出（每个提交一次元数据）。 |
+| 增量输出 | | `--incremental` | 输出 Git 增量格式（使用真实原始行号与连续合组的 `<oid> <orig-line> <final-line> <count>` 头部、提交元数据、`boundary`、`previous` 与末尾 `filename`，不含内容行）。 |
+| Porcelain | `-p` | `--porcelain` | 机器可读 porcelain 输出，包含真实 `<orig-line> <final-line> [<group-size>]` 头部；仅当提交 OID、来源文件名、原始行号与最终行号全部连续时合组（每个提交输出一次元数据，来源文件变化时重新输出 `filename`）。 |
 | JSON | | `--json` | 输出结构化 JSON。 |
 | Quiet | | `--quiet` | 验证输入但抑制所有 blame 输出。 |
 
@@ -83,13 +83,18 @@ libra blame -L 100,+5 src/main.rs
 # Blame HEAD 中的文件
 libra blame src/main.rs
 
-# 使用显式 `--` 分隔符
+# 使用显式 `--` 分隔符或排除边界修订
 libra blame -- src/main.rs
 libra blame HEAD -- src/main.rs
+libra blame ^HEAD~3 -- src/main.rs
+libra blame -b --abbrev=10 ^HEAD -- src/main.rs
 
 # 在特定提交上 blame（支持 Git 顺序与旧顺序）
 libra blame abc1234 src/main.rs
 libra blame src/main.rs abc1234
+
+# 非连续行范围的 porcelain 输出
+libra blame --porcelain -L1,1 -L3,3 src/main.rs
 
 # Blame 第 10-20 行
 libra blame -L 10,20 src/main.rs
@@ -97,6 +102,10 @@ libra blame -L 10,20 src/main.rs
 # 从第 10 行向前或向后 blame 5 行
 libra blame -L 10,+5 src/main.rs
 libra blame -L 10,-5 src/main.rs
+
+# 跨文件与跨提交复制归因（`-C` / `-C -C` / `-C -C -C`）
+libra blame -f -C -C1 HEAD -- cow
+libra blame -L2 -C -C -C1 tres
 
 # 面向代理的 JSON 输出
 libra --json blame src/main.rs
@@ -144,7 +153,7 @@ abc12345 (Author Name     2026-03-30 10:00:00 +0800 3) third line
 }
 ```
 
-`revision` 字段包含作为 blame 起点的完整提交哈希。每个行条目同时包含 `short_hash`（8 个字符）和完整 `hash`，便于程序使用。
+`revision` 字段包含作为 blame 起点的完整提交哈希。每个行条目保持既有 8 字段 `BlameLine` schema（`line_number`、`short_hash`、`hash`、`author`、`author_email`、`date`、`timestamp`、`content`），内部追踪的原始行号和边界标志不暴露到 JSON。
 
 当文件为空时，`lines` 数组为空，人类输出显示 "File is empty"。
 
@@ -164,18 +173,19 @@ Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能
 
 ### 位置修订与文件路径参数
 
-`libra blame` 支持 Git 的 `[<rev>] [--] <file>` 语法（包括 `-- <file>`、`<rev> -- <file>` 以及裸 `<rev> <file>`），同时向后兼容 Libra 原有的 `<file> <commit>` 顺序：
+`libra blame` 支持 Git 的 `[<rev>] [^<rev>] [--] <file>` 语法（包括 `-- <file>`、`<rev> -- <file>`、`^<rev> <file>`、`^<rev> -- <file>`、`<rev> ^<rev> -- <file>` 以及裸 `<rev> <file>`），同时向后兼容 Libra 原有的 `<file> <commit>` 顺序：
 
-- `--` 之后必须恰有 1 个 `<file>` 路径，`--` 之前最多 1 个 `<rev>`。
-- 传入两个裸参数（`<arg1> <arg2>`）时，若 `<arg1>` 可解析为合法修订（即使同时也是存在的文件路径），优先按 Git 的 `<rev> <file>` 顺序解释；若 `<arg1>` 不是修订且 `<arg2>` 是修订，则沿用旧的 `<file> <commit>` 顺序。文件名与修订同名时，请使用 `-- <file>` 消除歧义。
-- 缺少路径（0 个参数）、`--` 后多路径（`-- a b`）、多余裸参数（`a b c`）或尚未支持的排除修订（`^rev`）一律以 `LBR-CLI-002` fail-closed 退出 129，不产生任何 stdout，并在 `--json` 模式下输出结构化错误。
+- `--` 之后必须恰有 1 个 `<file>` 路径，`--` 之前最多 1 个正修订 `<rev>` 和最多 1 个排除边界修订 `^<rev>`。
+- 未带 `--` 但含 `^<rev>` 时，`<file>` 必须位于最后（`^<rev> <file>`、`<rev> ^<rev> <file>` 或 `^<rev> <rev> <file>`）；省略正修订时默认从 `HEAD` 开始并在排除提交及其祖先处停止遍历。
+- 不含 `^<rev>` 且传入两个裸参数（`<arg1> <arg2>`）时，若 `<arg1>` 可解析为合法修订（即使同时也是存在的文件路径），优先按 Git 的 `<rev> <file>` 顺序解释；若 `<arg1>` 不是修订且 `<arg2>` 是修订，则沿用旧的 `<file> <commit>` 顺序。文件名与修订同名时，请使用 `-- <file>` 消除歧义。
+- 缺少路径（0 个参数）、`--` 后多路径（`-- a b`）、多余裸参数（`a b c`）、多个排除修订（`^A ^B`）、空 `^`、`<file> ^<rev>` 或尚未支持的范围语法（`A..B`）一律以 `LBR-CLI-002` fail-closed 退出 129，不产生任何 stdout，并在 `--json` 模式下输出结构化错误。
 
 ## 参数对比：Libra vs Git vs jj
 
 | 参数 | Libra | Git | jj |
 |-----------|-------|-----|----|
-| 文件 | `[<rev>] [--] <file>` 或旧顺序 `<file> <commit>` | `[<rev>] [--] <file>` | N/A（jj 没有 blame；使用 `jj annotate`） |
-| 修订 | `[<rev>]`（位置参数，默认 HEAD；`^rev` 尚未支持） | `<rev>`（位置参数，默认 HEAD） | `-r <revision>`（在 `jj annotate` 中） |
+| 文件 | `[<rev>] [^<rev>] [--] <file>` 或旧顺序 `<file> <commit>` | `[<rev>] [--] <file>` | N/A（jj 没有 blame；使用 `jj annotate`） |
+| 修订 | `[<rev>]`（默认 HEAD）+ 单个排除边界 `^<rev>` | `<rev>` / `^<rev>` / 修订范围 | `-r <revision>`（在 `jj annotate` 中） |
 | 行范围（数字） | `-L N,M` / `-L N,+C` / `-L N,-M` / `-L N`（可重复） | `-L <start>,<end>` | N/A |
 | 行范围（正则） | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | 行范围（函数名） | 不支持 | `-L :<funcname>` | N/A |
@@ -184,16 +194,16 @@ Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能
 | 完整 hash | `-l` | `-l` | N/A |
 | 禁用缩写 | `--no-abbrev` | `--no-abbrev` | N/A |
 | 隐藏作者/日期 | `-s` | `-s` | N/A |
-| 显示文件名 | `-f` / `--show-name` | `-f` / `--show-name` | N/A |
+| 显示文件名 | `-f` / `--show-name`（来源文件名对齐；跨文件 `-C` 自动显示） | `-f` / `--show-name` | N/A |
 | 显示时间戳 | `-t`（原始 epoch；默认格式化） | `-t`（原始时间戳） | N/A |
-| 缩写位数 | `--abbrev <N>`（与 Git 一致的列宽与边界对齐） | `--abbrev=<N>` | N/A |
-| 不把 root 当边界 | `--root` / `blame.showRoot` | `--root` | N/A |
+| 缩写位数 | `--abbrev <N>`（与 Git 一致的列宽与边界对齐；`-b` 夹取到 OID 长度） | `--abbrev=<N>` | N/A |
+| 不把 root 当边界 | `--root` / `blame.showRoot`（排除边界 `^<rev>` 仍保留边界） | `--root` | N/A |
 | 空白边界 | `-b` / `--blank-boundary` / `blame.blankBoundary` | `-b` | N/A |
 | 忽略空白 | `-w` / `--ignore-whitespace`（ignore-all-whitespace） | `-w` | N/A |
 | 最小行映射 | `--minimal` / `--no-minimal`（后者覆盖前者；经 `similar` 的 RawMyers 求最小编辑脚本） | `--minimal` / `--no-minimal` | N/A |
-| Porcelain 格式 | `-p` / `--porcelain` / `--line-porcelain`（含 `boundary` 与首父同路径 `previous`；原始行号仍以最终行号近似） | `-p` / `--porcelain` / `--line-porcelain` | N/A |
-| 增量输出 | `--incremental`（头部/元数据/`boundary`/`filename`，无内容行） | `--incremental` | N/A |
-| 移动/复制检测 | `-M[<score>]` / `-C[<score>]`（单父树扫描） | `-M` / `-C`（移动/复制检测） | N/A |
+| Porcelain 格式 | `-p` / `--porcelain` / `--line-porcelain`（真实 `<orig-line> <final-line>` 头部、非连续合组拆分、`boundary` 与首父同路径 `previous`） | `-p` / `--porcelain` / `--line-porcelain` | N/A |
+| 增量输出 | `--incremental`（真实 `<orig-line> <final-line> <count>` 分组、元数据/`boundary`/`previous`/`filename`，无内容行） | `--incremental` | N/A |
+| 移动/复制检测 | `-M[<score>]` / `-C[<score>]`（三级 `-C`/`-C -C`/`-C -C -C` 与跨提交来源历史追溯；暂存新文件尚未支持） | `-M` / `-C`（移动/复制检测） | N/A |
 | 忽略修订 | 不支持 | `--ignore-rev` / `--ignore-revs-file` | N/A |
 | 工作树内容 | 不支持 | `--contents <file>` | N/A |
 | 日期格式 | `--date=<mode>` | `--date <format>` | N/A |
@@ -207,7 +217,7 @@ Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能
 | 场景 | StableErrorCode | 退出码 |
 |----------|-----------------|------|
 | 仓库外部 | `LBR-REPO-001` | 128 |
-| 缺少路径、多余位置参数（`-- a b`、`a b c`）或尚未支持的 `^rev` | `LBR-CLI-002` | 129 |
+| 缺少路径、多余位置参数（`-- a b`、`a b c`）或不支持的修订语法（`^A ^B`、`^`、`<file> ^<rev>`、`A..B`） | `LBR-CLI-002` | 129 |
 | 无效修订或缺失文件 | `LBR-CLI-003` | 129 |
 | 无效 `-L` 语法或非数字计数 | `LBR-CLI-002` | 129 |
 | 空 `-L` 范围（`+0`/`-0`）或非法行号（`0` / 负起始行） | `LBR-CLI-002` | 128 |

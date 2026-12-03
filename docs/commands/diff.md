@@ -13,7 +13,8 @@ libra diff --old <commit> --new <commit> [<pathspec>...]
 libra diff [--raw | --name-only | --name-status | --numstat | --stat | --shortstat | --summary]
            [-s | --no-patch] [--exit-code] [--check] [-R] [-z]
 libra diff [--compact-summary] [--diff-filter=<FILTER>] [--full-index]
-           [-S <STRING> | -G <REGEX>]
+           [-S <STRING> [--pickaxe-regex] | -G <REGEX>]
+           [-I <REGEX>...]
            [--src-prefix=<PREFIX> --dst-prefix=<PREFIX>]
            [--word-diff[=<MODE>]] [--word-diff-regex=<REGEX>]
            [--color-words[=<REGEX>]]
@@ -121,7 +122,8 @@ older explicit-count headers.
 | Patch with stat | | `--patch-with-stat` | Synonym for `-p --stat`: show the diffstat summary, a blank line, and the unified patch. Follows last-wins order with `-s`/`--no-patch` (`--patch-with-stat --no-patch` suppresses output; `--no-patch --patch-with-stat` shows stat + patch). |
 | Compact summary | | `--compact-summary` | Show `--stat` with `(new)`, `(gone)`, and executable/symlink metadata such as `(+x)` or `(+l)`. Implies `--stat`. |
 | Diff filter | | `--diff-filter=<FILTER>` | Select A/C/D/M/R/T/U/X/B statuses. Uppercase letters include, lowercase letters exclude; `*` makes the selection all-or-none. Invalid or empty filters fail with `LBR-CLI-002` before scanning/output. |
-| String pickaxe | `-S <STRING>` | | Keep a file pair only when its number of non-overlapping STRING occurrences changes. Equal counts do not match even if the occurrences moved. Uses textconv output when active; otherwise searches raw bytes, including binary content. An empty STRING matches nothing. Mutually exclusive with `-G`. |
+| String pickaxe | `-S <STRING>` | | Keep a file pair only when its number of non-overlapping STRING occurrences changes. Equal counts do not match even if the occurrences moved. Uses textconv output when active; otherwise searches raw bytes, including binary content. An empty STRING matches nothing. Mutually exclusive with `-G`. Combine with `--pickaxe-regex` to treat STRING as a regular expression. |
+| Pickaxe regex | | `--pickaxe-regex` | Treat the `-S <STRING>` pattern as a regular expression (Rust `regex::bytes` dialect with multiline `^`/`$`) instead of a literal byte string when counting non-overlapping occurrences on each side. Invalid or oversized expressions fail with `LBR-CLI-002` before scanning/output. |
 | Regex pickaxe | `-G <REGEX>` | | Keep a file pair when REGEX matches added or removed hunk content (not context or patch headers). Uses the Rust `regex` dialect (linear-time; no look-around or backreferences). Invalid expressions fail with `LBR-CLI-002` before scanning/output. Mutually exclusive with `-S`. |
 | Context lines | `-U<n>` | `--unified=<n>` | Number of context lines around each change in the patch (default 3; when the flag is absent the `diff.context` config default applies — strict local → global → system cascade, non-negative Git integer with optional `k`/`m`/`g` 1024-based suffix, invalid or overflowing values fail closed with `LBR-CLI-002` before progress or diff output). With `-U0`, hunk headers cover only changed lines (omitting `,1` for single-line spans) and preserve `\ No newline at end of file` markers so patches pass `git apply --unidiff-zero --check`. Changes only the surrounding context, not the `+`/`-` lines, so `--stat`/`--name-only`/`--numstat` counts are unaffected; the `--json` hunk ranges and line arrays follow `<n>`. |
 | Function context | `-W` | `--function-context` | Show whole surrounding functions as context lines for each change, merging multiple edits inside the same function and expanding to the whole file when no default function header matches. Works in both repository diffs and `--no-index`, and composes with `--ignore-blank-lines` and whitespace flags. |
@@ -131,6 +133,7 @@ older explicit-count headers.
 | Ignore EOL whitespace | | `--ignore-space-at-eol` | Ignore whitespace changes at end of line only; leading and internal whitespace compare exactly. Same re-diff/drop behavior as `-w`. `-w`/`-b` win if combined. |
 | Ignore EOL carriage return | | `--ignore-cr-at-eol` | Ignore a carriage return at end of line: a CRLF↔LF-only change drops out; a trailing-space or mid-line `\r` change still shows. The weakest whitespace flag — `-w`/`-b`/`--ignore-space-at-eol` each subsume it and win if combined. (Approximation vs Git: ALL trailing CRs are stripped before comparing, rather than Git's non-transitive allow-one-remaining-CR rule — only pathological multi-CR endings like `a\r\r\r` vs `a\r` differ, matching Git on the everyday CRLF cases.) |
 | Ignore blank lines | | `--ignore-blank-lines` | Ignore changes whose lines are all blank (truly empty): a change consisting only of added/removed empty lines is not reported (an added/deleted file whose only content is blank lines is still listed with zero counts), while a blank line near a real edit is shown in full. Re-diffs affected files (so `--stat`/`--name-only`/`--numstat`/JSON reflect the result); honors `-U<n>`. Composes with a whitespace flag (`-w`/`-b`/`--ignore-space-at-eol`/`--ignore-cr-at-eol`): under any whitespace flag an all-whitespace line counts as blank (matching Git's `xdl_blankline`). |
+| Ignore matching lines | `-I <REGEX>` | `--ignore-matching-lines=<REGEX>` | Ignore changes whose changed lines all match at least one supplied REGEX (repeatable; uses Rust `regex` dialect with bounded compilation). When every hunk of a modified file is suppressed, the file is omitted from unified diff, `--stat`, `--raw`, `--name-only`, `--name-status`, and `--exit-code`. Added, deleted, mode-changed, and unmerged entries remain listed in `--stat`, `--raw`, `--name-only`, `--name-status`, and `--quiet` even when all content lines match `-I` (unified patch header presentation for added/deleted files under `-I` is deferred; see `DEFER-DIFF-16`). Invalid or oversized regexes fail with `LBR-CLI-002` before scanning/output. |
 | Shortstat | | `--shortstat` | Show only the trailing summary line of `--stat` (files changed / insertions / deletions), omitting a clause when its count is zero. |
 | Summary | | `--summary` | Show a condensed summary of created/deleted files, detected renames, and mode changes (rename detection is on by default; `diff.renames=false` or `--no-renames` disables it). Plain content-only edits produce no line. |
 | Directory stat | `-X` | `--dirstat[=<param>,...]` | Show a per-directory distribution of changes instead of the patch. Parameters: `changes` (default; byte damage), `lines`, `files`, `noncumulative` (default), `cumulative`, and a percentage cut-off (default 3%, truncated after one decimal). Requires `=` for the value. `--cumulative` is a standalone synonym for `--dirstat=cumulative`; `--dirstat-by-file` is `--dirstat=files`. Only non-top-level directories are listed. |
@@ -284,8 +287,9 @@ libra diff --stat src/
 libra diff --raw -z
 libra diff --name-only --diff-filter=AM
 
-# Search changed file pairs by literal count or changed-line regex
+# Search changed file pairs by literal/regex count or changed-line regex
 libra diff -S'old_api' --name-only
+libra diff -S'foo[0-9]+' --pickaxe-regex --name-only
 libra diff -G'handler_v[0-9]+' --name-status
 
 # Show full patch object IDs with explicit path prefixes
@@ -301,8 +305,9 @@ libra diff -w
 # Ignore only changes in the amount of whitespace (a  b == a b)
 libra diff -b
 
-# Ignore changes that are only blank lines
+# Ignore changes that are only blank lines or match a regex
 libra diff --ignore-blank-lines
+libra diff -I'^# ' -I'TODO'
 
 # Save diff to a file
 libra diff --output my.patch
@@ -491,7 +496,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw metadata | `--raw` (`-z` supported) | `--raw` (`-z` supported) | N/A |
 | Change filter | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |
-| String pickaxe | `-S <STRING>` | `-S <STRING>` | N/A |
+| String pickaxe | `-S <STRING>` (plus `--pickaxe-regex`) | `-S <STRING>` (`--pickaxe-regex`) | N/A |
 | Regex pickaxe | `-G <REGEX>` (Rust regex dialect) | `-G <REGEX>` | N/A |
 | Compact stat | `--compact-summary` | `--compact-summary` | N/A |
 | Full patch IDs | `--full-index` (`--binary` implies it) | `--full-index` | N/A |
@@ -509,6 +514,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Ignore whitespace amount | `-b` / `--ignore-space-change` | `-b` / `--ignore-space-change` | N/A |
 | Ignore EOL whitespace | `--ignore-space-at-eol` | `--ignore-space-at-eol` | N/A |
 | Ignore blank lines | `--ignore-blank-lines` | `--ignore-blank-lines` | N/A |
+| Ignore matching lines | `-I <REGEX>` / `--ignore-matching-lines=<REGEX>` (repeatable; Rust regex dialect) | `-I <REGEX>` / `--ignore-matching-lines=<REGEX>` | N/A |
 | Color | Auto (terminal detection) | `--color` / `--no-color` | `--color` / `--no-color` |
 | Disallow external diff | `--no-ext-diff` (disables the configured `diff.external` driver, forcing the built-in engine) | `--no-ext-diff` | N/A |
 | External diff tool | `diff.external` + `--ext-diff` / `--no-ext-diff` | `diff.external` + `--ext-diff` / `--no-ext-diff` (GIT_EXTERNAL_DIFF protocol; patch output only) | `--tool <name>` |
@@ -528,7 +534,7 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 |----------|-----------------|------|
 | Outside a repository | `LBR-REPO-001` | 128 |
 | Invalid revision | `LBR-CLI-003` | 129 |
-| Invalid `-G` regular expression | `LBR-CLI-002` | 129 |
+| Invalid `-G`, `-S --pickaxe-regex`, or `-I` regular expression | `LBR-CLI-002` | 129 |
 | Failed to read the index or object store | `LBR-REPO-002` | 128 |
 | Failed to read a file | `LBR-IO-001` | 128 |
 | Failed to write the output file | `LBR-IO-002` | 128 |

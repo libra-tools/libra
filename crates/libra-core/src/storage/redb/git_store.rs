@@ -38,11 +38,12 @@ use crate::{
         codec::{decode_versioned, encode_versioned},
         error::{StorageBackendError, StorageResult},
         git_store::{
-            BridgePublicationPhase, BridgePublicationRecord, GitStore, NoteBatchOutcome, NoteCasOp,
-            NoteRecord, NoteWriteOutcome, ObjectHashKind, ObjectIndexRecord,
-            ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
-            RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
-            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
+            FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
+            NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
+            ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
+            REFLOG_HEAD_REF_NAME, RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry,
+            ReflogWrite, RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
             RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
             UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
@@ -50,10 +51,10 @@ use crate::{
             obliteration_fenced_read_error, obliteration_fenced_write_error,
             should_promote_object_index_type, update_ref_check_canonical_aliases,
             update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
-            validate_hex_oid, validate_non_empty_identifier, validate_note_cas_op,
-            validate_notes_ref, validate_object_index_record, validate_obliteration_request,
-            validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
-            validate_reflog_writes_for_key, validate_revision_ordinal_append,
+            validate_fenced_commit_request, validate_hex_oid, validate_non_empty_identifier,
+            validate_note_cas_op, validate_notes_ref, validate_object_index_record,
+            validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
+            validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_stored_head_oid,
             validate_update_ref_batch_commands, validate_worktree_filter,
         },
@@ -99,6 +100,8 @@ pub const GIT_REVISION_ORDINAL_BY_OID_CODEC_VERSION: u16 = 1;
 pub const GIT_REVISION_ORDINAL_META_CODEC_VERSION: u16 = 1;
 /// Current postcard codec version for cross-store `meta_generation` ledger (`RB-06b`).
 pub const GIT_META_GENERATION_CODEC_VERSION: u16 = 1;
+/// Current postcard codec version for `symbolic_reference` rows (`SY-01`/`SY-02`).
+pub const GIT_SYMBOLIC_REF_CODEC_VERSION: u16 = 1;
 
 /// Default bounded write-lock timeout for [`RedbGitStore`] (`30s`).
 pub const DEFAULT_GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -117,6 +120,7 @@ const REVISION_ORDINAL_BY_OID_INDEX_NAME: &str = "revision_ordinal_by_oid";
 const REVISION_ORDINAL_META_TABLE_NAME: &str = "revision_ordinal_meta";
 const META_GENERATION_TABLE_NAME: &str = "meta_generation";
 const META_CROSS_STORE_INTENT_TABLE_NAME: &str = "meta_cross_store_intent";
+const SYMBOLIC_REFERENCE_TABLE_NAME: &str = "symbolic_reference";
 
 const SEQ_KEY_REFLOG: &str = "reflog";
 const SEQ_KEY_REF_GEN_PREFIX: &str = "ref_gen\0";
@@ -194,6 +198,51 @@ pub const META_GENERATION_TABLE: TableDefinition<'static, &str, &[u8]> =
 /// (`ADR-RB-06`, `RB-06b`).
 pub const META_CROSS_STORE_INTENT_TABLE: TableDefinition<'static, u64, &[u8]> =
     TableDefinition::new(META_CROSS_STORE_INTENT_TABLE_NAME);
+
+/// Generic symbolic references (`(name, worktree_scope) -> versioned SymbolicRefStoredRow`,
+/// Issue #556 / SY-01..SY-05).
+///
+/// Created lazily on first symbolic reference write so freshly created
+/// `git.redb` files keep exact 61-table repository manifest parity and stores
+/// without generic symbolic refs open cleanly with zero table creation.
+pub const SYMBOLIC_REFERENCE_TABLE: TableDefinition<'static, (&str, &str), &[u8]> =
+    TableDefinition::new(SYMBOLIC_REFERENCE_TABLE_NAME);
+
+/// Outcome of an atomic symbolic mutation on `refs/remotes/<remote>/HEAD` (`SY-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedbRemoteHeadSymbolicOutcome {
+    /// Symbolic remote HEAD row was created, updated, or deleted.
+    Applied,
+    /// Existing row is a direct (detached OID) remote HEAD and was left untouched.
+    BlockedByDirect,
+    /// No remote HEAD row existed.
+    NotFound,
+}
+
+/// Result of resolving a symbolic ref inside one Redb `ReadTransaction` snapshot (`SY-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedbResolvedSymbolicRef {
+    pub immediate_target: String,
+    pub final_target: String,
+    pub hops: usize,
+    pub target_is_direct: bool,
+}
+
+/// Typed resolution failure from [`RedbGitStore::resolve_symbolic_ref_snapshot`] (`SY-07`).
+#[derive(Debug)]
+pub enum RedbSymbolicResolveError {
+    NotSymbolic { name: String },
+    Cycle { start: String, repeated: String },
+    MaxDepthExceeded { start: String, max_depth: usize },
+    DetachedHeadTarget { start: String, target: String },
+    Corrupt(String),
+    Storage(StorageBackendError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SymbolicRefStoredRow {
+    target: String,
+}
 
 static GIT_STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1742,6 +1791,12 @@ impl RedbGitStore {
             }
         }
 
+        // Enforce SY-14 cross-table occupancy & `/` hierarchy exclusivity
+        // against `SYMBOLIC_REFERENCE_TABLE` inside the same WriteTransaction.
+        if new_target.is_some() {
+            check_ref_key_against_symbolic_table_in_wtx(wtx, key)?;
+        }
+
         // Apply reference mutation and advance per-ref generation counter when
         // the stored reference target actually changes.
         let ref_changed = actual.as_ref() != new_target;
@@ -2709,6 +2764,35 @@ impl GitStore for RedbGitStore {
                 .get(new_encoded_key)
                 .map_err(|err| map_redb_storage_err(err, "read destination branch ref"))?
                 .is_some();
+            // SY-05: check whether destination `refs/heads/<new_name>` is a
+            // symbolic ref. A live symref requires `-M` (`force`), while a
+            // broken/dangling/self symref is replaced directly in the same
+            // WriteTransaction.
+            let dst_symref_full = format!("refs/heads/{}", req_owned.new_name);
+            let mut replace_dst_symref = false;
+            if !destination_existed && has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                let sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open symbolic_reference table for branch rename")
+                })?;
+                if sym_table
+                    .get((dst_symref_full.as_str(), ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "read destination symbolic_reference for rename")
+                    })?
+                    .is_some()
+                {
+                    let is_live = is_symref_live_in_tables(
+                        &ref_table,
+                        &sym_table,
+                        &dst_symref_full,
+                        req_owned.current_worktree_id.as_deref(),
+                    )?;
+                    if is_live && !req_owned.force {
+                        return Ok((false, RenameBranchOutcome::DestinationExists));
+                    }
+                    replace_dst_symref = true;
+                }
+            }
             if destination_existed {
                 if crate::internal::branch::is_locked_branch(&req_owned.new_name) {
                     return Ok((false, RenameBranchOutcome::DestinationLocked));
@@ -2806,6 +2890,20 @@ impl GitStore for RedbGitStore {
 
             // Atomically write new branch ref, delete old branch ref, and
             // re-point current worktree HEAD if attached to old_name.
+            if replace_dst_symref {
+                let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                    map_redb_table_err(
+                        err,
+                        "open symbolic_reference table to remove replaced destination",
+                    )
+                })?;
+                let _ = sym_table
+                    .remove((dst_symref_full.as_str(), ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "delete replaced destination symbolic_reference")
+                    })?;
+            }
+            check_ref_key_against_symbolic_table_in_wtx(wtx, &new_key)?;
             let encoded_new_target = encode_versioned(
                 GIT_REF_CODEC_VERSION,
                 &RefTargetStored {
@@ -3794,6 +3892,26 @@ impl GitStore for RedbGitStore {
                 }
             }
 
+            // Phase 2: Enforce SY-14 cross-table exclusivity against
+            // `SYMBOLIC_REFERENCE_TABLE` BEFORE applying any ref mutations so
+            // conflicts abort the entire batch with zero partial writes.
+            if has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                for (key, new_target, changed) in &ref_mutations {
+                    if *changed
+                        && new_target.is_some()
+                        && let Err(err) = check_ref_key_against_symbolic_table_in_wtx(wtx, key)
+                    {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: None,
+                                rejection: UpdateRefBatchRejection::Storage(err.to_string()),
+                            },
+                        ));
+                    }
+                }
+            }
+
             // Phase 2: Apply ALL reference mutations inside the SAME WriteTransaction.
             for (key, new_target, changed) in &ref_mutations {
                 if !changed {
@@ -3915,6 +4033,281 @@ impl GitStore for RedbGitStore {
             }
 
             Ok((true, UpdateRefBatchOutcome::Applied(outcomes)))
+        })
+        .await
+    }
+
+    async fn publish_commit_fenced_atomic(
+        &self,
+        req: &FencedCommitRequest,
+    ) -> StorageResult<FencedCommitOutcome> {
+        validate_fenced_commit_request(req)?;
+        let req_owned = req.clone();
+        self.run_write_conditional(move |wtx| {
+            let zero_oid = ObjectHash::zero_str(req_owned.hash_kind);
+            let mut ref_table = wtx.open_table(REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open reference table for fenced commit publish")
+            })?;
+
+            let scoped_head = match read_scoped_head_in_ref_table(
+                &ref_table,
+                req_owned.worktree_id.as_deref(),
+                req_owned.hash_kind,
+            )? {
+                Ok(head) => head,
+                Err(UpdateRefBatchRejection::Storage(detail)) => {
+                    return Err(StorageBackendError::BackendInternal { detail });
+                }
+                Err(other) => {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: format!("failed to read scoped HEAD: {other:?}"),
+                    });
+                }
+            };
+
+            if let Some(expected_ref) = &req_owned.expected_head_ref {
+                let ref_matches = match (expected_ref, &scoped_head) {
+                    (FencedExpectedHeadRef::Branch(expected), RefTarget::Symbolic(actual)) => {
+                        actual == expected
+                    }
+                    (FencedExpectedHeadRef::Detached, RefTarget::Direct(_)) => true,
+                    _ => false,
+                };
+                if !ref_matches {
+                    return Ok((
+                        false,
+                        FencedCommitOutcome::FenceChanged {
+                            detail: "HEAD reference drifted from expected commit fence".to_string(),
+                        },
+                    ));
+                }
+            }
+
+            let (updated_key, ref_changed, branch_opt, previous_oid, reflog_writes_plan) =
+                match scoped_head {
+                    RefTarget::Symbolic(branch_name) => {
+                        let existing_oid =
+                            match read_local_branch_oid_in_ref_table(&ref_table, &branch_name)? {
+                                Ok(v) => v,
+                                Err(UpdateRefBatchRejection::Storage(detail)) => {
+                                    return Err(StorageBackendError::BackendInternal { detail });
+                                }
+                                Err(other) => {
+                                    return Err(StorageBackendError::BackendInternal {
+                                        detail: format!(
+                                            "failed to read local branch '{branch_name}': {other:?}"
+                                        ),
+                                    });
+                                }
+                            };
+                        if let Some(expected_parent) = &req_owned.expected_parent {
+                            let parent_matches = match expected_parent {
+                                FencedExpectedParent::Commit(oid) => {
+                                    existing_oid.as_deref() == Some(oid.as_str())
+                                }
+                                FencedExpectedParent::Unborn => existing_oid.is_none(),
+                            };
+                            if !parent_matches {
+                                return Ok((
+                                    false,
+                                    FencedCommitOutcome::FenceChanged {
+                                        detail: format!(
+                                            "branch '{branch_name}' drifted from expected parent commit fence"
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
+                        if let Some(other) = find_checked_out_elsewhere_in_ref_table(
+                            &ref_table,
+                            &branch_name,
+                            req_owned.worktree_id.as_deref(),
+                        )? {
+                            return Ok((
+                                false,
+                                FencedCommitOutcome::CheckedOutElsewhere {
+                                    branch: branch_name,
+                                    worktree: other,
+                                },
+                            ));
+                        }
+
+                        // Enforce local branch D/F namespace exclusivity inside the same WriteTransaction.
+                        let mut live_names = Vec::new();
+                        let range = ref_table
+                            .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+                            .map_err(|err| {
+                                map_redb_storage_err(
+                                    err,
+                                    "scan local branches for fenced commit D/F check",
+                                )
+                            })?;
+                        for entry in range {
+                            let (k, _) = entry.map_err(|err| {
+                                map_redb_storage_err(
+                                    err,
+                                    "read local branch key during fenced commit D/F check",
+                                )
+                            })?;
+                            live_names.push(k.value().2.to_string());
+                        }
+                        if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                            &branch_name,
+                            live_names.iter().map(String::as_str),
+                            Some(branch_name.as_str()),
+                        ) {
+                            return Err(StorageBackendError::RefNamespaceConflict {
+                                target: branch_name,
+                                conflicting,
+                            });
+                        }
+
+                        let branch_key = RefKey::LocalBranch {
+                            name: branch_name.clone(),
+                        };
+                        validate_ref_key(&branch_key)?;
+                        let new_target = RefTarget::Direct(req_owned.commit_id.clone());
+                        validate_ref_target(&branch_key, &new_target)?;
+                        let changed = existing_oid.as_deref() != Some(req_owned.commit_id.as_str());
+                        if changed {
+                            check_ref_key_against_symbolic_table_in_wtx(wtx, &branch_key)?;
+                            let encoded_val = encode_versioned(
+                                GIT_REF_CODEC_VERSION,
+                                &RefTargetStored { target: new_target },
+                            )?;
+                            ref_table
+                                .insert(encode_ref_key(&branch_key), encoded_val.as_slice())
+                                .map_err(|err| {
+                                    map_redb_storage_err(
+                                        err,
+                                        "write local branch in fenced commit publish",
+                                    )
+                                })?;
+                        }
+                        let old_oid = existing_oid.clone().unwrap_or(zero_oid);
+                        let logs = vec![
+                            (
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_oid.clone(),
+                                req_owned.worktree_id.clone(),
+                            ),
+                            (format!("refs/heads/{branch_name}"), old_oid, None),
+                        ];
+                        (branch_key, changed, Some(branch_name), existing_oid, logs)
+                    }
+                    RefTarget::Direct(current_oid) => {
+                        if let Some(expected_parent) = &req_owned.expected_parent {
+                            let parent_matches = match expected_parent {
+                                FencedExpectedParent::Commit(oid) => current_oid == *oid,
+                                FencedExpectedParent::Unborn => false,
+                            };
+                            if !parent_matches {
+                                return Ok((
+                                    false,
+                                    FencedCommitOutcome::FenceChanged {
+                                        detail:
+                                            "detached HEAD drifted from expected parent commit fence"
+                                                .to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                        let head_key = RefKey::LocalHead {
+                            worktree_id: req_owned.worktree_id.clone(),
+                        };
+                        validate_ref_key(&head_key)?;
+                        let new_target = RefTarget::Direct(req_owned.commit_id.clone());
+                        validate_ref_target(&head_key, &new_target)?;
+                        let changed = current_oid != req_owned.commit_id;
+                        if changed {
+                            check_ref_key_against_symbolic_table_in_wtx(wtx, &head_key)?;
+                            let encoded_val = encode_versioned(
+                                GIT_REF_CODEC_VERSION,
+                                &RefTargetStored { target: new_target },
+                            )?;
+                            ref_table
+                                .insert(encode_ref_key(&head_key), encoded_val.as_slice())
+                                .map_err(|err| {
+                                    map_redb_storage_err(
+                                        err,
+                                        "write detached HEAD in fenced commit publish",
+                                    )
+                                })?;
+                        }
+                        let logs = vec![(
+                            REFLOG_HEAD_REF_NAME.to_string(),
+                            current_oid.clone(),
+                            req_owned.worktree_id.clone(),
+                        )];
+                        (head_key, changed, None, Some(current_oid), logs)
+                    }
+                };
+
+            drop(ref_table);
+
+            if ref_changed {
+                bump_ref_gen_in_wtx(wtx, &updated_key)?;
+            }
+
+            let committer_name = match &req_owned.reflog_meta.committer_name {
+                Some(name) => name.clone(),
+                None => read_config_value_in_wtx(wtx, "user.name")?
+                    .unwrap_or_else(|| "mega".to_string()),
+            };
+            let committer_email = match &req_owned.reflog_meta.committer_email {
+                Some(email) => email.clone(),
+                None => read_config_value_in_wtx(wtx, "user.email")?
+                    .unwrap_or_else(|| "admin@mega.org".to_string()),
+            };
+
+            let marker = encode_versioned(GIT_REFLOG_INDEX_CODEC_VERSION, &ReflogIndexMarker)?;
+            let mut reflog_table = wtx.open_table(REFLOG_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open reflog table for fenced commit publish")
+            })?;
+            let mut idx_table = wtx.open_table(REFLOG_BY_REF_INDEX).map_err(|err| {
+                map_redb_table_err(err, "open reflog_by_ref index for fenced commit publish")
+            })?;
+            for (ref_name, old_oid, wt_id) in reflog_writes_plan {
+                let id = next_reflog_id(wtx)?;
+                let wt_scope = wt_id.clone().unwrap_or_default();
+                let ref_name_idx = ref_name.clone();
+                let encoded = encode_versioned(
+                    GIT_REFLOG_CODEC_VERSION,
+                    &ReflogStoredRow {
+                        ref_name,
+                        old_oid,
+                        new_oid: req_owned.commit_id.clone(),
+                        timestamp: req_owned.reflog_meta.timestamp,
+                        committer_name: committer_name.clone(),
+                        committer_email: committer_email.clone(),
+                        action: req_owned.reflog_meta.action.clone(),
+                        message: req_owned.reflog_meta.message.clone(),
+                        worktree_id: wt_id,
+                    },
+                )?;
+                reflog_table.insert(id, encoded.as_slice()).map_err(|err| {
+                    map_redb_storage_err(err, "insert reflog entry in fenced commit publish")
+                })?;
+                idx_table
+                    .insert(
+                        (ref_name_idx.as_str(), wt_scope.as_str(), id),
+                        marker.as_slice(),
+                    )
+                    .map_err(|err| {
+                        map_redb_storage_err(
+                            err,
+                            "insert reflog_by_ref index in fenced commit publish",
+                        )
+                    })?;
+            }
+
+            Ok((
+                true,
+                FencedCommitOutcome::Applied {
+                    branch: branch_opt,
+                    previous_oid,
+                },
+            ))
         })
         .await
     }
@@ -5417,4 +5810,1139 @@ fn clear_revision_ordinals_for_ref(
             .map_err(|err| map_redb_storage_err(err, "remove old revision_ordinal_by_oid row"))?;
     }
     Ok(())
+}
+
+const REDB_MAX_SYMBOLIC_REF_DEPTH: usize = 32;
+
+fn decode_symbolic_ref_row(bytes: &[u8]) -> StorageResult<SymbolicRefStoredRow> {
+    decode_versioned(bytes, GIT_SYMBOLIC_REF_CODEC_VERSION)
+}
+
+fn has_table_in_wtx(wtx: &WriteTransaction, table_name: &str) -> StorageResult<bool> {
+    let tables = wtx
+        .list_tables()
+        .map_err(|err| map_redb_storage_err(err, "list tables in write transaction"))?;
+    Ok(tables.into_iter().any(|handle| handle.name() == table_name))
+}
+
+fn symbolic_scope_key<'a>(name: &str, worktree_id: Option<&'a str>) -> &'a str {
+    if name.starts_with("refs/") {
+        ""
+    } else {
+        worktree_id.unwrap_or("")
+    }
+}
+
+fn remote_head_remote_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("refs/remotes/")?;
+    let remote = rest.strip_suffix("/HEAD")?;
+    (!remote.is_empty() && !remote.contains('/')).then_some(remote)
+}
+
+fn ref_ancestors(name: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for (idx, byte) in name.bytes().enumerate() {
+        if byte == b'/' && idx > 0 {
+            out.push(&name[..idx]);
+        }
+    }
+    out
+}
+
+fn ref_key_canonical_and_scope(key: &RefKey) -> (String, Option<&str>) {
+    match key {
+        RefKey::LocalHead { worktree_id } => ("HEAD".to_string(), worktree_id.as_deref()),
+        RefKey::RemoteHead { remote } => (format!("refs/remotes/{remote}/HEAD"), None),
+        RefKey::LocalBranch { name } => {
+            if name.starts_with("refs/") {
+                (name.clone(), None)
+            } else {
+                (format!("refs/heads/{name}"), None)
+            }
+        }
+        RefKey::RemoteBranch { remote, name } => {
+            let prefix = format!("refs/remotes/{remote}/");
+            if name.starts_with(&prefix) {
+                (name.clone(), None)
+            } else {
+                (format!("{prefix}{name}"), None)
+            }
+        }
+        RefKey::Tag { name } => (name.clone(), None),
+    }
+}
+
+fn check_ref_key_against_symbolic_table_in_wtx(
+    wtx: &WriteTransaction,
+    key: &RefKey,
+) -> StorageResult<()> {
+    if !has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+        return Ok(());
+    }
+    let sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+        map_redb_table_err(err, "open symbolic_reference table for conflict check")
+    })?;
+    let (canonical, scope_opt) = ref_key_canonical_and_scope(key);
+    let is_local_head = matches!(key, RefKey::LocalHead { .. });
+    let scope_str = scope_opt.unwrap_or("");
+
+    if is_local_head {
+        if sym_table
+            .get(("HEAD", scope_str))
+            .map_err(|err| {
+                map_redb_storage_err(err, "check HEAD conflict against symbolic_reference")
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail:
+                    "SY-14 guard: local HEAD row conflicts with existing symbolic_reference row"
+                        .to_string(),
+            });
+        }
+        let range = sym_table
+            .range(("HEAD/", "")..("HEAD0", ""))
+            .map_err(|err| {
+                map_redb_storage_err(err, "check HEAD child conflict against symbolic_reference")
+            })?;
+        for entry in range {
+            let (k, _) = entry.map_err(|err| {
+                map_redb_storage_err(err, "read symbolic_reference during HEAD child check")
+            })?;
+            if k.value().1 == scope_str {
+                return Err(StorageBackendError::BackendInternal {
+                    detail:
+                        "SY-14 guard: local HEAD row conflicts with existing symbolic_reference row"
+                            .to_string(),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Exact match on shared ref name.
+    if sym_table
+        .get((canonical.as_str(), ""))
+        .map_err(|err| {
+            map_redb_storage_err(err, "check exact conflict against symbolic_reference")
+        })?
+        .is_some()
+    {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: reference '{canonical}' conflicts with existing symbolic_reference row"
+            ),
+        });
+    }
+
+    // Ancestor match (`s.name` is a `/` parent of `canonical`).
+    for anc in ref_ancestors(&canonical) {
+        if sym_table
+            .get((anc, ""))
+            .map_err(|err| {
+                map_redb_storage_err(err, "check parent conflict against symbolic_reference")
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: reference '{canonical}' conflicts with parent symbolic_reference '{anc}'"
+                ),
+            });
+        }
+    }
+
+    // Descendant match (`s.name` starts with `canonical || '/'`).
+    let child_lo = format!("{canonical}/");
+    let child_hi = format!("{canonical}0");
+    let range = sym_table
+        .range((child_lo.as_str(), "")..(child_hi.as_str(), ""))
+        .map_err(|err| {
+            map_redb_storage_err(err, "check child conflict against symbolic_reference")
+        })?;
+    if let Some(entry) = range.into_iter().next() {
+        let (k, _) = entry.map_err(|err| {
+            map_redb_storage_err(err, "read child symbolic_reference during conflict check")
+        })?;
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "SY-14 guard: reference '{canonical}' conflicts with child symbolic_reference '{}'",
+                k.value().0
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn check_symbolic_ref_conflicts_in_wtx(
+    ref_table: &redb::Table<'_, (u8, &'static str, &'static str), &'static [u8]>,
+    sym_table: &redb::Table<'_, (&'static str, &'static str), &'static [u8]>,
+    name: &str,
+    scope_str: &str,
+) -> StorageResult<()> {
+    let is_shared = name.starts_with("refs/");
+    let effective_scope = if is_shared { "" } else { scope_str };
+
+    // 1. Self-table `/` parent/child conflicts (same-name upsert is allowed).
+    for anc in ref_ancestors(name) {
+        let anc_scope = if anc.starts_with("refs/") {
+            ""
+        } else {
+            effective_scope
+        };
+        if sym_table
+            .get((anc, anc_scope))
+            .map_err(|err| {
+                map_redb_storage_err(err, "check parent conflict in symbolic_reference")
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with parent symbolic_reference '{anc}'"
+                ),
+            });
+        }
+    }
+    let child_lo = format!("{name}/");
+    let child_hi = format!("{name}0");
+    {
+        let range = sym_table
+            .range((child_lo.as_str(), "")..(child_hi.as_str(), ""))
+            .map_err(|err| {
+                map_redb_storage_err(err, "check child conflict in symbolic_reference")
+            })?;
+        for entry in range {
+            let (k, _) = entry.map_err(|err| {
+                map_redb_storage_err(err, "read child symbolic_reference during self check")
+            })?;
+            let (found_name, found_scope) = k.value();
+            if is_shared || found_scope == effective_scope {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with child symbolic_reference '{found_name}'"
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Cross-table conflicts against `REFERENCE_TABLE`.
+    if !is_shared {
+        if name == "HEAD" || name.starts_with("HEAD/") {
+            let head_key = RefKey::LocalHead {
+                worktree_id: (!effective_scope.is_empty()).then(|| effective_scope.to_string()),
+            };
+            if ref_table
+                .get(encode_ref_key(&head_key))
+                .map_err(|err| {
+                    map_redb_storage_err(err, "check local HEAD conflict for symbolic_reference")
+                })?
+                .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with local HEAD row"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Shared `refs/*` vs local branches (`refs/heads/*`).
+    if name == "refs" || name == "refs/heads" {
+        let mut range = ref_table
+            .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check local branch subtree conflict for symbolic_reference",
+                )
+            })?;
+        if let Some(entry) = range.next() {
+            let _ = entry.map_err(|err| {
+                map_redb_storage_err(err, "read local branch during subtree conflict check")
+            })?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with existing local branch"
+                ),
+            });
+        }
+    } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+        // Exact local branch conflict.
+        if ref_table
+            .get((REF_TAG_LOCAL_BRANCH, "", branch))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check exact local branch conflict for symbolic_reference",
+                )
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with existing direct branch '{branch}'"
+                ),
+            });
+        }
+        // Ancestor local branch conflict (`refs/heads/a` blocks `refs/heads/a/b`).
+        for anc in ref_ancestors(branch) {
+            if ref_table
+                .get((REF_TAG_LOCAL_BRANCH, "", anc))
+                .map_err(|err| {
+                    map_redb_storage_err(
+                        err,
+                        "check parent local branch conflict for symbolic_reference",
+                    )
+                })?
+                .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with parent local branch '{anc}'"
+                    ),
+                });
+            }
+        }
+        // Child local branch conflict (`refs/heads/a/b` blocks `refs/heads/a`).
+        let b_lo = format!("{branch}/");
+        let b_hi = format!("{branch}0");
+        let mut range = ref_table
+            .range(
+                (REF_TAG_LOCAL_BRANCH, "", b_lo.as_str())
+                    ..(REF_TAG_LOCAL_BRANCH, "", b_hi.as_str()),
+            )
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check child local branch conflict for symbolic_reference",
+                )
+            })?;
+        if let Some(entry) = range.next() {
+            let _ = entry.map_err(|err| {
+                map_redb_storage_err(err, "read child local branch during conflict check")
+            })?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with child local branch"
+                ),
+            });
+        }
+    } else if name.starts_with("refs/") {
+        // Cross-table conflict with custom `refs/*` rows stored under
+        // `REF_TAG_LOCAL_BRANCH` (mirrors SQLite trigger `SY-14` lines 506-550).
+        if ref_table
+            .get((REF_TAG_LOCAL_BRANCH, "", name))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check exact custom ref conflict for symbolic_reference",
+                )
+            })?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with custom ref in reference"
+                ),
+            });
+        }
+        for anc in ref_ancestors(name) {
+            if ref_table
+                .get((REF_TAG_LOCAL_BRANCH, "", anc))
+                .map_err(|err| {
+                    map_redb_storage_err(
+                        err,
+                        "check parent custom ref conflict for symbolic_reference",
+                    )
+                })?
+                .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with custom ref in reference"
+                    ),
+                });
+            }
+        }
+        let c_lo = format!("{name}/");
+        let c_hi = format!("{name}0");
+        let mut range = ref_table
+            .range(
+                (REF_TAG_LOCAL_BRANCH, "", c_lo.as_str())
+                    ..(REF_TAG_LOCAL_BRANCH, "", c_hi.as_str()),
+            )
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check child custom ref conflict for symbolic_reference",
+                )
+            })?;
+        if let Some(entry) = range.next() {
+            let _ = entry.map_err(|err| {
+                map_redb_storage_err(err, "read child custom ref during conflict check")
+            })?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with custom ref in reference"
+                ),
+            });
+        }
+    }
+
+    // Shared `refs/*` vs remote branches & remote HEAD (`refs/remotes/*`).
+    if name == "refs" || name == "refs/remotes" {
+        let mut remote_heads = ref_table
+            .range((REF_TAG_REMOTE_HEAD, "", "")..(REF_TAG_LOCAL_BRANCH, "", ""))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check remote HEAD subtree conflict for symbolic_reference",
+                )
+            })?;
+        if let Some(entry) = remote_heads.next() {
+            let _ = entry.map_err(|err| {
+                map_redb_storage_err(err, "read remote HEAD during subtree conflict check")
+            })?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with existing remote HEAD"
+                ),
+            });
+        }
+        let mut remote_branches = ref_table
+            .range((REF_TAG_REMOTE_BRANCH, "", "")..(REF_TAG_TAG, "", ""))
+            .map_err(|err| {
+                map_redb_storage_err(
+                    err,
+                    "check remote branch subtree conflict for symbolic_reference",
+                )
+            })?;
+        if let Some(entry) = remote_branches.next() {
+            let _ = entry.map_err(|err| {
+                map_redb_storage_err(err, "read remote branch during subtree conflict check")
+            })?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with existing remote branch"
+                ),
+            });
+        }
+    } else if let Some(rest) = name.strip_prefix("refs/remotes/") {
+        // Check remote HEAD exact / parent / child.
+        if !rest.contains('/') {
+            // `refs/remotes/<remote>`: conflicts with `refs/remotes/<remote>/HEAD` or any branch on `<remote>`.
+            if ref_table
+                .get((REF_TAG_REMOTE_HEAD, rest, ""))
+                .map_err(|err| map_redb_storage_err(err, "check remote HEAD child conflict"))?
+                .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with remote HEAD"
+                    ),
+                });
+            }
+            let r_hi = format!("{rest}\0");
+            let mut rb = ref_table
+                .range(
+                    (REF_TAG_REMOTE_BRANCH, rest, "")..(REF_TAG_REMOTE_BRANCH, r_hi.as_str(), ""),
+                )
+                .map_err(|err| map_redb_storage_err(err, "check remote branch child conflict"))?;
+            if let Some(entry) = rb.next() {
+                let _ = entry.map_err(|err| {
+                    map_redb_storage_err(err, "read remote branch during child conflict check")
+                })?;
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with remote branch"
+                    ),
+                });
+            }
+        } else if let Some((remote, branch)) = rest.split_once('/') {
+            if (branch == "HEAD" || branch.starts_with("HEAD/"))
+                && ref_table
+                    .get((REF_TAG_REMOTE_HEAD, remote, ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(
+                            err,
+                            "check remote HEAD conflict for symbolic_reference",
+                        )
+                    })?
+                    .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with remote HEAD"
+                    ),
+                });
+            }
+            // Check exact, ancestor, and child remote branch for every possible `(remote, branch)` split.
+            for (slash_idx, byte) in rest.bytes().enumerate() {
+                if byte != b'/' || slash_idx == 0 || slash_idx + 1 >= rest.len() {
+                    continue;
+                }
+                let r = &rest[..slash_idx];
+                let b = &rest[slash_idx + 1..];
+                for candidate in [b, name] {
+                    if ref_table
+                        .get((REF_TAG_REMOTE_BRANCH, r, candidate))
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "check exact remote branch conflict")
+                        })?
+                        .is_some()
+                    {
+                        return Err(StorageBackendError::BackendInternal {
+                            detail: format!(
+                                "SY-14 guard: symbolic_reference '{name}' conflicts with existing remote branch"
+                            ),
+                        });
+                    }
+                    let c_lo = format!("{candidate}/");
+                    let c_hi = format!("{candidate}0");
+                    let mut range = ref_table
+                        .range(
+                            (REF_TAG_REMOTE_BRANCH, r, c_lo.as_str())
+                                ..(REF_TAG_REMOTE_BRANCH, r, c_hi.as_str()),
+                        )
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "check child remote branch conflict")
+                        })?;
+                    if let Some(entry) = range.next() {
+                        let _ = entry.map_err(|err| {
+                            map_redb_storage_err(
+                                err,
+                                "read child remote branch during conflict check",
+                            )
+                        })?;
+                        return Err(StorageBackendError::BackendInternal {
+                            detail: format!(
+                                "SY-14 guard: symbolic_reference '{name}' conflicts with child remote branch"
+                            ),
+                        });
+                    }
+                }
+                for anc in ref_ancestors(b) {
+                    let full_anc = format!("refs/remotes/{r}/{anc}");
+                    for candidate in [anc, full_anc.as_str()] {
+                        if ref_table
+                            .get((REF_TAG_REMOTE_BRANCH, r, candidate))
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "check parent remote branch conflict")
+                            })?
+                            .is_some()
+                        {
+                            return Err(StorageBackendError::BackendInternal {
+                                detail: format!(
+                                    "SY-14 guard: symbolic_reference '{name}' conflicts with parent remote branch"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Shared `refs/*` vs tags (`refs/tags/*`).
+    if name == "refs" || name == "refs/tags" {
+        let mut range = ref_table
+            .range((REF_TAG_TAG, "", "")..)
+            .map_err(|err| map_redb_storage_err(err, "check tag subtree conflict"))?;
+        if let Some(entry) = range.next() {
+            let (k, _) = entry.map_err(|err| {
+                map_redb_storage_err(err, "read tag during subtree conflict check")
+            })?;
+            if k.value().0 == REF_TAG_TAG {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with existing tag"
+                    ),
+                });
+            }
+        }
+    } else if name.starts_with("refs/tags/") {
+        if ref_table
+            .get((REF_TAG_TAG, "", name))
+            .map_err(|err| map_redb_storage_err(err, "check exact tag conflict"))?
+            .is_some()
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with existing tag"
+                ),
+            });
+        }
+        for anc in ref_ancestors(name) {
+            if anc.starts_with("refs/tags/")
+                && ref_table
+                    .get((REF_TAG_TAG, "", anc))
+                    .map_err(|err| map_redb_storage_err(err, "check parent tag conflict"))?
+                    .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "SY-14 guard: symbolic_reference '{name}' conflicts with parent tag"
+                    ),
+                });
+            }
+        }
+        let t_lo = format!("{name}/");
+        let t_hi = format!("{name}0");
+        let mut range = ref_table
+            .range((REF_TAG_TAG, "", t_lo.as_str())..(REF_TAG_TAG, "", t_hi.as_str()))
+            .map_err(|err| map_redb_storage_err(err, "check child tag conflict"))?;
+        if let Some(entry) = range.next() {
+            let _ = entry
+                .map_err(|err| map_redb_storage_err(err, "read child tag during conflict check"))?;
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "SY-14 guard: symbolic_reference '{name}' conflicts with child tag"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn direct_ref_exists_in_table<T>(ref_table: &T, name: &str) -> StorageResult<bool>
+where
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+{
+    if let Some(branch) = name.strip_prefix("refs/heads/") {
+        if branch.is_empty() {
+            return Ok(false);
+        }
+        return Ok(ref_table
+            .get((REF_TAG_LOCAL_BRANCH, "", branch))
+            .map_err(|err| map_redb_storage_err(err, "read direct local branch in snapshot"))?
+            .is_some());
+    }
+    if let Some(rest) = name.strip_prefix("refs/remotes/") {
+        for (slash_idx, byte) in rest.bytes().enumerate() {
+            if byte != b'/' || slash_idx == 0 || slash_idx + 1 >= rest.len() {
+                continue;
+            }
+            let r = &rest[..slash_idx];
+            let b = &rest[slash_idx + 1..];
+            if ref_table
+                .get((REF_TAG_REMOTE_BRANCH, r, b))
+                .map_err(|err| map_redb_storage_err(err, "read direct remote branch in snapshot"))?
+                .is_some()
+                || ref_table
+                    .get((REF_TAG_REMOTE_BRANCH, r, name))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "read direct full remote branch in snapshot")
+                    })?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if name.starts_with("refs/tags/") {
+        return Ok(ref_table
+            .get((REF_TAG_TAG, "", name))
+            .map_err(|err| map_redb_storage_err(err, "read direct tag in snapshot"))?
+            .is_some());
+    }
+    if name.starts_with("refs/") {
+        return Ok(ref_table
+            .get((REF_TAG_LOCAL_BRANCH, "", name))
+            .map_err(|err| map_redb_storage_err(err, "read direct custom ref in snapshot"))?
+            .is_some());
+    }
+    Ok(false)
+}
+
+enum RedbInternalHop {
+    Symbolic(String),
+    Direct,
+    DetachedHead,
+    Missing,
+}
+
+fn inspect_hop_in_tables<R, S>(
+    ref_table: &R,
+    sym_table: Option<&S>,
+    name: &str,
+    worktree_id: Option<&str>,
+) -> Result<RedbInternalHop, RedbSymbolicResolveError>
+where
+    R: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    S: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+{
+    if name == "HEAD" {
+        let key = RefKey::LocalHead {
+            worktree_id: worktree_id.map(ToOwned::to_owned),
+        };
+        let Some(guard) = ref_table.get(encode_ref_key(&key)).map_err(|err| {
+            RedbSymbolicResolveError::Storage(map_redb_storage_err(
+                err,
+                "read local HEAD in symbolic ref snapshot",
+            ))
+        })?
+        else {
+            return Ok(RedbInternalHop::Missing);
+        };
+        let target = decode_ref_target(guard.value()).map_err(|err| {
+            RedbSymbolicResolveError::Corrupt(format!("corrupt local HEAD row: {err}"))
+        })?;
+        return Ok(match target {
+            RefTarget::Symbolic(branch) => {
+                if branch.trim().is_empty() {
+                    return Err(RedbSymbolicResolveError::Corrupt(
+                        "local symbolic HEAD has empty branch name".to_string(),
+                    ));
+                }
+                RedbInternalHop::Symbolic(format!("refs/heads/{branch}"))
+            }
+            RefTarget::Direct(_) => RedbInternalHop::DetachedHead,
+        });
+    }
+
+    if let Some(remote) = remote_head_remote_name(name) {
+        let key = RefKey::RemoteHead {
+            remote: remote.to_string(),
+        };
+        let Some(guard) = ref_table.get(encode_ref_key(&key)).map_err(|err| {
+            RedbSymbolicResolveError::Storage(map_redb_storage_err(
+                err,
+                "read remote HEAD in symbolic ref snapshot",
+            ))
+        })?
+        else {
+            return Ok(RedbInternalHop::Missing);
+        };
+        let target = decode_ref_target(guard.value()).map_err(|err| {
+            RedbSymbolicResolveError::Corrupt(format!("corrupt remote HEAD row: {err}"))
+        })?;
+        return Ok(match target {
+            RefTarget::Symbolic(branch) => {
+                if branch.trim().is_empty() {
+                    return Err(RedbSymbolicResolveError::Corrupt(format!(
+                        "symbolic remote HEAD for '{remote}' has empty branch name"
+                    )));
+                }
+                RedbInternalHop::Symbolic(format!("refs/remotes/{remote}/{branch}"))
+            }
+            RefTarget::Direct(_) => RedbInternalHop::DetachedHead,
+        });
+    }
+
+    if let Some(sym) = sym_table {
+        let scope_key = symbolic_scope_key(name, worktree_id);
+        if let Some(guard) = sym.get((name, scope_key)).map_err(|err| {
+            RedbSymbolicResolveError::Storage(map_redb_storage_err(
+                err,
+                "read symbolic_reference row in snapshot",
+            ))
+        })? {
+            let row = decode_symbolic_ref_row(guard.value()).map_err(|err| {
+                RedbSymbolicResolveError::Corrupt(format!("corrupt symbolic_reference row: {err}"))
+            })?;
+            return Ok(RedbInternalHop::Symbolic(row.target));
+        }
+    }
+
+    if direct_ref_exists_in_table(ref_table, name).map_err(RedbSymbolicResolveError::Storage)? {
+        return Ok(RedbInternalHop::Direct);
+    }
+
+    Ok(RedbInternalHop::Missing)
+}
+
+fn is_symref_live_in_tables<R, S>(
+    ref_table: &R,
+    sym_table: &S,
+    start_name: &str,
+    worktree_id: Option<&str>,
+) -> StorageResult<bool>
+where
+    R: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+    S: ReadableTable<(&'static str, &'static str), &'static [u8]>,
+{
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut current = start_name.to_string();
+    for _ in 0..=REDB_MAX_SYMBOLIC_REF_DEPTH {
+        let scope = symbolic_scope_key(&current, worktree_id).to_string();
+        if !visited.insert((scope, current.clone())) {
+            return Ok(false);
+        }
+        match inspect_hop_in_tables(ref_table, Some(sym_table), &current, worktree_id) {
+            Ok(RedbInternalHop::Symbolic(next)) => current = next,
+            Ok(RedbInternalHop::Direct) => return Ok(true),
+            Ok(RedbInternalHop::Missing | RedbInternalHop::DetachedHead) => return Ok(false),
+            Err(RedbSymbolicResolveError::Storage(err)) => return Err(err),
+            Err(other) => {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!("failed to inspect symbolic ref '{start_name}': {other:?}"),
+                });
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl RedbGitStore {
+    /// Point-lookup one generic symbolic reference in `SYMBOLIC_REFERENCE_TABLE`.
+    pub async fn get_symbolic_ref(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<Option<String>> {
+        let name_owned = name.to_string();
+        let wt_owned = worktree_id.map(ToOwned::to_owned);
+        self.run_read(move |rtx| {
+            let Some(sym_table) = open_optional_read_table(
+                rtx,
+                SYMBOLIC_REFERENCE_TABLE,
+                "open symbolic_reference table for read",
+            )?
+            else {
+                return Ok(None);
+            };
+            let scope_key = symbolic_scope_key(&name_owned, wt_owned.as_deref());
+            let Some(guard) = sym_table
+                .get((name_owned.as_str(), scope_key))
+                .map_err(|err| map_redb_storage_err(err, "read symbolic_reference row"))?
+            else {
+                return Ok(None);
+            };
+            let row = decode_symbolic_ref_row(guard.value())?;
+            Ok(Some(row.target))
+        })
+        .await
+    }
+
+    /// Atomically insert or update a generic symbolic reference in one Redb
+    /// `WriteTransaction`, enforcing SY-14 cross-table and `/` hierarchy checks.
+    pub async fn upsert_symbolic_ref(
+        &self,
+        name: &str,
+        target: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<()> {
+        let name_owned = name.to_string();
+        let target_owned = target.to_string();
+        let wt_owned = worktree_id.map(ToOwned::to_owned);
+        self.run_write_conditional(move |wtx| {
+            let ref_table = wtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table for symref check"))?;
+            let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open symbolic_reference table for write")
+            })?;
+            let scope_key = symbolic_scope_key(&name_owned, wt_owned.as_deref());
+            check_symbolic_ref_conflicts_in_wtx(&ref_table, &sym_table, &name_owned, scope_key)?;
+            let encoded = encode_versioned(
+                GIT_SYMBOLIC_REF_CODEC_VERSION,
+                &SymbolicRefStoredRow {
+                    target: target_owned,
+                },
+            )?;
+            sym_table
+                .insert((name_owned.as_str(), scope_key), encoded.as_slice())
+                .map_err(|err| map_redb_storage_err(err, "write symbolic_reference row"))?;
+            Ok((true, ()))
+        })
+        .await
+    }
+
+    /// Atomically delete one generic symbolic reference in a single Redb
+    /// `WriteTransaction`. Returns `Ok(true)` if a row was deleted.
+    pub async fn delete_symbolic_ref(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+    ) -> StorageResult<bool> {
+        let name_owned = name.to_string();
+        let wt_owned = worktree_id.map(ToOwned::to_owned);
+        self.run_write_conditional(move |wtx| {
+            if !has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                return Ok((false, false));
+            }
+            let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open symbolic_reference table for delete")
+            })?;
+            let scope_key = symbolic_scope_key(&name_owned, wt_owned.as_deref());
+            let removed = sym_table
+                .remove((name_owned.as_str(), scope_key))
+                .map_err(|err| map_redb_storage_err(err, "delete symbolic_reference row"))?
+                .is_some();
+            Ok((removed, removed))
+        })
+        .await
+    }
+
+    /// Atomically delete a `refs/heads/<branch_name>` symbolic reference and
+    /// its reflog rows in one Redb `WriteTransaction` (`SY-04`).
+    pub async fn delete_branch_symbolic_ref_with_reflog(
+        &self,
+        branch_name: &str,
+    ) -> StorageResult<Option<String>> {
+        let full_ref = format!("refs/heads/{branch_name}");
+        self.run_write_conditional(move |wtx| {
+            if !has_table_in_wtx(wtx, SYMBOLIC_REFERENCE_TABLE_NAME)? {
+                return Ok((false, None));
+            }
+            let mut sym_table = wtx.open_table(SYMBOLIC_REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open symbolic_reference table for branch delete")
+            })?;
+            let Some(removed) = sym_table
+                .remove((full_ref.as_str(), ""))
+                .map_err(|err| map_redb_storage_err(err, "delete branch symbolic_reference row"))?
+            else {
+                return Ok((false, None));
+            };
+            let target = decode_symbolic_ref_row(removed.value())?.target;
+            drop(removed);
+            drop(sym_table);
+
+            let mut idx_table = wtx.open_table(REFLOG_BY_REF_INDEX).map_err(|err| {
+                map_redb_table_err(err, "open reflog_by_ref index for symref branch delete")
+            })?;
+            let mut reflog_table = wtx.open_table(REFLOG_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open reflog table for symref branch delete")
+            })?;
+            let ids: Vec<u64> = {
+                let mut collected = Vec::new();
+                let range = idx_table
+                    .range((full_ref.as_str(), "", 0u64)..=(full_ref.as_str(), "", u64::MAX))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan reflog rows for symref branch delete")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read reflog index key for symref branch delete")
+                    })?;
+                    collected.push(k.value().2);
+                }
+                collected
+            };
+            for id in ids {
+                let _ = idx_table
+                    .remove((full_ref.as_str(), "", id))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "delete reflog index for symref branch delete")
+                    })?;
+                let _ = reflog_table.remove(id).map_err(|err| {
+                    map_redb_storage_err(err, "delete reflog row for symref branch delete")
+                })?;
+            }
+            Ok((true, Some(target)))
+        })
+        .await
+    }
+
+    /// Atomically create or update a symbolic `refs/remotes/<remote>/HEAD` row
+    /// inside a single Redb `WriteTransaction`, rejecting direct (detached OID)
+    /// rows without modifying them (`SY-03`).
+    pub async fn set_symbolic_remote_head_atomic(
+        &self,
+        remote: &str,
+        branch: &str,
+    ) -> StorageResult<RedbRemoteHeadSymbolicOutcome> {
+        let key = RefKey::RemoteHead {
+            remote: remote.to_string(),
+        };
+        let new_target = RefTarget::Symbolic(branch.to_string());
+        validate_ref_key(&key)?;
+        validate_ref_target(&key, &new_target)?;
+
+        self.run_write_conditional(move |wtx| {
+            let mut ref_table = wtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table for remote HEAD"))?;
+            let encoded_key = encode_ref_key(&key);
+            if let Some(guard) = ref_table
+                .get(encoded_key)
+                .map_err(|err| map_redb_storage_err(err, "read remote HEAD before symbolic set"))?
+            {
+                let existing = decode_ref_target(guard.value())?;
+                if matches!(existing, RefTarget::Direct(_)) {
+                    return Ok((false, RedbRemoteHeadSymbolicOutcome::BlockedByDirect));
+                }
+            }
+            check_ref_key_against_symbolic_table_in_wtx(wtx, &key)?;
+            let encoded_val = encode_versioned(
+                GIT_REF_CODEC_VERSION,
+                &RefTargetStored { target: new_target },
+            )?;
+            ref_table
+                .insert(encoded_key, encoded_val.as_slice())
+                .map_err(|err| map_redb_storage_err(err, "write symbolic remote HEAD"))?;
+            drop(ref_table);
+            bump_ref_gen_in_wtx(wtx, &key)?;
+            Ok((true, RedbRemoteHeadSymbolicOutcome::Applied))
+        })
+        .await
+    }
+
+    /// Atomically delete a symbolic `refs/remotes/<remote>/HEAD` row inside a
+    /// single Redb `WriteTransaction`, preserving direct (detached OID) rows
+    /// (`SY-03`).
+    pub async fn delete_symbolic_remote_head_atomic(
+        &self,
+        remote: &str,
+    ) -> StorageResult<RedbRemoteHeadSymbolicOutcome> {
+        let key = RefKey::RemoteHead {
+            remote: remote.to_string(),
+        };
+        validate_ref_key(&key)?;
+
+        self.run_write_conditional(move |wtx| {
+            let mut ref_table = wtx.open_table(REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open reference table for remote HEAD delete")
+            })?;
+            let encoded_key = encode_ref_key(&key);
+            let Some(guard) = ref_table.get(encoded_key).map_err(|err| {
+                map_redb_storage_err(err, "read remote HEAD before symbolic delete")
+            })?
+            else {
+                return Ok((false, RedbRemoteHeadSymbolicOutcome::NotFound));
+            };
+            let existing = decode_ref_target(guard.value())?;
+            if matches!(existing, RefTarget::Direct(_)) {
+                return Ok((false, RedbRemoteHeadSymbolicOutcome::BlockedByDirect));
+            }
+            drop(guard);
+            let _ = ref_table
+                .remove(encoded_key)
+                .map_err(|err| map_redb_storage_err(err, "delete symbolic remote HEAD"))?;
+            drop(ref_table);
+            bump_ref_gen_in_wtx(wtx, &key)?;
+            Ok((true, RedbRemoteHeadSymbolicOutcome::Applied))
+        })
+        .await
+    }
+
+    /// Resolve a symbolic reference across `SYMBOLIC_REFERENCE_TABLE` and
+    /// `REFERENCE_TABLE` inside a single MVCC Redb `ReadTransaction` snapshot
+    /// (`SY-07`).
+    pub async fn resolve_symbolic_ref_snapshot(
+        &self,
+        name: &str,
+        worktree_id: Option<&str>,
+        recurse: bool,
+    ) -> Result<RedbResolvedSymbolicRef, RedbSymbolicResolveError> {
+        let start_name = name.to_string();
+        let wt_owned = worktree_id.map(ToOwned::to_owned);
+        let read_result = self
+            .run_read(move |rtx| {
+                let Some(ref_table) = open_optional_read_table(
+                    rtx,
+                    REFERENCE_TABLE,
+                    "open reference table for symbolic ref resolution",
+                )?
+                else {
+                    return Ok(Err(RedbSymbolicResolveError::NotSymbolic {
+                        name: start_name,
+                    }));
+                };
+                let sym_table = open_optional_read_table(
+                    rtx,
+                    SYMBOLIC_REFERENCE_TABLE,
+                    "open symbolic_reference table for symbolic ref resolution",
+                )?;
+
+                let first_target = match inspect_hop_in_tables(
+                    &ref_table,
+                    sym_table.as_ref(),
+                    &start_name,
+                    wt_owned.as_deref(),
+                ) {
+                    Ok(RedbInternalHop::Symbolic(target)) => target,
+                    Ok(
+                        RedbInternalHop::Direct
+                        | RedbInternalHop::DetachedHead
+                        | RedbInternalHop::Missing,
+                    ) => {
+                        return Ok(Err(RedbSymbolicResolveError::NotSymbolic {
+                            name: start_name,
+                        }));
+                    }
+                    Err(err) => return Ok(Err(err)),
+                };
+
+                if !recurse {
+                    return Ok(Ok(RedbResolvedSymbolicRef {
+                        immediate_target: first_target.clone(),
+                        final_target: first_target,
+                        hops: 1,
+                        target_is_direct: false,
+                    }));
+                }
+
+                let mut visited: HashSet<(String, String)> = HashSet::new();
+                visited.insert((
+                    symbolic_scope_key(&start_name, wt_owned.as_deref()).to_string(),
+                    start_name.clone(),
+                ));
+
+                let mut current = first_target.clone();
+                let mut hops: usize = 1;
+                loop {
+                    let cur_scope = symbolic_scope_key(&current, wt_owned.as_deref()).to_string();
+                    if visited.contains(&(cur_scope.clone(), current.clone())) {
+                        return Ok(Err(RedbSymbolicResolveError::Cycle {
+                            start: start_name,
+                            repeated: current,
+                        }));
+                    }
+                    match inspect_hop_in_tables(
+                        &ref_table,
+                        sym_table.as_ref(),
+                        &current,
+                        wt_owned.as_deref(),
+                    ) {
+                        Ok(RedbInternalHop::Symbolic(next_target)) => {
+                            if hops >= REDB_MAX_SYMBOLIC_REF_DEPTH {
+                                return Ok(Err(RedbSymbolicResolveError::MaxDepthExceeded {
+                                    start: start_name,
+                                    max_depth: REDB_MAX_SYMBOLIC_REF_DEPTH,
+                                }));
+                            }
+                            visited.insert((cur_scope, current));
+                            current = next_target;
+                            hops += 1;
+                        }
+                        Ok(RedbInternalHop::Direct) => {
+                            return Ok(Ok(RedbResolvedSymbolicRef {
+                                immediate_target: first_target,
+                                final_target: current,
+                                hops,
+                                target_is_direct: true,
+                            }));
+                        }
+                        Ok(RedbInternalHop::Missing) => {
+                            return Ok(Ok(RedbResolvedSymbolicRef {
+                                immediate_target: first_target,
+                                final_target: current,
+                                hops,
+                                target_is_direct: false,
+                            }));
+                        }
+                        Ok(RedbInternalHop::DetachedHead) => {
+                            return Ok(Err(RedbSymbolicResolveError::DetachedHeadTarget {
+                                start: start_name,
+                                target: current,
+                            }));
+                        }
+                        Err(err) => return Ok(Err(err)),
+                    }
+                }
+            })
+            .await;
+        match read_result {
+            Ok(inner) => inner,
+            Err(storage_err) => Err(RedbSymbolicResolveError::Storage(storage_err)),
+        }
+    }
 }

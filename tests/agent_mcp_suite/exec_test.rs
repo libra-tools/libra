@@ -393,9 +393,27 @@ fn rollback_schema(db: &Path) {
 }
 
 #[cfg(feature = "storage-sqlite")]
+fn init_sqlite_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let output = isolated_command(
+        &["init"],
+        repo.path(),
+        &[("LIBRA_STORAGE_BACKEND", "sqlite")],
+    )
+    .output()
+    .expect("run init");
+    assert!(
+        output.status.success(),
+        "sqlite init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    repo
+}
+
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn read_worker_refuses_outdated_schema() {
-    let repo = init_repo(None);
+    let repo = init_sqlite_repo();
     let db = db_path(repo.path());
     rollback_schema(&db);
     let output = run_mcp(
@@ -419,7 +437,7 @@ fn read_worker_refuses_outdated_schema() {
 #[cfg(feature = "storage-sqlite")]
 #[test]
 fn read_worker_does_not_migrate() {
-    let repo = init_repo(None);
+    let repo = init_sqlite_repo();
     let db = db_path(repo.path());
     rollback_schema(&db);
     let before = max_schema(&db);

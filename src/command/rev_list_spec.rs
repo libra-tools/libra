@@ -413,7 +413,6 @@ pub(super) struct RevListSelection {
     /// Explicit negative endpoints and symmetric-difference merge bases
     /// (Git's `BOTTOM` commits, used by RL-15 `--full-history` and RL-16
     /// `--ancestry-path`).
-    #[allow(dead_code)]
     pub(super) bottoms: HashSet<String>,
     /// Positive non-commit objects (tags, trees, blobs) queued from CLI
     /// endpoints and `--indexed-objects` in command-line order (RL-09 / RL-10).
@@ -636,6 +635,210 @@ async fn resolve_object_endpoint(
     .map_err(|err| rev_list_target_error(spec, err))?;
     budget.charge_decoded(decoded_bytes, REV_LIST_COMMIT_CONTEXT)?;
     peel_object_endpoint_with_budget(storage, initial_oid, spec, budget)
+}
+
+/// Resolve an explicit `--ancestry-path=<commit>` anchor using bounded spec
+/// resolution and bounded tag peeling under `budget` (RL-16 / ADR-RL-11).
+///
+/// Missing, empty, ambiguous, unborn, or non-commit targets fail with Git's
+/// E-type diagnostic (`error: could not get commit for --ancestry-path argument <spec>`,
+/// `LBR-CLI-003`, exit 129); I/O, corrupt, and budget errors fail closed.
+pub(super) async fn resolve_ancestry_path_anchor(
+    spec: &str,
+    storage: &ClientStorage,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<ObjectHash> {
+    let bad_anchor = || {
+        CliError::failure(format!(
+            "could not get commit for --ancestry-path argument {spec}"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_exit_code(129)
+    };
+    if spec.is_empty() {
+        return Err(bad_anchor());
+    }
+    let (tag_limit, commit_limit, tree_limit, remaining) =
+        budget.spec_read_limits(REV_LIST_COMMIT_CONTEXT)?;
+    let (initial_oid, decoded_bytes) = match util::resolve_object_spec_bounded_with_limits_typed(
+        spec,
+        tag_limit,
+        commit_limit,
+        tree_limit,
+        remaining,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(
+            CommitBaseError::InvalidReference(_)
+            | CommitBaseError::HeadUnborn
+            | CommitBaseError::Ambiguous { .. },
+        ) => return Err(bad_anchor()),
+        Err(other) => return Err(rev_list_target_error(spec, other)),
+    };
+    budget.charge_decoded(decoded_bytes, REV_LIST_COMMIT_CONTEXT)?;
+    let endpoint = peel_object_endpoint_with_budget(storage, initial_oid, spec, budget)?;
+    budget.release_frame(endpoint.tags_frame_bytes);
+    match endpoint.target {
+        ResolvedTarget::Commit(commit_id) => Ok(commit_id),
+        ResolvedTarget::Tree(_, _) | ResolvedTarget::Blob(_, _) => Err(bad_anchor()),
+    }
+}
+
+const ANCESTRY_PATH_CONTEXT: &str = "rev-list --ancestry-path";
+
+/// Filter walked `commits` (`included \ excluded`) according to Git's
+/// `--ancestry-path[=<commit>]` in-walk reachability semantics (RL-16 /
+/// ADR-RL-11 / `revision.c:1187-1213, 1348-1401`).
+///
+/// Retains commits in `commits` that are either:
+/// 1. Descendants of any commit in `anchors` along walked parent chains
+///    (`ShallowSet::parents_for_walk`), OR
+/// 2. Anchors present in `commits` and their ancestors reachable within
+///    `commits` via walked parent edges.
+///
+/// Anchors outside `commits` never pull in their ancestors (e.g.
+/// `--ancestry-path=B C` and `--ancestry-path=xbc B` both yield empty).
+/// Returns `(kept_commits, dropped_commit_ids)` while bounding all transient
+/// data structures against `budget`.
+pub(super) fn filter_commits_by_ancestry_path(
+    commits: Vec<Commit>,
+    anchors: &HashSet<ObjectHash>,
+    shallow: &ShallowSet,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<(Vec<Commit>, Vec<ObjectHash>)> {
+    if commits.is_empty() || anchors.is_empty() {
+        let dropped = commits.into_iter().map(|c| c.id).collect();
+        return Ok((Vec::new(), dropped));
+    }
+
+    let mut transient_frame_bytes = 0usize;
+    let mut commit_by_id: HashMap<ObjectHash, usize> = HashMap::with_capacity(commits.len());
+    let mut children_of: HashMap<ObjectHash, Vec<usize>> = HashMap::new();
+    let mut kept: HashSet<ObjectHash> = HashSet::new();
+
+    let work_result: CliResult<()> = (|| {
+        let idx_entry_bytes = HASH_SET_ENTRY_BYTES.saturating_add(std::mem::size_of::<usize>());
+        for (idx, commit) in commits.iter().enumerate() {
+            budget.charge_frame(idx_entry_bytes, ANCESTRY_PATH_CONTEXT)?;
+            transient_frame_bytes = transient_frame_bytes.saturating_add(idx_entry_bytes);
+            commit_by_id.insert(commit.id, idx);
+        }
+
+        for (idx, commit) in commits.iter().enumerate() {
+            for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
+                let mut charge = std::mem::size_of::<usize>();
+                if !children_of.contains_key(&parent) {
+                    charge = charge
+                        .saturating_add(HASH_SET_ENTRY_BYTES)
+                        .saturating_add(std::mem::size_of::<Vec<usize>>());
+                }
+                budget.charge_frame(charge, ANCESTRY_PATH_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(charge);
+                children_of.entry(parent).or_default().push(idx);
+            }
+        }
+
+        // Direction 1: visited anchors and their ancestors within `commits`.
+        let mut anc_queue: VecDeque<usize> = VecDeque::new();
+        let mut anc_queue_bytes = 0usize;
+        let q_idx_bytes = std::mem::size_of::<usize>();
+        for &anchor in anchors {
+            if let Some(&idx) = commit_by_id.get(&anchor)
+                && kept.insert(anchor)
+            {
+                budget.charge_frame(HASH_SET_ENTRY_BYTES, ANCESTRY_PATH_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                budget.charge_frame(q_idx_bytes, ANCESTRY_PATH_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(q_idx_bytes);
+                anc_queue_bytes = anc_queue_bytes.saturating_add(q_idx_bytes);
+                anc_queue.push_back(idx);
+            }
+        }
+        while let Some(idx) = anc_queue.pop_front() {
+            budget.release_frame(q_idx_bytes);
+            transient_frame_bytes = transient_frame_bytes.saturating_sub(q_idx_bytes);
+            anc_queue_bytes = anc_queue_bytes.saturating_sub(q_idx_bytes);
+            for &parent in
+                shallow.parents_for_walk(&commits[idx].id, &commits[idx].parent_commit_ids)
+            {
+                if let Some(&p_idx) = commit_by_id.get(&parent)
+                    && kept.insert(parent)
+                {
+                    budget.charge_frame(HASH_SET_ENTRY_BYTES, ANCESTRY_PATH_CONTEXT)?;
+                    transient_frame_bytes =
+                        transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                    budget.charge_frame(q_idx_bytes, ANCESTRY_PATH_CONTEXT)?;
+                    transient_frame_bytes = transient_frame_bytes.saturating_add(q_idx_bytes);
+                    anc_queue_bytes = anc_queue_bytes.saturating_add(q_idx_bytes);
+                    anc_queue.push_back(p_idx);
+                }
+            }
+        }
+        drop(anc_queue);
+        if anc_queue_bytes > 0 {
+            budget.release_frame(anc_queue_bytes);
+            transient_frame_bytes = transient_frame_bytes.saturating_sub(anc_queue_bytes);
+        }
+
+        // Direction 2: descendants of any anchor within `commits`.
+        let mut desc_seen: HashSet<ObjectHash> = HashSet::new();
+        let mut desc_queue: VecDeque<ObjectHash> = VecDeque::new();
+        let q_oid_bytes = std::mem::size_of::<ObjectHash>();
+        for &anchor in anchors {
+            if desc_seen.insert(anchor) {
+                budget.charge_frame(HASH_SET_ENTRY_BYTES, ANCESTRY_PATH_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                budget.charge_frame(q_oid_bytes, ANCESTRY_PATH_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(q_oid_bytes);
+                desc_queue.push_back(anchor);
+            }
+        }
+        while let Some(node) = desc_queue.pop_front() {
+            budget.release_frame(q_oid_bytes);
+            transient_frame_bytes = transient_frame_bytes.saturating_sub(q_oid_bytes);
+            if let Some(children) = children_of.get(&node) {
+                for &child_idx in children {
+                    let child_id = commits[child_idx].id;
+                    if kept.insert(child_id) {
+                        budget.charge_frame(HASH_SET_ENTRY_BYTES, ANCESTRY_PATH_CONTEXT)?;
+                        transient_frame_bytes =
+                            transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                    }
+                    if desc_seen.insert(child_id) {
+                        budget.charge_frame(HASH_SET_ENTRY_BYTES, ANCESTRY_PATH_CONTEXT)?;
+                        transient_frame_bytes =
+                            transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                        budget.charge_frame(q_oid_bytes, ANCESTRY_PATH_CONTEXT)?;
+                        transient_frame_bytes = transient_frame_bytes.saturating_add(q_oid_bytes);
+                        desc_queue.push_back(child_id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let mut kept_commits = Vec::new();
+    let mut dropped_ids = Vec::new();
+    if work_result.is_ok() {
+        for commit in commits {
+            if kept.contains(&commit.id) {
+                kept_commits.push(commit);
+            } else {
+                dropped_ids.push(commit.id);
+            }
+        }
+    }
+
+    drop(kept);
+    drop(children_of);
+    drop(commit_by_id);
+    budget.release_frame(transient_frame_bytes);
+
+    work_result?;
+    Ok((kept_commits, dropped_ids))
 }
 
 const INDEXED_OBJECTS_CONTEXT: &str = "rev-list --indexed-objects";
@@ -1033,7 +1236,7 @@ impl Ord for QueuedCommit {
     }
 }
 
-fn load_shallow_set() -> CliResult<ShallowSet> {
+pub(super) fn load_shallow_set() -> CliResult<ShallowSet> {
     ShallowSet::load().map_err(|error| {
         CliError::fatal(error.to_string())
             .with_stable_code(StableErrorCode::RepoCorrupt)
@@ -1418,7 +1621,13 @@ pub(super) async fn resolve_revision_selection(
                         )?;
                     }
                 }
-                record_symmetric_bottoms(&left_commits, &right_commits, &common_ids, &mut bottoms);
+                record_symmetric_bottoms(
+                    &left_commits,
+                    &right_commits,
+                    &common_ids,
+                    &mut bottoms,
+                    budget,
+                )?;
                 budget.release_frame(left_frame_bytes);
                 insert_commits_with_side_budget(
                     left_commits,
@@ -1556,17 +1765,24 @@ fn record_symmetric_bottoms(
     right_commits: &[Commit],
     common_ids: &HashSet<String>,
     bottoms: &mut HashSet<String>,
-) {
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
+    let mut insert_bottom = |id: String| -> CliResult<()> {
+        if bottoms.insert(id.clone()) {
+            budget.charge_retained(string_set_entry_bytes(id.len()), REV_LIST_COMMIT_CONTEXT)?;
+        }
+        Ok(())
+    };
     if let Some(first) = left_commits.first() {
         let id = first.id.to_string();
         if common_ids.contains(&id) {
-            bottoms.insert(id);
+            insert_bottom(id)?;
         }
     }
     if let Some(first) = right_commits.first() {
         let id = first.id.to_string();
         if common_ids.contains(&id) {
-            bottoms.insert(id);
+            insert_bottom(id)?;
         }
     }
     for commit in left_commits.iter().chain(right_commits.iter()) {
@@ -1575,11 +1791,12 @@ fn record_symmetric_bottoms(
                 // SHALLOW-DISPLAY: boundary check against already-walked common_ids
                 let pid = parent.to_string();
                 if common_ids.contains(&pid) {
-                    bottoms.insert(pid);
+                    insert_bottom(pid)?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn normalized_inputs(specs: &[String], default_to_head: bool) -> Vec<String> {

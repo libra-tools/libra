@@ -1,10 +1,13 @@
-//! Production read-only repository MCP tools (`libra_status`, etc.).
+//! Production read-only repository MCP tools (`libra_status`, `libra_diff`).
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Tool, ToolFixture};
+use super::{Tool, ToolContext, ToolFixture};
+use crate::internal::ai::mcp_server::{
+    protocol::ToolInvokeError, session::show_actor_checkpoint, stdio::repository_id_for_storage,
+};
 
 /// Maximum per-array entries emitted by `libra_status` (MC-33 / MC-02).
 pub const MCP_STATUS_MAX_ENTRIES: usize = 1000;
@@ -71,28 +74,31 @@ fn status_fixture(_repo: &Path) -> ToolFixture {
     ToolFixture::new(json!({}), json!({"extra": true}))
 }
 
-fn status_invoke(_arguments: &Value) -> Result<Value, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| format!("failed to determine current working directory: {error}"))?;
-    let vcs_port = crate::internal::ai::agent_bridge::vcs_port::bridge_vcs_port()?;
+fn status_invoke(_ctx: &ToolContext<'_>, _arguments: &Value) -> Result<Value, ToolInvokeError> {
+    let cwd = std::env::current_dir().map_err(|error| {
+        ToolInvokeError::internal(format!(
+            "failed to determine current working directory: {error}"
+        ))
+    })?;
+    let vcs_port = crate::internal::ai::agent_bridge::vcs_port::bridge_vcs_port()
+        .map_err(ToolInvokeError::internal)?;
     let envelope = run_async_preserving_hash_kind(move || async move {
         vcs_port
             .collect_status_json_envelope_bounded(&cwd, MCP_STATUS_MAX_ENTRIES)
             .await
-            .map_err(|error| error.message)
+            .map_err(|error| ToolInvokeError::internal(error.message))
     })?;
-    let data = envelope
-        .get("data")
-        .cloned()
-        .ok_or_else(|| "status envelope did not contain a data object".to_string())?;
+    let data = envelope.get("data").cloned().ok_or_else(|| {
+        ToolInvokeError::internal("status envelope did not contain a data object")
+    })?;
     Ok(json!({ "status": data }))
 }
 
-/// Register `libra_diff` (plan-20261019 MC-05: worktree / staged modes).
+/// Register `libra_diff` (plan-20261019 MC-05: worktree/staged; MC-07: checkpoint).
 pub fn diff_tool() -> Tool {
     Tool::declare(
         "libra_diff",
-        "Return a bounded, redacted repository diff for working-tree or staged changes.",
+        "Return a bounded, redacted repository diff for working-tree, staged, or actor-owned checkpoint changes.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -100,7 +106,10 @@ pub fn diff_tool() -> Tool {
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["worktree", "staged"]
+                    "enum": ["worktree", "staged", "checkpoint"]
+                },
+                "checkpoint_id": {
+                    "type": "string"
                 },
                 "paths": {
                     "type": "array",
@@ -125,7 +134,7 @@ pub fn diff_tool() -> Tool {
                 "warnings"
             ],
             "properties": {
-                "mode": { "type": "string", "enum": ["worktree", "staged"] },
+                "mode": { "type": "string", "enum": ["worktree", "staged", "checkpoint"] },
                 "old_ref": { "type": ["string", "null"] },
                 "new_ref": { "type": ["string", "null"] },
                 "files_changed": { "type": "integer" },
@@ -174,18 +183,64 @@ fn diff_fixture(_repo: &Path) -> ToolFixture {
     ToolFixture::new(json!({"mode": "worktree"}), json!({"mode": "bogus"}))
 }
 
-fn diff_invoke(arguments: &Value) -> Result<Value, String> {
+fn diff_invoke(ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     use crate::internal::ai::agent_bridge::vcs::{DiffMode, diff_data_bounded, parse_diff_params};
 
-    let (mode, paths) =
-        parse_diff_params(&Some(arguments.clone())).map_err(|error| error.message)?;
-    if !matches!(mode, DiffMode::Worktree | DiffMode::Staged) {
-        return Err("libra_diff mode must be 'worktree' or 'staged'".to_string());
+    let (mode, paths) = parse_diff_params(&Some(arguments.clone()))
+        .map_err(|error| ToolInvokeError::invalid_params(error.message))?;
+    let checkpoint_id = arguments
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let actor = ctx.actor.to_string();
+
+    if mode != DiffMode::Checkpoint && checkpoint_id.is_some() {
+        return Err(ToolInvokeError::invalid_params(
+            "checkpoint_id is only allowed when mode is 'checkpoint'",
+        ));
     }
+
     let (mut data, warnings) = run_async_preserving_hash_kind(move || async move {
-        diff_data_bounded(mode, None, paths, MCP_DIFF_MAX_FILES, None)
+        let against = if mode == DiffMode::Checkpoint {
+            let ck_id = checkpoint_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+                ToolInvokeError::invalid_params(
+                    "libra_diff mode 'checkpoint' requires checkpoint_id",
+                )
+            })?;
+            let storage = crate::utils::util::try_get_storage_path(None)
+                .map_err(|_| ToolInvokeError::scope_mismatch("not inside a Libra repository"))?;
+            let repository_id = repository_id_for_storage(&storage).await;
+            if repository_id == "unavailable" {
+                return Err(ToolInvokeError::scope_mismatch(
+                    "repository identity (libra.repoid) is unavailable",
+                ));
+            }
+            let entry = show_actor_checkpoint(&storage, &repository_id, &actor, &ck_id).await?;
+            let oid_text = entry
+                .target_oid
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    ToolInvokeError::invalid_params(format!(
+                        "MCP checkpoint '{ck_id}' pins no target_oid"
+                    ))
+                })?;
+            let oid = crate::internal::object_format::parse_repo_oid(&oid_text).map_err(|_| {
+                ToolInvokeError::internal(format!(
+                    "MCP checkpoint '{ck_id}' has an invalid target_oid"
+                ))
+            })?;
+            Some(oid)
+        } else {
+            None
+        };
+        diff_data_bounded(mode, against, paths, MCP_DIFF_MAX_FILES, None)
             .await
-            .map_err(|error| error.message)
+            .map_err(|error| ToolInvokeError {
+                stable_code: error.stable_code,
+                message: error.message,
+                retryable: error.retryable,
+                reason: None,
+            })
     })?;
     let files_omitted = data
         .get("files_omitted")
@@ -201,17 +256,21 @@ fn diff_invoke(arguments: &Value) -> Result<Value, String> {
         });
     let truncated = files_omitted > 0 || any_patch_omitted || !warnings.is_empty();
     let Some(obj) = data.as_object_mut() else {
-        return Err("diff service did not return a JSON object".to_string());
+        return Err(ToolInvokeError::internal(
+            "diff service did not return a JSON object",
+        ));
     };
     obj.insert("truncated".to_string(), Value::Bool(truncated));
     obj.insert("warnings".to_string(), Value::Array(warnings));
     Ok(data)
 }
 
-pub(crate) fn run_async_preserving_hash_kind<Make, F, T>(make_future: Make) -> Result<T, String>
+pub(crate) fn run_async_preserving_hash_kind<Make, F, T>(
+    make_future: Make,
+) -> Result<T, ToolInvokeError>
 where
     Make: FnOnce() -> F + Send,
-    F: std::future::Future<Output = Result<T, String>>,
+    F: std::future::Future<Output = Result<T, ToolInvokeError>>,
     T: Send,
 {
     let hash_kind = git_internal::hash::get_hash_kind();
@@ -228,11 +287,11 @@ where
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| ToolInvokeError::internal(error.to_string()))?;
                     rt.block_on(make_future())
                 })
                 .join()
-                .map_err(|_| "MCP read tool worker thread panicked".to_string())?
+                .map_err(|_| ToolInvokeError::internal("MCP read tool worker thread panicked"))?
         })
     }
 }

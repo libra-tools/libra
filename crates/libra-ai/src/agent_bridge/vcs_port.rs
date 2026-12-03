@@ -16,12 +16,33 @@ use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStam
 
 use crate::checkpoint_input::CheckpointInputSpec;
 
+/// Expected parent commit precondition for internal fenced commits (MC-18 / MC-28).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedParent {
+    /// Require the current branch (or detached HEAD) to resolve to this exact commit OID.
+    Commit(String),
+    /// Require the current branch ref to not exist yet (unborn branch, root commit).
+    Unborn,
+}
+
+/// Expected HEAD symbolic-reference state for internal fenced commits (MC-24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadRef {
+    /// Require HEAD to point symbolically at `refs/heads/<name>`.
+    Branch(String),
+    /// Require HEAD to be detached.
+    Detached,
+}
+
 /// Narrow request DTO for `commit.create` / `vcs.commit`.
 #[derive(Debug, Clone)]
 pub struct BridgeCommitRequest {
     pub message: String,
     pub signoff: bool,
     pub allow_empty: bool,
+    pub expected_parent: Option<ExpectedParent>,
+    pub expected_head_ref: Option<HeadRef>,
+    pub expected_tree: Option<ObjectHash>,
 }
 
 /// Outcome DTO returned by [`BridgeVcsPort::run_commit`].

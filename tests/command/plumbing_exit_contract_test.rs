@@ -444,7 +444,7 @@ fn build_cases(valid_idx: &str) -> Vec<Case> {
             "symbolic-ref non-HEAD",
             "symbolic-ref",
             Quadrant::UnresolvableName,
-            129,
+            128,
             &["symbolic-ref", "FOO"],
         )
         .with_error_code("LBR-CLI-003"),

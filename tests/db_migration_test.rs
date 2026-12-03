@@ -376,7 +376,7 @@ async fn worktree_layout_capability_upgrade_is_metadata_only_and_idempotent() {
             .unwrap(),
         SchemaCompatibility::UpgradeRequired {
             current_version: Some(2026101902),
-            latest_version: 2026120201,
+            latest_version: 2026120302,
         }
     ));
 }
@@ -432,7 +432,7 @@ async fn worktree_layout_capability_is_present_in_a_fresh_repository() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120201)
+        Some(2026120302)
     );
     conn.close().await.unwrap();
     let reopened =
@@ -454,8 +454,8 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
     assert_eq!(
         repository.last().map(|migration| migration.version),
-        Some(2026120201),
-        "MC-03 agent_mcp_store is the repository tip after I1048-05"
+        Some(2026120302),
+        "SY-14 symbolic_reference_triggers is the repository tip after SY-09"
     );
     for role in [
         DatabaseRole::GlobalConfig,
@@ -489,7 +489,7 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120201)
+        Some(2026120302)
     );
     // Verify 2026102201 itself refuses rollback on a DB migrated up to 2026102201
     // (newer forward-only migrations like 2026120102 would otherwise reject first).
@@ -6386,16 +6386,19 @@ async fn pre_hermes_repository() -> CheckRebuildRepo {
         String::from_utf8_lossy(&init.stderr)
     );
     let conn = connect(&repo.url()).await;
-    // Roll back MC-03 (`2026120201_agent_mcp_store`) above the forward-only
-    // I1048-05 barrier first, then strip `2026120102_namespace_reference`
-    // from this synthetic pre-hermes test fixture so `rollback_to` can rewind
-    // the remaining reversible migrations down to `PRE_HERMES_TIP`.
+    // Roll back SY-14, SY-09, and MC-03 above the forward-only I1048-05 barrier
+    // first, then strip `2026120102_namespace_reference` from this synthetic
+    // pre-hermes test fixture so `rollback_to` can rewind the remaining
+    // reversible migrations down to `PRE_HERMES_TIP`.
     let runner = all_builtin_runner().expect("builtin registry");
     let rolled_back_above_barrier = runner
         .rollback_to(&conn, 2026120102)
         .await
         .expect("roll back reversible migrations above namespace_reference");
-    assert_eq!(rolled_back_above_barrier, vec![2026120201]);
+    assert_eq!(
+        rolled_back_above_barrier,
+        vec![2026120302, 2026120301, 2026120201]
+    );
     check_rebuild_exec(&conn, "DROP TABLE IF EXISTS namespace_reference").await;
     check_rebuild_exec(
         &conn,
@@ -6605,6 +6608,7 @@ async fn assert_check_rebuilt(repo: &CheckRebuildRepo, before: &RepositoryDigest
             .iter()
             .filter(|entry| {
                 !entry.starts_with("table|")
+                    && !entry.starts_with("view|canonical_reference|")
                     && (entry.contains("agent_session") || entry.starts_with("view|"))
             })
             .cloned()
@@ -9338,4 +9342,1377 @@ async fn namespace_reference_system_ledger_excludes() {
         "SystemConfig configuration_schema_versions ledger must exclude {I1048_NS_VERSION}"
     );
     conn.close().await.expect("close reopened system config db");
+}
+
+// =========================================================================
+// Issue #556 SY-09: Legacy full-name Branch normalization, `canonical_reference`
+// view, partial unique remote `Head` index, role isolation, and guarded down
+// (2026120301, monotonically after MC-03 2026120201)
+// =========================================================================
+
+const SY09_VERSION: i64 = 2026120301;
+const PRE_SY09_VERSION: i64 = 2026120201;
+const SY14_VERSION: i64 = 2026120302;
+
+async fn sy_view_exists(conn: &DatabaseConnection, name: &str) -> bool {
+    conn.query_one_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ? LIMIT 1",
+        [name.into()],
+    ))
+    .await
+    .expect("query sqlite_master view")
+    .is_some()
+}
+
+async fn sy_trigger_exists(conn: &DatabaseConnection, name: &str) -> bool {
+    conn.query_one_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? LIMIT 1",
+        [name.into()],
+    ))
+    .await
+    .expect("query sqlite_master trigger")
+    .is_some()
+}
+
+async fn sy_reference_rows(
+    conn: &DatabaseConnection,
+) -> Vec<(Option<String>, String, Option<String>, Option<String>)> {
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT name, kind, \"commit\", remote FROM reference ORDER BY kind, COALESCE(remote, ''), COALESCE(name, ''), id",
+        ))
+        .await
+        .expect("select reference rows");
+    rows.into_iter()
+        .map(|row| {
+            (
+                row.try_get_by_index(0).unwrap(),
+                row.try_get_by_index(1).unwrap(),
+                row.try_get_by_index(2).unwrap(),
+                row.try_get_by_index(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sy09_normalizes_unambiguous_legacy_full_branches() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_SY09_VERSION)
+        .await
+        .unwrap();
+
+    // Seed unambiguous legacy full-name local & remote branches alongside normal rows.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+         ('refs/heads/legacy-local', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+         ('refs/heads/nested/branch', 'Branch', '2222222222222222222222222222222222222222', NULL), \
+         ('refs/remotes/origin/legacy-rem', 'Branch', '3333333333333333333333333333333333333333', 'origin'), \
+         ('refs/remotes/origin/team/feat', 'Branch', '4444444444444444444444444444444444444444', 'origin'), \
+         ('already-short', 'Branch', '5555555555555555555555555555555555555555', NULL), \
+         ('refs/tags/v1.0', 'Tag', '6666666666666666666666666666666666666666', NULL)",
+    )
+    .await
+    .expect("seed legacy reference rows");
+
+    let applied = runner
+        .run_pending_up_to(&conn, SY09_VERSION)
+        .await
+        .expect("SY-09 must normalize unambiguous legacy full-name branches");
+    assert_eq!(applied, vec![SY09_VERSION]);
+
+    let rows = sy_reference_rows(&conn).await;
+    assert_eq!(
+        rows,
+        vec![
+            (
+                Some("already-short".to_string()),
+                "Branch".to_string(),
+                Some("5555555555555555555555555555555555555555".to_string()),
+                None,
+            ),
+            (
+                Some("legacy-local".to_string()),
+                "Branch".to_string(),
+                Some("1111111111111111111111111111111111111111".to_string()),
+                None,
+            ),
+            (
+                Some("nested/branch".to_string()),
+                "Branch".to_string(),
+                Some("2222222222222222222222222222222222222222".to_string()),
+                None,
+            ),
+            (
+                Some("legacy-rem".to_string()),
+                "Branch".to_string(),
+                Some("3333333333333333333333333333333333333333".to_string()),
+                Some("origin".to_string()),
+            ),
+            (
+                Some("team/feat".to_string()),
+                "Branch".to_string(),
+                Some("4444444444444444444444444444444444444444".to_string()),
+                Some("origin".to_string()),
+            ),
+            (
+                Some("refs/tags/v1.0".to_string()),
+                "Tag".to_string(),
+                Some("6666666666666666666666666666666666666666".to_string()),
+                None,
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sy09_aborts_on_branch_collision_or_malformed_name() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "local full/short collision",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/heads/dup', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+             ('dup', 'Branch', '2222222222222222222222222222222222222222', NULL)",
+        ),
+        (
+            "remote full/short collision",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/remotes/origin/dup', 'Branch', '1111111111111111111111111111111111111111', 'origin'), \
+             ('dup', 'Branch', '2222222222222222222222222222222222222222', 'origin')",
+        ),
+        (
+            "null local branch name",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             (NULL, 'Branch', '1111111111111111111111111111111111111111', NULL)",
+        ),
+        (
+            "malformed local refs/ branch",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/heads/', 'Branch', '1111111111111111111111111111111111111111', NULL)",
+        ),
+        (
+            "malformed remote refs/ branch for wrong remote",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/remotes/other/main', 'Branch', '1111111111111111111111111111111111111111', 'origin')",
+        ),
+        (
+            "malformed refs/ tag name",
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/tags/', 'Tag', '1111111111111111111111111111111111111111', NULL)",
+        ),
+    ];
+
+    for (label, seed_sql) in cases {
+        let (_dir, url, _path) = fresh_db_url();
+        let conn = connect(&url).await;
+        let runner = all_builtin_runner().unwrap();
+        runner
+            .run_pending_up_to(&conn, PRE_SY09_VERSION)
+            .await
+            .unwrap();
+        // Also add a valid legacy full-name row to verify atomic rollback preserves ALL old rows.
+        conn.execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('refs/heads/untouched', 'Branch', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL)",
+        )
+        .await
+        .unwrap();
+        conn.execute_unprepared(seed_sql).await.unwrap();
+        let before = sy_reference_rows(&conn).await;
+
+        let err = runner
+            .run_pending_up_to(&conn, SY09_VERSION)
+            .await
+            .expect_err(&format!("{label} must abort SY-09 migration fail-closed"));
+        assert!(
+            err.to_string().contains("SY-09 migration aborted"),
+            "{label}: unexpected error: {err}"
+        );
+        assert_eq!(
+            sy_reference_rows(&conn).await,
+            before,
+            "{label}: aborted migration must preserve every old row verbatim"
+        );
+        assert_eq!(
+            runner.current_version(&conn).await.unwrap(),
+            Some(PRE_SY09_VERSION),
+            "{label}: schema version must stay at PRE_SY09_VERSION"
+        );
+        assert!(
+            !sy_view_exists(&conn, "canonical_reference").await,
+            "{label}: aborted migration must not leave canonical_reference view"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sy09_url_remote_legacy_branch_normalizes_and_rejects_malformed_suffix() {
+    // 1. Pre-SY-09 repo with a legacy URL-remote tracking row (`ssh://...`
+    // containing `//` in the remote name) must upgrade cleanly through both
+    // SY-09 (2026120301) and SY-14 (2026120302), normalizing `name` to `"main"`.
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_SY09_VERSION)
+        .await
+        .unwrap();
+
+    let url_remote = "ssh://git@ssh.github.com:443/libra-tools/libra.git";
+    let legacy_full = format!("refs/remotes/{url_remote}/main");
+    conn.execute_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, ?)",
+        [
+            legacy_full.clone().into(),
+            "1111111111111111111111111111111111111111".into(),
+            url_remote.into(),
+        ],
+    ))
+    .await
+    .expect("seed legacy URL-remote tracking branch");
+
+    let applied = runner
+        .run_pending_up_to(&conn, SY14_VERSION)
+        .await
+        .expect("URL-remote tracking branch must upgrade cleanly through SY-09 and SY-14");
+    assert_eq!(applied, vec![SY09_VERSION, SY14_VERSION]);
+    assert_eq!(
+        sy_reference_rows(&conn).await,
+        vec![(
+            Some("main".to_string()),
+            "Branch".to_string(),
+            Some("1111111111111111111111111111111111111111".to_string()),
+            Some(url_remote.to_string()),
+        )]
+    );
+
+    let canonical: String = conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT canonical_name FROM canonical_reference WHERE source_table = 'reference'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(canonical, legacy_full);
+
+    // Post-SY-14 triggers also permit further valid writes on the URL remote
+    // while still blocking duplicate short+full rows.
+    conn.execute_raw(Statement::from_sql_and_values(
+        conn.get_database_backend(),
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, ?)",
+        [
+            format!("refs/remotes/{url_remote}/dev").into(),
+            "2222222222222222222222222222222222222222".into(),
+            url_remote.into(),
+        ],
+    ))
+    .await
+    .expect("SY-14 must allow valid full URL-remote tracking branch writes");
+    assert!(
+        conn.execute_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, ?)",
+            [
+                legacy_full.into(),
+                "3333333333333333333333333333333333333333".into(),
+                url_remote.into(),
+            ],
+        ))
+        .await
+        .is_err(),
+        "SY-14 must still reject duplicate short+full row for URL remote"
+    );
+
+    // 2. Malformed `//` in the branch suffix (or in a short remote branch name)
+    // must STILL abort SY-09 fail-closed and preserve all existing rows verbatim.
+    let malformed_cases = [
+        (
+            "origin malformed branch suffix with //",
+            "refs/remotes/origin/a//b".to_string(),
+            "origin".to_string(),
+        ),
+        (
+            "URL-remote malformed branch suffix with //",
+            format!("refs/remotes/{url_remote}/a//b"),
+            url_remote.to_string(),
+        ),
+        (
+            "short remote branch name with //",
+            "a//b".to_string(),
+            "origin".to_string(),
+        ),
+    ];
+
+    for (label, bad_name, remote) in malformed_cases {
+        let (_bad_dir, bad_url, _bad_path) = fresh_db_url();
+        let bad_conn = connect(&bad_url).await;
+        runner
+            .run_pending_up_to(&bad_conn, PRE_SY09_VERSION)
+            .await
+            .unwrap();
+        bad_conn
+            .execute_raw(Statement::from_sql_and_values(
+                bad_conn.get_database_backend(),
+                "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, ?)",
+                [
+                    bad_name.into(),
+                    "4444444444444444444444444444444444444444".into(),
+                    remote.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        let before = sy_reference_rows(&bad_conn).await;
+
+        let err = runner
+            .run_pending_up_to(&bad_conn, SY09_VERSION)
+            .await
+            .expect_err(&format!("{label} must abort SY-09 fail-closed"));
+        assert!(
+            err.to_string().contains("SY-09 migration aborted"),
+            "{label}: unexpected error: {err}"
+        );
+        assert_eq!(
+            sy_reference_rows(&bad_conn).await,
+            before,
+            "{label}: aborted migration must preserve rows verbatim"
+        );
+        assert_eq!(
+            runner.current_version(&bad_conn).await.unwrap(),
+            Some(PRE_SY09_VERSION)
+        );
+    }
+}
+
+#[tokio::test]
+async fn sy09_canonical_view_maps_all_ref_kinds() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY09_VERSION).await.unwrap();
+
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote, worktree_id) VALUES \
+         ('main', 'Branch', '1111111111111111111111111111111111111111', NULL, NULL), \
+         ('dev', 'Branch', '2222222222222222222222222222222222222222', 'origin', NULL), \
+         ('refs/tags/v1.0', 'Tag', '3333333333333333333333333333333333333333', NULL, NULL), \
+         ('main', 'Head', NULL, NULL, NULL), \
+         ('topic', 'Head', NULL, NULL, 'wt-1'), \
+         ('dev', 'Head', NULL, 'origin', NULL); \
+         INSERT INTO symbolic_reference (name, target, worktree_id) VALUES \
+         ('refs/heads/dangling', 'nowhere', NULL), \
+         ('DANGLING_HEAD', 'refs/heads/missing', NULL), \
+         ('DANGLING_HEAD', 'refs/heads/wt-missing', 'wt-1')",
+    )
+    .await
+    .expect("seed all ref kinds");
+
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT canonical_name, scope_key, source_table, is_symbolic \
+             FROM canonical_reference \
+             ORDER BY canonical_name, scope_key, source_table",
+        ))
+        .await
+        .expect("query canonical_reference view");
+    let mapped: Vec<(String, String, String, i64)> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get_by_index(0).unwrap(),
+                row.try_get_by_index(1).unwrap(),
+                row.try_get_by_index(2).unwrap(),
+                row.try_get_by_index(3).unwrap(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        mapped,
+        vec![
+            (
+                "DANGLING_HEAD".to_string(),
+                "".to_string(),
+                "symbolic_reference".to_string(),
+                1
+            ),
+            (
+                "DANGLING_HEAD".to_string(),
+                "wt-1".to_string(),
+                "symbolic_reference".to_string(),
+                1
+            ),
+            (
+                "HEAD".to_string(),
+                "".to_string(),
+                "reference".to_string(),
+                1
+            ),
+            (
+                "HEAD".to_string(),
+                "wt-1".to_string(),
+                "reference".to_string(),
+                1
+            ),
+            (
+                "refs/heads/dangling".to_string(),
+                "".to_string(),
+                "symbolic_reference".to_string(),
+                1
+            ),
+            (
+                "refs/heads/main".to_string(),
+                "".to_string(),
+                "reference".to_string(),
+                0
+            ),
+            (
+                "refs/remotes/origin/HEAD".to_string(),
+                "".to_string(),
+                "reference".to_string(),
+                1
+            ),
+            (
+                "refs/remotes/origin/dev".to_string(),
+                "".to_string(),
+                "reference".to_string(),
+                0
+            ),
+            (
+                "refs/tags/v1.0".to_string(),
+                "".to_string(),
+                "reference".to_string(),
+                0
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sy09_remote_head_unique_index_enforced() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY09_VERSION).await.unwrap();
+
+    let idx_sql = sy01_index_sql(&conn, "idx_reference_remote_head_unique")
+        .await
+        .expect("idx_reference_remote_head_unique must exist");
+    assert!(
+        idx_sql.contains("UNIQUE") && idx_sql.contains("remote"),
+        "unexpected remote head index SQL: {idx_sql}"
+    );
+
+    // First symbolic remote HEAD succeeds.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('main', 'Head', NULL, 'origin')",
+    )
+    .await
+    .expect("first remote HEAD");
+
+    // Second detached remote HEAD for the same remote is rejected.
+    let detached_dup = conn
+        .execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (NULL, 'Head', '1111111111111111111111111111111111111111', 'origin')",
+        )
+        .await;
+    assert!(
+        detached_dup.is_err(),
+        "detached remote HEAD must not coexist with symbolic remote HEAD for same remote"
+    );
+
+    // Second symbolic remote HEAD for the same remote is rejected.
+    let sym_dup = conn
+        .execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('dev', 'Head', NULL, 'origin')",
+        )
+        .await;
+    assert!(
+        sym_dup.is_err(),
+        "second symbolic remote HEAD for same remote must be rejected"
+    );
+
+    // Distinct remote succeeds.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (NULL, 'Head', '2222222222222222222222222222222222222222', 'upstream')",
+    )
+    .await
+    .expect("distinct remote HEAD must succeed");
+}
+
+#[tokio::test]
+async fn sy09_existing_duplicate_remote_heads_abort_migration() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_SY09_VERSION)
+        .await
+        .unwrap();
+
+    // Seed symbolic + detached remote HEAD rows for the same remote before SY-09.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+         ('main', 'Head', NULL, 'origin'), \
+         (NULL, 'Head', '1111111111111111111111111111111111111111', 'origin')",
+    )
+    .await
+    .expect("seed duplicate remote HEAD rows pre-SY-09");
+    let before = sy_reference_rows(&conn).await;
+
+    let err = runner
+        .run_pending_up_to(&conn, SY09_VERSION)
+        .await
+        .expect_err("duplicate remote HEAD rows must abort SY-09 migration fail-closed");
+    assert!(
+        err.to_string().contains("duplicate remote HEAD"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        sy_reference_rows(&conn).await,
+        before,
+        "aborted migration must preserve all duplicate rows"
+    );
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(PRE_SY09_VERSION)
+    );
+}
+
+#[tokio::test]
+async fn sy09_fresh_upgrade_and_down_converge() {
+    // 1. Fresh DB via create_database_for_role.
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh_path = fresh_dir.path().join("fresh.db");
+    let fresh_conn =
+        db::create_database_for_role(fresh_path.to_str().unwrap(), DatabaseRole::Repository)
+            .await
+            .unwrap();
+
+    // 2. Upgraded DB from PRE_SY09_VERSION to tip.
+    let (_up_dir, up_url, _up_path) = fresh_db_url();
+    let up_conn = connect(&up_url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&up_conn, PRE_SY09_VERSION)
+        .await
+        .unwrap();
+    assert!(!sy_view_exists(&up_conn, "canonical_reference").await);
+    let newly = runner.run_pending(&up_conn).await.unwrap();
+    assert!(newly.contains(&SY09_VERSION));
+
+    assert_eq!(
+        sy01_index_sql(&fresh_conn, "idx_reference_remote_head_unique").await,
+        sy01_index_sql(&up_conn, "idx_reference_remote_head_unique").await
+    );
+    assert!(sy_view_exists(&fresh_conn, "canonical_reference").await);
+    assert!(sy_view_exists(&up_conn, "canonical_reference").await);
+
+    // 3. Guarded down: empty succeeds, non-empty fails closed.
+    let (_d_dir, d_url, _d_path) = fresh_db_url();
+    let d_conn = connect(&d_url).await;
+    runner
+        .run_pending_up_to(&d_conn, SY09_VERSION)
+        .await
+        .unwrap();
+    let rolled = runner
+        .rollback_to(&d_conn, PRE_SY09_VERSION)
+        .await
+        .expect("empty SY-09 rollback must succeed");
+    assert_eq!(rolled, vec![SY09_VERSION]);
+    assert!(!sy_view_exists(&d_conn, "canonical_reference").await);
+    assert!(
+        sy01_index_sql(&d_conn, "idx_reference_remote_head_unique")
+            .await
+            .is_none()
+    );
+
+    runner
+        .run_pending_up_to(&d_conn, SY09_VERSION)
+        .await
+        .unwrap();
+    d_conn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/keep', 'nowhere', NULL)",
+        )
+        .await
+        .unwrap();
+    let err = runner
+        .rollback_to(&d_conn, PRE_SY09_VERSION)
+        .await
+        .expect_err("non-empty symbolic_reference must block SY-09 down");
+    assert!(err.to_string().contains("non-empty symbolic_reference"));
+    assert!(sy_view_exists(&d_conn, "canonical_reference").await);
+    assert!(
+        sy01_index_sql(&d_conn, "idx_reference_remote_head_unique")
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn sy09_migration_roles_and_fault_recovery() {
+    // Only Repository registers SY09_VERSION.
+    assert!(
+        db::schema::migrations_for_role(DatabaseRole::Repository)
+            .iter()
+            .any(|m| m.version == SY09_VERSION && m.name == "symbolic_reference_canonical")
+    );
+    for role in [
+        DatabaseRole::GlobalConfig,
+        DatabaseRole::SystemConfig,
+        DatabaseRole::Derived,
+    ] {
+        assert!(
+            db::schema::migrations_for_role(role)
+                .iter()
+                .all(|m| m.version != SY09_VERSION)
+        );
+    }
+
+    // GlobalConfig and SystemConfig remain untouched.
+    for role in [DatabaseRole::GlobalConfig, DatabaseRole::SystemConfig] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.db");
+        let conn = db::create_database_for_role(path.to_str().unwrap(), role)
+            .await
+            .unwrap();
+        assert!(!sy_view_exists(&conn, "canonical_reference").await);
+        assert!(!table_exists(&conn, "schema_versions").await);
+    }
+
+    // Derived DB refuses migrations with zero byte changes.
+    let dir = tempfile::tempdir().unwrap();
+    let derived_path = dir.path().join("derived.db");
+    std::fs::write(&derived_path, b"sy09-derived-sentinel").unwrap();
+    let before_bytes = std::fs::read(&derived_path).unwrap();
+    let mem = Database::connect("sqlite::memory:").await.unwrap();
+    assert!(
+        db::schema::upgrade_connection_for_role(&mem, DatabaseRole::Derived)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&derived_path).unwrap(), before_bytes);
+
+    // Fault recovery: colliding TABLE named `canonical_reference` aborts SY-09 cleanly;
+    // removing it allows clean retry.
+    let (_f_dir, f_url, _f_path) = fresh_db_url();
+    let f_conn = connect(&f_url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&f_conn, PRE_SY09_VERSION)
+        .await
+        .unwrap();
+    f_conn
+        .execute_unprepared("CREATE TABLE canonical_reference (x INTEGER)")
+        .await
+        .unwrap();
+    assert!(
+        runner
+            .run_pending_up_to(&f_conn, SY09_VERSION)
+            .await
+            .is_err(),
+        "table colliding with canonical_reference view must fail SY-09"
+    );
+    assert_eq!(
+        runner.current_version(&f_conn).await.unwrap(),
+        Some(PRE_SY09_VERSION)
+    );
+    assert!(
+        sy01_index_sql(&f_conn, "idx_reference_remote_head_unique")
+            .await
+            .is_none(),
+        "failed SY-09 must roll back remote head index"
+    );
+    f_conn
+        .execute_unprepared("DROP TABLE canonical_reference")
+        .await
+        .unwrap();
+    assert_eq!(
+        runner
+            .run_pending_up_to(&f_conn, SY09_VERSION)
+            .await
+            .unwrap(),
+        vec![SY09_VERSION]
+    );
+    assert!(sy_view_exists(&f_conn, "canonical_reference").await);
+}
+
+// =========================================================================
+// Issue #556 SY-14: Cross-table occupancy, `/` hierarchy, non-canonical
+// Branch rejection, literal `_`/`%`, concurrent atomicity, outer rollback,
+// guarded down, role isolation, and EXPLAIN QUERY PLAN index verification
+// (2026120302, monotonically after SY-09 2026120301)
+// =========================================================================
+
+#[tokio::test]
+async fn sy14_cross_table_insert_both_orders() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    // Direction 1: `reference` first -> `symbolic_reference` blocked.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+         ('main', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+         ('dev', 'Branch', '2222222222222222222222222222222222222222', 'origin'), \
+         ('refs/tags/v1', 'Tag', '3333333333333333333333333333333333333333', NULL), \
+         ('main', 'Head', NULL, 'origin')",
+    )
+    .await
+    .unwrap();
+    for colliding in [
+        "refs/heads/main",
+        "refs/remotes/origin/dev",
+        "refs/tags/v1",
+        "refs/remotes/origin/HEAD",
+    ] {
+        let err = conn
+            .execute_unprepared(&format!(
+                "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('{colliding}', 'nowhere', NULL)"
+            ))
+            .await;
+        assert!(
+            err.is_err(),
+            "inserting symbolic_reference '{colliding}' over existing reference must abort"
+        );
+    }
+
+    // Direction 2: `symbolic_reference` first -> `reference` blocked.
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES \
+         ('refs/heads/sym-local', 'nowhere', NULL), \
+         ('refs/remotes/origin/sym-rem', 'nowhere', NULL), \
+         ('refs/tags/sym-tag', 'nowhere', NULL), \
+         ('refs/remotes/other/HEAD', 'refs/remotes/other/main', NULL)",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('sym-local', 'Branch', '4444444444444444444444444444444444444444', NULL)",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('sym-rem', 'Branch', '4444444444444444444444444444444444444444', 'origin')",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/tags/sym-tag', 'Tag', '4444444444444444444444444444444444444444', NULL)",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('main', 'Head', NULL, 'other')",
+    ] {
+        let err = conn.execute_unprepared(sql).await;
+        assert!(
+            err.is_err(),
+            "inserting reference colliding with symbolic_reference must abort: {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sy14_cross_table_update_conflict() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+         ('alpha', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+         ('beta', 'Branch', '2222222222222222222222222222222222222222', NULL); \
+         INSERT INTO symbolic_reference (name, target, worktree_id) VALUES \
+         ('refs/heads/gamma', 'nowhere', NULL)",
+    )
+    .await
+    .unwrap();
+
+    // Updating `reference` row onto existing `symbolic_reference` name aborts.
+    assert!(
+        conn.execute_unprepared("UPDATE reference SET name = 'gamma' WHERE name = 'beta'")
+            .await
+            .is_err()
+    );
+    // Updating `symbolic_reference` row onto existing `reference` name aborts.
+    assert!(
+        conn.execute_unprepared(
+            "UPDATE symbolic_reference SET name = 'refs/heads/alpha' WHERE name = 'refs/heads/gamma'"
+        )
+        .await
+        .is_err()
+    );
+    // Updating target of existing valid `symbolic_reference` succeeds.
+    conn.execute_unprepared(
+        "UPDATE symbolic_reference SET target = 'refs/heads/alpha' WHERE name = 'refs/heads/gamma'",
+    )
+    .await
+    .expect("updating non-conflicting target must succeed");
+}
+
+#[tokio::test]
+async fn sy14_hierarchy_conflict_both_orders() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    // 1. Direct parent exists -> child symref blocked; direct child exists -> parent symref blocked.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+         ('parent', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+         ('dir/child', 'Branch', '2222222222222222222222222222222222222222', NULL)",
+    )
+    .await
+    .unwrap();
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/parent/sub', 'nowhere', NULL)"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/dir', 'nowhere', NULL)"
+        )
+        .await
+        .is_err()
+    );
+
+    // 2. Symref parent exists -> direct child blocked; symref child exists -> direct parent blocked.
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES \
+         ('refs/heads/sparent', 'nowhere', NULL), \
+         ('refs/heads/sdir/schild', 'nowhere', NULL)",
+    )
+    .await
+    .unwrap();
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('sparent/sub', 'Branch', '3333333333333333333333333333333333333333', NULL)"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('sdir', 'Branch', '3333333333333333333333333333333333333333', NULL)"
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Self-hierarchy conflicts inside `symbolic_reference` (both parent->child and child->parent).
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/sparent/nested', 'nowhere', NULL)"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        conn.execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/sdir', 'nowhere', NULL)"
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. UPDATE introducing hierarchy conflict is also blocked in both tables.
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/safe', 'nowhere', NULL)",
+    )
+    .await
+    .unwrap();
+    assert!(
+        conn.execute_unprepared(
+            "UPDATE symbolic_reference SET name = 'refs/heads/sparent/x' WHERE name = 'refs/heads/safe'"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        conn.execute_unprepared("UPDATE reference SET name = 'sparent/x' WHERE name = 'parent'")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn sy14_rejects_noncanonical_branch_writes() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    // Non-canonical INSERTs rejected.
+    for sql in [
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/heads/foo', 'Branch', '1111111111111111111111111111111111111111', NULL)",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/tags/v1', 'Branch', '1111111111111111111111111111111111111111', NULL)",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/remotes/other/foo', 'Branch', '1111111111111111111111111111111111111111', 'origin')",
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/heads/foo', 'Branch', '1111111111111111111111111111111111111111', 'origin')",
+    ] {
+        let err = conn
+            .execute_unprepared(sql)
+            .await
+            .expect_err("non-canonical Branch insert must fail");
+        assert!(err.to_string().contains("non-canonical Branch"), "{err}");
+    }
+
+    // Valid remote tracking ref (`refs/remotes/origin/main` with `remote = 'origin'`)
+    // used by fetch/clone/update-ref succeeds, blocks duplicate short row `main`,
+    // and blocks conflicting symbolic_reference rows.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('refs/remotes/origin/main', 'Branch', '1111111111111111111111111111111111111111', 'origin')",
+    )
+    .await
+    .expect("valid same-remote full tracking branch succeeds");
+    let dup_err = conn
+        .execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('main', 'Branch', '2222222222222222222222222222222222222222', 'origin')",
+        )
+        .await
+        .expect_err("duplicate short+full remote branch must fail");
+    assert!(
+        dup_err.to_string().contains("duplicate short and full"),
+        "{dup_err}"
+    );
+    let sym_conflict = conn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/remotes/origin/main', 'nowhere', NULL)",
+        )
+        .await
+        .expect_err("symbolic_reference colliding with full remote tracking branch must fail");
+    assert!(
+        sym_conflict.to_string().contains("SY-14 guard"),
+        "{sym_conflict}"
+    );
+
+    // Non-canonical UPDATE rejected.
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('good', 'Branch', '1111111111111111111111111111111111111111', NULL)",
+    )
+    .await
+    .unwrap();
+    let err = conn
+        .execute_unprepared("UPDATE reference SET name = 'refs/heads/good' WHERE name = 'good'")
+        .await
+        .expect_err("non-canonical Branch update must fail");
+    assert!(err.to_string().contains("non-canonical Branch"), "{err}");
+}
+
+#[tokio::test]
+async fn sy14_refname_metacharacters_are_literal() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn2 = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn2, SY14_VERSION)
+        .await
+        .unwrap();
+
+    // `_` and `%` must be compared literally, NEVER as SQL LIKE wildcards.
+    conn2
+        .execute_unprepared(
+            "INSERT INTO reference (name, kind, \"commit\", remote) VALUES \
+             ('a_b', 'Branch', '1111111111111111111111111111111111111111', NULL), \
+             ('foo%', 'Branch', '2222222222222222222222222222222222222222', NULL), \
+             ('a_b_extra', 'Branch', '3333333333333333333333333333333333333333', NULL)",
+        )
+        .await
+        .expect("insert literal _ and % branches");
+
+    // Non-matching names with different characters where LIKE wildcards would false-match.
+    for ok_sym in [
+        "refs/heads/axb",
+        "refs/heads/foobar",
+        "refs/heads/foox/bar",
+        "refs/heads/axb_child",
+        "refs/heads/a_b-2",
+        "refs/heads/foo%2",
+        "refs/heads/A_B", // Case-sensitive!
+    ] {
+        conn2
+            .execute_unprepared(&format!(
+                "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('{ok_sym}', 'nowhere', NULL)"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("literal metacharacter ref '{ok_sym}' must not false-conflict: {e}"));
+    }
+
+    // Actual literal prefix conflicts STILL abort.
+    for conflict_sym in [
+        "refs/heads/a_b/sub",
+        "refs/heads/foo%/sub",
+        "refs/heads/foo%",
+    ] {
+        assert!(
+            conn2
+                .execute_unprepared(&format!(
+                    "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('{conflict_sym}', 'nowhere', NULL)"
+                ))
+                .await
+                .is_err(),
+            "exact/child match on literal metacharacter ref '{conflict_sym}' must abort"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sy14_concurrent_writers_never_duplicate() {
+    use std::sync::Arc;
+
+    use tokio::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concurrent.db");
+    let setup = db::create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .unwrap();
+    setup.close().await.unwrap();
+
+    let url = format!("sqlite://{}?mode=rw", path.display());
+    for round in 0..8 {
+        let name = format!("race-{round}");
+        let full = format!("refs/heads/{name}");
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.max_connections(1).sqlx_logging(false);
+        let c1 = Database::connect(opts.clone()).await.unwrap();
+        let c2 = Database::connect(opts).await.unwrap();
+        c1.execute_unprepared("PRAGMA busy_timeout = 5000")
+            .await
+            .unwrap();
+        c2.execute_unprepared("PRAGMA busy_timeout = 5000")
+            .await
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let n1 = name.clone();
+        let f2 = full.clone();
+
+        let (r1, r2) = tokio::join!(
+            async move {
+                b1.wait().await;
+                let txn = db::begin_write_transaction(&c1).await?;
+                let res = txn
+                    .execute_unprepared(&format!(
+                        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('{n1}', 'Branch', '1111111111111111111111111111111111111111', NULL)"
+                    ))
+                    .await;
+                match res {
+                    Ok(_) => txn.commit().await,
+                    Err(e) => {
+                        let _ = txn.rollback().await;
+                        Err(e)
+                    }
+                }
+            },
+            async move {
+                b2.wait().await;
+                let txn = db::begin_write_transaction(&c2).await?;
+                let res = txn
+                    .execute_unprepared(&format!(
+                        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('{f2}', 'nowhere', NULL)"
+                    ))
+                    .await;
+                match res {
+                    Ok(_) => txn.commit().await,
+                    Err(e) => {
+                        let _ = txn.rollback().await;
+                        Err(e)
+                    }
+                }
+            }
+        );
+
+        assert!(
+            r1.is_ok() ^ r2.is_ok(),
+            "round {round}: exactly one concurrent writer must win; r1={r1:?}, r2={r2:?}"
+        );
+    }
+
+    let check = connect(&url).await;
+    let dups: i64 = check
+        .query_one_raw(Statement::from_string(
+            check.get_database_backend(),
+            "SELECT COUNT(*) FROM ( \
+                SELECT canonical_name, scope_key \
+                FROM canonical_reference \
+                GROUP BY canonical_name, scope_key \
+                HAVING COUNT(*) > 1 \
+            )",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(
+        dups, 0,
+        "canonical_reference must never contain duplicate representations"
+    );
+}
+
+#[tokio::test]
+async fn sy14_trigger_abort_rolls_back_outer_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.db");
+    let conn = db::create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .unwrap();
+
+    conn.execute_unprepared(
+        "INSERT INTO reference (name, kind, \"commit\", remote) VALUES ('existing', 'Branch', '1111111111111111111111111111111111111111', NULL)",
+    )
+    .await
+    .unwrap();
+
+    // Multi-statement outer write transaction: first write succeeds, second hits SY-14 trigger ABORT;
+    // propagating the error rolls back the entire outer transaction (including the first write).
+    let txn = db::begin_write_transaction(&conn).await.unwrap();
+    txn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/staged-first', 'nowhere', NULL)",
+    )
+    .await
+    .expect("first write in txn succeeds");
+    let abort_err = txn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/existing', 'nowhere', NULL)",
+        )
+        .await
+        .expect_err("second write colliding with direct branch must abort");
+    assert!(abort_err.to_string().contains("SY-14 guard"), "{abort_err}");
+    txn.rollback().await.expect("rollback outer transaction");
+
+    let count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM symbolic_reference",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "rolling back outer transaction after trigger ABORT must leave zero rows"
+    );
+
+    // Busy exhaustion on a locked database also leaves zero writes.
+    conn.execute_unprepared("PRAGMA journal_mode = DELETE")
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let url = format!("sqlite://{}?mode=rw", path.display());
+    let mut opts = sea_orm::ConnectOptions::new(url);
+    opts.max_connections(1).sqlx_logging(false);
+    let locker = Database::connect(opts.clone()).await.unwrap();
+    let writer = Database::connect(opts).await.unwrap();
+    locker.execute_unprepared("BEGIN EXCLUSIVE").await.unwrap();
+    writer
+        .execute_unprepared("PRAGMA busy_timeout = 0")
+        .await
+        .unwrap();
+    let busy_err = writer
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/busy-fail', 'nowhere', NULL)",
+        )
+        .await
+        .expect_err("write against locked db with busy_timeout=0 must fail");
+    assert!(
+        busy_err.to_string().contains("locked") || busy_err.to_string().contains("busy"),
+        "unexpected busy error: {busy_err}"
+    );
+    locker.execute_unprepared("ROLLBACK").await.unwrap();
+
+    let after_busy: i64 = locker
+        .query_one_raw(Statement::from_string(
+            locker.get_database_backend(),
+            "SELECT COUNT(*) FROM symbolic_reference",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(after_busy, 0, "busy exhaustion must leave zero writes");
+}
+
+#[tokio::test]
+async fn sy14_down_refuses_nonempty_and_roles_isolated() {
+    // Role isolation: only Repository registers SY-14.
+    assert!(
+        db::schema::migrations_for_role(DatabaseRole::Repository)
+            .iter()
+            .any(|m| m.version == SY14_VERSION && m.name == "symbolic_reference_triggers")
+    );
+    for role in [
+        DatabaseRole::GlobalConfig,
+        DatabaseRole::SystemConfig,
+        DatabaseRole::Derived,
+    ] {
+        assert!(
+            db::schema::migrations_for_role(role)
+                .iter()
+                .all(|m| m.version != SY14_VERSION)
+        );
+    }
+
+    // Empty down drops triggers and indexes cleanly; non-empty down fails closed.
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    let triggers = [
+        "trg_reference_after_insert_canonical_guard",
+        "trg_reference_after_update_canonical_guard",
+        "trg_symbolic_reference_after_insert_canonical_guard",
+        "trg_symbolic_reference_after_update_canonical_guard",
+    ];
+    for trg in triggers {
+        assert!(
+            sy_trigger_exists(&conn, trg).await,
+            "trigger {trg} must exist"
+        );
+    }
+
+    let rolled = runner
+        .rollback_to(&conn, SY09_VERSION)
+        .await
+        .expect("empty SY-14 down must succeed");
+    assert_eq!(rolled, vec![SY14_VERSION]);
+    for trg in triggers {
+        assert!(
+            !sy_trigger_exists(&conn, trg).await,
+            "trigger {trg} must be dropped"
+        );
+    }
+
+    // Re-apply, insert a symref row, prove down fails closed preserving triggers & row.
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/protected', 'nowhere', NULL)",
+    )
+    .await
+    .unwrap();
+    let err = runner
+        .rollback_to(&conn, SY09_VERSION)
+        .await
+        .expect_err("non-empty symbolic_reference must block SY-14 down");
+    assert!(err.to_string().contains("non-empty symbolic_reference"));
+    for trg in triggers {
+        assert!(
+            sy_trigger_exists(&conn, trg).await,
+            "trigger {trg} must remain intact"
+        );
+    }
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(SY14_VERSION)
+    );
+}
+
+#[tokio::test]
+async fn sy14_conflict_query_plans_use_indexes() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending_up_to(&conn, SY14_VERSION).await.unwrap();
+
+    let probes: &[(&str, &str, &[&str])] = &[
+        (
+            "symref_eq",
+            "SELECT 1 FROM symbolic_reference WHERE name = 'refs/heads/foo'",
+            &["idx_symbolic_reference_name_scope"],
+        ),
+        (
+            "symref_child",
+            "SELECT 1 FROM symbolic_reference WHERE name >= 'refs/heads/foo/' AND name < 'refs/heads/foo0'",
+            &["idx_symbolic_reference_name_scope"],
+        ),
+        (
+            "symref_parent",
+            "WITH RECURSIVE anc(p, r) AS ( \
+                SELECT substr('refs/heads/a/b/c', 1, instr('refs/heads/a/b/c', '/') - 1), \
+                       substr('refs/heads/a/b/c', instr('refs/heads/a/b/c', '/') + 1) \
+                WHERE instr('refs/heads/a/b/c', '/') > 0 \
+                UNION ALL \
+                SELECT p || '/' || substr(r, 1, instr(r, '/') - 1), \
+                       substr(r, instr(r, '/') + 1) \
+                FROM anc WHERE instr(r, '/') > 0 \
+             ) \
+             SELECT 1 FROM anc JOIN symbolic_reference s ON s.name = anc.p",
+            &["idx_symbolic_reference_name_scope"],
+        ),
+        (
+            "local_branch_eq",
+            "SELECT 1 FROM reference WHERE kind = 'Branch' AND remote IS NULL AND name = 'foo'",
+            &["idx_reference_local_branch_name", "idx_name_kind"],
+        ),
+        (
+            "local_branch_child",
+            "SELECT 1 FROM reference WHERE kind = 'Branch' AND remote IS NULL AND name >= 'foo/' AND name < 'foo0'",
+            &["idx_reference_local_branch_name", "idx_name_kind"],
+        ),
+        (
+            "local_branch_parent",
+            "WITH RECURSIVE anc(p, r) AS ( \
+                SELECT substr('a/b/c', 1, instr('a/b/c', '/') - 1), \
+                       substr('a/b/c', instr('a/b/c', '/') + 1) \
+                WHERE instr('a/b/c', '/') > 0 \
+                UNION ALL \
+                SELECT p || '/' || substr(r, 1, instr(r, '/') - 1), \
+                       substr(r, instr(r, '/') + 1) \
+                FROM anc WHERE instr(r, '/') > 0 \
+             ) \
+             SELECT 1 FROM anc JOIN reference r ON r.kind = 'Branch' AND r.remote IS NULL AND r.name = anc.p",
+            &["idx_reference_local_branch_name", "idx_name_kind"],
+        ),
+        (
+            "remote_branch_child",
+            "SELECT 1 FROM reference WHERE kind = 'Branch' AND remote IS NOT NULL AND remote = 'origin' AND name >= 'foo/' AND name < 'foo0'",
+            &["idx_reference_remote_branch_name", "idx_name_kind_remote"],
+        ),
+        (
+            "tag_child",
+            "SELECT 1 FROM reference WHERE kind = 'Tag' AND remote IS NULL AND name >= 'refs/tags/v1/' AND name < 'refs/tags/v10'",
+            &["idx_reference_tag_name", "idx_name_kind"],
+        ),
+        (
+            "remote_head_eq",
+            "SELECT 1 FROM reference WHERE kind = 'Head' AND remote IS NOT NULL AND remote = 'origin'",
+            &["idx_reference_remote_head_unique"],
+        ),
+    ];
+
+    for (label, sql, expected_indexes) in probes {
+        let rows = conn
+            .query_all_raw(Statement::from_string(
+                conn.get_database_backend(),
+                format!("EXPLAIN QUERY PLAN {sql}"),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN QUERY PLAN failed for {label}: {e}"));
+        let details: Vec<String> = rows
+            .into_iter()
+            .map(|row| row.try_get_by_index::<String>(3).unwrap())
+            .collect();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("SEARCH") && expected_indexes.iter().any(|idx| joined.contains(idx)),
+            "{label}: expected SEARCH using one of {expected_indexes:?}, got: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN reference") && !joined.contains("SCAN symbolic_reference"),
+            "{label}: unexpected full table scan in plan: {joined}"
+        );
+    }
 }

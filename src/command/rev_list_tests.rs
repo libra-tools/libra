@@ -25,17 +25,18 @@ use super::{
     ObjectWalkOptions, ObjectWalkSource, ParentCountFilter, PendingObject, PendingObjectKind,
     ResolvedTarget, RevListArgs, RevListEntry, RevListEvent, RevListInputItem, RevListObject,
     RevListOutput, RevListSelectedCommit, RevProbeResult, UninterestingObject,
-    classify_rev_list_items, collect_head_tree_closure_with_budget,
+    classify_rev_list_items, classify_unsupported_options, collect_head_tree_closure_with_budget,
     collect_reachable_commits_with_budget, collect_rev_list_events,
     collect_rev_list_events_with_budget, commit_changes_matching_pathspecs, commit_matches_message,
     commit_matches_parent_count, commit_prefix_marker, compute_boundary_entries_with_budget,
-    format_rev_list_object, format_rev_list_object_nul, include_tip_hash_with_budget,
-    indent_commit_message, mark_cherry_equivalents_with_source, oid_peels_to_commit,
-    parent_count_filter, parse_filter_spec, parse_rev_list_count, patch_signature_from_blobs,
-    peel_object_endpoint_with_budget, ref_is_hidden, resolve_rev_list_counts,
-    rev_list_message_filter, rev_list_spec::RevListSide, sort_rev_list_commits,
-    stage_index_entries_with_budget, validate_disk_usage_format, walk_date_priority_with_budget,
-    wildmatch, write_rev_list_header_output_with_source,
+    filter_commits_by_ancestry_path, format_rev_list_object, format_rev_list_object_nul,
+    include_tip_hash_with_budget, indent_commit_message, mark_cherry_equivalents_with_source,
+    oid_peels_to_commit, one_relevant_parent, parent_count_filter, parse_filter_spec,
+    parse_rev_list_count, patch_signature_from_blobs, peel_object_endpoint_with_budget,
+    ref_is_hidden, resolve_rev_list_counts, rev_list_message_filter, rev_list_spec::RevListSide,
+    rewrite_commit_parents, sort_rev_list_commits, stage_index_entries_with_budget,
+    validate_disk_usage_format, validate_nul_terminated_combinations,
+    walk_date_priority_with_budget, wildmatch, write_rev_list_header_output_with_source,
 };
 use crate::{
     command::rev_list_input::scan_rev_list_inputs, internal::shallow::ShallowSet,
@@ -2119,5 +2120,94 @@ fn rl14_marker_equivalent() {
             false
         ),
         "="
+    );
+}
+
+#[test]
+fn rl15_relevant_single_parent() {
+    let parent = test_hash(0x01);
+    let excluded = HashSet::new();
+    let bottoms = HashSet::new();
+    assert_eq!(
+        one_relevant_parent(&[parent], &excluded, &bottoms),
+        Some(parent)
+    );
+}
+
+#[test]
+fn rl15_relevant_one_of_two() {
+    let relevant = test_hash(0x01);
+    let uninteresting = test_hash(0x02);
+    let excluded = HashSet::from([uninteresting]);
+    let bottoms = HashSet::new();
+    assert_eq!(
+        one_relevant_parent(&[relevant, uninteresting], &excluded, &bottoms),
+        Some(relevant)
+    );
+}
+
+#[test]
+fn rl15_relevant_two_returns_none() {
+    let p1 = test_hash(0x01);
+    let p2 = test_hash(0x02);
+    let excluded = HashSet::new();
+    let bottoms = HashSet::new();
+    assert_eq!(one_relevant_parent(&[p1, p2], &excluded, &bottoms), None);
+}
+
+#[test]
+fn rl15_rewrite_through_treesame() {
+    let r = test_hash(0x01);
+    let a = test_hash(0x02);
+    let b = test_hash(0x03);
+    let mut parents: HashMap<ObjectHash, Vec<ObjectHash>> = HashMap::new();
+    parents.insert(r, Vec::new());
+    parents.insert(a, vec![r]);
+    parents.insert(b, vec![a]);
+    let excluded = HashSet::new();
+    let bottoms = HashSet::new();
+    let treesame = HashSet::from([a, b]);
+    let rewritten = rewrite_commit_parents(&[b], &excluded, &bottoms, &treesame, |id| {
+        parents.get(id).map(Vec::as_slice).unwrap_or(&[])
+    });
+    assert_eq!(rewritten, vec![r]);
+}
+
+#[test]
+fn rl16_bottoms_not_closure() {
+    let b = test_hash(0x02);
+    let c = test_hash(0x03);
+    let xbc_id = test_hash(0x04);
+    let xcb_id = test_hash(0x05);
+
+    let mut xbc = test_commit(xbc_id, 4);
+    xbc.parent_commit_ids = vec![b, c];
+
+    let bottoms = HashSet::from([xcb_id]);
+    let mut budget = ObjectWalkBudget::default();
+    let (kept, dropped) =
+        filter_commits_by_ancestry_path(vec![xbc], &bottoms, &ShallowSet::default(), &mut budget)
+            .expect("ancestry-path filter should succeed");
+    assert!(kept.is_empty());
+    assert_eq!(dropped, vec![xbc_id]);
+}
+
+#[test]
+fn rl17_z_rejects_bitmap() {
+    let args = RevListArgs::try_parse_from(["rev-list", "-z", "--use-bitmap-index", "HEAD"])
+        .expect("parse -z --use-bitmap-index");
+    let err = validate_nul_terminated_combinations(&args)
+        .expect_err("-z with --use-bitmap-index must be rejected");
+    assert_eq!(err.message(), "-z option used with unsupported option");
+}
+
+#[test]
+fn rl20_unpacked_classified() {
+    let args = RevListArgs::try_parse_from(["rev-list", "--objects", "--unpacked", "HEAD"])
+        .expect("parse --unpacked");
+    let err = classify_unsupported_options(&args).expect_err("--unpacked must be classified");
+    assert_eq!(
+        err.message(),
+        "option '--unpacked' is not supported by libra rev-list"
     );
 }

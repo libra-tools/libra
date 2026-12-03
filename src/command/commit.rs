@@ -22,6 +22,7 @@ use git_internal::{
         },
     },
 };
+pub use libra_ai::agent_bridge::vcs_port::{ExpectedParent, HeadRef};
 use ring::digest::{Context as DigestContext, SHA256};
 use sea_orm::{ConnectionTrait, DbConn, Statement};
 use serde::Serialize;
@@ -280,6 +281,81 @@ pub struct CommitArgs {
     /// `-S`/`--no-gpg-sign` flag wins.
     #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign")]
     pub no_gpg_sign: bool,
+
+    /// Internal precondition: expected parent commit or unborn branch (MC-18 / MC-28).
+    #[arg(skip)]
+    pub expected_parent: Option<ExpectedParent>,
+
+    /// Internal precondition: expected HEAD symbolic reference or detached state (MC-24).
+    #[arg(skip)]
+    pub expected_head_ref: Option<HeadRef>,
+
+    /// Internal precondition: expected staged tree OID before writing commit object (MC-43).
+    #[arg(skip)]
+    pub expected_tree: Option<ObjectHash>,
+}
+
+/// Register the root `BridgeVcsPort` implementation for integration tests that
+/// call `agent_bridge::vcs::commit_create_fenced` directly.
+#[doc(hidden)]
+pub fn ensure_bridge_vcs_port_registered_for_test() {
+    crate::command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
+}
+
+#[derive(Debug, Clone, Default)]
+struct CommitHeadPrecondition {
+    expected_parent: Option<ExpectedParent>,
+    expected_head_ref: Option<HeadRef>,
+}
+
+impl CommitHeadPrecondition {
+    fn is_active(&self) -> bool {
+        self.expected_parent.is_some() || self.expected_head_ref.is_some()
+    }
+
+    fn verify_head_state(
+        &self,
+        current_head: &Head,
+        current_commit: Option<&ObjectHash>,
+    ) -> Result<(), CommitError> {
+        if let Some(expected_ref) = &self.expected_head_ref {
+            let ref_matches = match (expected_ref, current_head) {
+                (HeadRef::Branch(expected), Head::Branch(actual)) => actual == expected,
+                (HeadRef::Detached, Head::Detached(_)) => true,
+                _ => false,
+            };
+            if !ref_matches {
+                return Err(CommitError::BridgeFenceChanged);
+            }
+        }
+        if let Some(expected_parent) = &self.expected_parent {
+            let parent_matches = match expected_parent {
+                ExpectedParent::Commit(oid) => {
+                    current_commit.map(ToString::to_string).as_deref() == Some(oid.as_str())
+                }
+                ExpectedParent::Unborn => {
+                    matches!(current_head, Head::Branch(_)) && current_commit.is_none()
+                }
+            };
+            if !parent_matches {
+                return Err(CommitError::BridgeFenceChanged);
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_current_repo(&self) -> Result<(), CommitError> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let current_head = Head::current_result()
+            .await
+            .map_err(|error| CommitError::HeadUpdate(format!("failed to read HEAD: {error}")))?;
+        let current_commit = Head::current_commit_result()
+            .await
+            .map_err(|error| CommitError::HeadUpdate(format!("failed to resolve HEAD: {error}")))?;
+        self.verify_head_state(&current_head, current_commit.as_ref())
+    }
 }
 
 impl clap::CommandFactory for CommitArgs {
@@ -2172,7 +2248,28 @@ async fn run_commit_with_index(
         } else {
             acquire_bridge_commit_publish_lock().await?
         };
-        let tree = create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+        let head_precondition = CommitHeadPrecondition {
+            expected_parent: args.expected_parent.clone(),
+            expected_head_ref: args.expected_head_ref.clone(),
+        };
+        if !dry_run {
+            head_precondition.verify_current_repo().await?;
+        }
+        let tree = if let Some(expected_tree) = args.expected_tree {
+            let preview_tree =
+                create_tree_with_persistence(&index, &storage, "".into(), false).await?;
+            if preview_tree.id != expected_tree {
+                return Err(CommitError::BridgeFenceChanged);
+            }
+            let persisted =
+                create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+            if persisted.id != expected_tree {
+                return Err(CommitError::BridgeFenceChanged);
+            }
+            persisted
+        } else {
+            create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?
+        };
         let files_changed = files_changed_for_index(grandpa_commit_id.first(), &index)?;
         let mut committer = committer;
         refresh_noop_amend_committer_timestamp(
@@ -2266,6 +2363,7 @@ async fn run_commit_with_index(
             &commit_message,
             output,
             journal_snapshot,
+            &head_precondition,
         )
         .await?;
         drop(bridge_publish_lock);
@@ -2389,7 +2487,26 @@ async fn run_commit_with_index(
     } else {
         acquire_bridge_commit_publish_lock().await?
     };
-    let tree = create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+    let head_precondition = CommitHeadPrecondition {
+        expected_parent: args.expected_parent.clone(),
+        expected_head_ref: args.expected_head_ref.clone(),
+    };
+    if !dry_run {
+        head_precondition.verify_current_repo().await?;
+    }
+    let tree = if let Some(expected_tree) = args.expected_tree {
+        let preview_tree = create_tree_with_persistence(&index, &storage, "".into(), false).await?;
+        if preview_tree.id != expected_tree {
+            return Err(CommitError::BridgeFenceChanged);
+        }
+        let persisted = create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+        if persisted.id != expected_tree {
+            return Err(CommitError::BridgeFenceChanged);
+        }
+        persisted
+    } else {
+        create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?
+    };
     let files_changed = files_changed_for_index(parents_commit_ids.first(), &index)?;
 
     if dry_run {
@@ -2480,6 +2597,7 @@ async fn run_commit_with_index(
         &commit_message,
         output,
         journal_snapshot,
+        &head_precondition,
     )
     .await?;
     drop(bridge_publish_lock);
@@ -3724,6 +3842,28 @@ async fn acquire_bridge_commit_publish_lock()
     }
 }
 
+#[cfg(debug_assertions)]
+async fn maybe_pause_before_ref_update(precondition: &CommitHeadPrecondition) {
+    if !precondition.is_active() {
+        return;
+    }
+    if std::env::var("LIBRA_TEST").ok().as_deref() != Some("1") {
+        return;
+    }
+    let (Ok(ready_path), Ok(go_path)) = (
+        std::env::var("LIBRA_TEST_COMMIT_PAUSE_READY_FILE"),
+        std::env::var("LIBRA_TEST_COMMIT_PAUSE_GO_FILE"),
+    ) else {
+        return;
+    };
+    let _ = std::fs::write(&ready_path, b"ready\n");
+    let go = PathBuf::from(go_path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !go.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Persist the commit object, move HEAD, then conclude a stopped cherry-pick
 /// or revert. The snapshot is taken before those writes.
 async fn persist_commit_and_conclude_stopped(
@@ -3732,6 +3872,7 @@ async fn persist_commit_and_conclude_stopped(
     commit_message: &str,
     output: &OutputConfig,
     journal_snapshot: Option<&AgentCommitSnapshot>,
+    head_precondition: &CommitHeadPrecondition,
 ) -> Result<Vec<String>, CommitError> {
     let stopped = snapshot_stopped_sequences().await;
     let stopped_merge = crate::command::merge::snapshot_stopped_merge();
@@ -3739,6 +3880,8 @@ async fn persist_commit_and_conclude_stopped(
     crate::internal::ai::agent_bridge::publication::prepare_current(&commit.id.to_string())
         .await
         .map_err(CommitError::HeadUpdate)?;
+    #[cfg(debug_assertions)]
+    maybe_pause_before_ref_update(head_precondition).await;
     update_head_and_reflog(
         &commit.id.to_string(),
         commit_message,
@@ -3752,6 +3895,7 @@ async fn persist_commit_and_conclude_stopped(
                 )
             })
             .zip(journal_snapshot.map(|snapshot| snapshot.storage_root.clone())),
+        head_precondition,
     )
     .await?;
     let mut warnings = Vec::new();
@@ -5214,9 +5358,49 @@ async fn get_parents_ids(
 /// Update HEAD to point to a new commit.
 ///
 /// If on a branch, updates the branch's commit ID; if detached HEAD, updates the HEAD reference.
-async fn update_head<C: ConnectionTrait>(db: &C, commit_id: &str) -> Result<(), CommitError> {
-    match Head::current_with_conn(db).await {
+/// When `precondition` specifies an expected HEAD symbolic reference and/or expected parent
+/// (commit OID or unborn), verifies both inside the same database transaction before writing.
+async fn update_head<C: ConnectionTrait>(
+    db: &C,
+    commit_id: &str,
+    precondition: &CommitHeadPrecondition,
+) -> Result<(), CommitError> {
+    let current_head = Head::current_result_with_conn(db).await.map_err(|error| {
+        CommitError::HeadUpdate(format!(
+            "failed to read HEAD in commit transaction: {error}"
+        ))
+    })?;
+    if let Some(expected_ref) = &precondition.expected_head_ref {
+        let ref_matches = match (expected_ref, &current_head) {
+            (HeadRef::Branch(expected), Head::Branch(actual)) => actual == expected,
+            (HeadRef::Detached, Head::Detached(_)) => true,
+            _ => false,
+        };
+        if !ref_matches {
+            return Err(CommitError::BridgeFenceChanged);
+        }
+    }
+    match current_head {
         Head::Branch(name) => {
+            if let Some(expected_parent) = &precondition.expected_parent {
+                let existing = Branch::find_branch_result_with_conn(db, &name, None)
+                    .await
+                    .map_err(|error| {
+                        CommitError::HeadUpdate(format!(
+                            "failed to read branch '{name}' in commit transaction: {error}"
+                        ))
+                    })?;
+                let parent_matches = match expected_parent {
+                    ExpectedParent::Commit(oid) => {
+                        existing.as_ref().map(|b| b.commit.to_string()).as_deref()
+                            == Some(oid.as_str())
+                    }
+                    ExpectedParent::Unborn => existing.is_none(),
+                };
+                if !parent_matches {
+                    return Err(CommitError::BridgeFenceChanged);
+                }
+            }
             // plan-20260714 §C.4.4: `commit` and `amend` are current-branch ref
             // writers, and they were the ones NOT wired to the checked-out
             // guard. Normally this worktree is the only one on `name` and the
@@ -5248,7 +5432,16 @@ async fn update_head<C: ConnectionTrait>(db: &C, commit_id: &str) -> Result<(), 
                     CommitError::HeadUpdate(format!("failed to update branch '{name}': {e}"))
                 })?;
         }
-        Head::Detached(_) => {
+        Head::Detached(actual_oid) => {
+            if let Some(expected_parent) = &precondition.expected_parent {
+                let parent_matches = match expected_parent {
+                    ExpectedParent::Commit(oid) => actual_oid.to_string() == *oid,
+                    ExpectedParent::Unborn => false,
+                };
+                if !parent_matches {
+                    return Err(CommitError::BridgeFenceChanged);
+                }
+            }
             let head = Head::Detached(
                 crate::internal::object_format::parse_repo_oid(commit_id)
                     .map_err(|e| CommitError::HeadUpdate(format!("invalid commit id: {e}")))?,
@@ -5370,7 +5563,13 @@ pub(crate) async fn resume_prepared_bridge_commit(
     if parent != current {
         return Err(CommitError::BridgeFenceChanged);
     }
-    update_head_and_reflog(commit_id, commit_message, None).await
+    update_head_and_reflog(
+        commit_id,
+        commit_message,
+        None,
+        &CommitHeadPrecondition::default(),
+    )
+    .await
 }
 
 async fn update_head_and_reflog(
@@ -5380,8 +5579,8 @@ async fn update_head_and_reflog(
         crate::internal::ai::commit_journal::CommitJournalRecord,
         PathBuf,
     )>,
+    precondition: &CommitHeadPrecondition,
 ) -> Result<(), CommitError> {
-    let reflog_context = new_reflog_context(commit_id, commit_message).await;
     let commit_id = commit_id.to_string();
     let backend = crate::storage::runtime::detect_current_repo_backend()
         .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
@@ -5390,179 +5589,184 @@ async fn update_head_and_reflog(
             let git_store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
                 .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-            let config_store = crate::storage::runtime::open_current_repo_config_store_read_only()
-                .await
-                .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
             let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
-            let head = Head::current_for_scope_result_with_store(&*git_store, &scope)
+            let expected_head_ref =
+                precondition
+                    .expected_head_ref
+                    .as_ref()
+                    .map(|expected| match expected {
+                        HeadRef::Branch(name) => {
+                            crate::storage::git_store::FencedExpectedHeadRef::Branch(name.clone())
+                        }
+                        HeadRef::Detached => {
+                            crate::storage::git_store::FencedExpectedHeadRef::Detached
+                        }
+                    });
+            let expected_parent =
+                precondition
+                    .expected_parent
+                    .as_ref()
+                    .map(|expected| match expected {
+                        ExpectedParent::Commit(oid) => {
+                            crate::storage::git_store::FencedExpectedParent::Commit(oid.clone())
+                        }
+                        ExpectedParent::Unborn => {
+                            crate::storage::git_store::FencedExpectedParent::Unborn
+                        }
+                    });
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let first_line = commit_message
+                .lines()
+                .next()
+                .unwrap_or("(no commit message)")
+                .to_string();
+            let req = crate::storage::git_store::FencedCommitRequest {
+                worktree_id: scope.worktree_id().map(str::to_string),
+                hash_kind: git_internal::hash::get_hash_kind(),
+                expected_head_ref,
+                expected_parent,
+                commit_id: commit_id.clone(),
+                reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                    committer_name: None,
+                    committer_email: None,
+                    timestamp,
+                    action: "commit".to_string(),
+                    message: first_line,
+                },
+            };
+            let outcome = git_store
+                .publish_commit_fenced_atomic(&req)
                 .await
                 .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-            let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                &*config_store,
-                &reflog_context,
-                crate::internal::reflog::HEAD,
-            )
-            .await
-            .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-            match head {
-                Head::Branch(branch_name) => {
-                    let branch_reflog =
-                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                            &*config_store,
-                            &reflog_context,
-                            &format!("refs/heads/{branch_name}"),
-                        )
-                        .await
-                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-                    let key = crate::storage::git_store::RefKey::LocalBranch {
-                        name: branch_name.clone(),
-                    };
-                    let existing = git_store
-                        .get_ref(&key)
-                        .await
-                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-                    let new_target =
-                        crate::storage::git_store::RefTarget::Direct(commit_id.clone());
-                    let outcome = git_store
-                        .update_ref_cas(
-                            &key,
-                            existing.as_ref(),
-                            Some(&new_target),
-                            &[head_reflog, branch_reflog],
-                        )
-                        .await
-                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-                    if !matches!(
-                        outcome,
-                        crate::storage::git_store::RefCasOutcome::Applied { .. }
-                    ) {
-                        return Err(CommitError::HeadUpdate(format!(
-                            "concurrent ref update while committing to branch '{branch_name}'"
-                        )));
-                    }
+            match outcome {
+                crate::storage::git_store::FencedCommitOutcome::Applied { .. } => Ok(()),
+                crate::storage::git_store::FencedCommitOutcome::FenceChanged { .. } => {
+                    Err(CommitError::BridgeFenceChanged)
                 }
-                Head::Detached(_) => {
-                    let key = crate::storage::git_store::RefKey::LocalHead {
-                        worktree_id: scope.worktree_id().map(str::to_string),
-                    };
-                    let existing = git_store
-                        .get_ref(&key)
-                        .await
-                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-                    let new_target =
-                        crate::storage::git_store::RefTarget::Direct(commit_id.clone());
-                    let outcome = git_store
-                        .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[head_reflog])
-                        .await
-                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
-                    if !matches!(
-                        outcome,
-                        crate::storage::git_store::RefCasOutcome::Applied { .. }
-                    ) {
-                        return Err(CommitError::HeadUpdate(
-                            "concurrent ref update while committing to detached HEAD".to_string(),
-                        ));
-                    }
-                }
+                crate::storage::git_store::FencedCommitOutcome::CheckedOutElsewhere {
+                    branch,
+                    worktree,
+                } => Err(CommitError::HeadUpdate(format!(
+                    "branch '{branch}' is also checked out at worktree '{worktree}', so committing \
+                     here would move a pointer that worktree is using; run `libra worktree \
+                     list` to inspect, then `libra worktree repair --confirm` or switch one \
+                     of them to another branch"
+                ))),
             }
-            Ok(())
         }
-        crate::storage::StorageBackendKind::Sqlite => with_reflog(
-            reflog_context,
-            |txn| {
-                Box::pin(async move {
-                    if let Some((record, storage_root)) = &journal
-                        && !record.session_ids.is_empty()
-                    {
-                        crate::internal::ai::history::authorize_agent_commit_links_in_txn(
-                            txn,
-                            &record.session_ids,
-                            &record.scope,
-                        )
-                        .await
-                        .map_err(|error| {
-                            sea_orm::DbErr::Custom(format!(
-                                "agent commit journal authorization failed before ref update: {error:#}"
-                            ))
-                        })?;
-                        crate::internal::ai::commit_journal::append(storage_root, record)
-                            .map_err(|error| {
-                                sea_orm::DbErr::Custom(format!(
-                                    "agent commit journal could not be durably written before ref update: {error:#}"
-                                ))
-                            })?;
-                    }
-                    crate::internal::ai::agent_bridge::publication::check_expected_head_in_txn(txn)
-                        .await?;
-                    if let Some(prepared) =
-                        crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
-                            .await?
-                        && prepared != commit_id
-                    {
-                        return Err(sea_orm::DbErr::Custom(format!(
-                            "bridge operation prepared commit {prepared}, not {commit_id}; the ref was not moved"
-                        )));
-                    }
-                    if let Some(prepared) =
-                        crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
-                            .await?
-                    {
-                        use crate::utils::object_ext::CommitExt;
-                        let loaded = git_internal::internal::object::commit::Commit::load(
-                            &crate::internal::object_format::parse_repo_oid(&prepared).map_err(
-                                |error| {
-                                    sea_orm::DbErr::Custom(format!(
-                                        "prepared commit id is invalid: {error}"
-                                    ))
-                                },
-                            )?,
-                        )
-                        .map_err(|error| {
-                            sea_orm::DbErr::Custom(format!(
-                                "prepared commit could not be read: {error}"
-                            ))
-                        })?;
-                        let parent = loaded
-                            .parent_commit_ids
-                            .first()
-                            .map(|oid| oid.to_string())
-                            .unwrap_or_default();
-                        let head = crate::internal::head::Head::current_commit_result_with_conn(txn)
+        crate::storage::StorageBackendKind::Sqlite => {
+            let reflog_context = new_reflog_context(&commit_id, commit_message).await;
+            let precondition = precondition.clone();
+            with_reflog(
+                reflog_context,
+                |txn| {
+                    Box::pin(async move {
+                        if let Some((record, storage_root)) = &journal
+                            && !record.session_ids.is_empty()
+                        {
+                            crate::internal::ai::history::authorize_agent_commit_links_in_txn(
+                                txn,
+                                &record.session_ids,
+                                &record.scope,
+                            )
                             .await
                             .map_err(|error| {
                                 sea_orm::DbErr::Custom(format!(
-                                    "prepared commit could not read HEAD: {error}"
+                                    "agent commit journal authorization failed before ref update: {error:#}"
                                 ))
-                            })?
-                            .map(|oid| oid.to_string())
-                            .unwrap_or_default();
-                        if parent != head {
-                            return Err(sea_orm::DbErr::Custom(
-                                "prepared commit parent is not current HEAD; the ref was not moved"
-                                    .to_string(),
-                            ));
+                            })?;
+                            crate::internal::ai::commit_journal::append(storage_root, record)
+                                .map_err(|error| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "agent commit journal could not be durably written before ref update: {error:#}"
+                                    ))
+                                })?;
                         }
-                    }
-                    update_head(txn, &commit_id)
-                        .await
-                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
-                    // Bridge publications bind the operation id in this same
-                    // transaction. Ordinary commits have no scope and do nothing.
-                    crate::internal::ai::agent_bridge::publication::bind_in_txn(txn, &commit_id)
-                        .await
-                })
-            },
-            true,
-        )
-        .await
-        .map_err(|error| match error {
-            crate::internal::reflog::ReflogError::DatabaseError(sea_orm::DbErr::Custom(
-                ref message,
-            )) if message == crate::internal::ai::agent_bridge::publication::STALE_HEAD_MARKER => {
-                CommitError::BridgeFenceChanged
-            }
-            other => CommitError::HeadUpdate(format!("failed to update reflog: {other}")),
-        }),
+                        crate::internal::ai::agent_bridge::publication::check_expected_head_in_txn(
+                            txn,
+                        )
+                        .await?;
+                        if let Some(prepared) =
+                            crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
+                                .await?
+                            && prepared != commit_id
+                        {
+                            return Err(sea_orm::DbErr::Custom(format!(
+                                "bridge operation prepared commit {prepared}, not {commit_id}; the ref was not moved"
+                            )));
+                        }
+                        if let Some(prepared) =
+                            crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
+                                .await?
+                        {
+                            use crate::utils::object_ext::CommitExt;
+                            let loaded = git_internal::internal::object::commit::Commit::load(
+                                &crate::internal::object_format::parse_repo_oid(&prepared)
+                                    .map_err(|error| {
+                                        sea_orm::DbErr::Custom(format!(
+                                            "prepared commit id is invalid: {error}"
+                                        ))
+                                    })?,
+                            )
+                            .map_err(|error| {
+                                sea_orm::DbErr::Custom(format!(
+                                    "prepared commit could not be read: {error}"
+                                ))
+                            })?;
+                            let parent = loaded
+                                .parent_commit_ids
+                                .first()
+                                .map(|oid| oid.to_string())
+                                .unwrap_or_default();
+                            let head =
+                                crate::internal::head::Head::current_commit_result_with_conn(txn)
+                                    .await
+                                    .map_err(|error| {
+                                        sea_orm::DbErr::Custom(format!(
+                                            "prepared commit could not read HEAD: {error}"
+                                        ))
+                                    })?
+                                    .map(|oid| oid.to_string())
+                                    .unwrap_or_default();
+                            if parent != head {
+                                return Err(sea_orm::DbErr::Custom(
+                                    "prepared commit parent is not current HEAD; the ref was not moved"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        update_head(txn, &commit_id, &precondition)
+                            .await
+                            .map_err(|e| match e {
+                                CommitError::BridgeFenceChanged => sea_orm::DbErr::Custom(
+                                    crate::internal::ai::agent_bridge::publication::STALE_HEAD_MARKER
+                                        .to_string(),
+                                ),
+                                other => sea_orm::DbErr::Custom(other.to_string()),
+                            })?;
+                        // Bridge publications bind the operation id in this same
+                        // transaction. Ordinary commits have no scope and do nothing.
+                        crate::internal::ai::agent_bridge::publication::bind_in_txn(txn, &commit_id)
+                            .await
+                    })
+                },
+                true,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::internal::reflog::ReflogError::DatabaseError(sea_orm::DbErr::Custom(
+                    ref message,
+                )) if message
+                    == crate::internal::ai::agent_bridge::publication::STALE_HEAD_MARKER =>
+                {
+                    CommitError::BridgeFenceChanged
+                }
+                other => CommitError::HeadUpdate(format!("failed to update reflog: {other}")),
+            })
+        }
     }
 }
 
@@ -6732,6 +6936,436 @@ mod tests {
         assert!(
             !dot_libra.join("libra.db").exists(),
             "porcelain roundtrip on Redb must never create libra.db"
+        );
+    }
+
+    async fn init_commit_fence_test_repo(
+        name: &str,
+    ) -> (tempfile::TempDir, PathBuf, ChangeDirGuard) {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join(name);
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        // Enter the fresh temp directory BEFORE running `init` so config
+        // discovery (`init.templateDir`) never reads the outer workspace's `.libra/`.
+        let cwd = ChangeDirGuard::new(&repo_dir);
+        let output = OutputConfig::default();
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &output,
+        )
+        .await
+        .expect("init repo");
+        (tmp, repo_dir, cwd)
+    }
+
+    async fn configure_fence_identity() {
+        ConfigKv::set("user.name", "Fence Tester", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "fence@example.com", false)
+            .await
+            .expect("set user.email");
+    }
+
+    async fn stage_file_in_repo(repo_dir: &std::path::Path, rel: &str, body: &[u8]) {
+        use clap::Parser;
+
+        std::fs::write(repo_dir.join(rel), body).expect("write fixture file");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::try_parse_from(["add", rel]).expect("parse AddArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage fixture file");
+    }
+
+    async fn current_index_tree_id() -> ObjectHash {
+        let index = Index::load(path::index()).expect("load index");
+        let storage = ClientStorage::try_init(path::objects()).expect("open objects");
+        create_tree_with_persistence(&index, &storage, "".into(), false)
+            .await
+            .expect("compute index tree")
+            .id
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_parent_match_commits() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc18-match").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("next".to_string()),
+                expected_parent: Some(ExpectedParent::Commit(base.to_string())),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("matching expected_parent must commit");
+
+        let new_head = Head::current_commit().await.expect("new HEAD");
+        let commit: Commit = load_object(&new_head).expect("load new commit");
+        assert_eq!(commit.parent_commit_ids, vec![base]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_parent_mismatch_errors() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc18-mismatch").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+        let wrong = "0".repeat(base.to_string().len());
+
+        let err = run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("stale".to_string()),
+                expected_parent: Some(ExpectedParent::Commit(wrong)),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("mismatched expected_parent must fail");
+        assert!(matches!(err, CommitError::BridgeFenceChanged));
+        assert_eq!(Head::current_commit().await, Some(base));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_parent_mismatch_detached() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc18-detached").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+        Head::update_result(Head::Detached(base), None)
+            .await
+            .expect("detach HEAD");
+        let wrong = "1".repeat(base.to_string().len());
+
+        let err = run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("detached stale".to_string()),
+                expected_parent: Some(ExpectedParent::Commit(wrong)),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("detached HEAD mismatch must fail");
+        assert!(matches!(err, CommitError::BridgeFenceChanged));
+        assert!(matches!(Head::current().await, Head::Detached(oid) if oid == base));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_head_ref_detached_to_branch_mismatch() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc24-detached-branch").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+        assert!(matches!(Head::current().await, Head::Branch(ref b) if b == "main"));
+
+        let err = run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("expect detached".to_string()),
+                expected_parent: Some(ExpectedParent::Commit(base.to_string())),
+                expected_head_ref: Some(HeadRef::Detached),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("expecting detached HEAD while on branch at same OID must fail");
+        assert!(matches!(err, CommitError::BridgeFenceChanged));
+        assert_eq!(Head::current_commit().await, Some(base));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_head_ref_match_commits() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc24-match").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("matching ref and oid".to_string()),
+                expected_parent: Some(ExpectedParent::Commit(base.to_string())),
+                expected_head_ref: Some(HeadRef::Branch("main".to_string())),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("matching head_ref and parent must commit");
+
+        let new_head = Head::current_commit().await.expect("new HEAD");
+        let commit: Commit = load_object(&new_head).expect("load new commit");
+        assert_eq!(commit.parent_commit_ids, vec![base]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_tree_mismatch_errors() {
+        let (_tmp, repo_dir, _cwd) = init_commit_fence_test_repo("mc43-mismatch-err").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        stage_file_in_repo(&repo_dir, "a.txt", b"v1\n").await;
+        let expected_tree = current_index_tree_id().await;
+        stage_file_in_repo(&repo_dir, "b.txt", b"extra\n").await;
+
+        let err = run_commit(
+            CommitArgs {
+                message: Some("stale tree".to_string()),
+                expected_tree: Some(expected_tree),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("mismatched expected_tree must fail");
+        assert!(matches!(err, CommitError::BridgeFenceChanged));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_tree_mismatch_keeps_ref() {
+        let (_tmp, repo_dir, _cwd) = init_commit_fence_test_repo("mc43-mismatch-ref").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        stage_file_in_repo(&repo_dir, "base.txt", b"base\n").await;
+        run_commit(
+            CommitArgs {
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base = Head::current_commit().await.expect("base HEAD");
+
+        stage_file_in_repo(&repo_dir, "a.txt", b"v1\n").await;
+        let expected_tree = current_index_tree_id().await;
+        stage_file_in_repo(&repo_dir, "b.txt", b"extra\n").await;
+
+        let _ = run_commit(
+            CommitArgs {
+                message: Some("stale tree".to_string()),
+                expected_tree: Some(expected_tree),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("mismatched expected_tree must fail");
+
+        assert_eq!(
+            Head::current_commit().await,
+            Some(base),
+            "branch ref must remain unchanged after expected_tree mismatch"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_tree_match_commits_that_tree() {
+        let (_tmp, repo_dir, _cwd) = init_commit_fence_test_repo("mc43-match").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        stage_file_in_repo(&repo_dir, "a.txt", b"hello\n").await;
+        let expected_tree = current_index_tree_id().await;
+
+        run_commit(
+            CommitArgs {
+                message: Some("matched tree".to_string()),
+                expected_tree: Some(expected_tree),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("matching expected_tree must commit");
+
+        let new_head = Head::current_commit().await.expect("new HEAD");
+        let commit: Commit = load_object(&new_head).expect("load new commit");
+        assert_eq!(commit.tree_id, expected_tree);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_unborn_commits_root() {
+        let (_tmp, repo_dir, _cwd) = init_commit_fence_test_repo("mc28-unborn-root").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        stage_file_in_repo(&repo_dir, "root.txt", b"root\n").await;
+        run_commit(
+            CommitArgs {
+                message: Some("root commit".to_string()),
+                expected_parent: Some(ExpectedParent::Unborn),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("ExpectedParent::Unborn must commit root on unborn branch");
+
+        let new_head = Head::current_commit().await.expect("new HEAD");
+        let commit: Commit = load_object(&new_head).expect("load root commit");
+        assert!(
+            commit.parent_commit_ids.is_empty(),
+            "root commit must have no parents"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_unborn_with_existing_ref_errors() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc28-born-err").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("existing".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("existing commit");
+
+        let err = run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("should fail".to_string()),
+                expected_parent: Some(ExpectedParent::Unborn),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("ExpectedParent::Unborn on existing branch ref must fail");
+        assert!(matches!(err, CommitError::BridgeFenceChanged));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn expected_unborn_with_existing_ref_keeps_ref() {
+        let (_tmp, _repo_dir, _cwd) = init_commit_fence_test_repo("mc28-born-keep").await;
+        configure_fence_identity().await;
+        let output = OutputConfig::default();
+
+        run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("existing".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("existing commit");
+        let existing = Head::current_commit().await.expect("existing HEAD");
+
+        let _ = run_commit(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("should fail".to_string()),
+                expected_parent: Some(ExpectedParent::Unborn),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect_err("ExpectedParent::Unborn on existing branch ref must fail");
+
+        assert_eq!(
+            Head::current_commit().await,
+            Some(existing),
+            "branch ref must remain unchanged"
         );
     }
 }

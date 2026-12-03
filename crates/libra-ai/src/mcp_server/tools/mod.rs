@@ -8,11 +8,22 @@ use std::path::Path;
 
 use serde_json::Value;
 
+mod checkpoint;
 mod repo;
 
-use super::protocol::{
-    output_schema_with_error, tool_error_result, tool_success_result, value_matches_schema,
+use super::{
+    protocol::{
+        ToolInvokeError, output_schema_with_error, tool_error_result, tool_success_result,
+        value_matches_schema,
+    },
+    session::{DEFAULT_READONLY_ACTOR, McpWriteSession},
 };
+
+/// Server-derived read execution context passed into read tools.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolContext<'a> {
+    pub actor: &'a str,
+}
 
 pub struct ToolFixture {
     pub success_arguments: Value,
@@ -58,19 +69,28 @@ pub struct Tool {
     pub annotations: Value,
     pub read_only: bool,
     fixture: fn(&Path) -> ToolFixture,
-    invoke: fn(&Value) -> Result<Value, String>,
+    invoke: fn(&ToolContext<'_>, &Value) -> Result<Value, ToolInvokeError>,
+}
+
+fn write_tool_requires_session(
+    _ctx: &ToolContext<'_>,
+    _arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    Err(ToolInvokeError::denied(
+        "write tool requires an active --allow-write session",
+    ))
 }
 
 impl Tool {
-    /// Register one tool. `success_schema` is the non-error branch; the shared
-    /// tool-error schema is always added, so a caller cannot omit it.
+    /// Register one read-only tool. `success_schema` is the non-error branch;
+    /// the shared tool-error schema is always added, so a caller cannot omit it.
     pub fn declare(
         name: &'static str,
         description: &'static str,
         input_schema: Value,
         success_schema: Value,
         fixture: fn(&Path) -> ToolFixture,
-        invoke: fn(&Value) -> Result<Value, String>,
+        invoke: fn(&ToolContext<'_>, &Value) -> Result<Value, ToolInvokeError>,
     ) -> Self {
         Self {
             name,
@@ -88,17 +108,58 @@ impl Tool {
         }
     }
 
+    /// Register one write tool (only exposed when `--allow-write` is enabled).
+    pub fn declare_write(
+        name: &'static str,
+        description: &'static str,
+        input_schema: Value,
+        success_schema: Value,
+        fixture: fn(&Path) -> ToolFixture,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            input_schema,
+            output_schema: output_schema_with_error(success_schema),
+            annotations: serde_json::json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }),
+            read_only: false,
+            fixture,
+            invoke: write_tool_requires_session,
+        }
+    }
+
     pub fn fixture(&self, repo: &Path) -> ToolFixture {
         (self.fixture)(repo)
     }
 
-    pub fn invoke(&self, arguments: &Value) -> Result<Value, String> {
-        (self.invoke)(arguments)
+    pub fn invoke(&self, arguments: &Value) -> Result<Value, ToolInvokeError> {
+        let ctx = ToolContext {
+            actor: DEFAULT_READONLY_ACTOR,
+        };
+        (self.invoke)(&ctx, arguments)
     }
 }
 
+/// Registered read-only tools (default mode without `--allow-write`).
 pub fn registered_tools() -> Vec<Tool> {
-    let mut tools: Vec<Tool> = vec![repo::diff_tool(), repo::status_tool()];
+    registered_tools_for_mode(false)
+}
+
+/// Registered tools for the active write mode, sorted deterministically by name.
+pub fn registered_tools_for_mode(allow_write: bool) -> Vec<Tool> {
+    let mut tools: Vec<Tool> = vec![
+        checkpoint::checkpoint_list_tool(),
+        checkpoint::checkpoint_show_tool(),
+        repo::diff_tool(),
+        repo::status_tool(),
+    ];
+    if allow_write {
+        tools.push(checkpoint::checkpoint_create_tool());
+    }
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {
         tools.push(echo_tool());
@@ -109,13 +170,20 @@ pub fn registered_tools() -> Vec<Tool> {
         tools.push(alloc_tool());
         tools.push(status_pause_tool());
         tools.push(bounded_diff_tool());
+        if allow_write {
+            tools.push(test_repo_write_tool());
+        }
     }
     tools.sort_by(|left, right| left.name.cmp(right.name));
     tools
 }
 
 pub fn tools_list_wire() -> Vec<Value> {
-    registered_tools()
+    tools_list_wire_for_mode(false)
+}
+
+pub fn tools_list_wire_for_mode(allow_write: bool) -> Vec<Value> {
+    registered_tools_for_mode(allow_write)
         .iter()
         .map(|tool| {
             serde_json::json!({
@@ -129,12 +197,24 @@ pub fn tools_list_wire() -> Vec<Value> {
         .collect()
 }
 
+/// Run one tool in default read-only mode.
+pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
+    call_tool_with_context(name, arguments, DEFAULT_READONLY_ACTOR, None)
+}
+
 /// Run one tool the way `tools/call` does.
 ///
-/// Unknown names are protocol errors (`Err`). Schema failures and invoke
-/// failures are tool results (`Ok` with `isError: true`).
-pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
-    let Some(tool) = registered_tools()
+/// Unknown names (including write tools when `--allow-write` is off) are
+/// protocol errors (`Err`). Schema failures and invoke failures are tool
+/// results (`Ok` with `isError: true`).
+pub fn call_tool_with_context(
+    name: &str,
+    arguments: &Value,
+    actor: &str,
+    write_session: Option<&McpWriteSession>,
+) -> Result<Value, String> {
+    let allow_write = write_session.is_some();
+    let Some(tool) = registered_tools_for_mode(allow_write)
         .into_iter()
         .find(|tool| tool.name == name)
     else {
@@ -150,40 +230,84 @@ pub fn call_tool(name: &str, arguments: &Value) -> Result<Value, String> {
         ));
     }
     if tool.read_only {
-        return super::exec::execute_read_tool(name, arguments);
+        return super::exec::execute_read_tool_for_actor(name, arguments, actor);
     }
-    let invoke = tool.invoke;
-    let arguments = arguments.clone();
-    match super::output::with_read_deadline(move || invoke(&arguments)) {
-        Ok(Ok(structured)) => Ok(tool_success_result(&structured)),
-        Ok(Err(message)) => Ok(tool_error_result("LBR-AGENT-027", &message, false)),
-        Err(super::output::ReadStop::Deadline) => Ok(tool_error_result(
-            "LBR-AGENT-036",
-            "read tool exceeded the 30 s deadline",
-            true,
-        )),
-        Err(super::output::ReadStop::Stopped) => Ok(tool_error_result(
-            "LBR-AGENT-027",
-            "tool stopped before producing a result",
-            false,
-        )),
-    }
-}
-
-/// Invoke a tool inside the read worker. This does not spawn another worker.
-pub fn invoke_in_worker(name: &str, arguments: &Value) -> Result<Value, String> {
-    let Some(tool) = registered_tools()
-        .into_iter()
-        .find(|tool| tool.name == name)
-    else {
+    let Some(session) = write_session else {
         return Err(format!(
             "unknown MCP tool {name}; call tools/list for the tools this server exposes"
         ));
     };
-    if !value_matches_schema(arguments, &tool.input_schema) {
-        return Err("arguments do not match this tool's input schema".to_string());
+    match session.run_write_tool(name, arguments) {
+        Ok(structured) => Ok(tool_success_result(&structured)),
+        Err(error) => Ok(error.to_tool_error_result()),
     }
-    (tool.invoke)(arguments)
+}
+
+/// Invoke a read tool inside the read worker with the default read-only actor.
+pub fn invoke_in_worker(name: &str, arguments: &Value) -> Result<Value, ToolInvokeError> {
+    invoke_in_worker_with_actor(name, arguments, DEFAULT_READONLY_ACTOR)
+}
+
+/// Invoke a read tool inside the read worker with a server-trusted `actor`.
+pub fn invoke_in_worker_with_actor(
+    name: &str,
+    arguments: &Value,
+    actor: &str,
+) -> Result<Value, ToolInvokeError> {
+    let Some(tool) = registered_tools_for_mode(false)
+        .into_iter()
+        .find(|tool| tool.name == name)
+    else {
+        return Err(ToolInvokeError::invalid_params(format!(
+            "unknown MCP tool {name}; call tools/list for the tools this server exposes"
+        )));
+    };
+    if !value_matches_schema(arguments, &tool.input_schema) {
+        return Err(ToolInvokeError::invalid_params(
+            "arguments do not match this tool's input schema",
+        ));
+    }
+    let ctx = ToolContext { actor };
+    (tool.invoke)(&ctx, arguments)
+}
+
+#[cfg(debug_assertions)]
+fn test_repo_write_tool() -> Tool {
+    Tool::declare_write(
+        "libra_test_repo_write",
+        "Test-only write tool holding the MCP repo write lock and committing against expected_head. Hidden unless LIBRA_TEST=1 and --allow-write.",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["operation_id", "expected_head"],
+            "properties": {
+                "operation_id": {"type": "string"},
+                "expected_head": {"type": "string"},
+                "stall": {"type": "boolean"},
+                "message": {"type": "string"}
+            }
+        }),
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["commit", "operation_id"],
+            "properties": {
+                "commit": {"type": "string"},
+                "operation_id": {"type": "string"}
+            }
+        }),
+        test_repo_write_fixture,
+    )
+}
+
+#[cfg(debug_assertions)]
+fn test_repo_write_fixture(_repo: &Path) -> ToolFixture {
+    // Success arguments require the live HEAD OID of the fixture repo; the
+    // conformance runner populates HEAD when testing write tools.
+    ToolFixture::new(
+        serde_json::json!({"operation_id": "conformance-rw-1", "expected_head": "__HEAD__"}),
+        serde_json::json!({"operation_id": "bad~op", "expected_head": "0000000000000000000000000000000000000000"}),
+    )
 }
 
 #[cfg(debug_assertions)]
@@ -217,7 +341,7 @@ fn echo_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn echo_invoke(arguments: &Value) -> Result<Value, String> {
+fn echo_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     Ok(arguments.clone())
 }
 
@@ -255,16 +379,18 @@ fn blob_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn blob_invoke(arguments: &Value) -> Result<Value, String> {
+fn blob_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     let bytes = arguments
         .get("bytes")
         .and_then(Value::as_i64)
-        .ok_or_else(|| "bytes must be an integer".to_string())?;
+        .ok_or_else(|| ToolInvokeError::invalid_params("bytes must be an integer"))?;
     if !(0..=200_000).contains(&bytes) {
-        return Err("bytes must be from 0 through 200000".to_string());
+        return Err(ToolInvokeError::invalid_params(
+            "bytes must be from 0 through 200000",
+        ));
     }
-    let len =
-        usize::try_from(bytes).map_err(|_| "bytes must be from 0 through 200000".to_string())?;
+    let len = usize::try_from(bytes)
+        .map_err(|_| ToolInvokeError::invalid_params("bytes must be from 0 through 200000"))?;
     Ok(serde_json::json!({
         "len": bytes,
         "data": "a".repeat(len),
@@ -299,16 +425,18 @@ fn sleep_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn sleep_invoke(arguments: &Value) -> Result<Value, String> {
+fn sleep_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     let ms = arguments
         .get("ms")
         .and_then(Value::as_i64)
-        .ok_or_else(|| "ms must be an integer".to_string())?;
+        .ok_or_else(|| ToolInvokeError::invalid_params("ms must be an integer"))?;
     if !(0..=120_000).contains(&ms) {
-        return Err("ms must be from 0 through 120000".to_string());
+        return Err(ToolInvokeError::invalid_params(
+            "ms must be from 0 through 120000",
+        ));
     }
-    let duration_ms =
-        u64::try_from(ms).map_err(|_| "ms must be from 0 through 120000".to_string())?;
+    let duration_ms = u64::try_from(ms)
+        .map_err(|_| ToolInvokeError::invalid_params("ms must be from 0 through 120000"))?;
     std::thread::sleep(std::time::Duration::from_millis(duration_ms));
     Ok(serde_json::json!({"slept_ms": ms}))
 }
@@ -345,14 +473,14 @@ fn block_fixture(repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn block_invoke(arguments: &Value) -> Result<Value, String> {
+fn block_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     let path = arguments
         .get("pid_file")
         .and_then(Value::as_str)
-        .ok_or_else(|| "pid_file must be a string".to_string())?;
+        .ok_or_else(|| ToolInvokeError::invalid_params("pid_file must be a string"))?;
     let pid = std::process::id();
     std::fs::write(path, pid.to_string())
-        .map_err(|_| "pid file could not be written".to_string())?;
+        .map_err(|_| ToolInvokeError::internal("pid file could not be written"))?;
     // Exec tests set this so a descendant outside the worker process group
     // keeps stdout open after the worker is killed.
     #[cfg(unix)]
@@ -428,7 +556,7 @@ fn hash_kind_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn hash_kind_invoke(_arguments: &Value) -> Result<Value, String> {
+fn hash_kind_invoke(_ctx: &ToolContext<'_>, _arguments: &Value) -> Result<Value, ToolInvokeError> {
     Ok(serde_json::json!({
         "hash_kind": crate::internal::object_format::as_str(git_internal::hash::get_hash_kind())
     }))
@@ -469,20 +597,22 @@ fn alloc_fixture(repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn alloc_invoke(arguments: &Value) -> Result<Value, String> {
+fn alloc_invoke(_ctx: &ToolContext<'_>, arguments: &Value) -> Result<Value, ToolInvokeError> {
     let mb = arguments
         .get("mb")
         .and_then(Value::as_i64)
-        .ok_or_else(|| "mb must be an integer".to_string())?;
+        .ok_or_else(|| ToolInvokeError::invalid_params("mb must be an integer"))?;
     if !(0..=4096).contains(&mb) {
-        return Err("mb must be from 0 through 4096".to_string());
+        return Err(ToolInvokeError::invalid_params(
+            "mb must be from 0 through 4096",
+        ));
     }
     let path = arguments
         .get("pid_file")
         .and_then(Value::as_str)
-        .ok_or_else(|| "pid_file must be a string".to_string())?;
+        .ok_or_else(|| ToolInvokeError::invalid_params("pid_file must be a string"))?;
     std::fs::write(path, std::process::id().to_string())
-        .map_err(|_| "pid file could not be written".to_string())?;
+        .map_err(|_| ToolInvokeError::internal("pid file could not be written"))?;
     let total_bytes = (mb as usize).saturating_mul(1024 * 1024);
     let chunk_bytes = 8 * 1024 * 1024;
     let configured_limit = std::env::var("LIBRA_MCP_TEST_WORKER_MEM_MB")
@@ -500,7 +630,9 @@ fn alloc_invoke(arguments: &Value) -> Result<Value, String> {
             unsafe {
                 libc::raise(libc::SIGKILL);
             }
-            return Err("allocation exceeded the read worker memory limit".to_string());
+            return Err(ToolInvokeError::internal(
+                "allocation exceeded the read worker memory limit",
+            ));
         }
         let mut buf = Vec::<u8>::new();
         if buf.try_reserve_exact(size).is_err() {
@@ -508,7 +640,9 @@ fn alloc_invoke(arguments: &Value) -> Result<Value, String> {
             unsafe {
                 libc::raise(libc::SIGKILL);
             }
-            return Err("allocation exceeded the read worker memory limit".to_string());
+            return Err(ToolInvokeError::internal(
+                "allocation exceeded the read worker memory limit",
+            ));
         }
         buf.resize(size, 0xA5);
         allocated = allocated.saturating_add(size);
@@ -546,13 +680,17 @@ fn status_pause_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn status_pause_invoke(_arguments: &Value) -> Result<Value, String> {
+fn status_pause_invoke(
+    _ctx: &ToolContext<'_>,
+    _arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
     use crate::internal::worktree_io::{
         default_worktree_io,
         protocol::{IoRequest, path_to_bytes},
     };
 
-    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let root =
+        std::env::current_dir().map_err(|error| ToolInvokeError::internal(error.to_string()))?;
     let request = IoRequest::ReadDir {
         path: Vec::new(),
         root: path_to_bytes(&root),
@@ -566,7 +704,7 @@ fn status_pause_invoke(_arguments: &Value) -> Result<Value, String> {
             b"status".to_vec(),
             std::time::Duration::from_secs(30),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ToolInvokeError::internal(error.to_string()))?;
     Ok(serde_json::json!({"ran": true}))
 }
 
@@ -613,7 +751,10 @@ fn bounded_diff_fixture(_repo: &Path) -> ToolFixture {
 }
 
 #[cfg(debug_assertions)]
-fn bounded_diff_invoke(arguments: &Value) -> Result<Value, String> {
+fn bounded_diff_invoke(
+    _ctx: &ToolContext<'_>,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
     use crate::internal::ai::agent_bridge::vcs::{DiffMode, diff_data_bounded};
 
     let mode_str = arguments
@@ -623,36 +764,26 @@ fn bounded_diff_invoke(arguments: &Value) -> Result<Value, String> {
     let mode = match mode_str {
         "working_tree" | "worktree" => DiffMode::Worktree,
         "staged" => DiffMode::Staged,
-        other => return Err(format!("invalid mode '{other}'")),
+        other => {
+            return Err(ToolInvokeError::invalid_params(format!(
+                "invalid mode '{other}'"
+            )));
+        }
     };
     let limit = arguments
         .get("limit")
         .and_then(Value::as_u64)
         .map(|v| usize::try_from(v).unwrap_or(100))
         .unwrap_or(500);
-    let hash_kind = git_internal::hash::get_hash_kind();
-    let result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| {
-            git_internal::hash::set_hash_kind(hash_kind);
-            handle
-                .block_on(diff_data_bounded(mode, None, Vec::new(), limit, None))
-                .map_err(|error| error.message)
-        })?
-    } else {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    git_internal::hash::set_hash_kind(hash_kind);
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    rt.block_on(diff_data_bounded(mode, None, Vec::new(), limit, None))
-                        .map_err(|error| error.message)
-                })
-                .join()
-                .map_err(|_| "bounded diff worker thread panicked".to_string())?
-        })?
-    };
+    let result = repo::run_async_preserving_hash_kind(move || async move {
+        diff_data_bounded(mode, None, Vec::new(), limit, None)
+            .await
+            .map_err(|error| ToolInvokeError {
+                stable_code: error.stable_code,
+                message: error.message,
+                retryable: error.retryable,
+                reason: None,
+            })
+    })?;
     Ok(result.0)
 }

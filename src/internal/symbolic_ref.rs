@@ -1,20 +1,29 @@
-//! Internal storage helpers, input validation, and `WorktreeScope` binding for
-//! the Repository-only `symbolic_reference` table (Issue #556, SY-12, ADR-SY-02).
+//! Internal storage helpers, input validation, `WorktreeScope` binding, and
+//! unified cross-store chain resolution (`RefHop`) for the Repository-only
+//! `symbolic_reference` table (Issue #556, SY-12, SY-07, ADR-SY-02, ADR-SY-03).
 //!
-//! Public CLI wiring is deliberately out of scope here (`SY-02` / `SY-08`).
 //! Local `HEAD` and `refs/remotes/<remote>/HEAD` remain stored in `reference`
 //! (`Head` rows), and the six historical pseudo-refs stay projected by
 //! [`crate::internal::pseudo_ref::WorktreePseudoRefs`].
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, Set, TransactionTrait,
 };
 
 use crate::internal::{
-    model::symbolic_reference, pseudo_ref::PseudoRef, worktree_scope::WorktreeScope,
+    branch::BranchStoreError,
+    head::Head,
+    model::{reference, reflog, symbolic_reference},
+    pseudo_ref::PseudoRef,
+    worktree_scope::WorktreeScope,
 };
+
+/// Maximum number of symbolic hops traversed by [`resolve_symbolic_ref_with_conn`]
+/// before terminating with [`SymbolicRefResolveError::MaxDepthExceeded`] (ADR-SY-03).
+pub const MAX_SYMBOLIC_REF_DEPTH: usize = 32;
 
 /// Classification of a validated generic symbolic reference name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +62,10 @@ pub enum SymbolicRefError {
         name: String,
         worktree_id: Option<String>,
     },
+    Conflict {
+        name: String,
+        detail: String,
+    },
     Database(String),
 }
 
@@ -88,6 +101,12 @@ impl fmt::Display for SymbolicRefError {
                 ),
                 None => write!(f, "symbolic ref '{name}' not found in shared/main scope"),
             },
+            Self::Conflict { name, detail } => {
+                write!(
+                    f,
+                    "symbolic ref '{name}' conflicts with existing ref: {detail}"
+                )
+            }
             Self::Database(detail) => write!(f, "symbolic_reference database error: {detail}"),
         }
     }
@@ -310,6 +329,10 @@ pub fn validate_explicit_scope(
     }
 }
 
+fn is_conflict_trigger_error(err: &DbErr) -> bool {
+    err.to_string().contains("SY-14 guard:")
+}
+
 fn is_unique_constraint_error(err: &DbErr) -> bool {
     let text = err.to_string();
     text.contains("UNIQUE constraint failed")
@@ -339,11 +362,58 @@ pub async fn create_with_conn<C: ConnectionTrait>(
 
     match active.insert(conn).await {
         Ok(model) => Ok(model),
+        Err(err) if is_conflict_trigger_error(&err) => Err(SymbolicRefError::Conflict {
+            name: name.to_string(),
+            detail: err.to_string(),
+        }),
         Err(err) if is_unique_constraint_error(&err) => Err(SymbolicRefError::AlreadyExists {
             name: name.to_string(),
             worktree_id,
         }),
         Err(err) => Err(SymbolicRefError::Database(err.to_string())),
+    }
+}
+
+/// Insert or update a row in `symbolic_reference` on `conn`.
+///
+/// Enforces SY-12 name/target/scope validation and relies on the SY-14 SQLite
+/// triggers to reject any exact or `/` parent/child conflict with direct refs
+/// or sibling symbolic refs.
+pub async fn upsert_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    target: &str,
+    scope: &WorktreeScope,
+) -> Result<symbolic_reference::Model, SymbolicRefError> {
+    let (_, worktree_id) = bind_worktree_scope(name, scope)?;
+    validate_symbolic_ref_target(target)?;
+
+    if let Some(existing) = find_with_conn(conn, name, scope).await? {
+        let mut active: symbolic_reference::ActiveModel = existing.into();
+        active.target = Set(target.to_string());
+        match active.update(conn).await {
+            Ok(model) => Ok(model),
+            Err(err) if is_conflict_trigger_error(&err) => Err(SymbolicRefError::Conflict {
+                name: name.to_string(),
+                detail: err.to_string(),
+            }),
+            Err(err) => Err(SymbolicRefError::Database(err.to_string())),
+        }
+    } else {
+        let active = symbolic_reference::ActiveModel {
+            name: Set(name.to_string()),
+            target: Set(target.to_string()),
+            worktree_id: Set(worktree_id),
+            ..Default::default()
+        };
+        match active.insert(conn).await {
+            Ok(model) => Ok(model),
+            Err(err) if is_conflict_trigger_error(&err) => Err(SymbolicRefError::Conflict {
+                name: name.to_string(),
+                detail: err.to_string(),
+            }),
+            Err(err) => Err(SymbolicRefError::Database(err.to_string())),
+        }
     }
 }
 
@@ -384,10 +454,14 @@ pub async fn update_target_with_conn<C: ConnectionTrait>(
     };
     let mut active: symbolic_reference::ActiveModel = existing.into();
     active.target = Set(target.to_string());
-    active
-        .update(conn)
-        .await
-        .map_err(|err| SymbolicRefError::Database(err.to_string()))
+    match active.update(conn).await {
+        Ok(model) => Ok(model),
+        Err(err) if is_conflict_trigger_error(&err) => Err(SymbolicRefError::Conflict {
+            name: name.to_string(),
+            detail: err.to_string(),
+        }),
+        Err(err) => Err(SymbolicRefError::Database(err.to_string())),
+    }
 }
 
 /// Delete an existing `symbolic_reference` row for `(name, scope)`.
@@ -409,6 +483,654 @@ pub async fn delete_with_conn<C: ConnectionTrait>(
         .await
         .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
     Ok(result.rows_affected > 0)
+}
+
+// =========================================================================
+// SY-07: Unified cross-store `RefHop` resolver & dual-backend facades
+// =========================================================================
+
+/// Classification of one hop during cross-store symbolic reference resolution
+/// (ADR-SY-03, `SY-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefHop {
+    /// Symbolic entry pointing to `target` (from `symbolic_reference`, local
+    /// `Head::Branch`, or remote `Head::Branch`).
+    Symbolic { target: String },
+    /// Direct ref (`Branch` or `Tag`) present in `reference`.
+    Direct { canonical_name: String },
+    /// Detached local `HEAD` or detached `refs/remotes/<remote>/HEAD` storing a
+    /// direct commit OID rather than a symbolic ref.
+    DetachedHead,
+    /// No symbolic or direct ref exists at this hop name (dangling target or
+    /// non-existent ref).
+    Missing,
+}
+
+/// Resolved target produced by [`resolve_symbolic_ref_with_conn`] /
+/// [`resolve_symbolic_ref`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSymbolicRef {
+    /// Direct target stored at hop 1 (returned directly under `--no-recurse`).
+    pub immediate_target: String,
+    /// Final non-symbolic target after following up to [`MAX_SYMBOLIC_REF_DEPTH`]
+    /// hops (or `immediate_target` when `recurse == false`).
+    pub final_target: String,
+    /// Number of symbolic hops traversed (`>= 1`).
+    pub hops: usize,
+    /// Whether `final_target` exists as a direct ref in `reference` (always
+    /// `false` when `recurse == false` or when the chain ends at a dangling ref).
+    pub target_is_direct: bool,
+}
+
+/// Typed failures produced by unified symbolic ref resolution (`SY-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolicRefResolveError {
+    /// The starting ref is not a symbolic ref (it is missing, a direct ref, or
+    /// detached `HEAD` / detached remote `HEAD`).
+    NotSymbolic { name: String },
+    /// A cycle (including self-reference or cross-store cycle through `HEAD` or
+    /// `refs/remotes/<remote>/HEAD`) was detected via the visited set.
+    Cycle { start: String, repeated: String },
+    /// Chain exceeded [`MAX_SYMBOLIC_REF_DEPTH`] symbolic hops.
+    MaxDepthExceeded { start: String, max_depth: usize },
+    /// A symbolic chain terminated at a detached local or remote `HEAD` (which
+    /// stores an OID, not a refname).
+    DetachedHeadTarget { start: String, target: String },
+    /// Stored reference metadata is corrupt (e.g. empty branch name or invalid
+    /// commit hash in `reference`).
+    Corrupt(String),
+    /// Underlying storage/database error; never downgraded to `Missing`.
+    Database(String),
+}
+
+impl fmt::Display for SymbolicRefResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSymbolic { name } => write!(f, "ref {name} is not a symbolic ref"),
+            Self::Cycle { start, repeated } => write!(
+                f,
+                "symbolic ref '{start}' contains a cycle involving '{repeated}'"
+            ),
+            Self::MaxDepthExceeded { start, max_depth } => write!(
+                f,
+                "symbolic ref '{start}' exceeded maximum resolution depth of {max_depth}"
+            ),
+            Self::DetachedHeadTarget { start, target } => write!(
+                f,
+                "symbolic ref '{start}' resolves to detached '{target}', which is not a symbolic ref"
+            ),
+            Self::Corrupt(detail) => {
+                write!(f, "corrupt reference while resolving symref: {detail}")
+            }
+            Self::Database(detail) => {
+                write!(f, "database error while resolving symbolic ref: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SymbolicRefResolveError {}
+
+fn remote_head_remote(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("refs/remotes/")?;
+    let remote = rest.strip_suffix("/HEAD")?;
+    (!remote.is_empty() && !remote.contains('/')).then_some(remote)
+}
+
+fn visited_scope_key(name: &str, scope: &WorktreeScope) -> Option<String> {
+    if name.starts_with("refs/") {
+        None
+    } else {
+        scope.worktree_id().map(str::to_string)
+    }
+}
+
+fn map_branch_store_err_to_resolve(err: BranchStoreError) -> SymbolicRefResolveError {
+    match err {
+        BranchStoreError::Corrupt { name, detail } => {
+            SymbolicRefResolveError::Corrupt(format!("{name}: {detail}"))
+        }
+        other => SymbolicRefResolveError::Database(other.to_string()),
+    }
+}
+
+async fn direct_ref_exists_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+) -> Result<bool, SymbolicRefResolveError> {
+    if let Some(branch) = name.strip_prefix("refs/heads/") {
+        if branch.is_empty() {
+            return Ok(false);
+        }
+        let found = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_null())
+            .filter(reference::Column::Name.eq(branch))
+            .one(conn)
+            .await
+            .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+        return Ok(found.is_some());
+    }
+
+    if let Some(rest) = name.strip_prefix("refs/remotes/") {
+        for (slash_idx, byte) in rest.bytes().enumerate() {
+            if byte != b'/' || slash_idx == 0 || slash_idx + 1 >= rest.len() {
+                continue;
+            }
+            let remote = &rest[..slash_idx];
+            let branch = &rest[slash_idx + 1..];
+            let found_short = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+                .filter(reference::Column::Remote.eq(remote))
+                .filter(reference::Column::Name.eq(branch))
+                .one(conn)
+                .await
+                .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+            if found_short.is_some() {
+                return Ok(true);
+            }
+            let found_full = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+                .filter(reference::Column::Remote.eq(remote))
+                .filter(reference::Column::Name.eq(name))
+                .one(conn)
+                .await
+                .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+            if found_full.is_some() {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    if name.starts_with("refs/tags/") {
+        let found = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+            .filter(reference::Column::Remote.is_null())
+            .filter(reference::Column::Name.eq(name))
+            .one(conn)
+            .await
+            .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+        return Ok(found.is_some());
+    }
+
+    if name.starts_with("refs/") {
+        let found = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_null())
+            .filter(reference::Column::Name.eq(name))
+            .one(conn)
+            .await
+            .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+        return Ok(found.is_some());
+    }
+
+    Ok(false)
+}
+
+/// Inspect a single hop (`name`) in fixed `scope` on `conn`, unifying:
+/// - local `HEAD` (`reference` `Head` row for `scope`),
+/// - remote `refs/remotes/<remote>/HEAD` (`reference` remote `Head` row via URM-01),
+/// - generic symbolic refs (`symbolic_reference`),
+/// - direct refs (`Branch` / `Tag` in `reference`), and
+/// - missing/dangling targets.
+///
+/// Database and corruption errors always propagate as `Err(...)` and are never
+/// downgraded to `RefHop::Missing`.
+pub async fn inspect_hop_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    scope: &WorktreeScope,
+) -> Result<RefHop, SymbolicRefResolveError> {
+    if name == "HEAD" {
+        return match Head::current_for_scope_result_with_conn(conn, scope).await {
+            Ok(Head::Branch(branch)) => Ok(RefHop::Symbolic {
+                target: format!("refs/heads/{branch}"),
+            }),
+            Ok(Head::Detached(_)) => Ok(RefHop::DetachedHead),
+            Err(err) => Err(map_branch_store_err_to_resolve(err)),
+        };
+    }
+
+    if let Some(remote) = remote_head_remote(name) {
+        return match Head::remote_current_result_with_conn(conn, remote).await {
+            Ok(Some(Head::Branch(branch))) => Ok(RefHop::Symbolic {
+                target: format!("refs/remotes/{remote}/{branch}"),
+            }),
+            Ok(Some(Head::Detached(_))) => Ok(RefHop::DetachedHead),
+            Ok(None) => Ok(RefHop::Missing),
+            Err(err) => Err(map_branch_store_err_to_resolve(err)),
+        };
+    }
+
+    if validate_symbolic_ref_name(name).is_ok() {
+        match find_with_conn(conn, name, scope).await {
+            Ok(Some(row)) => return Ok(RefHop::Symbolic { target: row.target }),
+            Ok(None) => {}
+            Err(SymbolicRefError::Database(detail)) => {
+                return Err(SymbolicRefResolveError::Database(detail));
+            }
+            Err(SymbolicRefError::InvalidScope { reason, .. }) => {
+                return Err(SymbolicRefResolveError::Corrupt(reason));
+            }
+            Err(_) => {}
+        }
+    }
+
+    if direct_ref_exists_with_conn(conn, name).await? {
+        return Ok(RefHop::Direct {
+            canonical_name: name.to_string(),
+        });
+    }
+
+    Ok(RefHop::Missing)
+}
+
+/// Read only the immediate symbolic target of `name` in `scope` on `conn`
+/// without recursing (`--no-recurse`).
+pub async fn read_immediate_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    scope: &WorktreeScope,
+) -> Result<String, SymbolicRefResolveError> {
+    match inspect_hop_with_conn(conn, name, scope).await? {
+        RefHop::Symbolic { target } => Ok(target),
+        RefHop::Direct { .. } | RefHop::DetachedHead | RefHop::Missing => {
+            Err(SymbolicRefResolveError::NotSymbolic {
+                name: name.to_string(),
+            })
+        }
+    }
+}
+
+/// Resolve `name` in fixed `scope` on `conn`, following symbolic hops across
+/// `symbolic_reference`, local `HEAD`, and `refs/remotes/<remote>/HEAD` up to
+/// [`MAX_SYMBOLIC_REF_DEPTH`] (32) hops with visited-set cycle detection.
+pub async fn resolve_symbolic_ref_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    name: &str,
+    scope: &WorktreeScope,
+    recurse: bool,
+) -> Result<ResolvedSymbolicRef, SymbolicRefResolveError> {
+    let first_target = read_immediate_with_conn(conn, name, scope).await?;
+    if !recurse {
+        return Ok(ResolvedSymbolicRef {
+            immediate_target: first_target.clone(),
+            final_target: first_target,
+            hops: 1,
+            target_is_direct: false,
+        });
+    }
+
+    let mut visited: HashSet<(Option<String>, String)> = HashSet::new();
+    visited.insert((visited_scope_key(name, scope), name.to_string()));
+
+    let mut current = first_target.clone();
+    let mut hops: usize = 1;
+    loop {
+        let key = (visited_scope_key(&current, scope), current.clone());
+        if visited.contains(&key) {
+            return Err(SymbolicRefResolveError::Cycle {
+                start: name.to_string(),
+                repeated: current,
+            });
+        }
+        match inspect_hop_with_conn(conn, &current, scope).await? {
+            RefHop::Symbolic { target: next } => {
+                if hops >= MAX_SYMBOLIC_REF_DEPTH {
+                    return Err(SymbolicRefResolveError::MaxDepthExceeded {
+                        start: name.to_string(),
+                        max_depth: MAX_SYMBOLIC_REF_DEPTH,
+                    });
+                }
+                visited.insert(key);
+                current = next;
+                hops += 1;
+            }
+            RefHop::Direct { canonical_name } => {
+                return Ok(ResolvedSymbolicRef {
+                    immediate_target: first_target,
+                    final_target: canonical_name,
+                    hops,
+                    target_is_direct: true,
+                });
+            }
+            RefHop::Missing => {
+                return Ok(ResolvedSymbolicRef {
+                    immediate_target: first_target,
+                    final_target: current,
+                    hops,
+                    target_is_direct: false,
+                });
+            }
+            RefHop::DetachedHead => {
+                return Err(SymbolicRefResolveError::DetachedHeadTarget {
+                    start: name.to_string(),
+                    target: current,
+                });
+            }
+        }
+    }
+}
+
+/// Resolve `name` inside a single SQLite read transaction snapshot on `db` so
+/// concurrent commits cannot produce cross-hop skew (`SY-07` AC #8).
+pub async fn resolve_symbolic_ref_snapshot_with_conn(
+    db: &DatabaseConnection,
+    name: &str,
+    scope: &WorktreeScope,
+    recurse: bool,
+) -> Result<ResolvedSymbolicRef, SymbolicRefResolveError> {
+    let txn = db
+        .begin()
+        .await
+        .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+    let outcome = resolve_symbolic_ref_with_conn(&txn, name, scope, recurse).await;
+    let _ = txn.rollback().await;
+    outcome
+}
+
+/// Dual-backend facade: resolve a symbolic reference inside one read snapshot
+/// for `scope` (SQLite read transaction or Redb MVCC `ReadTransaction`).
+pub async fn resolve_symbolic_ref(
+    name: &str,
+    scope: &WorktreeScope,
+    recurse: bool,
+) -> Result<ResolvedSymbolicRef, SymbolicRefResolveError> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            resolve_symbolic_ref_snapshot_with_conn(&db, name, scope, recurse).await
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_only(&git_path)
+                    .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
+                match store
+                    .resolve_symbolic_ref_snapshot(name, scope.worktree_id(), recurse)
+                    .await
+                {
+                    Ok(resolved) => Ok(ResolvedSymbolicRef {
+                        immediate_target: resolved.immediate_target,
+                        final_target: resolved.final_target,
+                        hops: resolved.hops,
+                        target_is_direct: resolved.target_is_direct,
+                    }),
+                    Err(err) => Err(match err {
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::NotSymbolic {
+                            name,
+                        } => SymbolicRefResolveError::NotSymbolic { name },
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::Cycle {
+                            start,
+                            repeated,
+                        } => SymbolicRefResolveError::Cycle { start, repeated },
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::MaxDepthExceeded {
+                            start,
+                            max_depth,
+                        } => SymbolicRefResolveError::MaxDepthExceeded { start, max_depth },
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::DetachedHeadTarget {
+                            start,
+                            target,
+                        } => SymbolicRefResolveError::DetachedHeadTarget { start, target },
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::Corrupt(d) => {
+                            SymbolicRefResolveError::Corrupt(d)
+                        }
+                        crate::storage::git_store::redb::RedbSymbolicResolveError::Storage(e) => {
+                            SymbolicRefResolveError::Database(e.to_string())
+                        }
+                    }),
+                }
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                Err(SymbolicRefResolveError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Dual-backend facade: point-lookup one generic symbolic ref without recursion.
+pub async fn find_symbolic_ref(
+    name: &str,
+    scope: &WorktreeScope,
+) -> Result<Option<String>, SymbolicRefError> {
+    let (_, worktree_id) = bind_worktree_scope(name, scope)?;
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            Ok(find_with_conn(&db, name, scope).await?.map(|m| m.target))
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_only(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .get_symbolic_ref(name, worktree_id.as_deref())
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = worktree_id;
+                Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Dual-backend facade: atomically insert or update a generic symbolic ref in
+/// one write transaction.
+pub async fn upsert_symbolic_ref(
+    name: &str,
+    target: &str,
+    scope: &WorktreeScope,
+) -> Result<(), SymbolicRefError> {
+    let (_, worktree_id) = bind_worktree_scope(name, scope)?;
+    validate_symbolic_ref_target(target)?;
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+            match upsert_with_conn(&txn, name, target, scope).await {
+                Ok(_) => txn
+                    .commit()
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string())),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    Err(err)
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .upsert_symbolic_ref(name, target, worktree_id.as_deref())
+                    .await
+                    .map_err(|err| {
+                        let detail = err.to_string();
+                        if detail.contains("SY-14 guard:") {
+                            SymbolicRefError::Conflict {
+                                name: name.to_string(),
+                                detail,
+                            }
+                        } else {
+                            SymbolicRefError::Database(detail)
+                        }
+                    })
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = worktree_id;
+                Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Dual-backend facade: atomically delete a generic symbolic ref in one write
+/// transaction. Returns `Ok(true)` if a row was deleted, `Ok(false)` if missing.
+pub async fn delete_symbolic_ref(
+    name: &str,
+    scope: &WorktreeScope,
+) -> Result<bool, SymbolicRefError> {
+    let (_, worktree_id) = bind_worktree_scope(name, scope)?;
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+            match delete_with_conn(&txn, name, scope).await {
+                Ok(deleted) => {
+                    if deleted {
+                        txn.commit()
+                            .await
+                            .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                    } else {
+                        let _ = txn.rollback().await;
+                    }
+                    Ok(deleted)
+                }
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    Err(err)
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .delete_symbolic_ref(name, worktree_id.as_deref())
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = worktree_id;
+                Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Dual-backend facade (`SY-04`): atomically delete `refs/heads/<branch_name>`
+/// from `symbolic_reference` and remove its reflog rows in one write
+/// transaction. Returns `Ok(Some(target))` if a symbolic ref row was deleted,
+/// or `Ok(None)` if no symbolic ref existed at `refs/heads/<branch_name>`.
+pub async fn delete_branch_symbolic_ref_with_reflog(
+    branch_name: &str,
+) -> Result<Option<String>, SymbolicRefError> {
+    let full_ref = format!("refs/heads/{branch_name}");
+    validate_symbolic_ref_name(&full_ref)?;
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+            let result: Result<Option<String>, SymbolicRefError> = async {
+                let Some(existing) = find_with_conn(&txn, &full_ref, &WorktreeScope::Main).await?
+                else {
+                    return Ok(None);
+                };
+                let target = existing.target;
+                let deleted = delete_with_conn(&txn, &full_ref, &WorktreeScope::Main).await?;
+                if !deleted {
+                    return Ok(None);
+                }
+                reflog::Entity::delete_many()
+                    .filter(reflog::Column::RefName.eq(&full_ref))
+                    .filter(reflog::Column::WorktreeId.is_null())
+                    .exec(&txn)
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                Ok(Some(target))
+            }
+            .await;
+            match result {
+                Ok(Some(target)) => {
+                    txn.commit()
+                        .await
+                        .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                    Ok(Some(target))
+                }
+                Ok(None) => {
+                    let _ = txn.rollback().await;
+                    Ok(None)
+                }
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    Err(err)
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .delete_branch_symbolic_ref_with_reflog(branch_name)
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -740,5 +1462,699 @@ mod tests {
             .expect("update target");
         assert_eq!(updated.target, "nowhere");
         assert_eq!(updated.worktree_id, None);
+    }
+
+    async fn seed_reference_row(
+        conn: &DatabaseConnection,
+        kind: reference::ConfigKind,
+        name: Option<&str>,
+        commit: Option<&str>,
+        remote: Option<&str>,
+        worktree_id: Option<&str>,
+    ) {
+        let active = reference::ActiveModel {
+            kind: Set(kind),
+            name: Set(name.map(str::to_string)),
+            commit: Set(commit.map(str::to_string)),
+            remote: Set(remote.map(str::to_string)),
+            worktree_id: Set(worktree_id.map(str::to_string)),
+            ..Default::default()
+        };
+        active
+            .insert(conn)
+            .await
+            .expect("seed reference row for SY-07 test");
+    }
+
+    const TEST_SHA1: &str = "1111111111111111111111111111111111111111";
+
+    #[tokio::test]
+    async fn sy07_resolver_generic_chain_to_direct() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        // Direct refs: local branch, remote branch, tag.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Branch,
+            Some("main"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Branch,
+            Some("release"),
+            Some(TEST_SHA1),
+            Some("origin"),
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Tag,
+            Some("refs/tags/v1.0"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+
+        // Chains: generic -> generic -> direct local branch / remote branch / tag.
+        create_with_conn(&conn, "refs/heads/b1", "refs/heads/b2", &scope)
+            .await
+            .unwrap();
+        create_with_conn(&conn, "refs/heads/b2", "refs/heads/main", &scope)
+            .await
+            .unwrap();
+        let to_local = resolve_symbolic_ref_with_conn(&conn, "refs/heads/b1", &scope, true)
+            .await
+            .expect("chain to direct local branch");
+        assert_eq!(to_local.final_target, "refs/heads/main");
+        assert_eq!(to_local.immediate_target, "refs/heads/b2");
+        assert_eq!(to_local.hops, 2);
+        assert!(to_local.target_is_direct);
+
+        create_with_conn(
+            &conn,
+            "refs/heads/r1",
+            "refs/remotes/origin/release",
+            &scope,
+        )
+        .await
+        .unwrap();
+        let to_remote = resolve_symbolic_ref_with_conn(&conn, "refs/heads/r1", &scope, true)
+            .await
+            .expect("chain to direct remote branch");
+        assert_eq!(to_remote.final_target, "refs/remotes/origin/release");
+        assert!(to_remote.target_is_direct);
+
+        create_with_conn(&conn, "refs/heads/t1", "refs/tags/v1.0", &scope)
+            .await
+            .unwrap();
+        let to_tag = resolve_symbolic_ref_with_conn(&conn, "refs/heads/t1", &scope, true)
+            .await
+            .expect("chain to direct tag");
+        assert_eq!(to_tag.final_target, "refs/tags/v1.0");
+        assert!(to_tag.target_is_direct);
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_generic_chain_to_missing() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        create_with_conn(&conn, "refs/heads/d1", "refs/heads/d2", &scope)
+            .await
+            .unwrap();
+        create_with_conn(&conn, "refs/heads/d2", "nowhere", &scope)
+            .await
+            .unwrap();
+
+        let resolved = resolve_symbolic_ref_with_conn(&conn, "refs/heads/d1", &scope, true)
+            .await
+            .expect("dangling chain returns terminal missing target text");
+        assert_eq!(resolved.immediate_target, "refs/heads/d2");
+        assert_eq!(resolved.final_target, "nowhere");
+        assert_eq!(resolved.hops, 2);
+        assert!(!resolved.target_is_direct);
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_generic_to_local_head() {
+        let conn = memory_repo_conn().await;
+        let main = WorktreeScope::Main;
+        let linked = WorktreeScope::Linked("wt-alpha".to_string());
+
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Branch,
+            Some("main"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Branch,
+            Some("feature"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("main"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("feature"),
+            None,
+            None,
+            Some("wt-alpha"),
+        )
+        .await;
+
+        create_with_conn(&conn, "refs/heads/via-head", "HEAD", &main)
+            .await
+            .unwrap();
+
+        let in_main = resolve_symbolic_ref_with_conn(&conn, "refs/heads/via-head", &main, true)
+            .await
+            .expect("resolve via main HEAD");
+        assert_eq!(in_main.final_target, "refs/heads/main");
+        assert_eq!(in_main.hops, 2);
+        assert!(in_main.target_is_direct);
+
+        let in_linked = resolve_symbolic_ref_with_conn(&conn, "refs/heads/via-head", &linked, true)
+            .await
+            .expect("resolve via linked worktree HEAD");
+        assert_eq!(in_linked.final_target, "refs/heads/feature");
+        assert_eq!(in_linked.hops, 2);
+        assert!(in_linked.target_is_direct);
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_generic_to_remote_head() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Branch,
+            Some("main"),
+            Some(TEST_SHA1),
+            Some("origin"),
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("main"),
+            None,
+            Some("origin"),
+            None,
+        )
+        .await;
+        create_with_conn(
+            &conn,
+            "refs/heads/via-remote",
+            "refs/remotes/origin/HEAD",
+            &scope,
+        )
+        .await
+        .unwrap();
+
+        let resolved = resolve_symbolic_ref_with_conn(&conn, "refs/heads/via-remote", &scope, true)
+            .await
+            .expect("resolve via remote symbolic HEAD");
+        assert_eq!(resolved.immediate_target, "refs/remotes/origin/HEAD");
+        assert_eq!(resolved.final_target, "refs/remotes/origin/main");
+        assert_eq!(resolved.hops, 2);
+        assert!(resolved.target_is_direct);
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_cross_store_cycle() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        // 1. Self-reference cycle.
+        create_with_conn(
+            &conn,
+            "refs/heads/self-reference",
+            "refs/heads/self-reference",
+            &scope,
+        )
+        .await
+        .unwrap();
+        let self_err =
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/self-reference", &scope, true)
+                .await
+                .expect_err("self-reference must fail with Cycle");
+        assert!(
+            matches!(self_err, SymbolicRefResolveError::Cycle { .. }),
+            "{self_err}"
+        );
+
+        // 2. Generic 2-node cycle.
+        create_with_conn(&conn, "refs/heads/cyc-a", "refs/heads/cyc-b", &scope)
+            .await
+            .unwrap();
+        create_with_conn(&conn, "refs/heads/cyc-b", "refs/heads/cyc-a", &scope)
+            .await
+            .unwrap();
+        let gen_err = resolve_symbolic_ref_with_conn(&conn, "refs/heads/cyc-a", &scope, true)
+            .await
+            .expect_err("generic cycle must fail");
+        assert!(
+            matches!(gen_err, SymbolicRefResolveError::Cycle { .. }),
+            "{gen_err}"
+        );
+
+        // 3. Cross-store cycle: generic -> HEAD -> generic.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("head-loop"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        create_with_conn(&conn, "refs/heads/head-loop", "HEAD", &scope)
+            .await
+            .unwrap();
+        let head_err = resolve_symbolic_ref_with_conn(&conn, "refs/heads/head-loop", &scope, true)
+            .await
+            .expect_err("generic -> HEAD -> generic cycle must fail");
+        assert!(
+            matches!(head_err, SymbolicRefResolveError::Cycle { .. }),
+            "{head_err}"
+        );
+
+        // 4. Cross-store cycle: generic -> remote HEAD -> generic.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("rloop"),
+            None,
+            Some("origin"),
+            None,
+        )
+        .await;
+        create_with_conn(
+            &conn,
+            "refs/remotes/origin/rloop",
+            "refs/remotes/origin/HEAD",
+            &scope,
+        )
+        .await
+        .unwrap();
+        let remote_err =
+            resolve_symbolic_ref_with_conn(&conn, "refs/remotes/origin/rloop", &scope, true)
+                .await
+                .expect_err("generic -> remote HEAD -> generic cycle must fail");
+        assert!(
+            matches!(remote_err, SymbolicRefResolveError::Cycle { .. }),
+            "{remote_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_depth_limit() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        // Build a 32-hop chain `h0 -> h1 -> ... -> h32` (missing terminal): succeeds.
+        for i in 0..MAX_SYMBOLIC_REF_DEPTH {
+            create_with_conn(
+                &conn,
+                &format!("refs/heads/h{i}"),
+                &format!("refs/heads/h{}", i + 1),
+                &scope,
+            )
+            .await
+            .unwrap();
+        }
+        let ok_32 = resolve_symbolic_ref_with_conn(&conn, "refs/heads/h0", &scope, true)
+            .await
+            .expect("32 hops must succeed");
+        assert_eq!(
+            ok_32.final_target,
+            format!("refs/heads/h{MAX_SYMBOLIC_REF_DEPTH}")
+        );
+        assert_eq!(ok_32.hops, MAX_SYMBOLIC_REF_DEPTH);
+
+        // Add hop 33 (`h32 -> h33`): must fail with MaxDepthExceeded.
+        create_with_conn(
+            &conn,
+            &format!("refs/heads/h{MAX_SYMBOLIC_REF_DEPTH}"),
+            &format!("refs/heads/h{}", MAX_SYMBOLIC_REF_DEPTH + 1),
+            &scope,
+        )
+        .await
+        .unwrap();
+        let err_33 = resolve_symbolic_ref_with_conn(&conn, "refs/heads/h0", &scope, true)
+            .await
+            .expect_err("33 hops must exceed depth limit");
+        assert!(
+            matches!(
+                err_33,
+                SymbolicRefResolveError::MaxDepthExceeded {
+                    max_depth: MAX_SYMBOLIC_REF_DEPTH,
+                    ..
+                }
+            ),
+            "{err_33}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_detached_head_terminal_error() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        // Detached local HEAD.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            None,
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        create_with_conn(&conn, "refs/heads/to-detached-head", "HEAD", &scope)
+            .await
+            .unwrap();
+
+        let err_local =
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/to-detached-head", &scope, true)
+                .await
+                .expect_err("detached local HEAD terminal must fail");
+        assert!(
+            matches!(
+                err_local,
+                SymbolicRefResolveError::DetachedHeadTarget { ref target, .. } if target == "HEAD"
+            ),
+            "{err_local}"
+        );
+        assert!(
+            !err_local.to_string().contains(TEST_SHA1),
+            "must never leak commit OID as ref target"
+        );
+
+        // Detached remote HEAD.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            None,
+            Some(TEST_SHA1),
+            Some("origin"),
+            None,
+        )
+        .await;
+        create_with_conn(
+            &conn,
+            "refs/heads/to-detached-remote",
+            "refs/remotes/origin/HEAD",
+            &scope,
+        )
+        .await
+        .unwrap();
+        let err_remote =
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/to-detached-remote", &scope, true)
+                .await
+                .expect_err("detached remote HEAD terminal must fail");
+        assert!(
+            matches!(
+                err_remote,
+                SymbolicRefResolveError::DetachedHeadTarget { ref target, .. }
+                    if target == "refs/remotes/origin/HEAD"
+            ),
+            "{err_remote}"
+        );
+        assert!(!err_remote.to_string().contains(TEST_SHA1));
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_database_error_is_not_missing() {
+        use sea_orm::Statement;
+
+        // 1. Missing table / broken DB schema must return Database, never NotSymbolic or Missing.
+        let bare = Database::connect("sqlite::memory:")
+            .await
+            .expect("connect empty sqlite memory db");
+        let db_err = resolve_symbolic_ref_with_conn(
+            &bare,
+            "refs/heads/anything",
+            &WorktreeScope::Main,
+            true,
+        )
+        .await
+        .expect_err("missing symbolic_reference table must return Database error");
+        assert!(
+            matches!(db_err, SymbolicRefResolveError::Database(_)),
+            "expected Database error, got {db_err:?}"
+        );
+
+        // 2. Corrupt remote HEAD row (malformed commit hash) must return Corrupt, never Missing.
+        let conn = memory_repo_conn().await;
+        conn.execute_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "INSERT INTO reference (name, kind, \"commit\", remote, worktree_id) VALUES (NULL, 'Head', 'not-a-valid-oid', 'origin', NULL)"
+                .to_string(),
+        ))
+        .await
+        .expect("seed corrupt remote head");
+        create_with_conn(
+            &conn,
+            "refs/heads/corrupt-ptr",
+            "refs/remotes/origin/HEAD",
+            &WorktreeScope::Main,
+        )
+        .await
+        .unwrap();
+        let corrupt_err = resolve_symbolic_ref_with_conn(
+            &conn,
+            "refs/heads/corrupt-ptr",
+            &WorktreeScope::Main,
+            true,
+        )
+        .await
+        .expect_err("corrupt remote HEAD must return Corrupt error");
+        assert!(
+            matches!(corrupt_err, SymbolicRefResolveError::Corrupt(_)),
+            "expected Corrupt error, got {corrupt_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_uses_one_scoped_snapshot() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let db_path = dir.path().join("snapshot.db");
+        let db_str = db_path.to_string_lossy().to_string();
+
+        let conn_a = crate::internal::db::create_database(&db_str)
+            .await
+            .expect("create repository db");
+        conn_a
+            .execute_unprepared("PRAGMA journal_mode = WAL")
+            .await
+            .expect("enable WAL mode for concurrent snapshot isolation");
+        let conn_b = crate::internal::db::establish_connection(&db_str)
+            .await
+            .expect("open second connection");
+
+        let main = WorktreeScope::Main;
+        let linked = WorktreeScope::Linked("wt-snap".to_string());
+
+        seed_reference_row(
+            &conn_a,
+            reference::ConfigKind::Branch,
+            Some("branch-a"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn_a,
+            reference::ConfigKind::Branch,
+            Some("branch-b"),
+            Some(TEST_SHA1),
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn_a,
+            reference::ConfigKind::Head,
+            Some("branch-a"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        seed_reference_row(
+            &conn_a,
+            reference::ConfigKind::Head,
+            Some("branch-b"),
+            None,
+            None,
+            Some("wt-snap"),
+        )
+        .await;
+        create_with_conn(&conn_a, "refs/heads/hop1", "refs/heads/hop2", &main)
+            .await
+            .unwrap();
+        create_with_conn(&conn_a, "refs/heads/hop2", "refs/heads/branch-a", &main)
+            .await
+            .unwrap();
+        create_with_conn(&conn_a, "SCOPED_ROOT", "HEAD", &main)
+            .await
+            .unwrap();
+        create_with_conn(&conn_a, "SCOPED_ROOT", "HEAD", &linked)
+            .await
+            .unwrap();
+
+        // Pin a read snapshot transaction on conn_a by performing an initial read.
+        let read_txn = conn_a.begin().await.expect("begin read txn");
+        let first_hop = read_immediate_with_conn(&read_txn, "refs/heads/hop1", &main)
+            .await
+            .expect("pin snapshot via first read");
+        assert_eq!(first_hop, "refs/heads/hop2");
+
+        // Commit a concurrent mutation on conn_b redirecting hop2 -> branch-b.
+        update_target_with_conn(&conn_b, "refs/heads/hop2", "refs/heads/branch-b", &main)
+            .await
+            .expect("concurrent update on conn_b");
+
+        // Resolving inside read_txn still observes the pinned pre-commit snapshot (branch-a).
+        let in_snapshot = resolve_symbolic_ref_with_conn(&read_txn, "refs/heads/hop1", &main, true)
+            .await
+            .expect("resolve within pinned read snapshot");
+        assert_eq!(in_snapshot.final_target, "refs/heads/branch-a");
+        read_txn.rollback().await.expect("end read snapshot");
+
+        // Fresh snapshot sees the newly committed state (branch-b).
+        let after_commit =
+            resolve_symbolic_ref_snapshot_with_conn(&conn_a, "refs/heads/hop1", &main, true)
+                .await
+                .expect("resolve in fresh snapshot");
+        assert_eq!(after_commit.final_target, "refs/heads/branch-b");
+
+        // Fixed WorktreeScope isolation across root -> HEAD resolution.
+        let main_root =
+            resolve_symbolic_ref_snapshot_with_conn(&conn_a, "SCOPED_ROOT", &main, true)
+                .await
+                .expect("resolve root ref in main scope");
+        let linked_root =
+            resolve_symbolic_ref_snapshot_with_conn(&conn_a, "SCOPED_ROOT", &linked, true)
+                .await
+                .expect("resolve root ref in linked scope");
+        assert_eq!(main_root.final_target, "refs/heads/branch-a");
+        assert_eq!(linked_root.final_target, "refs/heads/branch-b");
+
+        let _ = conn_a.close().await;
+        let _ = conn_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn sy07_resolver_cross_store_fixture_map() {
+        let conn = memory_repo_conn().await;
+        let scope = WorktreeScope::Main;
+
+        // 1. generic -> HEAD -> generic cycle.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("loop-via-head"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        create_with_conn(&conn, "refs/heads/loop-via-head", "HEAD", &scope)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/loop-via-head", &scope, true).await,
+            Err(SymbolicRefResolveError::Cycle { .. })
+        ));
+        // Contrasting `--no-recurse`: returns immediate hop `HEAD` without error.
+        let immediate_head =
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/loop-via-head", &scope, false)
+                .await
+                .expect("no-recurse must return immediate hop even on cycle");
+        assert_eq!(immediate_head.final_target, "HEAD");
+        assert_eq!(immediate_head.hops, 1);
+
+        // 2. generic -> remote HEAD -> generic cycle.
+        seed_reference_row(
+            &conn,
+            reference::ConfigKind::Head,
+            Some("loop-via-remote"),
+            None,
+            Some("origin"),
+            None,
+        )
+        .await;
+        create_with_conn(
+            &conn,
+            "refs/remotes/origin/loop-via-remote",
+            "refs/remotes/origin/HEAD",
+            &scope,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_symbolic_ref_with_conn(
+                &conn,
+                "refs/remotes/origin/loop-via-remote",
+                &scope,
+                true
+            )
+            .await,
+            Err(SymbolicRefResolveError::Cycle { .. })
+        ));
+        let immediate_remote = resolve_symbolic_ref_with_conn(
+            &conn,
+            "refs/remotes/origin/loop-via-remote",
+            &scope,
+            false,
+        )
+        .await
+        .expect("no-recurse returns immediate remote HEAD");
+        assert_eq!(immediate_remote.final_target, "refs/remotes/origin/HEAD");
+
+        // 3. Dangling chain vs immediate hop contrast.
+        create_with_conn(
+            &conn,
+            "refs/heads/chain-top",
+            "refs/heads/dangling-sym",
+            &scope,
+        )
+        .await
+        .unwrap();
+        create_with_conn(&conn, "refs/heads/dangling-sym", "nowhere", &scope)
+            .await
+            .unwrap();
+        let rec = resolve_symbolic_ref_with_conn(&conn, "refs/heads/chain-top", &scope, true)
+            .await
+            .expect("recursive dangling chain");
+        assert_eq!(rec.final_target, "nowhere");
+        assert_eq!(rec.hops, 2);
+        let no_rec = resolve_symbolic_ref_with_conn(&conn, "refs/heads/chain-top", &scope, false)
+            .await
+            .expect("no-recurse dangling chain");
+        assert_eq!(no_rec.final_target, "refs/heads/dangling-sym");
+        assert_eq!(no_rec.hops, 1);
+
+        // 4. Self-reference recursive fail vs `--no-recurse` success.
+        create_with_conn(&conn, "refs/heads/self-ref", "refs/heads/self-ref", &scope)
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/self-ref", &scope, true).await,
+            Err(SymbolicRefResolveError::Cycle { .. })
+        ));
+        let self_no_rec =
+            resolve_symbolic_ref_with_conn(&conn, "refs/heads/self-ref", &scope, false)
+                .await
+                .expect("no-recurse on self-reference returns self target");
+        assert_eq!(self_no_rec.final_target, "refs/heads/self-ref");
     }
 }

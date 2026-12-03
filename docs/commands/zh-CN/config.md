@@ -68,6 +68,20 @@ libra config --rename-section <old-name> <new-name>
 
 **与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值（与 `--default` 组合时同样拒绝提示或写入）。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
 
+### 单次调用 `-c <key>=<value>` 语法与位置
+
+Libra 支持 Git 风格的根选项 `-c <key>=<value>`（支持分离形式 `-c key=value` 与拼接形式 `-ckey=value`，可重复），**仅在子命令之前识别**：
+
+```bash
+libra -c <section>[.<subsection>].<variable>=<value> <command> [args...]
+```
+
+- **位置与局部 `-c` 兼容**：根 `-c` 不是 `global` 选项；子命令之后的 `-c` 保持该子命令自身的局部语义（`diff-tree -c`、`grep -c`、`shortlog -c`、`ls-files -c`、`commit -c`、`branch -c`），无局部 `-c` 的子命令（如 `libra status -c ...`）以 `LBR-CLI-002`（exit 129）拒绝。前置 `-c` 后的预解析 argv 重写（`log -1`、`reflog -1`、`format-patch -1`、`index-pack --progress`、`reset -- <path>`、`show -- <path>`、裸 `stash`）、`log` 的选项顺序与冲突规则，以及 legacy `config` 的连字符开头位置值均保持不变。
+- **token 与 value 边界（必须包含 `=`）**：`-c <key>=<value>` **强制要求 `=`**；与 Git 将无值 `-c <key>` 视作隐式布尔 `true` 不同，Libra 明确拒绝无值／仅键名形式 `-c <key>` 并以 `LBR-CLI-002`（exit 129）退出（见 `issues/557.md` `CO-19`）。每个参数仅在**第一个 `=`** 处切分；value 可为空串（`-c key=`，在严格标量读取中按 present-empty 保留且不回退到持久作用域）、可包含后续 `=`，也可按字面以 `-` 开头（如 `-c core.flag=-v`，不会被当作选项）。缺少参数（`libra -c`）、非 UTF-8 参数以及未声明的长别名（`--c`、`--config`）同样通过既有 `OsString`/CLI 错误路径干净拒绝（`LBR-CLI-002`，exit 129）。
+- **key 语法与身份**：`<section>` 与 `<variable>` 必须非空，以 ASCII 字母（`A-Z`/`a-z`）开头，后续仅允许 ASCII 字母、数字或 `-`（拒绝下划线、其他标点、空白/控制字符与非 ASCII 字符），两者均按 ASCII 大小写不敏感比较。可选的 `<subsection>` 必须非空，可包含点号与非 ASCII 字符，但不得包含控制字符，按原样保留且大小写敏感。同一 key 身份重复出现时，最后一次生效。
+- **受保护键与脱敏拒绝**：受保护与保留键——包括 `vault.env.*`、`*.privkey`、`vault.unsealkey`、`vault.roottoken*`、`vault.gpg.seckey_enc`、`auth.token.*`、`core.askpass`、`core.objectformat`、`upgrade.*`、`include.*`、`includeIf.*`，以及通用敏感变量名（`secret`、`token`、`password`、`credential`、`privatekey`、`accesskey`、`apikey`、`secretkey`，保留既有 `pubkey`/`publickey` 豁免）——在通用 key 语法校验之前完成分类，并以固定错误文案 `LBR-CLI-002`（exit 129）拒绝，绝不回显 value。请勿通过普通键的 `-c` 传递机密值，因为命令行参数会留在 shell 历史与进程列表中。
+- **调用级作用域与读取器接入（`REL-CFG-01`）**：解析后的覆盖快照通过严格 Tokio task-local 作用域绑定到单次 CLI 调用（无进程全局 fallback；在返回、报错、panic 或 future 取消时自动撤销），并接入共享级联读取器与 `ConfigKv` 读取入口（标量读取中最后一次 `-c` 覆盖持久作用域且不持久化、不解密被遮蔽的持久密文；多值级联在 local 之后按 argv 顺序追加 CLI 覆盖）。`libra config get`/`list` 命令表面接入及桌面 `ui` 拒绝保留在 `REL-CFG-01` 后续 `#557` 卡片中。
+
 ## 配置 schema 兼容性
 
 GlobalConfig 与 SystemConfig 使用独立的配置 ledger `configuration_schema_versions`。当前 manifest 已知的 Repository-only receipt（包括 `2026090801`）不会使配置库被误判为 future。未知或名称不匹配的 receipt、真正的配置 future schema 仍不受支持；remote/cloud 命令需要该作用域时，以 `LBR-CONFIG-001` fail-closed。

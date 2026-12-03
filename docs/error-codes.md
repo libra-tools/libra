@@ -97,7 +97,7 @@ structured report is always present.
 | --- | --- | --- | --- | --- |
 | `129` | `LBR-CLI-001` | `cli` | Unknown command | `libra wat` |
 | `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) exit `128` — see the notes below the table |
-| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision, a non-commit object for `HEAD`/`refs/heads/*`/`refs/remotes/*`, or a missing/malformed/dangling tag target for `refs/tags/*` ; `update-ref` fatals exit `128` instead (except out-of-scope `--stdin` refs/`symref-*` which exit `129`) — see the note below the table |
+| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision, a non-commit object for `HEAD`/`refs/heads/*`/`refs/remotes/*`, or a missing/malformed/dangling tag target for `refs/tags/*` ; `update-ref` fatals exit `128` instead (except out-of-scope `--stdin` refs/`symref-*` which exit `129`), and `symbolic-ref` missing/non-symbolic reads exit `128` (`1` under `-q`/`--quiet`) — see the notes below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
 | `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`), `init` re-initialization on a repository with an unknown stored `core.objectformat` (read-only no-migration check before layout top-up; never falls back to `sha1`, `IN-13`) |
 | `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote, re-initializing an existing repository with a different `--object-format` (`attempt to reinitialize repository with different hash`, `IN-02`) |
@@ -159,7 +159,7 @@ structured report is always present.
 | `frame` | `LBR-AGENT-032` | `internal` | Bridge scope conflict — a self-reported/stale repository, worktree, workspace or actor disagrees with the trusted handshake/context (fail-closed) | a peer self-reports a repository id that differs from the bridge's trusted repo |
 | `frame` | `LBR-AGENT-033` | `internal` | Bridge payload digest conflict — a duplicate `(session_id,event_seq)` or `operation_id` carried a different payload hash | a peer replays an event sequence with altered payload |
 | `frame` | `LBR-AGENT-034` | `internal` | Bridge redaction or payload-size validation could not be satisfied; the original payload was refused (no raw fallback) | a peer sends a payload that cannot be safely redacted |
-| `frame` | `LBR-AGENT-035` | `internal` | Bridge mutating operation denied by policy or approval | `checkpoint.restore` without the required approval |
+| `frame` | `LBR-AGENT-035` | `internal` | Bridge or MCP mutating operation denied by policy, approval, quarantine, or `write_quota` (10,000 groups, 512 MiB payload, 256 KiB result reservation) | `checkpoint.restore` without the required approval, replaying a quarantined MCP operation, or exceeding `write_quota` |
 | `frame` | `LBR-AGENT-036` | `internal` | Bridge request exceeded its deadline (default 30 s); an MCP tool result whose read exceeds 30 s uses this code | a `commit.create` that stalls past the request deadline, or an MCP read tool that exceeds 30 s |
 | `frame` | `LBR-AGENT-037` | `internal` | Bridge internal error (JSON-RPC `-32603`) — a database/VCS/generic failure that cannot be attributed to the peer; an MCP read worker stopped by the Windows OS memory limit may also use this code | the bridge's SQLite store returns a transient error during `event.append`, or a Windows MCP read worker exits at its OS memory limit before the sampler detects an overage |
 | `frame` | `LBR-AGENT-038` | `internal` | Bridge mutation fence drifted — HEAD moved, or the index/worktree is dirty where the operation requires a clean one; refused **before** any write | `commit.create` with a stale `expected_head`, or `checkpoint.restore` against a dirty working tree |
@@ -216,6 +216,14 @@ structured report is always present.
 > `--again` empty pathspec (`LBR-CLI-003`), `--again` pathspec errors (`LBR-CLI-002`/`LBR-CLI-003`),
 > `--remove --again` `stat` failures (`LBR-IO-001`), and unreadable local `HEAD` commit/tree objects
 > (`LBR-REPO-002`) exit **128** with the index byte-identical (`UX-04`).
+>
+> **symbolic-ref exit-code exception** — `src/command/symbolic_ref.rs` stamps missing/non-symbolic
+> ref reads (`ref <name> is not a symbolic ref`), dangling/non-symbolic `-d` deletions
+> (`Cannot delete <name>, not a symbolic ref`, `deleting 'HEAD' is not allowed`), and
+> cyclic/depth-exceeded symbolic-ref chains with `LBR-CLI-003` and exit code **128** (matching
+> Git's `fatal:` convention); under `-q`/`--quiet`, missing/non-symbolic reads exit **1** (silent
+> in human mode; empty stdout + structured JSON error envelope on stderr under `--json -q`,
+> `SY-02`/`SY-08`).
 
 ## Stable Codes By Category
 
@@ -345,7 +353,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | `LBR-AGENT-032` | Bridge scope conflict; a self-reported/stale scope disagrees with the trusted context |
 | `LBR-AGENT-033` | Bridge payload digest conflict on a duplicate `(session_id,event_seq)` or `operation_id` |
 | `LBR-AGENT-034` | Bridge redaction or payload-size validation could not be satisfied; payload refused |
-| `LBR-AGENT-035` | Bridge mutating operation denied by policy or approval |
+| `LBR-AGENT-035` | Bridge or MCP mutating operation denied by policy, approval, quarantine, or `write_quota` |
 | `LBR-AGENT-036` | Bridge request exceeded its deadline; an MCP tool result whose read exceeds 30 s uses this code |
 | `LBR-AGENT-037` | Bridge internal error (DB/VCS/generic failure); an MCP read worker stopped by the Windows OS memory limit may also use this code |
 | `LBR-AGENT-038` | Bridge mutation fence drifted (HEAD moved or the index/worktree is dirty); refused before any write |

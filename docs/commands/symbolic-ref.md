@@ -1,54 +1,76 @@
 # `libra symbolic-ref`
 
-Read or update Libra's symbolic `HEAD` reference.
+Read, update, or delete symbolic references (`HEAD`, `refs/remotes/<remote>/HEAD`, and generic symbolic refs).
 
 ## Synopsis
 
 ```bash
-libra symbolic-ref [--short] [--quiet] [-d] [HEAD]
-libra symbolic-ref HEAD refs/heads/<branch>
+libra symbolic-ref [--short] [--quiet] [--no-recurse] [<name>]
+libra symbolic-ref <name> <ref>
+libra symbolic-ref (-d | --delete) <name>
 ```
 
 ## Description
 
-`libra symbolic-ref` is a Git-compatible plumbing command for inspecting or
-changing the symbolic ref stored in `HEAD`. Libra currently supports the local
-`HEAD` symbolic ref. Other symbolic refs are rejected because Libra stores refs
-in SQLite rather than loose files under `.git/`.
+`libra symbolic-ref` is a Git-compatible plumbing command for inspecting,
+updating, and deleting symbolic references across both the SQLite and Redb
+storage backends.
 
-When `HEAD` points at a branch, the read form prints `refs/heads/<branch>`.
-When `HEAD` is detached, the command exits with an invalid-target error. With
-`--quiet`, Libra suppresses the user-facing hint but still reports failure
-through the normal structured error contract.
+- **Local `HEAD`**: stored in the worktree-scoped `reference` `Head` row.
+  Reading prints `refs/heads/<branch>` (or follows any chained symbolic ref
+  unless `--no-recurse` is passed). Writing accepts `refs/heads/<branch>`
+  (including unborn branches) and refuses pointing at a branch already checked
+  out in another worktree. Deleting `HEAD` is permanently refused with exit
+  `128` (`deleting 'HEAD' is not allowed`).
+- **Remote `HEAD` (`refs/remotes/<remote>/HEAD`)**: stored in the shared
+  remote `Head` row. Writing accepts a branch ref under the *same* remote
+  (`refs/remotes/<remote>/<branch>`, including dangling branch names) and
+  rejects empty branches, non-`refs/remotes/` targets, or cross-remote targets
+  with `LBR-CLI-003` (exit `128`) and zero writes. Direct (detached OID) and
+  symbolic remote `HEAD` forms never overwrite each other: if a direct remote
+  `HEAD` row exists, `symbolic-ref` set, read, and delete all fail closed while
+  preserving the direct OID; conversely, if a symbolic remote `HEAD` exists,
+  `update-ref` refuses `update`/`create`/`delete`/`verify` (including
+  `--no-deref` and stdin `option no-deref`).
+- **Generic symbolic refs (`refs/*` and uppercase root-level refs such as
+  `DANGLING_HEAD`)**: stored in the Repository-only `symbolic_reference` table
+  (SQLite) / `symbolic_reference` table (Redb). Shared `refs/*` entries are
+  visible across the main worktree and all linked worktrees; root-level entries
+  are isolated per worktree and cleaned up on worktree removal/prune. Targets
+  are stored verbatim (dangling targets such as `nowhere` and self-references
+  are permitted). Creating a generic symbolic ref that collides with an existing
+  direct ref or `/` parent/child refname is rejected atomically with zero writes.
 
-The update form is silent in human output when it succeeds.
+By default, reading follows symbolic chains across `symbolic_reference`, local
+`HEAD`, and `refs/remotes/<remote>/HEAD` inside a single consistent read
+snapshot (up to 32 hops, with cycle detection and fail-closed handling if a
+chain terminates at a detached `HEAD`). Pass `--no-recurse` to print only the
+immediate target without following further hops (this succeeds even on
+self-references).
 
-`refs/heads/<branch>` names are stored in the Repository `symbolic_ref` table
-(PM-01). Reading prints the full target; writing accepts only
-`refs/heads/<branch>` or `refs/remotes/<remote>/<branch>` (the target may be
-dangling) and refuses a name that already has a local entity branch with
-`LBR-CLI-003`; `-d` deletes the row. Other namespaces are refused with
-`LBR-CLI-003`. `libra checkout -f <symref-branch>` resolves a `refs/heads/*`
-symbolic ref one level to its target's commit and checks it out detached (Libra
-`HEAD` only attaches to local entity branches — an intentional difference); a
-target that is itself symbolic counts as missing (chain resolution is deferred).
+When a target ref is missing or not symbolic:
+- Plain and `--short` reads of non-`HEAD` refs exit `128` (`LBR-CLI-003`) with
+  `ref <name> is not a symbolic ref`.
+- `-q` / `--quiet` exits `1` silently (empty stdout and stderr) in human mode,
+  and exits `1` with empty stdout and a structured `LBR-CLI-003` error envelope
+  on stderr in `--json` mode.
+- `-d` / `--delete` removes an existing non-`HEAD` symbolic ref silently (exit
+  `0`) and refuses direct or missing refs with exit `128` (`Cannot delete
+  <name>, not a symbolic ref`) and zero writes.
 
-`refs/remotes/<remote>/HEAD` is the other non-local symbolic ref Libra supports:
-reading it prints `refs/remotes/<remote>/<branch>` (or fails with `LBR-CLI-003`
-when the row is absent), writing accepts only a target under the *same* remote
-(`refs/remotes/<remote>/<branch>`) and rejects other remotes or `refs/heads/*`
-with `LBR-CLI-003` (an intentional difference — the row stores a branch name,
-not a full ref), and `-d` deletes the row.
+The update and delete forms are silent on stdout in human output when they
+succeed.
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
-| `--short` | Print only the branch name, for example `main` |
-| `-q`, `--quiet` | Suppress extra guidance when `HEAD` is not symbolic |
-| `-d`, `--delete` | Accepted for Git's `t1401` contract; never deletes anything. `-d HEAD` exits 128 with `deleting 'HEAD' is not allowed`; any other name exits 128 with `Cannot delete <name>, not a symbolic ref` |
-| `HEAD` | The symbolic ref to inspect or update. Omitted defaults to `HEAD` |
-| `refs/heads/<branch>` | New symbolic target for `HEAD` |
+| `--short` | Shorten the printed target following Git rules (`refs/heads/main` -> `main`, `refs/remotes/origin/main` -> `origin/main`, `refs/remotes/origin/HEAD` -> `origin`, `refs/headsXfoo` -> `headsXfoo`, `refs/heads/%foo` -> `%foo`, UTF-8 preserved) |
+| `--no-recurse` | Print only the immediate symbolic target without following further hops |
+| `-q`, `--quiet` | Exit `1` without human error output when the ref is not symbolic (emits structured JSON error on stderr in `--json` mode) |
+| `-d`, `--delete` | Delete a non-`HEAD` symbolic ref. `-d HEAD` always exits `128` (`deleting 'HEAD' is not allowed`); direct or missing refs exit `128` (`Cannot delete <name>, not a symbolic ref`) |
+| `<name>` | Symbolic ref to read, update, or delete. Defaults to `HEAD` |
+| `<ref>` | New symbolic target (`refs/heads/<branch>` for `HEAD`, `refs/remotes/<remote>/<branch>` for remote `HEAD`, or any valid ref target for generic symbolic refs) |
 
 ## Examples
 
@@ -56,7 +78,12 @@ not a full ref), and `-d` deletes the row.
 libra symbolic-ref HEAD
 libra symbolic-ref --short HEAD
 libra symbolic-ref HEAD refs/heads/main
-libra --json symbolic-ref HEAD
+libra symbolic-ref refs/heads/alias refs/heads/main
+libra symbolic-ref --no-recurse refs/heads/alias
+libra symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+libra symbolic-ref --short refs/remotes/origin/HEAD
+libra symbolic-ref -d refs/heads/alias
+libra --json symbolic-ref refs/heads/alias
 ```
 
 ## Structured Output
@@ -66,7 +93,7 @@ libra --json symbolic-ref HEAD
   "ok": true,
   "command": "symbolic-ref",
   "data": {
-    "name": "HEAD",
+    "name": "refs/heads/alias",
     "target": "refs/heads/main",
     "short": "main",
     "action": "read"
@@ -74,11 +101,17 @@ libra --json symbolic-ref HEAD
 }
 ```
 
-For updates, `action` is `set`.
+For updates, `action` is `"set"`; for deletions, `action` is `"delete"`.
 
 ## Compatibility Notes
 
-- Libra supports `HEAD` only.
-- Update targets must be local branch refs under `refs/heads/`.
-- The command can point `HEAD` at an unborn branch, matching Git's ability to
-  store a symbolic branch target before the branch has a commit.
+- Supports `HEAD`, `refs/remotes/<remote>/HEAD`, shared `refs/*` symbolic refs,
+  and worktree-scoped uppercase root symbolic refs (such as `DANGLING_HEAD`).
+- Historical sequencer/merge pseudo-refs (`ORIG_HEAD`, `MERGE_HEAD`,
+  `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `FETCH_HEAD`) remain
+  projected from sequencer state and are rejected as generic symbolic ref names.
+- `HEAD` update targets must be local branch refs under `refs/heads/` (unborn
+  branches are supported); `refs/remotes/<remote>/HEAD` targets must stay under
+  `refs/remotes/<remote>/`.
+- Overwriting an existing direct ref with a symbolic ref and cross-remote
+  `refs/remotes/<remote>/HEAD` targets remain intentionally refused.

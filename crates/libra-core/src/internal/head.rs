@@ -23,6 +23,17 @@ pub enum Head {
     Branch(String),
 }
 
+/// Outcome of an atomic symbolic mutation on `refs/remotes/<remote>/HEAD` (`SY-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteHeadSymbolicMutation {
+    /// Symbolic remote HEAD row was created, updated, or deleted.
+    Applied,
+    /// Existing row is a direct (detached OID) remote HEAD and was left untouched.
+    BlockedByDirect,
+    /// No remote HEAD row existed (returned by delete).
+    NotFound,
+}
+
 /*
  * =================================================================================
  * NOTE: Transaction Safety Pattern (`_with_conn`)
@@ -1307,6 +1318,187 @@ impl Head {
         }
     }
 
+    /// Atomically create or update a symbolic `refs/remotes/<remote>/HEAD` row
+    /// on the caller's connection/transaction (`SY-03`).
+    ///
+    /// If `refs/remotes/<remote>/HEAD` already exists as a direct (detached OID)
+    /// row, returns `Ok(RemoteHeadSymbolicMutation::BlockedByDirect)` without
+    /// modifying the row.
+    pub async fn set_symbolic_remote_head_with_conn<C>(
+        db: &C,
+        remote: &str,
+        branch: &str,
+    ) -> Result<RemoteHeadSymbolicMutation, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        if let Some(Head::Detached(_)) = Self::remote_current_result_with_conn(db, remote).await? {
+            return Ok(RemoteHeadSymbolicMutation::BlockedByDirect);
+        }
+        Self::update_result_with_conn(db, Head::Branch(branch.to_string()), Some(remote)).await?;
+        Ok(RemoteHeadSymbolicMutation::Applied)
+    }
+
+    /// Atomically delete a symbolic `refs/remotes/<remote>/HEAD` row on the
+    /// caller's connection/transaction (`SY-03`).
+    ///
+    /// Returns `NotFound` when no row exists, `BlockedByDirect` when a direct
+    /// (detached OID) row exists (leaving it untouched), and `Applied` when a
+    /// symbolic row was deleted.
+    pub async fn delete_symbolic_remote_head_with_conn<C>(
+        db: &C,
+        remote: &str,
+    ) -> Result<RemoteHeadSymbolicMutation, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        match Self::remote_current_result_with_conn(db, remote).await? {
+            None => Ok(RemoteHeadSymbolicMutation::NotFound),
+            Some(Head::Detached(_)) => Ok(RemoteHeadSymbolicMutation::BlockedByDirect),
+            Some(Head::Branch(_)) => {
+                let deleted = Self::delete_remote_head_with_conn(db, remote).await?;
+                if deleted {
+                    Ok(RemoteHeadSymbolicMutation::Applied)
+                } else {
+                    Ok(RemoteHeadSymbolicMutation::NotFound)
+                }
+            }
+        }
+    }
+
+    /// Dual-backend atomic symbolic set for `refs/remotes/<remote>/HEAD` (`SY-03`).
+    pub async fn set_symbolic_remote_head(
+        remote: &str,
+        branch: &str,
+    ) -> Result<RemoteHeadSymbolicMutation, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                let txn = crate::internal::db::begin_write_transaction(&db_conn)
+                    .await
+                    .map_err(|e| BranchStoreError::Query(e.to_string()))?;
+                let outcome = Self::set_symbolic_remote_head_with_conn(&txn, remote, branch).await;
+                match outcome {
+                    Ok(RemoteHeadSymbolicMutation::Applied) => {
+                        txn.commit()
+                            .await
+                            .map_err(|e| BranchStoreError::Query(e.to_string()))?;
+                        Ok(RemoteHeadSymbolicMutation::Applied)
+                    }
+                    Ok(other) => {
+                        let _ = txn.rollback().await;
+                        Ok(other)
+                    }
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        Err(err)
+                    }
+                }
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let git_path =
+                        crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let outcome = store
+                        .set_symbolic_remote_head_atomic(remote, branch)
+                        .await
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    Ok(match outcome {
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::Applied => {
+                            RemoteHeadSymbolicMutation::Applied
+                        }
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::BlockedByDirect => {
+                            RemoteHeadSymbolicMutation::BlockedByDirect
+                        }
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::NotFound => {
+                            RemoteHeadSymbolicMutation::NotFound
+                        }
+                    })
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    Err(BranchStoreError::Query(
+                        "redb backend requires the `storage-redb` feature".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Dual-backend atomic symbolic delete for `refs/remotes/<remote>/HEAD` (`SY-03`).
+    pub async fn delete_symbolic_remote_head(
+        remote: &str,
+    ) -> Result<RemoteHeadSymbolicMutation, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                let txn = crate::internal::db::begin_write_transaction(&db_conn)
+                    .await
+                    .map_err(|e| BranchStoreError::Query(e.to_string()))?;
+                let outcome = Self::delete_symbolic_remote_head_with_conn(&txn, remote).await;
+                match outcome {
+                    Ok(RemoteHeadSymbolicMutation::Applied) => {
+                        txn.commit()
+                            .await
+                            .map_err(|e| BranchStoreError::Query(e.to_string()))?;
+                        Ok(RemoteHeadSymbolicMutation::Applied)
+                    }
+                    Ok(other) => {
+                        let _ = txn.rollback().await;
+                        Ok(other)
+                    }
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        Err(err)
+                    }
+                }
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let git_path =
+                        crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    let outcome = store
+                        .delete_symbolic_remote_head_atomic(remote)
+                        .await
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                    Ok(match outcome {
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::Applied => {
+                            RemoteHeadSymbolicMutation::Applied
+                        }
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::BlockedByDirect => {
+                            RemoteHeadSymbolicMutation::BlockedByDirect
+                        }
+                        crate::storage::git_store::redb::RedbRemoteHeadSymbolicOutcome::NotFound => {
+                            RemoteHeadSymbolicMutation::NotFound
+                        }
+                    })
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    Err(BranchStoreError::Query(
+                        "redb backend requires the `storage-redb` feature".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
     // HEAD is unique, update if exists, insert if not
     pub async fn update(new_head: Self, remote: Option<&str>) {
         // Routed through the transactional form so the infallible entry point
@@ -2245,6 +2437,17 @@ mod tests {
         let oid_c =
             crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &"5".repeat(40))
                 .expect("parse sha1 oid");
+
+        // SY-09 (`2026120301`) enforces one remote HEAD row per remote via
+        // `idx_reference_remote_head_unique`. Drop the index in this test to
+        // simulate a pre-SY-09 corrupt database and verify defense-in-depth
+        // duplicate detection in `Head::*` queries/mutations.
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "DROP INDEX IF EXISTS `idx_reference_remote_head_unique`".to_string(),
+        ))
+        .await
+        .expect("drop SY-09 unique remote HEAD index to simulate legacy duplicate corruption");
 
         // Seed two detached remote HEAD rows for the same remote (SQLite allows
         // multiple NULL `name` values under idx_name_kind_remote).

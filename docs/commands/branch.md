@@ -217,8 +217,9 @@ libra branch --json --show-current      # Structured JSON output for agents
 
 - List: prints the branch list in refname order with `*` marking the current branch; `-v`/`-vv` align the name column to the longest name. When color output is active (`--color` / `--color=always`, or default `auto` on a terminal), standard and `-v`/`-vv` listings honor `color.branch.current` (default `green`), `color.branch.local` (default plain with reset `\x1b[m`), and `color.branch.remote` (default `red`), using Git ANSI color names and `\x1b[m` reset with `-v` padding inside the colored span. (`color.branch`/`color.ui` cascade, `color.branch.upstream`/`plain`, and unborn/detached/`--column` color slots are not yet implemented.)
 - Safe delete: `Deleted branch feature (was abc123...)`
+- Symbolic branch delete (`-d` / `-D` on a `refs/heads/<name>` symbolic ref): deletes only the symbolic reference and its reflog atomically without touching the target branch, printing `Deleted branch <name> (was <target>).` verbatim (e.g., `Deleted branch dangling-symref (was nowhere).` or `Deleted branch self-reference (was refs/heads/self-reference).`)
 - Remote-tracking delete (`-r -d` / `-r -D`): `Deleted remote-tracking branch origin/feat (was abc1234).`
-- Rename: `Renamed branch 'old' to 'new'`
+- Rename: `Renamed branch 'old' to 'new'` (renaming a symbolic ref source is refused with exit `128`, `error: refname refs/heads/<old> is a symbolic ref, renaming it is not supported` / `fatal: branch rename failed`, and zero writes; renaming a direct branch onto a broken/dangling symbolic ref destination atomically replaces the destination symref with the direct branch and migrates its reflog without touching the dangling target)
 - Copy: `Copied branch 'old' to 'new'`
 - Unset upstream: `Branch 'main' no longer tracks an upstream branch`
 - Local upstream: `branch 'alpha' set up to track 'main'.`

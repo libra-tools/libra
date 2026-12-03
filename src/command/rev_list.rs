@@ -45,13 +45,16 @@ use rev_list_cherry::{RevListSelectedCommit, apply_cherry_filters, attach_cherry
 use rev_list_cherry::{mark_cherry_equivalents_with_source, patch_signature_from_blobs};
 use rev_list_children::build_rev_list_children;
 #[cfg(test)]
-use rev_list_filter::{ParentCountFilter, commit_changes_matching_pathspecs, parse_rev_list_count};
+use rev_list_filter::{
+    ParentCountFilter, commit_changes_matching_pathspecs, one_relevant_parent,
+    parse_rev_list_count, rewrite_commit_parents,
+};
 use rev_list_filter::{
     ResolvedRevListCounts, commit_matches_author, commit_matches_committer, commit_matches_message,
     commit_matches_parent_count, commit_matches_time_window, filter_commits_by_pathspecs,
-    parent_count_filter, resolve_rev_list_counts, rev_list_author_filter,
-    rev_list_committer_filter, rev_list_message_filter, rev_list_time_window,
-    sort_rev_list_commits,
+    filter_commits_full_history, parent_count_filter, resolve_rev_list_counts,
+    rev_list_author_filter, rev_list_committer_filter, rev_list_message_filter,
+    rev_list_time_window, sort_rev_list_commits,
 };
 use rev_list_filter_spec::resolve_object_filter;
 #[cfg(test)]
@@ -76,7 +79,8 @@ use rev_list_output::{
 };
 use rev_list_spec::{
     EvaluatedRevInput, RevListDebugHookGuard, RevisionTerm, classify_positional_specs,
-    collect_date_priority_selection, parse_revision_term, reset_rev_list_debug_counters,
+    collect_date_priority_selection, filter_commits_by_ancestry_path, load_shallow_set,
+    parse_revision_term, reset_rev_list_debug_counters, resolve_ancestry_path_anchor,
     resolve_revision_selection, single_positive_tip_spec,
 };
 #[cfg(test)]
@@ -86,6 +90,8 @@ use rev_list_spec::{
     peel_object_endpoint_with_budget, stage_index_entries_with_budget,
     walk_date_priority_with_budget,
 };
+
+const ANCESTRY_PATH_IMPLICIT_SENTINEL: &str = "\0";
 
 /// `--missing=<action>` (Git's rev-list missing-object policy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -248,6 +254,36 @@ pub struct RevListArgs {
     /// Follow only the first parent of merge commits
     #[clap(long = "first-parent")]
     pub first_parent: bool,
+
+    /// Do not prune history when pathspecs are given: traverse all parents and
+    /// apply Git's full-history TREESAME filtering and parent rewriting (with
+    /// `--parents`).
+    #[clap(long = "full-history")]
+    pub full_history: bool,
+
+    /// Only display commits that exist directly on the ancestry chain between
+    /// the excluded bottom commits (or explicitly given `<COMMIT>` anchors) and
+    /// the tips. Repeatable; implies full-history semantics under pathspecs.
+    #[clap(
+        long = "ancestry-path",
+        value_name = "COMMIT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ANCESTRY_PATH_IMPLICIT_SENTINEL,
+        action = clap::ArgAction::Append
+    )]
+    pub ancestry_path: Vec<String>,
+
+    /// Accepted as a no-op for Git compatibility (Libra does not maintain
+    /// packfile bitmap indexes and falls back to normal traversal; rejected
+    /// when combined with `-z`).
+    #[clap(long = "use-bitmap-index")]
+    pub use_bitmap_index: bool,
+
+    /// Unsupported Git option; declared so Libra emits an explicit
+    /// `LBR-UNSUPPORTED-001` diagnostic instead of an unknown-argument error.
+    #[clap(long = "unpacked")]
+    pub unpacked: bool,
 
     /// Also print the boundary commits at the frontier — the parents of a listed
     /// commit that are not themselves listed (excluded by a `^spec`/range start, or
@@ -701,14 +737,29 @@ pub(super) fn validate_disk_usage_format(format: &str) -> CliResult<()> {
     }
 }
 
+/// Classify recognized-but-unsupported Git `rev-list` options before any
+/// revision resolution or walk (RL-20 / ADR-RL-11).
+pub(super) fn classify_unsupported_options(args: &RevListArgs) -> CliResult<()> {
+    if args.unpacked {
+        return Err(
+            CliError::failure("option '--unpacked' is not supported by libra rev-list")
+                .with_stable_code(StableErrorCode::Unsupported)
+                .with_exit_code(128)
+                .with_hint("see the rev-list row of COMPATIBILITY.md for the supported option set"),
+        );
+    }
+    Ok(())
+}
+
 /// Validate `-z` incompatible option combinations before any revision resolution
-/// or walk (RL-04 / ADR-RL-04). Rejects combinations Git forbids with U-type
-/// `LBR-CLI-002` and exit 129.
+/// or walk (RL-04 / RL-17 / ADR-RL-04 / ADR-RL-11). Rejects combinations Git
+/// forbids with U-type `LBR-CLI-002` and exit 129.
 pub(super) fn validate_nul_terminated_combinations(args: &RevListArgs) -> CliResult<()> {
     if args.nul_terminated
         && (args.timestamp
             || args.header
             || args.disk_usage.is_some()
+            || args.use_bitmap_index
             || args.objects_edge
             || args.objects_edge_aggressive
             || args.left_right
@@ -730,6 +781,8 @@ pub async fn execute(args: RevListArgs) -> Result<(), String> {
 
 pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    // GC-RL-02 / RL-20: classify unsupported options before any walk or output.
+    classify_unsupported_options(&args)?;
     // GC-RL-02 / RL-01: validate all count arguments before any commit walk or output.
     let counts = resolve_rev_list_counts(&args)?;
     // GC-RL-02 / RL-19: validate `--disk-usage=<format>` before any revision resolution or walk.
@@ -923,6 +976,62 @@ async fn resolve_rev_list(
 
     let mut effective_pathspecs = implicit_paths;
     effective_pathspecs.extend(args.pathspecs.iter().cloned());
+    // GC-RL-02 / RL-15 / RL-16 / ADR-RL-10 / ADR-RL-11: validate unsupported
+    // `--full-history` / `--ancestry-path` combinations with pathspecs before
+    // any revision walk or output.
+    const HINT_DROP_OR_NO_PATHSPEC: &str = "drop the option, or run without a pathspec";
+    if args.full_history && !effective_pathspecs.is_empty() {
+        if args.children {
+            return Err(CliError::failure(
+                "--children with --full-history and a pathspec is not supported by libra rev-list",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_exit_code(128)
+            .with_hint(HINT_DROP_OR_NO_PATHSPEC));
+        }
+        if args.first_parent {
+            return Err(CliError::failure(
+                "--first-parent with --full-history and a pathspec is not supported by libra rev-list",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_exit_code(128)
+            .with_hint(HINT_DROP_OR_NO_PATHSPEC));
+        }
+    }
+    if !args.ancestry_path.is_empty() && !effective_pathspecs.is_empty() {
+        if args.children {
+            return Err(CliError::failure(
+                "--children with --ancestry-path and a pathspec is not supported by libra rev-list",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_exit_code(128)
+            .with_hint(HINT_DROP_OR_NO_PATHSPEC));
+        }
+        if args.first_parent {
+            return Err(CliError::failure(
+                "--first-parent with --ancestry-path and a pathspec is not supported by libra rev-list",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_exit_code(128)
+            .with_hint(HINT_DROP_OR_NO_PATHSPEC));
+        }
+    }
+    let storage = ClientStorage::try_init(path::objects())?;
+    // GC-RL-02 / RL-16: resolve explicit `--ancestry-path=<commit>` anchors
+    // using bounded spec resolution before walking history.
+    let mut has_implicit_ancestry_path = false;
+    let mut explicit_ancestry_anchors: HashSet<ObjectHash> = HashSet::new();
+    for raw_anchor in &args.ancestry_path {
+        if raw_anchor == ANCESTRY_PATH_IMPLICIT_SENTINEL {
+            has_implicit_ancestry_path = true;
+        } else {
+            let anchor_oid =
+                resolve_ancestry_path_anchor(raw_anchor, &storage, walk_budget).await?;
+            if explicit_ancestry_anchors.insert(anchor_oid) {
+                walk_budget.charge_retained(HASH_SET_ENTRY_BYTES, "rev-list --ancestry-path")?;
+            }
+        }
+    }
     // Normalize pathspecs once (`util::to_workdir_path`) for both cherry
     // patch-id scoping (RL-13) and `--objects` walk pruning.
     let normalized_pathspecs: Vec<String> = effective_pathspecs
@@ -947,7 +1056,7 @@ async fn resolve_rev_list(
             _ => None,
         })
         .collect();
-    let selection = if let Some(tip) =
+    let mut selection = if let Some(tip) =
         date_priority_walker_tip(args, &plain_specs, effective_pathspecs.is_empty())
     {
         collect_date_priority_selection(
@@ -975,11 +1084,69 @@ async fn resolve_rev_list(
         }
         selection
     };
-    let storage = ClientStorage::try_init(path::objects())?;
-    let commits = selection.commits;
+    let mut commits = selection.commits;
+    let use_ancestry_path = !args.ancestry_path.is_empty();
+    let shallow_for_filters =
+        if use_ancestry_path || (!effective_pathspecs.is_empty() && args.full_history) {
+            Some(load_shallow_set()?)
+        } else {
+            None
+        };
+    if use_ancestry_path {
+        let mut anchors = explicit_ancestry_anchors;
+        if has_implicit_ancestry_path {
+            let bottom_hashes = parse_oid_set(&selection.bottoms)?;
+            anchors.extend(bottom_hashes);
+            if anchors.is_empty() {
+                return Err(CliError::fatal(
+                    "--ancestry-path given but there are no bottom commits",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(129));
+            }
+        }
+        let shallow = shallow_for_filters.as_ref().ok_or_else(|| {
+            CliError::fatal("internal error: shallow set not loaded for --ancestry-path")
+                .with_stable_code(StableErrorCode::InternalInvariant)
+        })?;
+        let (kept_commits, dropped_ids) =
+            filter_commits_by_ancestry_path(commits, &anchors, shallow, walk_budget)?;
+        for dropped in dropped_ids {
+            let id = dropped.to_string();
+            if selection.excluded.insert(id.clone()) {
+                walk_budget.charge_retained(
+                    string_set_entry_bytes(id.len()),
+                    "rev-list --ancestry-path",
+                )?;
+            }
+        }
+        commits = kept_commits;
+    }
     let children = build_rev_list_children(&commits);
-    let commits =
-        filter_commits_by_pathspecs(commits, &effective_pathspecs, &storage, walk_budget)?;
+    let (commits, rewritten_parents) =
+        if !effective_pathspecs.is_empty() && (args.full_history || use_ancestry_path) {
+            let shallow = shallow_for_filters.as_ref().ok_or_else(|| {
+                CliError::fatal("internal error: shallow set not loaded for --full-history")
+                    .with_stable_code(StableErrorCode::InternalInvariant)
+            })?;
+            let excluded_hashes = parse_oid_set(&selection.excluded)?;
+            let bottom_hashes = parse_oid_set(&selection.bottoms)?;
+            filter_commits_full_history(
+                commits,
+                &effective_pathspecs,
+                &excluded_hashes,
+                &bottom_hashes,
+                args.parents,
+                &storage,
+                shallow,
+                walk_budget,
+            )?
+        } else {
+            (
+                filter_commits_by_pathspecs(commits, &effective_pathspecs, &storage, walk_budget)?,
+                None,
+            )
+        };
     let commits = attach_cherry_metadata(commits, &selection.sides);
     let commits =
         apply_cherry_filters(commits, args, &normalized_pathspecs, &storage, walk_budget)?;
@@ -1011,7 +1178,13 @@ async fn resolve_rev_list(
     // leading `-` (the pack-builder "edge" markers), which is exactly the
     // `--boundary` frontier — so compute it for those flags too.
     let boundary = if args.boundary || want_edge {
-        compute_boundary_entries_with_budget(&storage, &commits, args, walk_budget)?
+        compute_boundary_entries_with_parents_and_budget(
+            &storage,
+            &commits,
+            args,
+            rewritten_parents.as_ref(),
+            walk_budget,
+        )?
     } else {
         Vec::new()
     };
@@ -1194,9 +1367,11 @@ async fn resolve_rev_list(
                     cherry_equivalent: (args.cherry_mark || args.cherry)
                         .then_some(selected.cherry_equivalent),
                     parents: if args.parents {
-                        selected
-                            .commit
-                            .parent_commit_ids // SHALLOW-DISPLAY: --parents prints recorded ids
+                        rewritten_parents
+                            .as_ref()
+                            .and_then(|map| map.get(&selected.commit.id))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&selected.commit.parent_commit_ids) // SHALLOW-DISPLAY: --parents prints shown/rewritten ids
                             .iter()
                             .map(ToString::to_string)
                             .collect()
@@ -1320,6 +1495,9 @@ fn date_priority_walker_tip(
         || !args.max_parents.is_empty()
         || args.no_min_parents
         || args.no_max_parents
+        || args.full_history
+        || !args.ancestry_path.is_empty()
+        || args.unpacked
         || (!args.do_walk && args.no_walk.is_some())
         || args.disk_usage.is_some()
         || !pathspecs_empty;
@@ -1522,10 +1700,34 @@ fn rev_list_entry_memory_bytes(entry: &RevListEntry) -> usize {
         .saturating_add(children_bytes)
 }
 
+fn parse_oid_set(ids: &HashSet<String>) -> CliResult<HashSet<ObjectHash>> {
+    let mut out = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let oid = crate::internal::object_format::parse_repo_oid(id).map_err(|error| {
+            CliError::fatal(format!("bad object id '{id}': {error}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_exit_code(128)
+        })?;
+        out.insert(oid);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
     source: &S,
     output: &[RevListSelectedCommit],
     args: &RevListArgs,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<Vec<RevListEntry>> {
+    compute_boundary_entries_with_parents_and_budget(source, output, args, None, budget)
+}
+
+fn compute_boundary_entries_with_parents_and_budget<S: ObjectWalkSource>(
+    source: &S,
+    output: &[RevListSelectedCommit],
+    args: &RevListArgs,
+    rewritten_parents: Option<&HashMap<ObjectHash, Vec<ObjectHash>>>,
     budget: &mut ObjectWalkBudget,
 ) -> CliResult<Vec<RevListEntry>> {
     const BOUNDARY_CONTEXT: &str = "rev-list --boundary";
@@ -1556,8 +1758,11 @@ fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
     if args.children {
         for selected in output.iter().rev() {
             let child_id = selected.commit.id.to_string();
-            for parent in &selected.commit.parent_commit_ids {
-                // SHALLOW-DISPLAY: --boundary/--children edges among shown commits
+            let parents = rewritten_parents
+                .and_then(|map| map.get(&selected.commit.id))
+                .map(Vec::as_slice)
+                .unwrap_or(&selected.commit.parent_commit_ids); // SHALLOW-DISPLAY: --boundary/--children edges among shown commits
+            for parent in parents {
                 let pid = parent.to_string();
                 if !output_ids.contains(&pid) {
                     let mut charge = std::mem::size_of::<String>().saturating_add(child_id.len());
@@ -1587,8 +1792,11 @@ fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
     let mut first_parent_boundary: HashSet<String> = HashSet::new();
     if args.first_parent && args.parents {
         for selected in output {
-            if let Some(first_parent) = selected.commit.parent_commit_ids.first() {
-                // SHALLOW-DISPLAY: first-parent boundary metadata tracking
+            let parents = rewritten_parents
+                .and_then(|map| map.get(&selected.commit.id))
+                .map(Vec::as_slice)
+                .unwrap_or(&selected.commit.parent_commit_ids); // SHALLOW-DISPLAY: first-parent boundary metadata tracking
+            if let Some(first_parent) = parents.first() {
                 let pid = first_parent.to_string();
                 if !output_ids.contains(&pid) && !first_parent_boundary.contains(&pid) {
                     let charge = string_set_entry_bytes(pid.len());
@@ -1606,8 +1814,11 @@ fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
     let mut seen = HashSet::new();
     let mut boundary: Vec<Commit> = Vec::new();
     for selected in output {
-        for parent in &selected.commit.parent_commit_ids {
-            // SHALLOW-DISPLAY: --boundary lists recorded missing-side parents
+        let parents = rewritten_parents
+            .and_then(|map| map.get(&selected.commit.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&selected.commit.parent_commit_ids); // SHALLOW-DISPLAY: --boundary lists shown/rewritten missing-side parents
+        for parent in parents {
             let pid = parent.to_string();
             if output_ids.contains(&pid) || seen.contains(&pid) {
                 continue;
@@ -1668,8 +1879,10 @@ fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
             parents: if args.parents
                 && (!args.first_parent || first_parent_boundary.contains(&commit.id.to_string()))
             {
-                commit
-                    .parent_commit_ids // SHALLOW-DISPLAY: boundary --parents metadata
+                rewritten_parents
+                    .and_then(|map| map.get(&commit.id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&commit.parent_commit_ids) // SHALLOW-DISPLAY: boundary --parents metadata
                     .iter()
                     .map(ToString::to_string)
                     .collect()

@@ -74,6 +74,7 @@ Output Examples:
   libra --machine status               Compact JSON; suppresses progress/decoration
   libra --quiet --exit-code-on-warning Silent run; non-zero exit (9) if warnings occurred
   libra --color=never log              Force-disable colors (also via NO_COLOR=1)
+  libra -c <key>=<value> <cmd>         Pass a single-invocation configuration override
 
 For per-command flags, see `libra <cmd> --help`.
 "
@@ -629,6 +630,7 @@ fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
 fn extract_git_dir_and_work_tree_overrides(
     mut argv: Vec<std::ffi::OsString>,
 ) -> CliResult<Vec<std::ffi::OsString>> {
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut git_dir = None;
     let mut work_tree = None;
     let mut index = 1;
@@ -678,10 +680,6 @@ fn extract_git_dir_and_work_tree_overrides(
             argv.remove(index);
             continue;
         }
-        if text == "-C" || text == "--max-connections" {
-            index = (index + 2).min(argv.len());
-            continue;
-        }
         if text == "--progress" {
             let consumes_next = argv
                 .get(index + 1)
@@ -692,6 +690,10 @@ fn extract_git_dir_and_work_tree_overrides(
             } else {
                 index + 1
             };
+            continue;
+        }
+        if root_option_takes_separate_value(&root_cmd, &text) {
+            index = (index + 2).min(argv.len());
             continue;
         }
         index += 1;
@@ -935,6 +937,17 @@ pub(crate) struct Cli {
     /// Change to this directory before running the command (Git's leading `-C`).
     #[arg(short = 'C', value_name = "PATH", action = clap::ArgAction::Append)]
     current_dir: Vec<std::path::PathBuf>,
+
+    /// Pass a configuration parameter for this invocation only (repeatable,
+    /// before the subcommand). Accepts `-c <key>=<value>` or `-c<key>=<value>`;
+    /// the last occurrence for a given key wins.
+    #[arg(
+        short = 'c',
+        value_name = "key>=<value",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true,
+    )]
+    config_overrides: Vec<String>,
 
     /// Treat the current directory as a bare repository for this invocation
     /// (Git's global `--bare`).
@@ -2064,23 +2077,37 @@ fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<st
         }
     }
 
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 1);
     let mut skip_next_root_progress_value = false;
+    let mut preserve_next_root_option_value = false;
     for (idx, arg) in args.iter().enumerate().take(fsck_index + 1) {
         if from_double_dash && idx + 1 == fsck_index && arg == "--" {
             continue;
         }
-        if idx < fsck_index && last_bool_mode.is_some() {
-            if skip_next_root_progress_value {
-                skip_next_root_progress_value = false;
+        if idx > 0 && idx < fsck_index {
+            if preserve_next_root_option_value {
+                preserve_next_root_option_value = false;
+                out.push(arg.clone());
                 continue;
             }
-            if arg == "--progress" {
-                skip_next_root_progress_value = true;
-                continue;
+            if last_bool_mode.is_some() {
+                if skip_next_root_progress_value {
+                    skip_next_root_progress_value = false;
+                    continue;
+                }
+                if arg == "--progress" {
+                    skip_next_root_progress_value = true;
+                    continue;
+                }
+                if arg.to_str().is_some_and(|s| s.starts_with("--progress=")) {
+                    continue;
+                }
             }
-            if arg.to_str().is_some_and(|s| s.starts_with("--progress=")) {
-                continue;
+            if arg.to_str().is_some_and(|tok| {
+                tok != "--progress" && root_option_takes_separate_value(&root_cmd, tok)
+            }) {
+                preserve_next_root_option_value = true;
             }
         }
         out.push(arg.clone());
@@ -2157,21 +2184,35 @@ fn rewrite_clone_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
         return args;
     }
 
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut out: Vec<std::ffi::OsString> = args.iter().take(clone_index + 1).cloned().collect();
     // A bare global `--progress` in the prefix is boolean for clone, even when
     // another global flag sits between it and the subcommand. An explicit
-    // `--progress <mode>` prefix is left untouched.
-    for index in 1..clone_index {
-        if out[index] != "--progress" {
+    // `--progress <mode>` prefix is left untouched. Operands consumed by other
+    // separate-value root flags (such as `-c <key>=<value>`) are never rewritten.
+    let mut index = 1;
+    while index < clone_index {
+        if out[index] == "--progress" {
+            let next_is_mode = out
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
+            if !next_is_mode {
+                out[index] = std::ffi::OsString::from("--progress=text");
+                index += 1;
+            } else {
+                index += 2;
+            }
             continue;
         }
-        let next_is_mode = out
-            .get(index + 1)
-            .and_then(|next| next.to_str())
-            .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
-        if !next_is_mode {
-            out[index] = std::ffi::OsString::from("--progress=text");
+        if out[index]
+            .to_str()
+            .is_some_and(|tok| root_option_takes_separate_value(&root_cmd, tok))
+        {
+            index = (index + 2).min(clone_index);
+            continue;
         }
+        index += 1;
     }
 
     let mut after_double_dash = false;
@@ -2445,9 +2486,9 @@ pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
 /// Derive whether a leading root option token consumes the following argv token
 /// as its value from the live compiled clap metadata (issue #552 P1-3).
 ///
-/// - Required-value options (`--progress`, `--max-connections`, `-C`,
+/// - Required-value options (`--progress`, `--max-connections`, `-C`, `-c`,
 ///   `--namespace`, plus pre-clap `--git-dir` / `--work-tree`) consume the next
-///   token when passed without `=`.
+///   token when passed without `=` or an attached short-option tail.
 /// - Optional-value options with `require_equals = true` (`--color`, `--json`,
 ///   `-J`) never consume the next token.
 /// - Boolean flags never consume the next token.
@@ -2469,17 +2510,54 @@ fn root_option_takes_separate_value(root_cmd: &clap::Command, token: &str) -> bo
         });
     }
     if let Some(short_rest) = token.strip_prefix('-')
-        && short_rest.len() == 1
-        && let Some(short_ch) = short_rest.chars().next()
+        && !short_rest.is_empty()
     {
-        return root_cmd.get_arguments().any(|arg| {
-            arg.get_short() == Some(short_ch)
-                && arg.get_action().takes_values()
-                && !arg.is_require_equals_set()
-                && arg
+        let mut remaining = short_rest;
+        while let Some(short_ch) = remaining.chars().next() {
+            remaining = &remaining[short_ch.len_utf8()..];
+            let Some(arg) = root_cmd
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(short_ch))
+            else {
+                return false;
+            };
+            if arg.get_action().takes_values() {
+                if !remaining.is_empty() || arg.is_require_equals_set() {
+                    return false;
+                }
+                return arg
                     .get_num_args()
-                    .is_none_or(|range| range.min_values() > 0)
-        });
+                    .is_none_or(|range| range.min_values() > 0);
+            }
+        }
+    }
+    false
+}
+
+/// Detect a non-UTF-8 root option token that carries an attached value
+/// (such as `-c<non-utf8>`, `-C<non-utf8>`, or `--git-dir=<non-utf8>`) so
+/// `find_subcommand_index` skips it as a single root flag rather than mistaking
+/// it for the subcommand token.
+fn is_joined_non_utf8_root_option(root_cmd: &clap::Command, token: &std::ffi::OsStr) -> bool {
+    let bytes = token.as_encoded_bytes();
+    if let Some(rest) = bytes.strip_prefix(b"--") {
+        if let Some(eq_pos) = rest.iter().position(|&b| b == b'=')
+            && let Ok(name) = std::str::from_utf8(&rest[..eq_pos])
+        {
+            if matches!(name, "git-dir" | "work-tree") {
+                return true;
+            }
+            return root_cmd
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(name) && arg.get_action().takes_values());
+        }
+        return false;
+    }
+    if bytes.len() > 2 && bytes[0] == b'-' && bytes[1].is_ascii() {
+        let short_ch = bytes[1] as char;
+        return root_cmd
+            .get_arguments()
+            .any(|arg| arg.get_short() == Some(short_ch) && arg.get_action().takes_values());
     }
     false
 }
@@ -2490,6 +2568,10 @@ fn root_option_takes_separate_value(root_cmd: &clap::Command, token: &str) -> bo
 /// Boundary conditions:
 /// - Skips over any leading flags (`-x`, `--long`) so `libra --json status` still
 ///   identifies `status` as the subcommand.
+/// - Consumes the following token for required-value root options (`-c`, `-C`,
+///   `--max-connections`, `--namespace`, `--git-dir`, `--work-tree`) even when
+///   that operand starts with `-` or is non-UTF-8, without consuming past the
+///   end of `args`.
 /// - When `--` appears, the *next* argument is treated as the subcommand and the
 ///   returned `bool` is `true` to signal the caller to drop the separator. Returns
 ///   `None` if `--` is the last token.
@@ -2499,9 +2581,14 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
     let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut i = 1;
     while i < args.len() {
-        // A token that is not valid UTF-8 cannot be an ASCII flag, so it is
-        // the first non-flag token — the subcommand position.
+        // A token that is not valid UTF-8 is either a joined root option
+        // carrying non-UTF-8 bytes (`-c<bytes>`, `-C<bytes>`, `--opt=<bytes>`)
+        // or the first non-flag token — the subcommand position.
         let Some(arg) = args[i].to_str() else {
+            if is_joined_non_utf8_root_option(&root_cmd, &args[i]) {
+                i += 1;
+                continue;
+            }
             return Some((i, false));
         };
         if arg == "--" {
@@ -6013,10 +6100,20 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
-    // RL-06 / ADR-RL-06: scan the post-`rev-list` argv tokens in order so
-    // `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--glob`,
-    // `--exclude`, and RL-05 implicit-path ordering preserve exact argv order.
-    if let Commands::RevList(ref mut rev_list_args) = args.command {
+    let cli_config_overrides = crate::internal::config::CliConfigOverrides::parse_all(
+        &args.config_overrides,
+    )
+    .map_err(|err| {
+        CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })?;
+    crate::internal::config::with_cli_config_overrides(
+        std::sync::Arc::new(cli_config_overrides),
+        Box::pin(async move {
+            // RL-06 / ADR-RL-06: scan the post-`rev-list` argv tokens in order so
+            // `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--glob`,
+            // `--exclude`, and RL-05 implicit-path ordering preserve exact argv order.
+            if let Commands::RevList(ref mut rev_list_args) = args.command {
         let mut built = root_cmd.clone();
         built.build();
         if let Some((rev_list_idx, _)) = find_subcommand_index(&argv)
@@ -6747,6 +6844,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     }
 
     Ok(())
+        }),
+    )
+    .await
 }
 
 fn operation_error_to_cli(
@@ -8581,14 +8681,13 @@ mod tests {
     }
 
     #[test]
+    #[serial(cwd, hash_kind)]
     fn read_tree_dry_run_routes_to_read_only_without_schema_upgrade() {
         let temp = tempfile::tempdir().expect("create tempdir");
         let storage = temp.path().join(".libra");
         std::fs::create_dir_all(storage.join("objects")).expect("create .libra/objects");
         std::fs::write(storage.join("libra.db"), b"").expect("create placeholder libra.db");
-        let _pin = crate::internal::worktree_scope::WorktreeScope::pin_request_scope(
-            temp.path().to_path_buf(),
-        );
+        let _guard = test::ChangeDirGuard::new(temp.path());
 
         let dry_run = Cli::try_parse_from(["libra", "read-tree", "-n", "--reset", "-u", "HEAD"])
             .expect("parse read-tree -n");
@@ -9470,6 +9569,8 @@ mod tests {
             ("investigate", vec!["libra", "investigate", "list"], true),
             // Allowed diagnostics, hooks, global/out-of-repo & pure reads
             ("hooks", vec!["libra", "hooks", "claude", "stop"], false),
+            ("receive-pack", vec!["libra", "receive-pack", "."], false),
+            ("upload-pack", vec!["libra", "upload-pack", "."], false),
             ("fsck", vec!["libra", "fsck"], false),
             ("init", vec!["libra", "init"], false),
             (
@@ -9779,6 +9880,361 @@ mod tests {
                 "expected MutationClass::ReadOnly for {raw:?}"
             );
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 (CO-05 / CO-06 / CO-07): Root `-c` clap & argv rewrite tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfg05_root_capture() {
+        let cli = Cli::try_parse_from(["libra", "-c", "user.name=Alice", "status"])
+            .expect("root -c before subcommand must parse");
+        assert_eq!(cli.config_overrides, vec!["user.name=Alice"]);
+        assert!(matches!(cli.command, Commands::Status(_)));
+
+        let repeated = Cli::try_parse_from(["libra", "-c", "core.a=1", "-ccore.b=2", "status"])
+            .expect("repeated root -c before subcommand must parse");
+        assert_eq!(repeated.config_overrides, vec!["core.a=1", "core.b=2"]);
+        assert!(matches!(repeated.command, Commands::Status(_)));
+    }
+
+    #[test]
+    fn cfg05_not_global() {
+        let root = build_cli_command();
+        let arg = root
+            .get_arguments()
+            .find(|arg| arg.get_short() == Some('c'))
+            .expect("root command must define short option -c");
+        assert_eq!(arg.get_id().as_str(), "config_overrides");
+        assert!(
+            !arg.is_global_set(),
+            "root -c must NOT set global = true so subcommands keep local -c"
+        );
+        assert!(
+            arg.get_long().is_none(),
+            "root -c must NOT define a long alias (--c or --config)"
+        );
+    }
+
+    #[test]
+    fn cfg05_clap_tree() {
+        let root = build_cli_command();
+        root.debug_assert();
+    }
+
+    #[test]
+    fn cfg05_root_help() {
+        let mut root = build_cli_command();
+        let short_help = root.render_help().to_string();
+        let long_help = root.render_long_help().to_string();
+        assert!(
+            short_help.contains("-c <key>=<value>"),
+            "short root help must render `-c <key>=<value>`: {short_help}"
+        );
+        assert!(
+            long_help.contains("-c <key>=<value>"),
+            "long root help must render `-c <key>=<value>`: {long_help}"
+        );
+        assert!(
+            long_help.contains("libra -c <key>=<value>"),
+            "root help examples must include `libra -c <key>=<value>`: {long_help}"
+        );
+    }
+
+    #[test]
+    fn cfg06_separate() {
+        let cli = Cli::try_parse_from(["libra", "-c", "core.sample=hello", "status"])
+            .expect("separate `-c key=value` must parse");
+        assert_eq!(cli.config_overrides, vec!["core.sample=hello"]);
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("separate override must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn cfg06_joined() {
+        let cli = Cli::try_parse_from(["libra", "-ccore.sample=hello", "status"])
+            .expect("joined `-ckey=value` must parse");
+        assert_eq!(cli.config_overrides, vec!["core.sample=hello"]);
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("joined override must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn cfg06_hyphen_value() {
+        let cli = Cli::try_parse_from([
+            "libra",
+            "-c",
+            "core.short=-v",
+            "-ccore.long=--no-ff",
+            "-c",
+            "core.dash=-",
+            "status",
+        ])
+        .expect("hyphen-leading values must parse as override values, not flags");
+        assert_eq!(
+            cli.config_overrides,
+            vec!["core.short=-v", "core.long=--no-ff", "core.dash=-"]
+        );
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("hyphen values must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.short").map(|e| e.value.as_str()),
+            Some("-v")
+        );
+        assert_eq!(
+            parsed.get_last("core.long").map(|e| e.value.as_str()),
+            Some("--no-ff")
+        );
+        assert_eq!(
+            parsed.get_last("core.dash").map(|e| e.value.as_str()),
+            Some("-")
+        );
+    }
+
+    #[test]
+    fn cfg07_log_number() {
+        let baseline = rewrite_short_number_args(os_vec(&["libra", "log", "-1"]), "log");
+        assert_eq!(baseline, os_vec(&["libra", "log", "-n", "1"]));
+
+        let separate =
+            rewrite_short_number_args(os_vec(&["libra", "-c", "core.a=-1", "log", "-1"]), "log");
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=-1", "log", "-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_short_number_args(os_vec(&["libra", "-ccore.a=1", "log", "-1"]), "log");
+        assert_eq!(joined, os_vec(&["libra", "-ccore.a=1", "log", "-n", "1"]));
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_reflog_number() {
+        let baseline = rewrite_short_number_args(os_vec(&["libra", "reflog", "-1"]), "reflog");
+        assert_eq!(baseline, os_vec(&["libra", "reflog", "-n", "1"]));
+
+        let separate = rewrite_short_number_args(
+            os_vec(&["libra", "-c", "core.a=1", "reflog", "-1"]),
+            "reflog",
+        );
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "reflog", "-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_short_number_args(os_vec(&["libra", "-ccore.a=1", "reflog", "-1"]), "reflog");
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "reflog", "-n", "1"])
+        );
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_format_patch_number() {
+        let baseline = rewrite_short_number_args_to(
+            os_vec(&["libra", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            baseline,
+            os_vec(&["libra", "format-patch", "--last-n", "1"])
+        );
+
+        let separate = rewrite_short_number_args_to(
+            os_vec(&["libra", "-c", "core.a=1", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "format-patch", "--last-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_short_number_args_to(
+            os_vec(&["libra", "-ccore.a=1", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "format-patch", "--last-n", "1"])
+        );
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_index_pack() {
+        let baseline = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "index-pack",
+            "--progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            baseline,
+            os_vec(&["libra", "index-pack", "--progress=text", "pack.idx"])
+        );
+
+        let separate = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "-c",
+            "core.a=1",
+            "index-pack",
+            "--progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            separate,
+            os_vec(&[
+                "libra",
+                "-c",
+                "core.a=1",
+                "index-pack",
+                "--progress=text",
+                "pack.idx",
+            ])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined_no_progress = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "index-pack",
+            "--no-progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            joined_no_progress,
+            os_vec(&[
+                "libra",
+                "-ccore.a=1",
+                "index-pack",
+                "--progress=none",
+                "pack.idx",
+            ])
+        );
+    }
+
+    #[test]
+    fn cfg07_reset() {
+        let baseline =
+            rewrite_reset_pathspec_separator_args(os_vec(&["libra", "reset", "--", "file.txt"]));
+        let separate = rewrite_reset_pathspec_separator_args(os_vec(&[
+            "libra", "-c", "core.a=1", "reset", "--", "file.txt",
+        ]));
+        assert_eq!(&separate[..3], &os_vec(&["libra", "-c", "core.a=1"])[..]);
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_reset_pathspec_separator_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "reset",
+            "--",
+            "file.txt",
+        ]));
+        assert_eq!(&joined[..2], &os_vec(&["libra", "-ccore.a=1"])[..]);
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_show() {
+        let baseline =
+            rewrite_show_pathspec_separator_args(os_vec(&["libra", "show", "--", "file.txt"]));
+        let separate = rewrite_show_pathspec_separator_args(os_vec(&[
+            "libra", "-c", "core.a=1", "show", "--", "file.txt",
+        ]));
+        assert_eq!(&separate[..3], &os_vec(&["libra", "-c", "core.a=1"])[..]);
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_show_pathspec_separator_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "show",
+            "--",
+            "file.txt",
+        ]));
+        assert_eq!(&joined[..2], &os_vec(&["libra", "-ccore.a=1"])[..]);
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_stash() {
+        let baseline =
+            rewrite_bare_stash_args(os_vec(&["libra", "stash"])).expect("baseline bare stash");
+        assert_eq!(baseline, os_vec(&["libra", "stash", "push"]));
+
+        let separate = rewrite_bare_stash_args(os_vec(&["libra", "-c", "core.a=1", "stash"]))
+            .expect("bare stash with separate -c");
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "stash", "push"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_bare_stash_args(os_vec(&["libra", "-ccore.a=1", "stash", "-m", "wip"]))
+                .expect("bare stash with joined -c and flag");
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "stash", "push", "-m", "wip"])
+        );
+    }
+
+    #[test]
+    fn cfg27_protected_override_error_maps_without_value_leak() {
+        const CANARY: &str = "SECRET_CANARY_CLI_UNIT";
+        for key in [
+            "vault.env.foo",
+            "vault.roottoken_enc",
+            "vault.gpg.seckey_enc",
+            "auth.token.example",
+            "user.password",
+            "core.askpass",
+        ] {
+            let arg = format!("{key}={CANARY}");
+            let cli = Cli::try_parse_from(["libra", "-c", &arg, "status"])
+                .expect("clap captures -c operand before protected-key validation");
+            let err = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+                .expect_err("protected key must be rejected");
+            let cli_err = CliError::command_usage(err.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments);
+            assert_eq!(cli_err.exit_code(), 129);
+            assert_eq!(
+                cli_err.stable_code(),
+                crate::utils::error::StableErrorCode::CliInvalidArguments
+            );
+            assert!(
+                !cli_err.message().contains(CANARY),
+                "CLI error message must not leak value for {key}: {}",
+                cli_err.message()
+            );
+        }
+
+        let allowed = Cli::try_parse_from(["libra", "-c", "user.publickey=ssh-ed25519", "status"])
+            .expect("user.publickey parses");
+        let parsed =
+            crate::internal::config::CliConfigOverrides::parse_all(&allowed.config_overrides)
+                .expect("user.publickey exemption remains allowed");
+        assert_eq!(
+            parsed.get_last("user.publickey").map(|e| e.value.as_str()),
+            Some("ssh-ed25519")
+        );
     }
 }
 

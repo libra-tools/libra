@@ -3,8 +3,12 @@
 //! This module is the only place MCP protocol versions, JSON-RPC error codes,
 //! the frame cap, and `TOOL_ERROR_SCHEMA` are defined (GC-MC-02).
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+
+use super::session::{DEFAULT_READONLY_ACTOR, McpWriteSession};
 
 /// Legacy handshake versions this server accepts (ADR-MC-04).
 pub const LEGACY_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
@@ -105,6 +109,102 @@ pub fn tool_error_result_reason(
         "structuredContent": structured,
         "isError": true
     })
+}
+
+/// Structured tool-execution failure propagated from read workers and write sessions.
+#[derive(Debug, Clone)]
+pub struct ToolInvokeError {
+    pub stable_code: &'static str,
+    pub message: String,
+    pub retryable: bool,
+    pub reason: Option<&'static str>,
+}
+
+impl ToolInvokeError {
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-027",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn scope_mismatch(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-032",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn digest_conflict(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-033",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-034",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-035",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn denied_reason(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-035",
+            message: message.into(),
+            retryable: false,
+            reason: Some(reason),
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-036",
+            message: message.into(),
+            retryable: true,
+            reason: None,
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-037",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn stale_fence(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-038",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
+    pub fn to_tool_error_result(&self) -> Value {
+        tool_error_result_reason(self.stable_code, &self.message, self.retryable, self.reason)
+    }
 }
 
 pub fn jsonrpc_result(id: Value, result: Value) -> Value {
@@ -247,6 +347,8 @@ const KNOWN_METHODS: &[&str] = &[
 pub struct Session {
     pub initialized: bool,
     repository_id: String,
+    actor: String,
+    write_session: Option<Arc<McpWriteSession>>,
 }
 
 impl Session {
@@ -254,6 +356,8 @@ impl Session {
         Self {
             initialized: false,
             repository_id: "unavailable".to_string(),
+            actor: DEFAULT_READONLY_ACTOR.to_string(),
+            write_session: None,
         }
     }
 
@@ -262,13 +366,43 @@ impl Session {
         Self {
             initialized: false,
             repository_id: repository_id.into(),
+            actor: DEFAULT_READONLY_ACTOR.to_string(),
+            write_session: None,
         }
+    }
+
+    /// Build a session with explicit server-side actor and optional write session.
+    pub fn with_options(
+        repository_id: impl Into<String>,
+        actor: impl Into<String>,
+        write_session: Option<Arc<McpWriteSession>>,
+    ) -> Self {
+        Self {
+            initialized: false,
+            repository_id: repository_id.into(),
+            actor: actor.into(),
+            write_session,
+        }
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub fn allow_write(&self) -> bool {
+        self.write_session.is_some()
+    }
+
+    pub fn write_session(&self) -> Option<&Arc<McpWriteSession>> {
+        self.write_session.as_ref()
     }
 
     pub fn duplicate(&self) -> Self {
         Self {
             initialized: self.initialized,
             repository_id: self.repository_id.clone(),
+            actor: self.actor.clone(),
+            write_session: self.write_session.clone(),
         }
     }
 }
@@ -296,7 +430,7 @@ pub(crate) fn handle_message_with_rate(
     if matches!(line, InboundLine::Empty) {
         return None;
     }
-    let fields = span_fields(line);
+    let fields = span_fields(line, session.allow_write());
     let span = tracing::info_span!(
         "agent.mcp.request",
         method = fields.method,
@@ -327,7 +461,7 @@ struct SpanFields {
 
 /// Fields safe to put on `agent.mcp.request`. Client-controlled strings are
 /// either replaced with `unknown` or reduced to a hash prefix.
-fn span_fields(line: &InboundLine) -> SpanFields {
+fn span_fields(line: &InboundLine, allow_write: bool) -> SpanFields {
     let InboundLine::Message(bytes) = line else {
         return SpanFields {
             method: "unknown",
@@ -371,7 +505,7 @@ fn span_fields(line: &InboundLine) -> SpanFields {
             .and_then(|params| params.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        Some(sanitized_tool(name))
+        Some(sanitized_tool(name, allow_write))
     } else {
         None
     };
@@ -390,8 +524,8 @@ fn sanitized_method(method: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
-fn sanitized_tool(name: &str) -> &'static str {
-    crate::internal::ai::mcp_server::tools::registered_tools()
+fn sanitized_tool(name: &str, allow_write: bool) -> &'static str {
+    crate::internal::ai::mcp_server::tools::registered_tools_for_mode(allow_write)
         .into_iter()
         .find(|tool| tool.name == name)
         .map(|tool| tool.name)
@@ -479,8 +613,17 @@ fn handle_bytes(session: &mut Session, bytes: &[u8], rate_admitted: Option<bool>
     match method {
         "initialize" => Some(handle_initialize(session, id, message.get("params"))),
         "ping" => Some(jsonrpc_result(id, serde_json::json!({}))),
-        "tools/list" => Some(handle_tools_list(id, message.get("params"))),
-        "tools/call" => Some(handle_tools_call(id, message.get("params"), rate_admitted)),
+        "tools/list" => Some(handle_tools_list(
+            session.allow_write(),
+            id,
+            message.get("params"),
+        )),
+        "tools/call" => Some(handle_tools_call(
+            session,
+            id,
+            message.get("params"),
+            rate_admitted,
+        )),
         _ => Some(jsonrpc_error(
             id,
             JSONRPC_METHOD_NOT_FOUND,
@@ -504,7 +647,7 @@ fn handle_initialize(session: &mut Session, id: Value, params: Option<&Value>) -
     jsonrpc_result(id, initialize_result(negotiate_legacy_version(requested)))
 }
 
-fn handle_tools_list(id: Value, params: Option<&Value>) -> Value {
+fn handle_tools_list(allow_write: bool, id: Value, params: Option<&Value>) -> Value {
     if params.is_some_and(|value| !value.is_object()) {
         return jsonrpc_error(
             id,
@@ -514,11 +657,18 @@ fn handle_tools_list(id: Value, params: Option<&Value>) -> Value {
     }
     jsonrpc_result(
         id,
-        serde_json::json!({"tools": crate::internal::ai::mcp_server::tools::tools_list_wire()}),
+        serde_json::json!({
+            "tools": crate::internal::ai::mcp_server::tools::tools_list_wire_for_mode(allow_write)
+        }),
     )
 }
 
-fn handle_tools_call(id: Value, params: Option<&Value>, rate_admitted: Option<bool>) -> Value {
+fn handle_tools_call(
+    session: &Session,
+    id: Value,
+    params: Option<&Value>,
+    rate_admitted: Option<bool>,
+) -> Value {
     let Some(params) = params.and_then(Value::as_object) else {
         return jsonrpc_error(
             id,
@@ -555,7 +705,12 @@ fn handle_tools_call(id: Value, params: Option<&Value>, rate_admitted: Option<bo
             ),
         );
     }
-    match crate::internal::ai::mcp_server::tools::call_tool(name, &arguments) {
+    match crate::internal::ai::mcp_server::tools::call_tool_with_context(
+        name,
+        &arguments,
+        session.actor(),
+        session.write_session().map(Arc::as_ref),
+    ) {
         Ok(outcome) => jsonrpc_result(id, outcome),
         Err(message) => jsonrpc_error(id, JSONRPC_INVALID_PARAMS, &message),
     }

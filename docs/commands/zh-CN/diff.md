@@ -13,7 +13,8 @@ libra diff --old <commit> --new <commit> [<pathspec>...]
 libra diff [--raw | --name-only | --name-status | --numstat | --stat | --shortstat | --summary]
            [-s | --no-patch] [--exit-code] [--check] [-R] [-z]
 libra diff [--compact-summary] [--diff-filter=<FILTER>] [--full-index]
-           [-S <STRING> | -G <REGEX>]
+           [-S <STRING> [--pickaxe-regex] | -G <REGEX>]
+           [-I <REGEX>...]
            [--src-prefix=<PREFIX> --dst-prefix=<PREFIX>]
            [--word-diff[=<MODE>]] [--word-diff-regex=<REGEX>]
            [--color-words[=<REGEX>]]
@@ -90,7 +91,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | Stat 与补丁组合 | | `--patch-with-stat` | `-p --stat` 的同义词：先输出 diffstat 汇总与空行，再输出 unified 补丁。与 `-s`/`--no-patch` 遵循后出现优先语义（`--patch-with-stat --no-patch` 输出为空，`--no-patch --patch-with-stat` 输出 stat + 补丁）。 |
 | 紧凑摘要 | | `--compact-summary` | 输出 `--stat`，并追加 `(new)`、`(gone)` 及 `(+x)`/`(+l)` 等可执行位/符号链接元数据。隐含 `--stat`。 |
 | Diff 过滤 | | `--diff-filter=<FILTER>` | 按 A/C/D/M/R/T/U/X/B 状态筛选。大写为包含、小写为排除；`*` 表示 all-or-none。空值或无效字符在扫描/输出前以 `LBR-CLI-002` 失败。 |
-| 字符串 pickaxe | `-S <STRING>` | | 仅保留 STRING 的非重叠出现次数在两侧发生变化的 file pair；次数相同即使位置变化也不匹配。textconv 激活时搜索转换结果，否则搜索原始字节（包括二进制内容）。空 STRING 不匹配。与 `-G` 互斥。 |
+| 字符串 pickaxe | `-S <STRING>` | | 仅保留 STRING 的非重叠出现次数在两侧发生变化的 file pair；次数相同即使位置变化也不匹配。textconv 激活时搜索转换结果，否则搜索原始字节（包括二进制内容）。空 STRING 不匹配。与 `-G` 互斥。可配合 `--pickaxe-regex` 将 STRING 按正则表达式匹配。 |
+| Pickaxe 正则模式 | | `--pickaxe-regex` | 将 `-S <STRING>` 模式作为正则表达式（Rust `regex::bytes` 方言，多行 `^`/`$`）而非字面字节串，统计两侧非重叠匹配次数变化。无效或超限表达式在扫描/输出前以 `LBR-CLI-002` 失败。 |
 | 正则 pickaxe | `-G <REGEX>` | | REGEX 匹配 hunk 的新增或删除内容时保留 file pair（不匹配上下文或 patch 头）。使用 Rust `regex` 方言（线性时间，不支持 look-around/backreference）。无效表达式在扫描/输出前以 `LBR-CLI-002` 失败。与 `-S` 互斥。 |
 | 上下文行数 | `-U<n>` | `--unified=<n>` | patch 中每处变更周围的上下文行数（默认 3；未传该标志时 `diff.context` 配置默认生效——严格 local → global → system 级联、非负 Git 整数、可带 `k`/`m`/`g` 的 1024 倍后缀；无效或溢出值在进度与 diff 输出前以 `LBR-CLI-002` fail-closed）。`-U0` 下 hunk 头仅覆盖变更行（单行跨度省略 `,1`），并在文件末尾无换行时保留 `\ No newline at end of file` 标记，生成的补丁可被 `git apply --unidiff-zero --check` 接受。只改变周围上下文、不改变 `+`/`-` 行，故 `--stat`/`--name-only`/`--numstat` 计数不受影响；`--json` 的 hunk 范围与行数组随 `<n>` 变化。 |
 | 函数上下文 | `-W` | `--function-context` | 将 hunk 扩展到所在函数的完整区域，合并同一函数内的多处变更；若文件无默认函数头匹配则扩展到整个文件。同时支持仓库模式与 `--no-index`，并与 `--ignore-blank-lines` 及空白忽略标志复合。 |
@@ -100,6 +102,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 忽略行尾空白 | | `--ignore-space-at-eol` | 只忽略行尾空白变化；前导与内部空白精确比较。重新 diff/丢弃行为同 `-w`。与 `-w`/`-b` 组合时后者优先。 |
 | 忽略行尾回车 | | `--ignore-cr-at-eol` | 忽略行尾回车：CRLF↔LF-only 的变更被丢弃；行尾空格或行中 `\r` 的变更仍显示。最弱空白标志——被 `-w`/`-b`/`--ignore-space-at-eol` 各自涵盖且组合时后者优先。（对 Git 的近似：比较前剥除全部尾部 CR，而非 Git 非传递的「允许各留一个 CR」规则——仅病态多 CR 结尾有别，日常 CRLF 场景与 Git 一致。） |
 | 忽略空白行 | | `--ignore-blank-lines` | 忽略全为空白（真正空）行的变更：仅由增删空行构成的变更不报告（若新增/删除的文件内容全为空行，仍以零计数列出该文件），而紧邻真实编辑的空行则完整显示。重新 diff 受影响文件（故 `--stat`/`--name-only`/`--numstat`/JSON 反映结果）；遵循 `-U<n>`。与空白标志（`-w`/`-b`/`--ignore-space-at-eol`/`--ignore-cr-at-eol`）复合：任一空白标志下全空白行即视为空行（匹配 Git `xdl_blankline`）。 |
+| 忽略匹配行 | `-I <REGEX>` | `--ignore-matching-lines=<REGEX>` | 忽略所有变更行均匹配至少一条给定 REGEX 的变更块（可重复指定；Rust `regex` 方言，带编译大小上限）。当修改文件的全部 hunk 均被抑制时，该文件不出现在 unified diff、`--stat`、`--raw`、`--name-only`、`--name-status` 与 `--exit-code` 中；新增、删除、仅模式变更与未合并条目即使全部内容行均匹配 `-I` 仍保留在 `--stat`、`--raw`、`--name-only`、`--name-status` 与 `--quiet` 中（`-I` 下新增/删除文件的 unified patch 头呈现延后，见 `DEFER-DIFF-16`）。无效或超限正则在扫描/输出前以 `LBR-CLI-002` 失败。 |
 | 按文件目录统计 | | `--dirstat-by-file[=<param>]` | 按**文件数**（而非变更行数）统计目录分布，等价于 `--dirstat=files[,<param>]`（`<param>` 接受同样的 `cumulative`/百分比取值）。 |
 | 累积目录统计 | | `--cumulative` | 等价于 `--dirstat=cumulative`；单独给出时启用 `--dirstat`。`changes`（默认）按字节 damage 统计，`lines` 按增删行数（二进制按每 64 字节折算），`files` 按文件数；只列出非顶层目录，百分比默认阈值 3%（截断到一位小数）。 |
 | Shortstat | | `--shortstat` | 只显示 `--stat` 的汇总行（文件数/插入/删除），零项省略对应子句。 |
@@ -235,8 +238,9 @@ libra diff --stat src/
 libra diff --raw -z
 libra diff --name-only --diff-filter=AM
 
-# 按 literal 次数或增删行正则搜索 file pair
+# 按 literal/正则次数或增删行正则搜索 file pair
 libra diff -S'old_api' --name-only
+libra diff -S'foo[0-9]+' --pickaxe-regex --name-only
 libra diff -G'handler_v[0-9]+' --name-status
 
 # 显示完整 patch 对象 ID，并指定路径前缀
@@ -252,8 +256,9 @@ libra diff -w
 # 只忽略空白数量的变化（a  b == a b）
 libra diff -b
 
-# 忽略仅由空白行构成的变更
+# 忽略仅由空白行或匹配正则行构成的变更
 libra diff --ignore-blank-lines
+libra diff -I'^# ' -I'TODO'
 
 # 将 diff 保存到文件
 libra diff --output my.patch
@@ -427,7 +432,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw 元数据 | `--raw`（支持 `-z`） | `--raw`（支持 `-z`） | N/A |
 | 变更过滤 | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |
-| 字符串 pickaxe | `-S <STRING>` | `-S <STRING>` | N/A |
+| 字符串 pickaxe | `-S <STRING>`（可配 `--pickaxe-regex`） | `-S <STRING>`（`--pickaxe-regex`） | N/A |
 | 正则 pickaxe | `-G <REGEX>`（Rust regex 方言） | `-G <REGEX>` | N/A |
 | 紧凑 stat | `--compact-summary` | `--compact-summary` | N/A |
 | 完整 patch ID | `--full-index`（`--binary` 隐含） | `--full-index` | N/A |
@@ -446,6 +451,7 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 忽略行尾空白 | `--ignore-space-at-eol` | `--ignore-space-at-eol` | N/A |
 | 忽略行尾回车 | `--ignore-cr-at-eol` | `--ignore-cr-at-eol` | N/A |
 | 忽略空白行 | `--ignore-blank-lines` | `--ignore-blank-lines` | N/A |
+| 忽略匹配行 | `-I <REGEX>` / `--ignore-matching-lines=<REGEX>`（可重复；Rust regex 方言） | `-I <REGEX>` / `--ignore-matching-lines=<REGEX>` | N/A |
 | 颜色 | 自动（终端检测） | `--color` / `--no-color` | `--color` / `--no-color` |
 | 禁用外部 diff | `--no-ext-diff`（禁用已配置的 `diff.external` 驱动，强制内建引擎） | `--no-ext-diff` | N/A |
 | 外部 diff 工具 | `diff.external` + `--ext-diff` / `--no-ext-diff`（GIT_EXTERNAL_DIFF 协议；仅 patch 输出） | `diff.external` + `--ext-diff` / `--no-ext-diff` | `--tool <name>` |
@@ -465,8 +471,8 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 |----------|-----------------|------|
 | 仓库外部 | `LBR-REPO-001` | 128 |
 | 无效修订 | `LBR-CLI-003` | 129 |
-| 无效 `-G` 正则表达式 | `LBR-CLI-002` | 129 |
+| 无效 `-G`、`-S --pickaxe-regex` 或 `-I` 正则表达式 | `LBR-CLI-002` | 129 |
 | 无法读取索引或对象存储 | `LBR-REPO-002` | 128 |
 | 无法读取文件 | `LBR-IO-001` | 128 |
 | 无法写入输出文件 | `LBR-IO-002` | 128 |
-| 已识别但未实现的选项（`--stat-name-width`、`-I`/`--ignore-matching-lines`、带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |
+| 已识别但未实现的选项（`--stat-name-width`、带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |

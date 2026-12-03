@@ -7,7 +7,10 @@
 //! and other full-path options stay on `sort_rev_list_commits` (ADR-BRL-02
 //! asymmetry vs `log`, which still walks date-priority when ineligible).
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use git_internal::{
     hash::ObjectHash,
@@ -17,7 +20,8 @@ use git_internal::{
 use super::{
     RevListArgs,
     rev_list_objects::{
-        ObjectWalkBudget, ObjectWalkSource, collect_tree_entries_bounded, object_load_cli_error,
+        HASH_SET_ENTRY_BYTES, ObjectWalkBudget, ObjectWalkSource, collect_tree_entries_bounded,
+        object_load_cli_error,
     },
 };
 use crate::{
@@ -346,6 +350,382 @@ pub(super) fn commit_changes_matching_pathspecs<S: ObjectWalkSource>(
     budget.release_frame(old_frame_bytes);
     budget.release_frame(new_frame_bytes);
     Ok(changed)
+}
+
+const FULL_HISTORY_CONTEXT: &str = "rev-list --full-history";
+
+type FilteredTreeMap = HashMap<PathBuf, (TreeItemMode, ObjectHash)>;
+
+/// Git's `relevant_commit` (`revision.c:524-527`): a commit is relevant unless
+/// it is excluded (`UNINTERESTING`) and NOT a `BOTTOM` commit.
+pub(super) fn relevant_commit(
+    id: &ObjectHash,
+    excluded: &HashSet<ObjectHash>,
+    bottoms: &HashSet<ObjectHash>,
+) -> bool {
+    !excluded.contains(id) || bottoms.contains(id)
+}
+
+/// Git's `one_relevant_parent` (`revision.c:534-570`):
+/// - No parents -> `None`.
+/// - Single parent -> that parent (even if uninteresting).
+/// - Merge commit -> the unique relevant parent if there is exactly one,
+///   otherwise `None` (0 or >= 2 relevant parents).
+pub(super) fn one_relevant_parent(
+    parents: &[ObjectHash],
+    excluded: &HashSet<ObjectHash>,
+    bottoms: &HashSet<ObjectHash>,
+) -> Option<ObjectHash> {
+    if parents.is_empty() {
+        return None;
+    }
+    if parents.len() == 1 {
+        return Some(parents[0]);
+    }
+    let mut relevant = None;
+    for &parent in parents {
+        if relevant_commit(&parent, excluded, bottoms) {
+            if relevant.is_some() {
+                return None;
+            }
+            relevant = Some(parent);
+        }
+    }
+    relevant
+}
+
+/// Git's `rewrite_one_1` (`revision.c:4079-4097`): follow TREESAME commits via
+/// `one_relevant_parent`, stopping at any uninteresting (`excluded`) commit,
+/// non-TREESAME commit, or merge without a single relevant parent. Returns
+/// `None` when reaching a TREESAME root commit with no parents (dropping that
+/// parent edge). Guarded against corrupt commit cycles via `visited`.
+pub(super) fn rewrite_parent_one<'a, F>(
+    start: ObjectHash,
+    excluded: &HashSet<ObjectHash>,
+    bottoms: &HashSet<ObjectHash>,
+    treesame: &HashSet<ObjectHash>,
+    parents_of: &mut F,
+) -> Option<ObjectHash>
+where
+    F: FnMut(&ObjectHash) -> &'a [ObjectHash],
+{
+    let mut current = start;
+    let mut visited = HashSet::new();
+    visited.insert(current);
+    loop {
+        if excluded.contains(&current) {
+            return Some(current);
+        }
+        if !treesame.contains(&current) {
+            return Some(current);
+        }
+        let parents = parents_of(&current);
+        if parents.is_empty() {
+            return None;
+        }
+        let Some(next) = one_relevant_parent(parents, excluded, bottoms) else {
+            return Some(current);
+        };
+        if !visited.insert(next) {
+            return Some(current);
+        }
+        current = next;
+    }
+}
+
+/// Rewrite all parent edges of a commit using `rewrite_parent_one` and
+/// deduplicate while preserving first-seen order (ADR-RL-10 / Git
+/// `rewrite_parents`).
+pub(super) fn rewrite_commit_parents<'a, F>(
+    parents: &[ObjectHash],
+    excluded: &HashSet<ObjectHash>,
+    bottoms: &HashSet<ObjectHash>,
+    treesame: &HashSet<ObjectHash>,
+    mut parents_of: F,
+) -> Vec<ObjectHash>
+where
+    F: FnMut(&ObjectHash) -> &'a [ObjectHash],
+{
+    let mut out = Vec::with_capacity(parents.len());
+    for &parent in parents {
+        if let Some(rewritten) =
+            rewrite_parent_one(parent, excluded, bottoms, treesame, &mut parents_of)
+            && !out.contains(&rewritten)
+        {
+            out.push(rewritten);
+        }
+    }
+    out
+}
+
+fn filtered_tree_map_memory_bytes(map: &FilteredTreeMap) -> usize {
+    let entries_bytes = map.keys().fold(0usize, |acc, path| {
+        acc.saturating_add(
+            std::mem::size_of::<(PathBuf, TreeItemMode, ObjectHash)>()
+                .saturating_add(path.as_os_str().len())
+                .saturating_add(16),
+        )
+    });
+    std::mem::size_of::<ObjectHash>()
+        .saturating_add(std::mem::size_of::<FilteredTreeMap>())
+        .saturating_add(entries_bytes)
+}
+
+fn load_filtered_tree_map<'a, S: ObjectWalkSource>(
+    source: &S,
+    tree_id: ObjectHash,
+    filters: &[PathBuf],
+    tree_cache: &'a mut HashMap<ObjectHash, FilteredTreeMap>,
+    transient_frame_bytes: &mut usize,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<&'a FilteredTreeMap> {
+    match tree_cache.entry(tree_id) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let (entries, raw_frame_bytes) =
+                collect_tree_entries_bounded(source, &tree_id, true, budget, FULL_HISTORY_CONTEXT)?;
+            let filtered: FilteredTreeMap = entries
+                .into_iter()
+                .filter(|(path, _, _)| {
+                    filters.is_empty()
+                        || filters
+                            .iter()
+                            .any(|filter| util::is_sub_path(path.as_path(), filter))
+                })
+                .map(|(path, mode, oid)| (path, (mode, oid)))
+                .collect();
+            budget.release_frame(raw_frame_bytes);
+            let cache_bytes = filtered_tree_map_memory_bytes(&filtered);
+            budget.charge_frame(cache_bytes, FULL_HISTORY_CONTEXT)?;
+            *transient_frame_bytes = transient_frame_bytes.saturating_add(cache_bytes);
+            Ok(entry.insert(filtered))
+        }
+    }
+}
+
+fn resolve_parent_tree_id<S: ObjectWalkSource>(
+    source: &S,
+    parent_id: ObjectHash,
+    commits: &[Commit],
+    commit_by_id: &HashMap<ObjectHash, usize>,
+    external_tree_ids: &mut HashMap<ObjectHash, ObjectHash>,
+    transient_frame_bytes: &mut usize,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<ObjectHash> {
+    if let Some(&idx) = commit_by_id.get(&parent_id) {
+        return Ok(commits[idx].tree_id);
+    }
+    if let Some(&tree_id) = external_tree_ids.get(&parent_id) {
+        return Ok(tree_id);
+    }
+    let commit_limit = budget.commit_read_limit(FULL_HISTORY_CONTEXT)?;
+    let loaded = source
+        .load_commit_local(&parent_id, commit_limit)
+        .map_err(|error| object_load_cli_error("commit", &parent_id, None, error))?;
+    budget.charge_decoded(loaded.raw_bytes, FULL_HISTORY_CONTEXT)?;
+    let tree_id = loaded.commit.tree_id;
+    let entry_bytes = HASH_SET_ENTRY_BYTES.saturating_add(std::mem::size_of::<ObjectHash>());
+    budget.charge_frame(entry_bytes, FULL_HISTORY_CONTEXT)?;
+    *transient_frame_bytes = transient_frame_bytes.saturating_add(entry_bytes);
+    external_tree_ids.insert(parent_id, tree_id);
+    Ok(tree_id)
+}
+
+pub(super) type RewrittenParentsMap = HashMap<ObjectHash, Vec<ObjectHash>>;
+
+/// Apply Git's `--full-history` TREESAME commit selection and optional
+/// `--parents` rewriting (ADR-RL-10 / RL-15).
+///
+/// All tree comparisons preserve `(TreeItemMode, ObjectHash)` via
+/// `collect_tree_entries_bounded`, all parent walks use
+/// `ShallowSet::parents_for_walk`, and all reads & transient tables are
+/// charged against the shared `budget`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_commits_full_history<S: ObjectWalkSource>(
+    commits: Vec<Commit>,
+    pathspecs: &[String],
+    excluded: &HashSet<ObjectHash>,
+    bottoms: &HashSet<ObjectHash>,
+    want_rewrite: bool,
+    source: &S,
+    shallow: &ShallowSet,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<(Vec<Commit>, Option<RewrittenParentsMap>)> {
+    if pathspecs.is_empty() {
+        return Ok((commits, None));
+    }
+
+    let filters = pathspecs
+        .iter()
+        .map(util::to_workdir_path)
+        .collect::<Vec<_>>();
+    let mut transient_frame_bytes = 0usize;
+    let mut commit_by_id: HashMap<ObjectHash, usize> = HashMap::with_capacity(commits.len());
+    let mut tree_cache: HashMap<ObjectHash, FilteredTreeMap> = HashMap::new();
+    let mut external_tree_ids: HashMap<ObjectHash, ObjectHash> = HashMap::new();
+    let mut treesame: HashSet<ObjectHash> = HashSet::new();
+
+    let work_result: CliResult<(Vec<bool>, Option<RewrittenParentsMap>)> = (|| {
+        let index_entry_bytes = HASH_SET_ENTRY_BYTES.saturating_add(std::mem::size_of::<usize>());
+        for (idx, commit) in commits.iter().enumerate() {
+            budget.charge_frame(index_entry_bytes, FULL_HISTORY_CONTEXT)?;
+            transient_frame_bytes = transient_frame_bytes.saturating_add(index_entry_bytes);
+            commit_by_id.insert(commit.id, idx);
+        }
+
+        let mut keep_flags = Vec::with_capacity(commits.len());
+        for commit in &commits {
+            let walk_parents = shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids);
+            let (is_treesame, relevant_parent_count) = if walk_parents.is_empty() {
+                let map = load_filtered_tree_map(
+                    source,
+                    commit.tree_id,
+                    &filters,
+                    &mut tree_cache,
+                    &mut transient_frame_bytes,
+                    budget,
+                )?;
+                (map.is_empty(), 0usize)
+            } else if walk_parents.len() == 1 {
+                let parent_id = walk_parents[0];
+                let rel_count = usize::from(relevant_commit(&parent_id, excluded, bottoms));
+                let parent_tree_id = resolve_parent_tree_id(
+                    source,
+                    parent_id,
+                    &commits,
+                    &commit_by_id,
+                    &mut external_tree_ids,
+                    &mut transient_frame_bytes,
+                    budget,
+                )?;
+                let same = if commit.tree_id == parent_tree_id {
+                    true
+                } else {
+                    let _ = load_filtered_tree_map(
+                        source,
+                        commit.tree_id,
+                        &filters,
+                        &mut tree_cache,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    let _ = load_filtered_tree_map(
+                        source,
+                        parent_tree_id,
+                        &filters,
+                        &mut tree_cache,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    tree_cache.get(&commit.tree_id) == tree_cache.get(&parent_tree_id)
+                };
+                (same, rel_count)
+            } else {
+                let relevant_parents: Vec<ObjectHash> = walk_parents
+                    .iter()
+                    .copied()
+                    .filter(|parent| relevant_commit(parent, excluded, bottoms))
+                    .collect();
+                let rel_count = relevant_parents.len();
+                let parents_to_compare: &[ObjectHash] = if rel_count > 0 {
+                    &relevant_parents
+                } else {
+                    walk_parents
+                };
+                let mut same = true;
+                for &parent_id in parents_to_compare {
+                    let parent_tree_id = resolve_parent_tree_id(
+                        source,
+                        parent_id,
+                        &commits,
+                        &commit_by_id,
+                        &mut external_tree_ids,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    if commit.tree_id != parent_tree_id {
+                        let _ = load_filtered_tree_map(
+                            source,
+                            commit.tree_id,
+                            &filters,
+                            &mut tree_cache,
+                            &mut transient_frame_bytes,
+                            budget,
+                        )?;
+                        let _ = load_filtered_tree_map(
+                            source,
+                            parent_tree_id,
+                            &filters,
+                            &mut tree_cache,
+                            &mut transient_frame_bytes,
+                            budget,
+                        )?;
+                        if tree_cache.get(&commit.tree_id) != tree_cache.get(&parent_tree_id) {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                (same, rel_count)
+            };
+
+            if is_treesame {
+                budget.charge_frame(HASH_SET_ENTRY_BYTES, FULL_HISTORY_CONTEXT)?;
+                transient_frame_bytes = transient_frame_bytes.saturating_add(HASH_SET_ENTRY_BYTES);
+                treesame.insert(commit.id);
+            }
+            let keep = !is_treesame || (want_rewrite && relevant_parent_count >= 2);
+            keep_flags.push(keep);
+        }
+
+        let rewritten_parents = if want_rewrite {
+            let mut map = HashMap::new();
+            for (commit, &keep) in commits.iter().zip(keep_flags.iter()) {
+                if !keep {
+                    continue;
+                }
+                let walk_parents = shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids);
+                let rewritten =
+                    rewrite_commit_parents(walk_parents, excluded, bottoms, &treesame, |id| {
+                        commit_by_id
+                            .get(id)
+                            .map(|&idx| {
+                                let c = &commits[idx];
+                                shallow.parents_for_walk(&c.id, &c.parent_commit_ids)
+                            })
+                            .unwrap_or(&[])
+                    });
+                let retained_bytes = HASH_SET_ENTRY_BYTES
+                    .saturating_add(std::mem::size_of::<Vec<ObjectHash>>())
+                    .saturating_add(
+                        rewritten
+                            .len()
+                            .saturating_mul(std::mem::size_of::<ObjectHash>()),
+                    );
+                budget.charge_retained(retained_bytes, FULL_HISTORY_CONTEXT)?;
+                map.insert(commit.id, rewritten);
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        Ok((keep_flags, rewritten_parents))
+    })();
+
+    drop(treesame);
+    drop(external_tree_ids);
+    drop(tree_cache);
+    drop(commit_by_id);
+    budget.release_frame(transient_frame_bytes);
+
+    let (keep_flags, rewritten_parents) = work_result?;
+    let filtered = commits
+        .into_iter()
+        .zip(keep_flags)
+        .filter_map(|(commit, keep)| keep.then_some(commit))
+        .collect();
+    Ok((filtered, rewritten_parents))
 }
 
 pub(super) fn commit_matches_parent_count(commit: &Commit, filter: ParentCountFilter) -> bool {

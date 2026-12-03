@@ -41,7 +41,10 @@ libra rev-list [OPTIONS] [<revision>...] [[--] <path>...]
 | `--parents` | 在每个提交后打印父提交 ID。 |
 | `--timestamp` | 在每个提交前打印提交者时间戳，字段顺序与 Git 的 `timestamp commit [parents...]` 一致。 |
 | `--header` | 按 Git 原始提交块格式输出：提交行后紧跟原始提交头（逐字节）、空行与四空格缩进的提交消息（跳过首尾空白行、中间空白行输出四个空格），以 NUL（`\0`）结束；`--objects` 行紧接在 NUL 之后。仅影响人读输出（`--count` 与 `--json` 不变）。 |
-| `-z` | 以 NUL（`\0`）代替换行符结束人读记录：提交行 `<commit>[ <parents\|children>]\0`，边界行 `<commit>[ <parents\|children>]\0boundary=yes\0`（无 `-` 前缀），`--objects` 行 `<oid>\0path=<path>\0`（根 tree 与 `--no-object-names` 仅输出 `<oid>\0`）。`--count`（仍以 `\n` 结束）与 `--json` 不受影响。与 `--timestamp`、`--header`、`--disk-usage`、`--objects-edge`、`--objects-edge-aggressive`、`--left-right`、`--cherry-mark`、`--cherry` 组合时在遍历前以 `-z option used with unsupported option` 失败（`LBR-CLI-002`，退出 129；Git 为 128）。 |
+| `-z` | 以 NUL（`\0`）代替换行符结束人读记录：提交行 `<commit>[ <parents\|children>]\0`，边界行 `<commit>[ <parents\|children>]\0boundary=yes\0`（无 `-` 前缀），`--objects` 行 `<oid>\0path=<path>\0`（根 tree 与 `--no-object-names` 仅输出 `<oid>\0`）。`--count`（仍以 `\n` 结束）与 `--json` 不受影响。与 `--timestamp`、`--header`、`--disk-usage`、`--objects-edge`、`--objects-edge-aggressive`、`--left-right`、`--cherry-mark`、`--cherry`、`--use-bitmap-index` 组合时在遍历前以 `-z option used with unsupported option` 失败（`LBR-CLI-002`，退出 129；Git 为 128）。 |
+| `--full-history` | 带 pathspec 时关闭默认历史简化，沿全部父提交遍历并保留所有与相关父不 TREESAME（同时比较对象 ID 与模式）的提交：单父提交与其父 TREESAME 时省略；合并提交存在相关父时仅与相关父比较（否则与全部父比较），启用父提交改写（`--parents`）时额外保留具有两个及以上相关父的 TREESAME 合并。配合 `--parents` 时，每个父提交沿 TREESAME 链经唯一相关父向下改写至首个不感兴趣或不 TREESAME 的祖先并去重（`--boundary` 单独使用时不开启改写，边界行仍取记录的父提交）。无 pathspec 时为无操作。不带 `--full-history` 的默认模式仍与 Git 存在差异。`--children` 或 `--first-parent` 与 `--full-history` 加 pathspec 同用时以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。 |
+| `--ancestry-path[=<COMMIT>]` | 仅保留位于祖先路径上的提交：裸用 `--ancestry-path` 时以底部提交为锚点，传 `--ancestry-path=<COMMIT>`（可重复，取并集）时以显式提交为锚点，按 Git 遍历内标记保留锚点在遍历结果中的后代、锚点本身及其遍历内祖先。裸用且没有底部提交时以 `--ancestry-path given but there are no bottom commits`（`LBR-CLI-002`，退出 129）失败；锚点无法解析为提交时以 `could not get commit for --ancestry-path argument <spec>`（`LBR-CLI-003`，退出 129）失败。带 pathspec 时隐含 `--full-history` 选择与 `--parents` 改写（与 `--children`/`--first-parent` 加 pathspec 组合时以 `LBR-UNSUPPORTED-001` 拒绝）。 |
+| `--use-bitmap-index` | 为兼容 Git 作为无操作接受（Libra 不维护可达性位图索引，与 Git 在无位图仓库中的行为一致）。与 `-z` 组合时以 `-z option used with unsupported option`（`LBR-CLI-002`，退出 129）拒绝。 |
 | `--boundary` | 额外打印处于前沿的边界提交——被列出提交的、自身未被列出的父提交（被 `^spec`/范围起点排除，或在 `--max-count`/`--skip` 切割之外），每个以 `-` 前缀。通常置于列出提交之后；在 `--reverse` 下整个输出流被反转，因此边界提交会置于最前。边界提交经同一渲染路径输出，因此 `--parents`/`--children`/`--timestamp` 元数据会保留（两个与 Git 一致的合并细节：`--first-parent --parents` 下未被遍历的第二父边界以裸 `-id` 输出；`--children` 下边界提交的子提交从输出集派生）。`--count` 会把边界提交计入总数。 |
 | `--cherry-pick` | 省略对称差两侧 patch 等价的提交（有 pathspec 时 patch-id 只看 pathspec 下的变更）。与 `--cherry-mark` 互斥。 |
 | `--cherry-mark` | 将 patch 等价提交标为 `=`，非等价提交标为 `+`；与 `--left-right` 同用时 `=` 替代侧标记，非等价提交保留 `<`/`>`。有 pathspec 时 patch-id 只看 pathspec 下的变更。与 `--cherry-pick` 互斥。 |
@@ -179,7 +182,18 @@ def5678901234567890abcdef12345678abc1234
 
 合格的裸单一 tip 调用（选项 ⊆ `-n`/`--max-count`、`--skip`、`--first-parent`、`--date-order`）按 committer 时间优先队列遍历；同秒并列按发现序号。无偏斜历史上与全局最新优先一致；偏斜历史上与 Git 的 date-priority 一致，并可能与旧的全局排序不同。
 
-`rev-list -n N HEAD` 是无限额 `rev-list HEAD` 的前缀。存在 `--max-count` 时在产出 `skip + N` 笔后停止载入；无限额合格调用同走 walker、不提前终止。过滤、`--count`、`--objects*`、`--boundary`、`--reverse`、`--all`、范围/多 tip、pathspec 等维持全量收集 + 全局排序（先过滤再限额），与 `log` 过滤路径不对称。
+`rev-list -n N HEAD` 是无限额 `rev-list HEAD` 的前缀。存在 `--max-count` 时在产出 `skip + N` 笔后停止载入；无限额合格调用同走 walker、不提前终止。过滤、`--count`、`--objects*`、`--boundary`、`--reverse`、`--all`、`--full-history`、`--ancestry-path`、范围/多 tip、pathspec 等维持全量收集 + 全局排序（先过滤再限额），与 `log` 过滤路径不对称。
+
+## 不支持的 Git 选项
+
+以下 Git `rev-list` 选项或选项组合会被显式识别并以 `LBR-UNSUPPORTED-001`（退出码 128）拒绝，而不是作为未知参数报错：
+
+| 选项 / 组合 | 报错与补救方式 |
+|---|---|
+| `--unpacked` | 报 `option '--unpacked' is not supported by libra rev-list`。补救方式：移除 `--unpacked`，或查阅 `COMPATIBILITY.md` 的 `rev-list` 行了解受支持的选项集合。 |
+| `--filter=sparse:oid=<blob>` | 报 `--filter=sparse:oid=<blob> is not supported by libra rev-list`。补救方式：改用受支持的 `--filter` 规格（`blob:none`、`blob:limit=<n>[kmg]`、`tree:<depth>`、`object:type=<type>` 或 `combine:`）。 |
+| `--children` 或 `--first-parent` 与 `--full-history` 加 pathspec | 报 `--<children\|first-parent> with --full-history and a pathspec is not supported by libra rev-list`。补救方式：去掉该选项，或不带 pathspec 运行。 |
+| `--children` 或 `--first-parent` 与 `--ancestry-path` 加 pathspec | 报 `--<children\|first-parent> with --ancestry-path and a pathspec is not supported by libra rev-list`。补救方式：去掉该选项，或不带 pathspec 运行。 |
 
 ## 错误处理
 
@@ -192,7 +206,11 @@ def5678901234567890abcdef12345678abc1234
 | `-z` 不兼容组合（`-z option used with unsupported option`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |
 | `--exclude-hidden=<section>` 参数错误或互斥组合（`unsupported section for hidden refs: <sec>`、`--exclude-hidden= passed more than once`、`options '--exclude-hidden' and '--<branches\|tags\|remotes>' cannot be used together`；Git 为 128/129） | `LBR-CLI-002` | 129 |
 | 非法 `--filter=<spec>` 或缺少 `--objects`（`invalid filter-spec '<spec>'`、`expected 'tree:<depth>'`、`'<t>' for 'object:type=<type>' is not a valid object type`、`expected something after combine:`、`sparse:path filters support has been dropped`、`object filtering requires --objects`；Git 为 128） | `LBR-CLI-002` | 129 |
+| 裸 `--ancestry-path` 缺少底部提交（`--ancestry-path given but there are no bottom commits`；Git 为 128） | `LBR-CLI-002` | 129 |
+| `--ancestry-path=<commit>` 锚点无法解析为提交（`could not get commit for --ancestry-path argument <spec>`；Git 为 128） | `LBR-CLI-003` | 129 |
 | 不支持的 `--filter=sparse:oid=<blob>`（`--filter=sparse:oid=<blob> is not supported by libra rev-list`） | `LBR-UNSUPPORTED-001` | 128 |
+| 不支持的 `--children`/`--first-parent` 与 `--full-history` 或 `--ancestry-path` 加 pathspec 组合（`--<children\|first-parent> with --<full-history\|ancestry-path> and a pathspec is not supported by libra rev-list`） | `LBR-UNSUPPORTED-001` | 128 |
+| 不支持的 `--unpacked`（`option '--unpacked' is not supported by libra rev-list`） | `LBR-UNSUPPORTED-001` | 128 |
 | `--exclude-hidden` 读取损坏或较新 schema 的配置库失败（`failed to read hideRefs configuration from <local\|global\|system> config`） | `LBR-IO-001` | 128 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/对象损坏 | `LBR-REPO-002` | 128 |

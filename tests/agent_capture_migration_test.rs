@@ -1032,6 +1032,9 @@ fn hermes_role_stub_disables_capture_install_and_launch() {
 
 #[cfg(feature = "storage-sqlite")]
 const PI_KIND_VERSION: i64 = 2026103101;
+/// Forward-only I1048-05 migration sitting above Pi (`2026103101`).
+#[cfg(feature = "storage-sqlite")]
+const NAMESPACE_REFERENCE_VERSION: i64 = 2026120102;
 /// The complete set the `pi` CHECK starts from: every kind at the hermes tip.
 #[cfg(feature = "storage-sqlite")]
 const KINDS_BEFORE_PI: [&str; 9] = [
@@ -2343,6 +2346,7 @@ async fn pi_role_oracle_refuses_a_fixture_receipt_without_writes() {
         .max_registered_version()
         .is_some_and(|tip| tip > HERMES_KIND_VERSION)
     {
+        rollback_after_pi(&conn).await;
         runner
             .rollback_to(&conn, HERMES_KIND_VERSION)
             .await
@@ -2548,19 +2552,57 @@ async fn pi_role_cloud_sync_refuses_a_migrated_pi_session() {
 /// effects and receipts of later migrations before taking the test snapshot.
 #[cfg(feature = "storage-sqlite")]
 async fn rollback_after_pi(conn: &DatabaseConnection) {
-    let versions: Vec<_> = builtin_migrations()
+    let runner = hermes_runner();
+    let current = runner
+        .current_version(conn)
+        .await
+        .expect("read schema version")
+        .unwrap_or(0);
+    if current <= PI_KIND_VERSION {
+        return;
+    }
+
+    let above_barrier: Vec<_> = builtin_migrations()
         .into_iter()
         .rev()
         .map(|m| m.version)
-        .take_while(|v| *v > PI_KIND_VERSION)
+        .filter(|v| *v <= current && *v > NAMESPACE_REFERENCE_VERSION)
         .collect();
-    if !versions.is_empty() {
+    if !above_barrier.is_empty() {
         assert_eq!(
-            hermes_runner()
+            runner
+                .rollback_to(conn, NAMESPACE_REFERENCE_VERSION)
+                .await
+                .expect("undo reversible migrations above namespace_reference"),
+            above_barrier
+        );
+    }
+
+    // `2026120102_namespace_reference` is intentionally forward-only (`down: None`);
+    // strip its empty table and receipt from this synthetic Pi-era fixture so
+    // `rollback_to` can rewind the remaining reversible migrations down to Pi.
+    if current >= NAMESPACE_REFERENCE_VERSION {
+        pi_role_exec(conn, "DROP TABLE IF EXISTS namespace_reference").await;
+        pi_role_exec(
+            conn,
+            &format!("DELETE FROM schema_versions WHERE version = {NAMESPACE_REFERENCE_VERSION}"),
+        )
+        .await;
+    }
+
+    let below_barrier: Vec<_> = builtin_migrations()
+        .into_iter()
+        .rev()
+        .map(|m| m.version)
+        .filter(|v| *v <= current && *v < NAMESPACE_REFERENCE_VERSION && *v > PI_KIND_VERSION)
+        .collect();
+    if !below_barrier.is_empty() {
+        assert_eq!(
+            runner
                 .rollback_to(conn, PI_KIND_VERSION)
                 .await
                 .expect("undo migrations after Pi"),
-            versions
+            below_barrier
         );
     }
 }

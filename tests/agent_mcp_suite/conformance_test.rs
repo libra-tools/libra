@@ -277,3 +277,150 @@ fn assert_valid(schema: &Value, instance: &Value, label: &str) {
         panic!("{label} instance rejected: {error}\ninstance={instance}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn every_write_tool_schema_and_examples_conform() {
+    let repo = init_repo();
+    let cfg_name = isolated_command(&["config", "user.name", "Conformance"], repo.path())
+        .output()
+        .expect("config user.name");
+    assert!(cfg_name.status.success());
+    let cfg_email = isolated_command(
+        &["config", "user.email", "conformance@example.com"],
+        repo.path(),
+    )
+    .output()
+    .expect("config user.email");
+    assert!(cfg_email.status.success());
+    let commit = isolated_command(
+        &["commit", "--allow-empty", "-m", "conformance base"],
+        repo.path(),
+    )
+    .output()
+    .expect("base commit");
+    assert!(
+        commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let head_out = isolated_command(&["rev-parse", "HEAD"], repo.path())
+        .output()
+        .expect("rev-parse HEAD");
+    assert!(head_out.status.success());
+    let head_oid = String::from_utf8(head_out.stdout)
+        .expect("utf-8 head")
+        .trim()
+        .to_string();
+
+    let run_write_mcp = |body: &str| -> Vec<Value> {
+        let mut child = isolated_command(
+            &[
+                "agent",
+                "mcp",
+                "--stdio",
+                "--allow-write",
+                "--actor",
+                "conformance",
+            ],
+            repo.path(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn write mcp");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(body.as_bytes())
+            .expect("write");
+        let output = child.wait_with_output().expect("wait");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        frames(&output)
+    };
+
+    let list_body = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+    );
+    let list_result = &run_write_mcp(list_body)[1]["result"];
+    let schema_2025_11_25: Value =
+        serde_json::from_str(include_str!("../fixtures/mcp/schema-2025-11-25.json"))
+            .expect("schema");
+    assert_valid(
+        &list_tools_entry(&schema_2025_11_25, "$defs"),
+        list_result,
+        "write tools/list 2025-11-25",
+    );
+
+    let err_schema = error_schema();
+    let tools = list_result["tools"].as_array().expect("tools array");
+    for tool in tools {
+        let branches = tool["outputSchema"]["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{} outputSchema.anyOf missing: {tool}", tool["name"]));
+        assert!(
+            branches.iter().any(|branch| branch == &err_schema),
+            "{} outputSchema is missing TOOL_ERROR_SCHEMA",
+            tool["name"]
+        );
+    }
+
+    for tool in libra::internal::ai::mcp_server::tools::registered_tools_for_mode(true)
+        .into_iter()
+        .filter(|t| !t.read_only)
+    {
+        let fixture = tool.fixture(repo.path());
+        let mut success_args = fixture.success_arguments.clone();
+        if let Some(obj) = success_args.as_object_mut()
+            && obj.get("expected_head").and_then(Value::as_str) == Some("__HEAD__")
+        {
+            obj.insert("expected_head".to_string(), Value::String(head_oid.clone()));
+        }
+        let body = format!(
+            "{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": tool.name, "arguments": success_args}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": tool.name, "arguments": fixture.error_arguments}
+            }),
+        );
+        let responses = run_write_mcp(&body);
+        let success_outcome = &responses[1]["result"];
+        assert_ne!(
+            success_outcome["isError"], true,
+            "{} success example failed: {success_outcome}",
+            tool.name
+        );
+        let success_schema = &tool.output_schema["anyOf"][0];
+        assert_valid(
+            success_schema,
+            &success_outcome["structuredContent"],
+            tool.name,
+        );
+
+        let error_outcome = &responses[2]["result"];
+        assert_eq!(
+            error_outcome["isError"], true,
+            "{} error example was not a tool error: {error_outcome}",
+            tool.name
+        );
+        assert_valid(&err_schema, &error_outcome["structuredContent"], tool.name);
+    }
+}

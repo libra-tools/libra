@@ -38,21 +38,22 @@ use crate::{
         backend::StorageBackendKind,
         error::{StorageBackendError, StorageResult},
         git_store::{
-            BridgePublicationPhase, BridgePublicationRecord, GitStore, NoteBatchOutcome, NoteCasOp,
-            NoteRecord, NoteWriteOutcome, ObjectHashKind, ObjectIndexRecord,
-            ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
-            RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
-            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            BridgePublicationPhase, BridgePublicationRecord, FencedCommitOutcome,
+            FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
+            NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
+            ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
+            REFLOG_HEAD_REF_NAME, RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry,
+            ReflogWrite, RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
             RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
             UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
             missing_local_head_detail, obliteration_fenced_read_error,
             obliteration_fenced_write_error, update_ref_check_canonical_aliases,
             update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
-            validate_hex_oid, validate_non_empty_identifier, validate_note_cas_op,
-            validate_notes_ref, validate_object_index_record, validate_obliteration_request,
-            validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
-            validate_reflog_writes_for_key, validate_revision_ordinal_append,
+            validate_fenced_commit_request, validate_hex_oid, validate_non_empty_identifier,
+            validate_note_cas_op, validate_notes_ref, validate_object_index_record,
+            validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
+            validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_stored_head_oid,
             validate_update_ref_batch_commands, validate_worktree_filter,
         },
@@ -79,6 +80,25 @@ impl std::fmt::Debug for SqliteGitStore {
         f.debug_struct("SqliteGitStore")
             .field("read_only", &self.read_only)
             .finish_non_exhaustive()
+    }
+}
+
+fn map_sqlite_config_kv_err(context: &'static str, err: anyhow::Error) -> StorageBackendError {
+    let msg = format!("{err:#}");
+    if msg.contains("database is locked")
+        || msg.contains("database table is locked")
+        || msg.contains("SQLITE_BUSY")
+    {
+        return StorageBackendError::WriteLockBusy {
+            role: DatabaseRole::Repository,
+            waited_ms: 0,
+        };
+    }
+    StorageBackendError::BackendInternal {
+        detail: format!(
+            "sqlite {} operation failed ({context})",
+            DatabaseRole::Repository
+        ),
     }
 }
 
@@ -1321,6 +1341,24 @@ impl GitStore for SqliteGitStore {
                 )
             })?;
         }
+        // SY-05: if destination is a `refs/heads/<new_name>` symbolic reference,
+        // remove it inside the same write transaction before inserting the new
+        // direct branch row so the SY-14 cross-table trigger accepts the insert.
+        let dst_sym_ref = format!("refs/heads/{}", req.new_name);
+        let _ = txn
+            .execute_raw(Statement::from_sql_and_values(
+                txn.get_database_backend(),
+                "DELETE FROM symbolic_reference WHERE name = ? AND worktree_id IS NULL",
+                [dst_sym_ref.clone().into()],
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "replace destination symbolic_reference row (delete)",
+                    err,
+                )
+            })?;
         let active = reference::ActiveModel {
             name: Set(Some(req.new_name.clone())),
             kind: Set(ConfigKind::Branch),
@@ -1642,21 +1680,31 @@ impl GitStore for SqliteGitStore {
 
         let committer_name = match &req.reflog_meta.committer_name {
             Some(name) => name.clone(),
-            None => ConfigKv::get_with_conn(&txn, "user.name")
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.value)
-                .unwrap_or_else(|| "mega".to_string()),
+            None => match ConfigKv::get_with_conn(&txn, "user.name").await {
+                Ok(Some(entry)) => entry.value,
+                Ok(None) => "mega".to_string(),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_sqlite_config_kv_err(
+                        "read user.name for update-ref batch reflog",
+                        err,
+                    ));
+                }
+            },
         };
         let committer_email = match &req.reflog_meta.committer_email {
             Some(email) => email.clone(),
-            None => ConfigKv::get_with_conn(&txn, "user.email")
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.value)
-                .unwrap_or_else(|| "admin@mega.org".to_string()),
+            None => match ConfigKv::get_with_conn(&txn, "user.email").await {
+                Ok(Some(entry)) => entry.value,
+                Ok(None) => "admin@mega.org".to_string(),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_sqlite_config_kv_err(
+                        "read user.email for update-ref batch reflog",
+                        err,
+                    ));
+                }
+            },
         };
 
         let has_head = req
@@ -2338,6 +2386,286 @@ impl GitStore for SqliteGitStore {
         })?;
 
         Ok(UpdateRefBatchOutcome::Applied(outcomes))
+    }
+
+    async fn publish_commit_fenced_atomic(
+        &self,
+        req: &FencedCommitRequest,
+    ) -> StorageResult<FencedCommitOutcome> {
+        self.ensure_writable()?;
+        validate_fenced_commit_request(req)?;
+
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin fenced commit publish transaction",
+                err,
+            )
+        })?;
+        let zero_oid = ObjectHash::zero_str(req.hash_kind);
+
+        let scoped_head =
+            match sqlite_read_scoped_head(&txn, req.worktree_id.as_deref(), req.hash_kind).await? {
+                Ok(head) => head,
+                Err(UpdateRefBatchRejection::Storage(detail)) => {
+                    let _ = txn.rollback().await;
+                    return Err(StorageBackendError::BackendInternal { detail });
+                }
+                Err(other) => {
+                    let _ = txn.rollback().await;
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: format!("failed to read scoped HEAD: {other:?}"),
+                    });
+                }
+            };
+
+        if let Some(expected_ref) = &req.expected_head_ref {
+            let ref_matches = match (expected_ref, &scoped_head) {
+                (FencedExpectedHeadRef::Branch(expected), RefTarget::Symbolic(actual)) => {
+                    actual == expected
+                }
+                (FencedExpectedHeadRef::Detached, RefTarget::Direct(_)) => true,
+                _ => false,
+            };
+            if !ref_matches {
+                let _ = txn.rollback().await;
+                return Ok(FencedCommitOutcome::FenceChanged {
+                    detail: "HEAD reference drifted from expected commit fence".to_string(),
+                });
+            }
+        }
+
+        let (branch_opt, previous_oid, reflog_writes_plan) = match scoped_head {
+            RefTarget::Symbolic(branch_name) => {
+                let branch_key = RefKey::LocalBranch {
+                    name: branch_name.clone(),
+                };
+                validate_ref_key(&branch_key)?;
+                let existing_row = find_ref_model_in_conn(&txn, &branch_key).await?;
+                let existing_oid = existing_row
+                    .as_ref()
+                    .filter(|m| !is_unborn_reserved_branch_model(m))
+                    .and_then(|m| m.commit.clone());
+
+                if let Some(expected_parent) = &req.expected_parent {
+                    let parent_matches = match expected_parent {
+                        FencedExpectedParent::Commit(oid) => {
+                            existing_oid.as_deref() == Some(oid.as_str())
+                        }
+                        FencedExpectedParent::Unborn => existing_oid.is_none(),
+                    };
+                    if !parent_matches {
+                        let _ = txn.rollback().await;
+                        return Ok(FencedCommitOutcome::FenceChanged {
+                            detail: format!(
+                                "branch '{branch_name}' drifted from expected parent commit fence"
+                            ),
+                        });
+                    }
+                }
+
+                let heads = reference::Entity::find()
+                    .filter(reference::Column::Kind.eq(ConfigKind::Head))
+                    .filter(reference::Column::Remote.is_null())
+                    .filter(reference::Column::Name.eq(&branch_name))
+                    .all(&txn)
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "check branch checkout across worktrees in fenced commit",
+                            err,
+                        )
+                    })?;
+                if let Some(other) = heads
+                    .into_iter()
+                    .find(|row| row.worktree_id != req.worktree_id)
+                {
+                    let _ = txn.rollback().await;
+                    return Ok(FencedCommitOutcome::CheckedOutElsewhere {
+                        branch: branch_name,
+                        worktree: other.worktree_id.unwrap_or_else(|| "(main)".to_string()),
+                    });
+                }
+
+                let all_local_rows = reference::Entity::find()
+                    .filter(reference::Column::Kind.eq(ConfigKind::Branch))
+                    .filter(reference::Column::Remote.is_null())
+                    .all(&txn)
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "list local branches for fenced commit D/F check",
+                            err,
+                        )
+                    })?;
+                let live_names: Vec<String> = all_local_rows
+                    .into_iter()
+                    .filter(|r| !is_unborn_reserved_branch_model(r))
+                    .filter_map(|r| r.name)
+                    .collect();
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    &branch_name,
+                    live_names.iter().map(String::as_str),
+                    Some(branch_name.as_str()),
+                ) {
+                    let _ = txn.rollback().await;
+                    return Err(StorageBackendError::RefNamespaceConflict {
+                        target: branch_name,
+                        conflicting,
+                    });
+                }
+
+                let new_target = RefTarget::Direct(req.commit_id.clone());
+                validate_ref_target(&branch_key, &new_target)?;
+                match existing_row {
+                    Some(row) => {
+                        let mut active: reference::ActiveModel = row.into();
+                        active.commit = Set(Some(req.commit_id.clone()));
+                        active.update(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "update local branch in fenced commit publish",
+                                err,
+                            )
+                        })?;
+                    }
+                    None => {
+                        build_insert_model(&branch_key, &new_target)
+                            .insert(&txn)
+                            .await
+                            .map_err(|err| {
+                                map_sqlite_db_err(
+                                    DatabaseRole::Repository,
+                                    "insert local branch in fenced commit publish",
+                                    err,
+                                )
+                            })?;
+                    }
+                }
+
+                let old_oid = existing_oid.clone().unwrap_or(zero_oid);
+                let logs = vec![
+                    (
+                        REFLOG_HEAD_REF_NAME.to_string(),
+                        old_oid.clone(),
+                        req.worktree_id.clone(),
+                    ),
+                    (format!("refs/heads/{branch_name}"), old_oid, None),
+                ];
+                (Some(branch_name), existing_oid, logs)
+            }
+            RefTarget::Direct(current_oid) => {
+                if let Some(expected_parent) = &req.expected_parent {
+                    let parent_matches = match expected_parent {
+                        FencedExpectedParent::Commit(oid) => current_oid == *oid,
+                        FencedExpectedParent::Unborn => false,
+                    };
+                    if !parent_matches {
+                        let _ = txn.rollback().await;
+                        return Ok(FencedCommitOutcome::FenceChanged {
+                            detail: "detached HEAD drifted from expected parent commit fence"
+                                .to_string(),
+                        });
+                    }
+                }
+                let head_key = RefKey::LocalHead {
+                    worktree_id: req.worktree_id.clone(),
+                };
+                validate_ref_key(&head_key)?;
+                let Some(row) = find_ref_model_in_conn(&txn, &head_key).await? else {
+                    let _ = txn.rollback().await;
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: missing_local_head_detail(req.worktree_id.as_deref()),
+                    });
+                };
+                let new_target = RefTarget::Direct(req.commit_id.clone());
+                validate_ref_target(&head_key, &new_target)?;
+                let (name_col, commit_col) = encode_columns_for_update(&head_key, &new_target);
+                let mut active: reference::ActiveModel = row.into();
+                active.name = Set(name_col);
+                active.commit = Set(commit_col);
+                active.update(&txn).await.map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "update detached HEAD in fenced commit publish",
+                        err,
+                    )
+                })?;
+
+                let logs = vec![(
+                    REFLOG_HEAD_REF_NAME.to_string(),
+                    current_oid.clone(),
+                    req.worktree_id.clone(),
+                )];
+                (None, Some(current_oid), logs)
+            }
+        };
+
+        let committer_name = match &req.reflog_meta.committer_name {
+            Some(name) => name.clone(),
+            None => match ConfigKv::get_with_conn(&txn, "user.name").await {
+                Ok(Some(entry)) => entry.value,
+                Ok(None) => "mega".to_string(),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_sqlite_config_kv_err(
+                        "read user.name for fenced commit reflog",
+                        err,
+                    ));
+                }
+            },
+        };
+        let committer_email = match &req.reflog_meta.committer_email {
+            Some(email) => email.clone(),
+            None => match ConfigKv::get_with_conn(&txn, "user.email").await {
+                Ok(Some(entry)) => entry.value,
+                Ok(None) => "admin@mega.org".to_string(),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_sqlite_config_kv_err(
+                        "read user.email for fenced commit reflog",
+                        err,
+                    ));
+                }
+            },
+        };
+
+        for (ref_name, old_oid, worktree_id) in reflog_writes_plan {
+            let active = reflog::ActiveModel {
+                ref_name: Set(ref_name),
+                old_oid: Set(old_oid),
+                new_oid: Set(req.commit_id.clone()),
+                timestamp: Set(req.reflog_meta.timestamp),
+                committer_name: Set(committer_name.clone()),
+                committer_email: Set(committer_email.clone()),
+                action: Set(req.reflog_meta.action.clone()),
+                message: Set(req.reflog_meta.message.clone()),
+                worktree_id: Set(worktree_id),
+                ..Default::default()
+            };
+            active.insert(&txn).await.map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert reflog in fenced commit publish",
+                    err,
+                )
+            })?;
+        }
+
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit fenced commit publish transaction",
+                err,
+            )
+        })?;
+
+        Ok(FencedCommitOutcome::Applied {
+            branch: branch_opt,
+            previous_oid,
+        })
     }
 
     async fn list_reflog(

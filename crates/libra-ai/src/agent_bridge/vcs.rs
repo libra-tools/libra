@@ -33,11 +33,12 @@ use std::{path::PathBuf, time::Duration};
 use git_internal::hash::ObjectHash;
 use serde_json::{Value, json};
 
+pub use super::vcs_port::{ExpectedParent, HeadRef};
 use super::{
     protocol::{BridgeError, MAX_PAGE},
     vcs_port::{
         BridgeBoundedDiffSnapshot, BridgeCommitError, BridgeCommitRequest, BridgeDiffError,
-        BridgeDiffRequest, BridgeRestoreRequest, bridge_vcs_port,
+        BridgeDiffRequest, BridgeRestoreRequest, BridgeVcsPort, bridge_vcs_port,
     },
 };
 use crate::{
@@ -745,6 +746,69 @@ pub async fn commit_create(
     .await
 }
 
+fn map_commit_port_error(error: BridgeCommitError) -> BridgeError {
+    match error {
+        BridgeCommitError::BridgeFenceChanged => BridgeError::stale_fence(
+            "stale_state: repository state changed before commit publication; refresh and retry",
+        ),
+        other => internal_hiding_host_paths("commit.create", other),
+    }
+}
+
+fn check_fenced_commit_precondition(
+    current_head: &Head,
+    current_commit: Option<&ObjectHash>,
+    expected_parent: &ExpectedParent,
+    expected_head_ref: Option<&HeadRef>,
+) -> Result<(), BridgeError> {
+    if let Some(expected_ref) = expected_head_ref {
+        let ref_matches = match (expected_ref, current_head) {
+            (HeadRef::Branch(expected), Head::Branch(actual)) => actual == expected,
+            (HeadRef::Detached, Head::Detached(_)) => true,
+            _ => false,
+        };
+        if !ref_matches {
+            return Err(BridgeError::stale_fence(
+                "stale_state: HEAD symbolic reference changed before commit publication; refresh and retry",
+            ));
+        }
+    }
+    let parent_matches = match expected_parent {
+        ExpectedParent::Commit(expected_oid) => {
+            current_commit.map(ToString::to_string).as_deref() == Some(expected_oid.as_str())
+        }
+        ExpectedParent::Unborn => {
+            matches!(current_head, Head::Branch(_)) && current_commit.is_none()
+        }
+    };
+    if !parent_matches {
+        return Err(BridgeError::stale_fence(
+            "stale_state: HEAD commit changed before commit publication; refresh and retry",
+        ));
+    }
+    Ok(())
+}
+
+async fn run_commit_via_port(
+    vcs_port: &dyn BridgeVcsPort,
+    req: BridgeCommitRequest,
+) -> Result<Value, BridgeError> {
+    let output = vcs_port
+        .run_commit(req)
+        .await
+        .map_err(map_commit_port_error)?;
+    Ok(json!({
+        "commit": output.commit,
+        "short_id": output.short_id,
+        "subject": output.subject,
+        "branch": output.branch,
+        "head": output.head,
+        "root_commit": output.root_commit,
+        "signoff": output.signoff,
+        "signed": output.signed
+    }))
+}
+
 pub async fn commit_create_unguarded(
     message: &str,
     signoff: bool,
@@ -756,30 +820,62 @@ pub async fn commit_create_unguarded(
         message: message.to_string(),
         signoff,
         allow_empty,
+        expected_parent: None,
+        expected_head_ref: None,
+        expected_tree: None,
     };
 
     // Bridge callers provide a task-scoped fence. `run_commit` runs configured
     // hooks first, then takes the exclusive repository lock and rechecks that
     // fence before writing trees, objects, or refs.
+    run_commit_via_port(vcs_port, req).await
+}
 
-    let output = vcs_port
-        .run_commit(req)
+/// Create a commit fenced atomically by expected parent (commit OID or unborn
+/// branch), optional expected HEAD symbolic reference, and optional expected
+/// staged tree OID (MC-18, MC-24, MC-43, MC-28).
+///
+/// The preconditions are checked at entry and re-checked atomically inside
+/// `commit`'s ref/reflog transaction (`update_head_and_reflog`) and before
+/// writing the commit object (`expected_tree`). Any mismatch maps to
+/// `BridgeError::stale_fence` (`LBR-AGENT-038`) with zero ref or reflog writes.
+pub async fn commit_create_fenced(
+    message: &str,
+    allow_empty: bool,
+    expected_parent: ExpectedParent,
+    expected_head_ref: Option<HeadRef>,
+    expected_tree: Option<ObjectHash>,
+) -> Result<Value, BridgeError> {
+    let storage = util::try_get_storage_path(None).map_err(|_| {
+        BridgeError::scope_mismatch("not_a_repository: fenced commit needs Libra storage")
+    })?;
+    let _maintenance_lock = crate::internal::maintenance_lock::MaintenanceLock::shared(&storage)
+        .map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+
+    let current_head = Head::current_result()
         .await
-        .map_err(|error| match error {
-            BridgeCommitError::BridgeFenceChanged => BridgeError::stale_fence(
-                "stale_state: repository state changed before commit publication; refresh and retry",
-            ),
-            other => internal_hiding_host_paths("commit.create", other),
-        })?;
-    Ok(json!({
-        "commit": output.commit,
-        "short_id": output.short_id,
-        "subject": output.subject,
-        "branch": output.branch,
-        "head": output.head,
-        "root_commit": output.root_commit,
-        "signoff": output.signoff,
-        "signed": output.signed}))
+        .map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+    let current_commit = Head::current_commit_result()
+        .await
+        .map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+    check_fenced_commit_precondition(
+        &current_head,
+        current_commit.as_ref(),
+        &expected_parent,
+        expected_head_ref.as_ref(),
+    )?;
+
+    let vcs_port =
+        bridge_vcs_port().map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+    let req = BridgeCommitRequest {
+        message: message.to_string(),
+        signoff: false,
+        allow_empty,
+        expected_parent: Some(expected_parent),
+        expected_head_ref,
+        expected_tree,
+    };
+    run_commit_via_port(vcs_port, req).await
 }
 
 /// Validate a `commit.create` message param.
@@ -1553,5 +1649,178 @@ mod tests {
         let through_file =
             canonicalize_existing_spelling("kept/inside.txt/child").expect_err("non-directory");
         assert!(through_file.message.contains("non-directory"));
+    }
+
+    #[tokio::test]
+    async fn commit_create_fenced_maps_stale() {
+        use std::path::Path;
+
+        use git_internal::internal::{index::Index, object::commit::Commit};
+        use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStamps};
+
+        use crate::{
+            agent_bridge::vcs_port::{
+                BridgeCommitOutcome, BridgeDiffOutput, BridgeRewindPlan, BridgeStatusError,
+            },
+            checkpoint_input::CheckpointInputSpec,
+        };
+
+        struct StaleFencePort;
+
+        #[async_trait::async_trait(?Send)]
+        impl BridgeVcsPort for StaleFencePort {
+            async fn run_commit(
+                &self,
+                _req: BridgeCommitRequest,
+            ) -> Result<BridgeCommitOutcome, BridgeCommitError> {
+                Err(BridgeCommitError::BridgeFenceChanged)
+            }
+
+            async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+
+            async fn resume_prepared_bridge_commit(
+                &self,
+                _commit_id: &str,
+                _commit_message: &str,
+            ) -> Result<(), BridgeCommitError> {
+                Err(BridgeCommitError::Other("unused".to_string()))
+            }
+
+            fn load_head_tree_snapshot(
+                &self,
+                _head_oid: &ObjectHash,
+            ) -> Result<HeadTreeSnapshot, BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            fn changes_to_be_committed_with_head(
+                &self,
+                _index: &Index,
+                _head_tree: Option<&HeadTreeSnapshot>,
+            ) -> Changes {
+                Changes::default()
+            }
+
+            async fn changes_to_be_committed_safe(&self) -> Result<Changes, BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            fn changes_to_be_staged(&self) -> Result<Changes, BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            fn changes_to_be_staged_split_with_index_observation(
+                &self,
+                _workdir: &Path,
+                _index: &Index,
+                _ignore_case: bool,
+                _file_mode: bool,
+                _staged: &Changes,
+            ) -> Result<(Changes, Changes, Option<WorktreeStamps>), BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            fn effective_ignore_case_for_workdir(
+                &self,
+                _workdir: &Path,
+            ) -> Result<bool, BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            fn default_core_file_mode(&self) -> bool {
+                true
+            }
+
+            async fn collect_status_json_envelope_bounded(
+                &self,
+                _working_dir: &Path,
+                _max_entries: usize,
+            ) -> Result<Value, BridgeStatusError> {
+                Err(BridgeStatusError::new("unused"))
+            }
+
+            async fn get_reachable_commits(
+                &self,
+                _head_oid: String,
+                _max_depth: Option<usize>,
+            ) -> anyhow::Result<Vec<Commit>> {
+                anyhow::bail!("unused")
+            }
+
+            async fn run_diff_for_service(
+                &self,
+                _req: BridgeDiffRequest,
+            ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+                Err(BridgeDiffError::Other("unused".to_string()))
+            }
+
+            async fn run_diff_for_service_bounded(
+                &self,
+                _req: BridgeDiffRequest,
+                _snapshot: Option<BridgeBoundedDiffSnapshot>,
+            ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+                Err(BridgeDiffError::Other("unused".to_string()))
+            }
+
+            async fn run_restore_checked(&self, _req: BridgeRestoreRequest) -> anyhow::Result<()> {
+                anyhow::bail!("unused")
+            }
+
+            fn build_rewind_plan(&self, _target: &ObjectHash) -> anyhow::Result<BridgeRewindPlan> {
+                anyhow::bail!("unused")
+            }
+
+            async fn resolve_checkpoint_input_spec(
+                &self,
+                _spec: &str,
+            ) -> Result<CheckpointInputSpec, String> {
+                Err("unused".to_string())
+            }
+        }
+
+        let err = run_commit_via_port(
+            &StaleFencePort,
+            BridgeCommitRequest {
+                message: "fenced".to_string(),
+                signoff: false,
+                allow_empty: true,
+                expected_parent: Some(ExpectedParent::Commit("a".repeat(40))),
+                expected_head_ref: Some(HeadRef::Branch("main".to_string())),
+                expected_tree: None,
+            },
+        )
+        .await
+        .expect_err("BridgeFenceChanged must map to stale_fence");
+        assert_eq!(err.stable_code, "LBR-AGENT-038");
+
+        let oid = ObjectHash::from_bytes_for_kind(HashKind::Sha1, &[1u8; 20]).expect("sha1 oid");
+        let oid_mismatch = check_fenced_commit_precondition(
+            &Head::Branch("main".to_string()),
+            Some(&oid),
+            &ExpectedParent::Commit("b".repeat(40)),
+            Some(&HeadRef::Branch("main".to_string())),
+        )
+        .expect_err("mismatched parent must fail with LBR-AGENT-038");
+        assert_eq!(oid_mismatch.stable_code, "LBR-AGENT-038");
+
+        let ref_mismatch = check_fenced_commit_precondition(
+            &Head::Branch("other".to_string()),
+            Some(&oid),
+            &ExpectedParent::Commit(oid.to_string()),
+            Some(&HeadRef::Branch("main".to_string())),
+        )
+        .expect_err("mismatched symbolic ref must fail with LBR-AGENT-038");
+        assert_eq!(ref_mismatch.stable_code, "LBR-AGENT-038");
+
+        let unborn_mismatch = check_fenced_commit_precondition(
+            &Head::Branch("main".to_string()),
+            Some(&oid),
+            &ExpectedParent::Unborn,
+            Some(&HeadRef::Branch("main".to_string())),
+        )
+        .expect_err("unborn precondition on existing ref must fail with LBR-AGENT-038");
+        assert_eq!(unborn_mismatch.stable_code, "LBR-AGENT-038");
     }
 }

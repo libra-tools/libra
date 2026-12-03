@@ -457,10 +457,20 @@ async fn harness_table_sql_unchanged() {
         .expect("apply pre-MC-03");
     let before = tables_with_prefix_sql(&db, "agent_bridge_").await;
     assert_eq!(before.len(), BRIDGE_TABLES.len());
-    let applied = runner.run_pending(&db).await.expect("apply MC-03");
+    let applied = runner
+        .run_pending_up_to(&db, MCP_STORE_VERSION)
+        .await
+        .expect("apply MC-03");
     assert_eq!(applied, vec![MCP_STORE_VERSION]);
-    let after = tables_with_prefix_sql(&db, "agent_bridge_").await;
-    assert_eq!(after, before);
+    let after_mcp = tables_with_prefix_sql(&db, "agent_bridge_").await;
+    assert_eq!(after_mcp, before);
+    // Subsequent migrations above MC-03 must also leave `agent_bridge_*` DDL untouched.
+    runner
+        .run_pending(&db)
+        .await
+        .expect("apply post-MC-03 migrations");
+    let after_tip = tables_with_prefix_sql(&db, "agent_bridge_").await;
+    assert_eq!(after_tip, before);
 }
 
 #[tokio::test]
@@ -604,7 +614,10 @@ async fn mcp_store_migration_replay_is_idempotent() {
 async fn mcp_down_refuses_with_rows() {
     let db = Database::connect("sqlite::memory:").await.expect("connect");
     let runner = full_builtin_runner().expect("runner");
-    runner.run_pending(&db).await.expect("apply all");
+    runner
+        .run_pending_up_to(&db, MCP_STORE_VERSION)
+        .await
+        .expect("apply up to MC-03");
     seed_mcp_row(&db).await;
 
     let result = runner.rollback_to(&db, PRE_MCP_STORE_VERSION).await;
@@ -618,7 +631,10 @@ async fn mcp_down_refuses_with_rows() {
 async fn mcp_down_keeps_rows() {
     let db = Database::connect("sqlite::memory:").await.expect("connect");
     let runner = full_builtin_runner().expect("runner");
-    runner.run_pending(&db).await.expect("apply all");
+    runner
+        .run_pending_up_to(&db, MCP_STORE_VERSION)
+        .await
+        .expect("apply up to MC-03");
     seed_mcp_row(&db).await;
 
     let before_master = sqlite_master_snapshot(&db).await;
@@ -655,7 +671,11 @@ async fn mcp_down_drops_empty_tables() {
         .expect("apply pre-upgrade");
     let before_master = sqlite_master_snapshot(&db).await;
 
-    runner.run_pending(&db).await.expect("apply MC-03");
+    let applied = runner
+        .run_pending_up_to(&db, MCP_STORE_VERSION)
+        .await
+        .expect("apply MC-03");
+    assert_eq!(applied, vec![MCP_STORE_VERSION]);
     assert_eq!(
         tables_with_prefix_sql(&db, "agent_mcp_").await.len(),
         MCP_TABLES.len()

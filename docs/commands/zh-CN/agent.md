@@ -205,7 +205,7 @@ libra agent workspace show <workspace-id>
 libra agent push [--remote <name>] [--force-rewrite]
 libra agent rpc <subcommand>
 libra agent bridge --stdio
-libra agent mcp --stdio
+libra agent mcp --stdio [--allow-write --actor <id>]
 ```
 
 ## 说明
@@ -405,11 +405,23 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 
 ## MCP server
 
-`libra agent mcp --stdio` 是给外部客户端用的仓库 MCP 服务。客户端配置形状为 `command` = `libra`，`args` = `["agent", "mcp", "--stdio"]`，`"cwd"` 为仓库目录：
+`libra agent mcp --stdio` 是给外部客户端用的仓库 MCP 服务，默认只开放只读工具。客户端配置形状为 `command` = `libra`，`args` = `["agent", "mcp", "--stdio"]`，`"cwd"` 为仓库目录：
 
 ```json
 {"command":"libra","args":["agent","mcp","--stdio"],"cwd":"/path/to/repo"}
 ```
+
+在 Unix 上可通过 `--allow-write --actor <id>` 启用写工具（例如 WorkBuddy 使用 `workbuddy`，Grok Bot 所连服务使用 `grok`）：
+
+```sh
+libra agent mcp --stdio --allow-write --actor workbuddy
+```
+
+`--allow-write` 要求显式提供满足 `[A-Za-z0-9._-]{1,64}` 的 `--actor`（缺失或非法以 `LBR-CLI-002` 拒绝；非 Unix 平台对 `--allow-write` 亦以 `LBR-CLI-002` 拒绝）。每个开启写入的服务进程在共享存储目录下持有跨 linked worktree 生效的私有 actor 写锁 `mcp/actors/<actor>.write.lock`（同一 actor 的第二个并发写入进程以 `LBR-CLI-002` 拒绝），每次写入执行期间获取跨 actor 的仓库写锁 `mcp/repo.write.lock`（等待上限 30 秒，超时返回 `LBR-AGENT-036`）。每个 actor 使用仓库级稳定会话 `mcp~<actor>`（`worktree_id = NULL`），实际写入作用于服务进程当前所在工作树。
+
+所有写工具都要求必填 `operation_id`（1..=128 字节，只含 `[A-Za-z0-9._:-]`，不含 `~`；非法返回 `LBR-AGENT-027`）。首次请求在 `agent_mcp_intent` 记录规范化请求（规范化 UTF-8 字节数超过 256 KiB 返回 `LBR-AGENT-034`），重放一律复用首次请求并返回原结果而不重复写入；携带未声明或冲突参数返回 `LBR-AGENT-027` 且不改动原意图。写调用串行执行，单次硬期限 120 秒（超时后进程记录日志并以非零退出码退出以释放全部锁）。下次启动时，遗留 `pending` 操作有确定性收敛器者（如 `libra_checkpoint_create`）自动收敛，其余置为 `quarantined`；对 `quarantined` 操作重放会返回工具错误 `LBR-AGENT-035`，需检查仓库状态后换用新的 `operation_id`。
+
+仓库中全部 actor 的 MCP 写入共用仓库级写记录上限：至多 `10000` 个 operation 组，记录载荷（`request_json`/`result_json`，含失败与 `quarantined` 组以及预留结果/结算额度；不含 SQLite 页、索引、WAL 与对象库）至多 `512 MiB`。超限时返回工具错误 `LBR-AGENT-035`（`structuredContent.reason = "write_quota"`）且不写任何行；对已存在操作的重放仍可返回原结果。达到上限时不做自动删除（清理见 DEFER-MC-10）。
 
 服务端使用 legacy MCP `2025-11-25` 与 `2025-06-18`。无法识别的 `protocolVersion` 按 `2025-11-25` 应答。`capabilities` 只有 `tools`（`listChanged: false`）。JSON-RPC batch 会被拒绝。不符合工具 schema 的输入返回工具错误 `LBR-AGENT-027`。
 
@@ -422,7 +434,10 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 | 工具 | 权限 | 说明 |
 |------|------|------|
 | `libra_status` | 只读 | 返回有界的仓库状态，与 `libra --json status` 的 `data` 同源（扫描路径预算 100 000、全部动态数组各至多 1 000 条；仅在发生省略时才出现 `omitted_count`，无省略时与 CLI `data` 形状一致，支持未出生 HEAD 的新仓库）。无参数（`additionalProperties: false`）。 |
-| `libra_diff` | 只读 | 返回脱敏、有界的仓库 diff：参数 `mode`（`worktree` 或 `staged`）与可选仓库相对 `paths`（非法模式或路径逃逸返回 `LBR-AGENT-027`）。单文件新旧字节数之和超过 1 MiB 或行数之和超过 10 000 时省略 patch（`patch_omitted: true`、`omitted_reason: "too_large"`）；MCP diff 不做 rename 检测，改名显示为一删一增。命中全局 patch/文件预算（`omitted_reason = "budget"`、`files_omitted`）或为将完整 JSON-RPC 响应控制在 ≤ 256 KiB 而截断 patch 时，`truncated` 置为 `true`。 |
+| `libra_diff` | 只读 | 返回脱敏、有界的仓库 diff：参数 `mode`（`worktree`、`staged` 或 `checkpoint`）与可选仓库相对 `paths`（非法模式或路径逃逸返回 `LBR-AGENT-027`）。`mode = "checkpoint"` 时需传 `checkpoint_id`，并校验其归属当前服务端派生的 `mcp~<actor>` 会话（缺失或跨 actor 返回 `LBR-AGENT-032`），比较该 checkpoint 固定的提交与工作树。单文件新旧字节数之和超过 1 MiB 或行数之和超过 10 000 时省略 patch（`patch_omitted: true`、`omitted_reason: "too_large"`）；MCP diff 不做 rename 检测，改名显示为一删一增。命中全局 patch/文件预算（`omitted_reason = "budget"`、`files_omitted`）或为将完整 JSON-RPC 响应控制在 ≤ 256 KiB 而截断 patch 时，`truncated` 置为 `true`。 |
+| `libra_checkpoint_list` | 只读 | 列出当前 actor 会话（`mcp~<actor>`）创建的 checkpoint，排除其他 actor 与 Harness bridge 的记录（分页上限 100）。 |
+| `libra_checkpoint_show` | 只读 | 显示当前 actor（`mcp~<actor>`）的单个 checkpoint（含 `target_oid`）；不存在或属于其他 actor 时返回 `LBR-AGENT-032`。 |
+| `libra_checkpoint_create` | 写入（`--allow-write`） | 为当前工作树 HEAD 创建幂等 checkpoint（必填 `operation_id`；unborn HEAD 返回 `LBR-AGENT-035`），checkpoint ID 为 `<actor>~ck~<operation_id>`。 |
 
 ### 升级说明
 
@@ -954,8 +969,9 @@ libra agent rpc invoke <slug> <method> --params '<json>'
 # 喂入一个 fixture，stdout 每条响应恰好一帧
 libra agent bridge --stdio < bridge-initialize.ndjson
 
-# 在 stdio 上提供 legacy MCP。stdout 只含 JSON-RPC。
+# 在 stdio 上提供 legacy MCP（默认只读；写入需显式开启并指定 actor）。stdout 只含 JSON-RPC。
 libra agent mcp --stdio
+libra agent mcp --stdio --allow-write --actor workbuddy
 
 # 面向代理的结构化 JSON 信封
 libra agent --json status

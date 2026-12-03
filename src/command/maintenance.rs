@@ -6335,6 +6335,26 @@ mod tests {
                 "vault",
                 "repository vault secrets directory (checked by managed cloud restore); contains no Git object roots",
             ),
+            (
+                "libra.redb",
+                "legacy single-file Redb repository database marker; ref/object inventory lives in its tables, not in on-disk object files",
+            ),
+            (
+                "redb",
+                "Redb repository database generation directory (`redb/git.gen-*.redb` etc.); ref/object inventory lives in its tables, not in on-disk object files",
+            ),
+            (
+                "storage-format.json",
+                "repository storage backend format manifest (`sqlite`/`redb` active generation metadata); contains no Git object ids",
+            ),
+            (
+                "mcp",
+                "MCP write-session advisory locks (`actors/*.write.lock`, `repo.write.lock`) and Redb MCP session store (`store.redb`); contains no on-disk Git object files",
+            ),
+            (
+                "store.redb",
+                "MCP write-session Redb database under `mcp/store.redb`; tracks MCP sessions/intents/quotas, not on-disk Git object files",
+            ),
         ];
 
         // Names the inventory classifies, normalized to storage-relative

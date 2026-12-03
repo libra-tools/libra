@@ -16,9 +16,11 @@ use tempfile::TempDir;
 use tokio::{process::Command as TokioCommand, time::timeout};
 
 use super::{
-    assert_cli_success, create_committed_repo_via_cli, create_committed_sqlite_repo_via_cli,
-    init_repo_via_cli, init_sqlite_repo_via_cli, parse_cli_error_stderr, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, init_repo_via_cli, parse_cli_error_stderr,
+    run_libra_command,
 };
+#[cfg(feature = "storage-sqlite")]
+use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
 
 fn libra_command(cwd: &std::path::Path) -> Command {
     let home = cwd.join(".libra-test-home");
@@ -8297,23 +8299,26 @@ fn receive_pack_advertisement_omits_atomic() {
     );
 
     // 3. Namespaced SQLite repository.
-    let ns_target = create_committed_sqlite_repo_via_cli();
-    let out_ns = i1048_run_receive_pack(
-        ns_target.path(),
-        &[
-            "--namespace=team/app",
-            "receive-pack",
-            ns_target.path().to_str().unwrap(),
-        ],
-        b"",
-    );
-    assert_cli_success(&out_ns, "receive-pack advertisement with --namespace");
-    let sections_ns = i1048_decode_pkt_sections(&out_ns.stdout);
-    let caps_ns = i1048_extract_advertised_caps(&sections_ns[0]);
-    assert!(
-        !caps_ns.iter().any(|c| c == "atomic"),
-        "namespaced receive-pack must NOT advertise 'atomic': {caps_ns:?}"
-    );
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let ns_target = create_committed_sqlite_repo_via_cli();
+        let out_ns = i1048_run_receive_pack(
+            ns_target.path(),
+            &[
+                "--namespace=team/app",
+                "receive-pack",
+                ns_target.path().to_str().unwrap(),
+            ],
+            b"",
+        );
+        assert_cli_success(&out_ns, "receive-pack advertisement with --namespace");
+        let sections_ns = i1048_decode_pkt_sections(&out_ns.stdout);
+        let caps_ns = i1048_extract_advertised_caps(&sections_ns[0]);
+        assert!(
+            !caps_ns.iter().any(|c| c == "atomic"),
+            "namespaced receive-pack must NOT advertise 'atomic': {caps_ns:?}"
+        );
+    }
 }
 
 #[test]
@@ -8472,70 +8477,73 @@ async fn receive_pack_independent_ref_updates() {
     );
 
     // 2. Namespaced SQLite repository (reverse order: valid ref first, stale ref second).
-    let ns_target = tempfile::tempdir().expect("create namespaced sqlite target");
-    init_sqlite_repo_via_cli(ns_target.path());
-    let ns_seed = i1048_build_receive_pack_request(
-        &[
-            (&zero, &oid1, "refs/heads/fresh"),
-            (&zero, &oid1, "refs/heads/stale"),
-        ],
-        "report-status",
-        &pack1,
-    );
-    let ns_seed_out = i1048_run_receive_pack(
-        ns_target.path(),
-        &[
-            "--namespace=batch",
-            "receive-pack",
-            ns_target.path().to_str().unwrap(),
-        ],
-        &ns_seed,
-    );
-    assert_cli_success(&ns_seed_out, "seed namespaced refs");
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let ns_target = tempfile::tempdir().expect("create namespaced sqlite target");
+        init_sqlite_repo_via_cli(ns_target.path());
+        let ns_seed = i1048_build_receive_pack_request(
+            &[
+                (&zero, &oid1, "refs/heads/fresh"),
+                (&zero, &oid1, "refs/heads/stale"),
+            ],
+            "report-status",
+            &pack1,
+        );
+        let ns_seed_out = i1048_run_receive_pack(
+            ns_target.path(),
+            &[
+                "--namespace=batch",
+                "receive-pack",
+                ns_target.path().to_str().unwrap(),
+            ],
+            &ns_seed,
+        );
+        assert_cli_success(&ns_seed_out, "seed namespaced refs");
 
-    let ns_batch = i1048_build_receive_pack_request(
-        &[
-            (&oid1, &oid2, "refs/heads/fresh"),
-            (&bogus_old, &oid2, "refs/heads/stale"),
-        ],
-        "report-status",
-        &pack2,
-    );
-    let ns_batch_out = i1048_run_receive_pack(
-        ns_target.path(),
-        &[
-            "--namespace=batch",
-            "receive-pack",
-            ns_target.path().to_str().unwrap(),
-        ],
-        &ns_batch,
-    );
-    assert_cli_success(&ns_batch_out, "namespaced receive-pack mixed batch");
+        let ns_batch = i1048_build_receive_pack_request(
+            &[
+                (&oid1, &oid2, "refs/heads/fresh"),
+                (&bogus_old, &oid2, "refs/heads/stale"),
+            ],
+            "report-status",
+            &pack2,
+        );
+        let ns_batch_out = i1048_run_receive_pack(
+            ns_target.path(),
+            &[
+                "--namespace=batch",
+                "receive-pack",
+                ns_target.path().to_str().unwrap(),
+            ],
+            &ns_batch,
+        );
+        assert_cli_success(&ns_batch_out, "namespaced receive-pack mixed batch");
 
-    let conn = libra::internal::db::get_db_conn_instance_for_path(
-        &ns_target.path().join(".libra/libra.db"),
-    )
-    .await
-    .expect("open namespaced sqlite db");
-    let ns = libra::internal::protocol::namespace::parse_namespace("batch")
-        .expect("parse namespace")
-        .expect("non-empty namespace");
-    let fresh_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
-        &conn,
-        &ns,
-        "refs/heads/fresh",
-    )
-    .await
-    .expect("read namespaced fresh ref");
-    let stale_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
-        &conn,
-        &ns,
-        "refs/heads/stale",
-    )
-    .await
-    .expect("read namespaced stale ref");
-    assert_eq!(fresh_val.as_deref(), Some(oid2.as_str()));
-    assert_eq!(stale_val.as_deref(), Some(oid1.as_str()));
+        let conn = libra::internal::db::get_db_conn_instance_for_path(
+            &ns_target.path().join(".libra/libra.db"),
+        )
+        .await
+        .expect("open namespaced sqlite db");
+        let ns = libra::internal::protocol::namespace::parse_namespace("batch")
+            .expect("parse namespace")
+            .expect("non-empty namespace");
+        let fresh_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
+            &conn,
+            &ns,
+            "refs/heads/fresh",
+        )
+        .await
+        .expect("read namespaced fresh ref");
+        let stale_val = libra::internal::protocol::namespace::get_namespace_ref_with_conn(
+            &conn,
+            &ns,
+            "refs/heads/stale",
+        )
+        .await
+        .expect("read namespaced stale ref");
+        assert_eq!(fresh_val.as_deref(), Some(oid2.as_str()));
+        assert_eq!(stale_val.as_deref(), Some(oid1.as_str()));
+    }
 }
 
 #[tokio::test]
@@ -8582,31 +8590,35 @@ async fn receive_pack_advertisement_eof_is_read_only() {
     );
 
     // 3. Namespaced SQLite repo: EOF after advertisement writes zero namespace refs.
-    let ns_repo = tempfile::tempdir().expect("create ns sqlite repo");
-    init_sqlite_repo_via_cli(ns_repo.path());
-    let out_ns = i1048_run_receive_pack(
-        ns_repo.path(),
-        &[
-            "--namespace=ro",
-            "receive-pack",
-            ns_repo.path().to_str().unwrap(),
-        ],
-        b"",
-    );
-    assert_cli_success(&out_ns, "namespaced receive-pack EOF");
-    let conn =
-        libra::internal::db::get_db_conn_instance_for_path(&ns_repo.path().join(".libra/libra.db"))
-            .await
-            .expect("open ns sqlite db");
-    let ns = libra::internal::protocol::namespace::parse_namespace("ro")
-        .expect("parse namespace")
-        .expect("non-empty namespace");
-    let ns_refs =
-        libra::internal::protocol::namespace::list_namespace_refs_for_with_conn(&conn, &ns)
-            .await
-            .expect("list namespace refs");
-    assert!(
-        ns_refs.is_empty(),
-        "namespaced EOF after advertisement must write zero refs: {ns_refs:?}"
-    );
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let ns_repo = tempfile::tempdir().expect("create ns sqlite repo");
+        init_sqlite_repo_via_cli(ns_repo.path());
+        let out_ns = i1048_run_receive_pack(
+            ns_repo.path(),
+            &[
+                "--namespace=ro",
+                "receive-pack",
+                ns_repo.path().to_str().unwrap(),
+            ],
+            b"",
+        );
+        assert_cli_success(&out_ns, "namespaced receive-pack EOF");
+        let conn = libra::internal::db::get_db_conn_instance_for_path(
+            &ns_repo.path().join(".libra/libra.db"),
+        )
+        .await
+        .expect("open ns sqlite db");
+        let ns = libra::internal::protocol::namespace::parse_namespace("ro")
+            .expect("parse namespace")
+            .expect("non-empty namespace");
+        let ns_refs =
+            libra::internal::protocol::namespace::list_namespace_refs_for_with_conn(&conn, &ns)
+                .await
+                .expect("list namespace refs");
+        assert!(
+            ns_refs.is_empty(),
+            "namespaced EOF after advertisement must write zero refs: {ns_refs:?}"
+        );
+    }
 }

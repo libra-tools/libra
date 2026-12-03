@@ -6314,3 +6314,15 @@ fn commit_refresh_io_error_preserves_index() {
         "AC4: .libra/index bytes must remain unchanged when commit refresh fails with an I/O error"
     );
 }
+
+#[test]
+fn commit_help_hides_expected_parent() {
+    let repo = tempdir().expect("tempdir");
+    let output = run_libra_command(&["commit", "--help"], repo.path());
+    assert_cli_success(&output, "libra commit --help must succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    assert!(
+        !stdout.contains("expected"),
+        "MC-18 AC-5: internal commit fence fields must never appear in `libra commit --help`:\n{stdout}"
+    );
+}

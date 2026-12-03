@@ -308,7 +308,7 @@ mod sy01_oracle_support {
         out
     }
 
-    pub fn run_sy01_old_binary_oracle(seed_nonempty_row: bool) {
+    pub fn run_sy_old_binary_oracle(min_version: i64, seed_nonempty_row: bool) {
         let old = load_pinned_old_binary();
         let current = Path::new(env!("CARGO_BIN_EXE_libra"));
         let temp = tempfile::tempdir().expect("tempdir");
@@ -350,8 +350,8 @@ mod sy01_oracle_support {
                 .try_get_by_index(0)
                 .unwrap();
             assert!(
-                max_ver >= 2026120101,
-                "expected SY-01 migration (>=2026120101), got {max_ver}"
+                max_ver >= min_version,
+                "expected migration (>={min_version}), got {max_ver}"
             );
             if seed_nonempty_row {
                 conn.execute_unprepared(
@@ -404,7 +404,7 @@ mod sy01_oracle_support {
             current,
             &repo,
             &home,
-            &["config", "set", "--local", "test.sy01", "readable"],
+            &["config", "set", "--local", "test.sy_oracle", "readable"],
         );
         assert!(
             write_ok.status.success(),
@@ -418,12 +418,40 @@ mod sy01_oracle_support {
 #[test]
 #[ignore = "requires explicit opt-in and hash-pinned pre-SY-01 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
 fn symbolic_reference_old_binary_refuses_empty_migration_without_writes() {
-    sy01_oracle_support::run_sy01_old_binary_oracle(false);
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120101, false);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires explicit opt-in and hash-pinned pre-SY-01 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
 fn symbolic_reference_old_binary_refuses_nonempty_migration_without_writes() {
-    sy01_oracle_support::run_sy01_old_binary_oracle(true);
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120101, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-09 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn sy09_old_binary_refuses_empty_migration_without_writes() {
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120301, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-09 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn sy09_old_binary_refuses_nonempty_migration_without_writes() {
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120301, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-14 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn sy14_old_binary_refuses_empty_migration_without_writes() {
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120302, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-14 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn sy14_old_binary_refuses_nonempty_migration_without_writes() {
+    sy01_oracle_support::run_sy_old_binary_oracle(2026120302, true);
 }
