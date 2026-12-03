@@ -315,10 +315,15 @@ pub struct DiffArgs {
     #[clap(long = "dirstat-by-file", value_name = "PARAM", num_args = 0..=1, require_equals = true, default_missing_value = "", conflicts_with = "stat")]
     pub dirstat_by_file: Option<String>,
 
-    /// Recognised Git diff options that Libra does not implement. They are
-    /// declared so the request is classified (`LBR-UNSUPPORTED-001`) instead of
-    /// reported as an unknown option (issues/524).
-    #[clap(long = "stat-name-width", value_name = "N", hide = true)]
+    /// Limit `--stat` output to at most `<N>` files, printing a ` ...` line when
+    /// additional files are omitted (`0` disables the limit). Implies `--stat`.
+    #[clap(long = "stat-count", value_name = "N")]
+    pub stat_count: Option<usize>,
+
+    /// Limit the filename column width in `--stat` output to `<N>` display
+    /// columns, left-truncating longer paths with a `...` prefix (`0` disables
+    /// the cap). Implies `--stat`.
+    #[clap(long = "stat-name-width", value_name = "N")]
     pub stat_name_width: Option<usize>,
 
     /// Show the context between diff hunks, up to the specified number of lines,
@@ -354,10 +359,17 @@ pub struct DiffArgs {
     #[clap(short = 'W', long = "function-context")]
     pub function_context: bool,
 
-    /// Show a per-directory change distribution (`--dirstat[=<param>,...]`, `-X`).
+    /// Show a per-directory change distribution (`--dirstat[=<param>,...]`, `-X[<param>,...]`).
     /// Parameters: `changes` (default), `lines`, `files`, `noncumulative`,
     /// `cumulative`, and a percentage threshold (default 3%).
-    #[clap(short = 'X', long, value_name = "PARAM", num_args = 0..=1, default_missing_value = "", require_equals = true)]
+    #[clap(
+        short = 'X',
+        long,
+        value_name = "PARAM",
+        num_args = 0..=1,
+        default_missing_value = "",
+        overrides_with = "dirstat"
+    )]
     pub dirstat: Option<String>,
 
     /// Synonym for `--dirstat=cumulative` (enables `--dirstat` when given alone).
@@ -690,6 +702,9 @@ pub struct DiffFileStat {
     /// in CLI parent order.
     #[serde(skip)]
     pub(crate) combined_parents: Option<Vec<CombinedParentMeta>>,
+    /// True when this entry represents an unmerged conflict index path (`U`).
+    #[serde(skip)]
+    pub(crate) unmerged: bool,
 }
 
 impl DiffArgs {
@@ -730,6 +745,10 @@ impl DiffFileStat {
     /// projection instead of the CLI's output.
     pub fn raw_patch(&self) -> &str {
         &self.raw_diff
+    }
+
+    pub(crate) fn is_unmerged(&self) -> bool {
+        self.unmerged || self.raw_diff.starts_with("diff --cc ")
     }
 }
 
@@ -971,30 +990,16 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
     // Recognised-but-unimplemented Git options: classify them explicitly
     // (`LBR-UNSUPPORTED-001`) instead of letting clap report an unknown option
     // (issues/524).
-    for (flag, detail) in [
-        (
-            "--stat-name-width",
-            "the diffstat name column has a fixed-width layout; per-file name widths are not implemented",
-        ),
-        (
-            "--break-rewrites/-B",
-            "explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
-        ),
-    ] {
-        let requested = match flag {
-            "--stat-name-width" => args.stat_name_width.is_some(),
-            _ => args
-                .break_rewrites
-                .as_deref()
-                .is_some_and(|val| !val.is_empty()),
-        };
-        if requested {
-            return Err(
-                CliError::fatal(format!("diff {flag} is not implemented: {detail}"))
-                    .with_stable_code(StableErrorCode::Unsupported)
-                    .with_hint("drop the option, or run 'git diff' for this comparison"),
-            );
-        }
+    if args
+        .break_rewrites
+        .as_deref()
+        .is_some_and(|val| !val.is_empty())
+    {
+        return Err(CliError::fatal(
+            "diff --break-rewrites/-B is not implemented: explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
+        )
+        .with_stable_code(StableErrorCode::Unsupported)
+        .with_hint("drop the option, or run 'git diff' for this comparison"));
     }
 
     if args.no_index {
@@ -1250,7 +1255,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
             raw_diff: raw,
             rename_from: None,
             similarity: None,
-            binary: None,
+            binary: binary.then_some((a_bytes.len() as u64, b_bytes.len() as u64)),
             check_trailing_blank_start: None,
             old_id: None,
             new_id: None,
@@ -1259,6 +1264,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
             patch_omitted: false,
             omitted_reason: None,
             combined_parents: None,
+            unmerged: false,
         });
     }
 
@@ -1574,7 +1580,7 @@ async fn apply_sparse_view_filter(result: &mut DiffOutput) {
     }
     result.files.retain(|file| {
         // A rename's old path counts as in-view too (either side visible).
-        file.raw_diff.starts_with("diff --cc ")
+        file.is_unmerged()
             || view.contains_str(&file.path)
             || file
                 .rename_from
@@ -1621,7 +1627,7 @@ fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
     }
     for file in &mut result.files {
         let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
-        let replacements = [
+        let mut replacements = vec![
             (
                 format!("diff --git a/{old_path} b/{}", file.path),
                 format!(
@@ -1659,6 +1665,28 @@ fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
                 ),
             ),
         ];
+        if file.is_unmerged() {
+            replacements.push((
+                format!(
+                    "--- {}",
+                    quote_unmerged_prefixed_path("a/", Path::new(old_path))
+                ),
+                format!(
+                    "--- {}",
+                    quote_unmerged_prefixed_path(&prefixes.source, Path::new(old_path))
+                ),
+            ));
+            replacements.push((
+                format!(
+                    "+++ {}",
+                    quote_unmerged_prefixed_path("b/", Path::new(&file.path))
+                ),
+                format!(
+                    "+++ {}",
+                    quote_unmerged_prefixed_path(&prefixes.destination, Path::new(&file.path))
+                ),
+            ));
+        }
         let mut before_hunk = true;
         let mut rewritten = String::with_capacity(file.raw_diff.len());
         for segment in file.raw_diff.split_inclusive('\n') {
@@ -1687,7 +1715,7 @@ fn split_diff_line_ending(segment: &str) -> (&str, &str) {
     }
 }
 
-fn apply_diff_prefixes_to_line(line: &str, replacements: &[(String, String); 6]) -> String {
+fn apply_diff_prefixes_to_line(line: &str, replacements: &[(String, String)]) -> String {
     replacements
         .iter()
         .find_map(|(from, to)| (line == from).then(|| to.clone()))
@@ -1789,8 +1817,7 @@ fn apply_word_diff(
         || args.name_only
         || args.name_status
         || args.numstat
-        || args.stat
-        || args.compact_summary
+        || stat_output_requested(args)
         || args.shortstat
         || args.summary
         || args.dirstat.is_some()
@@ -2317,8 +2344,7 @@ fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
     let raw_only = args.raw
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
-        && !args.stat
-        && !args.compact_summary
+        && !stat_output_requested(args)
         && !args.patch_with_stat
         && !args.plumbing_stat_with_patch
         && !args.numstat
@@ -2332,8 +2358,7 @@ fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
         && !args.raw
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
-        && !args.stat
-        && !args.compact_summary
+        && !stat_output_requested(args)
         && !args.patch_with_stat
         && !args.plumbing_stat_with_patch
         && !args.numstat
@@ -2567,12 +2592,15 @@ pub(crate) fn record_algorithm_selector_events(args: &mut DiffArgs, argv: &[Stri
 }
 
 /// Undo clap's greedy consumption of a separate non-flag token after bare
-/// `-M`/`--find-renames` or bare `-B`/`--break-rewrites` (DIFF-14, DIFF-15).
+/// `-M`/`--find-renames`, bare `-B`/`--break-rewrites`, or bare
+/// `-X`/`--dirstat` (DIFF-14, DIFF-15, DIFF-31).
 ///
-/// Git only parses a threshold for `-M`/`--find-renames` and `-B`/`--break-rewrites`
-/// when attached directly (`-M90%`, `-B50%`) or with `=` (`--find-renames=90%`,
-/// `--break-rewrites=50%/70%`). A separate following token like `HEAD`, `HEAD~1`,
-/// or a numeric filename `50` must remain a positional revision/pathspec.
+/// Git only parses an optional value for `-M`/`--find-renames`,
+/// `-B`/`--break-rewrites`, and `-X`/`--dirstat` when attached directly
+/// (`-M90%`, `-B50%`, `-Xchanges,10`) or with `=` (`--find-renames=90%`,
+/// `--break-rewrites=50%/70%`, `--dirstat=files,5`). A separate following token
+/// like `HEAD`, `HEAD^..HEAD`, or a numeric filename `50` must remain a
+/// positional revision/pathspec.
 fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
     use clap::CommandFactory as _;
 
@@ -2610,6 +2638,8 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
     let mut last_rename_value: Option<String> = None;
     let mut saw_break_flag = false;
     let mut last_break_value: Option<String> = None;
+    let mut saw_dirstat_flag = false;
+    let mut dirstat_parts: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
     while idx < diff_argv.len() {
@@ -2683,6 +2713,39 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             idx += 1;
             continue;
         }
+        if arg == "-X" || arg == "--dirstat" {
+            saw_dirstat_flag = true;
+            if let Some(next) = diff_argv.get(idx + 1)
+                && next != "--"
+                && (!next.starts_with('-') || next == "-")
+            {
+                let insert_at = pos_cursor.min(args.pathspec.len());
+                args.pathspec.insert(insert_at, next.clone());
+                pos_cursor += 1;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--dirstat=") {
+            saw_dirstat_flag = true;
+            if !val.is_empty() {
+                dirstat_parts.push(val.to_string());
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-X")
+            && !val.is_empty()
+        {
+            saw_dirstat_flag = true;
+            // Preserve a leading `=` so `-X=20` is rejected as an invalid
+            // parameter, matching Git `t4047-diff-dirstat.sh`.
+            dirstat_parts.push(val.to_string());
+            idx += 1;
+            continue;
+        }
         if arg.starts_with('-') && arg != "-" {
             if takes_separate_value(arg) {
                 idx += 2;
@@ -2701,6 +2764,9 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
     }
     if saw_break_flag {
         args.break_rewrites = last_break_value;
+    }
+    if saw_dirstat_flag {
+        args.dirstat = Some(dirstat_parts.join(","));
     }
 }
 
@@ -3319,6 +3385,7 @@ fn append_mode_only_changes(
             patch_omitted: false,
             omitted_reason: None,
             combined_parents: None,
+            unmerged: false,
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -3711,10 +3778,12 @@ fn read_worktree_blob_content(path_buf: &PathBuf) -> Result<Vec<u8>, DiffError> 
     })
 }
 
-fn apply_unmerged_worktree_diff(
+fn apply_unmerged_index_entries(
     files: &mut Vec<DiffFileStat>,
     index: &Index,
     pathspecs: &[PathBuf],
+    staged: bool,
+    need_combined_patch: bool,
 ) -> Result<(), DiffError> {
     let entries = unmerged::collect(index)
         .into_iter()
@@ -3730,19 +3799,54 @@ fn apply_unmerged_worktree_diff(
         .collect::<HashSet<_>>();
     files.retain(|file| !unmerged_paths.contains(&file.path));
     for entry in entries {
-        files.push(build_unmerged_diff_file(&entry)?);
+        files.push(build_unmerged_diff_file(
+            &entry,
+            staged,
+            need_combined_patch,
+        )?);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(())
 }
 
-fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffError> {
+const COMBINED_DIFF_CONTEXT: usize = 3;
+
+fn quote_unmerged_path(path: &Path) -> String {
+    libra_core::internal::status_types::quote_pathname(path, true)
+}
+
+fn quote_unmerged_prefixed_path(prefix: &str, path: &Path) -> String {
+    if prefix.is_empty() {
+        return quote_unmerged_path(path);
+    }
+    let mut prefixed = std::ffi::OsString::from(prefix);
+    prefixed.push(path.as_os_str());
+    libra_core::internal::status_types::quote_pathname(Path::new(&prefixed), true)
+}
+
+fn format_unmerged_path_notice(path: &Path) -> String {
+    format!("* Unmerged path {}\n", quote_unmerged_path(path))
+}
+
+fn build_unmerged_diff_file(
+    entry: &UnmergedEntry,
+    staged: bool,
+    need_combined_patch: bool,
+) -> Result<DiffFileStat, DiffError> {
     let path = entry.path.to_string_lossy().into_owned();
-    let raw_diff = render_unmerged_combined_diff(entry)?;
-    let worktree_mode = std::fs::symlink_metadata(util::workdir_to_absolute(&entry.path))
-        .ok()
-        .filter(|meta| !meta.is_dir())
-        .map(|meta| index_mode_from_metadata(&meta));
+    let raw_diff = if need_combined_patch {
+        render_unmerged_combined_diff(entry)?
+    } else {
+        format_unmerged_path_notice(&entry.path)
+    };
+    let worktree_mode = if staged {
+        None
+    } else {
+        std::fs::symlink_metadata(util::workdir_to_absolute(&entry.path))
+            .ok()
+            .filter(|meta| !meta.is_dir())
+            .map(|meta| index_mode_from_metadata(&meta))
+    };
     Ok(DiffFileStat {
         path,
         status: "modified".to_string(),
@@ -3765,68 +3869,412 @@ fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffE
             id: None,
             status: 'U',
         }]),
+        unmerged: true,
     })
 }
 
 fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffError> {
-    let path = entry.path.to_string_lossy();
     let ours = entry.stage(2);
     let theirs = entry.stage(3);
+    if ours.is_none() || theirs.is_none() {
+        return Ok(format_unmerged_path_notice(&entry.path));
+    }
     let ours_text = stage_text(ours.as_ref())?;
     let theirs_text = stage_text(theirs.as_ref())?;
     let worktree_text = read_optional_worktree_text(&entry.path)?;
-    let ours_lines = line_count(&ours_text);
-    let theirs_lines = line_count(&theirs_text);
-    let worktree_lines = line_count(&worktree_text);
     let ours_hash = abbreviated_stage_hash(ours.as_ref());
     let theirs_hash = abbreviated_stage_hash(theirs.as_ref());
 
-    let mut rendered = format!(
-        "diff --cc {path}\nindex {ours_hash},{theirs_hash}..0000000\n--- a/{path}\n+++ b/{path}\n@@@ -1,{ours_lines} -1,{theirs_lines} +1,{worktree_lines} @@@\n"
-    );
-    for (prefix, line) in combined_worktree_lines(&worktree_text, &ours_text, &theirs_text) {
-        rendered.push_str(prefix);
-        rendered.push_str(line);
-        rendered.push('\n');
-    }
-    Ok(rendered)
+    Ok(render_combined_unmerged_patch(
+        &entry.path,
+        &ours_hash,
+        &theirs_hash,
+        &ours_text,
+        &theirs_text,
+        &worktree_text,
+        COMBINED_DIFF_CONTEXT,
+    ))
 }
 
-fn combined_worktree_lines<'a>(
-    worktree: &'a str,
-    ours: &'a str,
-    theirs: &'a str,
-) -> Vec<(&'static str, &'a str)> {
-    let ours_lines = ours.lines().collect::<Vec<_>>();
-    let theirs_lines = theirs.lines().collect::<Vec<_>>();
-    let mut ours_pos = 0;
-    let mut theirs_pos = 0;
+fn render_combined_unmerged_patch(
+    path: &Path,
+    ours_hash: &str,
+    theirs_hash: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    worktree_text: &str,
+    context: usize,
+) -> String {
+    let quoted_path = quote_unmerged_path(path);
+    let quoted_a_path = quote_unmerged_prefixed_path("a/", path);
+    let quoted_b_path = quote_unmerged_prefixed_path("b/", path);
 
-    worktree
-        .lines()
-        .map(|line| {
-            let matches_ours = ours_lines.get(ours_pos).is_some_and(|ours| *ours == line);
-            let matches_theirs = theirs_lines
-                .get(theirs_pos)
-                .is_some_and(|theirs| *theirs == line);
-            match (matches_ours, matches_theirs) {
-                (true, true) => {
-                    ours_pos += 1;
-                    theirs_pos += 1;
-                    ("  ", line)
+    let mut rendered = format!(
+        "diff --cc {quoted_path}\nindex {ours_hash},{theirs_hash}..0000000\n--- {quoted_a_path}\n+++ {quoted_b_path}\n"
+    );
+    rendered.push_str(&render_combined_unmerged_hunks(
+        worktree_text,
+        ours_text,
+        theirs_text,
+        context,
+    ));
+    rendered
+}
+
+struct ParentAlignment<'a> {
+    present: Vec<bool>,
+    deleted_at_slot: Vec<Vec<&'a str>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CombinedChangeItem {
+    core_start: usize,
+    core_end: usize,
+    slot_idx: Option<usize>,
+    ours_changed: bool,
+    theirs_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CombinedChangeCluster {
+    core_start: usize,
+    core_end: usize,
+    min_slot: Option<usize>,
+    max_slot: Option<usize>,
+    ours_changed: bool,
+    theirs_changed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CombinedHunkRange {
+    wt_start: usize,
+    wt_end: usize,
+    includes_start_slot: bool,
+    includes_end_slot: bool,
+}
+
+fn align_parent_to_worktree<'a>(
+    parent_lines: &[&'a str],
+    worktree_lines: &[&'a str],
+) -> ParentAlignment<'a> {
+    let mut present = vec![false; worktree_lines.len()];
+    let mut deleted_at_slot = vec![Vec::new(); worktree_lines.len() + 1];
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .diff_slices(parent_lines, worktree_lines);
+    for op in diff.ops() {
+        match *op {
+            similar::DiffOp::Equal { new_index, len, .. } => {
+                if let Some(slice) = present.get_mut(new_index..new_index + len) {
+                    slice.fill(true);
                 }
-                (true, false) => {
-                    ours_pos += 1;
-                    (" +", line)
-                }
-                (false, true) => {
-                    theirs_pos += 1;
-                    ("+ ", line)
-                }
-                (false, false) => ("++", line),
             }
-        })
-        .collect()
+            similar::DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            }
+            | similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                ..
+            } => {
+                if let (Some(slot), Some(lines)) = (
+                    deleted_at_slot.get_mut(new_index),
+                    parent_lines.get(old_index..old_index + old_len),
+                ) {
+                    slot.extend_from_slice(lines);
+                }
+            }
+            similar::DiffOp::Insert { .. } => {}
+        }
+    }
+    ParentAlignment {
+        present,
+        deleted_at_slot,
+    }
+}
+
+fn coalesce_deleted_lines<'a>(
+    ours_deleted: &[&'a str],
+    theirs_deleted: &[&'a str],
+) -> Vec<(&'static str, &'a str)> {
+    if ours_deleted.is_empty() && theirs_deleted.is_empty() {
+        return Vec::new();
+    }
+    if theirs_deleted.is_empty() {
+        return ours_deleted.iter().map(|&line| ("- ", line)).collect();
+    }
+    if ours_deleted.is_empty() {
+        return theirs_deleted.iter().map(|&line| (" -", line)).collect();
+    }
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .diff_slices(ours_deleted, theirs_deleted);
+    let mut out = Vec::with_capacity(ours_deleted.len() + theirs_deleted.len());
+    for op in diff.ops() {
+        match *op {
+            similar::DiffOp::Equal { old_index, len, .. } => {
+                if let Some(lines) = ours_deleted.get(old_index..old_index + len) {
+                    out.extend(lines.iter().map(|&line| ("--", line)));
+                }
+            }
+            similar::DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                if let Some(lines) = ours_deleted.get(old_index..old_index + old_len) {
+                    out.extend(lines.iter().map(|&line| ("- ", line)));
+                }
+            }
+            similar::DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                if let Some(lines) = theirs_deleted.get(new_index..new_index + new_len) {
+                    out.extend(lines.iter().map(|&line| (" -", line)));
+                }
+            }
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                if let Some(lines) = ours_deleted.get(old_index..old_index + old_len) {
+                    out.extend(lines.iter().map(|&line| ("- ", line)));
+                }
+                if let Some(lines) = theirs_deleted.get(new_index..new_index + new_len) {
+                    out.extend(lines.iter().map(|&line| (" -", line)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn count_parent_lines_before(
+    align: &ParentAlignment<'_>,
+    wt_start: usize,
+    slot_start: usize,
+) -> usize {
+    let present_before = align.present[..wt_start].iter().filter(|&&ok| ok).count();
+    let deleted_before: usize = align.deleted_at_slot[..slot_start]
+        .iter()
+        .map(Vec::len)
+        .sum();
+    present_before + deleted_before
+}
+
+fn count_parent_lines_in(
+    align: &ParentAlignment<'_>,
+    wt_start: usize,
+    wt_end: usize,
+    slot_start: usize,
+    slot_end_excl: usize,
+) -> usize {
+    let present_in = align.present[wt_start..wt_end]
+        .iter()
+        .filter(|&&ok| ok)
+        .count();
+    let deleted_in: usize = align.deleted_at_slot[slot_start..slot_end_excl]
+        .iter()
+        .map(Vec::len)
+        .sum();
+    present_in + deleted_in
+}
+
+fn render_combined_unmerged_hunks(
+    worktree: &str,
+    ours: &str,
+    theirs: &str,
+    context: usize,
+) -> String {
+    let ours_lines: Vec<&str> = ours.lines().collect();
+    let theirs_lines: Vec<&str> = theirs.lines().collect();
+    let worktree_lines: Vec<&str> = worktree.lines().collect();
+    let wt_len = worktree_lines.len();
+
+    let ours_align = align_parent_to_worktree(&ours_lines, &worktree_lines);
+    let theirs_align = align_parent_to_worktree(&theirs_lines, &worktree_lines);
+
+    let mut items = Vec::new();
+    for idx in 0..wt_len {
+        let ours_del = !ours_align.deleted_at_slot[idx].is_empty();
+        let theirs_del = !theirs_align.deleted_at_slot[idx].is_empty();
+        if ours_del || theirs_del {
+            items.push(CombinedChangeItem {
+                core_start: idx,
+                core_end: idx,
+                slot_idx: Some(idx),
+                ours_changed: ours_del,
+                theirs_changed: theirs_del,
+            });
+        }
+        let ours_add = !ours_align.present[idx];
+        let theirs_add = !theirs_align.present[idx];
+        if ours_add || theirs_add {
+            items.push(CombinedChangeItem {
+                core_start: idx,
+                core_end: idx + 1,
+                slot_idx: None,
+                ours_changed: ours_add,
+                theirs_changed: theirs_add,
+            });
+        }
+    }
+    let tail_ours_del = !ours_align.deleted_at_slot[wt_len].is_empty();
+    let tail_theirs_del = !theirs_align.deleted_at_slot[wt_len].is_empty();
+    if tail_ours_del || tail_theirs_del {
+        items.push(CombinedChangeItem {
+            core_start: wt_len,
+            core_end: wt_len,
+            slot_idx: Some(wt_len),
+            ours_changed: tail_ours_del,
+            theirs_changed: tail_theirs_del,
+        });
+    }
+
+    let max_cluster_gap = context.saturating_sub(1);
+    let mut clusters: Vec<CombinedChangeCluster> = Vec::new();
+    for item in items {
+        match clusters.last_mut() {
+            Some(cur) if item.core_start.saturating_sub(cur.core_end) <= max_cluster_gap => {
+                cur.core_end = cur.core_end.max(item.core_end);
+                if let Some(slot) = item.slot_idx {
+                    cur.min_slot = Some(cur.min_slot.map_or(slot, |prev| prev.min(slot)));
+                    cur.max_slot = Some(cur.max_slot.map_or(slot, |prev| prev.max(slot)));
+                }
+                cur.ours_changed |= item.ours_changed;
+                cur.theirs_changed |= item.theirs_changed;
+            }
+            _ => {
+                clusters.push(CombinedChangeCluster {
+                    core_start: item.core_start,
+                    core_end: item.core_end,
+                    min_slot: item.slot_idx,
+                    max_slot: item.slot_idx,
+                    ours_changed: item.ours_changed,
+                    theirs_changed: item.theirs_changed,
+                });
+            }
+        }
+    }
+
+    let mut hunks: Vec<CombinedHunkRange> = Vec::new();
+    for cluster in clusters
+        .into_iter()
+        .filter(|cluster| cluster.ours_changed && cluster.theirs_changed)
+    {
+        let wt_start = cluster.core_start.saturating_sub(context);
+        let wt_end = (cluster.core_end + context).min(wt_len);
+        let includes_start_slot = cluster.min_slot == Some(wt_start);
+        let includes_end_slot = cluster.max_slot == Some(wt_end);
+        match hunks.last_mut() {
+            Some(cur) if wt_start <= cur.wt_end => {
+                if wt_start == cur.wt_start {
+                    cur.includes_start_slot |= includes_start_slot;
+                }
+                if wt_end > cur.wt_end {
+                    cur.wt_end = wt_end;
+                    cur.includes_end_slot = includes_end_slot;
+                } else if wt_end == cur.wt_end {
+                    cur.includes_end_slot |= includes_end_slot;
+                }
+            }
+            _ => {
+                hunks.push(CombinedHunkRange {
+                    wt_start,
+                    wt_end,
+                    includes_start_slot,
+                    includes_end_slot,
+                });
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for hunk in hunks {
+        let slot_start = if hunk.includes_start_slot {
+            hunk.wt_start
+        } else {
+            hunk.wt_start + 1
+        };
+        let slot_end_excl = if hunk.includes_end_slot {
+            hunk.wt_end + 1
+        } else {
+            hunk.wt_end
+        };
+
+        let ours_before = count_parent_lines_before(&ours_align, hunk.wt_start, slot_start);
+        let ours_count = count_parent_lines_in(
+            &ours_align,
+            hunk.wt_start,
+            hunk.wt_end,
+            slot_start,
+            slot_end_excl,
+        );
+        let theirs_before = count_parent_lines_before(&theirs_align, hunk.wt_start, slot_start);
+        let theirs_count = count_parent_lines_in(
+            &theirs_align,
+            hunk.wt_start,
+            hunk.wt_end,
+            slot_start,
+            slot_end_excl,
+        );
+        let wt_start_1based = hunk.wt_start + 1;
+        let wt_count = hunk.wt_end - hunk.wt_start;
+
+        let _ = writeln!(
+            out,
+            "@@@ -{},{} -{},{} +{},{} @@@",
+            ours_before + 1,
+            ours_count,
+            theirs_before + 1,
+            theirs_count,
+            wt_start_1based,
+            wt_count,
+        );
+
+        if slot_start == hunk.wt_start && slot_start < slot_end_excl {
+            for (prefix, line) in coalesce_deleted_lines(
+                &ours_align.deleted_at_slot[slot_start],
+                &theirs_align.deleted_at_slot[slot_start],
+            ) {
+                out.push_str(prefix);
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        for (idx, line) in worktree_lines
+            .iter()
+            .enumerate()
+            .take(hunk.wt_end)
+            .skip(hunk.wt_start)
+        {
+            let prefix = match (ours_align.present[idx], theirs_align.present[idx]) {
+                (true, true) => "  ",
+                (true, false) => " +",
+                (false, true) => "+ ",
+                (false, false) => "++",
+            };
+            out.push_str(prefix);
+            out.push_str(line);
+            out.push('\n');
+
+            let next_slot = idx + 1;
+            if next_slot >= slot_start && next_slot < slot_end_excl {
+                for (del_prefix, del_line) in coalesce_deleted_lines(
+                    &ours_align.deleted_at_slot[next_slot],
+                    &theirs_align.deleted_at_slot[next_slot],
+                ) {
+                    out.push_str(del_prefix);
+                    out.push_str(del_line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
 }
 
 fn stage_text(
@@ -3861,8 +4309,11 @@ fn abbreviated_stage_hash(stage: Option<&crate::command::unmerged::UnmergedStage
         .unwrap_or_else(|| "0000000".to_string())
 }
 
-fn line_count(text: &str) -> usize {
-    text.lines().count().max(1)
+/// Whether any `--stat`-family flag requested diffstat output (in Git,
+/// `--compact-summary`, `--stat-count`, and `--stat-name-width` all imply
+/// `--stat`).
+pub(crate) fn stat_output_requested(args: &DiffArgs) -> bool {
+    args.stat || args.compact_summary || args.stat_count.is_some() || args.stat_name_width.is_some()
 }
 
 /// Whether the textual patch body is shown for this invocation. The
@@ -3881,8 +4332,7 @@ fn patch_body_is_shown(args: &DiffArgs) -> bool {
     {
         return true;
     }
-    !(args.stat
-        || args.compact_summary
+    !(stat_output_requested(args)
         || args.numstat
         || args.shortstat
         || args.name_only
@@ -4072,6 +4522,7 @@ fn build_rename_or_copy_entry(
         patch_omitted: false,
         omitted_reason: None,
         combined_parents: None,
+        unmerged: false,
     }
 }
 
@@ -4163,6 +4614,7 @@ fn build_rewrite_entry(
         patch_omitted: false,
         omitted_reason: None,
         combined_parents: None,
+        unmerged: false,
     }
 }
 
@@ -4596,7 +5048,7 @@ fn apply_binary_detection(
     };
 
     for file in files.iter_mut() {
-        if textconv_paths.contains(&file.path) {
+        if textconv_paths.contains(&file.path) || file.is_unmerged() {
             continue;
         }
         // A file is binary if its content diff carries a NUL byte (a text diff
@@ -4610,17 +5062,23 @@ fn apply_binary_detection(
             .any(|line| line == "Binary files differ");
         let raw_signal = file.raw_diff.contains('\0') || bare_binary;
         let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
-        // A rename's body was reconstructed via lossy UTF-8 (`build_rename_entry`),
-        // so the raw-diff signal is unreliable for it — scan the actual blob bytes
-        // (NUL or non-UTF-8 = binary, matching git_internal). Non-rename files
-        // keep the cheap raw-diff signal (no blob load when clearly text).
+        let is_mode_only = !file.raw_diff.contains("\n@@ ")
+            && matches!(
+                (file.old_mode, file.new_mode),
+                (Some(old), Some(new)) if old != new
+            );
+        // A rename's body was reconstructed via lossy UTF-8 (`build_rename_entry`)
+        // and a mode-only change has no content hunk at all, so the raw-diff
+        // signal is unreliable/absent for both — scan the actual blob bytes
+        // (NUL or non-UTF-8 = binary, matching git_internal). Non-rename
+        // content diffs keep the cheap raw-diff signal.
         let (old_bytes, new_bytes, is_binary) = if raw_signal {
             (
                 load(old_path, first_map)?,
                 load(&file.path, second_map)?,
                 true,
             )
-        } else if file.status == "renamed" || file.status == "copied" {
+        } else if file.status == "renamed" || file.status == "copied" || is_mode_only {
             let is_binary_bytes = |b: &[u8]| b.contains(&0) || std::str::from_utf8(b).is_err();
             let old = load(old_path, first_map)?;
             let new = load(&file.path, second_map)?;
@@ -4855,21 +5313,22 @@ fn record_diff_content_error(slot: &Rc<RefCell<Option<DiffError>>>, error: DiffE
     }
 }
 
-/// Identify the first whitespace problem on an added line's content (the text
-/// after the leading `+`). Returns `None` for a clean line. Checks Git's
-/// blank-at-eol and space-before-tab defaults.
-fn whitespace_problem(content: &str) -> Option<&'static str> {
+/// Identify all default whitespace problems on an added line's content (the
+/// text after the leading `+`): `blank-at-eol` (`trailing whitespace`) and
+/// `space-before-tab` (`space before tab in indent`), in Git's order.
+fn whitespace_problems(content: &str) -> Vec<&'static str> {
+    let mut errors = Vec::new();
     if content.ends_with(' ') || content.ends_with('\t') {
-        return Some("trailing whitespace");
+        errors.push("trailing whitespace");
     }
     let indent: String = content
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
     if indent.contains(" \t") {
-        return Some("space before tab in indent");
+        errors.push("space before tab in indent");
     }
-    None
+    errors
 }
 
 fn is_leftover_conflict_marker(content: &str) -> bool {
@@ -4949,12 +5408,17 @@ fn check_whitespace_in_file(
         } else if line.starts_with("+++") || line.starts_with("---") {
             // File headers — not content; do not advance.
         } else if let Some(content) = line.strip_prefix('+') {
-            // Added line: check whitespace, then advance the new-file counter.
-            if let Some(msg) = whitespace_problem(content) {
-                problems.push(format!("{path}:{new_lineno}: {msg}"));
-            }
+            // Added line: check conflict markers and whitespace (matching Git's
+            // `checkdiff_consume`: conflict marker line first, then whitespace
+            // warning terminated with `.` followed by the offending `+` line),
+            // then advance the new-file counter.
             if is_leftover_conflict_marker(content) {
                 problems.push(format!("{path}:{new_lineno}: leftover conflict marker"));
+            }
+            let ws_errors = whitespace_problems(content);
+            if !ws_errors.is_empty() {
+                problems.push(format!("{path}:{new_lineno}: {}.", ws_errors.join(", ")));
+                problems.push(format!("+{content}"));
             }
             if trailing_blank_start.is_some_and(|start| new_lineno >= start)
                 && content.trim().is_empty()
@@ -7099,6 +7563,7 @@ async fn diff_text(
         plumbing_stat_with_patch: false,
         patch_with_raw: false,
         patch_with_stat: false,
+        stat_count: None,
         stat_name_width: None,
         inter_hunk_context: None,
         ignore_matching_lines: Vec::new(),
@@ -7291,6 +7756,7 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
         patch_omitted: false,
         omitted_reason: None,
         combined_parents: None,
+        unmerged: false,
     }
 }
 
@@ -7735,6 +8201,7 @@ mod test {
             patch_omitted: false,
             omitted_reason: None,
             combined_parents: None,
+            unmerged: false,
         }
     }
 
@@ -8038,6 +8505,7 @@ mod test {
                 patch_omitted: false,
                 omitted_reason: None,
                 combined_parents: None,
+                unmerged: false,
             }],
             total_insertions: 1,
             total_deletions: 1,
@@ -9159,5 +9627,238 @@ mod tests {
             output.files_omitted > 0,
             "3000 escaped paths must trigger entry budget omission"
         );
+    }
+
+    #[test]
+    fn combined_unmerged_hunks_emit_parent_deletions_and_accurate_headers() {
+        // Shared + per-parent deletions alongside a custom resolution line.
+        let ours = "top\nshared_del\nours_only\nbot\n";
+        let theirs = "top\nshared_del\ntheirs_only\nbot\n";
+        let resolved = "top\nresolved\nbot\n";
+        assert_eq!(
+            render_combined_unmerged_hunks(resolved, ours, theirs, COMBINED_DIFF_CONTEXT),
+            concat!(
+                "@@@ -1,4 -1,4 +1,3 @@@\n",
+                "  top\n",
+                "--shared_del\n",
+                "- ours_only\n",
+                " -theirs_only\n",
+                "++resolved\n",
+                "  bot\n",
+            )
+        );
+
+        // Empty worktree deletes every line from both parents.
+        assert_eq!(
+            render_combined_unmerged_hunks("", ours, theirs, COMBINED_DIFF_CONTEXT),
+            concat!(
+                "@@@ -1,4 -1,4 +1,0 @@@\n",
+                "--top\n",
+                "--shared_del\n",
+                "- ours_only\n",
+                " -theirs_only\n",
+                "--bot\n",
+            )
+        );
+
+        // Interleaved deletions and per-parent retained lines match `git diff`.
+        assert_eq!(
+            render_combined_unmerged_hunks(
+                "ours1\ntheirs2\n",
+                "ours1\nours2\n",
+                "theirs1\ntheirs2\n",
+                COMBINED_DIFF_CONTEXT,
+            ),
+            concat!(
+                "@@@ -1,2 -1,2 +1,2 @@@\n",
+                " -theirs1\n",
+                " +ours1\n",
+                "- ours2\n",
+                "+ theirs2\n",
+            )
+        );
+
+        // Standard conflict markers preserve context and per-parent lines.
+        assert_eq!(
+            render_combined_unmerged_hunks(
+                "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\nbot\n",
+                "top\nours\nbot\n",
+                "top\ntheirs\nbot\n",
+                COMBINED_DIFF_CONTEXT,
+            ),
+            concat!(
+                "@@@ -1,3 -1,3 +1,7 @@@\n",
+                "  top\n",
+                "++<<<<<<< HEAD\n",
+                " +ours\n",
+                "++=======\n",
+                "+ theirs\n",
+                "++>>>>>>> side\n",
+                "  bot\n",
+            )
+        );
+
+        // Multi-hunk file with leading and trailing deletions split by unchanged context.
+        let lead_trail_ours = "ours0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nours9\n";
+        let lead_trail_theirs = "theirs0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\ntheirs9\n";
+        let lead_trail_wt = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\n";
+        assert_eq!(
+            render_combined_unmerged_hunks(
+                lead_trail_wt,
+                lead_trail_ours,
+                lead_trail_theirs,
+                COMBINED_DIFF_CONTEXT,
+            ),
+            concat!(
+                "@@@ -1,4 -1,4 +1,3 @@@\n",
+                "- ours0\n",
+                " -theirs0\n",
+                "  L1\n",
+                "  L2\n",
+                "  L3\n",
+                "@@@ -7,4 -7,4 +6,3 @@@\n",
+                "  L6\n",
+                "  L7\n",
+                "  L8\n",
+                "- ours9\n",
+                " -theirs9\n",
+            )
+        );
+
+        // Dense `--cc` omits an uninteresting hunk matching one parent while keeping
+        // accurate 1-based line numbers in a later interesting hunk.
+        let dense_ours = "1\nours2\n3\n4\n5\n6\n7\n8\nours9\n10\n";
+        let dense_theirs = "1\n3\n4\n5\n6\n7\n8\ntheirs9\n10\n";
+        let dense_wt = "1\n3\n4\n5\n6\n7\n8\nresolved9\n10\n";
+        assert_eq!(
+            render_combined_unmerged_hunks(
+                dense_wt,
+                dense_ours,
+                dense_theirs,
+                COMBINED_DIFF_CONTEXT,
+            ),
+            concat!(
+                "@@@ -6,5 -5,5 +5,5 @@@\n",
+                "  6\n",
+                "  7\n",
+                "  8\n",
+                "- ours9\n",
+                " -theirs9\n",
+                "++resolved9\n",
+                "  10\n",
+            )
+        );
+
+        // Zero-context EOF deletion computes exact counts without underflow.
+        assert_eq!(
+            render_combined_unmerged_hunks("a\nb\n", "a\nb\nours\n", "a\nb\ntheirs\n", 0),
+            "@@@ -3,1 -3,1 +3,0 @@@\n- ours\n -theirs\n"
+        );
+    }
+
+    #[test]
+    fn combined_unmerged_patch_quotes_control_and_special_path_bytes() {
+        let dangerous = Path::new("a\x1b[31mred\nb\rc\t\"\\é.txt");
+        let patch = render_combined_unmerged_patch(
+            dangerous,
+            "1111111",
+            "2222222",
+            "ours\n",
+            "theirs\n",
+            "resolved\n",
+            COMBINED_DIFF_CONTEXT,
+        );
+        let expected_quoted = "\"a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
+        let expected_a = "\"a/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
+        let expected_b = "\"b/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"";
+        let lines: Vec<&str> = patch.lines().collect();
+        assert_eq!(lines[0], format!("diff --cc {expected_quoted}"));
+        assert_eq!(lines[1], "index 1111111,2222222..0000000");
+        assert_eq!(lines[2], format!("--- {expected_a}"));
+        assert_eq!(lines[3], format!("+++ {expected_b}"));
+        assert!(
+            !patch.as_bytes().contains(&0x1b),
+            "rendered combined patch must never contain raw ESC: {patch:?}"
+        );
+        assert!(
+            !patch.as_bytes().contains(&b'\r'),
+            "rendered combined patch must never contain raw CR in headers: {patch:?}"
+        );
+
+        let notice = format_unmerged_path_notice(dangerous);
+        assert_eq!(notice, format!("* Unmerged path {expected_quoted}\n"));
+        assert!(!notice.as_bytes().contains(&0x1b));
+        assert_eq!(notice.matches('\n').count(), 1);
+
+        // Plain ASCII paths remain unquoted.
+        let plain = render_combined_unmerged_patch(
+            Path::new("conflict.txt"),
+            "1111111",
+            "2222222",
+            "ours\n",
+            "theirs\n",
+            "resolved\n",
+            COMBINED_DIFF_CONTEXT,
+        );
+        assert!(plain.starts_with(
+            "diff --cc conflict.txt\nindex 1111111,2222222..0000000\n--- a/conflict.txt\n+++ b/conflict.txt\n"
+        ));
+        assert_eq!(
+            format_unmerged_path_notice(Path::new("conflict.txt")),
+            "* Unmerged path conflict.txt\n"
+        );
+
+        // Custom prefixes and --no-prefix rewrite quoted unmerged headers safely.
+        let mut output = DiffOutput {
+            old_ref: String::new(),
+            new_ref: String::new(),
+            files: vec![DiffFileStat {
+                path: dangerous.to_string_lossy().into_owned(),
+                status: "modified".to_string(),
+                insertions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                raw_diff: patch,
+                rename_from: None,
+                similarity: None,
+                binary: None,
+                check_trailing_blank_start: None,
+                old_id: None,
+                new_id: None,
+                old_mode: None,
+                new_mode: Some(0o100644),
+                patch_omitted: false,
+                omitted_reason: None,
+                combined_parents: Some(vec![CombinedParentMeta {
+                    mode: None,
+                    id: None,
+                    status: 'U',
+                }]),
+                unmerged: true,
+            }],
+            files_changed: 1,
+            total_insertions: 0,
+            total_deletions: 0,
+            external_diff_applied: false,
+            binary_patch: false,
+            files_omitted: 0,
+        };
+        apply_diff_prefixes(
+            &mut output,
+            &DiffPrefixes {
+                source: "OLD/".to_string(),
+                destination: "NEW/".to_string(),
+            },
+        );
+        let rewritten = &output.files[0].raw_diff;
+        assert!(
+            rewritten.contains("--- \"OLD/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"\n"),
+            "custom source prefix must preserve quoting: {rewritten:?}"
+        );
+        assert!(
+            rewritten.contains("+++ \"NEW/a\\033[31mred\\nb\\rc\\t\\\"\\\\\\303\\251.txt\"\n"),
+            "custom destination prefix must preserve quoting: {rewritten:?}"
+        );
+        assert!(!rewritten.as_bytes().contains(&0x1b));
     }
 }

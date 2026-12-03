@@ -87,6 +87,147 @@ EXAMPLES:
     libra fetch origin --notes             Also fetch the file-dependency graph (local Libra source)
     libra --json fetch origin              Structured JSON output for agents";
 
+/// Config key controlling OpenSSH `StrictHostKeyChecking` policy (ADR-SHK-02).
+pub(crate) const SSH_STRICT_HOST_KEY_CHECKING_KEY: &str = "ssh.strictHostKeyChecking";
+
+/// Scope/source where `ssh.strictHostKeyChecking` was resolved or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshPolicyScope {
+    Env,
+    CliOverride,
+    Local,
+    Global,
+    System,
+}
+
+impl SshPolicyScope {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Env => "environment variable LIBRA_SSH_STRICT_HOST_KEY_CHECKING",
+            Self::CliOverride => "command-line (-c) config override",
+            Self::Local => "local repository config",
+            Self::Global => "global config",
+            Self::System => "system config",
+        }
+    }
+
+    pub(crate) fn repair_hint(self, is_read_error: bool) -> &'static str {
+        match (self, is_read_error) {
+            (Self::Env, _) => {
+                "unset LIBRA_SSH_STRICT_HOST_KEY_CHECKING or set it to 'ask', 'yes', 'accept-new', or 'no'"
+            }
+            (Self::CliOverride, _) => {
+                "pass '-c ssh.strictHostKeyChecking=<ask|yes|accept-new|no>' with a valid policy value"
+            }
+            (Self::Local, true) => {
+                "inspect permissions and integrity of the local repository config store for ssh.strictHostKeyChecking"
+            }
+            (Self::Local, false) => {
+                "run 'libra config set --local ssh.strictHostKeyChecking <ask|yes|accept-new|no>' or unset it"
+            }
+            (Self::Global, true) => {
+                "inspect permissions and integrity of the global config store (or LIBRA_CONFIG_GLOBAL_DB) for ssh.strictHostKeyChecking"
+            }
+            (Self::Global, false) => {
+                "run 'libra config set --global ssh.strictHostKeyChecking <ask|yes|accept-new|no>' or unset it"
+            }
+            (Self::System, true) => {
+                "inspect permissions and integrity of the system config store (or LIBRA_CONFIG_SYSTEM_DB) for ssh.strictHostKeyChecking"
+            }
+            (Self::System, false) => {
+                "fix or unset ssh.strictHostKeyChecking in system config ('libra config set --system ssh.strictHostKeyChecking <ask|yes|accept-new|no>')"
+            }
+        }
+    }
+}
+
+/// Typed fail-closed error for `ssh.strictHostKeyChecking` resolution (ADR-SHK-02, SHK-04).
+///
+/// Deliberately omits raw config values, secrets, and raw private filesystem
+/// paths while preserving the config key, identifiable scope/source, and an
+/// actionable check/repair hint.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SshHostKeyPolicyError {
+    #[error(
+        "failed to read 'ssh.strictHostKeyChecking' from {scope}; {hint}",
+        scope = .scope.label(),
+        hint = .scope.repair_hint(true)
+    )]
+    ReadFailed { scope: SshPolicyScope },
+    #[error(
+        "invalid value for 'ssh.strictHostKeyChecking' in {scope} (expected 'ask', 'yes', 'accept-new', or 'no'); {hint}",
+        scope = .scope.label(),
+        hint = .scope.repair_hint(false)
+    )]
+    InvalidValue { scope: SshPolicyScope },
+}
+
+impl SshHostKeyPolicyError {
+    pub(crate) fn key(&self) -> &'static str {
+        SSH_STRICT_HOST_KEY_CHECKING_KEY
+    }
+
+    pub(crate) fn hint(&self) -> &'static str {
+        match self {
+            Self::ReadFailed { scope } => scope.repair_hint(true),
+            Self::InvalidValue { scope } => scope.repair_hint(false),
+        }
+    }
+
+    pub(crate) fn to_cli_error(&self) -> CliError {
+        match self {
+            Self::ReadFailed { .. } => CliError::fatal(self.to_string())
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_hint(self.hint()),
+            Self::InvalidValue { .. } => CliError::fatal(self.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(self.hint()),
+        }
+    }
+}
+
+/// Typed error returned when initializing a [`RemoteClient`] from a remote spec
+/// so callers preserve SSH host-key policy configuration errors instead of
+/// misclassifying them as malformed remote URLs (ADR-SHK-02, SHK-04).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum RemoteClientInitError {
+    #[error("{0}")]
+    SshHostKeyPolicy(#[from] SshHostKeyPolicyError),
+    #[error("{0}")]
+    InvalidSpec(String),
+}
+
+/// Shared mapping from `FetchError::ConfigRead` to `CliError`, preserving
+/// typed `ssh.strictHostKeyChecking` read/invalid-value classification and hint
+/// across `fetch` and `clone`.
+pub(crate) fn map_fetch_config_read_error(key: &str, message: &str, rendered: String) -> CliError {
+    if key == SSH_STRICT_HOST_KEY_CHECKING_KEY {
+        let is_invalid = message.starts_with("invalid value for 'ssh.strictHostKeyChecking'");
+        let code = if is_invalid {
+            StableErrorCode::CliInvalidArguments
+        } else {
+            StableErrorCode::IoReadFailed
+        };
+        let hint = if message.contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING") {
+            SshPolicyScope::Env.repair_hint(!is_invalid)
+        } else if message.contains("command-line (-c)") {
+            SshPolicyScope::CliOverride.repair_hint(!is_invalid)
+        } else if message.contains("local repository config") {
+            SshPolicyScope::Local.repair_hint(!is_invalid)
+        } else if message.contains("global config") {
+            SshPolicyScope::Global.repair_hint(!is_invalid)
+        } else if message.contains("system config") {
+            SshPolicyScope::System.repair_hint(!is_invalid)
+        } else {
+            "inspect or fix ssh.strictHostKeyChecking in your Libra configuration"
+        };
+        return CliError::fatal(message.to_string())
+            .with_stable_code(code)
+            .with_hint(hint);
+    }
+    CliError::fatal(rendered).with_stable_code(StableErrorCode::IoReadFailed)
+}
+
 pub(crate) enum RemoteClient {
     Http(HttpsClient),
     Local(LocalClient),
@@ -108,7 +249,7 @@ impl RemoteClient {
         spec: &str,
         remote: Option<&str>,
         host_key_confirmation: Option<HostKeyConfirmation>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RemoteClientInitError> {
         // ADR-I1048-01: intercept `ext::` before `is_ssh_spec` so denied or
         // external specs never fall through to SCP-style SSH (`host=ext`).
         if crate::internal::protocol::allow_policy::is_ext_spec(spec) {
@@ -119,20 +260,23 @@ impl RemoteClient {
             };
             match crate::internal::protocol::allow_policy::evaluate_ext_policy(local_target).await {
                 Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Deny) => {
-                    return Err("transport 'ext' not allowed".to_string());
+                    return Err(RemoteClientInitError::InvalidSpec(
+                        "transport 'ext' not allowed".to_string(),
+                    ));
                 }
                 Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Allow) => {
-                    let client = SshClient::from_ext_spec(spec)?;
+                    let client = SshClient::from_ext_spec(spec)
+                        .map_err(RemoteClientInitError::InvalidSpec)?;
                     return Ok(Self::Ssh(client));
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => return Err(RemoteClientInitError::InvalidSpec(err.to_string())),
             }
         }
 
         // Check for SSH-style URLs first (before Url::parse which doesn't handle SCP-style)
         if is_ssh_spec(spec) {
             let client = configure_ssh_client(
-                SshClient::from_ssh_spec(spec)?,
+                SshClient::from_ssh_spec(spec).map_err(RemoteClientInitError::InvalidSpec)?,
                 remote,
                 host_key_confirmation,
             )
@@ -143,33 +287,43 @@ impl RemoteClient {
         if let Ok(mut url) = Url::parse(spec) {
             // Convert Windows path like "D:\test\1" to "file:///d:/test/1"
             if url.scheme().len() == 1 {
-                url = Url::parse(&format!("file:///{}:{}", url.scheme(), url.path()))
-                    .map_err(|_| format!("invalid Windows file url: {spec}"))?;
+                url = Url::parse(&format!("file:///{}:{}", url.scheme(), url.path())).map_err(
+                    |_| {
+                        RemoteClientInitError::InvalidSpec(format!(
+                            "invalid Windows file url: {spec}"
+                        ))
+                    },
+                )?;
             }
             match url.scheme() {
                 "http" | "https" => Ok(Self::Http(HttpsClient::from_url(&url))),
                 "file" => {
-                    let path = url
-                        .to_file_path()
-                        .map_err(|_| format!("invalid file url: {spec}"))?;
-                    local_or_bundle_client(path, spec)
+                    let path = url.to_file_path().map_err(|_| {
+                        RemoteClientInitError::InvalidSpec(format!("invalid file url: {spec}"))
+                    })?;
+                    local_or_bundle_client(path, spec).map_err(RemoteClientInitError::InvalidSpec)
                 }
                 "git" => {
                     if url.host_str().is_none() {
-                        return Err(format!("invalid git url '{spec}': missing host"));
+                        return Err(RemoteClientInitError::InvalidSpec(format!(
+                            "invalid git url '{spec}': missing host"
+                        )));
                     }
                     Ok(Self::Git(GitClient::from_url(&url)))
                 }
                 "ssh" => {
                     let client = configure_ssh_client(
-                        SshClient::from_ssh_spec(spec)?,
+                        SshClient::from_ssh_spec(spec)
+                            .map_err(RemoteClientInitError::InvalidSpec)?,
                         remote,
                         host_key_confirmation,
                     )
                     .await?;
                     Ok(Self::Ssh(client))
                 }
-                other => Err(format!("unsupported remote scheme '{other}'")),
+                other => Err(RemoteClientInitError::InvalidSpec(format!(
+                    "unsupported remote scheme '{other}'"
+                ))),
             }
         } else {
             let normalized = spec.trim_end_matches('/');
@@ -179,6 +333,7 @@ impl RemoteClient {
                 normalized
             };
             local_or_bundle_client(PathBuf::from(normalized), spec)
+                .map_err(RemoteClientInitError::InvalidSpec)
         }
     }
 }
@@ -367,12 +522,14 @@ async fn configure_ssh_client(
     mut client: SshClient,
     remote: Option<&str>,
     host_key_confirmation: Option<HostKeyConfirmation>,
-) -> Result<SshClient, String> {
+) -> Result<SshClient, RemoteClientInitError> {
     if let Err(error) = cleanup_expired_vault_ssh_temp_files() {
         tracing::warn!("failed to clean up expired SSH key temp files: {error}");
     }
-    if let Some(mode) = load_ssh_host_key_checking_mode().await {
-        client = client.with_strict_host_key_checking(mode)?;
+    if let Some(mode) = load_ssh_host_key_checking_mode().await? {
+        client = client
+            .with_strict_host_key_checking(mode)
+            .map_err(RemoteClientInitError::InvalidSpec)?;
     }
     if let Some(confirmation) = host_key_confirmation {
         client = client.with_host_key_confirmation(confirmation);
@@ -382,7 +539,10 @@ async fn configure_ssh_client(
     // 1. vault.ssh.<remote>.privkey (vault-encrypted, decrypted to temp file)
     // 2. Legacy filesystem path ~/.libra/ssh-keys/<repo-id>/id_ed25519
     // 3. No explicit key (fall back to system default SSH agent/keys)
-    if let Some(key_file) = try_load_vault_ssh_key_for_remote(remote).await? {
+    if let Some(key_file) = try_load_vault_ssh_key_for_remote(remote)
+        .await
+        .map_err(RemoteClientInitError::InvalidSpec)?
+    {
         client = client.with_temp_key_file(key_file);
     } else if let Some(key_path) = try_load_legacy_ssh_key_path().await {
         client = client.with_key_path(key_path);
@@ -607,45 +767,239 @@ async fn try_load_legacy_ssh_key_path() -> Option<String> {
     }
 }
 
-/// Load host key checking mode from env/config for SSH transport.
+fn normalize_ssh_policy_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "ask" => Some("ask"),
+        "yes" => Some("yes"),
+        "accept-new" => Some("accept-new"),
+        "no" => Some("no"),
+        _ => None,
+    }
+}
+
+fn resolve_global_config_path_strict() -> Result<Option<PathBuf>, SshHostKeyPolicyError> {
+    if let Some(raw) = std::env::var_os("LIBRA_CONFIG_GLOBAL_DB")
+        && !raw.is_empty()
+    {
+        return Ok(Some(PathBuf::from(raw)));
+    }
+    let Some(dir) = crate::internal::config::global_config_dir() else {
+        return Ok(None);
+    };
+    let new_path = dir.join("config.db");
+    match new_path.try_exists() {
+        Ok(true) => Ok(Some(new_path)),
+        Ok(false) => {
+            let Some(legacy_path) = crate::internal::config::legacy_global_config_path() else {
+                return Ok(Some(new_path));
+            };
+            match legacy_path.try_exists() {
+                Ok(true) => Ok(Some(legacy_path)),
+                Ok(false) => Ok(Some(new_path)),
+                Err(_) => Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Global,
+                }),
+            }
+        }
+        Err(_) => Err(SshHostKeyPolicyError::ReadFailed {
+            scope: SshPolicyScope::Global,
+        }),
+    }
+}
+
+fn resolve_system_config_path_strict() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
+        return Some(PathBuf::from(path));
+    }
+    Some(PathBuf::from("/etc/libra/config.db"))
+}
+
+/// Fail-closed cascade resolver for `ssh.strictHostKeyChecking` taking explicit
+/// environment input and database sources (ADR-SHK-02, SHK-04).
 ///
-/// Precedence (ADR-HKT-02), highest first:
-///
+/// Precedence (highest first):
 /// 1. non-empty `LIBRA_SSH_STRICT_HOST_KEY_CHECKING`
-/// 2. local (if a current repository exists) `ssh.strictHostKeyChecking`
-/// 3. global
-/// 4. system
+/// 2. `-c` command-line override
+/// 3. local repository config (if in a repository)
+/// 4. global config
+/// 5. system config
+/// 6. unset -> `Ok(None)` (`SshClient` default `ask`)
 ///
-/// Unset -> `SshClient` default (`ask`).
-///
-/// The strict local -> global -> system cascade lets a first `clone` outside
-/// any repository read an explicit global/system policy (HKT-01). When unset
-/// or empty, the `SshClient` default (`ask`) applies: no `StrictHostKeyChecking`
-/// option is passed to `ssh`, so the user's `~/.ssh/config` governs the policy.
-/// BatchMode is always enabled, so interactive trust and passphrase prompts run
-/// separately. Supported values: `ask`, `yes`, `accept-new`, `no`.
-async fn load_ssh_host_key_checking_mode() -> Option<String> {
-    if let Ok(raw) = std::env::var("LIBRA_SSH_STRICT_HOST_KEY_CHECKING") {
+/// Both config read failures and invalid policy values fail closed with a typed
+/// [`SshHostKeyPolicyError`] naming `ssh.strictHostKeyChecking`, the failing
+/// scope/source, and an actionable hint; neither falls back to `ask`.
+async fn load_ssh_host_key_checking_mode_from_sources(
+    env_value: Option<&str>,
+    sources: crate::internal::config::ProtocolPolicyConfigSources<'_>,
+) -> Result<Option<String>, SshHostKeyPolicyError> {
+    use crate::internal::config::{
+        LocalIdentityTarget, ProtocolPolicyConfigSources, current_cli_config_override_last,
+        read_protocol_policy_config_value_strict_from_sources,
+    };
+
+    if let Some(raw) = env_value {
         let mode = raw.trim();
         if !mode.is_empty() {
-            return Some(mode.to_string());
+            let normalized =
+                normalize_ssh_policy_mode(mode).ok_or(SshHostKeyPolicyError::InvalidValue {
+                    scope: SshPolicyScope::Env,
+                })?;
+            return Ok(Some(normalized.to_string()));
         }
     }
 
-    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
-    match read_cascaded_config_value_strict(
-        LocalIdentityTarget::CurrentRepo,
-        "ssh.strictHostKeyChecking",
-    )
-    .await
-    {
-        Ok(Some(value)) if !value.trim().is_empty() => Some(value),
-        Ok(_) => None,
-        Err(error) => {
-            tracing::debug!("skipping ssh.strictHostKeyChecking resolution: {error}");
-            None
+    if let Some(entry) = current_cli_config_override_last(SSH_STRICT_HOST_KEY_CHECKING_KEY) {
+        let normalized =
+            normalize_ssh_policy_mode(&entry.value).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::CliOverride,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    if !matches!(sources.local, LocalIdentityTarget::None) {
+        let local_sources = ProtocolPolicyConfigSources {
+            local: sources.local,
+            global: None,
+            system: None,
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            local_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::Local,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in local scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Local,
+                });
+            }
         }
     }
+
+    if let Some(global) = sources.global {
+        let global_sources = ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: Some(global),
+            system: None,
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            global_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::Global,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in global scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Global,
+                });
+            }
+        }
+    }
+
+    if let Some(system) = sources.system {
+        let system_sources = ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: None,
+            system: Some(system),
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            system_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::System,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in system scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::System,
+                });
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Load host key checking mode from env/config for SSH transport (ADR-HKT-02, ADR-SHK-02).
+async fn load_ssh_host_key_checking_mode() -> Result<Option<String>, SshHostKeyPolicyError> {
+    let env_raw = std::env::var("LIBRA_SSH_STRICT_HOST_KEY_CHECKING").ok();
+    // Short-circuit on non-empty env var before touching global/system paths.
+    if let Some(raw) = env_raw.as_deref()
+        && !raw.trim().is_empty()
+    {
+        let normalized =
+            normalize_ssh_policy_mode(raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::Env,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    // Check CLI override and local repository scope before inspecting global/system paths,
+    // so a valid higher-precedence value shadows an unreadable lower scope.
+    use crate::internal::config::{
+        LocalIdentityTarget, ProtocolPolicyConfigSources, current_cli_config_override_last,
+    };
+    if let Some(entry) = current_cli_config_override_last(SSH_STRICT_HOST_KEY_CHECKING_KEY) {
+        let normalized =
+            normalize_ssh_policy_mode(&entry.value).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::CliOverride,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    let local_only = ProtocolPolicyConfigSources {
+        local: LocalIdentityTarget::CurrentRepo,
+        global: None,
+        system: None,
+    };
+    if let Some(local_mode) = load_ssh_host_key_checking_mode_from_sources(None, local_only).await?
+    {
+        return Ok(Some(local_mode));
+    }
+
+    let global_path = resolve_global_config_path_strict()?;
+    let system_path = resolve_system_config_path_strict();
+    load_ssh_host_key_checking_mode_from_sources(
+        None,
+        ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: global_path.as_deref(),
+            system: system_path.as_deref(),
+        },
+    )
+    .await
 }
 
 /// Default connect timeout for a network fetch (seconds).
@@ -1209,7 +1563,10 @@ impl From<FetchError> for CliError {
                     "use '<src>:<dst>' with full refs, for example \
                      'refs/heads/main:refs/remotes/origin/main'",
                 ),
-            FetchError::ConfigRead { .. } | FetchError::StorageConfig { .. } => {
+            FetchError::ConfigRead { key, message } => {
+                map_fetch_config_read_error(key, message, error.to_string())
+            }
+            FetchError::StorageConfig { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             FetchError::ObjectFormatMismatch { remote, local } => {
@@ -2218,25 +2575,39 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
     remote_name: Option<&str>,
     host_key_confirmation: Option<HostKeyConfirmation>,
 ) -> Result<(RemoteClient, DiscoveryResult), FetchError> {
-    let remote_client = async {
-        RemoteClient::from_spec_with_remote_and_confirmation(
-            remote_spec,
-            remote_name,
-            host_key_confirmation,
-        )
-        .await?
-        .with_resolved_fetch_timeouts(remote_name)
-        .await
-    }
+    let remote_client = match RemoteClient::from_spec_with_remote_and_confirmation(
+        remote_spec,
+        remote_name,
+        host_key_confirmation,
+    )
     .await
-    .map_err(|message| {
-        let (kind, reason) = classify_remote_spec_error(remote_spec, &message);
-        FetchError::InvalidRemoteSpec {
-            spec: remote_spec.to_string(),
-            kind,
-            reason,
+    {
+        Ok(client) => client
+            .with_resolved_fetch_timeouts(remote_name)
+            .await
+            .map_err(|message| {
+                let (kind, reason) = classify_remote_spec_error(remote_spec, &message);
+                FetchError::InvalidRemoteSpec {
+                    spec: remote_spec.to_string(),
+                    kind,
+                    reason,
+                }
+            })?,
+        Err(RemoteClientInitError::SshHostKeyPolicy(policy)) => {
+            return Err(FetchError::ConfigRead {
+                key: policy.key().to_string(),
+                message: policy.to_string(),
+            });
         }
-    })?;
+        Err(RemoteClientInitError::InvalidSpec(message)) => {
+            let (kind, reason) = classify_remote_spec_error(remote_spec, &message);
+            return Err(FetchError::InvalidRemoteSpec {
+                spec: remote_spec.to_string(),
+                kind,
+                reason,
+            });
+        }
+    };
     // B3-12: reject local-path Git sha256 / unknown / unreadable config before
     // discovery mutates anything. Network Git sha256 remains DEFER-B3-10.
     if let RemoteClient::Local(client) = &remote_client
@@ -2980,7 +3351,13 @@ pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, Fet
     let client =
         RemoteClient::from_spec_with_remote_and_confirmation(&remote.url, Some(&remote_name), None)
             .await
-            .map_err(|message| FetchError::LocalState { message })?;
+            .map_err(|err| match err {
+                RemoteClientInitError::SshHostKeyPolicy(policy) => FetchError::ConfigRead {
+                    key: policy.key().to_string(),
+                    message: policy.to_string(),
+                },
+                RemoteClientInitError::InvalidSpec(message) => FetchError::LocalState { message },
+            })?;
     let hash_kind = git_internal::hash::get_hash_kind();
     let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
     // Local-style transports take the object ids directly; HTTP/SSH would need
@@ -11211,5 +11588,248 @@ mod tests {
 
         assert!(!records_empty_want.is_empty());
         assert_eq!(records_empty_want, records_with_transport);
+    }
+
+    #[tokio::test]
+    async fn ssh_host_key_policy_read_error_returns_error() {
+        use crate::internal::config::{LocalIdentityTarget, ProtocolPolicyConfigSources};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_global = dir.path().join("missing-global.db");
+        let missing_system = dir.path().join("missing-system.db");
+
+        // 1. Missing config files across all scopes return Ok(None), NOT an error.
+        let unset = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect("missing config files must resolve to None");
+        assert_eq!(unset, None);
+
+        // 2. Corrupt/unreadable local, global, and system DBs each return a typed ReadFailed error
+        //    naming ssh.strictHostKeyChecking, the failing scope, and an actionable hint, without
+        //    leaking the raw private path.
+        let corrupt_local = dir.path().join("secret-local-dir/local.db");
+        std::fs::create_dir_all(corrupt_local.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_local, b"not-a-sqlite-or-redb-database").expect("corrupt local");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&corrupt_local),
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("corrupt local DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::Local
+            }
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("ssh.strictHostKeyChecking"), "{msg}");
+        assert!(msg.contains("local repository config"), "{msg}");
+        assert!(!err.hint().is_empty(), "{msg}");
+        assert!(
+            !msg.contains("secret-local-dir"),
+            "must not leak raw private filesystem path: {msg}"
+        );
+
+        let corrupt_global = dir.path().join("secret-global-dir/global.db");
+        std::fs::create_dir_all(corrupt_global.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_global, b"not-a-sqlite-or-redb-database").expect("corrupt global");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&corrupt_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("corrupt global DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::Global
+            }
+        );
+        assert!(err.to_string().contains("global config"));
+        assert!(!err.to_string().contains("secret-global-dir"));
+
+        let corrupt_system = dir.path().join("secret-system-dir/system.db");
+        std::fs::create_dir_all(corrupt_system.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_system, b"not-a-sqlite-or-redb-database").expect("corrupt system");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&corrupt_system),
+            },
+        )
+        .await
+        .expect_err("corrupt system DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::System
+            }
+        );
+        assert!(err.to_string().contains("system config"));
+        assert!(!err.to_string().contains("secret-system-dir"));
+
+        // 3. Explicit non-empty env var takes precedence over broken lower scopes, and invalid env
+        //    value returns InvalidValue without echoing the raw value.
+        let ok_env = super::load_ssh_host_key_checking_mode_from_sources(
+            Some("YES"),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&corrupt_local),
+                global: Some(&corrupt_global),
+                system: Some(&corrupt_system),
+            },
+        )
+        .await
+        .expect("explicit valid env must shadow broken lower scopes");
+        assert_eq!(ok_env.as_deref(), Some("yes"));
+
+        let bad_env = super::load_ssh_host_key_checking_mode_from_sources(
+            Some("secret-invalid-token"),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("invalid env value must fail closed");
+        assert_eq!(
+            bad_env,
+            super::SshHostKeyPolicyError::InvalidValue {
+                scope: super::SshPolicyScope::Env
+            }
+        );
+        let bad_msg = bad_env.to_string();
+        assert!(bad_msg.contains("ssh.strictHostKeyChecking"), "{bad_msg}");
+        assert!(
+            bad_msg.contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING"),
+            "{bad_msg}"
+        );
+        assert!(
+            !bad_msg.contains("secret-invalid-token"),
+            "must not echo raw config value: {bad_msg}"
+        );
+
+        // 4. Invalid values stored in local, global, and system DBs each fail closed with their
+        //    exact scope.
+        #[cfg(feature = "storage-sqlite")]
+        {
+            use crate::internal::{config::ConfigKv, db};
+
+            for (scope, filename) in [
+                (super::SshPolicyScope::Local, "invalid-local.db"),
+                (super::SshPolicyScope::Global, "invalid-global.db"),
+                (super::SshPolicyScope::System, "invalid-system.db"),
+            ] {
+                let db_path = dir.path().join(filename);
+                let conn = db::create_database(db_path.to_str().expect("utf8 db path"))
+                    .await
+                    .expect("create sqlite db");
+                ConfigKv::set_with_conn(
+                    &conn,
+                    super::SSH_STRICT_HOST_KEY_CHECKING_KEY,
+                    "bogus-secret-val",
+                    false,
+                )
+                .await
+                .expect("seed invalid policy");
+                drop(conn);
+
+                let sources = match scope {
+                    super::SshPolicyScope::Local => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::ExplicitDb(&db_path),
+                        global: Some(&missing_global),
+                        system: Some(&missing_system),
+                    },
+                    super::SshPolicyScope::Global => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::None,
+                        global: Some(&db_path),
+                        system: Some(&missing_system),
+                    },
+                    super::SshPolicyScope::System => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::None,
+                        global: Some(&missing_global),
+                        system: Some(&db_path),
+                    },
+                    _ => unreachable!(),
+                };
+                let err = super::load_ssh_host_key_checking_mode_from_sources(None, sources)
+                    .await
+                    .expect_err("invalid policy value must fail closed");
+                assert_eq!(err, super::SshHostKeyPolicyError::InvalidValue { scope });
+                let rendered = err.to_string();
+                assert!(rendered.contains("ssh.strictHostKeyChecking"), "{rendered}");
+                assert!(rendered.contains(scope.label()), "{rendered}");
+                assert!(!rendered.contains("bogus-secret-val"), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_policy_config_error_mapping_fetch() {
+        use crate::utils::error::{CliError, StableErrorCode};
+
+        let read_policy = super::SshHostKeyPolicyError::ReadFailed {
+            scope: super::SshPolicyScope::Global,
+        };
+        let cli_read: CliError = FetchError::ConfigRead {
+            key: read_policy.key().to_string(),
+            message: read_policy.to_string(),
+        }
+        .into();
+        assert_eq!(cli_read.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(cli_read.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_read.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_read.message().contains("global config"));
+        assert!(!cli_read.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&cli_read.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_policy = super::SshHostKeyPolicyError::InvalidValue {
+            scope: super::SshPolicyScope::Local,
+        };
+        let cli_invalid: CliError = FetchError::ConfigRead {
+            key: invalid_policy.key().to_string(),
+            message: invalid_policy.to_string(),
+        }
+        .into();
+        assert_eq!(
+            cli_invalid.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(cli_invalid.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_invalid.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_invalid.message().contains("local repository config"));
+        assert!(!cli_invalid.hints().is_empty());
+        let json_invalid: serde_json::Value =
+            serde_json::from_str(&cli_invalid.render_json()).expect("valid json");
+        assert_eq!(json_invalid["error_code"], "LBR-CLI-002");
+
+        // Ordinary URL error classification must remain unchanged.
+        let url_err: CliError = FetchError::InvalidRemoteSpec {
+            spec: "ftp://example.invalid/repo".to_string(),
+            kind: RemoteSpecErrorKind::UnsupportedScheme,
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        }
+        .into();
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
     }
 }

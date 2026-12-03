@@ -10422,8 +10422,10 @@ fn delete_remote_tracking_branch() {
         let snap_after_ac1 = br09_read_snap(&root);
         assert!(
             !snap_after_ac1.reference.iter().any(|r| {
-                r.0.as_deref() == Some("refs/remotes/origin/feat")
-                    && r.3.as_deref() == Some("origin")
+                matches!(
+                    r.0.as_deref(),
+                    Some("feat") | Some("refs/remotes/origin/feat")
+                ) && r.3.as_deref() == Some("origin")
             }),
             "AC2 reference row for refs/remotes/origin/feat must be absent"
         );
@@ -10436,8 +10438,10 @@ fn delete_remote_tracking_branch() {
         );
         let mut expected_before = snap_before_ac1.clone();
         expected_before.reference.retain(|r| {
-            !(r.0.as_deref() == Some("refs/remotes/origin/feat")
-                && r.3.as_deref() == Some("origin"))
+            !(matches!(
+                r.0.as_deref(),
+                Some("feat") | Some("refs/remotes/origin/feat")
+            ) && r.3.as_deref() == Some("origin"))
         });
         expected_before
             .reflog
@@ -10465,8 +10469,10 @@ fn delete_remote_tracking_branch() {
         let snap_after_ac3 = br09_read_snap(&root);
         assert!(
             !snap_after_ac3.reference.iter().any(|r| {
-                r.0.as_deref() == Some("refs/remotes/origin/feat2")
-                    && r.3.as_deref() == Some("origin")
+                matches!(
+                    r.0.as_deref(),
+                    Some("feat2") | Some("refs/remotes/origin/feat2")
+                ) && r.3.as_deref() == Some("origin")
             }),
             "AC3 reference table must not contain refs/remotes/origin/feat2"
         );
@@ -10540,7 +10546,7 @@ fn delete_remote_tracking_branch_rolls_back_midway_failure() {
     let cases = [
         (
             "AC7",
-            "CREATE TRIGGER br_fi BEFORE DELETE ON reference WHEN OLD.name = 'refs/remotes/origin/feat' AND OLD.remote = 'origin' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;",
+            "CREATE TRIGGER br_fi BEFORE DELETE ON reference WHEN OLD.name IN ('feat', 'refs/remotes/origin/feat') AND OLD.remote = 'origin' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;",
         ),
         (
             "AC8",

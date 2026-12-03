@@ -1,0 +1,17 @@
+{
+  "selector_version": 1,
+  "query_path": "src/auth/login.rs",
+  "expected_source_keys": [
+    "exact-newer-failed",
+    "exact-newer-partial",
+    "exact-newer-aborted",
+    "exact-newer-unknown",
+    "exact-newer-succeeded",
+    "exact-older-failed",
+    "exact-tie-a",
+    "exact-tie-b",
+    "ancestor-near-newer",
+    "ancestor-near-older",
+    "ancestor-far"
+  ]
+}

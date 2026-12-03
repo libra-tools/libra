@@ -11,6 +11,8 @@ libra diff <commit>..<commit> | <commit>...<commit> [--] [<pathspec>...]
 libra diff --staged [<commit>] [<pathspec>...]
 libra diff --old <commit> --new <commit> [<pathspec>...]
 libra diff [--raw | --name-only | --name-status | --numstat | --stat | --shortstat | --summary]
+           [--stat-count=<N>] [--stat-name-width=<N>]
+           [-X[<param>,...] | --dirstat[=<param>,...]]
            [-s | --no-patch] [--exit-code] [--check] [-R] [-z]
 libra diff [--compact-summary] [--diff-filter=<FILTER>] [--full-index]
            [-S <STRING> [--pickaxe-regex] | -G <REGEX>]
@@ -86,7 +88,9 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 单词正则 | | `--word-diff-regex=<REGEX>` | 把每个非重叠 Rust regex 匹配当作词；匹配间文本不参与比较（旧侧分隔符消失，新侧分隔符保留可见）。跨换行匹配在换行处截断。单独使用时隐含 plain mode；显式 `--word-diff=none` 关闭渲染。无效 regex 在 config、progress、textconv、external driver 之前以 `LBR-CLI-002` 失败。 |
 | 单词着色 | | `--color-words[=<REGEX>]` | `--word-diff=color` 的简写，可附同一自定义分词 regex。自动颜色策略下，即使 stdout 被重定向也输出单词颜色；显式全局 `--color=never` 仍禁止 ANSI。只能裸用或使用等号形式；两种 regex 同时给出时，显式 `--word-diff-regex` 优先。 |
 | Numstat | | `--numstat` | 以机器友好的制表符分隔格式显示插入/删除数量。 |
-| Stat | | `--stat` | 显示带 +/- 条形图的 diffstat 摘要。 |
+| Stat | | `--stat` | 显示带 `+/-` 条形图的 diffstat 摘要。二进制文件（新增、修改、删除、重命名或仅 mode 变更）标记为 `Bin`（显示 `Bin <old> -> <new> bytes`，两侧共享同一对象 ID 的精确重命名等情形显示裸 `Bin`；不计入增删行数；`-a`/`--text` 关闭 `Bin`）。未合并索引条目在工作区和 `--staged` diff 中均显示 `<path> \| Unmerged`，且不计入 `files changed` 总数。 |
+| Stat 行数上限 | | `--stat-count=<N>` | 将 `--stat` 显示限制为前 `<N>` 个文件行，有文件被省略时追加尾行 ` ...`（`0` 表示不限）；尾部汇总行仍统计全部文件。隐含 `--stat`。 |
+| Stat 文件名宽度 | | `--stat-name-width=<N>` | 将 `--stat` 的文件名列宽限制为 `<N>` 个显示列（按 Unicode 显示宽度计算），超长路径以 `...` 从左侧截断并尽量对齐到 `/` 边界。隐含 `--stat`。 |
 | Raw 与补丁组合 | | `--patch-with-raw` | `-p --raw` 的同义词：先输出 raw 记录与空行，再输出 unified 补丁。与 `-s`/`--no-patch` 遵循后出现优先语义（`--patch-with-raw --no-patch` 输出为空，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 |
 | Stat 与补丁组合 | | `--patch-with-stat` | `-p --stat` 的同义词：先输出 diffstat 汇总与空行，再输出 unified 补丁。与 `-s`/`--no-patch` 遵循后出现优先语义（`--patch-with-stat --no-patch` 输出为空，`--no-patch --patch-with-stat` 输出 stat + 补丁）。 |
 | 紧凑摘要 | | `--compact-summary` | 输出 `--stat`，并追加 `(new)`、`(gone)` 及 `(+x)`/`(+l)` 等可执行位/符号链接元数据。隐含 `--stat`。 |
@@ -103,12 +107,13 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 忽略行尾回车 | | `--ignore-cr-at-eol` | 忽略行尾回车：CRLF↔LF-only 的变更被丢弃；行尾空格或行中 `\r` 的变更仍显示。最弱空白标志——被 `-w`/`-b`/`--ignore-space-at-eol` 各自涵盖且组合时后者优先。（对 Git 的近似：比较前剥除全部尾部 CR，而非 Git 非传递的「允许各留一个 CR」规则——仅病态多 CR 结尾有别，日常 CRLF 场景与 Git 一致。） |
 | 忽略空白行 | | `--ignore-blank-lines` | 忽略全为空白（真正空）行的变更：仅由增删空行构成的变更不报告（若新增/删除的文件内容全为空行，仍以零计数列出该文件），而紧邻真实编辑的空行则完整显示。重新 diff 受影响文件（故 `--stat`/`--name-only`/`--numstat`/JSON 反映结果）；遵循 `-U<n>`。与空白标志（`-w`/`-b`/`--ignore-space-at-eol`/`--ignore-cr-at-eol`）复合：任一空白标志下全空白行即视为空行（匹配 Git `xdl_blankline`）。 |
 | 忽略匹配行 | `-I <REGEX>` | `--ignore-matching-lines=<REGEX>` | 忽略所有变更行均匹配至少一条给定 REGEX 的变更块（可重复指定；Rust `regex` 方言，带编译大小上限）。当修改文件的全部 hunk 均被抑制时，该文件不出现在 unified diff、`--stat`、`--raw`、`--name-only`、`--name-status` 与 `--exit-code` 中；新增、删除、仅模式变更与未合并条目即使全部内容行均匹配 `-I` 仍保留在 `--stat`、`--raw`、`--name-only`、`--name-status` 与 `--quiet` 中（`-I` 下新增/删除文件的 unified patch 头呈现延后，见 `DEFER-DIFF-16`）。无效或超限正则在扫描/输出前以 `LBR-CLI-002` 失败。 |
+| 目录统计 | `-X[<param>,...]` | `--dirstat[=<param>,...]` | 按目录输出变更分布（可与 `--shortstat`、`--stat`、`--summary` 同时输出）。支持裸 `-X`/`--dirstat`（不吞并后续修订或 pathspec）、粘连短参 `-X<param>,...`（如 `-Xchanges,10`、`-Xcumulative`、`-Xchanges,noncumulative,3`）与 `--dirstat=<param>,...`。参数：`changes`（默认；采用 Git spanhash 字节 damage，纯重排行钳位为 1，精确重命名与仅 mode 变更计 0）、`lines`、`files`、`noncumulative`（默认；低于阈值的子目录向上归并到父目录）、`cumulative` 与百分比阈值（默认 3%，截断到一位小数）。仅列出非顶层目录。 |
 | 按文件目录统计 | | `--dirstat-by-file[=<param>]` | 按**文件数**（而非变更行数）统计目录分布，等价于 `--dirstat=files[,<param>]`（`<param>` 接受同样的 `cumulative`/百分比取值）。 |
 | 累积目录统计 | | `--cumulative` | 等价于 `--dirstat=cumulative`；单独给出时启用 `--dirstat`。`changes`（默认）按字节 damage 统计，`lines` 按增删行数（二进制按每 64 字节折算），`files` 按文件数；只列出非顶层目录，百分比默认阈值 3%（截断到一位小数）。 |
-| Shortstat | | `--shortstat` | 只显示 `--stat` 的汇总行（文件数/插入/删除），零项省略对应子句。 |
+| Shortstat | | `--shortstat` | 只显示 `--stat` 的汇总行（文件数/插入/删除）。与 Git 零项规则一致：有插入无删除时省略 `0 deletions(-)`，有删除无插入时省略 `0 insertions(+)`，插入与删除均为 0 时（如仅 mode 变更或二进制）保留 `0 insertions(+), 0 deletions(-)`，全为未合并条目时输出 `0 files changed`。可与 `--dirstat` 组合（先输出 shortstat，再输出 dirstat）。 |
 | Summary | | `--summary` | 显示创建/删除、已检测重命名及 mode 变更的精简摘要（默认开启重命名检测；`diff.renames=false` 或 `--no-renames` 可关闭）。纯内容修改不产生行。 |
 | No patch | `-s` | `--no-patch` | 抑制 patch（diff 主体）。与 `--patch-with-raw`、`--patch-with-stat`、`--cumulative` 遵循后出现优先语义（`--cumulative --no-patch` 输出为空，`--no-patch --cumulative` 输出累积 dirstat）。与 `--exit-code` 组合做状态检查。 |
-| 空白检查 | | `--check` | 不输出 diff，而是对新增行的安全问题告警：尾随空白、indent 中 space-before-tab、遗留冲突标记、EOF 新增空行。打印 `<path>:<line>: <message>`，发现即退出码 2；优先于其他输出模式。与 `--exit-code` 同时给出时两个状态码**相加**（与 Git 一致）：无可报告为 `0`，有差异但无空白破坏为 `1`，不带 `--exit-code` 的空白破坏为 `2`，既有差异又有空白破坏为 `3`（1 + 2）。 |
+| 空白检查 | | `--check` | 不输出 diff，而是对新增行的安全问题告警：尾随空白、indent 中 space-before-tab、遗留冲突标记、EOF 新增空行。与 Git 输出格式对齐：空白问题打印 `<path>:<line>: <message>.` 并在下一行回显 `+<line>`，冲突标记打印 `<path>:<line>: leftover conflict marker`，EOF 空行打印 `<path>:<line>: new blank line at EOF.`。发现问题即退出码 2；优先于其他输出模式。与 `--exit-code` 同时给出时两个状态码**相加**（与 Git 一致）：无可报告为 `0`，有差异但无空白破坏为 `1`，不带 `--exit-code` 的空白破坏为 `2`，既有差异又有空白破坏为 `3`（1 + 2）。 |
 | 反向 | `-R` | `--reverse` | 交换两侧，使新增变删除、删除变新增（即可撤销该变更的 patch）。 |
 | 文本 | `-a` | `--text` | 把所有文件按文本处理：即便检测为二进制（任一侧含 NUL 字节，或非 UTF-8 内容）也输出内容 diff，抑制 “Binary files … differ” 行。Libra 的 diff 基于文本，故非 UTF-8 改动若经 lossy-UTF-8 转换后相同，仍显示 “Binary files … differ”。 |
 | 二进制 patch | | `--binary` | 对二进制文件输出 `GIT binary patch`（两个方向的 base85 `literal` 块），而非 “Binary files … differ”；隐含 `--full-index`。该补丁有效且可 apply，但压缩字节与 Git 不完全一致（Libra 用不同的 zlib，且始终输出 `literal` 而非 Git 的 literal/delta 取小）。 |
@@ -315,14 +320,15 @@ inexact 重命名所需的仓库 blob 内容读取与 `status` 共用 `ObjectRea
 - `--name-only`
 - `--name-status`
 - `--numstat`
-- `--stat`
+- `--stat`（二进制文件标记 `Bin`，未合并条目标记 `Unmerged`；可用 `--stat-count=<N>` 与 `--stat-name-width=<N>` 控制输出）
 - `--compact-summary`（`--stat` 加 new/gone/可执行位/符号链接注记）
-- `--shortstat`（只有 `--stat` 的汇总行，零项子句省略）
+- `--shortstat`（只有 `--stat` 的汇总行，遵循 Git 零项规则且可与 `--dirstat` 组合）
+- `-X[<param>,...]` / `--dirstat[=<param>,...]`（目录级变更分布，支持 `noncumulative` 低阈值子目录向上归并与粘连 `-X<param>`）
 - `--summary`（精简的 create/delete/rename/mode-change 摘要；重命名默认检测、可显式关闭）
 - `-s` / `--no-patch` 抑制 patch 主体（用于仅状态检查）
 - `--diff-filter=<FILTER>` 将全部输出、JSON 与退出码判断限制到所选变更类型
 - `-z` / `--null` 对 `--raw`/`--name-only`/`--name-status`/`--numstat` 用 NUL 终止记录（raw 重命名与 name-status 路径字段拆为独立 NUL 字段）
-- `--check` 对新增行检测尾随空白、indent 中 space-before-tab、遗留冲突标记和 EOF 新增空行，打印 `<path>:<line>: <message>`，发现即退出码 2；与 `--exit-code` 同时给出时状态码相加（既有差异又有空白破坏为 `3`）
+- `--check` 对新增行检测尾随空白、indent 中 space-before-tab、遗留冲突标记和 EOF 新增空行，输出 Git 兼容的 `<path>:<line>: <message>.` 与 `+<line>` 诊断，发现即退出码 2；与 `--exit-code` 同时给出时状态码相加（既有差异又有空白破坏为 `3`）
 - `-R` / `--reverse` 交换两侧得到反向 diff（新增↔删除）
 - `-a` / `--text` 把所有文件按文本处理：即便检测为二进制也输出内容 diff（抑制 “Binary files … differ”）；`--binary` 则对二进制文件输出 `GIT binary patch`
 - `--no-ext-diff` 本次运行禁用外部 diff 驱动，强制内建引擎；`--ext-diff` 允许已配置的 `diff.external` 外部驱动生成 patch（按 Git GIT_EXTERNAL_DIFF 协议，仅 patch 输出模式；`--stat`/name/numstat/`-s`/`--check` 绕过）
@@ -427,8 +433,9 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 仅名称 | `--name-only` | `--name-only` | `--name-only` |
 | 名称和状态 | `--name-status` | `--name-status` | N/A |
 | 数字统计 | `--numstat` | `--numstat` | `--stat`（组合） |
-| Stat 摘要 | `--stat` | `--stat` | `--stat` |
-| 短统计 | `--shortstat` | `--shortstat` | N/A |
+| Stat 摘要 | `--stat`（`Bin`、`Unmerged`、`--stat-count=<N>`、`--stat-name-width=<N>`） | `--stat`、`--stat-count`、`--stat-name-width` | `--stat` |
+| 短统计 | `--shortstat`（Git 零项规则；可与 `--dirstat` 组合） | `--shortstat` | N/A |
+| 目录统计 | `-X[<param>,...]` / `--dirstat[=<param>,...]`（`changes`/`lines`/`files`、`noncumulative` 归并、`cumulative`） | `-X` / `--dirstat` | N/A |
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw 元数据 | `--raw`（支持 `-z`） | `--raw`（支持 `-z`） | N/A |
 | 变更过滤 | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |
@@ -475,4 +482,4 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 无法读取索引或对象存储 | `LBR-REPO-002` | 128 |
 | 无法读取文件 | `LBR-IO-001` | 128 |
 | 无法写入输出文件 | `LBR-IO-002` | 128 |
-| 已识别但未实现的选项（`--stat-name-width`、带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |
+| 已识别但未实现的选项（带显式阈值的 `-B<n>[/<m>]`/`--break-rewrites=<n>[/<m>]`、`--cc` 非 3+ 修订 raw 形态） | `LBR-UNSUPPORTED-001` | 128 |

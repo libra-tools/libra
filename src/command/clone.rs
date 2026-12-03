@@ -1339,6 +1339,9 @@ fn map_discover_remote_error(source: fetch::FetchError) -> CliError {
         },
         fetch::FetchError::UnsupportedLocalGitSha256 => fetch::map_unsupported_local_git_sha256(),
         fetch::FetchError::GitSourceConfig(error) => fetch::map_git_source_config_error(error),
+        fetch::FetchError::ConfigRead { key, message } => {
+            fetch::map_fetch_config_read_error(key, message, source.to_string())
+        }
         fetch::FetchError::Discovery {
             source: git_error, ..
         } => match git_error {
@@ -1501,6 +1504,9 @@ fn map_fetch_error(source: fetch::FetchError) -> CliError {
         }
         fetch::FetchError::UnsupportedLocalGitSha256 => fetch::map_unsupported_local_git_sha256(),
         fetch::FetchError::GitSourceConfig(error) => fetch::map_git_source_config_error(error),
+        fetch::FetchError::ConfigRead { key, message } => {
+            fetch::map_fetch_config_read_error(key, message, source.to_string())
+        }
         fetch::FetchError::RemoteBranchNotFound { .. } => CliError::fatal(source.to_string())
             .with_stable_code(StableErrorCode::RepoStateInvalid)
             .with_hint("the specified branch does not exist on the remote"),
@@ -4669,5 +4675,51 @@ mod tests {
             Some(&serde_json::json!([])),
             "gitignore_converted must be an empty array, not absent, for bare clones",
         );
+    }
+
+    #[test]
+    fn ssh_policy_config_error_mapping_clone() {
+        let read_err = fetch::SshHostKeyPolicyError::ReadFailed {
+            scope: fetch::SshPolicyScope::Global,
+        };
+        let cli_read = map_discover_remote_error(fetch::FetchError::ConfigRead {
+            key: read_err.key().to_string(),
+            message: read_err.to_string(),
+        });
+        assert_eq!(cli_read.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(cli_read.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_read.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_read.message().contains("global config"));
+        assert!(!cli_read.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&cli_read.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err = fetch::SshHostKeyPolicyError::InvalidValue {
+            scope: fetch::SshPolicyScope::System,
+        };
+        let cli_invalid = map_discover_remote_error(fetch::FetchError::ConfigRead {
+            key: invalid_err.key().to_string(),
+            message: invalid_err.to_string(),
+        });
+        assert_eq!(
+            cli_invalid.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(cli_invalid.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_invalid.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_invalid.message().contains("system config"));
+        assert!(!cli_invalid.hints().is_empty());
+        let json_invalid: serde_json::Value =
+            serde_json::from_str(&cli_invalid.render_json()).expect("valid json");
+        assert_eq!(json_invalid["error_code"], "LBR-CLI-002");
+
+        // Ordinary URL error classification must remain unchanged.
+        let url_err = map_discover_remote_error(fetch::FetchError::InvalidRemoteSpec {
+            spec: "ftp://example.invalid/repo".to_string(),
+            kind: RemoteSpecErrorKind::UnsupportedScheme,
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        });
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
     }
 }

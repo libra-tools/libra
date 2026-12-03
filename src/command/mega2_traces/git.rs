@@ -32,6 +32,18 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Largest PACK the TraceRepo accepts or serves (`max_pack_bytes`).
 pub(crate) const MAX_PACK_BYTES: usize = 536_870_912;
 
+fn map_remote_client_init_error(err: crate::command::fetch::RemoteClientInitError) -> CliError {
+    match err {
+        crate::command::fetch::RemoteClientInitError::SshHostKeyPolicy(policy) => {
+            policy.to_cli_error()
+        }
+        crate::command::fetch::RemoteClientInitError::InvalidSpec(message) => {
+            CliError::fatal(format!("cannot build the traces transport: {message}"))
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+        }
+    }
+}
+
 /// Build a client for `locator_path` on the origin of `remote_url`.
 pub(crate) async fn open_client(
     remote_url: &str,
@@ -55,10 +67,7 @@ pub(crate) async fn open_client(
         crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output),
     )
     .await
-    .map_err(|message| {
-        CliError::fatal(format!("cannot build the traces transport: {message}"))
-            .with_stable_code(StableErrorCode::CliInvalidTarget)
-    })?;
+    .map_err(map_remote_client_init_error)?;
     let client = match client {
         RemoteClient::Ssh(client) => {
             RemoteClient::Ssh(client.with_literal_repo_path(locator_path.to_string()))
@@ -300,5 +309,48 @@ mod tests {
             1,
             "a non-busy refusal is not retried"
         );
+    }
+
+    #[test]
+    fn ssh_policy_config_error_mapping_mega2_traces() {
+        use crate::command::fetch::{RemoteClientInitError, SshHostKeyPolicyError, SshPolicyScope};
+
+        let read_err = map_remote_client_init_error(RemoteClientInitError::SshHostKeyPolicy(
+            SshHostKeyPolicyError::ReadFailed {
+                scope: SshPolicyScope::Global,
+            },
+        ));
+        assert_eq!(read_err.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(read_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(read_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(read_err.message().contains("global config"));
+        assert!(!read_err.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&read_err.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err = map_remote_client_init_error(RemoteClientInitError::SshHostKeyPolicy(
+            SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::Env,
+            },
+        ));
+        assert_eq!(
+            invalid_err.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(invalid_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(invalid_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(
+            invalid_err
+                .message()
+                .contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING")
+        );
+        assert!(!invalid_err.hints().is_empty());
+
+        // Ordinary URL spec error stays CliInvalidTarget.
+        let url_err = map_remote_client_init_error(RemoteClientInitError::InvalidSpec(
+            "unsupported remote scheme 'ftp'".to_string(),
+        ));
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
     }
 }

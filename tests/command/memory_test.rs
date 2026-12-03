@@ -207,6 +207,45 @@ fn list_show_rebuild_roundtrip() {
     );
 }
 
+/// Codex R2 #2: `libra memory recall --limit` must reject `0` and any value
+/// exceeding `MAX_RECALL_LIMIT` (including huge / `usize::MAX` inputs) with
+/// `LBR-CLI-002` before opening storage or allocating.
+#[test]
+fn recall_rejects_zero_and_oversized_limit_with_lbr_cli_002() {
+    let repo = memory_repo();
+    let p = repo.path();
+    let max_plus_one = (libra::internal::ai::memory::MAX_RECALL_LIMIT + 1).to_string();
+    let usize_max = usize::MAX.to_string();
+
+    for bad_limit in [
+        "0",
+        max_plus_one.as_str(),
+        "999999999999",
+        usize_max.as_str(),
+    ] {
+        let run = run_libra_command(
+            &[
+                "memory",
+                "recall",
+                "--path",
+                "README.md",
+                "--limit",
+                bad_limit,
+            ],
+            p,
+        );
+        assert!(
+            !run.status.success(),
+            "`memory recall --limit {bad_limit}` must fail"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "`memory recall --limit {bad_limit}` must emit LBR-CLI-002, got: {stderr}"
+        );
+    }
+}
+
 /// Parse the stdout of a `--json` command invocation into a `serde_json::Value`.
 fn parse_json_stdout(output: &std::process::Output) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&output.stdout);

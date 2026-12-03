@@ -9,7 +9,7 @@
 // The TryFrom<&str> impls are public API and must stay for compatibility.
 #![allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,22 @@ use uuid::Uuid;
 
 /// Namespace for the deterministic Episode `episode_id` (ADR-DM-01).
 pub const MEMORY_EPISODE_NAMESPACE_V1: Uuid = Uuid::from_u128(0x6c62_7261_5f6d_656d_6f72_795f_7631);
+
+/// Canonical producer label for v1-derived Episodes.
+pub(crate) const DEFAULT_EPISODE_PRODUCER: &str = "derived-v1";
+
+/// Convert a persisted producer string into a zero-leak [`Cow<'static, str>`].
+///
+/// The canonical `"derived-v1"` producer borrows the static literal with zero
+/// heap allocation, while any other producer value stays owned for the lifetime
+/// of the [`Episode`] with no permanent heap leak.
+pub(crate) fn producer_cow(value: String) -> Cow<'static, str> {
+    if value == DEFAULT_EPISODE_PRODUCER {
+        Cow::Borrowed(DEFAULT_EPISODE_PRODUCER)
+    } else {
+        Cow::Owned(value)
+    }
+}
 
 /// One of the four durable-fact source kinds (matches the `memory_episode`
 /// CHECK vocabulary).
@@ -153,7 +169,7 @@ pub struct Episode {
     pub title: String,
     pub body: String,
     pub content_digest: String,
-    pub producer: &'static str,
+    pub producer: Cow<'static, str>,
     pub rules_version: i64,
     pub evidence: Vec<EvidenceEdge>,
     pub paths: Vec<PathRow>,
@@ -236,7 +252,7 @@ mod tests {
             title: "title".into(),
             body: "body".into(),
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: Cow::Borrowed(DEFAULT_EPISODE_PRODUCER),
             rules_version: 1,
             evidence: vec![],
             paths: vec![],
@@ -246,6 +262,39 @@ mod tests {
         a.title = "title2".into();
         let d2 = content_digest(&a);
         assert_ne!(d1, d2, "title change must flip digest");
+    }
+
+    #[test]
+    fn producer_cow_borrows_default_and_owns_custom_without_leaking() {
+        let default = producer_cow("derived-v1".to_string());
+        assert!(matches!(default, Cow::Borrowed("derived-v1")));
+
+        let custom = producer_cow("custom-producer-v2".to_string());
+        assert!(matches!(custom, Cow::Owned(ref s) if s == "custom-producer-v2"));
+
+        let ep = Episode {
+            episode_id: episode_id("r", SourceKind::Commit, "c-serde"),
+            repo_id: "r".into(),
+            source_kind: SourceKind::Commit,
+            source_key: "c-serde".into(),
+            outcome: Outcome::Succeeded,
+            actor: None,
+            started_at: 1,
+            ended_at: 2,
+            anchor_commit: None,
+            change_id: None,
+            title: "t".into(),
+            body: "b".into(),
+            content_digest: "d".into(),
+            producer: default,
+            rules_version: 1,
+            evidence: vec![],
+            paths: vec![],
+        };
+        let json = serde_json::to_value(&ep).expect("serialize episode");
+        assert_eq!(json["producer"].as_str(), Some("derived-v1"));
+        let decoded: Episode = serde_json::from_value(json).expect("deserialize episode");
+        assert_eq!(decoded, ep);
     }
 
     #[test]

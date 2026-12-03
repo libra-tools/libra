@@ -1262,6 +1262,31 @@ async fn resolve_upstream_info(
     }))
 }
 
+/// Resolve and render the human-readable upstream tracking status block
+/// (sharing the exact wording used by `libra status`) for `branch_name` at
+/// `local_commit`. Returns `None` when the branch has no upstream or when
+/// tracking metadata cannot be resolved, so callers like `checkout` degrade
+/// gracefully without aborting branch switches (CSR-08 / CSR-28).
+pub(crate) async fn format_branch_tracking_status(
+    branch_name: &str,
+    local_commit: Option<&ObjectHash>,
+) -> Option<String> {
+    let mut warnings = Vec::new();
+    let upstream = resolve_upstream_info(
+        &Head::Branch(branch_name.to_string()),
+        local_commit,
+        &mut warnings,
+    )
+    .await
+    .ok()??;
+    let mut buffer = Vec::new();
+    output::render_upstream_human(&upstream, true, &mut buffer).ok()?;
+    if buffer.is_empty() {
+        return None;
+    }
+    String::from_utf8(buffer).ok()
+}
+
 /// Count how far `local` and `upstream` have diverged for the tracking segment
 /// of `status` and `branch -vv`, as `(ahead, behind)`.
 ///

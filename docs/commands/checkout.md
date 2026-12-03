@@ -8,10 +8,12 @@ Compatible with `git checkout` for common branch operations and explicit path re
 ```
 libra checkout [<branch>]
 libra checkout -
-libra checkout -b <name> [<start-point>]
-libra checkout -B <name> [<start-point>]
+libra checkout -b <name> [--track[=direct|inherit] | --no-track] [<start-point>]
+libra checkout -B <name> [--track[=direct|inherit] | --no-track] [<start-point>]
+libra checkout --track <remote>/<branch>
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
 libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
@@ -33,8 +35,10 @@ When checking out a branch name that does not exist locally but matches a remote
 Path restoration works with **or** without the `--` separator, like Git:
 
 - `libra checkout <path>` restores that path from the index when `<path>` names no branch,
-  tag, or commit but does match a tracked index entry (Git's disambiguation). A token that
-  *does* resolve to a branch keeps the branch meaning.
+  tag, or commit but does match a tracked index entry (Git's disambiguation). This includes
+  `.` (from the repository root or any subdirectory, restoring only tracked files under the
+  current directory while preserving untracked files and leaving refs/reflog untouched) and
+  directory prefixes. A token that *does* resolve to a branch keeps the branch meaning.
 - `libra checkout <tree-ish> <path>` restores the path from that revision (index + worktree).
 - `libra checkout -- <path>` **always** means a path, even when a branch of the same name
   exists — that is what the separator is for. The pathspecs after `--` use the same shared Git-style matcher as `libra restore`: plain prefixes, wildcard pathspecs, and `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic are honored. Wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
@@ -64,10 +68,14 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | `-B` | | `<name>` | Force-create a branch from `[<start-point>]` or the current HEAD and switch to it; resets an existing branch to that commit. `-B <current-branch>` is accepted like Git: it re-points the branch you are on (at HEAD with no start-point, or at the given start-point) and prints `Switched to a new branch`. |
 | | `[<start-point>]` | positional | Optional commit, tag, or branch used with `-b` / `-B` as the new branch tip |
 | | `--orphan` | `<name>` | Create an unborn orphan branch, preserve the index/worktree, and switch HEAD to it. A separate start-point is not supported. A dirty worktree is carried over untouched (Git never switches the tree for `--orphan`), so no clean-tree check is performed and `-f` is accepted but unneeded. |
-| `-d` | `--detach` | | Detach HEAD at the named commit even when it is a branch. With no target, detach at the current HEAD instead of showing the current branch (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128) |
-| `-t` | `--track` | | Set up upstream tracking for the new `-b` / `-B` branch. A remote-tracking start point is tracked by default (DWIM); `--track` additionally tracks a local-branch start point, matching Git's explicit request. A start point that only names a tag or commit is not a valid tracking branch. Remote-HEAD/tracking queries are resolved before creating the branch, and a later `-b`/`-B` failure removes the just-created branch when it is not the current HEAD. |
+| `-d` | `--detach` | | Detach HEAD at the named commit even when it is a branch. With no target, detach at the current HEAD instead of showing the current branch (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128). Mutually exclusive with `-b/-B/--orphan` and `--pathspec-from-file` (`LBR-CLI-002`). Does not print upstream tracking status. |
+| `-t` | `--track` | `[=direct\|inherit]` | Configure upstream tracking when creating or resetting a branch with `-b` / `-B`, or derive and create the local branch from `<remote>/<branch>` when used without `-b` / `-B` (`libra checkout --track origin/main`). Bare `-t` / `--track` is equivalent to `--track=direct` (tracks the start-point directly, using `remote = .` for a local branch). `--track=inherit` copies the upstream configuration of a local start-point branch. Invalid modes fail with `LBR-CLI-002`. When neither `--track` nor `--no-track` is given, `branch.autoSetupMerge` (`true` default, `always`, `inherit`, `false`, `simple`) controls automatic tracking. Overrides `--no-track` (last wins). |
+| | `--no-track` | | Do not configure upstream tracking when creating or resetting a branch, overriding `branch.autoSetupMerge` and any earlier `--track`. |
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the checkout is still refused. |
-| | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. |
+| | `--progress` | | Show progress status. Accepted for Git parity (including `--quiet --progress`); no-op because Libra's checkout never renders a progress meter. Last-wins toggle with `--no-progress`. |
+| | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. Last-wins toggle with `--progress`. |
+| | `--pathspec-from-file` | `<file>` | Read pathspecs from `<file>` instead of command-line arguments (`--pathspec-from-file=-` reads from standard input; empty stdin exits 0 without modifying the repository). Entries are separated by newlines unless `--pathspec-file-nul` is given; reuses `restore`'s shared bounded reader (capped at 16 MiB / 16,777,216 bytes and 100,000 entries; larger inputs fail closed with `LBR-IO-001` before modifying the repository). Mutually exclusive with `--detach`, `-p`/`--patch`, positional pathspecs, and `-b`/`-B`/`--orphan` (`LBR-CLI-002`). |
+| | `--pathspec-file-nul` | | Separate entries read via `--pathspec-from-file` (file or `-` stdin) with NUL bytes instead of newlines. Requires `--pathspec-from-file` (`the option '--pathspec-file-nul' requires '--pathspec-from-file'`, `LBR-CLI-002`). |
 | | `--overlay` | | Check out paths in overlay mode (the default, matching Git): only create or update paths present in the source; tracked paths absent from the source are left alone. Last-wins toggle with `--no-overlay`. Rejected with `LBR-CLI-002` when combined with `-p`/`--patch` (`options '-p' and '--overlay' cannot be used together`) or when switching branches. |
 | | `--no-overlay` | | Do not check out paths in overlay mode: tracked paths missing from the source are removed from both the working tree and the index. `checkout --no-overlay <tag>` resolves both lightweight and annotated tags (with or without `--`) to their target commit/tree so glob pathspecs restore matching files and remove source-absent tracked paths; unknown tags fail with `LBR-CLI-003`. When combined with `--ours`/`--theirs`, removes unmerged working-tree paths that lack the requested conflict stage. Last-wins toggle with `--overlay`. Rejected with `LBR-CLI-002` when switching branches. |
 | `-2` | `--ours` | | Check out stage #2 (ours) from the unmerged index into the working tree for matching paths, leaving the index unmerged. Mutually exclusive with `--theirs`, `<tree-ish>`, `-b`, `-B`, `--orphan`, `--detach`, and `-p`/`--patch` (`LBR-CLI-002`). |
@@ -152,11 +160,22 @@ Show detached HEAD:
 HEAD detached at abc1234d
 ```
 
-Switch to an existing branch:
+Switch to an existing branch writes `Switched to branch '<name>'` to `stderr`. When the branch has an upstream configured (including local `.` upstreams), the tracking status block (matching `libra status`) is written to `stdout`:
 
 ```text
+# stderr:
 Switched to branch 'main'
+
+# stdout (examples):
+Your branch is up to date with 'origin/main'.
+Your branch is behind 'origin/main' by 1 commit, and can be fast-forwarded.
+  (use "libra pull" to update your local branch)
+Your branch and 'origin/main' have diverged,
+and have 1 and 1 different commits each, respectively.
+  (use "libra pull" if you want to integrate the remote branch with yours)
 ```
+
+`--detach` and `--quiet` suppress the tracking status block; `--json` omits it from human text and emits a single valid JSON object. When a configured upstream reference is missing (gone), checkout still succeeds.
 
 Create and switch to a new branch:
 

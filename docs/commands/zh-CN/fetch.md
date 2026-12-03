@@ -436,15 +436,22 @@ Clone 将主机核验指引放在结构化 hints 中；其它命令边界在 mes
 
 ## SSH 认证与捕获诊断
 
-Libra 以 `BatchMode=yes` 启动 SSH（用于非交互、非 TTY、JSON 与 machine 调用方）。
-在人类终端且有效政策为 `ask`（`ssh.strictHostKeyChecking` 未设或为 `ask`）时，
-首次连接未知 SSH 主机会显示与 Git 相容的指纹确认提示；接受后把主机密钥写入你
-OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主机密钥变更则失败
-关闭。Libra 不询问私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。
-主机信任应先通过可信服务商控制台或其它可信渠道核对指纹，再手动更新
-`~/.ssh/known_hosts`；也可以单独建立交互 SSH 连接，核对显示的指纹后才接受。
-`ssh -T git@github.com` 是 GitHub 示例，请使用实际仓库 SSH 用户、主机和端口，
-不要接受未经核验的指纹。
+Libra 在所有场景下**始终**以 `BatchMode=yes` 启动 SSH 传输。未知主机密钥确认是
+独立的 Libra 提示，仅在同时满足以下条件时启用：human 输出模式（排除 `--json` 与
+`--machine`）、`stdin`/`stdout`/`stderr` 全部为真实 TTY（无环境变量绕过）、Libra
+策略与同一 transport 选项下的 OpenSSH `ssh -G` 有效策略均为 `ask`、
+`UserKnownHostsFile` 未被禁用（非 `none` 或 `/dev/null`），且无有效
+`ProxyCommand`/`ProxyJump`。首次连接未知主机时，Libra 以单流 `64 KiB` 有界读取
+运行 `ssh -G` 与 `ssh-keyscan`，完整校验扫描公钥 wire 格式（仅允许 `ssh-ed25519`、
+`ssh-rsa`、`ecdsa-sha2-nistp256/384/521`）并将展示的算法与 SHA-256 指纹同源绑定：
+输入 `yes` 会追加全部已展示的有效密钥，输入单个 SHA-256 指纹（可选忽略大小写的
+`SHA256:` 前缀，Base64 主体**区分大小写**，仅唯一匹配）则只追加该对应密钥，既有
+`known_hosts` 字节保持完整；拒绝、EOF、歧义/未匹配输入或主机密钥变更均
+fail-closed（写入 I/O 失败会提示手动检查可能的部分写入且绝不重试）。Libra 不询问
+私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。主机信任应先通过可信服
+务商控制台或其它可信渠道核对指纹，再接受或手动更新 `~/.ssh/known_hosts`；也可以
+单独建立交互 SSH 连接，核对显示的指纹后才接受。`ssh -T git@github.com` 是 GitHub
+示例，请使用实际仓库 SSH 用户、主机和端口，不要接受未经核验的指纹。
 
 上述严格的 discovery 公钥拒绝使用固定 hint：检查
 `libra config list --ssh-keys`、SSH agent 与仓库权限，并链接
@@ -455,8 +462,12 @@ OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主�
 接受该 SSH discovery 失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
 
 `ssh.strictHostKeyChecking` 保留既有 `ask`、`yes`、`accept-new`、`no` 设置。
-`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定；`BatchMode=yes` 仍禁止
-交互决定。显式设置会转交 SSH，请按仓库需求选择主机信任策略。
+`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定（OpenSSH `ssh -G` 有效策略仍决
+定 Libra 提示是否具备资格）；`BatchMode=yes` 仍禁止 OpenSSH 交互决定。显式设置会
+转交 SSH。任意作用域（环境变量、`-c`、local、global、system）的
+`ssh.strictHostKeyChecking` 配置读取失败或非法值均会在启动 SSH / `ssh-keyscan`
+之前 fail-closed，保留配置错误分类（读取失败 `LBR-IO-001`、非法值 `LBR-CLI-002`）
+并给出键名、作用域与修复提示。请按仓库需求选择主机信任策略。
 
 SSH stderr 在终端会话中也始终捕获，从子程序启动时便持续读取，最多保留64 KiB，
 其余字节继续计数并计算摘要。用户错误只含固定文字与可用的本地退出状态，不

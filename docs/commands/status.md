@@ -180,7 +180,10 @@ The counts are the commits reachable from only one side — the same two numbers
 `libra rev-list --left-right --count <upstream>...HEAD` prints (behind, then ahead). They are
 computed with the painting walk shared with `merge-base`, so merges, criss-cross and date-skewed
 histories count exactly as Git counts them; in a shallow repository the boundary commits are
-treated as roots. When the counts cannot be computed (a commit in either history cannot be read),
+treated as roots. In long human output (shared with `libra checkout` branch switching), a behind
+branch prints `Your branch is behind '<upstream>' by N commit(s), and can be fast-forwarded.` and a
+diverged branch hints `use "libra pull" if you want to integrate the remote branch with yours`,
+separated from following sections by a blank line. When the counts cannot be computed (a commit in either history cannot be read),
 status still succeeds: the short format shows no bracket, porcelain v2 omits `# branch.ab`, the
 long format omits the tracking sentence, JSON reports `ahead`/`behind` as `null`, and a
 `cannot count commits ahead/behind '<upstream>'` warning is emitted (code

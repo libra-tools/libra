@@ -1624,3 +1624,281 @@ fn text_status_unborn_stderr_unchanged() {
         );
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-29 / CO-31): Output flag resolution boundaries around `-c`
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn run_os_args(args: &[std::ffi::OsString], cwd: &Path) -> Output {
+    let home = cwd.join(".libra-test-home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("create test home");
+
+    Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1")
+        .output()
+        .expect("failed to execute libra binary")
+}
+
+#[test]
+fn cfg29_separate_machine_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    let out = run(&["-c", "--machine", "status"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty(), "expected empty stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --machine` operand must NOT enable machine/JSON mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 error; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg29_separate_json_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    let out = run(&["-c", "--json", "status"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty(), "expected empty stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --json` operand must NOT enable JSON mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 error; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg29_joined_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [&["-c--machine", "status"][..], &["-c--json", "status"][..]] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+            "joined operand {args:?} must NOT enable structured mode; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "expected human LBR-CLI-002 for {args:?}; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn cfg29_external_json() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [
+        &["-c", "--machine", "--json", "status"][..],
+        &["--json", "-c", "--machine", "status"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let parsed = stderr_single_json(&out);
+        assert_eq!(parsed["ok"], false, "args={args:?}");
+        assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+        assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+    }
+}
+
+#[test]
+fn cfg29_external_machine() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [
+        &["-c--json", "--machine", "status"][..],
+        &["--machine", "-c--json", "status"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.trim().lines().count(),
+            1,
+            "machine mode must emit single-line NDJSON for {args:?}; stderr={stderr}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+            .unwrap_or_else(|e| panic!("expected NDJSON for {args:?}: {e}; stderr={stderr}"));
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error_code"], "LBR-CLI-002");
+        assert_eq!(parsed["exit_code"], 129);
+    }
+}
+
+#[test]
+fn cfg29_non_utf8_position() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    #[cfg(unix)]
+    let (sep_operand, joined_operand) = {
+        use std::os::unix::ffi::OsStringExt;
+        (
+            std::ffi::OsString::from_vec(b"core.sample=\xff".to_vec()),
+            std::ffi::OsString::from_vec(b"-ccore.sample=\xff".to_vec()),
+        )
+    };
+    #[cfg(windows)]
+    let (sep_operand, joined_operand) = {
+        use std::os::windows::ffi::OsStringExt;
+        let sep: Vec<u16> = "core.sample=".encode_utf16().chain([0xD800]).collect();
+        let joined: Vec<u16> = "-ccore.sample=".encode_utf16().chain([0xD800]).collect();
+        (
+            std::ffi::OsString::from_wide(&sep),
+            std::ffi::OsString::from_wide(&joined),
+        )
+    };
+
+    for args in [
+        vec![
+            std::ffi::OsString::from("-c"),
+            sep_operand,
+            std::ffi::OsString::from("--machine"),
+            std::ffi::OsString::from("status"),
+        ],
+        vec![
+            joined_operand,
+            std::ffi::OsString::from("--machine"),
+            std::ffi::OsString::from("status"),
+        ],
+    ] {
+        let out = run_os_args(&args, temp.path());
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "non-UTF-8 -c + --machine must exit 129; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "must not panic on non-UTF-8 argv: {stderr}"
+        );
+        assert_eq!(
+            stderr.trim().lines().count(),
+            1,
+            "trailing --machine after non-UTF-8 operand must select NDJSON; stderr={stderr}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|e| {
+            panic!("non-UTF-8 operand must not swallow trailing --machine: {e}; stderr={stderr}")
+        });
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error_code"], "LBR-CLI-002");
+        assert_eq!(parsed["exit_code"], 129);
+    }
+}
+
+#[test]
+fn cfg29_local_c() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    // Subcommand local `-c` (e.g. `grep -c`) must NOT swallow a following `--json` / `--machine`.
+    let json_out = run(&["grep", "-c", "--json", "--bogus-flag-557"], temp.path());
+    assert_eq!(json_out.status.code(), Some(129));
+    assert!(json_out.stdout.is_empty());
+    let parsed_json = stderr_single_json(&json_out);
+    assert_eq!(parsed_json["ok"], false);
+    assert_eq!(parsed_json["error_code"], "LBR-CLI-002");
+
+    let machine_out = run(
+        &[
+            "-c",
+            "core.sample=1",
+            "grep",
+            "-c",
+            "--machine",
+            "--bogus-flag-557",
+        ],
+        temp.path(),
+    );
+    assert_eq!(machine_out.status.code(), Some(129));
+    assert!(machine_out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&machine_out.stderr);
+    assert_eq!(
+        stderr.trim().lines().count(),
+        1,
+        "local grep -c must not swallow --machine; stderr={stderr}"
+    );
+    let parsed_machine: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("expected NDJSON error: {e}; stderr={stderr}"));
+    assert_eq!(parsed_machine["ok"], false);
+    assert_eq!(parsed_machine["error_code"], "LBR-CLI-002");
+}
+
+#[test]
+fn cfg31_ui_bad_operand() {
+    let temp = tempdir().expect("tempdir");
+    // `run` uses `env_clear()`, so DISPLAY and WAYLAND_DISPLAY are absent.
+    let out = run(&["-c", "--machine", "ui"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --machine ui` must NOT select machine mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 rejection; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("LBR-UNSUPPORTED-001"),
+        "must reject before GUI launch branch; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg31_ui_json() {
+    let temp = tempdir().expect("tempdir");
+    const SENTINEL: &str = "UI_JSON_SENTINEL_31";
+    let override_arg = format!("user.name={SENTINEL}");
+
+    for args in [
+        &["--json", "-c", override_arg.as_str(), "ui"][..],
+        &["-c", override_arg.as_str(), "--json", "ui"][..],
+        &["-c", override_arg.as_str(), "ui", "--json"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(SENTINEL),
+            "JSON UI rejection must not echo value for {args:?}: {stderr}"
+        );
+        let parsed = stderr_single_json(&out);
+        assert_eq!(parsed["ok"], false, "args={args:?}");
+        assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+        assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+    }
+}

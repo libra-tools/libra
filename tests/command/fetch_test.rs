@@ -968,7 +968,7 @@ async fn test_fetch_ssh_host_key_failure_is_reported() {
 }
 
 /// Non-interactive SSH host-key failure must never prompt, never write
-/// known-hosts, and never invoke `ssh-keyscan` (HKT-02 GC-HKT-01).
+/// known-hosts, and never invoke `ssh-keyscan` (HKT-02 GC-HKT-01, SHK-03).
 #[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env)]
@@ -977,7 +977,6 @@ async fn test_fetch_ssh_host_key_noninteractive_writes_no_trust() {
     let remote_dir = temp_root.path().join("remote.git");
     let repo_dir = temp_root.path().join("libra_repo");
     let key_marker = temp_root.path().join("keyscan_ran");
-    let known_hosts = temp_root.path().join("known_hosts");
     let ssh_script = create_fake_ssh_script(temp_root.path());
     let keyscan_script = create_keyscan_marker_script(temp_root.path(), &key_marker);
 
@@ -995,6 +994,16 @@ async fn test_fetch_ssh_host_key_noninteractive_writes_no_trust() {
     ConfigKv::set("remote.origin.url", &ssh_remote, false)
         .await
         .unwrap();
+
+    // Pre-seed the actual isolated HOME known_hosts used by `libra_command`.
+    let known_hosts = repo_dir
+        .join(".libra-test-home")
+        .join(".ssh")
+        .join("known_hosts");
+    fs::create_dir_all(known_hosts.parent().unwrap()).expect("create isolated .ssh");
+    let sentinel =
+        b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockSentinelKey00000000000000000000000=\n";
+    fs::write(&known_hosts, sentinel).expect("seed known_hosts sentinel");
 
     for extra in [Vec::<&str>::new(), vec!["--json"], vec!["--machine"]] {
         let key_marker_removed = std::fs::remove_file(&key_marker).is_ok();
@@ -1006,7 +1015,8 @@ async fn test_fetch_ssh_host_key_noninteractive_writes_no_trust() {
         command
             .env("LIBRA_SSH_COMMAND", &ssh_script)
             .env("LIBRA_TEST_SSH_FAIL", "hostkey")
-            .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan_script);
+            .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan_script)
+            .env("LIBRA_SSH_HOST_KEY_CONFIRM", "1");
         for arg in &extra {
             command.arg(arg);
         }
@@ -1017,19 +1027,32 @@ async fn test_fetch_ssh_host_key_noninteractive_writes_no_trust() {
         assert_eq!(output.status.code(), Some(128), "{extra:?}: {output:?}");
         let (_, report) = parse_cli_error_stderr(&output.stderr);
         assert_eq!(report.error_code, "LBR-NET-001", "{extra:?}: {report:?}");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            !combined.contains("The authenticity of host")
+                && !combined.contains("key fingerprint is")
+                && !combined.contains("Are you sure you want to continue connecting"),
+            "non-interactive {extra:?} must not emit interactive host-key prompt: {combined}"
+        );
         assert!(
             !key_marker.exists(),
             "non-interactive {extra:?} must not invoke ssh-keyscan"
         );
-        assert!(
-            !known_hosts.exists(),
-            "non-interactive {extra:?} must not write known_hosts"
+        let after = fs::read(&known_hosts).expect("read known_hosts sentinel");
+        assert_eq!(
+            after.as_slice(),
+            sentinel,
+            "non-interactive {extra:?} must preserve isolated HOME known_hosts byte-for-byte"
         );
     }
 }
 
 /// A changed host key must never enter the interactive confirmation path
-/// (ADR-HKT-03): no prompt, no known-hosts write, no keyscan.
+/// (ADR-HKT-03, SHK-03): no prompt, no known-hosts write, no keyscan.
 #[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env)]
@@ -1038,7 +1061,6 @@ async fn test_ssh_changed_host_key_never_prompts() {
     let remote_dir = temp_root.path().join("remote.git");
     let repo_dir = temp_root.path().join("libra_repo");
     let key_marker = temp_root.path().join("keyscan_ran");
-    let known_hosts = temp_root.path().join("known_hosts");
     let ssh_script = create_fake_ssh_script(temp_root.path());
     let keyscan_script = create_keyscan_marker_script(temp_root.path(), &key_marker);
 
@@ -1057,6 +1079,16 @@ async fn test_ssh_changed_host_key_never_prompts() {
         .await
         .unwrap();
 
+    // Pre-seed the actual isolated HOME known_hosts used by `libra_command`.
+    let known_hosts = repo_dir
+        .join(".libra-test-home")
+        .join(".ssh")
+        .join("known_hosts");
+    fs::create_dir_all(known_hosts.parent().unwrap()).expect("create isolated .ssh");
+    let sentinel =
+        b"fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockOldKeySentinel0000000000000000000000=\n";
+    fs::write(&known_hosts, sentinel).expect("seed known_hosts sentinel");
+
     let output = libra_command(&repo_dir)
         .env("LIBRA_SSH_COMMAND", &ssh_script)
         .env("LIBRA_TEST_SSH_FAIL", "changed")
@@ -1067,17 +1099,28 @@ async fn test_ssh_changed_host_key_never_prompts() {
         .expect("run changed-key fetch");
     assert_eq!(output.status.code(), Some(128), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stderr.contains("SSH host identity has changed") || stderr.contains("changed"),
         "changed error must surface, stderr: {stderr}"
     );
+    for text in [stdout.as_ref(), stderr.as_ref()] {
+        assert!(
+            !text.contains("The authenticity of host")
+                && !text.contains("key fingerprint is")
+                && !text.contains("Are you sure you want to continue connecting"),
+            "changed key must not emit interactive prompt: {text}"
+        );
+    }
     assert!(
         !key_marker.exists(),
         "changed key must not invoke ssh-keyscan"
     );
-    assert!(
-        !known_hosts.exists(),
-        "changed key must not write known_hosts"
+    let after = fs::read(&known_hosts).expect("read known_hosts sentinel");
+    assert_eq!(
+        after.as_slice(),
+        sentinel,
+        "changed key must preserve isolated HOME known_hosts byte-for-byte"
     );
 }
 
@@ -1355,6 +1398,208 @@ async fn test_fetch_ssh_resolves_host_key_policy_cascade() {
     assert!(
         !log.contains("StrictHostKeyChecking="),
         "ask must not pass StrictHostKeyChecking, log: {log}"
+    );
+}
+
+/// Corrupt/unreadable strict config or invalid policy values across env, local,
+/// global, and system must fail closed before spawning SSH or `ssh-keyscan`,
+/// preserving config-error classification rather than malformed URL (SHK-04).
+#[cfg(unix)]
+#[test]
+fn test_fetch_ssh_policy_read_error_blocks_transport() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_root = tempdir().expect("temp root");
+    let repo_dir = temp_root.path().join("repo");
+    let home = temp_root.path().join("home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&config_home).expect("mkdir config home");
+
+    let ssh_marker = temp_root.path().join("ssh_ran");
+    let keyscan_marker = temp_root.path().join("keyscan_ran");
+    let ssh_script = temp_root.path().join("marker_ssh.sh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\nprintf 'ran\\n' > '{}'\nexit 0\n",
+            ssh_marker.to_string_lossy()
+        ),
+    )
+    .expect("write marker ssh");
+    fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    let keyscan_script = create_keyscan_marker_script(temp_root.path(), &keyscan_marker);
+
+    let global_db = temp_root.path().join("global.db");
+    let system_db = temp_root.path().join("system.db");
+    let isolated_cmd = |g_db: &Path, s_db: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.current_dir(&repo_dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", g_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", s_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_TEST", "1")
+            .env("LIBRA_SSH_COMMAND", &ssh_script)
+            .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan_script);
+        cmd
+    };
+
+    // Initialize repository and configure an SSH remote without touching process cwd/env.
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .arg("init")
+            .output()
+            .expect("init")
+            .status
+            .success()
+    );
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args(["remote", "add", "origin", "git@fakehost:org/repo.git"])
+            .output()
+            .expect("remote add")
+            .status
+            .success()
+    );
+
+    let assert_blocked =
+        |label: &str, out: &std::process::Output, expected_code: &str, scope_fragment: &str| {
+            assert!(
+                !out.status.success(),
+                "{label}: fetch must fail closed, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !ssh_marker.exists(),
+                "{label}: SSH transport must never be spawned"
+            );
+            assert!(
+                !keyscan_marker.exists(),
+                "{label}: ssh-keyscan must never be spawned"
+            );
+            let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(
+                report.error_code, expected_code,
+                "{label}: expected {expected_code}, got {report:?}\nstderr: {stderr}"
+            );
+            assert_ne!(
+                report.error_code, "LBR-CLI-003",
+                "{label}: must not misclassify as malformed URL"
+            );
+            assert!(
+                stderr.contains("ssh.strictHostKeyChecking"),
+                "{label}: error must name ssh.strictHostKeyChecking, stderr: {stderr}"
+            );
+            assert!(
+                stderr.contains(scope_fragment),
+                "{label}: error must identify scope '{scope_fragment}', stderr: {stderr}"
+            );
+        };
+
+    // 1. Corrupt global DB read failure (--no-prune skips unrelated prune config
+    // cascade so the read fails directly on ssh.strictHostKeyChecking).
+    let corrupt_global = temp_root.path().join("corrupt-global.db");
+    fs::write(&corrupt_global, b"not-a-valid-db").expect("write corrupt global");
+    let out = isolated_cmd(&corrupt_global, &system_db)
+        .args(["fetch", "--no-prune", "origin"])
+        .output()
+        .expect("fetch corrupt global");
+    assert_blocked("corrupt-global", &out, "LBR-IO-001", "global config");
+
+    // 2. Corrupt system DB read failure.
+    let corrupt_system = temp_root.path().join("corrupt-system.db");
+    fs::write(&corrupt_system, b"not-a-valid-db").expect("write corrupt system");
+    let out = isolated_cmd(&global_db, &corrupt_system)
+        .args(["fetch", "--no-prune", "origin"])
+        .output()
+        .expect("fetch corrupt system");
+    assert_blocked("corrupt-system", &out, "LBR-IO-001", "system config");
+
+    // 3. Invalid env policy value.
+    let out = isolated_cmd(&global_db, &system_db)
+        .env("LIBRA_SSH_STRICT_HOST_KEY_CHECKING", "invalid-mode")
+        .args(["fetch", "origin"])
+        .output()
+        .expect("fetch invalid env");
+    assert_blocked(
+        "invalid-env",
+        &out,
+        "LBR-CLI-002",
+        "LIBRA_SSH_STRICT_HOST_KEY_CHECKING",
+    );
+
+    // 4. Invalid system policy value.
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args([
+                "config",
+                "set",
+                "--system",
+                "ssh.strictHostKeyChecking",
+                "bogus-system",
+            ])
+            .output()
+            .expect("seed invalid system")
+            .status
+            .success()
+    );
+    let out = isolated_cmd(&global_db, &system_db)
+        .args(["fetch", "origin"])
+        .output()
+        .expect("fetch invalid system");
+    assert_blocked("invalid-system", &out, "LBR-CLI-002", "system config");
+
+    // 5. Invalid global policy value (overrides system).
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args([
+                "config",
+                "set",
+                "--global",
+                "ssh.strictHostKeyChecking",
+                "bogus-global",
+            ])
+            .output()
+            .expect("seed invalid global")
+            .status
+            .success()
+    );
+    let out = isolated_cmd(&global_db, &system_db)
+        .args(["fetch", "origin"])
+        .output()
+        .expect("fetch invalid global");
+    assert_blocked("invalid-global", &out, "LBR-CLI-002", "global config");
+
+    // 6. Invalid local policy value (overrides global/system).
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args([
+                "config",
+                "set",
+                "--local",
+                "ssh.strictHostKeyChecking",
+                "bogus-local",
+            ])
+            .output()
+            .expect("seed invalid local")
+            .status
+            .success()
+    );
+    let out = isolated_cmd(&global_db, &system_db)
+        .args(["fetch", "origin"])
+        .output()
+        .expect("fetch invalid local");
+    assert_blocked(
+        "invalid-local",
+        &out,
+        "LBR-CLI-002",
+        "local repository config",
     );
 }
 

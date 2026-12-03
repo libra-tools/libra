@@ -40,11 +40,41 @@ pub const MAX_TREE_ENTRIES: usize = 1_000_000;
 /// (such as ephemeral-cache remote storage for `read-tree -n`).
 pub trait TreeObjectReader {
     fn get_tree_object(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError>;
+
+    /// Read a tree object while enforcing a strict maximum decoded payload size
+    /// (`max_bytes`) before or during reading and decompression.
+    ///
+    /// Storage-backed readers (such as [`ClientStorage`]) enforce `max_bytes`
+    /// at the local/remote/tiered storage and decompression layer so oversized
+    /// tree objects fail closed before materializing their full payload.
+    fn get_tree_object_bounded(
+        &self,
+        object_id: &ObjectHash,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, ObjectType), GitError> {
+        let (data, obj_type) = self.get_tree_object(object_id)?;
+        if data.len() > max_bytes {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "tree object {object_id} exceeds raw tree-object byte budget ({} > {max_bytes} bytes)",
+                data.len()
+            )));
+        }
+        Ok((data, obj_type))
+    }
 }
 
 impl TreeObjectReader for ClientStorage {
     fn get_tree_object(&self, object_id: &ObjectHash) -> Result<(Vec<u8>, ObjectType), GitError> {
         self.get_typed(object_id)
+    }
+
+    fn get_tree_object_bounded(
+        &self,
+        object_id: &ObjectHash,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, ObjectType), GitError> {
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        self.get_typed_with_limit(object_id, limit)
     }
 }
 
@@ -857,7 +887,7 @@ fn save_tree_object(tree: &Tree, storage: &ClientStorage) -> Result<(), TreePlum
 /// Iterative depth-first flatten of a tree's leaf entries into `(path, item)`
 /// pairs using a caller-supplied [`TreeObjectReader`], with explicit depth,
 /// entry-count, and ancestor-path cycle protection.
-fn collect_tree_leaves_with_reader<R: TreeObjectReader>(
+pub fn collect_tree_leaves_with_reader<R: TreeObjectReader>(
     tree_id: &ObjectHash,
     prefix: &str,
     reader: &R,
@@ -871,6 +901,16 @@ fn collect_tree_leaves_with_reader<R: TreeObjectReader>(
         MAX_TREE_ENTRIES,
         out,
     )
+}
+
+/// Flatten a tree's leaf entries from a [`ClientStorage`] object store.
+pub fn collect_tree_leaves(
+    tree_id: &ObjectHash,
+    prefix: &str,
+    storage: &ClientStorage,
+    out: &mut Vec<(String, TreeItem)>,
+) -> Result<(), TreePlumbingError> {
+    collect_tree_leaves_with_reader(tree_id, prefix, storage, out)
 }
 
 fn collect_tree_leaves_with_limits<R: TreeObjectReader>(

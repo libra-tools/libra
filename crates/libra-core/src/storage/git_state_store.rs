@@ -1206,6 +1206,53 @@ pub struct MemoryEpisodeSearchDocRecord {
     pub paths_text: String,
 }
 
+/// Maximum normalized byte length permitted for a memory path recall query.
+pub const MAX_MEMORY_RECALL_PATH_BYTES: usize = 4096;
+
+/// Maximum directory component depth permitted for a memory path recall query.
+pub const MAX_MEMORY_RECALL_PATH_DEPTH: usize = 128;
+
+/// Maximum number of hits (`--limit`) permitted for a memory path recall query.
+pub const MAX_MEMORY_RECALL_LIMIT: usize = 500;
+
+/// Maximum number of candidate `memory_episode_path` index entries scanned
+/// during a single memory path recall query before failing closed.
+pub const MAX_MEMORY_RECALL_SCAN_CANDIDATES: usize = 10_000;
+
+/// Complete record bundle for atomically publishing one `memory_episode` along
+/// with its evidence edges, code-path rows, and search document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryEpisodeBundle {
+    pub episode: MemoryEpisodeRecord,
+    pub evidence: Vec<MemoryEpisodeEvidenceRecord>,
+    pub paths: Vec<MemoryEpisodePathRecord>,
+    pub paths_text: String,
+}
+
+/// Scope of existing projected episodes cleared inside an atomic projection
+/// replacement transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryProjectionReplaceScope {
+    /// Remove all existing episodes (and their cascaded child rows) for `repo_id`.
+    AllForRepo,
+    /// Remove only episodes for `repo_id` matching the given `source_kind`.
+    BySourceKind(MemorySourceKind),
+    /// Remove only the specific episode IDs listed for `repo_id`.
+    EpisodeIds(Vec<String>),
+}
+
+/// One bounded path-recall hit returned by
+/// [`GitStateStore::recall_memory_episodes_by_path`], ordered in frozen
+/// `selector_version=1` order with only the winning `<= limit` episodes hydrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryPathRecallMatch {
+    pub match_rank: usize,
+    pub matched_path: MemoryEpisodePathRecord,
+    pub episode: MemoryEpisodeRecord,
+    pub evidence: Vec<MemoryEpisodeEvidenceRecord>,
+    pub paths: Vec<MemoryEpisodePathRecord>,
+}
+
 // =============================================================================
 // Group 8 (`RB-05b` AC4): Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
 // =============================================================================
@@ -1816,6 +1863,193 @@ pub(crate) fn validate_memory_episode_path(rec: &MemoryEpisodePathRecord) -> Sto
     )
 }
 
+pub(crate) fn validate_memory_episode_bundles(
+    bundles: &[MemoryEpisodeBundle],
+    expected_repo_id: Option<&str>,
+) -> StorageResult<()> {
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_unique_keys: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+    for bundle in bundles {
+        validate_memory_episode(&bundle.episode)?;
+        if let Some(repo_id) = expected_repo_id
+            && bundle.episode.repo_id != repo_id
+        {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "memory_episode repo_id mismatch: expected `{repo_id}`, got `{}`",
+                    bundle.episode.repo_id
+                ),
+            });
+        }
+        if !seen_ids.insert(bundle.episode.episode_id.as_str()) {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "duplicate episode_id in memory episode batch".to_string(),
+            });
+        }
+        if !seen_unique_keys.insert((
+            bundle.episode.repo_id.as_str(),
+            bundle.episode.source_kind.as_str(),
+            bundle.episode.source_key.as_str(),
+        )) {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "duplicate (repo_id, source_kind, source_key) in memory episode batch"
+                    .to_string(),
+            });
+        }
+        validate_no_nul(&bundle.paths_text, "memory_episode_search_doc paths_text")?;
+
+        let mut seen_ords: BTreeSet<i64> = BTreeSet::new();
+        for ev in &bundle.evidence {
+            validate_memory_episode_evidence(ev)?;
+            if ev.episode_id != bundle.episode.episode_id {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "memory_episode_evidence episode_id mismatch".to_string(),
+                });
+            }
+            if !seen_ords.insert(ev.ordinal) {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "duplicate ordinal in memory_episode_evidence".to_string(),
+                });
+            }
+        }
+
+        let mut seen_paths: BTreeSet<&[u8]> = BTreeSet::new();
+        for path in &bundle.paths {
+            validate_memory_episode_path(path)?;
+            if path.episode_id != bundle.episode.episode_id {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "memory_episode_path episode_id mismatch".to_string(),
+                });
+            }
+            if !seen_paths.insert(path.code_path.as_slice()) {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "duplicate code_path in memory_episode_path batch".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_memory_recall_limit(limit: usize) -> StorageResult<()> {
+    if limit == 0 || limit > MAX_MEMORY_RECALL_LIMIT {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "memory recall limit {limit} is outside allowed range 1..={MAX_MEMORY_RECALL_LIMIT}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_memory_recall_scan_budget(max_scan_candidates: usize) -> StorageResult<()> {
+    if max_scan_candidates == 0 || max_scan_candidates > MAX_MEMORY_RECALL_SCAN_CANDIDATES {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "memory recall scan candidate budget {max_scan_candidates} is outside allowed range 1..={MAX_MEMORY_RECALL_SCAN_CANDIDATES}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_memory_recall_path(normalized_query_path: &[u8]) -> StorageResult<()> {
+    if normalized_query_path.len() > MAX_MEMORY_RECALL_PATH_BYTES {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "memory recall query path length {} exceeds maximum allowed bytes ({MAX_MEMORY_RECALL_PATH_BYTES})",
+                normalized_query_path.len()
+            ),
+        });
+    }
+    if !normalized_query_path.is_empty() {
+        let depth = normalized_query_path.split(|&b| b == b'/').count();
+        if depth > MAX_MEMORY_RECALL_PATH_DEPTH {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "memory recall query path depth {depth} exceeds maximum allowed depth ({MAX_MEMORY_RECALL_PATH_DEPTH})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Zero-copy ancestor directory prefix enumeration `(rank, prefix_slice)` from
+/// direct directory (`rank = 1`) to farthest non-empty ancestor.
+pub(crate) fn memory_recall_directory_prefixes(query: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut prefixes = Vec::new();
+    if query.is_empty() {
+        return prefixes;
+    }
+    prefixes.push((1usize, query));
+    let mut steps_up = 0usize;
+    let mut current = query;
+    while let Some(slash_pos) = current.iter().rposition(|&b| b == b'/') {
+        let ancestor = &current[..slash_pos];
+        if ancestor.is_empty() {
+            break;
+        }
+        steps_up += 1;
+        prefixes.push((1 + steps_up, ancestor));
+        current = ancestor;
+    }
+    prefixes
+}
+
+/// Build the ordered, disjoint half-open `[lower, upper)` byte ranges covering
+/// all descendants under `prefix/` (`[prefix/, prefix0)`) while excluding
+/// `{prev_prefix} U [prev_prefix/, prev_prefix0)` already scanned in strictly
+/// better ranks.
+///
+/// Ranges are emitted in strictly ascending byte order so every
+/// `memory_episode_path` row is scanned at most once across ranks and
+/// lexicographically smaller `code_path` values always win intra-rank ties.
+pub(crate) fn memory_recall_rank_descendant_ranges(
+    prefix: &[u8],
+    prev_prefix: Option<&[u8]>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut prefix_lower = Vec::with_capacity(prefix.len() + 1);
+    prefix_lower.extend_from_slice(prefix);
+    prefix_lower.push(b'/');
+    let mut prefix_upper = Vec::with_capacity(prefix.len() + 1);
+    prefix_upper.extend_from_slice(prefix);
+    prefix_upper.push(b'0');
+
+    let Some(prev) = prev_prefix else {
+        return vec![(prefix_lower, prefix_upper)];
+    };
+
+    let mut prev_after = Vec::with_capacity(prev.len() + 1);
+    prev_after.extend_from_slice(prev);
+    prev_after.push(0u8);
+    let mut prev_slash = Vec::with_capacity(prev.len() + 1);
+    prev_slash.extend_from_slice(prev);
+    prev_slash.push(b'/');
+    let mut prev_upper = Vec::with_capacity(prev.len() + 1);
+    prev_upper.extend_from_slice(prev);
+    prev_upper.push(b'0');
+
+    let mut ranges = Vec::with_capacity(3);
+    if prefix_lower.as_slice() < prev {
+        ranges.push((prefix_lower, prev.to_vec()));
+    }
+    ranges.push((prev_after, prev_slash));
+    ranges.push((prev_upper, prefix_upper));
+    ranges
+}
+
+/// Frozen `selector_version=1` outcome weight (`failed > partial > aborted > unknown > succeeded`).
+pub(crate) const fn memory_outcome_rank_weight(outcome: MemoryOutcome) -> u8 {
+    match outcome {
+        MemoryOutcome::Failed => 4,
+        MemoryOutcome::Partial => 3,
+        MemoryOutcome::Aborted => 2,
+        MemoryOutcome::Unknown => 1,
+        MemoryOutcome::Succeeded => 0,
+    }
+}
+
 pub(crate) fn validate_approved_permission(rec: &ApprovedPermissionRecord) -> StorageResult<()> {
     validate_non_empty_identifier(&rec.project_id, "approved_permission project_id")?;
     validate_non_empty_identifier(&rec.permission, "approved_permission permission")?;
@@ -1886,6 +2120,13 @@ pub(crate) fn validate_bridge_operation_id(operation_id: &str) -> StorageResult<
 #[must_use]
 pub const fn invert_ended_at(ts: i64) -> u64 {
     !((ts as u64) ^ (1u64 << 63))
+}
+
+/// Exact inverse of [`invert_ended_at`], recovering the original `ended_at`
+/// timestamp from a `MEMORY_BY_PATH` index key.
+#[allow(dead_code)]
+pub const fn uninvert_ended_at(inv: u64) -> i64 {
+    ((!inv) ^ (1u64 << 63)) as i64
 }
 
 // =============================================================================
@@ -2392,6 +2633,59 @@ pub trait GitStateStore: Send + Sync + fmt::Debug {
     async fn list_memory_episode_search_docs(
         &self,
     ) -> StorageResult<Vec<MemoryEpisodeSearchDocRecord>>;
+
+    /// Atomically publishes a batch of memory episode bundles (episode, evidence,
+    /// code paths + secondary path index, and search documents) inside a single
+    /// storage write transaction. On any failure, the transaction aborts cleanly.
+    async fn project_memory_episodes_atomic(
+        &self,
+        bundles: &[MemoryEpisodeBundle],
+    ) -> StorageResult<()>;
+
+    /// Atomically clears scoped existing memory episodes for `repo_id`, writes
+    /// all replacement episode bundles, and updates `memory_projection_state`
+    /// rows inside a single storage write transaction.
+    ///
+    /// On any validation or storage error, the transaction aborts cleanly so no
+    /// partial episodes or stale-masking projection state remain committed.
+    async fn replace_memory_projection_atomic(
+        &self,
+        repo_id: &str,
+        scope: MemoryProjectionReplaceScope,
+        bundles: &[MemoryEpisodeBundle],
+        states: &[MemoryProjectionStateRecord],
+    ) -> StorageResult<()>;
+
+    /// Bounded path-indexed recall for `repo_id` matching `normalized_query_path`
+    /// (exact path, direct directory, or nearest ancestor directory) in frozen
+    /// `selector_version=1` order (`match_rank ASC, ended_at DESC, outcome_weight
+    /// DESC, episode_id ASC`), hydrating at most `limit` winning episodes while
+    /// enforcing the default candidate scan budget ([`MAX_MEMORY_RECALL_SCAN_CANDIDATES`]).
+    async fn recall_memory_episodes_by_path(
+        &self,
+        repo_id: &str,
+        normalized_query_path: &[u8],
+        limit: usize,
+    ) -> StorageResult<Vec<MemoryPathRecallMatch>> {
+        self.recall_memory_episodes_by_path_with_budget(
+            repo_id,
+            normalized_query_path,
+            limit,
+            MAX_MEMORY_RECALL_SCAN_CANDIDATES,
+        )
+        .await
+    }
+
+    /// Same as [`Self::recall_memory_episodes_by_path`] with an explicit
+    /// candidate scan budget (`max_scan_candidates` in
+    /// `1..=MAX_MEMORY_RECALL_SCAN_CANDIDATES`) enforced fail-closed.
+    async fn recall_memory_episodes_by_path_with_budget(
+        &self,
+        repo_id: &str,
+        normalized_query_path: &[u8],
+        limit: usize,
+        max_scan_candidates: usize,
+    ) -> StorageResult<Vec<MemoryPathRecallMatch>>;
 
     // -------------------------------------------------------------------------
     // RB-05b AC4: Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
@@ -5563,5 +5857,22 @@ mod tests {
                 phase: BridgePublicationPhase::Published,
             })
         );
+    }
+
+    #[test]
+    fn memory_recall_scan_budget_rejects_zero_and_over_max() {
+        for valid in [1usize, 5, MAX_MEMORY_RECALL_SCAN_CANDIDATES] {
+            validate_memory_recall_scan_budget(valid)
+                .unwrap_or_else(|err| panic!("budget {valid} must succeed, got: {err}"));
+        }
+        for invalid in [0usize, MAX_MEMORY_RECALL_SCAN_CANDIDATES + 1, usize::MAX] {
+            let err = validate_memory_recall_scan_budget(invalid)
+                .err()
+                .unwrap_or_else(|| panic!("budget {invalid} must fail closed"));
+            assert!(
+                err.to_string().contains("budget"),
+                "expected budget error for {invalid}, got: {err}"
+            );
+        }
     }
 }

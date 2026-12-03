@@ -290,7 +290,11 @@ fn render_human_status(
 
     // Upstream tracking info
     if let Some(upstream) = &data.upstream {
+        let before_len = buffer.len();
         render_upstream_human(upstream, args.show_ahead_behind(), buffer)?;
+        if buffer.len() > before_len && data.has_commits {
+            writeln!(buffer).map_err(write_error)?;
+        }
     }
 
     if let Some(notice) = &data.sequence_notice {
@@ -683,7 +687,7 @@ fn render_merge_state_human(merge_state: &MergeStatusInfo, buffer: &mut Vec<u8>)
     Ok(())
 }
 
-fn render_upstream_human(
+pub(crate) fn render_upstream_human(
     upstream: &UpstreamInfo,
     show_counts: bool,
     buffer: &mut Vec<u8>,
@@ -741,7 +745,7 @@ fn render_upstream_human(
         if show_counts {
             writeln!(
                 buffer,
-                "Your branch is behind '{}' by {} commit{}.",
+                "Your branch is behind '{}' by {} commit{}, and can be fast-forwarded.",
                 upstream.remote_ref,
                 behind,
                 if behind == 1 { "" } else { "s" }
@@ -767,7 +771,7 @@ fn render_upstream_human(
         .map_err(write_error)?;
         writeln!(
             buffer,
-            "  (use \"libra pull\" to merge the remote branch into yours)"
+            "  (use \"libra pull\" if you want to integrate the remote branch with yours)"
         )
         .map_err(write_error)?;
     } else {
@@ -779,7 +783,7 @@ fn render_upstream_human(
         .map_err(write_error)?;
         writeln!(
             buffer,
-            "  (use \"libra pull\" to merge the remote branch into yours)"
+            "  (use \"libra pull\" if you want to integrate the remote branch with yours)"
         )
         .map_err(write_error)?;
     }

@@ -49,7 +49,7 @@ async fn project_episode<C: ConnectionTrait>(
             episode.title.clone().into(),
             episode.body.clone().into(),
             episode.content_digest.clone().into(),
-            episode.producer.into(),
+            episode.producer.as_ref().into(),
             episode.rules_version.into(),
         ],
     ))
@@ -89,6 +89,26 @@ async fn project_episode<C: ConnectionTrait>(
         ))
         .await?;
     }
+
+    let paths_text = episode
+        .paths
+        .iter()
+        .map(|path| super::paths::quote_code_path(&path.code_path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    conn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "INSERT OR REPLACE INTO `memory_episode_search_doc` \
+         (`episode_id`, `title`, `body`, `paths_text`) \
+         VALUES (?, ?, ?, ?)",
+        [
+            episode.episode_id.clone().into(),
+            episode.title.clone().into(),
+            episode.body.clone().into(),
+            paths_text.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -149,28 +169,30 @@ pub async fn rebuild(
     let operations = commit_operations(conn, repo_id).await?;
     let transaction = conn.begin().await?;
 
-    // Clear the repo's projected rows so rebuild converges on the horizon window.
-    for (table, has_episode_id) in [
-        ("memory_episode_path", true),
-        ("memory_episode_evidence", true),
+    // Clear only this repo's `commit` projected rows so commit-only rebuild
+    // converges on the commit horizon window without erasing `agent_session`
+    // (or other source kinds) whose projection state is tracked independently.
+    for table in [
+        "memory_episode_path",
+        "memory_episode_evidence",
+        "memory_episode_search_doc",
     ] {
-        if has_episode_id {
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    transaction.get_database_backend(),
-                    format!(
-                        "DELETE FROM `{table}` WHERE `{table}`.episode_id IN \
-                     (SELECT episode_id FROM `memory_episode` WHERE repo_id = ?)"
-                    ),
-                    [repo_id.to_string().into()],
-                ))
-                .await?;
-        }
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                transaction.get_database_backend(),
+                format!(
+                    "DELETE FROM `{table}` WHERE `{table}`.episode_id IN \
+                     (SELECT episode_id FROM `memory_episode` \
+                      WHERE repo_id = ? AND source_kind = 'commit')"
+                ),
+                [repo_id.to_string().into()],
+            ))
+            .await?;
     }
     transaction
         .execute_raw(Statement::from_sql_and_values(
             transaction.get_database_backend(),
-            "DELETE FROM `memory_episode` WHERE `repo_id` = ?",
+            "DELETE FROM `memory_episode` WHERE `repo_id` = ? AND `source_kind` = 'commit'",
             [repo_id.to_string().into()],
         ))
         .await?;
@@ -217,20 +239,28 @@ pub async fn meta(
     conn: &DatabaseConnection,
     repo_id: &str,
 ) -> Result<Option<(String, bool, i64, i64)>, MemoryError> {
-    read_meta_with_tag(conn, repo_id).await
+    read_meta_for_source(conn, repo_id, "commit").await
 }
 
-async fn read_meta_with_tag(
+/// Read the persisted `agent_session` projection state (`session_meta`, DM-05).
+pub async fn session_meta(
     conn: &DatabaseConnection,
     repo_id: &str,
 ) -> Result<Option<(String, bool, i64, i64)>, MemoryError> {
-    use sea_orm::{ConnectionTrait, Statement};
+    read_meta_for_source(conn, repo_id, "agent_session").await
+}
+
+async fn read_meta_for_source<C: ConnectionTrait>(
+    conn: &C,
+    repo_id: &str,
+    source_kind: &str,
+) -> Result<Option<(String, bool, i64, i64)>, MemoryError> {
     Ok(conn
         .query_one_raw(Statement::from_sql_and_values(
             conn.get_database_backend(),
             "SELECT fingerprint, horizon_truncated, revoked_count, aged_out_count \
-             FROM `memory_projection_state` WHERE repo_id = ? AND source_kind = 'commit'",
-            [repo_id.to_string().into()],
+             FROM `memory_projection_state` WHERE repo_id = ? AND source_kind = ?",
+            [repo_id.to_string().into(), source_kind.to_string().into()],
         ))
         .await?
         .map(|row| {
@@ -245,6 +275,247 @@ async fn read_meta_with_tag(
                 aged_out_count,
             )
         }))
+}
+
+async fn delete_episode_sqlite<C: ConnectionTrait>(
+    conn: &C,
+    episode_id: &str,
+) -> Result<(), MemoryError> {
+    let backend = conn.get_database_backend();
+    for table in [
+        "memory_episode_path",
+        "memory_episode_evidence",
+        "memory_episode_search_doc",
+        "memory_episode",
+    ] {
+        conn.execute_raw(Statement::from_sql_and_values(
+            backend,
+            format!("DELETE FROM `{table}` WHERE `episode_id` = ?"),
+            [episode_id.to_string().into()],
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Incrementally reconcile `agent_session` Episodes in SQLite against `capture_conn`
+/// within `horizon` (plan-20260926 DM-05, GC-DM-03).
+///
+/// Deletes previously projected `agent_session` Episodes that are either:
+/// - **revoked**: no longer satisfy the terminal emitting predicate (e.g. `resume`
+///   set `state = 'active'`, `stopped_at = NULL`), incrementing `revoked_count`; or
+/// - **aged out**: still terminal but displaced outside the top-`horizon` window,
+///   incrementing `aged_out_count`.
+///
+/// Converges to the exact same 4-table projection as a clean same-horizon rebuild.
+pub async fn sync_agent_sessions<C: ConnectionTrait>(
+    proj_conn: &DatabaseConnection,
+    capture_conn: &C,
+    repo_id: &str,
+    horizon: usize,
+) -> Result<RebuildReport, MemoryError> {
+    use std::collections::HashSet;
+
+    let derivation =
+        super::derive_agent_session::derive_agent_session_episodes(capture_conn, repo_id, horizon)
+            .await?;
+    let window_keys: HashSet<&str> = derivation
+        .episodes
+        .iter()
+        .map(|ep| ep.source_key.as_str())
+        .collect();
+
+    let transaction = proj_conn.begin().await?;
+    let backend = transaction.get_database_backend();
+
+    let existing_rows = transaction
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT episode_id, source_key FROM `memory_episode` \
+             WHERE repo_id = ? AND source_kind = 'agent_session'",
+            [repo_id.to_string().into()],
+        ))
+        .await?;
+
+    let mut revoked_count = 0_i64;
+    let mut aged_out_count = 0_i64;
+    for row in existing_rows {
+        let ep_id: String = row.try_get("", "episode_id").unwrap_or_default();
+        let source_key: String = row.try_get("", "source_key").unwrap_or_default();
+        if !window_keys.contains(source_key.as_str()) {
+            if derivation.all_emitting_session_ids.contains(&source_key) {
+                aged_out_count += 1;
+            } else {
+                revoked_count += 1;
+            }
+            delete_episode_sqlite(&transaction, &ep_id).await?;
+        }
+    }
+
+    for episode in &derivation.episodes {
+        project_episode(&transaction, episode).await?;
+    }
+
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT OR REPLACE INTO `memory_projection_state` \
+             (`repo_id`, `source_kind`, `cursor_json`, `fingerprint`, `rules_version`, \
+              `schema_version`, `horizon_truncated`, `revoked_count`, `aged_out_count`, \
+              `rebuilt_at`) VALUES (?, 'agent_session', '{}', ?, 1, 1, ?, ?, ?, \
+              CAST(strftime('%s','now') AS INTEGER))",
+            [
+                repo_id.to_string().into(),
+                derivation.fingerprint.into(),
+                i64::from(derivation.horizon_truncated).into(),
+                revoked_count.into(),
+                aged_out_count.into(),
+            ],
+        ))
+        .await?;
+
+    transaction.commit().await?;
+    Ok(RebuildReport {
+        repo_id: repo_id.to_string(),
+        projected: derivation.episodes.len(),
+        horizon_truncated: derivation.horizon_truncated,
+        revoked_count,
+        aged_out_count,
+    })
+}
+
+/// Rebuild both `commit` and `agent_session` projections atomically in SQLite
+/// (plan-20260926 DM-04/DM-05). Source reads complete before any table mutation.
+pub async fn rebuild_all<C: ConnectionTrait>(
+    proj_conn: &DatabaseConnection,
+    capture_conn: Option<&C>,
+    repo_id: &str,
+    horizon: usize,
+) -> Result<RebuildReport, MemoryError> {
+    use std::collections::HashSet;
+
+    let commit_episodes = derive_commit_episodes(proj_conn, repo_id, horizon).await?;
+    let operations = commit_operations(proj_conn, repo_id).await?;
+    let session_derivation = match capture_conn {
+        Some(conn) => {
+            super::derive_agent_session::derive_agent_session_episodes(conn, repo_id, horizon)
+                .await?
+        }
+        None => super::derive_agent_session::AgentSessionDerivation {
+            episodes: Vec::new(),
+            all_emitting_session_ids: HashSet::new(),
+            fingerprint: super::derive_agent_session::empty_agent_session_fingerprint(),
+            horizon_truncated: false,
+        },
+    };
+    let session_window_keys: HashSet<&str> = session_derivation
+        .episodes
+        .iter()
+        .map(|ep| ep.source_key.as_str())
+        .collect();
+
+    let transaction = proj_conn.begin().await?;
+    let backend = transaction.get_database_backend();
+
+    let existing_sessions = transaction
+        .query_all_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT source_key FROM `memory_episode` \
+             WHERE repo_id = ? AND source_kind = 'agent_session'",
+            [repo_id.to_string().into()],
+        ))
+        .await?;
+    let mut session_revoked_count = 0_i64;
+    let mut session_aged_out_count = 0_i64;
+    for row in existing_sessions {
+        let source_key: String = row.try_get("", "source_key").unwrap_or_default();
+        if !session_window_keys.contains(source_key.as_str()) {
+            if session_derivation
+                .all_emitting_session_ids
+                .contains(&source_key)
+            {
+                session_aged_out_count += 1;
+            } else {
+                session_revoked_count += 1;
+            }
+        }
+    }
+
+    for table in [
+        "memory_episode_path",
+        "memory_episode_evidence",
+        "memory_episode_search_doc",
+    ] {
+        transaction
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "DELETE FROM `{table}` WHERE `{table}`.episode_id IN \
+                     (SELECT episode_id FROM `memory_episode` WHERE repo_id = ?)"
+                ),
+                [repo_id.to_string().into()],
+            ))
+            .await?;
+    }
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "DELETE FROM `memory_episode` WHERE `repo_id` = ?",
+            [repo_id.to_string().into()],
+        ))
+        .await?;
+
+    for episode in &commit_episodes {
+        project_episode(&transaction, episode).await?;
+    }
+    for episode in &session_derivation.episodes {
+        project_episode(&transaction, episode).await?;
+    }
+
+    let commit_fp = commit_fingerprint(&operations);
+    let commit_truncated = commit_episodes.len() >= horizon;
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT OR REPLACE INTO `memory_projection_state` \
+             (`repo_id`, `source_kind`, `cursor_json`, `fingerprint`, `rules_version`, \
+              `schema_version`, `horizon_truncated`, `revoked_count`, `aged_out_count`, \
+              `rebuilt_at`) VALUES (?, 'commit', '{}', ?, 1, 1, ?, 0, 0, \
+              CAST(strftime('%s','now') AS INTEGER))",
+            [
+                repo_id.to_string().into(),
+                commit_fp.into(),
+                i64::from(commit_truncated).into(),
+            ],
+        ))
+        .await?;
+
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT OR REPLACE INTO `memory_projection_state` \
+             (`repo_id`, `source_kind`, `cursor_json`, `fingerprint`, `rules_version`, \
+              `schema_version`, `horizon_truncated`, `revoked_count`, `aged_out_count`, \
+              `rebuilt_at`) VALUES (?, 'agent_session', '{}', ?, 1, 1, ?, ?, ?, \
+              CAST(strftime('%s','now') AS INTEGER))",
+            [
+                repo_id.to_string().into(),
+                session_derivation.fingerprint.into(),
+                i64::from(session_derivation.horizon_truncated).into(),
+                session_revoked_count.into(),
+                session_aged_out_count.into(),
+            ],
+        ))
+        .await?;
+
+    transaction.commit().await?;
+    Ok(RebuildReport {
+        repo_id: repo_id.to_string(),
+        projected: commit_episodes.len() + session_derivation.episodes.len(),
+        horizon_truncated: commit_truncated || session_derivation.horizon_truncated,
+        revoked_count: session_revoked_count,
+        aged_out_count: session_aged_out_count,
+    })
 }
 
 /// Read the horizon-window operation set (op_id, status, end_ts).
@@ -312,15 +583,9 @@ fn to_storage_outcome(outcome: super::episode::Outcome) -> crate::storage::Memor
 }
 
 #[allow(dead_code)]
-struct PreparedMemoryEpisode {
-    episode: crate::storage::MemoryEpisodeRecord,
-    evidence: Vec<crate::storage::MemoryEpisodeEvidenceRecord>,
-    paths: Vec<crate::storage::MemoryEpisodePathRecord>,
-    paths_text: String,
-}
-
-#[allow(dead_code)]
-fn prepare_episode_records(episode: &Episode) -> Result<PreparedMemoryEpisode, MemoryError> {
+fn prepare_episode_bundle(
+    episode: &Episode,
+) -> Result<crate::storage::MemoryEpisodeBundle, MemoryError> {
     let ep_rec = crate::storage::MemoryEpisodeRecord {
         episode_id: episode.episode_id.clone(),
         repo_id: episode.repo_id.clone(),
@@ -367,7 +632,7 @@ fn prepare_episode_records(episode: &Episode) -> Result<PreparedMemoryEpisode, M
         });
     }
 
-    Ok(PreparedMemoryEpisode {
+    Ok(crate::storage::MemoryEpisodeBundle {
         episode: ep_rec,
         evidence: ev_recs,
         paths: path_recs,
@@ -376,44 +641,27 @@ fn prepare_episode_records(episode: &Episode) -> Result<PreparedMemoryEpisode, M
 }
 
 /// Persist projected `Episode` rows (including evidence, path index, and search
-/// documents) into a backend-agnostic [`crate::storage::GitStateStore`].
+/// documents) atomically inside a single transaction on a backend-agnostic
+/// [`crate::storage::GitStateStore`].
 #[allow(dead_code)]
 pub async fn project_episodes_with_store(
     state_store: &dyn crate::storage::GitStateStore,
     episodes: &[Episode],
 ) -> Result<(), MemoryError> {
-    let mut prepared = Vec::with_capacity(episodes.len());
+    let mut bundles = Vec::with_capacity(episodes.len());
     for episode in episodes {
-        prepared.push(prepare_episode_records(episode)?);
+        bundles.push(prepare_episode_bundle(episode)?);
     }
-
-    for item in &prepared {
-        // Clear any prior episode + cascaded evidence/path/search_doc rows so
-        // replacements never leave orphaned children behind.
-        let _ = state_store
-            .delete_memory_episode(&item.episode.episode_id)
-            .await?;
-        state_store.upsert_memory_episode(&item.episode).await?;
-        state_store
-            .replace_memory_episode_evidence(&item.episode.episode_id, &item.evidence)
-            .await?;
-        for path in &item.paths {
-            state_store.upsert_memory_episode_path(path).await?;
-        }
-        let _ = state_store
-            .upsert_memory_episode_search_doc(
-                &item.episode.episode_id,
-                &item.episode.title,
-                &item.episode.body,
-                &item.paths_text,
-            )
-            .await?;
-    }
+    state_store.project_memory_episodes_atomic(&bundles).await?;
     Ok(())
 }
 
-/// Rebuild the commit memory projection for `repo_id` from scratch on a
-/// backend-agnostic [`crate::storage::GitStateStore`].
+/// Rebuild the commit memory projection for `repo_id` from scratch atomically
+/// on a backend-agnostic [`crate::storage::GitStateStore`].
+///
+/// Clears prior episodes, inserts all replacement episodes/evidence/paths/search
+/// docs, and persists `memory_projection_state` inside a single storage write
+/// transaction so a failure leaves the prior projection and state intact.
 #[allow(dead_code)]
 pub async fn rebuild_with_store(
     state_store: &dyn crate::storage::GitStateStore,
@@ -426,12 +674,10 @@ pub async fn rebuild_with_store(
             .await?;
     let operations = commit_operations_with_store(state_store, repo_id).await?;
 
-    let existing = state_store.list_memory_episodes(repo_id).await?;
-    for old in existing {
-        let _ = state_store.delete_memory_episode(&old.episode_id).await?;
+    let mut bundles = Vec::with_capacity(episodes.len());
+    for episode in &episodes {
+        bundles.push(prepare_episode_bundle(episode)?);
     }
-
-    project_episodes_with_store(state_store, &episodes).await?;
 
     let projected = episodes.len();
     let fingerprint = commit_fingerprint(&operations);
@@ -456,7 +702,16 @@ pub async fn rebuild_with_store(
         aged_out_count: report.aged_out_count,
         rebuilt_at: chrono::Utc::now().timestamp(),
     };
-    state_store.upsert_memory_projection_state(&state).await?;
+    state_store
+        .replace_memory_projection_atomic(
+            repo_id,
+            crate::storage::MemoryProjectionReplaceScope::BySourceKind(
+                crate::storage::MemorySourceKind::Commit,
+            ),
+            &bundles,
+            &[state],
+        )
+        .await?;
 
     Ok(report)
 }
@@ -479,6 +734,211 @@ pub async fn meta_with_store(
             row.aged_out_count,
         )
     }))
+}
+
+/// Read the persisted `agent_session` projection state metadata from a
+/// [`crate::storage::GitStateStore`] (DM-05).
+pub async fn session_meta_with_store(
+    state_store: &dyn crate::storage::GitStateStore,
+    repo_id: &str,
+) -> Result<Option<(String, bool, i64, i64)>, MemoryError> {
+    let state = state_store
+        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::AgentSession)
+        .await?;
+    Ok(state.map(|row| {
+        (
+            row.fingerprint,
+            row.horizon_truncated,
+            row.revoked_count,
+            row.aged_out_count,
+        )
+    }))
+}
+
+/// Incrementally reconcile `agent_session` Episodes on a backend-agnostic
+/// [`crate::storage::GitStateStore`] against [`crate::storage::CaptureStore`]
+/// within `horizon` (DM-05, GC-DM-03).
+pub async fn sync_agent_sessions_with_store(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: &dyn crate::storage::CaptureStore,
+    repo_id: &str,
+    horizon: usize,
+) -> Result<RebuildReport, MemoryError> {
+    use std::collections::HashSet;
+
+    let derivation = super::derive_agent_session::derive_agent_session_episodes_with_store(
+        capture_store,
+        repo_id,
+        horizon,
+    )
+    .await?;
+    let window_keys: HashSet<&str> = derivation
+        .episodes
+        .iter()
+        .map(|ep| ep.source_key.as_str())
+        .collect();
+
+    let existing = state_store.list_memory_episodes(repo_id).await?;
+    let mut revoked_count = 0_i64;
+    let mut aged_out_count = 0_i64;
+    for old in existing {
+        if old.source_kind != crate::storage::MemorySourceKind::AgentSession {
+            continue;
+        }
+        if !window_keys.contains(old.source_key.as_str()) {
+            if derivation
+                .all_emitting_session_ids
+                .contains(&old.source_key)
+            {
+                aged_out_count += 1;
+            } else {
+                revoked_count += 1;
+            }
+        }
+    }
+
+    let mut bundles = Vec::with_capacity(derivation.episodes.len());
+    for episode in &derivation.episodes {
+        bundles.push(prepare_episode_bundle(episode)?);
+    }
+
+    let state = crate::storage::MemoryProjectionStateRecord {
+        repo_id: repo_id.to_string(),
+        source_kind: crate::storage::MemorySourceKind::AgentSession,
+        cursor_json: "{}".to_string(),
+        fingerprint: derivation.fingerprint,
+        rules_version: 1,
+        schema_version: 1,
+        horizon_truncated: derivation.horizon_truncated,
+        revoked_count,
+        aged_out_count,
+        rebuilt_at: chrono::Utc::now().timestamp(),
+    };
+    state_store
+        .replace_memory_projection_atomic(
+            repo_id,
+            crate::storage::MemoryProjectionReplaceScope::BySourceKind(
+                crate::storage::MemorySourceKind::AgentSession,
+            ),
+            &bundles,
+            &[state],
+        )
+        .await?;
+
+    Ok(RebuildReport {
+        repo_id: repo_id.to_string(),
+        projected: derivation.episodes.len(),
+        horizon_truncated: derivation.horizon_truncated,
+        revoked_count,
+        aged_out_count,
+    })
+}
+
+/// Rebuild both `commit` and `agent_session` memory projections atomically on a
+/// backend-agnostic [`crate::storage::GitStateStore`] + optional
+/// [`crate::storage::CaptureStore`] (Redb and SQLite).
+pub async fn rebuild_all_with_store(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: Option<&dyn crate::storage::CaptureStore>,
+    repo_id: &str,
+    horizon: usize,
+) -> Result<RebuildReport, MemoryError> {
+    use std::collections::HashSet;
+
+    let commit_episodes =
+        super::derive_commit::derive_commit_episodes_with_store(state_store, repo_id, horizon)
+            .await?;
+    let operations = commit_operations_with_store(state_store, repo_id).await?;
+    let session_derivation = match capture_store {
+        Some(capture) => {
+            super::derive_agent_session::derive_agent_session_episodes_with_store(
+                capture, repo_id, horizon,
+            )
+            .await?
+        }
+        None => super::derive_agent_session::AgentSessionDerivation {
+            episodes: Vec::new(),
+            all_emitting_session_ids: HashSet::new(),
+            fingerprint: super::derive_agent_session::empty_agent_session_fingerprint(),
+            horizon_truncated: false,
+        },
+    };
+    let session_window_keys: HashSet<&str> = session_derivation
+        .episodes
+        .iter()
+        .map(|ep| ep.source_key.as_str())
+        .collect();
+
+    let existing = state_store.list_memory_episodes(repo_id).await?;
+    let mut session_revoked_count = 0_i64;
+    let mut session_aged_out_count = 0_i64;
+    for old in &existing {
+        if old.source_kind == crate::storage::MemorySourceKind::AgentSession
+            && !session_window_keys.contains(old.source_key.as_str())
+        {
+            if session_derivation
+                .all_emitting_session_ids
+                .contains(&old.source_key)
+            {
+                session_aged_out_count += 1;
+            } else {
+                session_revoked_count += 1;
+            }
+        }
+    }
+
+    let mut bundles = Vec::with_capacity(commit_episodes.len() + session_derivation.episodes.len());
+    for episode in &commit_episodes {
+        bundles.push(prepare_episode_bundle(episode)?);
+    }
+    for episode in &session_derivation.episodes {
+        bundles.push(prepare_episode_bundle(episode)?);
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let commit_truncated = commit_episodes.len() >= horizon;
+    let commit_state = crate::storage::MemoryProjectionStateRecord {
+        repo_id: repo_id.to_string(),
+        source_kind: crate::storage::MemorySourceKind::Commit,
+        cursor_json: "{}".to_string(),
+        fingerprint: commit_fingerprint(&operations),
+        rules_version: 1,
+        schema_version: 1,
+        horizon_truncated: commit_truncated,
+        revoked_count: 0,
+        aged_out_count: 0,
+        rebuilt_at: now,
+    };
+
+    let session_state = crate::storage::MemoryProjectionStateRecord {
+        repo_id: repo_id.to_string(),
+        source_kind: crate::storage::MemorySourceKind::AgentSession,
+        cursor_json: "{}".to_string(),
+        fingerprint: session_derivation.fingerprint,
+        rules_version: 1,
+        schema_version: 1,
+        horizon_truncated: session_derivation.horizon_truncated,
+        revoked_count: session_revoked_count,
+        aged_out_count: session_aged_out_count,
+        rebuilt_at: now,
+    };
+
+    state_store
+        .replace_memory_projection_atomic(
+            repo_id,
+            crate::storage::MemoryProjectionReplaceScope::AllForRepo,
+            &bundles,
+            &[commit_state, session_state],
+        )
+        .await?;
+
+    Ok(RebuildReport {
+        repo_id: repo_id.to_string(),
+        projected: commit_episodes.len() + session_derivation.episodes.len(),
+        horizon_truncated: commit_truncated || session_derivation.horizon_truncated,
+        revoked_count: session_revoked_count,
+        aged_out_count: session_aged_out_count,
+    })
 }
 
 /// Read the horizon-window operation set `(op_id, status, end_ts)` for `repo_id`
@@ -542,7 +1002,7 @@ mod atomicity_tests {
             title: format!("old {key}"),
             body: "original".to_string(),
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: std::borrow::Cow::Borrowed("derived-v1"),
             rules_version: 1,
             evidence: vec![EvidenceEdge {
                 kind: "commit".to_string(),
@@ -584,7 +1044,7 @@ mod atomicity_tests {
 
     async fn seed(db: &DatabaseConnection) {
         project_episodes(db, &[episode("saved")]).await.unwrap();
-        db.execute_unprepared("INSERT INTO memory_episode_search_doc (episode_id, title, body, paths_text) SELECT episode_id, title, body, 'src/lib.rs' FROM memory_episode").await.unwrap();
+        db.execute_unprepared("INSERT OR REPLACE INTO memory_episode_search_doc (episode_id, title, body, paths_text) SELECT episode_id, title, body, 'src/lib.rs' FROM memory_episode").await.unwrap();
         db.execute_unprepared("INSERT INTO memory_projection_state VALUES ('repo', 'commit', '{}', 'previous-generation', 1, 1, 0, 0, 0, 123)").await.unwrap();
     }
 
@@ -926,7 +1386,7 @@ mod tests {
             title: "older path touch".to_string(),
             body: "touched storage layer".to_string(),
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: std::borrow::Cow::Borrowed("derived-v1"),
             rules_version: 1,
             evidence: vec![EvidenceEdge {
                 kind: "operation".to_string(),
@@ -957,7 +1417,7 @@ mod tests {
             title: "newer path touch".to_string(),
             body: "updated redb projection index".to_string(),
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: std::borrow::Cow::Borrowed("derived-v1"),
             rules_version: 1,
             evidence: vec![EvidenceEdge {
                 kind: "commit".to_string(),

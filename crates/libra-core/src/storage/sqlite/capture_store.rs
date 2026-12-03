@@ -34,9 +34,10 @@ use crate::{
             AgentAuditLogRecord, AgentBridgeCheckpointRecord, AgentBridgeEventRecord,
             AgentBridgeLinkRecord, AgentBridgeOperationRecord, AgentBridgeSessionRecord,
             AgentBridgeStore, AgentCaptureCloudBaseRecord, AgentCaptureIncarnationRecord,
-            AgentCheckpointPruneTombstoneRecord, AgentCheckpointRecord, AgentCoverageClaimRecord,
-            AgentCoverageConflictRecord, AgentCoverageRevisionRecord, AgentExportJobRecord,
-            AgentImportIdentityRecord, AgentImportTombstoneRecord, AgentSessionCommitRecord,
+            AgentCheckpointMemoryRecord, AgentCheckpointPruneTombstoneRecord,
+            AgentCheckpointRecord, AgentCoverageClaimRecord, AgentCoverageConflictRecord,
+            AgentCoverageRevisionRecord, AgentExportJobRecord, AgentImportIdentityRecord,
+            AgentImportTombstoneRecord, AgentSessionCommitRecord, AgentSessionMemoryRecord,
             AgentSessionRecord, AgentSubagentContentClaimRecord,
             AgentSubagentContentRevisionRecord, AgentSubagentLinkRecord, AgentUsageStatsRecord,
             AgentWorkspaceScopeAuditRecord, BRIDGE_SOURCE_DEEPSEEK_HARNESS, BridgeEventAppendInput,
@@ -416,6 +417,15 @@ impl SqliteCaptureStore {
         })
     }
 
+    /// Wrap an already-opened capture [`DatabaseConnection`].
+    pub fn from_connection(conn: DatabaseConnection, read_only: bool) -> Self {
+        Self {
+            conn,
+            path: PathBuf::new(),
+            read_only,
+        }
+    }
+
     /// Path to the underlying SQLite capture database file.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -556,6 +566,157 @@ fn decode_audit_log(row: &QueryResult) -> StorageResult<AgentAuditLogRecord> {
         export_path: get_opt_string(row, "export_path")?,
         justification: get_opt_string(row, "justification")?,
         granted: get_bool_int(row, "granted")?,
+    })
+}
+
+fn ensure_sqlite_col_type(
+    row: &QueryResult,
+    table: &str,
+    col: &str,
+    type_alias: &'static str,
+    expected: &[&str],
+) -> StorageResult<()> {
+    let actual = get_string(row, type_alias)?;
+    if !expected.contains(&actual.as_str()) {
+        return Err(StorageBackendError::BackendInternal {
+            detail: format!(
+                "invalid SQLite storage type for `{table}.{col}`: expected {}, found `{actual}`",
+                expected.join(" or ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn decode_agent_session_for_memory(row: &QueryResult) -> StorageResult<AgentSessionMemoryRecord> {
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "session_id",
+        "session_id_type",
+        &["text"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "agent_kind",
+        "agent_kind_type",
+        &["text"],
+    )?;
+    ensure_sqlite_col_type(row, "agent_session", "state", "state_type", &["text"])?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "started_at",
+        "started_at_type",
+        &["integer"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "last_event_at",
+        "last_event_at_type",
+        &["integer"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "stopped_at",
+        "stopped_at_type",
+        &["null", "integer"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "sync_revision",
+        "sync_revision_type",
+        &["integer"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_session",
+        "repo_id",
+        "repo_id_type",
+        &["null", "text"],
+    )?;
+    let session_id = get_string(row, "session_id")?;
+    let agent_kind = get_string(row, "agent_kind")?;
+    let state = get_string(row, "state")?;
+    validate_non_empty_no_nul(&session_id, "agent_session.session_id")?;
+    validate_non_empty_no_nul(&agent_kind, "agent_session.agent_kind")?;
+    validate_non_empty_no_nul(&state, "agent_session.state")?;
+    Ok(AgentSessionMemoryRecord {
+        session_id,
+        agent_kind,
+        state,
+        started_at: get_i64(row, "started_at")?,
+        last_event_at: get_i64(row, "last_event_at")?,
+        stopped_at: get_opt_i64(row, "stopped_at")?,
+        sync_revision: get_i64(row, "sync_revision")?,
+        repo_id: get_opt_string(row, "repo_id")?,
+    })
+}
+
+fn decode_agent_checkpoint_for_memory(
+    row: &QueryResult,
+) -> StorageResult<AgentCheckpointMemoryRecord> {
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "checkpoint_id",
+        "checkpoint_id_type",
+        &["text"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "session_id",
+        "session_id_type",
+        &["text"],
+    )?;
+    ensure_sqlite_col_type(row, "agent_checkpoint", "scope", "scope_type", &["text"])?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "parent_commit",
+        "parent_commit_type",
+        &["null", "text"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "description",
+        "description_type",
+        &["null", "text"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "created_at",
+        "created_at_type",
+        &["integer"],
+    )?;
+    ensure_sqlite_col_type(
+        row,
+        "agent_checkpoint",
+        "sync_revision",
+        "sync_revision_type",
+        &["integer"],
+    )?;
+    let checkpoint_id = get_string(row, "checkpoint_id")?;
+    let session_id = get_string(row, "session_id")?;
+    let scope = get_string(row, "scope")?;
+    validate_non_empty_no_nul(&checkpoint_id, "agent_checkpoint.checkpoint_id")?;
+    validate_non_empty_no_nul(&session_id, "agent_checkpoint.session_id")?;
+    validate_non_empty_no_nul(&scope, "agent_checkpoint.scope")?;
+    Ok(AgentCheckpointMemoryRecord {
+        checkpoint_id,
+        session_id,
+        scope,
+        parent_commit: get_opt_string(row, "parent_commit")?,
+        description: get_opt_string(row, "description")?,
+        created_at: get_i64(row, "created_at")?,
+        sync_revision: get_i64(row, "sync_revision")?,
     })
 }
 
@@ -1941,6 +2102,104 @@ impl CaptureStore for SqliteCaptureStore {
             .await
             .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "list sessions", err))?;
         rows.iter().map(decode_agent_session).collect()
+    }
+
+    async fn list_sessions_for_memory(&self) -> StorageResult<Vec<AgentSessionMemoryRecord>> {
+        let rows = self
+            .conn
+            .query_all_raw(Statement::from_string(
+                self.conn.get_database_backend(),
+                "SELECT session_id, agent_kind, state, started_at, last_event_at, stopped_at, \
+                        sync_revision, repo_id, \
+                        typeof(session_id) AS session_id_type, \
+                        typeof(agent_kind) AS agent_kind_type, \
+                        typeof(state) AS state_type, \
+                        typeof(started_at) AS started_at_type, \
+                        typeof(last_event_at) AS last_event_at_type, \
+                        typeof(stopped_at) AS stopped_at_type, \
+                        typeof(sync_revision) AS sync_revision_type, \
+                        typeof(repo_id) AS repo_id_type \
+                 FROM agent_session ORDER BY started_at DESC, session_id ASC"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Capture, "list sessions for memory", err)
+            })?;
+        rows.iter().map(decode_agent_session_for_memory).collect()
+    }
+
+    async fn list_sessions_and_checkpoints_for_memory(
+        &self,
+    ) -> StorageResult<(
+        Vec<AgentSessionMemoryRecord>,
+        Vec<AgentCheckpointMemoryRecord>,
+    )> {
+        let txn = self.conn.begin().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Capture,
+                "begin read sessions and checkpoints for memory",
+                err,
+            )
+        })?;
+        let backend = txn.get_database_backend();
+        let session_rows = txn
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT session_id, agent_kind, state, started_at, last_event_at, stopped_at, \
+                        sync_revision, repo_id, \
+                        typeof(session_id) AS session_id_type, \
+                        typeof(agent_kind) AS agent_kind_type, \
+                        typeof(state) AS state_type, \
+                        typeof(started_at) AS started_at_type, \
+                        typeof(last_event_at) AS last_event_at_type, \
+                        typeof(stopped_at) AS stopped_at_type, \
+                        typeof(sync_revision) AS sync_revision_type, \
+                        typeof(repo_id) AS repo_id_type \
+                 FROM agent_session ORDER BY started_at DESC, session_id ASC"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Capture, "list sessions for memory", err)
+            })?;
+        let checkpoint_rows = txn
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT checkpoint_id, session_id, scope, parent_commit, description, created_at, \
+                        sync_revision, \
+                        typeof(checkpoint_id) AS checkpoint_id_type, \
+                        typeof(session_id) AS session_id_type, \
+                        typeof(scope) AS scope_type, \
+                        typeof(parent_commit) AS parent_commit_type, \
+                        typeof(description) AS description_type, \
+                        typeof(created_at) AS created_at_type, \
+                        typeof(sync_revision) AS sync_revision_type \
+                 FROM agent_checkpoint \
+                 ORDER BY session_id ASC, created_at ASC, checkpoint_id ASC"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Capture, "list checkpoints for memory", err)
+            })?;
+        txn.rollback().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Capture,
+                "end read sessions and checkpoints for memory",
+                err,
+            )
+        })?;
+
+        let sessions = session_rows
+            .iter()
+            .map(decode_agent_session_for_memory)
+            .collect::<StorageResult<Vec<_>>>()?;
+        let checkpoints = checkpoint_rows
+            .iter()
+            .map(decode_agent_checkpoint_for_memory)
+            .collect::<StorageResult<Vec<_>>>()?;
+        Ok((sessions, checkpoints))
     }
 
     async fn delete_session(&self, session_id: &str) -> StorageResult<bool> {

@@ -111,3 +111,23 @@ same-name unborn orphan without -f clears the index.
 ## `--no-overlay <tag>` 源树解析（CSR-05 / #704）
 
 `restore::resolve_source_commit` 与 `resolve_target_blobs` 在分支名与对象前缀搜索未命中时回退至 `util::get_commit_base_typed`（并在需要时经 `peel_object_to_type_typed` / `util::resolve_tree_ish_typed` 剥离附注 tag），使 `checkout --no-overlay <tag> [--] <pathspec>`（轻量 tag 与附注 tag、带或不带 `--`）都能把 tag 剥离到目标提交/源树并按 no-overlay 语义恢复匹配路径、同时从工作树与索引移除源树缺失的已跟踪路径；未知 tag 仍以 `LBR-CLI-003` 拒绝且不修改仓库状态。回归：`checkout_test::no_overlay_tag_source`、`checkout_test::no_overlay_invalid_tag_rejected`（AC1–AC5）。
+
+## `.` 路径消歧与 `--[no-]progress`（CSR-06 / #705）
+
+`CheckoutArgs` 新增局部 `--progress`（`num_args = 0..=1, require_equals = true, default_missing_value = "text"`，与 `--no-progress` 互为 `overrides_with`，同时避免吞掉位置参数 `.` 且与根全局 `--progress` 兼容）；`index_matches_path` 改用共享 `PathspecSet::from_workdir_with_default_icase`（包含 `is_full_tree_match()` 与冲突阶段 `0..=3`），使仓库根目录与子目录中的 `.` 都按路径模式恢复并保留未跟踪文件，不误入分支切换。回归：`checkout_test::restore_deleted_with_untracked_present`（AC1–AC5）。
+
+## `--detach` 与 `-b`/`-B`/`--orphan` 互斥（CSR-07 / #706）
+
+`run_checkout` 在任何状态改动前拒绝 `--detach` 与 `-b`/`-B`/`--orphan` 联用（`LBR-CLI-002`，`'--detach' cannot be used with '-b/-B/--orphan'`），单独 `checkout --detach [<target>]` 保持不变。回归：`checkout_test::detach_incompatible_with_branch_create`（AC1–AC4）。
+
+## 分支切换追踪状态输出、状态文案对齐与抑制（CSR-08 / CSR-28 / #707）
+
+`status::output::render_upstream_human` 改为 `pub(crate)` 并将落后行对齐 Git（补 `, and can be fast-forwarded.`）、分叉提示改为 `if you want to integrate the remote branch with yours`，同时在 `status::output::render_human_status` 的追踪段后补空行以与 `git status` 分段对齐；`status::format_branch_tracking_status` 复用 `resolve_upstream_info` 与 `render_upstream_human` 并在失败时优雅降级为 `None`。`checkout` 切换已有分支（`action == "switch"`）时将 `Switched to branch '<name>'` 输出到 `stderr`、将追踪段输出到 `stdout`（含 `remote = .` 本地上游）；`--detach`、`--quiet` 不输出追踪段，`--json` 通过 `#[serde(skip)]` 保持单对象 JSON，上游引用缺失（`refs/heads/gone`）不阻塞切换。回归：`checkout_test::checkout_prints_tracking_status`、`checkout_test::checkout_tracking_status_suppression_and_json`、`status_test::test_status_branch_counts_behind_and_diverged`。
+
+## `--pathspec-from-file`、标准输入 `-` 与 `--pathspec-file-nul`（CSR-09 / CSR-33 / CSR-24 / #708）
+
+`CheckoutArgs` 注册 `--pathspec-from-file=<file>` 与 `--pathspec-file-nul`；`restore::read_restore_pathspec_file` 提升为 `pub(crate)` 由 `checkout` 直接复用（不新增第二套文件或标准输入读取器），流式读取统一受 `MAX_PATHSPEC_FILE_BYTES`（16 MiB / 16,777,216 字节）与 `MAX_PATHSPEC_ENTRIES`（100,000 条）上限约束，超限在修改仓库前以 `RestoreError::PathspecFileRead`（`LBR-IO-001`）fail-closed。空输入（如 `--pathspec-from-file=-` 空 stdin）按 Git 退出 0 且不改动仓库；单独 `--pathspec-file-nul` 与 `--pathspec-from-file` 联用 `--detach`/`-p`/位置 pathspec/`-b`/`-B`/`--orphan` 均以 `LBR-CLI-002` 与 Git 诊断拒绝且不改动状态。回归：`checkout_test::pathspec_from_file_reads_lines`、`checkout_test::pathspec_from_file_incompatible_options_rejected`、`checkout_test::pathspec_from_stdin`、`checkout_test::pathspec_file_nul`。
+
+## `--track=direct|inherit`、`--no-track`、`branch.autoSetupMerge` 与裸 `--track`（CSR-10 / CSR-10a / #709）
+
+`CheckoutArgs.track` 升级为 `Option<branch::BranchTrackMode>`（复用 `branch::parse_track_mode`，`num_args = 0..=1, require_equals = true, default_missing_value = "direct"`，与新增 `--no-track` 互覆盖）；`branch.rs` 新增共享 `pub(crate)` 规划与持久化入口 `plan_checkout_branch_tracking`、`apply_planned_branch_upstream`、`resolve_remote_tracking_for_checkout`，统一处理 `--track=direct`、`--track=inherit`、`--no-track`、裸 `--track` 与 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`/`simple`），非法 `--track=<bad>` 以 `LBR-CLI-002` 拒绝；无 `-b`/`-B` 的 `checkout --track <remote>/<branch>` 自动推导本地分支名并创建追踪分支。回归：`checkout_test::track_inherit_and_auto_setup_merge`、`checkout_test::bare_track_matches_direct`。

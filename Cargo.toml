@@ -148,6 +148,8 @@ pgp = "0.19.0"
 zeroize = "1"
 rand = "0.8.5"
 rsa = "0.9"
+# Wire-format SSH host-key validation for unknown-host confirmation (issues/560 SHK-05)
+ssh-key = { version = "=0.7.0-rc.11", features = ["crypto"] }
 
 # OTLP telemetry (lore.md 1.7) — optional, compiled only with `--features otlp`;
 # http-proto + blocking reqwest + rustls (no tonic: init/flush run on the

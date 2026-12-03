@@ -8,16 +8,23 @@
 都是仓库 durable 事实的纯函数，可随时以 `libra memory rebuild` 重新派生
 （GC-DM-01）。
 
-本命令分两卡交付：
+本命令按 `plan-20260926` 渐进交付：
 
 - `DM-03`（已 done/complete）：注册 `libra memory` 公开命令表面（clap
-  变体、dispatch、`command_scope=ReadOnly`、`classify_command=ReadOnly`），
-  四个子命令名为占位。
-- `DM-11`（本卡）：交付 `status` / `list` / `show` / `rebuild` 行为、稳定
-  错误码 `LBR-MEMORY-001/002` 与五份文档页。本卡是 `REL-DM-02` 家族子卡
-  2/3，不 bump。
+  变体、dispatch、`command_scope=ReadOnly`、`classify_command=ReadOnly`）。
+- `DM-11` / `DM-12`（已 done/complete）：交付 `status` / `list` / `show` /
+  `rebuild` 行为、稳定错误码 `LBR-MEMORY-001/002` 与五份文档页。
+- `DM-04`（本批完成）：交付按 subtree OID 剪枝的树 diff 路径扇出（`paths.rs`）、
+  `libra memory recall --path <path> [--limit <n>]`、读时 `drift`
+  （`current`/`changed`/`path-gone`）、冻结 `selector_version=1` 排序、raw Unix
+  字节契约（`code_path_b64`/`code_path_text`/`quote_pathname_bytes`）与
+  `ADR-DM-11` temporal 边不入 `citations` 渲染规则，同时支持 SQLite 与 Redb。
+- `DM-05`（本批完成）：交付终态 `agent_session` 适配器
+  （`derive_agent_session.rs`）、集合摘要指纹（含 checkpoint 与 `sync_revision`）、
+  `stop -> resume` 撤销对账（`revoked_count`）与出窗淘汰（`aged_out_count`），
+  不写 `memory_episode_path` 行（`ADR-DM-04`），同时支持 SQLite 与 Redb。
 
-`recall`（DM-04）与 `search`（DM-08）不在本卡。
+`search`（DM-08）与 `agent_run`（DM-07）待 `DM-06` 价值审计后决定。
 
 ## 对比 Git 与兼容性
 
@@ -91,26 +98,25 @@
   行）。PR #623，merge `e237365`。
 - 2026-10-09（DM-11）：交付 `status`/`list`/`show`/`rebuild` 行为、
   `LBR-MEMORY-001/002`、五份文档页与相应测试。
+- 2026-12-03（DM-04 / DM-05）：交付 `paths.rs` 剪枝树 diff、`query.rs` 冻结排序
+  与读时 drift、`recall --path`、以及 `derive_agent_session.rs` 终态会话适配器与
+  resume/出窗对账（SQLite + Redb 双后端等价）。
 
 ## 当前状态
 
-- 公开状态：`Commands::Memory`。
-- 测试：`tests/command/memory_test.rs`（`memory_writes_no_operation_row`、
-  `status_envelope_is_frozen`、`stale_projection_fails_closed`、
-  `list_show_rebuild_roundtrip`）。
-- 验证序列：见 DM-11 卡的 Verification 与「不计入 G-03 的强制门」。
-- 用户文档：`docs/commands/memory.md`、`docs/commands/zh-CN/memory.md`；
-  后端站点页 `../libra-backend/apps/tanstack-app/content/docs/commands/memory.en.md`
-  由 `DM-12` 按 `DEP-DM-07` 推送。
+- 公开状态：`Commands::Memory`（`status` / `list` / `show` / `recall` / `rebuild`）。
+- 测试：`tests/command/memory_test.rs`、`tests/memory_projection_test.rs`、
+  `tests/memory_recall_test.rs`、`tests/memory_agent_session_test.rs`。
+- 用户文档：`docs/commands/memory.md`、`docs/commands/zh-CN/memory.md`（后端站点页
+  `../libra-backend/apps/tanstack-app/content/docs/commands/memory.en.md` 由协调者同步）。
 
 ## 还未实现的功能
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 子命令 | `recall`（路径召回 + 读时 drift） | `DM-04`；`selector_version` 排序随之冻结 |
-| 子命令 | `search`（FTS5 BM25） | `DM-08`；仅 `search` 降级 |
-| 增量 | 读时自动增量追平 | 本卡只读 + 显式 `rebuild`；增量追平在 DM-13 已落地投影层，命令面暂不自动触发 |
-| 源 | `agent_session` / `agent_run` 适配器 | `DM-05` / `DM-07`，不在本卡 |
+| 审计 | `DM-06` 价值 go/no-go 审计 | 下一步 |
+| 源 | `agent_run`（review / investigate）适配器 | `DM-07`（取决于 `DM-06` GO 结论） |
+| 子命令 | `search`（FTS5 BM25） | `DM-08`（取决于 `DM-06` GO 结论） |
 
 ## 维护要求
 

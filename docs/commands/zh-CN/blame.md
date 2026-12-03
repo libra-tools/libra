@@ -24,7 +24,7 @@ libra blame <file> <commit> [-L <range>]...
 | 选项 | 短选项 | 长选项 | 说明 |
 |--------|-------|------|-------------|
 | 修订 | | 位置参数（可选） | 可选的正起始修订（默认为 `HEAD`）以及/或最多一个排除边界修订（`^<rev>`）。支持 Git 顺序（`[<rev>] [^<rev>] [--] <file>`）与旧顺序（无 `^<rev>` 时的 `<file> <commit>`）。排除修订 `^<rev>` 会使遍历停在该提交及其祖先并保留边界标记（即使设置了 `--root`/`blame.showRoot`）。不含 `^<rev>` 且给出两个裸参数时，若首项可解析为合法修订（即使同时存在同名文件），按 Git `<rev> <file>` 顺序优先；使用 `-- <file>` 强制按路径解析。不支持的修订形式（多个 `^<rev>`、空 `^`、`<file> ^<rev>` 或 `A..B` 范围）以 `LBR-CLI-002` fail-closed 拒绝。 |
-| 文件 | | 位置参数（必需） | 要 blame 的文件。必须存在于指定修订中。可置于 `--` 之后以消除与修订名或 `-` 前缀的歧义。 |
+| 文件 | | 位置参数（必需） | 要 blame 的文件。必须存在于指定修订中（或当未指定正修订且文件不在 `HEAD` 树中时，在 Unix 上存在于 index stage 0 且工作树普通文件字节完全一致）。可置于 `--` 之后以消除与修订名或 `-` 前缀的歧义。 |
 | Line range | `-L` | `-L <RANGE>` | 将 blame 限制到一个行范围。可重复传入并自动合并范围。格式见下方。 |
 | 显示 email | `-e` | `--show-email` | 默认输出中以 `<email>` 显示作者邮箱代替作者名。 |
 | 完整 hash | `-l` | | 显示完整提交 hash 取代缩写。 |
@@ -37,11 +37,11 @@ libra blame <file> <commit> [-L <range>]...
 | 空白边界 | `-b` | `--blank-boundary` | 对边界提交（含 `^<rev>` 排除边界）显示空白 hash 列（对应 `blame.blankBoundary` 配置）。即使配合超大 `--abbrev`（如 `--abbrev=9000`），空白列宽也夹取到仓库实际 OID 长度（SHA-1 为 40、SHA-256 为 64）。 |
 | 忽略空白 | `-w` | `--ignore-whitespace` | 比较父子两版行时忽略全部空白，使仅空白变更的行归属到更早的提交。与 Git `-w`（ignore-all-whitespace）语义一致。 |
 | 移动检测 | `-M[<score>]` | | 在历史遍历中重新归因同文件内从父提交移动过来的连续行块（默认阈值 20 个字母数字字符；`0` 取默认值）。 |
-| 复制检测 | `-C[<score>]` | | 检测从其它文件复制的连续行块并沿来源文件历史继续追溯。可重复叠加：单次 `-C` 搜索同提交修改/删除的其它文件；两次 `-C -C` 在文件创建提交扩展到父提交全部文件；三次 `-C -C -C` 在每次提交均搜索父提交全部文件。末次显式数字分数生效（裸 `-C` 保留先前的显式分数；默认 20）。 |
+| 复制检测 | `-C[<score>]` | | 检测从其它文件复制的连续行块并沿来源文件历史继续追溯。可重复叠加：单次 `-C` 搜索同提交修改/删除的其它文件；两次 `-C -C` 在文件创建提交（含暂存新文件相对 `HEAD`）扩展到父提交全部文件；三次 `-C -C -C` 在每次提交均搜索父提交全部文件。末次显式数字分数生效（裸 `-C` 保留先前的显式分数；默认 20）。 |
 | 日期格式 | | `--date=<MODE>` | 作者日期列渲染模式（`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`）。 |
-| 增量输出 | | `--incremental` | 输出 Git 增量格式（使用真实原始行号与连续合组的 `<oid> <orig-line> <final-line> <count>` 头部、提交元数据、`boundary`、`previous` 与末尾 `filename`，不含内容行）。 |
-| Porcelain | `-p` | `--porcelain` | 机器可读 porcelain 输出，包含真实 `<orig-line> <final-line> [<group-size>]` 头部；仅当提交 OID、来源文件名、原始行号与最终行号全部连续时合组（每个提交输出一次元数据，来源文件变化时重新输出 `filename`）。 |
-| JSON | | `--json` | 输出结构化 JSON。 |
+| 增量输出 | | `--incremental` | 输出 Git 增量格式（使用真实原始行号与连续合组的 `<oid> <orig-line> <final-line> <count>` 头部、提交元数据、`boundary`、`previous` 与末尾 `filename`，不含内容行）。对仅暂存目标当前以 `LBR-CLI-002` fail-closed（零 stdout），待后续卡解锁。 |
+| Porcelain | `-p` | `--porcelain` | 机器可读 porcelain 输出，包含真实 `<orig-line> <final-line> [<group-size>]` 头部；仅当提交 OID、来源文件名、原始行号与最终行号全部连续时合组（每个提交输出一次元数据，来源文件变化时重新输出 `filename`）。支持暂存新文件未提交行的全零 OID（SHA-1 为 40 位、SHA-256 为 64 位）与合成 `Not Committed Yet` 元数据（`--line-porcelain` 亦已支持）。 |
+| JSON | | `--json` | 对已提交目标输出结构化 JSON。对仅暂存目标当前以 `LBR-CLI-002` fail-closed（stderr 输出结构化 JSON 错误、零 blame stdout），待后续卡解锁。 |
 | Quiet | | `--quiet` | 验证输入但抑制所有 blame 输出。 |
 
 ### 行范围格式（`-L`）
@@ -105,6 +105,7 @@ libra blame -L 10,-5 src/main.rs
 
 # 跨文件与跨提交复制归因（`-C` / `-C -C` / `-C -C -C`）
 libra blame -f -C -C1 HEAD -- cow
+libra blame -f -C -C1 -- horse
 libra blame -L2 -C -C -C1 tres
 
 # 面向代理的 JSON 输出
@@ -169,7 +170,9 @@ Libra 的 `-L` 支持数字范围（`N`、`N,M`、`N,+C`、`N,-M` 相对 `N` 向
 
 ### 为什么默认 HEAD 而不是工作树？
 
-Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能 blame 工作树版本。Libra 遵循相同约定：blame 始终作用于已提交内容。这保证结果可复现，同一提交上的同一命令总是产生相同输出，而不受工作树状态影响。
+当文件已在 `HEAD` 树中存在或用户显式指定了正修订（含 `HEAD -- <file>`）时，`libra blame` 始终从提交树读取而非 index 或工作树，保证已提交归因可复现；全过程只读，绝不修改 `.libra/index` 或工作树。
+
+当**未**指定显式正修订且目标文件不在 `HEAD` 树中、但以普通文件暂存于 index stage 0 时（如复制并暂存的新文件 `horse`），Libra 在 Unix 上通过逐组件 `openat(..., O_DIRECTORY | O_NOFOLLOW)` 与读后 `".."` 父链/`fstat`/`fstatat`/index 复核获取并发安全只读快照，在 `-C` 下沿 `HEAD` 历史追溯复制来源，并将无法归因的新行标记为未提交身份（`Not Committed Yet`、`<not.committed.yet>`、与仓库 hash 格式匹配的全零 OID，不加载提交对象）。冲突 stage（1/2/3）、工作树文件缺失或字节不一致、非普通文件模式（符号链接 `0120000` / gitlink `0160000`）、父目录符号链接逃逸、并发路径/文件/index 竞态以及 Windows 仅工作树暂存读取（`DEFER-548-05`）均以 `LBR-CLI-003` fail-closed；index 指向缺失 blob 以 `LBR-REPO-002` fail-closed。默认人类输出、`--porcelain` 与 `--line-porcelain` 已支持未提交行；`--incremental` 与 `--json` 对仅暂存目标当前以 `LBR-CLI-002` fail-closed。
 
 ### 位置修订与文件路径参数
 
@@ -201,9 +204,9 @@ Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能
 | 空白边界 | `-b` / `--blank-boundary` / `blame.blankBoundary` | `-b` | N/A |
 | 忽略空白 | `-w` / `--ignore-whitespace`（ignore-all-whitespace） | `-w` | N/A |
 | 最小行映射 | `--minimal` / `--no-minimal`（后者覆盖前者；经 `similar` 的 RawMyers 求最小编辑脚本） | `--minimal` / `--no-minimal` | N/A |
-| Porcelain 格式 | `-p` / `--porcelain` / `--line-porcelain`（真实 `<orig-line> <final-line>` 头部、非连续合组拆分、`boundary` 与首父同路径 `previous`） | `-p` / `--porcelain` / `--line-porcelain` | N/A |
-| 增量输出 | `--incremental`（真实 `<orig-line> <final-line> <count>` 分组、元数据/`boundary`/`previous`/`filename`，无内容行） | `--incremental` | N/A |
-| 移动/复制检测 | `-M[<score>]` / `-C[<score>]`（三级 `-C`/`-C -C`/`-C -C -C` 与跨提交来源历史追溯；暂存新文件尚未支持） | `-M` / `-C`（移动/复制检测） | N/A |
+| Porcelain 格式 | `-p` / `--porcelain` / `--line-porcelain`（真实 `<orig-line> <final-line>` 头部、非连续合组拆分、`boundary`、首父同路径 `previous` 及 SHA-1/SHA-256 暂存未提交行） | `-p` / `--porcelain` / `--line-porcelain` | N/A |
+| 增量输出 | `--incremental`（真实 `<orig-line> <final-line> <count>` 分组、元数据/`boundary`/`previous`/`filename`，无内容行；仅暂存目标以 `LBR-CLI-002` fail-closed） | `--incremental` | N/A |
+| 移动/复制检测 | `-M[<score>]` / `-C[<score>]`（三级 `-C`/`-C -C`/`-C -C -C`、跨提交来源历史追溯与 Unix 暂存新文件归因；Windows 暂存读取延后 `DEFER-548-05`） | `-M` / `-C`（移动/复制检测） | N/A |
 | 忽略修订 | 不支持 | `--ignore-rev` / `--ignore-revs-file` | N/A |
 | 工作树内容 | 不支持 | `--contents <file>` | N/A |
 | 日期格式 | `--date=<mode>` | `--date <format>` | N/A |
@@ -222,4 +225,6 @@ Git 的 blame 默认使用 HEAD，并要求 `git blame --contents <file>` 才能
 | 无效 `-L` 语法或非数字计数 | `LBR-CLI-002` | 129 |
 | 空 `-L` 范围（`+0`/`-0`）或非法行号（`0` / 负起始行） | `LBR-CLI-002` | 128 |
 | `-L` 起始行超出文件末尾 | `LBR-CLI-003` | 128 |
-| 无法读取提交或对象 | `LBR-REPO-002` | 128 |
+| 暂存冲突 stage（1/2/3）、工作树缺失/字节不一致、非普通模式（`0120000`/`0160000`）、符号链接逃逸、并发竞态或 Windows 暂存读取（`DEFER-548-05`） | `LBR-CLI-003` | 129 |
+| 仅暂存目标传入 `--incremental` 或 `--json`（待后续卡解锁） | `LBR-CLI-002` | 129 |
+| 无法读取提交、树、index 或暂存 blob 对象 | `LBR-REPO-002` | 128 |

@@ -727,6 +727,38 @@ pub struct AgentSessionRecord {
     pub scope_state: CaptureScopeState,
 }
 
+/// Forward-compatible projection view of an `agent_session` row for
+/// deterministic memory derivation (`plan-20260926 DM-05`).
+///
+/// Preserves any non-empty stored `state` string (including unrecognized future
+/// states beyond [`CaptureSessionState`]) so SQLite and Redb map unknown states
+/// identically to `Outcome::Unknown` while failing closed on empty/corrupt
+/// state values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSessionMemoryRecord {
+    pub session_id: String,
+    pub agent_kind: String,
+    pub state: String,
+    pub started_at: i64,
+    pub last_event_at: i64,
+    pub stopped_at: Option<i64>,
+    pub sync_revision: i64,
+    pub repo_id: Option<String>,
+}
+
+/// Forward-compatible projection view of an `agent_checkpoint` row for
+/// deterministic memory derivation and freshness checks (`plan-20260926 DM-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCheckpointMemoryRecord {
+    pub checkpoint_id: String,
+    pub session_id: String,
+    pub scope: String,
+    pub parent_commit: Option<String>,
+    pub description: Option<String>,
+    pub created_at: i64,
+    pub sync_revision: i64,
+}
+
 /// Allowed values of `agent_checkpoint.scope`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CaptureCheckpointScope {
@@ -2127,6 +2159,20 @@ pub trait CaptureStore: AgentBridgeStore + Send + Sync {
     async fn upsert_session(&self, record: &AgentSessionRecord) -> StorageResult<()>;
     async fn get_session(&self, session_id: &str) -> StorageResult<Option<AgentSessionRecord>>;
     async fn list_sessions_by_started_desc(&self) -> StorageResult<Vec<AgentSessionRecord>>;
+    /// List sessions ordered by `(started_at DESC, session_id ASC)` preserving
+    /// raw non-empty `state` strings (including unrecognized future states) for
+    /// forward-compatible memory derivation parity across SQLite and Redb.
+    async fn list_sessions_for_memory(&self) -> StorageResult<Vec<AgentSessionMemoryRecord>>;
+    /// Single-pass bulk load of all `agent_session` and `agent_checkpoint` rows
+    /// needed for deterministic memory derivation and freshness checks, avoiding
+    /// per-session N+1 checkpoint queries while maintaining snapshot consistency
+    /// within a single read transaction.
+    async fn list_sessions_and_checkpoints_for_memory(
+        &self,
+    ) -> StorageResult<(
+        Vec<AgentSessionMemoryRecord>,
+        Vec<AgentCheckpointMemoryRecord>,
+    )>;
     async fn delete_session(&self, session_id: &str) -> StorageResult<bool>;
 
     // -- Table 12: agent_checkpoint (plus CHECKPOINTS_BY_SESSION secondary index) --

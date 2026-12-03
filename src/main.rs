@@ -542,11 +542,9 @@ fn desktop_display_available() -> bool {
 fn run_desktop_ui() -> i32 {
     if !desktop_display_available() {
         let err = libra::command::ui::display_unavailable_error();
-        let argv: Vec<String> = cli::error_render_argv().unwrap_or_else(|| {
-            std::env::args_os()
-                .filter_map(|arg| arg.into_string().ok())
-                .collect()
-        });
+        let argv: Vec<std::ffi::OsString> =
+            cli::error_render_argv().unwrap_or_else(|| std::env::args_os().collect());
+        let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
         let output = OutputConfig::resolve_from_argv(&argv);
         err.print_for_output(&output);
         return err.exit_code();
@@ -570,11 +568,9 @@ fn run_desktop_ui() -> i32 {
     .with_hint(
         "rebuild with default features or `--features gui`, or use the CLI commands directly",
     );
-    let argv: Vec<String> = cli::error_render_argv().unwrap_or_else(|| {
-        std::env::args_os()
-            .filter_map(|arg| arg.into_string().ok())
-            .collect()
-    });
+    let argv: Vec<std::ffi::OsString> =
+        cli::error_render_argv().unwrap_or_else(|| std::env::args_os().collect());
+    let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
     let output = OutputConfig::resolve_from_argv(&argv);
     err.print_for_output(&output);
     err.exit_code()
@@ -667,7 +663,16 @@ fn main() {
     // GPUI must run on this thread. `libra ui` (with any global flag on either
     // side) never enters the CLI worker below; `--help`, unknown flags and
     // extra arguments stay on the clap path.
+    // Root `-c` overrides cannot bind into the desktop UI, so reject them with
+    // a fixed operand-free diagnostic before entering the GUI launch branch.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(err) = cli::ui_config_override_rejection(&argv) {
+        let sanitized = cli::sanitize_git_dir_and_work_tree_argv(&argv);
+        let output = OutputConfig::resolve_from_argv(&sanitized);
+        err.print_for_output(&output);
+        flush_telemetry();
+        std::process::exit(err.exit_code());
+    }
     if cli::ui_window_launch(&argv) {
         let exit_code = run_desktop_ui();
         flush_telemetry();
@@ -714,18 +719,12 @@ fn main() {
             flush_telemetry();
             return;
         }
-        // Best-effort JSON rendering: resolve the output flags directly from argv so
-        // parse-time failures follow the same precedence rules as successful dispatch.
-        // We must read from `std::env::args()` (not the dispatcher's parsed `args`)
-        // because the dispatcher returned an error before producing them.
-        // `args_os`, not `args`: the latter PANICS on an argument that is
-        // not valid UTF-8, and this runs on the ERROR path — aborting here
-        // would replace a clean diagnostic with a panic. Tokens that are not
-        // UTF-8 cannot be the ASCII output flags this resolves, so they are
-        // dropped rather than lossily transcoded.
-        let argv: Vec<String> = std::env::args_os()
-            .filter_map(|arg| arg.into_string().ok())
-            .collect();
+        // Best-effort JSON rendering: resolve the output flags directly from the
+        // raw `OsString` argv so parse-time failures follow the same precedence
+        // rules as successful dispatch, without panicking on non-UTF-8 arguments
+        // and without dropping non-UTF-8 operands (which would shift operand
+        // boundaries for root `-c <key>=<value>`).
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
         let output = OutputConfig::resolve_from_argv(&argv);
         err.print_for_output(&output);
@@ -795,9 +794,7 @@ fn init_tracing() {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     let config = resolve_log_config();
-    let argv: Vec<String> = std::env::args_os()
-        .filter_map(|arg| arg.into_string().ok())
-        .collect();
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
     let structured_output = OutputConfig::resolve_from_argv(&argv).is_json();
 

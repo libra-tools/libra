@@ -11,6 +11,8 @@ libra diff <commit>..<commit> | <commit>...<commit> [--] [<pathspec>...]
 libra diff --staged [<commit>] [<pathspec>...]
 libra diff --old <commit> --new <commit> [<pathspec>...]
 libra diff [--raw | --name-only | --name-status | --numstat | --stat | --shortstat | --summary]
+           [--stat-count=<N>] [--stat-name-width=<N>]
+           [-X[<param>,...] | --dirstat[=<param>,...]]
            [-s | --no-patch] [--exit-code] [--check] [-R] [-z]
 libra diff [--compact-summary] [--diff-filter=<FILTER>] [--full-index]
            [-S <STRING> [--pickaxe-regex] | -G <REGEX>]
@@ -117,7 +119,9 @@ older explicit-count headers.
 | Word regex | | `--word-diff-regex=<REGEX>` | Treat each non-overlapping Rust-regex match as a word; text between matches is ignored for comparison (old delimiters disappear, new delimiters remain visible). A match crossing a newline is truncated at that newline. The option alone implies plain word mode; explicit `--word-diff=none` disables rendering. Invalid regexes fail with `LBR-CLI-002` before config, progress, textconv, or external-driver work. |
 | Color words | | `--color-words[=<REGEX>]` | Shorthand for `--word-diff=color`, optionally with the same custom word regex. Under automatic color selection it emits word colors even when stdout is redirected; explicit global `--color=never` suppresses ANSI. Must be bare or use the equals form. If both regex forms are present, explicit `--word-diff-regex` wins. |
 | Numstat | | `--numstat` | Show insertion/deletion counts in a machine-friendly tab-separated format. |
-| Stat | | `--stat` | Show a diffstat summary with +/- bar graph. |
+| Stat | | `--stat` | Show a diffstat summary with `+/-` bar graph. Binary files (added, modified, deleted, renamed, or mode-only) are marked `Bin` (`Bin <old> -> <new> bytes`, or bare `Bin` when both sides share an identical object ID such as an exact binary rename; excluded from line totals; `-a`/`--text` disables `Bin`). Unmerged index entries render `<path> \| Unmerged` in both working-tree and `--staged` diffs and are excluded from the `files changed` total. |
+| Stat count | | `--stat-count=<N>` | Limit `--stat` output to the first `<N>` file lines and append a trailing ` ...` ellipsis when any file is omitted (`0` means unlimited); the trailing summary line still totals all files. Implies `--stat`. |
+| Stat name width | | `--stat-name-width=<N>` | Cap the filename column in `--stat` to `<N>` display columns (Unicode display width), left-truncating longer paths with `...` snapped to a `/` boundary when possible. Implies `--stat`. |
 | Patch with raw | | `--patch-with-raw` | Synonym for `-p --raw`: show raw records, a blank line, and the unified patch. Follows last-wins order with `-s`/`--no-patch` (`--patch-with-raw --no-patch` suppresses output; `--no-patch --patch-with-raw` shows raw + patch). |
 | Patch with stat | | `--patch-with-stat` | Synonym for `-p --stat`: show the diffstat summary, a blank line, and the unified patch. Follows last-wins order with `-s`/`--no-patch` (`--patch-with-stat --no-patch` suppresses output; `--no-patch --patch-with-stat` shows stat + patch). |
 | Compact summary | | `--compact-summary` | Show `--stat` with `(new)`, `(gone)`, and executable/symlink metadata such as `(+x)` or `(+l)`. Implies `--stat`. |
@@ -134,15 +138,15 @@ older explicit-count headers.
 | Ignore EOL carriage return | | `--ignore-cr-at-eol` | Ignore a carriage return at end of line: a CRLF↔LF-only change drops out; a trailing-space or mid-line `\r` change still shows. The weakest whitespace flag — `-w`/`-b`/`--ignore-space-at-eol` each subsume it and win if combined. (Approximation vs Git: ALL trailing CRs are stripped before comparing, rather than Git's non-transitive allow-one-remaining-CR rule — only pathological multi-CR endings like `a\r\r\r` vs `a\r` differ, matching Git on the everyday CRLF cases.) |
 | Ignore blank lines | | `--ignore-blank-lines` | Ignore changes whose lines are all blank (truly empty): a change consisting only of added/removed empty lines is not reported (an added/deleted file whose only content is blank lines is still listed with zero counts), while a blank line near a real edit is shown in full. Re-diffs affected files (so `--stat`/`--name-only`/`--numstat`/JSON reflect the result); honors `-U<n>`. Composes with a whitespace flag (`-w`/`-b`/`--ignore-space-at-eol`/`--ignore-cr-at-eol`): under any whitespace flag an all-whitespace line counts as blank (matching Git's `xdl_blankline`). |
 | Ignore matching lines | `-I <REGEX>` | `--ignore-matching-lines=<REGEX>` | Ignore changes whose changed lines all match at least one supplied REGEX (repeatable; uses Rust `regex` dialect with bounded compilation). When every hunk of a modified file is suppressed, the file is omitted from unified diff, `--stat`, `--raw`, `--name-only`, `--name-status`, and `--exit-code`. Added, deleted, mode-changed, and unmerged entries remain listed in `--stat`, `--raw`, `--name-only`, `--name-status`, and `--quiet` even when all content lines match `-I` (unified patch header presentation for added/deleted files under `-I` is deferred; see `DEFER-DIFF-16`). Invalid or oversized regexes fail with `LBR-CLI-002` before scanning/output. |
-| Shortstat | | `--shortstat` | Show only the trailing summary line of `--stat` (files changed / insertions / deletions), omitting a clause when its count is zero. |
+| Shortstat | | `--shortstat` | Show only the trailing summary line of `--stat` (`files changed` / `insertions(+)` / `deletions(-)`). Matches Git's zero-count omission rules: omits `0 deletions(-)` when insertions > 0, omits `0 insertions(+)` when deletions > 0, keeps `0 insertions(+), 0 deletions(-)` when both are 0 (e.g., mode-only or binary changes), and prints `0 files changed` when all entries are unmerged. Combines with `--dirstat` (shortstat first, then dirstat). |
 | Summary | | `--summary` | Show a condensed summary of created/deleted files, detected renames, and mode changes (rename detection is on by default; `diff.renames=false` or `--no-renames` disables it). Plain content-only edits produce no line. |
-| Directory stat | `-X` | `--dirstat[=<param>,...]` | Show a per-directory distribution of changes instead of the patch. Parameters: `changes` (default; byte damage), `lines`, `files`, `noncumulative` (default), `cumulative`, and a percentage cut-off (default 3%, truncated after one decimal). Requires `=` for the value. `--cumulative` is a standalone synonym for `--dirstat=cumulative`; `--dirstat-by-file` is `--dirstat=files`. Only non-top-level directories are listed. |
+| Directory stat | `-X[<param>,...]` | `--dirstat[=<param>,...]` | Show a per-directory distribution of changes instead of the patch (coexists with `--shortstat`, `--stat`, and `--summary`). Accepts bare `-X` / `--dirstat` (without swallowing a following revision or pathspec), glued short `-X<param>,...` (e.g., `-Xchanges,10`, `-Xcumulative`, `-Xchanges,noncumulative,3`), and `--dirstat=<param>,...`. Parameters: `changes` (default; Git spanhash byte damage where rearranged lines clamp to 1 and exact renames/mode-only changes contribute 0), `lines`, `files`, `noncumulative` (default; sub-threshold child directories roll up into their parent), `cumulative`, and a percentage cut-off (default 3%, truncated after one decimal). `--cumulative` is a standalone synonym for `--dirstat=cumulative`; `--dirstat-by-file` is `--dirstat=files`. Only non-top-level directories are listed. |
 | Directory stat by file | | `--dirstat-by-file[=<param>]` | Count changes by FILE rather than by changed line; identical to `--dirstat=files[,<param>]` (`<param>` accepts the same `cumulative`/percentage values). |
 | No-index | | `--no-index` | Diff two filesystem paths directly, without the index or a repository. Recurses directories, pairs same-named entries, and exits 1 on differences. |
 | No patch | `-s` | `--no-patch` | Suppress the patch (diff body). Follows last-wins order with `--patch-with-raw`, `--patch-with-stat`, and `--cumulative` (`--cumulative --no-patch` produces empty output; `--no-patch --cumulative` shows cumulative dirstat). Combine with `--exit-code` for a status-only check. |
 | Exit code | | `--exit-code` | Still print the diff, but exit with code 1 when there are differences (0 otherwise). Unlike `--quiet`, the diff is not suppressed. Combined with `--check` the two statuses **add**: see the `--check` row. |
 | NUL output | `-z` | `--null` | NUL-terminate `--raw`/`--name-only`/`--name-status`/`--numstat` records. Raw renames and name-status fields become separate NUL fields; other modes are unaffected. |
-| Whitespace check | | `--check` | Instead of the diff, warn about safety problems on added lines: trailing whitespace, space-before-tab in the indent, leftover conflict markers, and new blank lines at EOF. Prints `<path>:<line>: <message>` and exits 2 when any are found; takes precedence over other output modes. With `--exit-code` the two statuses **add**, matching Git: `0` with nothing to report, `1` for a difference with no damage, `2` for damage without `--exit-code`, and `3` (1 + 2) for a damaged difference. |
+| Whitespace check | | `--check` | Instead of the diff, warn about safety problems on added lines: trailing whitespace, space-before-tab in the indent, leftover conflict markers, and new blank lines at EOF. Matches Git's format: `<path>:<line>: <message>.` followed by `+<line>` for whitespace issues, `<path>:<line>: leftover conflict marker` for conflict markers, and `<path>:<line>: new blank line at EOF.` for trailing blank lines. Exits 2 when any issue is found; takes precedence over other output modes. With `--exit-code` the two statuses **add**, matching Git: `0` with nothing to report, `1` for a difference with no damage, `2` for damage without `--exit-code`, and `3` (1 + 2) for a damaged difference. |
 | Reverse | `-R` | `--reverse` | Swap the two sides so additions become deletions and vice-versa (the patch that would undo the change). |
 | Text | `-a` | `--text` | Treat all files as text: diff the content even of files detected as binary (a NUL byte in either side, or non-UTF-8 content), suppressing the "Binary files … differ" line. Libra's diff is text-based, so a non-UTF-8 change that is identical after lossy-UTF-8 conversion still shows "Binary files … differ". |
 | Binary patch | | `--binary` | Emit a `GIT binary patch` (base85 `literal` chunks for both directions) for binary files instead of "Binary files … differ". It implies `--full-index`. The patch is valid and appliable, but its compressed bytes are not byte-identical to Git's (Libra deflates with a different zlib and always emits `literal`, not Git's smaller-of-literal/delta). |
@@ -380,15 +384,16 @@ Supported output modes:
 - `--name-only`
 - `--name-status`
 - `--numstat`
-- `--stat`
+- `--stat` (binary files marked `Bin`, unmerged entries marked `Unmerged`; tune with `--stat-count=<N>` and `--stat-name-width=<N>`)
 - `--compact-summary` (`--stat` plus new/gone/executable/symlink annotations)
-- `--shortstat` (just the trailing summary line of `--stat`, with zero-count clauses omitted)
+- `--shortstat` (just the trailing summary line of `--stat`, matching Git's zero-count omission rules and composable with `--dirstat`)
+- `-X[<param>,...]` / `--dirstat[=<param>,...]` (per-directory change distribution, including `noncumulative` sub-threshold child roll-up and glued `-X<param>` syntax)
 - `--summary` (condensed create/delete/rename/mode-change summary; renames are detected by default unless disabled)
 - `-s` / `--no-patch` suppresses the patch body (for status-only checks)
 - `--exit-code` still prints the diff but exits `1` when there are differences (with `--check` the two statuses add)
 - `--diff-filter=<FILTER>` restricts all output, JSON, and exit-code decisions to the selected change kinds
 - `-z` / `--null` NUL-terminates `--raw`/`--name-only`/`--name-status`/`--numstat` records (raw rename and name-status path fields become separate NUL fields)
-- `--check` scans added lines for trailing whitespace, space-before-tab, leftover conflict markers, and new blank lines at EOF; any hit exits `2`, and with `--exit-code` the statuses add (`3` for a damaged difference)
+- `--check` scans added lines for trailing whitespace, space-before-tab, leftover conflict markers, and new blank lines at EOF, printing Git-compatible `<path>:<line>: <message>.` + `+<line>` diagnostics; any hit exits `2`, and with `--exit-code` the statuses add (`3` for a damaged difference)
 - `--quiet` suppresses stdout and uses exit `1` to signal that differences exist
 
 By default these machine-oriented diff modes report only tracked/index-vs-worktree changes. Untracked files, including an untracked `.libraignore`, do not appear and do not make `--quiet` or `--exit-code` fail.
@@ -491,8 +496,9 @@ Allowing `--new` without `--old` would create an ambiguous comparison (new compa
 | Name only | `--name-only` | `--name-only` | `--name-only` |
 | Name with status | `--name-status` | `--name-status` | N/A |
 | Numeric stats | `--numstat` | `--numstat` | `--stat` (combined) |
-| Stat summary | `--stat` | `--stat` | `--stat` |
-| Short stat | `--shortstat` | `--shortstat` | N/A |
+| Stat summary | `--stat` (`Bin`, `Unmerged`, `--stat-count=<N>`, `--stat-name-width=<N>`) | `--stat`, `--stat-count`, `--stat-name-width` | `--stat` |
+| Short stat | `--shortstat` (Git zero-count rules; composes with `--dirstat`) | `--shortstat` | N/A |
+| Directory stat | `-X[<param>,...]` / `--dirstat[=<param>,...]` (`changes`/`lines`/`files`, `noncumulative` roll-up, `cumulative`) | `-X` / `--dirstat` | N/A |
 | Summary | `--summary` | `--summary` | `--summary` |
 | Raw metadata | `--raw` (`-z` supported) | `--raw` (`-z` supported) | N/A |
 | Change filter | `--diff-filter=<FILTER>` | `--diff-filter=<FILTER>` | N/A |

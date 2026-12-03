@@ -904,6 +904,13 @@ pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOut
 
 // ── Core execution ───────────────────────────────────────────────────
 
+/// Maximum byte size accepted from `--pathspec-from-file` (file or stdin) for
+/// `restore` and `checkout`, matching `add`'s 16 MiB ceiling.
+pub(crate) const MAX_PATHSPEC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of parsed pathspec entries accepted from
+/// `--pathspec-from-file` (file or stdin) for `restore` and `checkout`.
+pub(crate) const MAX_PATHSPEC_ENTRIES: usize = 100_000;
+
 /// Read pathspecs from a file for `--pathspec-from-file`. Entries are separated
 /// by newlines, or by NUL when `--pathspec-file-nul` is set; `-` reads stdin.
 /// In newline mode, a single trailing `\r` before `\n` is stripped and C-style
@@ -911,41 +918,99 @@ pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOut
 /// entries (including empty quoted strings `""`) are dropped, and any malformed
 /// quote fails the whole batch before any path is restored. NUL mode splits on
 /// raw NUL bytes and never unquotes entries.
-fn read_restore_pathspec_file(path: &str, nul: bool) -> Result<Vec<String>, RestoreError> {
-    let raw = if path == "-" {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|error| RestoreError::PathspecFileRead(error.to_string()))?;
-        buf
+///
+/// Input is streamed with a hard [`MAX_PATHSPEC_FILE_BYTES`] read bound and a
+/// [`MAX_PATHSPEC_ENTRIES`] entry bound so oversized files or unbounded stdin
+/// pipes fail closed without exhausting memory.
+pub(crate) fn read_restore_pathspec_file(
+    path: &str,
+    nul: bool,
+) -> Result<Vec<String>, RestoreError> {
+    if path == "-" {
+        let stdin = io::stdin();
+        let reader = stdin.lock();
+        read_restore_pathspec_from_reader(
+            reader,
+            None,
+            nul,
+            MAX_PATHSPEC_FILE_BYTES,
+            MAX_PATHSPEC_ENTRIES,
+        )
     } else {
-        std::fs::read(path)
-            .map_err(|error| RestoreError::PathspecFileRead(format!("{path}: {error}")))?
-    };
-
-    parse_restore_pathspec_bytes(&raw, nul)
+        let file = fs::File::open(path)
+            .map_err(|error| RestoreError::PathspecFileRead(format!("{path}: {error}")))?;
+        if let Ok(meta) = file.metadata()
+            && meta.is_file()
+            && meta.len() > MAX_PATHSPEC_FILE_BYTES
+        {
+            return Err(RestoreError::PathspecFileRead(format!(
+                "{path}: pathspec input exceeds maximum size of {MAX_PATHSPEC_FILE_BYTES} bytes"
+            )));
+        }
+        read_restore_pathspec_from_reader(
+            file,
+            Some(path),
+            nul,
+            MAX_PATHSPEC_FILE_BYTES,
+            MAX_PATHSPEC_ENTRIES,
+        )
+    }
 }
 
-fn parse_restore_pathspec_bytes(data: &[u8], nul: bool) -> Result<Vec<String>, RestoreError> {
+fn read_restore_pathspec_from_reader<R: io::Read>(
+    reader: R,
+    source_label: Option<&str>,
+    nul: bool,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<Vec<String>, RestoreError> {
+    use std::io::BufRead;
+
+    let format_err = |detail: String| match source_label {
+        Some(label) => RestoreError::PathspecFileRead(format!("{label}: {detail}")),
+        None => RestoreError::PathspecFileRead(detail),
+    };
+
+    let separator = if nul { b'\0' } else { b'\n' };
+    let mut reader = io::BufReader::new(reader.take(max_bytes.saturating_add(1)));
     let mut pathspecs = Vec::new();
-    if nul {
-        for entry in data.split(|byte| *byte == 0) {
-            if let Some(text) = parse_restore_pathspec_entry(entry, false)? {
-                pathspecs.push(text);
-            }
+    let mut chunk = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        chunk.clear();
+        let read = reader
+            .read_until(separator, &mut chunk)
+            .map_err(|error| format_err(error.to_string()))?;
+        if read == 0 {
+            break;
         }
-    } else {
-        for raw in data.split_inclusive(|byte| *byte == b'\n') {
-            let entry = match raw.strip_suffix(b"\n") {
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if total_bytes > max_bytes {
+            return Err(format_err(format!(
+                "pathspec input exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+
+        let entry = if nul {
+            chunk.strip_suffix(b"\0").unwrap_or(&chunk)
+        } else {
+            match chunk.strip_suffix(b"\n") {
                 Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
-                None => raw,
-            };
-            if let Some(text) = parse_restore_pathspec_entry(entry, true)? {
-                pathspecs.push(text);
+                None => &chunk,
             }
+        };
+
+        if let Some(text) = parse_restore_pathspec_entry(entry, !nul)? {
+            if pathspecs.len() >= max_entries {
+                return Err(format_err(format!(
+                    "pathspec input exceeds maximum of {max_entries} entries"
+                )));
+            }
+            pathspecs.push(text);
         }
     }
+
     Ok(pathspecs)
 }
 
@@ -2902,6 +2967,15 @@ async fn restore_target_to_file_typed(
     path: &Path,
     destination_root: Option<&Path>,
 ) -> Result<Option<fs::Metadata>, RestoreError> {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+        && std::env::var("LIBRA_TEST_RESTORE_FAIL_PATH").is_ok_and(|target_path| {
+            util::path_to_string(path).replace('\\', "/") == target_path.replace('\\', "/")
+        })
+    {
+        return Err(RestoreError::WriteWorktree);
+    }
+
     let path_abs = restore_absolute_path(path, destination_root);
 
     if matches!(target.mode, Some(TreeItemMode::Commit)) {
@@ -4112,5 +4186,158 @@ mod tests {
             !outside.path().join("newdir").exists(),
             "mkdirat must not follow symlinked parent outside worktree"
         );
+    }
+
+    struct CountingReader<'a> {
+        inner: &'a [u8],
+        pos: usize,
+        bytes_read: usize,
+    }
+
+    impl<'a> CountingReader<'a> {
+        fn new(inner: &'a [u8]) -> Self {
+            Self {
+                inner,
+                pos: 0,
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.inner[self.pos..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_restore_pathspec_from_reader_enforces_byte_limit_without_overreading() {
+        let cap: u64 = 64;
+
+        // Exact boundary succeeds (64 bytes, 32 entries of "a\n").
+        let exact = b"a\n".repeat(32);
+        assert_eq!(exact.len() as u64, cap);
+        let mut exact_reader = CountingReader::new(&exact);
+        let parsed = read_restore_pathspec_from_reader(
+            &mut exact_reader,
+            Some("exact.txt"),
+            false,
+            cap,
+            100,
+        )
+        .expect("exact byte limit must succeed");
+        assert_eq!(parsed.len(), 32);
+        assert_eq!(exact_reader.bytes_read as u64, cap);
+
+        // Multi-line input exceeding cap fails closed without reading past cap + 1.
+        let oversized_lines = b"a\n".repeat(500);
+        let mut line_reader = CountingReader::new(&oversized_lines);
+        let err = read_restore_pathspec_from_reader(
+            &mut line_reader,
+            Some("big.txt"),
+            false,
+            cap,
+            10_000,
+        )
+        .expect_err("oversized newline input must fail closed");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            line_reader.bytes_read as u64 <= cap + 1,
+            "reader consumed {} bytes, exceeding cap + 1 ({})",
+            line_reader.bytes_read,
+            cap + 1
+        );
+
+        // Single huge undelimited token exceeding cap fails closed without reading past cap + 1.
+        let single_huge = vec![b'x'; 4096];
+        let mut huge_reader = CountingReader::new(&single_huge);
+        let err = read_restore_pathspec_from_reader(&mut huge_reader, None, false, cap, 100)
+            .expect_err("oversized single line must fail closed");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            huge_reader.bytes_read as u64 <= cap + 1,
+            "reader consumed {} bytes, exceeding cap + 1 ({})",
+            huge_reader.bytes_read,
+            cap + 1
+        );
+
+        // NUL-delimited input exceeding cap also fails closed without reading past cap + 1.
+        let oversized_nul = b"a\0".repeat(500);
+        let mut nul_reader = CountingReader::new(&oversized_nul);
+        let err =
+            read_restore_pathspec_from_reader(&mut nul_reader, Some("big.nul"), true, cap, 10_000)
+                .expect_err("oversized NUL input must fail closed");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            nul_reader.bytes_read as u64 <= cap + 1,
+            "reader consumed {} bytes, exceeding cap + 1 ({})",
+            nul_reader.bytes_read,
+            cap + 1
+        );
+    }
+
+    #[test]
+    fn read_restore_pathspec_from_reader_enforces_entry_limit() {
+        // Exactly at cap (with blank lines and empty C-quoted lines that do not count).
+        let at_cap = b"a.txt\n\n\"\"\nb.txt\nc.txt\n\n";
+        let parsed = read_restore_pathspec_from_reader(&at_cap[..], Some("ok.txt"), false, 1024, 3)
+            .expect("exact entry cap must succeed");
+        assert_eq!(parsed, vec!["a.txt", "b.txt", "c.txt"]);
+
+        // One entry over cap fails closed in newline mode.
+        let over_cap = b"a.txt\nb.txt\nc.txt\nd.txt\n";
+        let err =
+            read_restore_pathspec_from_reader(&over_cap[..], Some("many.txt"), false, 1024, 3)
+                .expect_err("exceeding entry cap in newline mode must fail closed");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            err.to_string().contains("exceeds maximum of 3 entries"),
+            "unexpected error: {err}"
+        );
+
+        // One entry over cap fails closed in NUL mode.
+        let over_cap_nul = b"a.txt\0\0b.txt\0c.txt\0d.txt\0";
+        let err =
+            read_restore_pathspec_from_reader(&over_cap_nul[..], Some("many.nul"), true, 1024, 3)
+                .expect_err("exceeding entry cap in NUL mode must fail closed");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+    }
+
+    #[test]
+    fn read_restore_pathspec_from_reader_preserves_crlf_quotes_and_nul_semantics() {
+        // CRLF strips one CR before LF; unterminated trailing CR stays verbatim; C-quoted line decodes.
+        let input = b"a.txt\r\n\"dir/with space.txt\"\r\n\"\"\ntrail\r";
+        let parsed = read_restore_pathspec_from_reader(&input[..], None, false, 1024, 16)
+            .expect("valid newline pathspec input");
+        assert_eq!(parsed, vec!["a.txt", "dir/with space.txt", "trail\r"]);
+
+        // NUL mode keeps CR/LF and quotes literally.
+        let nul_input = b"\"quoted\"\0a\r\nb\0\0";
+        let parsed_nul = read_restore_pathspec_from_reader(&nul_input[..], None, true, 1024, 16)
+            .expect("valid NUL pathspec input");
+        assert_eq!(parsed_nul, vec!["\"quoted\"", "a\r\nb"]);
+
+        // Oversized regular file fails fast on metadata check.
+        let dir = tempdir().expect("oversized file dir");
+        let big_path = dir.path().join("huge.txt");
+        let file = fs::File::create(&big_path).expect("create sparse file");
+        file.set_len(MAX_PATHSPEC_FILE_BYTES + 1)
+            .expect("set sparse length");
+        drop(file);
+        let big_str = big_path.to_str().expect("utf8 path");
+        let err = read_restore_pathspec_file(big_str, false)
+            .expect_err("oversized regular pathspec file must fail fast");
+        assert!(matches!(err, RestoreError::PathspecFileRead(_)));
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
     }
 }

@@ -13589,3 +13589,249 @@ fn cfg02_remote_get_url_and_list_with_cli_override() {
         "ephemeral -c remote must not persist into repository config"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2 (CO-02): Strict scalar cascade consumer gates
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg02_init_default() {
+    let env = CgEnv::new_outside();
+    // Seed a persistent global `init.defaultBranch` so we prove `-c` beats global scope too.
+    assert_cli_success(
+        &env.run_outside(&[
+            "config",
+            "--global",
+            "set",
+            "init.defaultBranch",
+            "persisted-global",
+        ]),
+        "set global init.defaultBranch",
+    );
+
+    let target_dir = env.outside.join("repo-default-branch");
+    let target_str = target_dir.to_str().expect("utf8 target dir");
+    let init_out = env.run_outside(&[
+        "-c",
+        "init.defaultBranch=first-branch",
+        "-c",
+        "INIT.DEFAULTBRANCH=trunk",
+        "init",
+        target_str,
+    ]);
+    assert_cli_success(&init_out, "-c init.defaultBranch=trunk init");
+
+    let head_out = env.run_in(&["symbolic-ref", "--short", "HEAD"], &target_dir);
+    assert_cli_success(&head_out, "symbolic-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&head_out.stdout).trim(),
+        "trunk",
+        "init.defaultBranch -c override (last wins) must choose initial branch"
+    );
+
+    // Override must NOT have been persisted into the newly created local repo config.
+    let local_get = env.run_in(
+        &["config", "--local", "get", "init.defaultBranch"],
+        &target_dir,
+    );
+    assert!(
+        !local_get.status.success(),
+        "init.defaultBranch -c override must not persist into local config"
+    );
+}
+
+#[test]
+fn cfg02_init_flag() {
+    let env = CgEnv::new_outside();
+    let target_dir = env.outside.join("repo-explicit-flag");
+    let target_str = target_dir.to_str().expect("utf8 target dir");
+
+    let init_out = env.run_outside(&[
+        "-c",
+        "init.defaultBranch=from-override",
+        "init",
+        "-b",
+        "explicit-branch",
+        target_str,
+    ]);
+    assert_cli_success(
+        &init_out,
+        "-c init.defaultBranch=... init -b explicit-branch",
+    );
+
+    let head_out = env.run_in(&["symbolic-ref", "--short", "HEAD"], &target_dir);
+    assert_cli_success(&head_out, "symbolic-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&head_out.stdout).trim(),
+        "explicit-branch",
+        "explicit init -b/--initial-branch must take precedence over -c init.defaultBranch"
+    );
+}
+
+#[test]
+fn cfg02_merge_log() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Merge Tester"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "merge@example.com"]),
+        "set user.email",
+    );
+
+    std::fs::write(env.repo.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&env.run(&["add", "base.txt"]), "add base");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "base commit", "--no-verify"]),
+        "base commit",
+    );
+
+    // Create diverged feature branch with two commits so merge is non-fast-forward.
+    assert_cli_success(&env.run(&["switch", "-c", "feature"]), "switch -c feature");
+    std::fs::write(env.repo.join("feat1.txt"), "one\n").expect("write feat1");
+    assert_cli_success(&env.run(&["add", "feat1.txt"]), "add feat1");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "feature commit alpha", "--no-verify"]),
+        "feat1 commit",
+    );
+    std::fs::write(env.repo.join("feat2.txt"), "two\n").expect("write feat2");
+    assert_cli_success(&env.run(&["add", "feat2.txt"]), "add feat2");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "feature commit beta", "--no-verify"]),
+        "feat2 commit",
+    );
+
+    assert_cli_success(&env.run(&["switch", "main"]), "switch main");
+    std::fs::write(env.repo.join("main.txt"), "main\n").expect("write main");
+    assert_cli_success(&env.run(&["add", "main.txt"]), "add main");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "main diverge commit", "--no-verify"]),
+        "main commit",
+    );
+
+    // Repeated `-c merge.log`: last occurrence (`true`) wins and populates merge log summaries.
+    let merge_out = env.run(&[
+        "-c",
+        "merge.log=false",
+        "-c",
+        "MERGE.LOG=true",
+        "merge",
+        "feature",
+    ]);
+    assert_cli_success(
+        &merge_out,
+        "-c merge.log=false -c MERGE.LOG=true merge feature",
+    );
+
+    let msg_out = env.run(&["log", "-n", "1", "--format=%B"]);
+    assert_cli_success(&msg_out, "log merge commit body");
+    let merge_msg = String::from_utf8_lossy(&msg_out.stdout);
+    assert!(
+        merge_msg.contains("feature commit alpha") && merge_msg.contains("feature commit beta"),
+        "expected last-wins `-c MERGE.LOG=true` to populate merge log summaries, got:\n{merge_msg}"
+    );
+
+    // `merge.log` must NOT have persisted into repo config.
+    assert!(
+        !env.run(&["config", "get", "merge.log"]).status.success(),
+        "merge.log override must not persist"
+    );
+
+    // Now test the opposite last-wins order (`true` then `false`) on a second branch.
+    assert_cli_success(
+        &env.run(&["switch", "-c", "feature2"]),
+        "switch -c feature2",
+    );
+    std::fs::write(env.repo.join("feat3.txt"), "three\n").expect("write feat3");
+    assert_cli_success(&env.run(&["add", "feat3.txt"]), "add feat3");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "feature2 unique subject", "--no-verify"]),
+        "feat3 commit",
+    );
+    assert_cli_success(&env.run(&["switch", "main"]), "switch main");
+    std::fs::write(env.repo.join("main2.txt"), "main2\n").expect("write main2");
+    assert_cli_success(&env.run(&["add", "main2.txt"]), "add main2");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "main second diverge", "--no-verify"]),
+        "main2 commit",
+    );
+    let merge_off = env.run(&[
+        "-c",
+        "merge.log=true",
+        "-c",
+        "merge.log=false",
+        "merge",
+        "feature2",
+    ]);
+    assert_cli_success(
+        &merge_off,
+        "-c merge.log=true -c merge.log=false merge feature2",
+    );
+    let msg_off = env.run(&["log", "-n", "1", "--format=%B"]);
+    assert_cli_success(&msg_off, "log second merge commit body");
+    let merge_msg_off = String::from_utf8_lossy(&msg_off.stdout);
+    assert!(
+        !merge_msg_off.contains("feature2 unique subject"),
+        "expected last-wins `-c merge.log=false` to omit summaries, got:\n{merge_msg_off}"
+    );
+}
+
+#[test]
+fn cfg02_status() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Status Tester"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "status@example.com"]),
+        "set user.email",
+    );
+    std::fs::write(env.repo.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&env.run(&["add", "a.txt"]), "add a.txt");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "init", "--no-verify"]),
+        "initial commit",
+    );
+
+    // Baseline `status --short` omits branch header.
+    let baseline = env.run(&["status", "--short"]);
+    assert_cli_success(&baseline, "baseline status --short");
+    assert!(
+        !String::from_utf8_lossy(&baseline.stdout).contains("## "),
+        "baseline short status should not display branch header"
+    );
+
+    // `-c status.branch=true` enables the branch header on short format (last override wins).
+    let with_override = env.run(&[
+        "-c",
+        "status.branch=false",
+        "-c",
+        "STATUS.BRANCH=true",
+        "status",
+        "--short",
+    ]);
+    assert_cli_success(&with_override, "-c STATUS.BRANCH=true status --short");
+    let out = String::from_utf8_lossy(&with_override.stdout);
+    assert!(
+        out.starts_with("## main"),
+        "expected `## main` header from -c STATUS.BRANCH=true, got: {out}"
+    );
+
+    // Existing porcelain exception stays intact (`status.branch` only affects short format).
+    let porcelain = env.run(&["-c", "status.branch=true", "status", "--porcelain"]);
+    assert_cli_success(&porcelain, "-c status.branch=true status --porcelain");
+    assert!(
+        !String::from_utf8_lossy(&porcelain.stdout).contains("## "),
+        "porcelain output must preserve its existing status.branch exception"
+    );
+
+    // `status.branch` must not persist into repo config.
+    assert!(
+        !env.run(&["config", "get", "status.branch"])
+            .status
+            .success(),
+        "status.branch override must not persist"
+    );
+}

@@ -6,9 +6,11 @@
 //! field is normalized through [`render_untrusted_findings`] before it enters
 //! `title` / `body` (GC-DM-02 / ADR-DM-05).
 
+use std::borrow::Cow;
+
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
-use super::error::MemoryError;
+use super::{episode::DEFAULT_EPISODE_PRODUCER, error::MemoryError};
 use crate::internal::{
     ai::{
         memory::episode::{Episode, EvidenceEdge, Outcome, SourceKind},
@@ -252,6 +254,8 @@ pub async fn derive_commit_episodes(
             });
         }
 
+        let paths = super::paths::diff_commit_paths(&current.commit_oid, ended_at)?;
+
         let mut episode = Episode {
             episode_id: Episode::compute_episode_id(repo_id, SourceKind::Commit, &change_id),
             repo_id: repo_id.to_string(),
@@ -266,10 +270,10 @@ pub async fn derive_commit_episodes(
             title,
             body,
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: Cow::Borrowed(DEFAULT_EPISODE_PRODUCER),
             rules_version: 1,
             evidence,
-            paths: Vec::new(),
+            paths,
         };
         episode.content_digest = super::episode::content_digest(&episode);
         episodes.push(episode);
@@ -397,6 +401,8 @@ pub async fn derive_commit_episodes_with_store(
             })
             .collect();
 
+        let paths = super::paths::diff_commit_paths(&current.commit_oid, ended_at)?;
+
         let mut episode = Episode {
             episode_id: Episode::compute_episode_id(repo_id, SourceKind::Commit, &change_id),
             repo_id: repo_id.to_string(),
@@ -411,10 +417,10 @@ pub async fn derive_commit_episodes_with_store(
             title,
             body,
             content_digest: String::new(),
-            producer: "derived-v1",
+            producer: Cow::Borrowed(DEFAULT_EPISODE_PRODUCER),
             rules_version: 1,
             evidence,
-            paths: Vec::new(),
+            paths,
         };
         episode.content_digest = super::episode::content_digest(&episode);
         episodes.push(episode);

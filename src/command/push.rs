@@ -305,6 +305,9 @@ pub enum PushError {
     #[error("invalid remote URL '{url}': {detail}")]
     InvalidRemoteUrl { url: String, detail: String },
 
+    #[error("{0}")]
+    SshHostKeyPolicy(#[from] crate::command::fetch::SshHostKeyPolicyError),
+
     #[error("authentication failed for '{url}'")]
     AuthenticationFailed { url: String },
 
@@ -505,6 +508,7 @@ impl From<PushError> for CliError {
             PushError::InvalidRemoteUrl { .. } => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("check the remote URL with 'libra remote get-url <name>'"),
+            PushError::SshHostKeyPolicy(policy) => policy.to_cli_error(),
             PushError::AuthenticationFailed { .. } => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::AuthMissingCredentials)
                 .with_hint("check SSH key or HTTP credentials")
@@ -1270,9 +1274,16 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         host_key_confirmation,
     )
     .await
-    .map_err(|e| PushError::InvalidRemoteUrl {
-        url: repo_url.clone(),
-        detail: e.to_string(),
+    .map_err(|e| match e {
+        crate::command::fetch::RemoteClientInitError::SshHostKeyPolicy(policy) => {
+            PushError::SshHostKeyPolicy(policy)
+        }
+        crate::command::fetch::RemoteClientInitError::InvalidSpec(detail) => {
+            PushError::InvalidRemoteUrl {
+                url: repo_url.clone(),
+                detail,
+            }
+        }
     })?;
     let remote_client = remote_client
         .with_network_timeouts(PUSH_CONNECT_TIMEOUT, PUSH_IDLE_TIMEOUT)
@@ -6555,5 +6566,53 @@ mod push_certificate_signing_tests {
             ),
             "the push certificate must verify against the imported key"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    #[test]
+    fn ssh_policy_config_error_mapping_push() {
+        use crate::command::fetch::{SshHostKeyPolicyError, SshPolicyScope};
+
+        let read_err = PushError::SshHostKeyPolicy(SshHostKeyPolicyError::ReadFailed {
+            scope: SshPolicyScope::Global,
+        });
+        let cli_read: CliError = read_err.into();
+        assert_eq!(cli_read.stable_code(), StableErrorCode::IoReadFailed);
+        assert_eq!(cli_read.exit_code(), 128);
+        assert!(cli_read.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_read.message().contains("global config"));
+        assert!(!cli_read.message().contains("invalid remote URL"));
+        assert!(!cli_read.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&cli_read.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err = PushError::SshHostKeyPolicy(SshHostKeyPolicyError::InvalidValue {
+            scope: SshPolicyScope::Local,
+        });
+        let cli_invalid: CliError = invalid_err.into();
+        assert_eq!(
+            cli_invalid.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_eq!(cli_invalid.exit_code(), 129);
+        assert!(cli_invalid.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_invalid.message().contains("local repository config"));
+        assert!(!cli_invalid.message().contains("invalid remote URL"));
+        assert!(!cli_invalid.hints().is_empty());
+
+        // Ordinary invalid URL mapping must stay command_usage (exit 129) with URL hint.
+        let url_err: CliError = PushError::InvalidRemoteUrl {
+            url: "ftp://example.invalid/repo".to_string(),
+            detail: "unsupported remote scheme 'ftp'".to_string(),
+        }
+        .into();
+        assert_eq!(url_err.exit_code(), 129);
+        assert!(url_err.message().contains("invalid remote URL"));
     }
 }

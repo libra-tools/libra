@@ -731,6 +731,7 @@ impl ConfigKv {
                 encrypted: false,
             }));
         }
+        record_persistent_config_open();
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
             crate::storage::StorageBackendKind::Sqlite => {
                 let db = get_db_conn_instance().await;
@@ -754,6 +755,7 @@ impl ConfigKv {
                 encrypted: false,
             }));
         }
+        record_persistent_config_open();
         let storage_dir = try_get_storage_path(None)
             .map_err(|err| anyhow!("not inside a libra repository: {err}"))?;
         match crate::storage::runtime::detect_repo_backend(&storage_dir)
@@ -2236,6 +2238,7 @@ pub(crate) async fn resolve_global_config_for_access(
 
 /// Active global config path for a read, migrating the legacy database first.
 pub(crate) async fn global_config_path_for_read() -> Option<std::path::PathBuf> {
+    record_persistent_config_open();
     match resolve_global_config_for_access(GlobalConfigAccess::Read).await {
         Ok(resolution) => resolution.map(|resolution| resolution.path),
         // `Read` never fails closed; keep the cascade alive on the active path.
@@ -4157,6 +4160,7 @@ async fn read_config_entry_from_db_path_case_insensitive(
     key: &str,
     role: DatabaseRole,
 ) -> Result<Option<ConfigKvEntry>> {
+    record_persistent_config_open();
     match detect_config_backend_for_db_path(db_path, role) {
         crate::storage::StorageBackendKind::Redb => {
             let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
@@ -4715,9 +4719,57 @@ impl std::fmt::Display for ConfigOverrideParseError {
 
 impl std::error::Error for ConfigOverrideParseError {}
 
+/// Authoritative classification of protected/reserved CLI `-c` configuration
+/// keys that must be rejected before any repository/config side effect.
+///
+/// Reuses [`is_vault_internal_key`] and [`is_sensitive_key`] directly without
+/// duplicating secret keyword lists (CO-14, CO-27, CO-28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedCliOverrideClass {
+    /// `core.objectformat` (fixed at `libra init`).
+    RepositoryObjectFormat,
+    /// `upgrade.*` (managed via `libra config --global` / `libra upgrade`).
+    UpgradeNamespace,
+    /// `include.*` and `includeIf.*` (DEFER-CFG-03; unsupported via `-c`).
+    ConfigInclude,
+    /// `auth.token.*` (owned exclusively by `libra auth`).
+    AuthOwner,
+    /// `vault.env.*`, `*.privkey`, `vault.unsealkey`, `vault.roottoken*`,
+    /// `vault.gpg.seckey_enc`, and any other [`is_vault_internal_key`] match.
+    VaultInternal,
+    /// `core.askpass` and any general [`is_sensitive_key`] match (retaining
+    /// the existing `pubkey`/`publickey` exemption).
+    SensitiveKey,
+}
+
+impl ProtectedCliOverrideClass {
+    /// Fixed, value-free diagnostic reason for this protected-key class.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::RepositoryObjectFormat => {
+                "repository object format is fixed at init and cannot be overridden via '-c'; recreate the repository with `libra init --object-format <sha1|sha256>`"
+            }
+            Self::UpgradeNamespace => {
+                "reserved 'upgrade.*' settings are managed via `libra config --global` and `libra upgrade` and cannot be overridden via '-c'"
+            }
+            Self::ConfigInclude => {
+                "conditional/file config includes (`include.*`/`includeIf.*`) are not supported via '-c'"
+            }
+            Self::AuthOwner => {
+                "host authentication token keys (`auth.token.*`) are owned by `libra auth` and cannot be overridden via '-c'"
+            }
+            Self::VaultInternal => {
+                "vault credential key cannot be overridden via '-c'; manage it via `libra config` or `libra auth`"
+            }
+            Self::SensitiveKey => {
+                "sensitive key cannot be overridden via '-c'; store secrets via `libra config set` instead of command-line arguments"
+            }
+        }
+    }
+}
+
 /// Classify whether a raw CLI `-c` config key is protected/reserved and cannot
-/// be overridden via `-c`, returning a fixed diagnostic reason that never
-/// includes any value.
+/// be overridden via `-c`.
 ///
 /// Called on the raw key (after splitting at the first `=`) BEFORE general key
 /// syntax validation so legacy internal names containing `_` (such as
@@ -4726,37 +4778,40 @@ impl std::error::Error for ConfigOverrideParseError {}
 ///
 /// Reuses [`is_vault_internal_key`] and [`is_sensitive_key`] directly without
 /// duplicating secret keyword lists.
-pub fn protected_cli_override_reason(key: &str) -> Option<&'static str> {
+pub fn classify_protected_cli_override_key(key: &str) -> Option<ProtectedCliOverrideClass> {
     let (section, _, _) = split_git_config_key(key)?;
     if section.is_empty() {
         return None;
     }
     let lower = key.to_ascii_lowercase();
     if lower == "core.objectformat" {
-        return Some("repository object format is fixed at init and cannot be overridden via '-c'");
+        return Some(ProtectedCliOverrideClass::RepositoryObjectFormat);
     }
     if lower.starts_with("upgrade.") {
-        return Some(
-            "reserved 'upgrade.*' settings are managed via `libra config --global` and cannot be overridden via '-c'",
-        );
+        return Some(ProtectedCliOverrideClass::UpgradeNamespace);
     }
     if lower.starts_with("include.") || lower.starts_with("includeif.") {
-        return Some("conditional/file config includes are not supported via '-c'");
+        return Some(ProtectedCliOverrideClass::ConfigInclude);
     }
-    if lower == "core.askpass" {
-        return Some("credential askpass key cannot be overridden via '-c'");
+    if lower.starts_with("auth.token.") {
+        return Some(ProtectedCliOverrideClass::AuthOwner);
     }
-    if lower.starts_with("vault.roottoken") || is_vault_internal_key(key) {
-        return Some(
-            "vault/auth credential key cannot be overridden via '-c'; manage it via `libra config` or `libra auth`",
-        );
+    if lower.starts_with("vault.env.")
+        || lower.starts_with("vault.roottoken")
+        || is_vault_internal_key(key)
+    {
+        return Some(ProtectedCliOverrideClass::VaultInternal);
     }
-    if is_sensitive_key(key) {
-        return Some(
-            "sensitive key cannot be overridden via '-c'; store secrets via `libra config set` instead of command-line arguments",
-        );
+    if lower == "core.askpass" || is_sensitive_key(key) {
+        return Some(ProtectedCliOverrideClass::SensitiveKey);
     }
     None
+}
+
+/// Classify whether a raw CLI `-c` config key is protected/reserved and return
+/// a fixed diagnostic reason that never includes any value.
+pub fn protected_cli_override_reason(key: &str) -> Option<&'static str> {
+    classify_protected_cli_override_key(key).map(ProtectedCliOverrideClass::reason)
 }
 
 /// Returns `true` if `key` cannot be overridden via root `-c <key>=<value>`.
@@ -5028,44 +5083,280 @@ impl CliConfigOverrides {
     }
 }
 
-tokio::task_local! {
-    static CLI_CONFIG_OVERRIDES: Arc<CliConfigOverrides>;
+struct CliConfigOverrideLeaseState {
+    revoked: std::sync::atomic::AtomicBool,
+    snapshot: std::sync::RwLock<Option<Arc<CliConfigOverrides>>>,
+    notify: tokio::sync::Notify,
 }
 
-/// Bind an invocation-scoped [`CliConfigOverrides`] snapshot for the duration
-/// of `fut`.
+/// Revocable, invocation-scoped lease for CLI `-c` configuration overrides
+/// (ADR-CFG-02, CO-13, CO-20, CO-34).
+///
+/// Bound strictly via Tokio task-local storage (with NO process-global
+/// fallback):
+/// - Unbound direct library readers, pre-lock workers, and spawned tasks/threads
+///   that do not explicitly capture and rebind a lease see `None`.
+/// - Authorized workers (`tokio::spawn`, `tokio::task::spawn_blocking`, or
+///   synchronous `std::thread`) explicitly capture the active lease via
+///   [`capture_cli_config_override_lease`] and rebind it via
+///   [`with_cli_config_override_lease`] or [`with_cli_config_override_lease_sync`].
+/// - When the owning CLI invocation exits, returns an error, panics, or its
+///   future is cancelled (dropped), the lease is immediately revoked: subsequent
+///   lookups through any rebound worker return `None`, the snapshot reference is
+///   dropped, and [`Self::revoked`] wakes waiting workers for controlled shutdown
+///   so strings copied before cancellation are neither written nor emitted.
+#[derive(Clone)]
+pub struct CliConfigOverrideLease {
+    state: Arc<CliConfigOverrideLeaseState>,
+}
+
+impl std::fmt::Debug for CliConfigOverrideLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfigOverrideLease")
+            .field("revoked", &self.is_revoked())
+            .finish()
+    }
+}
+
+impl CliConfigOverrideLease {
+    /// Create an active lease carrying `overrides`.
+    pub fn new(overrides: Arc<CliConfigOverrides>) -> Self {
+        Self {
+            state: Arc::new(CliConfigOverrideLeaseState {
+                revoked: std::sync::atomic::AtomicBool::new(false),
+                snapshot: std::sync::RwLock::new(Some(overrides)),
+                notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    /// Create an already-revoked empty lease used to explicitly shield a child
+    /// scope (such as a pre-lock worker or an invocation without `-c`) from
+    /// inheriting any outer task-local binding.
+    pub fn revoked_empty() -> Self {
+        Self {
+            state: Arc::new(CliConfigOverrideLeaseState {
+                revoked: std::sync::atomic::AtomicBool::new(true),
+                snapshot: std::sync::RwLock::new(None),
+                notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    /// Revoke this lease immediately, dropping the underlying snapshot and
+    /// waking all tasks awaiting [`Self::revoked`].
+    pub fn revoke(&self) {
+        if !self
+            .state
+            .revoked
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            match self.state.snapshot.write() {
+                Ok(mut guard) => {
+                    let _ = guard.take();
+                }
+                Err(poison) => {
+                    let _ = poison.into_inner().take();
+                }
+            }
+            self.state.notify.notify_waiters();
+        }
+    }
+
+    /// Returns `true` once the owning invocation has finished, panicked, or
+    /// been cancelled.
+    pub fn is_revoked(&self) -> bool {
+        self.state
+            .revoked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Resolves as soon as this lease is revoked (returns immediately if
+    /// already revoked).
+    pub async fn revoked(&self) {
+        if self.is_revoked() {
+            return;
+        }
+        let notified = self.state.notify.notified();
+        if self.is_revoked() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Return the active [`CliConfigOverrides`] snapshot if this lease has not
+    /// been revoked.
+    pub fn snapshot(&self) -> Option<Arc<CliConfigOverrides>> {
+        if self.is_revoked() {
+            return None;
+        }
+        match self.state.snapshot.read() {
+            Ok(guard) => guard.as_ref().map(Arc::clone),
+            Err(poison) => poison.into_inner().as_ref().map(Arc::clone),
+        }
+    }
+
+    /// Execute `op` only while this lease remains active, preventing workers
+    /// that copied plain strings prior to cancellation from persisting state or
+    /// emitting output after revocation (CO-20, CO-34).
+    pub fn run_if_active<T>(&self, op: impl FnOnce() -> T) -> Option<T> {
+        if self.is_revoked() {
+            return None;
+        }
+        Some(op())
+    }
+}
+
+struct CliConfigOverrideLeaseGuard {
+    lease: CliConfigOverrideLease,
+}
+
+impl Drop for CliConfigOverrideLeaseGuard {
+    fn drop(&mut self) {
+        self.lease.revoke();
+    }
+}
+
+tokio::task_local! {
+    static CLI_CONFIG_OVERRIDE_LEASE: CliConfigOverrideLease;
+}
+
+/// Bind an invocation-scoped, revocable [`CliConfigOverrides`] lease for the
+/// duration of `fut`.
 ///
 /// Strictly task-local with NO process-global fallback: concurrent tasks each
 /// see only their own snapshot, unbound callers and newly spawned tasks see
-/// `None`, and the binding is revoked automatically on return, error, panic,
-/// or future cancellation.
+/// `None`, and the lease is atomically revoked on return, error, panic, or
+/// future cancellation — immediately invalidating any worker clones as well.
 pub async fn with_cli_config_overrides<F, T>(overrides: Arc<CliConfigOverrides>, fut: F) -> T
 where
     F: Future<Output = T>,
 {
-    CLI_CONFIG_OVERRIDES.scope(overrides, fut).await
+    let lease = CliConfigOverrideLease::new(overrides);
+    let _revoke_on_drop = CliConfigOverrideLeaseGuard {
+        lease: lease.clone(),
+    };
+    CLI_CONFIG_OVERRIDE_LEASE.scope(lease, fut).await
 }
 
-/// Return the active invocation's CLI `-c` overrides snapshot, if bound on the
-/// current task.
+/// Capture a clone of the current task's active [`CliConfigOverrideLease`] for
+/// explicit propagation to an authorized worker (`tokio::spawn`,
+/// `spawn_blocking`, or `std::thread`).
+///
+/// Returns `None` when no lease is bound or the active lease has already been
+/// revoked.
+pub fn capture_cli_config_override_lease() -> Option<CliConfigOverrideLease> {
+    CLI_CONFIG_OVERRIDE_LEASE
+        .try_with(|lease| (!lease.is_revoked()).then(|| lease.clone()))
+        .ok()
+        .flatten()
+}
+
+/// Rebind an explicitly captured [`CliConfigOverrideLease`] for an async
+/// worker future. Passing `None` installs an explicitly revoked empty scope so
+/// nested calls never inherit an outer invocation's overrides.
+pub async fn with_cli_config_override_lease<F, T>(
+    lease: Option<CliConfigOverrideLease>,
+    fut: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let bound = lease.unwrap_or_else(CliConfigOverrideLease::revoked_empty);
+    CLI_CONFIG_OVERRIDE_LEASE.scope(bound, fut).await
+}
+
+/// Rebind an explicitly captured [`CliConfigOverrideLease`] on a synchronous
+/// worker (`tokio::task::spawn_blocking` or `std::thread`). Passing `None`
+/// installs an explicitly revoked empty scope.
+pub fn with_cli_config_override_lease_sync<F, T>(lease: Option<CliConfigOverrideLease>, op: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let bound = lease.unwrap_or_else(CliConfigOverrideLease::revoked_empty);
+    CLI_CONFIG_OVERRIDE_LEASE.sync_scope(bound, op)
+}
+
+/// Spawn an authorized Tokio task with the current revocable
+/// [`CliConfigOverrideLease`] explicitly rebound.
+pub fn spawn_with_cli_config_override_lease<F, T>(fut: F) -> tokio::task::JoinHandle<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let lease = capture_cli_config_override_lease();
+    tokio::spawn(with_cli_config_override_lease(lease, fut))
+}
+
+/// Spawn an authorized Tokio blocking worker with the current revocable
+/// [`CliConfigOverrideLease`] explicitly rebound.
+pub fn spawn_blocking_with_cli_config_override_lease<F, T>(op: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let lease = capture_cli_config_override_lease();
+    tokio::task::spawn_blocking(move || with_cli_config_override_lease_sync(lease, op))
+}
+
+/// Spawn an authorized `std::thread` with the current revocable
+/// [`CliConfigOverrideLease`] explicitly rebound.
+pub fn spawn_thread_with_cli_config_override_lease<F, T>(op: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let lease = capture_cli_config_override_lease();
+    std::thread::spawn(move || with_cli_config_override_lease_sync(lease, op))
+}
+
+/// Return the active invocation's CLI `-c` overrides snapshot, if an active
+/// (non-revoked) lease is bound on the current task or sync scope.
 pub fn current_cli_config_overrides() -> Option<Arc<CliConfigOverrides>> {
-    CLI_CONFIG_OVERRIDES.try_with(Arc::clone).ok()
+    CLI_CONFIG_OVERRIDE_LEASE
+        .try_with(CliConfigOverrideLease::snapshot)
+        .ok()
+        .flatten()
 }
 
 /// Look up the last active CLI `-c` override matching `key` on the current task.
 pub fn current_cli_config_override_last(key: &str) -> Option<ConfigOverrideEntry> {
-    CLI_CONFIG_OVERRIDES
-        .try_with(|overrides| overrides.get_last(key).cloned())
-        .ok()
-        .flatten()
+    current_cli_config_overrides().and_then(|overrides| overrides.get_last(key).cloned())
 }
 
 /// Return all active CLI `-c` overrides matching `key` in argv order on the
 /// current task.
 pub fn current_cli_config_override_all(key: &str) -> Vec<ConfigOverrideEntry> {
-    CLI_CONFIG_OVERRIDES
-        .try_with(|overrides| overrides.get_all(key).cloned().collect())
+    current_cli_config_overrides()
+        .map(|overrides| overrides.get_all(key).cloned().collect())
         .unwrap_or_default()
+}
+
+#[cfg(debug_assertions)]
+tokio::task_local! {
+    static PERSISTENT_CONFIG_OPEN_OBSERVER: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+/// Debug-only task-local observer counting persistent configuration database
+/// open/query attempts within `fut` (used by CO-14 `cfg14_no_persistent_open`).
+#[cfg(debug_assertions)]
+pub async fn with_persistent_config_open_observer<F, T>(fut: F) -> (T, usize)
+where
+    F: Future<Output = T>,
+{
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = PERSISTENT_CONFIG_OPEN_OBSERVER
+        .scope(Arc::clone(&counter), fut)
+        .await;
+    (out, counter.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[inline]
+fn record_persistent_config_open() {
+    #[cfg(debug_assertions)]
+    let _ = PERSISTENT_CONFIG_OPEN_OBSERVER.try_with(|counter| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 /// Append active task-local CLI `-c` overrides to `entries` in argv order.
@@ -8287,6 +8578,350 @@ mod tests {
                     .expect("unshadowed key")
                     .as_deref(),
                 Some("persisted-other")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg13_direct_reader() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.direct13", "persisted-value", false)
+            .await
+            .expect("set persisted");
+        loc_db.close().await.expect("close db");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["custom.direct13=cli-only-value"]).expect("parse"),
+        );
+
+        let b_scoped = Arc::clone(&barrier);
+        let scoped_task = tokio::spawn(with_cli_config_overrides(overrides, async move {
+            let inside = current_cli_config_override_last("custom.direct13").map(|e| e.value);
+            b_scoped.wait().await;
+            b_scoped.wait().await;
+            inside
+        }));
+
+        barrier.wait().await;
+        // Unbound direct async reader must NOT see the concurrent task's CLI override.
+        assert!(current_cli_config_overrides().is_none());
+        assert!(current_cli_config_override_last("custom.direct13").is_none());
+        let direct_strict = read_cascaded_config_value_strict(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            "custom.direct13",
+        )
+        .await
+        .expect("direct strict read");
+        assert_eq!(direct_strict.as_deref(), Some("persisted-value"));
+
+        // Unbound direct std::thread reader must also see no CLI override.
+        let thread_saw_none = std::thread::spawn(|| current_cli_config_overrides().is_none())
+            .join()
+            .expect("direct thread join");
+        assert!(thread_saw_none);
+
+        barrier.wait().await;
+        let inside = scoped_task.await.expect("scoped task join");
+        assert_eq!(inside.as_deref(), Some("cli-only-value"));
+    }
+
+    #[tokio::test]
+    async fn cfg20_tokio_rebind() {
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["custom.tokio20=from-tokio"]).expect("parse"));
+        let (worker_ready_tx, worker_ready_rx) = tokio::sync::oneshot::channel();
+        let (worker_handle_tx, worker_handle_rx) = tokio::sync::oneshot::channel();
+
+        with_cli_config_overrides(overrides, async move {
+            let worker = spawn_with_cli_config_override_lease(async move {
+                let lease = capture_cli_config_override_lease().expect("rebound lease");
+                let before = current_cli_config_override_last("custom.tokio20").map(|e| e.value);
+                let _ = worker_ready_tx.send(());
+                lease.revoked().await;
+                let after = current_cli_config_override_last("custom.tokio20").map(|e| e.value);
+                (before, after, lease.is_revoked())
+            });
+            worker_ready_rx.await.expect("worker observed active lease");
+            let _ = worker_handle_tx.send(worker);
+        })
+        .await;
+
+        let worker = worker_handle_rx.await.expect("worker handle");
+        let (before, after, revoked) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                .await
+                .expect("bounded worker join")
+                .expect("worker did not panic");
+        assert_eq!(before.as_deref(), Some("from-tokio"));
+        assert!(revoked, "lease must be revoked once parent invocation ends");
+        assert_eq!(
+            after, None,
+            "rebound tokio worker must not read overrides after revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cfg20_blocking_rebind() {
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["custom.blocking20=from-blocking"]).expect("parse"),
+        );
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+
+        with_cli_config_overrides(overrides, async move {
+            let handle = spawn_blocking_with_cli_config_override_lease(move || {
+                let lease = capture_cli_config_override_lease().expect("blocking lease");
+                let before = current_cli_config_override_last("custom.blocking20").map(|e| e.value);
+                let _ = ready_tx.send(());
+                done_rx.recv().expect("parent dropped scope");
+                let after = current_cli_config_override_last("custom.blocking20").map(|e| e.value);
+                (before, after, lease.is_revoked())
+            });
+            ready_rx.recv().expect("blocking worker read before drop");
+            let _ = handle_tx.send(handle);
+        })
+        .await;
+
+        let worker = handle_rx.await.expect("blocking handle");
+        let _ = done_tx.send(());
+        let (before, after, revoked) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                .await
+                .expect("bounded blocking join")
+                .expect("blocking worker did not panic");
+        assert_eq!(before.as_deref(), Some("from-blocking"));
+        assert!(revoked);
+        assert_eq!(after, None);
+    }
+
+    #[tokio::test]
+    async fn cfg20_thread_rebind() {
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["custom.thread20=from-std-thread"]).expect("parse"),
+        );
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let thread_handle = with_cli_config_overrides(overrides, async move {
+            let handle = spawn_thread_with_cli_config_override_lease(move || {
+                let lease = capture_cli_config_override_lease().expect("thread lease");
+                let before = current_cli_config_override_last("custom.thread20").map(|e| e.value);
+                let _ = ready_tx.send(());
+                done_rx.recv().expect("parent dropped scope");
+                let after = current_cli_config_override_last("custom.thread20").map(|e| e.value);
+                (before, after, lease.is_revoked())
+            });
+            ready_rx.recv().expect("std::thread read before drop");
+            handle
+        })
+        .await;
+
+        let _ = done_tx.send(());
+        let (before, after, revoked) = thread_handle.join().expect("std::thread join");
+        assert_eq!(before.as_deref(), Some("from-std-thread"));
+        assert!(revoked);
+        assert_eq!(after, None);
+    }
+
+    #[tokio::test]
+    async fn cfg20_unbound_worker() {
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["custom.unbound20=never-inherit"]).expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                current_cli_config_override_last("custom.unbound20")
+                    .map(|e| e.value)
+                    .as_deref(),
+                Some("never-inherit")
+            );
+            let unbound_tokio = tokio::spawn(async {
+                (
+                    current_cli_config_overrides().is_none(),
+                    capture_cli_config_override_lease().is_none(),
+                )
+            })
+            .await
+            .expect("unbound tokio join");
+            assert_eq!(unbound_tokio, (true, true));
+
+            let unbound_blocking = tokio::task::spawn_blocking(|| {
+                (
+                    current_cli_config_overrides().is_none(),
+                    capture_cli_config_override_lease().is_none(),
+                )
+            })
+            .await
+            .expect("unbound blocking join");
+            assert_eq!(unbound_blocking, (true, true));
+
+            let unbound_thread = std::thread::spawn(|| {
+                (
+                    current_cli_config_overrides().is_none(),
+                    capture_cli_config_override_lease().is_none(),
+                )
+            })
+            .join()
+            .expect("unbound thread join");
+            assert_eq!(unbound_thread, (true, true));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg02_precedence() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg02prec", "persisted-local", false)
+            .await
+            .expect("set persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        assert_eq!(
+            read_cascaded_config_value_strict(target, "custom.cfg02prec")
+                .await
+                .expect("baseline")
+                .as_deref(),
+            Some("persisted-local")
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.cfg02prec=first-cli",
+                "CUSTOM.CFG02PREC=last-cli",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.cfg02prec")
+                    .await
+                    .expect("override precedence")
+                    .as_deref(),
+                Some("last-cli")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg02_empty() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg02empty", "persisted-nonempty", false)
+            .await
+            .expect("set persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["custom.cfg02empty="]).expect("parse"));
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.cfg02empty")
+                    .await
+                    .expect("present-empty override must not fall back")
+                    .as_deref(),
+                Some("")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg02_no_decrypt() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        // Undecryptable ciphertext with encrypted=true and no vault.
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg02enc", "deadbeef", true)
+            .await
+            .expect("set encrypted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        assert!(
+            read_cascaded_config_value_strict(target, "custom.cfg02enc")
+                .await
+                .is_err(),
+            "baseline without override must attempt decryption and fail"
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["custom.cfg02enc=plain-override"]).expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.cfg02enc")
+                    .await
+                    .expect("override must shadow persisted ciphertext without decrypting")
+                    .as_deref(),
+                Some("plain-override")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg02_miss() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg02persisted", "from-local-db", false)
+            .await
+            .expect("set persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let baseline_hit = read_cascaded_config_value_strict(target, "custom.cfg02persisted")
+            .await
+            .expect("baseline hit");
+        let baseline_absent = read_cascaded_config_value_strict(target, "custom.cfg02absent")
+            .await
+            .expect("baseline absent");
+
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["custom.unrelated=override"]).expect("parse"));
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.cfg02persisted")
+                    .await
+                    .expect("miss delegates hit verbatim"),
+                baseline_hit
+            );
+            assert_eq!(
+                read_cascaded_config_value_strict(target, "custom.cfg02absent")
+                    .await
+                    .expect("miss delegates absent verbatim"),
+                baseline_absent
             );
         })
         .await;

@@ -323,10 +323,35 @@ pub(super) fn render_diff_output(
         )
     } else if args.numstat {
         format_numstat_output(result, args.null)
-    } else if (args.stat || args.compact_summary)
+    } else if stat_output_requested(args)
         && !(args.plumbing_stat_with_patch || args.patch_with_stat)
     {
-        let mut out = format_diff_stat_output_with_compact(result, args.compact_summary);
+        let mut out = format_diff_stat_output_with_options(
+            result,
+            DiffStatOptions {
+                compact: args.compact_summary,
+                stat_count: args.stat_count,
+                stat_name_width: args.stat_name_width,
+            },
+        );
+        if args.shortstat {
+            let short = format_diff_shortstat_output(result);
+            if !short.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&short);
+            }
+        }
+        if let Some(param) = &args.dirstat {
+            let dirstat = format_diff_dirstat(result, param)?;
+            if !dirstat.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&dirstat);
+            }
+        }
         if args.summary {
             let summary = format_diff_summary(result);
             if !summary.is_empty() {
@@ -338,9 +363,42 @@ pub(super) fn render_diff_output(
         }
         out
     } else if args.shortstat {
-        format_diff_shortstat_output(result)
+        let mut out = format_diff_shortstat_output(result);
+        if let Some(param) = &args.dirstat {
+            let dirstat = format_diff_dirstat(result, param)?;
+            if !dirstat.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&dirstat);
+            }
+        }
+        if args.summary {
+            let summary = format_diff_summary(result);
+            if !summary.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&summary);
+            }
+        }
+        out
     } else if args.summary {
-        format_diff_summary(result)
+        let mut out = String::new();
+        if let Some(param) = &args.dirstat {
+            let dirstat = format_diff_dirstat(result, param)?;
+            if !dirstat.is_empty() {
+                out.push_str(&dirstat);
+            }
+        }
+        let summary = format_diff_summary(result);
+        if !summary.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&summary);
+        }
+        out
     } else if let Some(param) = &args.dirstat {
         format_diff_dirstat(result, param)?
     } else if args.no_patch {
@@ -384,7 +442,14 @@ pub(super) fn render_diff_output(
         } else if (args.stat && args.plumbing_stat_with_patch)
             || (args.patch_with_stat && !args.no_patch)
         {
-            let stat = format_diff_stat_output_with_compact(result, args.compact_summary);
+            let stat = format_diff_stat_output_with_options(
+                result,
+                DiffStatOptions {
+                    compact: args.compact_summary,
+                    stat_count: args.stat_count,
+                    stat_name_width: args.stat_name_width,
+                },
+            );
             if stat.is_empty() {
                 rendered
             } else if rendered.is_empty() {
@@ -444,10 +509,10 @@ pub(super) fn render_diff_output(
     let skip_color = args.name_only
         || args.name_status
         || args.numstat
-        || args.stat
-        || args.compact_summary
+        || stat_output_requested(args)
         || args.shortstat
         || args.summary
+        || args.dirstat.is_some()
         || args.raw
         || args.patch_with_raw
         || args.patch_with_stat
@@ -490,18 +555,24 @@ pub(super) fn render_diff_output(
 /// `utils::diff_format` owns the Git-compatible thresholds and gathering so
 /// `show`/`log` render the same output.
 pub(crate) fn format_diff_dirstat(result: &DiffOutput, param: &str) -> CliResult<String> {
-    let entries: Vec<crate::utils::diff_format::DirstatEntry<'_>> = result
+    let entries: Vec<(crate::utils::diff_format::DirstatEntry<'_>, bool)> = result
         .files
         .iter()
-        .map(|file| crate::utils::diff_format::DirstatEntry {
-            name: file.path.as_str(),
-            insertions: file.insertions,
-            deletions: file.deletions,
-            raw_diff: file.raw_diff.as_str(),
-            binary: file.binary,
+        .filter(|file| !file.is_unmerged())
+        .map(|file| {
+            (
+                crate::utils::diff_format::DirstatEntry {
+                    name: file.path.as_str(),
+                    insertions: file.insertions,
+                    deletions: file.deletions,
+                    raw_diff: file.raw_diff.as_str(),
+                    binary: file.binary,
+                },
+                file_has_identical_valid_oids(file),
+            )
         })
         .collect();
-    crate::utils::diff_format::format_dirstat(&entries, param).map_err(|message| {
+    crate::utils::diff_format::format_dirstat_with_unchanged(&entries, param).map_err(|message| {
         CliError::command_usage(format!("invalid --dirstat parameter: {message}"))
             .with_stable_code(StableErrorCode::CliInvalidArguments)
     })
@@ -565,7 +636,7 @@ pub(super) fn summary_line(file: &DiffFileStat) -> Option<String> {
 }
 
 pub(super) fn diff_status_code(file: &DiffFileStat) -> char {
-    if file.raw_diff.starts_with("diff --cc ") {
+    if file.is_unmerged() {
         return 'U';
     }
     if file.status == "renamed" {
@@ -725,7 +796,7 @@ pub(super) fn patch_has_no_content_change(file: &DiffFileStat) -> bool {
     let (Some(old), Some(new)) = (file.old_mode, file.new_mode) else {
         return false;
     };
-    if old != new || file.binary.is_some() || file.raw_diff.starts_with("diff --cc ") {
+    if old != new || file.binary.is_some() || file.is_unmerged() {
         return false;
     }
     if file.raw_diff.contains("Binary files ") || file.raw_diff.contains("GIT binary patch") {
@@ -811,34 +882,67 @@ pub(crate) fn maybe_colorize_diff(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DiffStatOptions {
+    pub(super) compact: bool,
+    pub(super) stat_count: Option<usize>,
+    pub(super) stat_name_width: Option<usize>,
+}
+
+/// Format the trailing `--stat` / `--shortstat` summary line matching Git's
+/// `print_stat_summary_inserts_deletes` (`diff.c`):
+/// - `0` non-unmerged files changed → ` 0 files changed`
+/// - insertions > 0 and deletions == 0 → omit `0 deletions(-)`
+/// - deletions > 0 and insertions == 0 → omit `0 insertions(+)`
+/// - both insertions == 0 and deletions == 0 → keep `0 insertions(+), 0 deletions(-)`
+pub(super) fn format_stat_summary_line(
+    files_changed: usize,
+    insertions: usize,
+    deletions: usize,
+) -> String {
+    if files_changed == 0 {
+        return " 0 files changed".to_string();
+    }
+    let mut line = format!(
+        " {} file{} changed",
+        files_changed,
+        if files_changed == 1 { "" } else { "s" }
+    );
+    if insertions > 0 || deletions == 0 {
+        line.push_str(&format!(
+            ", {} insertion{}(+)",
+            insertions,
+            if insertions == 1 { "" } else { "s" }
+        ));
+    }
+    if deletions > 0 || insertions == 0 {
+        line.push_str(&format!(
+            ", {} deletion{}(-)",
+            deletions,
+            if deletions == 1 { "" } else { "s" }
+        ));
+    }
+    line
+}
+
 pub(super) fn format_diff_shortstat_output(result: &DiffOutput) -> String {
     if result.files.is_empty() {
         return String::new();
     }
-    let mut line = format!(
-        " {} file{} changed",
-        result.files_changed,
-        if result.files_changed == 1 { "" } else { "s" }
-    );
-    if result.total_insertions > 0 {
-        line.push_str(&format!(
-            ", {} insertion{}(+)",
-            result.total_insertions,
-            if result.total_insertions == 1 {
-                ""
-            } else {
-                "s"
-            }
-        ));
+    let mut files_changed = 0usize;
+    let mut insertions = 0usize;
+    let mut deletions = 0usize;
+    for file in &result.files {
+        if file.is_unmerged() {
+            continue;
+        }
+        files_changed += 1;
+        if file.binary.is_none() {
+            insertions += file.insertions;
+            deletions += file.deletions;
+        }
     }
-    if result.total_deletions > 0 {
-        line.push_str(&format!(
-            ", {} deletion{}(-)",
-            result.total_deletions,
-            if result.total_deletions == 1 { "" } else { "s" }
-        ));
-    }
-    line
+    format_stat_summary_line(files_changed, insertions, deletions)
 }
 
 /// The numstat block (`<ins>\t<del>\t<path>`, renames as `{old => new}`, binary
@@ -868,17 +972,89 @@ pub(crate) fn format_numstat_output(result: &DiffOutput, null: bool) -> String {
     )
 }
 
-pub(crate) fn format_diff_stat_output(result: &DiffOutput) -> String {
-    format_diff_stat_output_with_compact(result, false)
+fn decimal_width(mut value: u64) -> usize {
+    let mut width = 1usize;
+    while value >= 10 {
+        value /= 10;
+        width += 1;
+    }
+    width
 }
 
-pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact: bool) -> String {
+fn utf8_display_width(text: &str) -> usize {
+    use unicode_width::UnicodeWidthChar as _;
+    text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+}
+
+/// Truncate and compute right-padding for a `--stat` filename column matching
+/// Git's `show_stats` (`diff.c`): paths exceeding `name_width` display columns
+/// are left-truncated with `...`, snapping to the first remaining `/` when one
+/// exists, and padded with trailing spaces to `name_width`.
+fn format_stat_name(name: &str, name_width: usize) -> (&'static str, &str, usize) {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut len = name_width;
+    let mut name_len = utf8_display_width(name);
+    let mut prefix = "";
+    let mut slice = name;
+    if name_width < name_len {
+        prefix = "...";
+        len = len.saturating_sub(3);
+        while name_len > len && !slice.is_empty() {
+            let mut chars = slice.chars();
+            if let Some(ch) = chars.next() {
+                name_len = name_len.saturating_sub(ch.width().unwrap_or(0));
+                slice = chars.as_str();
+            } else {
+                break;
+            }
+        }
+        if let Some(slash) = slice.find('/') {
+            slice = &slice[slash..];
+        }
+    }
+    let padding = len.saturating_sub(utf8_display_width(slice));
+    (prefix, slice, padding)
+}
+
+fn file_has_identical_valid_oids(file: &DiffFileStat) -> bool {
+    matches!(
+        (file.old_id, file.new_id),
+        (Some(old_id), Some(new_id))
+            if old_id == new_id && old_id.to_string().bytes().any(|b| b != b'0')
+    )
+}
+
+/// Match Git's `builtin_diffstat` (`diff.c:4189-4201`):
+/// `may_differ = !(one->oid_valid && two->oid_valid && oideq(&one->oid, &two->oid))`.
+/// When both sides carry identical non-zero object IDs (e.g., an exact binary
+/// rename between tree/index sides) or both sizes are 0, `--stat` prints bare
+/// `Bin`; otherwise (including live worktree mode-only changes such as
+/// `t4006:50` where `new_id` is absent), it prints `Bin <old> -> <new> bytes`.
+fn binary_shows_byte_sizes(file: &DiffFileStat, old_size: u64, new_size: u64) -> bool {
+    if old_size == 0 && new_size == 0 {
+        return false;
+    }
+    !file_has_identical_valid_oids(file)
+}
+
+pub(crate) fn format_diff_stat_output(result: &DiffOutput) -> String {
+    format_diff_stat_output_with_options(result, DiffStatOptions::default())
+}
+
+pub(super) fn format_diff_stat_output_with_options(
+    result: &DiffOutput,
+    options: DiffStatOptions,
+) -> String {
     if result.files.is_empty() {
         return String::new();
     }
 
-    let display_names: Vec<String> = result
-        .files
+    let display_count = match options.stat_count {
+        Some(limit) if limit > 0 => limit.min(result.files.len()),
+        _ => result.files.len(),
+    };
+
+    let display_names: Vec<String> = result.files[..display_count]
         .iter()
         .map(|file| {
             let mut name = if file.status == "renamed" || file.status == "copied" {
@@ -886,7 +1062,9 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
             } else {
                 file.path.clone()
             };
-            if compact && let Some(summary) = compact_summary_label(file) {
+            if options.compact
+                && let Some(summary) = compact_summary_label(file)
+            {
                 name.push_str(" (");
                 name.push_str(&summary);
                 name.push(')');
@@ -894,21 +1072,65 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
             name
         })
         .collect();
-    let max_name_len = display_names.iter().map(String::len).max().unwrap_or(0);
-    let max_change = result
-        .files
-        .iter()
-        .filter(|f| f.binary.is_none())
-        .map(|f| f.insertions + f.deletions)
-        .max()
-        .unwrap_or(0);
-    let number_width = max_change.max(1).to_string().len();
-    // Git's default `--stat` line width is 80 columns (`graph_width = 80 - name - number - 6`).
-    let graph_width = 80usize
-        .saturating_sub(max_name_len)
-        .saturating_sub(number_width)
-        .saturating_sub(6)
-        .max(1);
+
+    let mut max_len = 0usize;
+    let mut max_change = 0usize;
+    let mut bin_width = 0usize;
+    let mut number_width = 0usize;
+    for (file, name) in result.files[..display_count].iter().zip(&display_names) {
+        let len = utf8_display_width(name);
+        if max_len < len {
+            max_len = len;
+        }
+        if file.is_unmerged() {
+            bin_width = bin_width.max(8);
+            continue;
+        }
+        if let Some((old_size, new_size)) = file.binary {
+            let show_sizes = binary_shows_byte_sizes(file, old_size, new_size);
+            let w = if show_sizes {
+                14 + decimal_width(old_size) + decimal_width(new_size)
+            } else {
+                16
+            };
+            bin_width = bin_width.max(w);
+            // Display change counts aligned with "Bin" (Git diff.c:3000).
+            number_width = number_width.max(3);
+            continue;
+        }
+        let change = file.insertions + file.deletions;
+        if max_change < change {
+            max_change = change;
+        }
+    }
+
+    number_width = decimal_width(max_change as u64).max(number_width);
+    let mut width = 80usize;
+    if width < 16 + 6 + number_width {
+        width = 16 + 6 + number_width;
+    }
+    let mut graph_width = if max_change + 4 > bin_width {
+        max_change
+    } else {
+        bin_width.saturating_sub(4)
+    };
+    let mut name_width = match options.stat_name_width {
+        Some(limit) if limit > 0 && limit < max_len => limit,
+        _ => max_len,
+    };
+    if name_width + number_width + 6 + graph_width > width {
+        let three_eighths = (width * 3 / 8).saturating_sub(number_width + 6);
+        if graph_width > three_eighths {
+            graph_width = three_eighths.max(6);
+        }
+        let max_name_avail = width.saturating_sub(number_width + 6 + graph_width);
+        if name_width > max_name_avail {
+            name_width = max_name_avail;
+        } else {
+            graph_width = width.saturating_sub(number_width + 6 + name_width);
+        }
+    }
+
     let scale_linear = |it: usize, width: usize, max_c: usize| -> usize {
         if it == 0 {
             return 0;
@@ -920,67 +1142,96 @@ pub(super) fn format_diff_stat_output_with_compact(result: &DiffOutput, compact:
         }
     };
 
-    let mut lines = result
-        .files
-        .iter()
-        .zip(display_names)
-        .map(|(file, name)| {
-            // Binary files show `Bin <old> -> <new> bytes` instead of a graph; an
-            // UNCHANGED binary (an exact rename, which keeps a header-only body
-            // with no `Binary files`/`GIT binary patch`) shows a bare `Bin`,
-            // matching Git.
-            if let Some((old_size, new_size)) = file.binary {
-                let changed = file.raw_diff.contains("Binary files ")
-                    || file.raw_diff.contains("GIT binary patch");
-                return if changed {
-                    format!(" {name} | Bin {old_size} -> {new_size} bytes")
-                } else {
-                    format!(" {name} | Bin")
-                };
-            }
-            let total = file.insertions + file.deletions;
-            let (plus_len, minus_len) = if max_change > graph_width {
-                let scaled_total = scale_linear(total, graph_width, max_change);
-                let scaled_total = if scaled_total < 2 && file.insertions > 0 && file.deletions > 0
-                {
-                    2
-                } else {
-                    scaled_total
-                };
-                if file.insertions < file.deletions {
-                    let add =
-                        scale_linear(file.insertions, graph_width, max_change).min(scaled_total);
-                    (add, scaled_total.saturating_sub(add))
-                } else {
-                    let del =
-                        scale_linear(file.deletions, graph_width, max_change).min(scaled_total);
-                    (scaled_total.saturating_sub(del), del)
-                }
+    let mut lines = Vec::with_capacity(display_count + 2);
+    for (file, name) in result.files[..display_count].iter().zip(&display_names) {
+        let (prefix, shown_name, padding) = format_stat_name(name, name_width);
+        let pad = " ".repeat(padding);
+        if let Some((old_size, new_size)) = file.binary {
+            // Binary files show `Bin <old> -> <new> bytes` when sides may differ
+            // (including live worktree mode-only changes), or bare `Bin` when
+            // both sides share the same valid OID (e.g., an exact binary rename).
+            if binary_shows_byte_sizes(file, old_size, new_size) {
+                lines.push(format!(
+                    " {prefix}{shown_name}{pad} | {:>nw$} {old_size} -> {new_size} bytes",
+                    "Bin",
+                    nw = number_width
+                ));
             } else {
-                (file.insertions, file.deletions)
+                lines.push(format!(
+                    " {prefix}{shown_name}{pad} | {:>nw$}",
+                    "Bin",
+                    nw = number_width
+                ));
+            }
+            continue;
+        }
+        if file.is_unmerged() {
+            lines.push(format!(
+                " {prefix}{shown_name}{pad} | {:>nw$}",
+                "Unmerged",
+                nw = number_width.saturating_sub(1)
+            ));
+            continue;
+        }
+        let total = file.insertions + file.deletions;
+        let (plus_len, minus_len) = if max_change > graph_width && graph_width > 0 {
+            let scaled_total = scale_linear(total, graph_width, max_change);
+            let scaled_total = if scaled_total < 2 && file.insertions > 0 && file.deletions > 0 {
+                2
+            } else {
+                scaled_total
             };
-            let bar = format!("{}{}", "+".repeat(plus_len), "-".repeat(minus_len));
-            // Git omits the trailing space when the change graph is empty
-            // (e.g. a pure rename with 0 line changes shows `name | 0`).
-            if bar.is_empty() {
-                format!(" {} | {}", name, total)
+            if file.insertions < file.deletions {
+                let add = scale_linear(file.insertions, graph_width, max_change).min(scaled_total);
+                (add, scaled_total.saturating_sub(add))
             } else {
-                format!(" {} | {} {}", name, total, bar)
+                let del = scale_linear(file.deletions, graph_width, max_change).min(scaled_total);
+                (scaled_total.saturating_sub(del), del)
             }
-        })
-        .collect::<Vec<_>>();
-    lines.push(format!(
-        " {} file{} changed, {} insertion{}(+), {} deletion{}(-)",
-        result.files_changed,
-        if result.files_changed == 1 { "" } else { "s" },
-        result.total_insertions,
-        if result.total_insertions == 1 {
-            ""
         } else {
-            "s"
-        },
-        result.total_deletions,
-        if result.total_deletions == 1 { "" } else { "s" }
+            (file.insertions, file.deletions)
+        };
+        let bar = format!("{}{}", "+".repeat(plus_len), "-".repeat(minus_len));
+        // Git omits the trailing space when the change graph is empty
+        // (e.g. a pure rename or mode-only change with 0 line changes).
+        if bar.is_empty() {
+            lines.push(format!(
+                " {prefix}{shown_name}{pad} | {:>nw$}",
+                total,
+                nw = number_width
+            ));
+        } else {
+            lines.push(format!(
+                " {prefix}{shown_name}{pad} | {:>nw$} {bar}",
+                total,
+                nw = number_width
+            ));
+        }
+    }
+
+    let mut total_files = 0usize;
+    let mut total_insertions = 0usize;
+    let mut total_deletions = 0usize;
+    let mut extra_shown = false;
+    for (idx, file) in result.files.iter().enumerate() {
+        if file.is_unmerged() {
+            continue;
+        }
+        total_files += 1;
+        if file.binary.is_none() {
+            total_insertions += file.insertions;
+            total_deletions += file.deletions;
+        }
+        if idx >= display_count && !extra_shown {
+            lines.push(" ...".to_string());
+            extra_shown = true;
+        }
+    }
+
+    lines.push(format_stat_summary_line(
+        total_files,
+        total_insertions,
+        total_deletions,
     ));
     lines.join("\n")
 }
@@ -1807,6 +2058,7 @@ mod order_tests {
                 patch_omitted: false,
                 omitted_reason: None,
                 combined_parents: None,
+                unmerged: false,
             })
             .collect::<Vec<_>>();
         let files_changed = files.len();

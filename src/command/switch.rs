@@ -2631,6 +2631,40 @@ pub(crate) async fn checkout_to_branch(
     .await
 }
 
+/// Capture `(old_oid, from_ref_name)` for a checkout HEAD reflog entry while
+/// the caller coordinates branch ref mutation and HEAD publication under
+/// `branch-attach.lock`.
+pub(crate) async fn current_checkout_navigation_state() -> Result<(String, String), SwitchError> {
+    current_navigation_state_auto().await
+}
+
+/// Publish `HEAD -> refs/heads/<branch_name>` with its checkout reflog entry
+/// while the caller already holds the repository-wide `branch-attach.lock`.
+///
+/// Callers (`checkout -b` / `checkout -B`) must verify branch ownership and
+/// update/create the branch ref under the SAME held lock before invoking this
+/// helper so no concurrent worktree can observe or claim the branch in between.
+pub(crate) async fn publish_checkout_head_under_attach_lock(
+    branch_name: &str,
+    target_commit_id: ObjectHash,
+    old_oid: String,
+    from_ref_name: String,
+    _attach_lock: &crate::utils::util::BranchAttachLockGuard,
+) -> Result<(), SwitchError> {
+    let action = navigation_reflog_action(
+        NavigationCommand::Checkout,
+        from_ref_name,
+        branch_name.to_string(),
+    );
+    let context = ReflogContext {
+        old_oid,
+        new_oid: target_commit_id.to_string(),
+        action,
+    };
+    // `log_for_branch` is `false`: checkout records the movement in HEAD's reflog.
+    update_head_with_reflog_auto(Head::Branch(branch_name.to_string()), context).await
+}
+
 async fn move_to_resolved_branch(
     target_branch: ResolvedSwitchBranch,
     navigation_command: NavigationCommand,

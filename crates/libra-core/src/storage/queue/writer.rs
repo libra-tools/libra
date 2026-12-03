@@ -3377,6 +3377,19 @@ mod tests {
         async fn list_sessions_by_started_desc(&self) -> StorageResult<Vec<AgentSessionRecord>> {
             self.inner.list_sessions_by_started_desc().await
         }
+        async fn list_sessions_for_memory(
+            &self,
+        ) -> StorageResult<Vec<crate::storage::capture_store::AgentSessionMemoryRecord>> {
+            self.inner.list_sessions_for_memory().await
+        }
+        async fn list_sessions_and_checkpoints_for_memory(
+            &self,
+        ) -> StorageResult<(
+            Vec<crate::storage::capture_store::AgentSessionMemoryRecord>,
+            Vec<crate::storage::capture_store::AgentCheckpointMemoryRecord>,
+        )> {
+            self.inner.list_sessions_and_checkpoints_for_memory().await
+        }
         async fn delete_session(&self, session_id: &str) -> StorageResult<bool> {
             self.inner.delete_session(session_id).await
         }

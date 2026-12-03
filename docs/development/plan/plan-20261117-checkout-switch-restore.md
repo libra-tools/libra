@@ -884,7 +884,7 @@ PY
 ### Task CSR-06: 修复 `checkout --no-progress .` 路径消歧与进度标志（#705）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 新增子命令局部 `--progress`（`num_args = 0..=1, require_equals = true, default_missing_value = "text", value_parser = ["json", "text", "none", "auto"], overrides_with = "no_progress"`）与 `--no-progress` 互斥覆盖对并将 `no_progress` 透传至 `RestoreArgs`；将 `index_matches_path` 升级为 `async fn` 并接入 `PathspecSet::from_workdir_with_default_icase`（正确匹配根目录与子目录 `.`、`is_full_tree_match()` 及冲突 stage `0..=3`），避免 `.` 误入分支切换。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `restore_deleted_with_untracked_present`（AC1–AC5，对照本机 Git 2.56.0 逐项校验 `S.wt`/`S.idx`/`S.ref`/`S.log` 及子目录 `sub/` 范围）。验证：SQLite `command::checkout::` 4/4、`cli::tests::verify_cli` 1/1、`command::restore::` 13/13、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；`cargo check --all-targets --no-default-features --features storage-redb,storage-queue` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--no-progress`）。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #705：修复 `index_matches_path` 对 `.`（及子目录前缀）不匹配，导致 `libra checkout --no-progress .` 误入分支切换并被未跟踪文件拒绝的问题；并接受 `--progress`、`--no-progress`、`--quiet --progress` 组合按路径恢复。
 **Out of scope:** 待恢复路径自身被未跟踪文件占用的真实碰撞（仍拒绝）；delayed-filter 进度输出（Libra 无 `filter.<driver>.process`，归入 `DEFER-CSR-02`）。
 **Current evidence:**
@@ -928,7 +928,7 @@ PY
 ### Task CSR-07: 拒绝 `checkout --detach` 与 `-b`/`-B`/`--orphan` 联用（#706）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs::run_checkout` 新增前置互斥校验，在 `--detach` 与 `-b`/`-B`/`--orphan` 联用时返回 `LBR-CLI-002`（`'--detach' cannot be used with '-b/-B/--orphan'`），不改动仓库状态；单独 `checkout --detach <target>` 保持不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `detach_incompatible_with_branch_create`（AC1–AC4，含拒绝前后快照 `S` 不变与 `--detach topic` 对照 Git 2.56.0 验证 `HEAD`/`S.wt`/`S.idx`）。验证：SQLite `command::checkout::` 4/4、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `-b/-B/--orphan`）。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #706：在 `checkout` 参数校验中拒绝 `--detach` 与 `-b`/`-B`/`--orphan` 联用（对齐 Git `'--detach' cannot be used with '-b/-B/--orphan'`），单独 `--detach` 行为不变。
 **Out of scope:** 单独 `checkout --detach [<commit>]` 的既有行为（本卡只作回归）。
 **Current evidence:**
@@ -971,7 +971,7 @@ PY
 ### Task CSR-08: `libra checkout` 输出分支追踪 ahead/behind 状态（#707 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/status.rs` 导出 `pub(crate) async fn format_branch_tracking_status`（复用 `resolve_upstream_info` 与 `output::render_upstream_human`，GC-02）；`src/command/status/output.rs` 将 `render_upstream_human` 设为 `pub(crate)` 并对齐 pinned Git 文案（落后行补 `, and can be fast-forwarded.`、分叉提示统一为 `if you want to integrate the remote branch with yours`，且在 `render_human_status` 追踪段后保留空行分隔）；`src/command/checkout.rs` 在切换分支输出中将 `Switched to branch '<name>'` 输出至 stderr、将追踪状态段输出至 stdout；同步更新 `tests/command/status_test.rs`（`test_status_branch_counts_behind_and_diverged`）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `checkout_prints_tracking_status`（AC1–AC8，覆盖远程持平、本地 `.` 上游、ahead、behind、diverged、stderr 分离与 `libra status` 同段比对，含切换结果门对照 Git 2.56.0）。验证：SQLite `command::status::` 24/24、`checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1，Redb `checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `can be fast-forwarded`）。`docs/commands/{,zh-CN/}status.md`、`docs/development/commands/status.md`、`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md`/`status.en.md`（及家族发布点 `CSR-31`）交由协调者统一收口。）
 **Description:** 解决 Issue #707 中追踪状态文本轴（`REL-CSR-03` 子卡 1/2，经 `CSR-31` 联合发布）：`checkout <branch>` 切换到配置了上游（`branch.<name>.remote`/`.merge`，含 `remote = .` 本地上游）的分支后，把与 `libra status` 同一口径的追踪段输出到 stdout（复用 `src/command/status/output.rs:690-765` 的渲染与 `src/command/status.rs:875` 的 ahead/behind 计数，GC-02；`status.rs:53` 的 `mod output` 与 `output.rs:667` 的 `render_upstream_human` 当前为私有，本卡在 `status.rs` 以 `pub(crate)` 导出该渲染入口），`Switched to branch …` 输出到 stderr（对齐 Git `t2020` 对 stdout 的 `test_cmp`）；同时把共享渲染器的落后与分叉文案对齐 pinned Git（落后行补 `, and can be fast-forwarded.`，分叉提示改为 `if you want to integrate the remote branch with yours`），`libra status` 随之一致。
 **Out of scope:** `--track=inherit`（`CSR-10`）；`--detach`/`--quiet`/`--json` 抑制与上游缺失降级（`CSR-28`）。G-09 拆分登记：本卡拆出 `CSR-28`。
 **Current evidence:**
@@ -1023,7 +1023,7 @@ PY
 ### Task CSR-28: `checkout` 追踪状态 `--detach`/`--quiet`/`--json` 与缺引用降级（#707 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 中 `CheckoutOutput.tracking_status` 标注 `#[serde(skip)]`，仅在 `"switch"` 路径且 `!output.quiet && !output.is_json()` 时填充，确保 `--detach`/`--quiet` 不输出追踪段、`--json` 输出仍为单个合法 JSON 对象；`format_branch_tracking_status` 在上游引用缺失（如 `refs/heads/gone`）时返回 `None` 而不中断切换。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `checkout_tracking_status_suppression_and_json`（AC1–AC7，逐项对照 Git 2.56.0 验证 stdout、`HEAD`、`S.wt`、`S.idx` 与 JSON 解析）。验证：SQLite `checkout_test` 122/122、Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--quiet`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-31` 交由协调者统一收口。）
 **Description:** 解决 Issue #707 中抑制与降级轴（G-09：自 `CSR-08` 拆出；`REL-CSR-03` 子卡 2/2）：`--detach` 与 `--quiet` 不输出追踪段，`--json` 输出保持单个合法 JSON 对象，上游引用缺失时不中断切换。
 **Out of scope:** 追踪段文本（`CSR-08` 已交付）。
 **Current evidence:**
@@ -1070,7 +1070,7 @@ PY
 ### Task CSR-09: 支持 `checkout --pathspec-from-file=<file>` 读取与全部互斥校验（#708 部分 1/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/restore.rs` 将 `read_restore_pathspec_file` 提升为 `pub(crate) fn`（GC-02 零重复实现）；`src/command/checkout.rs` 在 `CheckoutArgs` 注册 `--pathspec-from-file=<file>`，在参数校验及 `disambiguate_path_argument` 前后完整拒绝与 `--detach`（`options '--pathspec-from-file' and '--detach' cannot be used together`）、`-p`/`--patch`（`options '--pathspec-from-file' and '--patch' cannot be used together`）、位置 pathspec（`'--pathspec-from-file' and pathspec arguments cannot be used together`）以及 `-b`/`-B`/`--orphan` 联用（均返回 `LBR-CLI-002` 且保持 `S` 不变）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_from_file_reads_lines`（AC1）与 `pathspec_from_file_incompatible_options_rejected`（AC2–AC8，含对照 Git 2.56.0 与全量快照 `S` 校验）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-from-file`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-from-file=<file>` 读取、缺失诊断，以及与 `--detach`、位置 pathspec、`-p`/`--patch`、`-b`、`-B`、`--orphan` 的互斥（同一恢复轴；原 `CSR-35` 已合回本卡）；读取复用 `restore.rs:383` 的 `read_restore_pathspec_file`（GC-02）。`REL-CSR-05` 子卡 1/3，经 `CSR-34` 联合发布。
 **Out of scope:** `--pathspec-from-file=-`（G-09：拆出 `CSR-33`）；`--pathspec-file-nul`（`CSR-24`）；`-B`/`--orphan` 与 `--pathspec-from-file` 联用由与 `-b` 相同的路径模式守卫（`checkout.rs:706-716` 的 `InvalidPathMode`，`LBR-CLI-002`）拒绝，本卡以 `-b` 覆盖；`<p>` 不存在时由共享读取器以 `LBR-IO-001` 报错（`restore.rs:383-394,157`），非 #708 验收项；路径文件中 C 风格引号路径的解析不在 #708 验收内，登记 `DEFER-CSR-04`。G-09 拆分登记：本卡拆出 `CSR-33`、`CSR-24`。
 **Current evidence:**
@@ -1128,7 +1128,7 @@ PY
 ### Task CSR-33: 支持 `checkout --pathspec-from-file=-` 标准输入读取（#708 部分 2/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs::restore_checkout_paths` 将 `--pathspec-from-file=-` 直接委托给 `restore::read_restore_pathspec_file`（GC-02 零重复实现），并在空 pathspec 列表时提前以退出码 0 返回且零仓库改动（对齐 Git `checkout --pathspec-from-file=-` 空 stdin 语义，不改变 `restore` 既有行为）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_from_stdin`（AC1–AC2，含对照 Git 2.56.0 校验 `S.wt`/`S.idx` 与空 stdin 快照 `S` 不变）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-from-file=-`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-from-file=-` 标准输入读取轴（G-09：自 `CSR-09` 拆出；`REL-CSR-05` 子卡 2/3）：把 `-` 交给 `restore.rs:383` 现有读取器（其已处理 `path == "-"`）。实现约束（GC-02，由 ER-05 review 核对，不作卡特有 AC）：`checkout` 不新增第二套 pathspec 文件或标准输入读取实现。
 **Out of scope:** `--pathspec-from-file=<file>` 与互斥（`CSR-09`）；`--pathspec-file-nul`（`CSR-24`）。
 **Current evidence:**
@@ -1166,7 +1166,7 @@ PY
 ### Task CSR-24: 支持 `checkout --pathspec-file-nul` NUL 切分与单独报错（#708 部分 3/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 在 `CheckoutArgs` 注册 `--pathspec-file-nul`，搭配 `--pathspec-from-file=<file>` 或 `-` 时将 `nul = true` 透传至 `restore::read_restore_pathspec_file`（GC-02），单独使用时在前置参数校验返回 `LBR-CLI-002` 及精确 Git 诊断 `the option '--pathspec-file-nul' requires '--pathspec-from-file'` 且保持 `S` 不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_file_nul`（AC1–AC4，覆盖文件与 stdin NUL 切分及单独报错，对照 Git 2.56.0 验证 `S.wt`/`S.idx`/`S`）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-file-nul`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-file-nul` 轴（`REL-CSR-05` 子卡 3/3）：搭配 `--pathspec-from-file=<file>` 或 `-` 时按 NUL 切分（复用 `read_restore_pathspec_file` 的 `nul` 参数），单独使用时按 Git 拒绝。
 **Out of scope:** `--pathspec-from-file` 读取与互斥（`CSR-09`）；标准输入（`CSR-33`）。
 **Current evidence:**
@@ -1263,7 +1263,7 @@ PY
 ### Task CSR-10: 支持 `checkout --track=inherit|direct` 与 `branch.autoSetupMerge=inherit`（#709）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/branch.rs` 开放 `pub(crate) fn parse_track_mode` 并新增共享追踪规划与落盘入口（`PlannedBranchUpstream`、`plan_checkout_branch_tracking`、`apply_planned_branch_upstream`、`resolve_remote_tracking_for_checkout`，GC-02），统一处理 `--track=direct|inherit`、`--no-track` 与 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`/`simple`，非法值 fail-closed）；`src/command/checkout.rs` 将 `CheckoutArgs.track` 由 `bool` 升级为 `Option<branch::BranchTrackMode>`（`require_equals = true, default_missing_value = "direct"`）并注册互斥 `--no-track`，接入 `-b`/`-B` 路径，非法 `--track=bad` 返回 `LBR-CLI-002` 且快照 `S` 不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `track_inherit_and_auto_setup_merge`（AC1–AC8，含切换结果门及配置项对照 Git 2.56.0 逐项比对）。验证：SQLite `command::checkout::` 4/4、`cli::tests::verify_cli` 1/1、`checkout_test` 122/122、`branch_test::test_branch_create_track_modes_matrix` 1/1（branch 创建/锁定/追踪回归全绿），Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--track=inherit`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-10R` 交由协调者统一收口。）
 **Description:** 解决 Issue #709（`REL-CSR-TRACK` 子卡 1/2，经 `CSR-10R` 联合发布）：把 `CheckoutArgs.track` 由 `bool` 升级为可带值的追踪模式（复用 `branch::BranchTrackMode`，GC-02），支持 `--track=direct`、`--track=inherit` 与 `--no-track`，未显式指定时按 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`）决定是否设置上游。
 **Out of scope:** 裸 `--track`（不带值）的 direct 兼容（`CSR-10a`）；`branch` 命令自身的 `--track`。G-09 拆分登记：本卡拆出 `CSR-10a`。
 **Current evidence:**
@@ -1313,7 +1313,7 @@ PY
 ### Task CSR-10a: 保留裸 `checkout --track` 的 direct 兼容行为
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 通过 `num_args = 0..=1, require_equals = true, default_missing_value = "direct"` 保持裸 `-t`/`--track` 等同 `--track=direct`，并在非本地分支目标时按 `branch::resolve_remote_tracking_for_checkout` 自动推导 `checkout --track <remote>/<branch>` 的本地分支名并建立上游追踪（同时保留 `checkout -t <existing-local-branch>` 既有切换路径）；`src/command/branch.rs::create_branch_impl` 细化锁定判断，持续锁定 AI 托管分支与已存在的 `main`，但允许在本地尚无 `main`（如 `trunk` 仓库）时新建 `main`。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `bare_track_matches_direct`（AC1–AC3，含切换结果门及配置项对照 Git 2.56.0 逐项比对）。验证：SQLite `command::checkout::` 4/4、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--track=direct`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-10R` 交由协调者统一收口。）
 **Description:** G-09：自 `CSR-10` 拆出的向后兼容轴（`REL-CSR-TRACK` 子卡 2/2）：`CheckoutArgs.track` 改为可带值后，不带值的 `--track` 仍按 Git 等同 `--track=direct`，`checkout --track <remote>/<branch>` 仍自动推导本地分支名。
 **Out of scope:** `--track=inherit/direct` 与 `branch.autoSetupMerge`（`CSR-10`）。
 **Current evidence:**
@@ -2443,6 +2443,7 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 
 - 计划成稿时间：`2026-11-17 03:03:00 UTC`；最新修订时间：`2026-11-18 18:39:35 UTC`；仓库基线 `main@62abb622f0eb2626934633ada78061963ebf1f44`；`Cargo.toml` 版本 `0.30.207`。
 - **CSR-27（2026-11-30，`done` / `locally-accepted`）：** 从 `src/cli.rs` `DECLINED_INTERACTIVE_FLAGS` 移除 `checkout` 的 `--no-auto-advance`/`--auto-advance` 条目，在 `src/command/checkout.rs` 注册互斥覆盖对 `--auto-advance`/`--no-auto-advance` 并接入 `SessionOptions.auto_advance`（无 `-p` 时 `--no-auto-advance` 报 `LBR-CLI-002` exit 128，`--auto-advance` 保持正常切换），同步 `tests/compat/compat_declined_interactive_flags.rs` 与 `docs/commands/{,zh-CN/}checkout.md`、`docs/development/commands/checkout.md`。验证：SQLite 与 Redb 双后端 `cli::tests::declined_interactive_table_omits_checkout_auto_advance`、`command::checkout_test::checkout_patch_auto_advance_behavior`（F27 实跑对齐本机 Git 转写与落盘字节）、`command::checkout_test::checkout_auto_advance_requires_patch`、`compat_declined_interactive_flags`（4/4）全绿；strict Clippy 与 `rustfmt` 全绿。共享文件 `_compatibility.md`、`tests/compat/README.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md` 交协调者/发布点 `CSR-32` 收口。
+- **CSR-06 → CSR-07 → CSR-08 → CSR-28 → CSR-09 → CSR-33 → CSR-24 → CSR-10 → CSR-10a（2026-12-03 UTC，Wave T `T4`，9 卡均 `done` / `locally-accepted`）：** 完成 Phase 2 全部 9 张实现卡（跳过远端发布点 `CSR-31`/`CSR-34`/`CSR-10R`），涉及 `src/command/{checkout.rs,restore.rs,status.rs,status/output.rs,branch.rs}`、`tests/command/{checkout_test.rs,status_test.rs}` 及 `docs/commands/{,zh-CN/}checkout.md`、`docs/development/commands/checkout.md`（零新增 `#[serial]`、非测试生产代码零裸 `.unwrap()`/`.expect()`、全量 9 个文档关键字核验通过）。验证：SQLite `command::checkout::` 4/4、`command::restore::` 13/13、`command::status::` 24/24、`cli::tests::verify_cli` 1/1、`checkout_test` 122/122（含全部 10 个新增卡测试对照 Git 2.56.0）、`status_test::test_status_branch_counts_behind_and_diverged` 1/1、`branch_test::test_branch_create_track_modes_matrix` 1/1；Redb（`--features storage-redb`）`command::checkout::` 4/4、`checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1；Redb-only `cargo check --all-targets --no-default-features --features storage-redb,storage-queue` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警。共享文件 `COMPATIBILITY.md`、`docs/commands/{,zh-CN/}status.md`、`docs/development/commands/status.md`、`plan-status.md` 及网站 `checkout.en.md`/`status.en.md` 交由协调者与发布点统一收口。
 - 后续各卡的 focused 测试计数、nextest 全量摘要、`release.yml` run ID 与 D 组结果将直接登记于本节。
 
 ## 非目标与延后项

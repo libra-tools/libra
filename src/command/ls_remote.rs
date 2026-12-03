@@ -212,6 +212,8 @@ fn resolve_output_symrefs(
 enum LsRemoteError {
     #[error("failed to read remote configuration: {0}")]
     ConfigRead(String),
+    #[error("{0}")]
+    SshHostKeyPolicy(#[from] crate::command::fetch::SshHostKeyPolicyError),
     #[error("No remote configured to list refs from.")]
     NoRemoteConfigured,
     #[error("invalid remote '{spec}': {reason}")]
@@ -232,6 +234,7 @@ impl From<LsRemoteError> for CliError {
             LsRemoteError::ConfigRead(_) => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            LsRemoteError::SshHostKeyPolicy(policy) => policy.to_cli_error(),
             LsRemoteError::NoRemoteConfigured => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid),
             LsRemoteError::InvalidRemote { .. } | LsRemoteError::InvalidPattern { .. } => {
@@ -341,9 +344,16 @@ async fn run_ls_remote(
             host_key_confirmation,
         )
         .await
-        .map_err(|reason| LsRemoteError::InvalidRemote {
-            spec: visible_remote.clone(),
-            reason: sanitize_remote_error_reason(&reason, &remote_url),
+        .map_err(|err| match err {
+            crate::command::fetch::RemoteClientInitError::SshHostKeyPolicy(policy) => {
+                LsRemoteError::SshHostKeyPolicy(policy)
+            }
+            crate::command::fetch::RemoteClientInitError::InvalidSpec(reason) => {
+                LsRemoteError::InvalidRemote {
+                    spec: visible_remote.clone(),
+                    reason: sanitize_remote_error_reason(&reason, &remote_url),
+                }
+            }
         })?;
         client
             .discovery_reference(UploadPack)
@@ -1944,5 +1954,52 @@ mod pkt_line_boundary_tests {
                 server.stop().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    #[test]
+    fn ssh_policy_config_error_mapping_ls_remote() {
+        use crate::command::fetch::{SshHostKeyPolicyError, SshPolicyScope};
+
+        let read_err: CliError =
+            LsRemoteError::SshHostKeyPolicy(SshHostKeyPolicyError::ReadFailed {
+                scope: SshPolicyScope::Global,
+            })
+            .into();
+        assert_eq!(read_err.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(read_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(read_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(read_err.message().contains("global config"));
+        assert!(!read_err.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&read_err.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err: CliError =
+            LsRemoteError::SshHostKeyPolicy(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::System,
+            })
+            .into();
+        assert_eq!(
+            invalid_err.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(invalid_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(invalid_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(invalid_err.message().contains("system config"));
+        assert!(!invalid_err.hints().is_empty());
+
+        // Ordinary invalid remote stays CliInvalidTarget.
+        let url_err: CliError = LsRemoteError::InvalidRemote {
+            spec: "ftp://example.invalid/repo".to_string(),
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        }
+        .into();
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
     }
 }

@@ -649,3 +649,4 @@ src/command/commit.rs	expected_tree_match_commits_that_tree	lane:cwd	MC-24 fence
 src/command/commit.rs	expected_unborn_commits_root	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
 src/command/commit.rs	expected_unborn_with_existing_ref_errors	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
 src/command/commit.rs	expected_unborn_with_existing_ref_keeps_ref	lane:cwd	MC-28 fenced commit unit test uses ChangeDirGuard in isolated repo
+src/internal/protocol/ssh_client.rs	ssh_host_key_tty_eligibility_matrix	lane:env	SHK-03 host-key TTY eligibility test sets/unsets LIBRA_SSH_HOST_KEY_CONFIRM via ScopedEnvVar

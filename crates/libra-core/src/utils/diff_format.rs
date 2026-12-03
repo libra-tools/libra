@@ -67,25 +67,29 @@ fn parse_dirstat_params(param: &str) -> Result<(DirstatMode, bool, u64), String>
             "noncumulative" => cumulative = false,
             "cumulative" => cumulative = true,
             other if other.starts_with(|c: char| c.is_ascii_digit()) => {
-                let mut chars = other.chars();
-                let mut integer = String::new();
-                while let Some(c) = chars.clone().next() {
-                    if c.is_ascii_digit() {
-                        integer.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
+                let int_end = other
+                    .bytes()
+                    .position(|b| !b.is_ascii_digit())
+                    .unwrap_or(other.len());
+                let integer = &other[..int_end];
                 let mut permille: u64 = integer
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --dirstat parameter '{other}'"))?
-                    * 10;
-                if let Some(rest) = other[integer.len()..].strip_prefix('.')
-                    && let Some(digit) = rest.chars().next()
-                    && digit.is_ascii_digit()
-                {
-                    permille += digit.to_digit(10).unwrap_or(0) as u64;
+                    .ok()
+                    .and_then(|v| v.checked_mul(10))
+                    .ok_or_else(|| format!("invalid --dirstat parameter '{other}'"))?;
+                let tail = &other[int_end..];
+                if !tail.is_empty() {
+                    let Some(frac) = tail.strip_prefix('.') else {
+                        return Err(format!("invalid --dirstat parameter '{other}'"));
+                    };
+                    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("invalid --dirstat parameter '{other}'"));
+                    }
+                    if let Some(digit) = frac.chars().next().and_then(|c| c.to_digit(10)) {
+                        permille = permille
+                            .checked_add(u64::from(digit))
+                            .ok_or_else(|| format!("invalid --dirstat parameter '{other}'"))?;
+                    }
                 }
                 threshold = permille;
             }
@@ -95,25 +99,91 @@ fn parse_dirstat_params(param: &str) -> Result<(DirstatMode, bool, u64), String>
     Ok((mode, cumulative, threshold))
 }
 
-/// Byte damage Git's default `--dirstat` metric measures: removed plus added
-/// bytes in the patch body. (Git derives this from its span hash; summing the
-/// patch body is equivalent for ordinary edits and keeps this renderer free of
-/// a second content scan.)
-fn patch_byte_damage(raw_diff: &str) -> u64 {
-    let mut damage = 0u64;
-    for line in raw_diff.lines() {
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
+/// Hash one text line into Git's 64-byte/LF-delimited spanhash multiset
+/// (`diffcore-delta.c::hash_chars`), ignoring `\r` in CRLF sequences.
+fn hash_line_spans(bytes: &[u8], counts: &mut std::collections::HashMap<u32, u64>) {
+    const HASHBASE: u32 = 107_927;
+    let mut n: u32 = 0;
+    let mut accum1: u32 = 0;
+    let mut accum2: u32 = 0;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix('-') {
-            if !line.starts_with("diff --git") {
-                damage += rest.len() as u64 + 1;
-            }
+        let old_1 = accum1;
+        accum1 = (accum1 << 7) ^ (accum2 >> 25);
+        accum2 = (accum2 << 7) ^ (old_1 >> 25);
+        accum1 = accum1.wrapping_add(u32::from(byte));
+        n += 1;
+        if n < 64 && byte != b'\n' {
+            continue;
+        }
+        let hashval = accum1.wrapping_add(accum2.wrapping_mul(0x61)) % HASHBASE;
+        *counts.entry(hashval).or_insert(0) += u64::from(n);
+        n = 0;
+        accum1 = 0;
+        accum2 = 0;
+    }
+    if n > 0 {
+        let hashval = accum1.wrapping_add(accum2.wrapping_mul(0x61)) % HASHBASE;
+        *counts.entry(hashval).or_insert(0) += u64::from(n);
+    }
+}
+
+/// Byte damage matching Git's `show_dirstat` + `diffcore_count_changes`:
+/// because `hash_chars` resets at every `\n`, unchanged lines cancel out
+/// identically across both sides, so hashing only `-` and `+` hunk lines into
+/// spanhash multisets yields the exact same `(src_size - copied) + added`
+/// damage — in particular, purely rearranged lines cancel to 0 (then clamped
+/// to 1 when the file content changed, matching `t4047-diff-dirstat.sh`).
+fn patch_byte_damage(raw_diff: &str) -> u64 {
+    let mut src_spans: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut dst_spans: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut in_hunk = false;
+    let mut line_buf = Vec::new();
+    let mut lines = raw_diff.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let (target, rest) = if let Some(rest) = line.strip_prefix('-') {
+            (&mut src_spans, rest)
         } else if let Some(rest) = line.strip_prefix('+') {
-            damage += rest.len() as u64 + 1;
+            (&mut dst_spans, rest)
+        } else {
+            continue;
+        };
+        let has_newline = !matches!(lines.peek(), Some(next) if next.starts_with("\\ No newline"));
+        line_buf.clear();
+        line_buf.extend_from_slice(rest.as_bytes());
+        if has_newline {
+            line_buf.push(b'\n');
+        }
+        hash_line_spans(&line_buf, target);
+    }
+    let mut damage = 0u64;
+    for (&hashval, &src_cnt) in &src_spans {
+        let dst_cnt = dst_spans.get(&hashval).copied().unwrap_or(0);
+        damage += src_cnt.abs_diff(dst_cnt);
+    }
+    for (&hashval, &dst_cnt) in &dst_spans {
+        if !src_spans.contains_key(&hashval) {
+            damage += dst_cnt;
         }
     }
     damage
+}
+
+fn is_exact_rename_without_hunks(raw_diff: &str) -> bool {
+    raw_diff.contains("similarity index 100%")
+        && !raw_diff.contains("\n@@ ")
+        && !raw_diff.starts_with("@@ ")
+        && !raw_diff.contains("Binary files ")
+        && !raw_diff.contains("GIT binary patch")
 }
 
 struct DirstatFile<'a> {
@@ -161,7 +231,7 @@ fn gather_dirstat(
         }
     }
     if !base.is_empty() && sources != 1 && sum > 0 {
-        let permille = sum * 1000 / changed_total;
+        let permille = ((u128::from(sum) * 1000) / u128::from(changed_total)) as u64;
         if permille >= threshold {
             out.push(format!(
                 "{:4}.{:01}% {}",
@@ -179,25 +249,54 @@ fn gather_dirstat(
 
 /// Render a `--dirstat` block for `entries`, sorted by path.
 pub fn format_dirstat(entries: &[DirstatEntry<'_>], param: &str) -> Result<String, String> {
+    let tagged: Vec<(DirstatEntry<'_>, bool)> = entries
+        .iter()
+        .map(|entry| {
+            let unchanged = is_exact_rename_without_hunks(entry.raw_diff);
+            (
+                DirstatEntry {
+                    name: entry.name,
+                    insertions: entry.insertions,
+                    deletions: entry.deletions,
+                    raw_diff: entry.raw_diff,
+                    binary: entry.binary,
+                },
+                unchanged,
+            )
+        })
+        .collect();
+    format_dirstat_with_unchanged(&tagged, param)
+}
+
+/// Render a `--dirstat` block where each entry carries Git's
+/// `one->oid_valid && two->oid_valid && oideq(&one->oid, &two->oid)` flag
+/// (`diff.c:3390`). Entries whose pre-/post-image OIDs are both valid and equal
+/// (e.g. exact renames or tree-to-tree mode-only changes) contribute 0 damage;
+/// entries whose sides may differ (including live worktree mode-only changes)
+/// clamp 0-byte damage to 1 in `changes` mode, matching Git `diff.c:3440`.
+pub fn format_dirstat_with_unchanged(
+    entries: &[(DirstatEntry<'_>, bool)],
+    param: &str,
+) -> Result<String, String> {
     let (mode, cumulative, threshold) = parse_dirstat_params(param)?;
 
     let mut files: Vec<DirstatFile<'_>> = entries
         .iter()
-        .map(|entry| {
-            let changed = match mode {
-                DirstatMode::Changes => entry.binary.map_or_else(
-                    || patch_byte_damage(entry.raw_diff).max(1),
-                    |(old, new)| old + new,
-                ),
-                DirstatMode::Lines => {
-                    let damage = (entry.insertions + entry.deletions) as u64;
-                    if entry.binary.is_some() {
-                        damage.div_ceil(64)
-                    } else {
-                        damage
-                    }
+        .map(|(entry, unchanged_oid)| {
+            let changed = if *unchanged_oid {
+                0
+            } else if let Some((old, new)) = entry.binary {
+                match mode {
+                    DirstatMode::Changes => old.saturating_add(new).max(1),
+                    DirstatMode::Lines => old.saturating_add(new).div_ceil(64),
+                    DirstatMode::Files => 1,
                 }
-                DirstatMode::Files => 1,
+            } else {
+                match mode {
+                    DirstatMode::Changes => patch_byte_damage(entry.raw_diff).max(1),
+                    DirstatMode::Lines => (entry.insertions + entry.deletions) as u64,
+                    DirstatMode::Files => 1,
+                }
             };
             DirstatFile {
                 name: entry.name,
@@ -325,5 +424,115 @@ mod dirstat_tests {
     #[test]
     fn dirstat_rejects_bad_parameters() {
         assert!(format_dirstat(&[], "bogus").is_err());
+        assert!(format_dirstat(&[], "=20").is_err());
+        assert!(format_dirstat(&[], "10abc").is_err());
+        assert!(format_dirstat(&[], "10.").is_err());
+    }
+
+    #[test]
+    fn dirstat_rearranged_lines_clamp_to_one_and_low_children_roll_up() {
+        let mut big = String::from("@@ -1,48 +1,48 @@\n");
+        for _ in 0..48 {
+            big.push_str("-old-line\n+new-line\n");
+        }
+        let mut small = String::from("@@ -1,2 +1,2 @@\n");
+        for _ in 0..2 {
+            small.push_str("-old-line\n+new-line\n");
+        }
+        let entries = [
+            DirstatEntry {
+                name: "a/b/x.txt",
+                insertions: 48,
+                deletions: 48,
+                raw_diff: &big,
+                binary: None,
+            },
+            DirstatEntry {
+                name: "a/c/y.txt",
+                insertions: 2,
+                deletions: 2,
+                raw_diff: &small,
+                binary: None,
+            },
+            DirstatEntry {
+                name: "a/d/z.txt",
+                insertions: 2,
+                deletions: 2,
+                raw_diff: &small,
+                binary: None,
+            },
+            DirstatEntry {
+                name: "e/w.txt",
+                insertions: 48,
+                deletions: 48,
+                raw_diff: &big,
+                binary: None,
+            },
+        ];
+        assert_eq!(
+            format_dirstat(&entries, "").unwrap(),
+            "  48.0% a/b/\n   4.0% a/\n  48.0% e/"
+        );
+        assert_eq!(
+            format_dirstat(&entries, "cumulative").unwrap(),
+            "  48.0% a/b/\n  52.0% a/\n  48.0% e/"
+        );
+
+        // Pure line swap has 0 spanhash damage -> clamped to 1 byte (matching Git t4047).
+        let rearranged = [
+            DirstatEntry {
+                name: "rearranged/text",
+                insertions: 1,
+                deletions: 1,
+                raw_diff: "@@ -1,2 +1,2 @@\n-same line\n other\n+same line\n",
+                binary: None,
+            },
+            DirstatEntry {
+                name: "added/text",
+                insertions: 1,
+                deletions: 0,
+                raw_diff: "@@ -0,0 +1 @@\n+0123456789012345678901234567890123456789\n",
+                binary: None,
+            },
+        ];
+        // rearranged = 1 byte (2.3% < 3%), added = 41 bytes (97.6%).
+        assert_eq!(format_dirstat(&rearranged, "").unwrap(), "  97.6% added/");
+    }
+
+    #[test]
+    fn dirstat_binary_lines_and_unchanged_renames() {
+        let entries = [
+            DirstatEntry {
+                name: "bin/a.bin",
+                insertions: 0,
+                deletions: 0,
+                raw_diff: "diff --git a/bin/a.bin b/bin/a.bin\nBinary files a/bin/a.bin and b/bin/a.bin differ\n",
+                binary: Some((64, 128)),
+            },
+            DirstatEntry {
+                name: "txt/b.txt",
+                insertions: 3,
+                deletions: 0,
+                raw_diff: "@@ -0,0 +1,3 @@\n+a\n+b\n+c\n",
+                binary: None,
+            },
+            DirstatEntry {
+                name: "exact/c.txt",
+                insertions: 0,
+                deletions: 0,
+                raw_diff: "diff --git a/old/c.txt b/exact/c.txt\nsimilarity index 100%\nrename from old/c.txt\nrename to exact/c.txt\n",
+                binary: None,
+            },
+        ];
+        // bin: (64+128)/64 = 3 lines; txt: 3 lines; exact rename: 0.
+        assert_eq!(
+            format_dirstat(&entries, "lines,0").unwrap(),
+            "  50.0% bin/\n  50.0% txt/"
+        );
+        // `files` mode also ignores unchanged exact renames.
+        assert_eq!(
+            format_dirstat(&entries, "files,0").unwrap(),
+            "  50.0% bin/\n  50.0% txt/"
+        );
     }
 }

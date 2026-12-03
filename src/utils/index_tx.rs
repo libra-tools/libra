@@ -501,6 +501,32 @@ pub fn publish_raw_bytes(index_bytes: &[u8], index_path: &Path) -> Result<EpochS
     publish_bytes_locked(&lock, index_bytes, index_path, &[])
 }
 
+/// Atomically write an [`Index`] to an explicit external `--index-file` path
+/// without creating `.index-tx.*` sidecars next to the caller's custom file.
+pub fn write_external_index(
+    index: &Index,
+    target_path: &Path,
+    #[cfg(unix)] unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = NamedTempFile::new_in(parent)?;
+    let temp_path = temp.path().to_path_buf();
+    index
+        .save(&temp_path)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode))?;
+    }
+    temp.persist(target_path)
+        .map(|_| ())
+        .map_err(|err| err.error)
+}
+
 /// Remove `index_path` under the same epoch lock, bumping the epoch and
 /// clearing the resolve-undo journal (ADR-I1041-04 item 6). Missing index file
 /// is treated as success.

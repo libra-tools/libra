@@ -11,7 +11,7 @@
 
 use sea_orm::ConnectionTrait;
 
-use super::{Episode, MemoryError, Outcome, SourceKind, commit_fingerprint};
+use super::{Episode, MemoryError, Outcome, SourceKind, commit_fingerprint, episode::producer_cow};
 
 /// The frozen read-side selection version (GC-DM-05). Any future change to the
 /// deterministic order of `list`/`show`/`recall` must bump this constant.
@@ -57,48 +57,87 @@ pub struct EpisodeView {
     pub content_digest: String,
     pub producer: String,
     pub rules_version: i64,
+    /// Non-temporal citations only (`link_confidence != "temporal"`, ADR-DM-11).
+    pub citations: Vec<EvidenceView>,
     pub evidence: Vec<EvidenceView>,
     pub paths: Vec<PathView>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct EvidenceView {
     pub kind: String,
     pub ref_id: String,
+    /// Canonical confidence label (`"identity"`, `"operation"`, or `"temporal"`, ADR-DM-11).
+    pub confidence: String,
     pub link_confidence: String,
     pub resolution_status: String,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+impl EvidenceView {
+    pub fn from_edge(edge: &super::episode::EvidenceEdge) -> Self {
+        Self {
+            kind: edge.kind.clone(),
+            ref_id: edge.ref_id.clone(),
+            confidence: edge.link_confidence.clone(),
+            link_confidence: edge.link_confidence.clone(),
+            resolution_status: edge.resolution_status.clone(),
+        }
+    }
+
+    pub fn is_temporal(&self) -> bool {
+        self.link_confidence == "temporal"
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct PathView {
-    /// Repository-relative code path, normalized for presentation.
+    /// Repository-relative code path, quoted via `quote_pathname_bytes` (GC-DM-02).
     pub code_path: String,
+    /// Standard base64 encoding of the exact raw Unix bytes (always present, GC-DM-02).
+    pub code_path_b64: String,
+    /// Valid UTF-8 text of `code_path`, or JSON `null` when non-UTF-8 (GC-DM-02).
+    pub code_path_text: Option<String>,
     pub change_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blob_oid_at_end: Option<String>,
     pub ended_at: i64,
 }
 
+impl PathView {
+    pub fn from_row(path: &super::episode::PathRow) -> Self {
+        Self {
+            code_path: super::paths::quote_code_path(&path.code_path),
+            code_path_b64: super::paths::encode_code_path_b64(&path.code_path),
+            code_path_text: super::paths::code_path_utf8_text(&path.code_path),
+            change_kind: path.change_kind.clone(),
+            blob_oid_at_end: path.blob_oid_at_end.clone(),
+            ended_at: path.ended_at,
+        }
+    }
+}
+
 impl EpisodeView {
     /// Build a normalized view from a fully-materialized Episode.
     pub fn from_episode(episode: &Episode) -> Self {
-        let mut paths = episode
-            .paths
-            .iter()
-            .map(|path| PathView {
-                code_path: crate::internal::ai::memory::render_code_path(&path.code_path),
-                change_kind: path.change_kind.clone(),
-                blob_oid_at_end: path.blob_oid_at_end.clone(),
-                ended_at: path.ended_at,
-            })
-            .collect::<Vec<_>>();
-        // Deterministic presentation order (GC-DM-05): paths by byte order of
-        // the normalized code_path, then by ended_at; evidence by ordinal.
-        paths.sort_by(|a, b| {
+        let mut sorted_rows = episode.paths.clone();
+        // Deterministic presentation order (GC-DM-05): raw byte order of
+        // `code_path`, then `ended_at`.
+        sorted_rows.sort_by(|a, b| {
             a.code_path
                 .cmp(&b.code_path)
                 .then(a.ended_at.cmp(&b.ended_at))
         });
+        let paths = sorted_rows.iter().map(PathView::from_row).collect();
+        let evidence: Vec<EvidenceView> = episode
+            .evidence
+            .iter()
+            .map(EvidenceView::from_edge)
+            .collect();
+        let citations: Vec<EvidenceView> = evidence
+            .iter()
+            .filter(|edge| !edge.is_temporal())
+            .cloned()
+            .collect();
 
         Self {
             episode_id: episode.episode_id.clone(),
@@ -116,16 +155,8 @@ impl EpisodeView {
             content_digest: episode.content_digest.clone(),
             producer: episode.producer.to_string(),
             rules_version: episode.rules_version,
-            evidence: episode
-                .evidence
-                .iter()
-                .map(|edge| EvidenceView {
-                    kind: edge.kind.clone(),
-                    ref_id: edge.ref_id.clone(),
-                    link_confidence: edge.link_confidence.clone(),
-                    resolution_status: edge.resolution_status.clone(),
-                })
-                .collect(),
+            citations,
+            evidence,
             paths,
         }
     }
@@ -189,6 +220,103 @@ pub async fn projection_is_stale<C: ConnectionTrait>(
     match read_status(conn, repo_id).await? {
         Some(status) => Ok(Some(!status.is_fresh)),
         None => Ok(None),
+    }
+}
+
+/// Read combined `commit` + `agent_session` projection state in SQLite and
+/// derive overall freshness against both sources (ADR-DM-03, DM-05).
+pub async fn read_status_with_capture<C1: ConnectionTrait, C2: ConnectionTrait>(
+    proj_conn: &C1,
+    capture_conn: Option<&C2>,
+    repo_id: &str,
+) -> Result<Option<ProjectionStatus>, MemoryError> {
+    use sea_orm::{Statement, Value};
+
+    let commit_status = read_status(proj_conn, repo_id).await?;
+    let session_row = proj_conn
+        .query_one_raw(Statement::from_sql_and_values(
+            proj_conn.get_database_backend(),
+            "SELECT schema_version, rules_version, horizon_truncated, revoked_count, \
+             aged_out_count, rebuilt_at, fingerprint FROM `memory_projection_state` \
+             WHERE repo_id = ? AND source_kind = 'agent_session'",
+            [Value::from(repo_id.to_string())],
+        ))
+        .await?;
+
+    let current_session_fp = match capture_conn {
+        Some(conn) => {
+            super::derive_agent_session::current_agent_session_fingerprint_sqlite(conn, repo_id)
+                .await?
+        }
+        None => super::derive_agent_session::empty_agent_session_fingerprint(),
+    };
+
+    if commit_status.is_none() && session_row.is_none() {
+        return Ok(None);
+    }
+
+    let session_status = session_row.map(|row| {
+        let stored_fp: String = row.try_get("", "fingerprint").unwrap_or_default();
+        ProjectionStatus {
+            schema_version: row.try_get("", "schema_version").unwrap_or(0),
+            rules_version: row.try_get("", "rules_version").unwrap_or(0),
+            horizon_truncated: row.try_get::<i64>("", "horizon_truncated").unwrap_or(0) == 1,
+            revoked_count: row.try_get("", "revoked_count").unwrap_or(0),
+            aged_out_count: row.try_get("", "aged_out_count").unwrap_or(0),
+            rebuilt_at: row.try_get("", "rebuilt_at").unwrap_or(0),
+            is_fresh: stored_fp == current_session_fp,
+        }
+    });
+
+    Ok(Some(merge_projection_statuses(
+        commit_status,
+        session_status,
+        current_session_fp == super::derive_agent_session::empty_agent_session_fingerprint(),
+    )))
+}
+
+/// Return `Some(true)` if either the commit or `agent_session` projection is
+/// stale, `Some(false)` if both are fresh, and `None` if never built.
+pub async fn projection_is_stale_with_capture<C1: ConnectionTrait, C2: ConnectionTrait>(
+    proj_conn: &C1,
+    capture_conn: Option<&C2>,
+    repo_id: &str,
+) -> Result<Option<bool>, MemoryError> {
+    match read_status_with_capture(proj_conn, capture_conn, repo_id).await? {
+        Some(status) => Ok(Some(!status.is_fresh)),
+        None => Ok(None),
+    }
+}
+
+fn merge_projection_statuses(
+    commit_status: Option<ProjectionStatus>,
+    session_status: Option<ProjectionStatus>,
+    session_source_empty: bool,
+) -> ProjectionStatus {
+    match (commit_status, session_status) {
+        (Some(c), Some(s)) => ProjectionStatus {
+            schema_version: c.schema_version.max(s.schema_version),
+            rules_version: c.rules_version.max(s.rules_version),
+            horizon_truncated: c.horizon_truncated || s.horizon_truncated,
+            revoked_count: c.revoked_count + s.revoked_count,
+            aged_out_count: c.aged_out_count + s.aged_out_count,
+            rebuilt_at: c.rebuilt_at.max(s.rebuilt_at),
+            is_fresh: c.is_fresh && s.is_fresh,
+        },
+        (Some(mut c), None) => {
+            c.is_fresh = c.is_fresh && session_source_empty;
+            c
+        }
+        (None, Some(s)) => s,
+        (None, None) => ProjectionStatus {
+            schema_version: 0,
+            rules_version: 0,
+            horizon_truncated: false,
+            revoked_count: 0,
+            aged_out_count: 0,
+            rebuilt_at: 0,
+            is_fresh: false,
+        },
     }
 }
 
@@ -390,24 +518,11 @@ fn row_to_episode(row: &sea_orm::QueryResult) -> Result<Episode, MemoryError> {
         title: row.try_get("", "title").unwrap_or_default(),
         body: row.try_get("", "body").unwrap_or_default(),
         content_digest: row.try_get("", "content_digest").unwrap_or_default(),
-        // `producer` is a `&'static str` in the domain type; the DB stores the
-        // literal. We leak a static for the known producers and fall back to a
-        // leaked copy otherwise (bounded by the number of distinct rows read).
-        producer: producer_lease(&producer),
+        producer: producer_cow(producer),
         rules_version: row.try_get("", "rules_version").unwrap_or(0),
         evidence: Vec::new(),
         paths: Vec::new(),
     })
-}
-
-/// The `Episode.producer` field is a `&'static str` in the domain type. The DB
-/// stores it as text; known values return their canonical static, unknown values
-/// are leaked (bounded by the number of distinct producers read in one batch).
-fn producer_lease(value: &str) -> &'static str {
-    match value {
-        "derived-v1" => "derived-v1",
-        other => Box::leak(other.to_string().into_boxed_str()),
-    }
 }
 
 async fn attach_evidence_and_paths<C: ConnectionTrait>(
@@ -532,14 +647,11 @@ async fn commit_operations<C: ConnectionTrait>(
     Ok(ops)
 }
 
-/// Present a stored `code_path` byte string for human / JSON output: decode as
-/// UTF-8 (lossy, never panics) and strip host-path prefixes. The underlying
-/// bytes are never mutated; this is a presentation-only normalization.
+/// Present a stored `code_path` byte string for human / `paths_text` output
+/// via `quote_pathname_bytes(..., true)` (GC-DM-02). The underlying bytes in
+/// `memory_episode_path.code_path` stay byte-exact.
 pub fn render_code_path(code_path: &[u8]) -> String {
-    let text = String::from_utf8_lossy(code_path);
-    // Git paths are always repo-relative; a leading `./` or an absolute
-    // workspace prefix would leak host state, so strip them for the envelope.
-    normalize_path_text(&text)
+    super::paths::quote_code_path(code_path)
 }
 
 /// Normalize a code path for presentation: strip control characters and any
@@ -591,7 +703,7 @@ fn record_to_episode(record: crate::storage::MemoryEpisodeRecord) -> Episode {
         title: record.title,
         body: record.body,
         content_digest: record.content_digest,
-        producer: producer_lease(&record.producer),
+        producer: producer_cow(record.producer),
         rules_version: record.rules_version,
         evidence: Vec::new(),
         paths: Vec::new(),
@@ -666,6 +778,64 @@ pub async fn projection_is_stale_with_store(
     repo_id: &str,
 ) -> Result<Option<bool>, MemoryError> {
     match read_status_with_store(state_store, repo_id).await? {
+        Some(status) => Ok(Some(!status.is_fresh)),
+        None => Ok(None),
+    }
+}
+
+/// Read combined `commit` + `agent_session` projection state via
+/// [`crate::storage::GitStateStore`] + optional [`crate::storage::CaptureStore`]
+/// (Redb and SQLite, DM-05).
+pub async fn read_status_with_stores(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: Option<&dyn crate::storage::CaptureStore>,
+    repo_id: &str,
+) -> Result<Option<ProjectionStatus>, MemoryError> {
+    let commit_status = read_status_with_store(state_store, repo_id).await?;
+    let session_record = state_store
+        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::AgentSession)
+        .await?;
+
+    let current_session_fp = match capture_store {
+        Some(store) => {
+            super::derive_agent_session::current_agent_session_fingerprint_with_store(
+                store, repo_id,
+            )
+            .await?
+        }
+        None => super::derive_agent_session::empty_agent_session_fingerprint(),
+    };
+
+    if commit_status.is_none() && session_record.is_none() {
+        return Ok(None);
+    }
+
+    let session_status = session_record.map(|state| ProjectionStatus {
+        schema_version: state.schema_version,
+        rules_version: state.rules_version,
+        horizon_truncated: state.horizon_truncated,
+        revoked_count: state.revoked_count,
+        aged_out_count: state.aged_out_count,
+        rebuilt_at: state.rebuilt_at,
+        is_fresh: state.fingerprint == current_session_fp,
+    });
+
+    Ok(Some(merge_projection_statuses(
+        commit_status,
+        session_status,
+        current_session_fp == super::derive_agent_session::empty_agent_session_fingerprint(),
+    )))
+}
+
+/// Return `Some(true)` if either the commit or `agent_session` projection is
+/// stale on a [`crate::storage::GitStateStore`] + optional
+/// [`crate::storage::CaptureStore`].
+pub async fn projection_is_stale_with_stores(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: Option<&dyn crate::storage::CaptureStore>,
+    repo_id: &str,
+) -> Result<Option<bool>, MemoryError> {
+    match read_status_with_stores(state_store, capture_store, repo_id).await? {
         Some(status) => Ok(Some(!status.is_fresh)),
         None => Ok(None),
     }

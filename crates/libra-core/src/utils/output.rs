@@ -249,7 +249,12 @@ impl OutputConfig {
     /// This is used during startup parse failures, before clap has produced a
     /// fully typed `Cli`, so error rendering still follows the same precedence
     /// rules as successful command execution.
-    pub fn resolve_from_argv(argv: &[String]) -> Self {
+    ///
+    /// Accepts raw `OsString` (or `String`/`&str`) slices without dropping
+    /// non-UTF-8 tokens first, so positional operand boundaries for root
+    /// options like `-c <key>=<value>` remain exact even when an operand
+    /// contains invalid UTF-8 bytes.
+    pub fn resolve_from_argv<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> Self {
         let mut json: Option<String> = None;
         let mut machine = false;
         let mut no_pager = false;
@@ -263,10 +268,51 @@ impl OutputConfig {
         let mut saw_subcommand = false;
 
         let mut args = argv.iter().enumerate().peekable();
-        while let Some((idx, arg)) = args.next() {
-            if idx == 0 && !arg.starts_with('-') {
+        while let Some((idx, raw)) = args.next() {
+            let raw = raw.as_ref();
+            let bytes = raw.as_encoded_bytes();
+            if idx == 0 && bytes.first() != Some(&b'-') {
                 continue;
             }
+
+            let Some(arg) = raw.to_str() else {
+                if !saw_subcommand {
+                    if let Some(rest) = bytes.strip_prefix(b"--") {
+                        let _ = rest;
+                        continue;
+                    }
+                    if bytes.len() > 2 && bytes[0] == b'-' {
+                        let mut pending_json = false;
+                        let mut pending_quiet = false;
+                        let mut matched_joined_value = false;
+                        for &b in &bytes[1..] {
+                            match b {
+                                b'q' => pending_quiet = true,
+                                b'J' => pending_json = true,
+                                b'c' | b'C' => {
+                                    matched_joined_value = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if matched_joined_value {
+                            if pending_json {
+                                json = Some(String::from("pretty"));
+                            }
+                            if pending_quiet {
+                                quiet = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if bytes.first() != Some(&b'-') {
+                        saw_subcommand = true;
+                    }
+                }
+                continue;
+            };
+
             if arg == "--" || arg == "--end-of-options" {
                 break;
             }
@@ -277,6 +323,56 @@ impl OutputConfig {
                 if arg == "--cacheinfo" || arg == "--index-file" {
                     let _ = args.next();
                     continue;
+                }
+            }
+            if !saw_subcommand {
+                if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+                    let _ = args.next();
+                    continue;
+                }
+                if (arg.starts_with("-c") || arg.starts_with("-C")) && arg.len() > 2 {
+                    continue;
+                }
+                if arg.starts_with("--git-dir=") || arg.starts_with("--work-tree=") {
+                    continue;
+                }
+                if arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && !arg.starts_with("-J=")
+                    && arg.len() > 2
+                {
+                    let short_flags = &arg[1..];
+                    let mut pending_json = false;
+                    let mut pending_quiet = false;
+                    let mut cluster_consumes_next: Option<bool> = None;
+                    let mut valid_prefix = true;
+                    for (offset, ch) in short_flags.char_indices() {
+                        match ch {
+                            'q' => pending_quiet = true,
+                            'J' => pending_json = true,
+                            'c' | 'C' => {
+                                let rest = &short_flags[offset + ch.len_utf8()..];
+                                cluster_consumes_next = Some(rest.is_empty());
+                                break;
+                            }
+                            _ => {
+                                valid_prefix = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_prefix && let Some(consumes_next) = cluster_consumes_next {
+                        if pending_json {
+                            json = Some(String::from("pretty"));
+                        }
+                        if pending_quiet {
+                            quiet = true;
+                        }
+                        if consumes_next {
+                            let _ = args.next();
+                        }
+                        continue;
+                    }
                 }
             }
             if let Some(value) = arg.strip_prefix("-J=") {
@@ -313,7 +409,7 @@ impl OutputConfig {
                 }
             }
 
-            match arg.as_str() {
+            match arg {
                 "--json" | "-J" => json = Some(String::from("pretty")),
                 "--machine" => machine = true,
                 "--no-pager" => no_pager = true,
@@ -322,11 +418,21 @@ impl OutputConfig {
                 "--exit-code-on-warning" => exit_code_on_warning = true,
                 "--color" => color = String::from("always"),
                 "--progress" => {
-                    if let Some((_, value)) = args.next() {
-                        progress = value.to_string();
+                    let next_is_mode = args.peek().is_some_and(|(_, next)| {
+                        let next_os = next.as_ref();
+                        match next_os.to_str() {
+                            Some(v) => v != "clone" && !v.starts_with('-'),
+                            None => next_os.as_encoded_bytes().first() != Some(&b'-'),
+                        }
+                    });
+                    if next_is_mode
+                        && let Some((_, value)) = args.next()
+                        && let Some(text) = value.as_ref().to_str()
+                    {
+                        progress = text.to_string();
                     }
                 }
-                "-C" | "--git-dir" | "--work-tree" | "--max-connections" => {
+                "--max-connections" | "--namespace" => {
                     let _ = args.next();
                 }
                 _ => {
@@ -868,12 +974,10 @@ mod tests {
 
     #[test]
     fn resolve_from_argv_machine_overrides_json_pretty() {
-        let argv = vec![
-            "libra".to_string(),
-            "--machine".to_string(),
-            "--json".to_string(),
-            "status".to_string(),
-        ];
+        let argv: Vec<std::ffi::OsString> = ["libra", "--machine", "--json", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
 
         let config = OutputConfig::resolve_from_argv(&argv);
 
@@ -883,7 +987,10 @@ mod tests {
 
     #[test]
     fn resolve_from_argv_supports_clustered_short_flags() {
-        let argv = vec!["libra".to_string(), "-qJ".to_string(), "status".to_string()];
+        let argv: Vec<std::ffi::OsString> = ["libra", "-qJ", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
 
         let config = OutputConfig::resolve_from_argv(&argv);
 
@@ -893,16 +1000,80 @@ mod tests {
 
     #[test]
     fn resolve_from_argv_no_color_sets_never() {
-        let argv = vec![
-            "libra".to_string(),
-            "--color=always".to_string(),
-            "--no-color".to_string(),
-            "status".to_string(),
-        ];
+        let argv: Vec<std::ffi::OsString> = ["libra", "--color=always", "--no-color", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
 
         let config = OutputConfig::resolve_from_argv(&argv);
 
         assert_eq!(config.color, ColorChoice::Never);
+    }
+
+    #[test]
+    fn resolve_from_argv_respects_root_c_operand_and_local_c_boundaries() {
+        let sep_machine: Vec<std::ffi::OsString> = ["libra", "-c", "--machine", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert!(!OutputConfig::resolve_from_argv(&sep_machine).is_json());
+
+        let sep_json: Vec<std::ffi::OsString> = ["libra", "-c", "--json", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert!(!OutputConfig::resolve_from_argv(&sep_json).is_json());
+
+        let joined_machine: Vec<std::ffi::OsString> = ["libra", "-c--machine", "status"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert!(!OutputConfig::resolve_from_argv(&joined_machine).is_json());
+
+        let external_json: Vec<std::ffi::OsString> =
+            ["libra", "-c", "--machine", "--json", "status"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        assert_eq!(
+            OutputConfig::resolve_from_argv(&external_json).json_format,
+            Some(JsonFormat::Pretty)
+        );
+
+        let local_c: Vec<std::ffi::OsString> = ["libra", "grep", "-c", "--machine", "needle"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(
+            OutputConfig::resolve_from_argv(&local_c).json_format,
+            Some(JsonFormat::Ndjson)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8_sep = vec![
+                std::ffi::OsString::from("libra"),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"core.k=\xff".to_vec()),
+                std::ffi::OsString::from("--machine"),
+                std::ffi::OsString::from("status"),
+            ];
+            assert_eq!(
+                OutputConfig::resolve_from_argv(&non_utf8_sep).json_format,
+                Some(JsonFormat::Ndjson)
+            );
+            let non_utf8_joined = vec![
+                std::ffi::OsString::from("libra"),
+                std::ffi::OsString::from_vec(b"-ccore.k=\xff".to_vec()),
+                std::ffi::OsString::from("--machine"),
+                std::ffi::OsString::from("status"),
+            ];
+            assert_eq!(
+                OutputConfig::resolve_from_argv(&non_utf8_joined).json_format,
+                Some(JsonFormat::Ndjson)
+            );
+        }
     }
 
     #[test]

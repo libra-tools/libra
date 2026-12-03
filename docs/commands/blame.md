@@ -26,7 +26,7 @@ For large files, the `-L` option restricts output to a specific line range, redu
 | Option | Short | Long | Description |
 |--------|-------|------|-------------|
 | Revision | | positional (optional) | Optional positive starting revision (defaults to `HEAD`) and/or at most one excluded boundary revision (`^<rev>`). Accepted in Git order (`[<rev>] [^<rev>] [--] <file>`) or legacy order (`<file> <commit>` when no `^<rev>` is present). An excluded `^<rev>` stops history traversal at that commit and its ancestors and marks them as boundaries (even under `--root` / `blame.showRoot`). When two bare arguments are given without `^<rev>` and the first resolves as a valid revision (even if it is also a file path), Git `<rev> <file>` order wins; pass `-- <file>` to force path interpretation. Unsupported revision forms (multiple `^<rev>`, empty `^`, `file ^<rev>`, or `A..B` ranges) fail closed (`LBR-CLI-002`). |
-| File | | positional (required) | The file to blame. Must exist in the specified revision. May follow `--` to disambiguate paths that also match a revision name or start with `-`. |
+| File | | positional (required) | The file to blame. Must exist in the specified revision (or, when no explicit positive revision is given and the path is absent from `HEAD`, exist as a clean regular stage-0 entry in the index whose working-tree bytes match on Unix). May follow `--` to disambiguate paths that also match a revision name or start with `-`. |
 | Line range | `-L` | `-L <RANGE>` | Restrict blame to a line range. Repeatable; ranges are merged. See formats below. |
 | Show email | `-e` | `--show-email` | Show the author email (as `<email>`) instead of the author name in the default output. |
 | Long hash | `-l` | | Show the full commit hash instead of the abbreviated one. |
@@ -39,11 +39,11 @@ For large files, the `-L` option restricts output to a specific line range, redu
 | Blank boundary | `-b` | `--blank-boundary` | Show blank hash columns for boundary commits including excluded `^<rev>` boundaries (mirrors `blame.blankBoundary`). Blank width clamps to the repository OID length (40 for SHA-1, 64 for SHA-256) even with oversized `--abbrev` (e.g. `--abbrev=9000`). |
 | Ignore whitespace | `-w` | `--ignore-whitespace` | Ignore whitespace when comparing the parent's and child's versions of a line, so a whitespace-only change is attributed to the older commit. Matches Git's `-w` (ignore-all-whitespace) semantics. |
 | Detect moves | `-M[<score>]` | | Re-attribute contiguous line blocks moved within the file across parent revisions (default score 20 alphanumeric characters; `0` uses default). |
-| Detect copies | `-C[<score>]` | | Detect contiguous line blocks copied from other files and continue tracing through the source file's history. Repeatable: `-C` searches files modified/deleted in the same commit; `-C -C` also searches all parent files when the blamed file is created; `-C -C -C` searches all parent files in every commit. The last explicit numeric score wins (bare `-C` preserves an earlier explicit score; default 20). |
+| Detect copies | `-C[<score>]` | | Detect contiguous line blocks copied from other files and continue tracing through the source file's history. Repeatable: `-C` searches files modified/deleted in the same commit; `-C -C` also searches all parent files when the blamed file is created (including staged-only new files against `HEAD`); `-C -C -C` searches all parent files in every commit. The last explicit numeric score wins (bare `-C` preserves an earlier explicit score; default 20). |
 | Date mode | | `--date=<MODE>` | Date rendering mode for the author column (`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`). |
-| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. |
-| Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output with true `<orig-line> <final-line> [<group-size>]` headers; groups split whenever OID, source file, original line number, or final line number is non-contiguous (commit metadata once per commit, re-emitting `filename` when a commit's source file changes). |
-| JSON | | `--json` | Emit structured JSON output. |
+| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. Fails closed (`LBR-CLI-002`, zero stdout) for staged-only targets until dedicated staged incremental support lands. |
+| Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output with true `<orig-line> <final-line> [<group-size>]` headers; groups split whenever OID, source file, original line number, or final line number is non-contiguous (commit metadata once per commit, re-emitting `filename` when a commit's source file changes). Supports uncommitted lines in staged-only files with all-zero OIDs (40 zeros for SHA-1, 64 zeros for SHA-256) and synthetic `Not Committed Yet` metadata (also supported by `--line-porcelain`). |
+| JSON | | `--json` | Emit structured JSON output for committed targets. Fails closed (`LBR-CLI-002`, structured JSON error on stderr, zero blame stdout) for staged-only targets until dedicated staged JSON support lands. |
 | Quiet | | `--quiet` | Validate inputs but suppress all blame output. |
 
 ### Line Range Formats (`-L`)
@@ -108,6 +108,7 @@ libra blame -L 10,-5 src/main.rs
 
 # Detect lines copied from other files across commits (`-C`, `-C -C`, `-C -C -C`)
 libra blame -f -C -C1 HEAD -- cow
+libra blame -f -C -C1 -- horse
 libra blame -L2 -C -C -C1 tres
 
 # Ignore whitespace-only changes when attributing lines
@@ -175,7 +176,9 @@ Libra's `-L` supports numeric ranges (`N`, `N,M`, `N,+C`, `N,-M` counting backwa
 
 ### Why default to HEAD instead of working tree?
 
-Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame the working-tree version. Libra follows the same convention: blame always operates on committed content. This ensures reproducible results -- the same command with the same commit always produces the same output, regardless of working-tree state.
+When a file is already tracked in `HEAD` or an explicit positive revision is provided (including `HEAD -- <file>`), `libra blame` always reads from the commit tree rather than the index or working tree, ensuring reproducible committed attribution. Neither `.libra/index` nor the working tree is ever modified.
+
+When **no** explicit positive revision is given and `<file>` is absent from `HEAD` but staged as a regular stage-0 file in the index (e.g. a newly copied and staged file like `horse`), Libra reads a concurrency-verified read-only worktree snapshot on Unix (using per-component `openat(..., O_DIRECTORY | O_NOFOLLOW)` with post-read `".."` parent-chain, `fstat`/`fstatat`, and index re-verification) and attributes matching lines across `HEAD`'s history under `-C` while marking unattributed lines as uncommitted (`Not Committed Yet`, `<not.committed.yet>`, all-zero OID matching the repository hash format) without loading a commit object. Conflict stages (1/2/3), missing or diverging worktree bytes, non-regular index modes (symlinks `0120000`, gitlinks `0160000`), symlink escapes, concurrent path/file/index races, and Windows staged-only worktree reads (`DEFER-548-05`) all fail closed (`LBR-CLI-003`), while a staged entry referencing a missing blob fails closed as `LBR-REPO-002`. Default human output, `--porcelain`, and `--line-porcelain` support uncommitted lines; `--incremental` and `--json` currently fail closed (`LBR-CLI-002`) for staged-only targets.
 
 ### Positional revision and file arguments
 
@@ -207,9 +210,9 @@ Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame
 | Blank boundary | `-b` / `--blank-boundary` / `blame.blankBoundary` | `-b` | N/A |
 | Ignore whitespace | `-w` / `--ignore-whitespace` (ignore-all-whitespace) | `-w` | N/A |
 | Minimal line mapping | `--minimal` / `--no-minimal` (last flag wins; minimum-edit-script mapping via `similar`'s RawMyers) | `--minimal` / `--no-minimal` | N/A |
-| Porcelain format | `-p` / `--porcelain` / `--line-porcelain` (true `<orig-line> <final-line>` headers, non-contiguous group splitting, `boundary`, and first-parent same-path `previous`) | `-p` / `--porcelain` / `--line-porcelain` | N/A |
-| Incremental output | `--incremental` (true `<orig-line> <final-line> <count>` groups, metadata/`boundary`/`previous`/`filename`, no content lines) | `--incremental` | N/A |
-| Move/copy detection | `-M[<score>]` / `-C[<score>]` (3-level `-C`/`-C -C`/`-C -C -C` with multi-commit source history tracing; staged-only new files not yet supported) | `-M` / `-C` (move/copy detection) | N/A |
+| Porcelain format | `-p` / `--porcelain` / `--line-porcelain` (true `<orig-line> <final-line>` headers, non-contiguous group splitting, `boundary`, first-parent same-path `previous`, and uncommitted staged-only lines for SHA-1/SHA-256) | `-p` / `--porcelain` / `--line-porcelain` | N/A |
+| Incremental output | `--incremental` (true `<orig-line> <final-line> <count>` groups, metadata/`boundary`/`previous`/`filename`, no content lines; staged-only targets fail closed `LBR-CLI-002`) | `--incremental` | N/A |
+| Move/copy detection | `-M[<score>]` / `-C[<score>]` (3-level `-C`/`-C -C`/`-C -C -C` with multi-commit source history tracing and Unix staged-only new-file attribution; Windows staged worktree read deferred `DEFER-548-05`) | `-M` / `-C` (move/copy detection) | N/A |
 | Ignore revisions | Not supported | `--ignore-rev` / `--ignore-revs-file` | N/A |
 | Working tree contents | Not supported | `--contents <file>` | N/A |
 | Date format | `--date=<mode>` | `--date <format>` | N/A |
@@ -228,4 +231,6 @@ Git's blame defaults to HEAD and requires `git blame --contents <file>` to blame
 | Invalid `-L` syntax or non-numeric count | `LBR-CLI-002` | 129 |
 | Empty `-L` range (`+0`/`-0`) or invalid line number (`0` / negative start) | `LBR-CLI-002` | 128 |
 | `-L` start past end of file | `LBR-CLI-003` | 128 |
-| Failed to read the commit or object | `LBR-REPO-002` | 128 |
+| Staged-only conflict stages (1/2/3), missing/mismatched worktree file, non-regular index mode (`0120000`/`0160000`), symlink escape, concurrent race, or Windows staged read (`DEFER-548-05`) | `LBR-CLI-003` | 129 |
+| `--incremental` or `--json` on a staged-only target (pending staged incremental/JSON support) | `LBR-CLI-002` | 129 |
+| Failed to read the commit, tree, index, or staged blob object | `LBR-REPO-002` | 128 |

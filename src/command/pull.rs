@@ -1654,4 +1654,48 @@ mod tests {
             .expect("ff flags decide");
         assert!(!effective.rebase && effective.no_ff, "{effective:?}");
     }
+
+    #[test]
+    fn ssh_policy_config_error_mapping_pull() {
+        let read_err = fetch::SshHostKeyPolicyError::ReadFailed {
+            scope: fetch::SshPolicyScope::Global,
+        };
+        let cli_read = map_fetch_error_to_cli(&fetch::FetchError::ConfigRead {
+            key: read_err.key().to_string(),
+            message: read_err.to_string(),
+        });
+        assert_eq!(cli_read.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(cli_read.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_read.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_read.message().contains("global config"));
+        let json_read: serde_json::Value =
+            serde_json::from_str(&cli_read.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err = fetch::SshHostKeyPolicyError::InvalidValue {
+            scope: fetch::SshPolicyScope::Env,
+        };
+        let cli_invalid = map_fetch_error_to_cli(&fetch::FetchError::ConfigRead {
+            key: invalid_err.key().to_string(),
+            message: invalid_err.to_string(),
+        });
+        assert_ne!(cli_invalid.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_invalid.message().contains("ssh.strictHostKeyChecking"));
+        assert!(
+            cli_invalid
+                .message()
+                .contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING")
+        );
+        let json_invalid: serde_json::Value =
+            serde_json::from_str(&cli_invalid.render_json()).expect("valid json");
+        assert_ne!(json_invalid["error_code"], "LBR-CLI-003");
+
+        // Ordinary URL error classification must remain unchanged.
+        let url_err = map_fetch_error_to_cli(&fetch::FetchError::InvalidRemoteSpec {
+            spec: "ftp://example.invalid/repo".to_string(),
+            kind: fetch::RemoteSpecErrorKind::UnsupportedScheme,
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        });
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
 }

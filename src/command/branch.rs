@@ -310,7 +310,7 @@ pub enum BranchTrackMode {
     Inherit,
 }
 
-fn parse_track_mode(raw: &str) -> Result<BranchTrackMode, String> {
+pub(crate) fn parse_track_mode(raw: &str) -> Result<BranchTrackMode, String> {
     match raw {
         "direct" => Ok(BranchTrackMode::Direct),
         "inherit" => Ok(BranchTrackMode::Inherit),
@@ -2481,19 +2481,25 @@ async fn create_branch_impl(
     if !is_valid_git_branch_name(&new_branch) {
         return Err(BranchError::InvalidName(new_branch));
     }
-    if branch::is_locked_branch(&new_branch) {
+    let exists = Branch::find_branch_result(&new_branch, None)
+        .await
+        .map_err(map_branch_store_error)?
+        .is_some();
+    // AI-managed branches (`intent`, `traces`, `agent-traces`) can never be
+    // created by user branch commands. `DEFAULT_BRANCH` (`main`) is locked
+    // against modification when it already exists, while creating a missing
+    // `main` branch (e.g. `checkout --track origin/main` from a repo on
+    // `trunk`, CSR-10a) is permitted.
+    if branch::is_ai_managed_branch(&new_branch)
+        || (branch::is_locked_branch(&new_branch) && exists)
+    {
         return Err(BranchError::Locked(new_branch));
     }
 
     // `-f`/`--force` resets an existing branch to the start point (Git's
     // `git branch -f <name> <start>`), so the existence check only applies
     // without it.
-    if !force
-        && Branch::find_branch_result(&new_branch, None)
-            .await
-            .map_err(map_branch_store_error)?
-            .is_some()
-    {
+    if !force && exists {
         return Err(BranchError::AlreadyExists(new_branch));
     }
 
@@ -2964,6 +2970,323 @@ async fn plan_create_tracking(
             }
         }
     }
+}
+
+/// Parsed `branch.autoSetupMerge` policy used by `checkout -b`/`-B` (CSR-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoSetupMerge {
+    False,
+    True,
+    Always,
+    Inherit,
+    Simple,
+}
+
+/// Resolved upstream configuration planned for a newly created/reset branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedBranchUpstream {
+    pub remote: String,
+    pub merge: String,
+    pub local: bool,
+    pub display: String,
+}
+
+async fn read_auto_setup_merge() -> Result<AutoSetupMerge, BranchError> {
+    let raw = match ConfigKv::get("branch.autoSetupMerge")
+        .await
+        .map_err(|e| branch_config_read_error("branch.autoSetupMerge configuration", e))?
+    {
+        Some(entry) => entry.value,
+        None => return Ok(AutoSetupMerge::True),
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => Ok(AutoSetupMerge::False),
+        "true" | "yes" | "on" | "1" => Ok(AutoSetupMerge::True),
+        "always" => Ok(AutoSetupMerge::Always),
+        "inherit" => Ok(AutoSetupMerge::Inherit),
+        "simple" => Ok(AutoSetupMerge::Simple),
+        other => Err(BranchError::DelegatedCli(
+            CliError::fatal(format!("invalid branch.autoSetupMerge value '{other}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("expected one of: true, false, always, inherit, simple"),
+        )),
+    }
+}
+
+async fn resolve_existing_remote_tracking_spec(
+    spec: &str,
+) -> Result<Option<(String, String, ObjectHash)>, BranchError> {
+    if spec.starts_with("refs/heads/") {
+        return Ok(None);
+    }
+    let short = spec.strip_prefix("refs/remotes/").unwrap_or(spec);
+    for (remote, branch) in crate::utils::util::remote_tracking_candidates(short) {
+        let full = format!("refs/remotes/{remote}/{branch}");
+        if let Some(found) = Branch::find_branch_result(&full, Some(remote))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some((remote.to_string(), branch.to_string(), found.commit)));
+        }
+        if let Some(found) = Branch::find_branch_result(branch, Some(remote))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some((remote.to_string(), branch.to_string(), found.commit)));
+        }
+    }
+    if !short.contains('/')
+        && !short.is_empty()
+        && let Some(branch) = remote_head_branch(short).await?
+    {
+        let full = format!("refs/remotes/{short}/{branch}");
+        if let Some(found) = Branch::find_branch_result(&full, Some(short))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some((short.to_string(), branch, found.commit)));
+        }
+        if let Some(found) = Branch::find_branch_result(&branch, Some(short))
+            .await
+            .map_err(map_branch_store_error)?
+        {
+            return Ok(Some((short.to_string(), branch, found.commit)));
+        }
+    }
+    Ok(None)
+}
+
+async fn local_branch_name_of(spec: &str) -> Result<Option<String>, BranchError> {
+    if let Some(local) = spec.strip_prefix("refs/heads/") {
+        return Ok(local_branch_exists(local).await?.then(|| local.to_string()));
+    }
+    Ok(local_branch_exists(spec).await?.then(|| spec.to_string()))
+}
+
+async fn inherit_upstream_from_local(
+    local_name: &str,
+    new_branch: &str,
+) -> Result<Option<PlannedBranchUpstream>, BranchError> {
+    match ConfigKv::branch_config(local_name).await.map_err(|error| {
+        branch_config_read_error(
+            format!("upstream configuration for branch '{local_name}'"),
+            error,
+        )
+    })? {
+        Some(config) => {
+            let local = config.remote == ".";
+            if local && config.merge == new_branch {
+                emit_warning(format!(
+                    "not setting branch '{new_branch}' as its own upstream"
+                ));
+                return Ok(None);
+            }
+            let display = format_upstream_ref(&config.remote, &config.merge);
+            Ok(Some(PlannedBranchUpstream {
+                remote: config.remote,
+                merge: config.merge,
+                local,
+                display,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn plan_checkout_branch_tracking_impl(
+    new_branch: &str,
+    start_point: Option<&str>,
+    track: Option<BranchTrackMode>,
+    no_track: bool,
+) -> Result<Option<PlannedBranchUpstream>, BranchError> {
+    if no_track {
+        return Ok(None);
+    }
+
+    let effective_start: Option<String> = match start_point {
+        Some(spec) => Some(spec.to_string()),
+        None => match Head::current_result()
+            .await
+            .map_err(map_head_commit_store_error)?
+        {
+            Head::Branch(name) => Some(name),
+            Head::Detached(_) => None,
+        },
+    };
+
+    match track {
+        Some(BranchTrackMode::Direct) => {
+            let Some(start) = effective_start else {
+                return Err(BranchError::TrackStartNotBranch("HEAD".to_string()));
+            };
+            match plan_create_tracking(BranchTrackMode::Direct, &start).await? {
+                PlannedCreateTracking::Write {
+                    remote,
+                    merge,
+                    local,
+                    display,
+                } => {
+                    if local && merge == new_branch {
+                        emit_warning(format!(
+                            "not setting branch '{new_branch}' as its own upstream"
+                        ));
+                        Ok(None)
+                    } else {
+                        Ok(Some(PlannedBranchUpstream {
+                            remote,
+                            merge,
+                            local,
+                            display,
+                        }))
+                    }
+                }
+                PlannedCreateTracking::None => Ok(None),
+            }
+        }
+        Some(BranchTrackMode::Inherit) => {
+            let Some(start) = effective_start else {
+                return Err(BranchError::TrackStartNotBranch("HEAD".to_string()));
+            };
+            if let Some(local_name) = local_branch_name_of(&start).await? {
+                inherit_upstream_from_local(&local_name, new_branch).await
+            } else if resolve_existing_remote_tracking_spec(&start)
+                .await?
+                .is_some()
+            {
+                emit_warning(format!(
+                    "asked to inherit tracking from '{start}', but no remote is set"
+                ));
+                Ok(None)
+            } else {
+                Err(BranchError::TrackStartNotBranch(start))
+            }
+        }
+        None => match read_auto_setup_merge().await? {
+            AutoSetupMerge::False => Ok(None),
+            AutoSetupMerge::True => {
+                let Some(spec) = start_point else {
+                    return Ok(None);
+                };
+                match resolve_existing_remote_tracking_spec(spec).await? {
+                    Some((remote, merge, _)) => {
+                        let display = format_upstream_ref(&remote, &merge);
+                        Ok(Some(PlannedBranchUpstream {
+                            remote,
+                            merge,
+                            local: false,
+                            display,
+                        }))
+                    }
+                    None => Ok(None),
+                }
+            }
+            AutoSetupMerge::Simple => {
+                let Some(spec) = start_point else {
+                    return Ok(None);
+                };
+                match resolve_existing_remote_tracking_spec(spec).await? {
+                    Some((remote, merge, _)) if merge == new_branch => {
+                        let display = format_upstream_ref(&remote, &merge);
+                        Ok(Some(PlannedBranchUpstream {
+                            remote,
+                            merge,
+                            local: false,
+                            display,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            AutoSetupMerge::Always => {
+                let Some(start) = effective_start else {
+                    return Ok(None);
+                };
+                if let Some((remote, merge, _)) =
+                    resolve_existing_remote_tracking_spec(&start).await?
+                {
+                    let display = format_upstream_ref(&remote, &merge);
+                    return Ok(Some(PlannedBranchUpstream {
+                        remote,
+                        merge,
+                        local: false,
+                        display,
+                    }));
+                }
+                if let Some(local_name) = local_branch_name_of(&start).await? {
+                    if local_name == new_branch {
+                        return Ok(None);
+                    }
+                    return Ok(Some(PlannedBranchUpstream {
+                        remote: ".".to_string(),
+                        display: local_name.clone(),
+                        merge: local_name,
+                        local: true,
+                    }));
+                }
+                Ok(None)
+            }
+            AutoSetupMerge::Inherit => {
+                let Some(start) = effective_start else {
+                    return Ok(None);
+                };
+                if let Some(local_name) = local_branch_name_of(&start).await? {
+                    inherit_upstream_from_local(&local_name, new_branch).await
+                } else {
+                    Ok(None)
+                }
+            }
+        },
+    }
+}
+
+/// Plan upstream tracking for `checkout -b`/`-B` and `checkout --track`
+/// honoring explicit `--track[=direct|inherit]`, `--no-track`, and
+/// `branch.autoSetupMerge` (CSR-10 / CSR-10a).
+pub(crate) async fn plan_checkout_branch_tracking(
+    new_branch: &str,
+    start_point: Option<&str>,
+    track: Option<BranchTrackMode>,
+    no_track: bool,
+) -> CliResult<Option<PlannedBranchUpstream>> {
+    plan_checkout_branch_tracking_impl(new_branch, start_point, track, no_track)
+        .await
+        .map_err(CliError::from)
+}
+
+/// Persist a previously planned upstream configuration onto `branch`.
+pub(crate) async fn apply_planned_branch_upstream(
+    branch: &str,
+    planned: &PlannedBranchUpstream,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    write_upstream_config(branch, &planned.remote, &planned.merge)
+        .await
+        .map_err(CliError::from)?;
+    if planned.local {
+        info_println!(
+            output,
+            "branch '{branch}' set up to track '{}'.",
+            planned.display
+        );
+    } else {
+        info_println!(
+            output,
+            "Branch '{branch}' set up to track remote branch '{}'",
+            planned.display
+        );
+    }
+    Ok(())
+}
+
+/// Resolve an existing remote-tracking reference (`<remote>/<branch>`,
+/// `refs/remotes/<remote>/<branch>`, or a bare remote with cached HEAD) for
+/// `checkout --track <remote>/<branch>` branch-name derivation (CSR-10a).
+pub(crate) async fn resolve_remote_tracking_for_checkout(
+    spec: &str,
+) -> CliResult<Option<(String, String, ObjectHash)>> {
+    resolve_existing_remote_tracking_spec(spec)
+        .await
+        .map_err(CliError::from)
 }
 
 /// Interpret `@{upstream}` / `<branch>@{upstream}` as a local branch name for
@@ -5641,6 +5964,11 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             BranchListMode::All => format!("remotes/{}", plain_branch_display_name(branch)),
             _ => plain_branch_display_name(branch),
         };
+        let canonical_name = branch
+            .remote
+            .as_deref()
+            .map(|remote| remote_tracking_refname(remote, &branch.name))
+            .unwrap_or_else(|| branch.name.clone());
         entries.push(BranchListEntry {
             current: false,
             commit: branch.commit.to_string(),
@@ -5649,7 +5977,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                 _ => format_branch_name(branch),
             },
             plain_name,
-            name: branch.name.clone(),
+            name: canonical_name,
         });
     }
 

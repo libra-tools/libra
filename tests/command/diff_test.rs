@@ -302,7 +302,8 @@ fn test_diff_numstat_and_stat_flags_render_cli_output() {
         "expected per-file stat line, got: {stat_stdout}"
     );
     assert!(
-        stat_stdout.contains("1 file changed, 1 insertion(+), 0 deletions(-)"),
+        stat_stdout.contains("1 file changed, 1 insertion(+)")
+            && !stat_stdout.contains("0 deletions(-)"),
         "expected stat summary, got: {stat_stdout}"
     );
 }
@@ -3648,23 +3649,19 @@ fn diff_dirstat_by_file_matches_the_files_parameter() {
 fn diff_unimplemented_options_are_classified() {
     let repo = super::create_committed_repo_via_cli();
     let root = repo.path();
-    for args in [
-        vec!["diff", "--stat-name-width=20"],
-        vec!["diff", "--cc", "--raw"],
-    ] {
-        let out = run_libra_command(&args, root);
-        assert_eq!(
-            out.status.code(),
-            Some(128),
-            "{args:?} must fail with the unsupported class: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("LBR-UNSUPPORTED-001") && stderr.contains("is not implemented"),
-            "{args:?} must be classified, not reported as unknown: {stderr}"
-        );
-    }
+    let args = ["diff", "--cc", "--raw"];
+    let out = run_libra_command(&args, root);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "{args:?} must fail with the unsupported class: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-UNSUPPORTED-001") && stderr.contains("is not implemented"),
+        "{args:?} must be classified, not reported as unknown: {stderr}"
+    );
 }
 
 /// issue #524 (scenario 1's `--color` shape): a bare `--color` means `always`
@@ -8743,4 +8740,1684 @@ fn pickaxe_regex_modifies_s_search() {
             "DIFF-23 AC4 must be read-only"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// plan-20261117-diff Phase 6 & 7 (DIFF-24 .. DIFF-32)
+// ---------------------------------------------------------------------------
+
+fn diff_p6_git(root: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .expect("spawn git")
+}
+
+fn diff_p6_git_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git stdin");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_bytes).expect("write git stdin");
+    }
+    child.wait_with_output().expect("wait git stdin")
+}
+
+fn diff_p6_init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("libra p6 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    let git_repo = tempdir().expect("git p6 tempdir");
+    let gp = git_repo.path();
+    assert!(
+        diff_p6_git(gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    (libra_repo, git_repo)
+}
+
+#[cfg(unix)]
+fn diff_p6_chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// Replicate upstream Git `t4047-diff-dirstat.sh` setup verbatim in paired
+/// Libra and Git repos, including `diff.renames = false`.
+fn setup_t4047_dirstat_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+    fn write_ten_lines(
+        root: &Path,
+        rel: &str,
+        prefix: &str,
+        swap_first_two: bool,
+        first_override: Option<&str>,
+    ) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        let mut lines: Vec<String> = (0..10).map(|i| format!("{prefix} line #{i}\n")).collect();
+        if let Some(first) = first_override {
+            lines[0] = format!("{first}\n");
+        }
+        if swap_first_two {
+            lines.swap(0, 1);
+        }
+        fs::write(&full, lines.concat()).expect("write t4047 file");
+    }
+
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        write_ten_lines(root, "unchanged/text", "unchanged      ", false, None);
+        write_ten_lines(root, "changed/text", "changed        ", false, None);
+        write_ten_lines(root, "rearranged/text", "rearranged     ", false, None);
+        write_ten_lines(
+            root,
+            "src/copy/unchanged/text",
+            "copy  unchanged",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "src/copy/changed/text",
+            "copy    changed",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "src/copy/rearranged/text",
+            "copy rearranged",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "src/move/unchanged/text",
+            "move  unchanged",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "src/move/changed/text",
+            "move    changed",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "src/move/rearranged/text",
+            "move rearranged",
+            false,
+            None,
+        );
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add init");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
+        "libra commit init",
+    );
+    assert!(diff_p6_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "initial"])
+            .status
+            .success()
+    );
+
+    for root in [lp, gp] {
+        write_ten_lines(
+            root,
+            "changed/text",
+            "changed        ",
+            false,
+            Some("CHANGED XXXXXXX line #0"),
+        );
+        write_ten_lines(root, "rearranged/text", "rearranged     ", true, None);
+        write_ten_lines(
+            root,
+            "dst/copy/unchanged/text",
+            "copy  unchanged",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "dst/copy/changed/text",
+            "copy    changed",
+            false,
+            Some("copy XXXCHANGED line #0"),
+        );
+        write_ten_lines(
+            root,
+            "dst/copy/rearranged/text",
+            "copy rearranged",
+            true,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "dst/move/unchanged/text",
+            "move  unchanged",
+            false,
+            None,
+        );
+        write_ten_lines(
+            root,
+            "dst/move/changed/text",
+            "move    changed",
+            false,
+            Some("move XXXCHANGED line #0"),
+        );
+        write_ten_lines(
+            root,
+            "dst/move/rearranged/text",
+            "move rearranged",
+            true,
+            None,
+        );
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add changes");
+    for rm_dir in [
+        "src/move/unchanged",
+        "src/move/changed",
+        "src/move/rearranged",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["rm", "-r", rm_dir], lp),
+            "libra rm src/move",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "changes", "--no-verify"], lp),
+        "libra commit changes",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "diff.renames", "false"], lp),
+        "libra config diff.renames false",
+    );
+
+    assert!(diff_p6_git(gp, &["add", "."]).status.success());
+    for rm_dir in [
+        "src/move/unchanged",
+        "src/move/changed",
+        "src/move/rearranged",
+    ] {
+        assert!(
+            diff_p6_git(gp, &["rm", "-q", "-r", rm_dir])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "changes"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["config", "diff.renames", "false"])
+            .status
+            .success()
+    );
+
+    (libra_repo, git_repo)
+}
+
+/// DIFF-24 (V1 / AC1–AC4; #814): `--shortstat` omits 0-deletion when only
+/// insertions exist, omits 0-insertion when only deletions exist, prints
+/// `0 insertions(+), 0 deletions(-)` for mode-only changes (`t4006:44`), and
+/// prints empty output when there are no changes.
+#[test]
+fn shortstat_zero_counts_match_git() {
+    // AC1 (insertions only), AC2 (deletions only), AC4 (clean).
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("a.txt"), "1\n").expect("write a.txt");
+        }
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit",
+        );
+        assert!(diff_p6_git(gp, &["add", "a.txt"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "init"])
+                .status
+                .success()
+        );
+
+        // AC4: clean worktree -> empty output.
+        let snap_n = diff_p5_readonly_snapshot(lp);
+        let l_n = diff_p5_run_clean_env(&["diff", "--shortstat"], lp);
+        let g_n = diff_p6_git(gp, &["diff", "--shortstat"]);
+        assert_cli_success(&l_n, "DIFF-24 AC4");
+        assert!(g_n.status.success());
+        assert!(l_n.stdout.is_empty());
+        assert!(l_n.stderr.is_empty());
+        assert_eq!(l_n.stdout, g_n.stdout);
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_n);
+
+        // AC1: append one line (1 insertion, 0 deletions).
+        for root in [lp, gp] {
+            fs::write(root.join("a.txt"), "1\n2\n").expect("write a.txt I");
+        }
+        let snap_i = diff_p5_readonly_snapshot(lp);
+        let l_i = diff_p5_run_clean_env(&["diff", "--shortstat"], lp);
+        let g_i = diff_p6_git(gp, &["diff", "--shortstat"]);
+        assert_cli_success(&l_i, "DIFF-24 AC1");
+        assert!(g_i.status.success());
+        assert!(l_i.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_i.stdout),
+            String::from_utf8_lossy(&g_i.stdout),
+            "DIFF-24 AC1 must match Git byte-for-byte"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_i.stdout),
+            " 1 file changed, 1 insertion(+)\n"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_i);
+
+        // AC2: delete one line (0 insertions, 1 deletion).
+        for root in [lp, gp] {
+            fs::write(root.join("a.txt"), "").expect("write a.txt D");
+        }
+        let snap_d = diff_p5_readonly_snapshot(lp);
+        let l_d = diff_p5_run_clean_env(&["diff", "--shortstat"], lp);
+        let g_d = diff_p6_git(gp, &["diff", "--shortstat"]);
+        assert_cli_success(&l_d, "DIFF-24 AC2");
+        assert!(g_d.status.success());
+        assert!(l_d.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_d.stdout),
+            String::from_utf8_lossy(&g_d.stdout),
+            "DIFF-24 AC2 must match Git byte-for-byte"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_d.stdout),
+            " 1 file changed, 1 deletion(-)\n"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_d);
+    }
+
+    // AC3: mode-only change (upstream t4006-diff-mode.sh:44).
+    #[cfg(unix)]
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("rezrov"), "frotz\n").expect("write rezrov");
+            diff_p6_chmod(&root.join("rezrov"), 0o755);
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "rezrov"], lp),
+            "libra add rezrov",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "one", "--no-verify"], lp),
+            "libra commit one",
+        );
+        assert!(diff_p6_git(gp, &["add", "rezrov"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "one"])
+                .status
+                .success()
+        );
+
+        for root in [lp, gp] {
+            diff_p6_chmod(&root.join("rezrov"), 0o644);
+        }
+        let snap_m = diff_p5_readonly_snapshot(lp);
+        let l_m = diff_p5_run_clean_env(&["diff", "HEAD", "--shortstat"], lp);
+        let g_m = diff_p6_git(gp, &["diff", "HEAD", "--shortstat"]);
+        assert_cli_success(&l_m, "DIFF-24 AC3");
+        assert!(g_m.status.success());
+        assert!(l_m.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_m.stdout),
+            String::from_utf8_lossy(&g_m.stdout),
+            "DIFF-24 AC3 must match Git byte-for-byte"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_m.stdout),
+            " 1 file changed, 0 insertions(+), 0 deletions(-)\n"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_m);
+    }
+}
+
+/// DIFF-25 (V1 / AC1–AC6; #815): `--shortstat` combined with `--dirstat`
+/// renders both outputs (shortstat line first, then dirstat lines) for
+/// `changes`, `lines`, and `files`, including upstream `t4047-diff-dirstat.sh:978`.
+#[test]
+fn shortstat_and_dirstat_both_render() {
+    // AC1-AC3: flat two-directory fixture.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::create_dir_all(root.join("d1")).expect("mkdir d1");
+            fs::create_dir_all(root.join("d2")).expect("mkdir d2");
+            fs::write(root.join("d1/a.txt"), "1\n2\n3\n4\n").expect("write d1/a");
+            fs::write(root.join("d2/b.txt"), "1\n2\n").expect("write d2/b");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+            "libra commit c1",
+        );
+        let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "c1"])
+                .status
+                .success()
+        );
+        let g_c1 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        for root in [lp, gp] {
+            fs::write(root.join("d1/a.txt"), "1\nX\n3\nY\n").expect("write d1/a c2");
+            fs::write(root.join("d2/b.txt"), "1\nZ\n").expect("write d2/b c2");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+            "libra commit c2",
+        );
+        let l_c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "c2"])
+                .status
+                .success()
+        );
+        let g_c2 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        for (label, flag) in [
+            ("AC1 changes", "--dirstat=changes"),
+            ("AC2 lines", "--dirstat=lines"),
+            ("AC3 files", "--dirstat=files"),
+        ] {
+            let l_out = diff_p5_run_clean_env(&["diff", "--shortstat", flag, &l_c1, &l_c2], lp);
+            let g_out = diff_p6_git(gp, &["diff", "--shortstat", flag, &g_c1, &g_c2]);
+            assert_cli_success(&l_out, label);
+            assert!(g_out.status.success());
+            assert!(l_out.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "DIFF-25 {label} must match Git byte-for-byte"
+            );
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // AC4-AC6: upstream t4047-diff-dirstat.sh:978.
+    {
+        let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        let snap = diff_p5_readonly_snapshot(lp);
+
+        for (label, flag) in [
+            ("AC4 changes", "--dirstat=changes"),
+            ("AC5 lines", "--dirstat=lines"),
+            ("AC6 files", "--dirstat=files"),
+        ] {
+            let l_out = diff_p5_run_clean_env(&["diff", "--shortstat", flag, "HEAD^..HEAD"], lp);
+            let g_out = diff_p6_git(gp, &["diff", "--shortstat", flag, "HEAD^..HEAD"]);
+            assert_cli_success(&l_out, label);
+            assert!(g_out.status.success());
+            assert!(l_out.stderr.is_empty());
+            let l_text = String::from_utf8_lossy(&l_out.stdout);
+            let g_text = String::from_utf8_lossy(&g_out.stdout);
+            let l_matches = l_text
+                .lines()
+                .filter(|line| line.ends_with(" dst/copy/changed/"))
+                .count();
+            let g_matches = g_text
+                .lines()
+                .filter(|line| line.ends_with(" dst/copy/changed/"))
+                .count();
+            assert_eq!(g_matches, 1);
+            assert_eq!(
+                l_matches, 1,
+                "DIFF-25 {label} must emit exactly 1 dst/copy/changed/ line: {l_text}"
+            );
+            assert_eq!(l_text, g_text, "DIFF-25 {label} full output matches Git");
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// DIFF-26 (V1 / AC1–AC8; #830): `--stat` marks added, modified, deleted,
+/// exact-renamed, modified-renamed, and chmod-only (`t4006:50`) binary files
+/// with `Bin`, excludes binary files from shortstat line counts, and diffs as
+/// text under `-a`.
+#[test]
+fn stat_marks_binary_files_as_bin() {
+    // AC1-AC7: commit-to-commit binary fixture F26.
+    {
+        let mut m_c1 = vec![0u8];
+        m_c1.extend(std::iter::repeat_n(b'm', 200));
+        let mut m_c2 = vec![0u8];
+        m_c2.extend(std::iter::repeat_n(b'm', 250));
+
+        let mut d_c1 = vec![0u8];
+        d_c1.extend(std::iter::repeat_n(b'd', 300));
+
+        let mut r_bytes = vec![0u8];
+        r_bytes.extend(std::iter::repeat_n(b'x', 500));
+
+        let mut rc_c1 = vec![0u8];
+        for i in 0..100u32 {
+            rc_c1.extend_from_slice(format!("binary block {i:04}\n").as_bytes());
+        }
+        assert_eq!(rc_c1.len(), 1801);
+        let mut rc_c2 = vec![0u8];
+        for i in 0..90u32 {
+            rc_c2.extend_from_slice(format!("binary block {i:04}\n").as_bytes());
+        }
+        for i in 90..100u32 {
+            rc_c2.extend_from_slice(format!("changed  block {i:04}\n").as_bytes());
+        }
+        assert_eq!(rc_c2.len(), 1821);
+
+        let mut c_bytes = vec![0u8];
+        c_bytes.extend(std::iter::repeat_n(b'c', 50));
+
+        let mut n_c2 = vec![0u8];
+        n_c2.extend(std::iter::repeat_n(b'n', 120));
+
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("m.bin"), &m_c1).expect("write m.bin c1");
+            fs::write(root.join("d.bin"), &d_c1).expect("write d.bin c1");
+            fs::write(root.join("r.bin"), &r_bytes).expect("write r.bin c1");
+            fs::write(root.join("rc.bin"), &rc_c1).expect("write rc.bin c1");
+            fs::write(root.join("c.bin"), &c_bytes).expect("write c.bin c1");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+            "libra commit c1",
+        );
+        let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "c1"])
+                .status
+                .success()
+        );
+        let g_c1 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        for root in [lp, gp] {
+            fs::write(root.join("n.bin"), &n_c2).expect("write n.bin c2");
+            fs::write(root.join("m.bin"), &m_c2).expect("write m.bin c2");
+            fs::remove_file(root.join("d.bin")).expect("rm d.bin");
+            fs::remove_file(root.join("r.bin")).expect("rm r.bin");
+            fs::write(root.join("r2.bin"), &r_bytes).expect("write r2.bin");
+            fs::remove_file(root.join("rc.bin")).expect("rm rc.bin");
+            fs::write(root.join("rc2.bin"), &rc_c2).expect("write rc2.bin");
+        }
+        assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+            "libra commit c2",
+        );
+        let l_c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        assert!(diff_p6_git(gp, &["add", "-A"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "c2"])
+                .status
+                .success()
+        );
+        let g_c2 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        let cases: &[(&str, Vec<&str>, Vec<&str>)] = &[
+            (
+                "AC1 added bin",
+                vec!["diff", "--stat", &l_c1, &l_c2, "--", "n.bin"],
+                vec!["diff", "--stat", &g_c1, &g_c2, "--", "n.bin"],
+            ),
+            (
+                "AC2 modified bin",
+                vec!["diff", "--stat", &l_c1, &l_c2, "--", "m.bin"],
+                vec!["diff", "--stat", &g_c1, &g_c2, "--", "m.bin"],
+            ),
+            (
+                "AC3 deleted bin",
+                vec!["diff", "--stat", &l_c1, &l_c2, "--", "d.bin"],
+                vec!["diff", "--stat", &g_c1, &g_c2, "--", "d.bin"],
+            ),
+            (
+                "AC4 exact rename bin",
+                vec![
+                    "diff", "--stat", "-M", &l_c1, &l_c2, "--", "r.bin", "r2.bin",
+                ],
+                vec![
+                    "diff", "--stat", "-M", &g_c1, &g_c2, "--", "r.bin", "r2.bin",
+                ],
+            ),
+            (
+                "AC5 modified rename bin",
+                vec![
+                    "diff", "--stat", "-M", &l_c1, &l_c2, "--", "rc.bin", "rc2.bin",
+                ],
+                vec![
+                    "diff", "--stat", "-M", &g_c1, &g_c2, "--", "rc.bin", "rc2.bin",
+                ],
+            ),
+            (
+                "AC6 shortstat binary",
+                vec!["diff", "--shortstat", &l_c1, &l_c2],
+                vec!["diff", "--shortstat", &g_c1, &g_c2],
+            ),
+        ];
+        for (label, l_args, g_args) in cases {
+            let l_out = diff_p5_run_clean_env(l_args, lp);
+            let g_out = diff_p6_git(gp, g_args);
+            assert_cli_success(&l_out, label);
+            assert!(
+                g_out.status.success(),
+                "git failed for {label}: {}",
+                String::from_utf8_lossy(&g_out.stderr)
+            );
+            assert!(l_out.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "DIFF-26 {label} must match Git byte-for-byte"
+            );
+        }
+
+        // AC7: `-a`/`--text` counts lines as text without marking `Bin`.
+        // Note: Upstream Git's `builtin_diffstat` (`diff.c:4192`) does not check
+        // `o->flags.text` (only `builtin_diff` at `diff.c:3943` does), so real
+        // `git diff --stat -a` still prints `Bin`. Libra honors AC7 & its `-a`
+        // contract consistently across patch/stat/numstat/JSON.
+        for flag in ["-a", "--text"] {
+            let l_out =
+                diff_p5_run_clean_env(&["diff", "--stat", flag, &l_c1, &l_c2, "--", "m.bin"], lp);
+            assert_cli_success(&l_out, &format!("DIFF-26 AC7 {flag}"));
+            assert!(l_out.stderr.is_empty());
+            let stdout = String::from_utf8_lossy(&l_out.stdout);
+            assert!(
+                !stdout.contains("Bin"),
+                "DIFF-26 AC7 {flag} must not contain Bin: {stdout:?}"
+            );
+            assert_eq!(
+                stdout, " m.bin | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+                "DIFF-26 AC7 {flag} must report text line counts"
+            );
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // AC8: upstream t4006-diff-mode.sh:50 (chmod on text + binary file).
+    #[cfg(unix)]
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("rezrov"), "frotz\n").expect("write rezrov");
+            diff_p6_chmod(&root.join("rezrov"), 0o755);
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "rezrov"], lp),
+            "libra add rezrov",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "one", "--no-verify"], lp),
+            "libra commit one",
+        );
+        assert!(diff_p6_git(gp, &["add", "rezrov"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "one"])
+                .status
+                .success()
+        );
+
+        let bin_data: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
+        for root in [lp, gp] {
+            fs::write(root.join("binbin"), bin_data).expect("write binbin");
+            diff_p6_chmod(&root.join("binbin"), 0o644);
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "binbin"], lp),
+            "libra add binbin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "two", "--no-verify"], lp),
+            "libra commit two",
+        );
+        assert!(diff_p6_git(gp, &["add", "binbin"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "two"])
+                .status
+                .success()
+        );
+
+        for root in [lp, gp] {
+            diff_p6_chmod(&root.join("rezrov"), 0o644);
+            diff_p6_chmod(&root.join("binbin"), 0o755);
+        }
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_out = diff_p5_run_clean_env(&["diff", "HEAD", "--stat"], lp);
+        let g_out = diff_p6_git(gp, &["diff", "HEAD", "--stat"]);
+        assert_cli_success(&l_out, "DIFF-26 AC8");
+        assert!(g_out.status.success());
+        assert!(l_out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DIFF-26 AC8 must match Git t4006:50 byte-for-byte"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// DIFF-27 (V1 / AC1–AC3; #832): `--stat` renders `<path> | Unmerged` and
+/// `0 files changed` for unmerged entries in both `--cached --stat` (`t4046:90`)
+/// and worktree `diff --stat`, and restores normal counts once resolved & staged.
+#[test]
+fn stat_includes_unmerged_entries() {
+    // AC1 & AC2: replicate upstream t4046-diff-unmerged.sh setup verbatim.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let hash_for = |is_libra: bool, i: u8| -> String {
+            let input = format!("{i}\n");
+            let out = if is_libra {
+                diff_p5_run_clean_env_with_stdin(&["hash-object", "--stdin"], lp, input.as_bytes())
+            } else {
+                diff_p6_git_with_stdin(gp, &["hash-object", "--stdin"], input.as_bytes())
+            };
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        for is_libra in [true, false] {
+            let b1 = hash_for(is_libra, 1);
+            let b2 = hash_for(is_libra, 2);
+            let b3 = hash_for(is_libra, 3);
+            let mut index_info = String::new();
+            for b in ['o', 'x'] {
+                for o in ['o', 'x'] {
+                    for t in ['o', 'x'] {
+                        let path = format!("{b}{o}{t}");
+                        if path == "ooo" {
+                            continue;
+                        }
+                        if b == 'x' {
+                            index_info.push_str(&format!("100644 {b1} 1\t{path}\n"));
+                        }
+                        if o == 'x' {
+                            index_info.push_str(&format!("100644 {b2} 2\t{path}\n"));
+                        }
+                        if t == 'x' {
+                            index_info.push_str(&format!("100644 {b3} 3\t{path}\n"));
+                        }
+                    }
+                }
+            }
+            let out = if is_libra {
+                diff_p5_run_clean_env_with_stdin(
+                    &["update-index", "--index-info"],
+                    lp,
+                    index_info.as_bytes(),
+                )
+            } else {
+                diff_p6_git_with_stdin(gp, &["update-index", "--index-info"], index_info.as_bytes())
+            };
+            assert!(
+                out.status.success(),
+                "update-index failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        // AC1: exact t4046:90 (`hash-object --stdin` without `-w`, no stage blobs in ODB).
+        let l_ac1 = diff_p5_run_clean_env(&["diff", "--cached", "--stat"], lp);
+        let g_ac1 = diff_p6_git(gp, &["diff", "--cached", "--stat"]);
+        assert_cli_success(&l_ac1, "DIFF-27 AC1 --cached --stat");
+        assert!(
+            g_ac1.status.success(),
+            "git AC1 failed: {}",
+            String::from_utf8_lossy(&g_ac1.stderr)
+        );
+        assert!(l_ac1.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_ac1.stdout),
+            String::from_utf8_lossy(&g_ac1.stdout),
+            "DIFF-27 AC1 --cached --stat must match Git t4046:90 byte-for-byte"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+
+        // AC2: worktree `diff --stat` on the same 7-path unmerged index.
+        // Write the stage blobs (`hash-object -w`) and stage-2 worktree files
+        // so Git's `run_diff_files` stage-2 check does not die on missing ODB
+        // objects, then verify both Git and Libra emit only `| Unmerged` + `0 files changed`.
+        for is_libra in [true, false] {
+            for i in [1u8, 2, 3] {
+                let input = format!("{i}\n");
+                let out = if is_libra {
+                    diff_p5_run_clean_env_with_stdin(
+                        &["hash-object", "-w", "--stdin"],
+                        lp,
+                        input.as_bytes(),
+                    )
+                } else {
+                    diff_p6_git_with_stdin(gp, &["hash-object", "-w", "--stdin"], input.as_bytes())
+                };
+                assert!(out.status.success());
+            }
+        }
+        for root in [lp, gp] {
+            for path in ["oxo", "oxx", "xxo", "xxx"] {
+                fs::write(root.join(path), "2\n").expect("write stage-2 worktree file");
+            }
+        }
+        let snap2 = diff_p5_readonly_snapshot(lp);
+        let l_ac2 = diff_p5_run_clean_env(&["diff", "--stat"], lp);
+        let g_ac2 = diff_p6_git(gp, &["diff", "--stat"]);
+        assert_cli_success(&l_ac2, "DIFF-27 AC2 worktree --stat");
+        assert!(
+            g_ac2.status.success(),
+            "git AC2 failed: {}",
+            String::from_utf8_lossy(&g_ac2.stderr)
+        );
+        assert!(l_ac2.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_ac2.stdout),
+            String::from_utf8_lossy(&g_ac2.stdout),
+            "DIFF-27 AC2 worktree --stat must match Git byte-for-byte"
+        );
+        assert!(
+            String::from_utf8_lossy(&l_ac2.stdout).ends_with(" 0 files changed\n"),
+            "DIFF-27 AC2 must not inflate file counts: {}",
+            String::from_utf8_lossy(&l_ac2.stdout)
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap2);
+    }
+
+    // AC3 (subcase R): resolve unmerged conflict and stage -> normal --cached --stat.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("conflict.txt"), "base\n").expect("write base");
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], lp),
+            "libra add base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+            "libra commit base",
+        );
+        assert!(diff_p6_git(gp, &["add", "conflict.txt"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "base"])
+                .status
+                .success()
+        );
+
+        // Plant stages 1/2/3 on conflict.txt, confirm Unmerged, then resolve + add.
+        for is_libra in [true, false] {
+            let hash_blob = |data: &[u8]| -> String {
+                let out = if is_libra {
+                    diff_p5_run_clean_env_with_stdin(&["hash-object", "-w", "--stdin"], lp, data)
+                } else {
+                    diff_p6_git_with_stdin(gp, &["hash-object", "-w", "--stdin"], data)
+                };
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            let h1 = hash_blob(b"base\n");
+            let h2 = hash_blob(b"ours\n");
+            let h3 = hash_blob(b"theirs\n");
+            let info = format!(
+                "0 0000000000000000000000000000000000000000\tconflict.txt\n\
+                 100644 {h1} 1\tconflict.txt\n\
+                 100644 {h2} 2\tconflict.txt\n\
+                 100644 {h3} 3\tconflict.txt\n"
+            );
+            let out = if is_libra {
+                diff_p5_run_clean_env_with_stdin(
+                    &["update-index", "--index-info"],
+                    lp,
+                    info.as_bytes(),
+                )
+            } else {
+                diff_p6_git_with_stdin(gp, &["update-index", "--index-info"], info.as_bytes())
+            };
+            assert!(out.status.success());
+        }
+        let l_pre = diff_p5_run_clean_env(&["diff", "--cached", "--stat"], lp);
+        assert!(String::from_utf8_lossy(&l_pre.stdout).contains("conflict.txt | Unmerged"));
+
+        for root in [lp, gp] {
+            fs::write(root.join("conflict.txt"), "base\nresolved\n").expect("write resolved");
+        }
+        assert_cli_success(
+            &run_libra_command(&["add", "conflict.txt"], lp),
+            "libra add resolved",
+        );
+        assert!(diff_p6_git(gp, &["add", "conflict.txt"]).status.success());
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_ac3 = diff_p5_run_clean_env(&["diff", "--cached", "--stat"], lp);
+        let g_ac3 = diff_p6_git(gp, &["diff", "--cached", "--stat"]);
+        assert_cli_success(&l_ac3, "DIFF-27 AC3");
+        assert!(g_ac3.status.success());
+        assert!(l_ac3.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_ac3.stdout),
+            String::from_utf8_lossy(&g_ac3.stdout),
+            "DIFF-27 AC3 must match Git byte-for-byte after resolving conflict"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// DIFF-28 (V1 / AC1–AC5; #835): `--stat-count=<N>` caps displayed files and
+/// appends ` ...` when omitted files remain, leaves all files when `N >= len`
+/// or `N == 0`, keeps full summary totals, and matches upstream `t4049:17`.
+#[test]
+fn stat_count_limits_displayed_files() {
+    // AC1-AC4: 3 modified files `a`, `b`, `c`.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            for f in ["a", "b", "c"] {
+                fs::write(root.join(f), "1\n").expect("write f");
+            }
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit",
+        );
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "init"])
+                .status
+                .success()
+        );
+
+        for root in [lp, gp] {
+            for f in ["a", "b", "c"] {
+                fs::write(root.join(f), "2\n").expect("modify f");
+            }
+        }
+        let snap = diff_p5_readonly_snapshot(lp);
+        for (label, flag) in [
+            ("AC1 count=2", "--stat-count=2"),
+            ("AC2 count=3", "--stat-count=3"),
+            ("AC3 count=5", "--stat-count=5"),
+            ("AC4 count=0", "--stat-count=0"),
+        ] {
+            let l_out = diff_p5_run_clean_env(&["diff", "--stat", flag], lp);
+            let g_out = diff_p6_git(gp, &["diff", "--stat", flag]);
+            assert_cli_success(&l_out, label);
+            assert!(g_out.status.success());
+            assert!(l_out.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "DIFF-28 {label} must match Git byte-for-byte"
+            );
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // AC5: upstream t4049-diff-stat-count.sh:17 (mode-only changes + content edits).
+    #[cfg(unix)]
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            for f in ["a", "b", "c", "d"] {
+                fs::write(root.join(f), "").expect("write empty");
+                diff_p6_chmod(&root.join(f), 0o644);
+            }
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], lp),
+            "libra commit",
+        );
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "initial"])
+                .status
+                .success()
+        );
+
+        for root in [lp, gp] {
+            diff_p6_chmod(&root.join("b"), 0o755);
+            diff_p6_chmod(&root.join("d"), 0o755);
+            fs::write(root.join("a"), "a\n").expect("write a");
+            fs::write(root.join("c"), "c\n").expect("write c");
+        }
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_out = diff_p5_run_clean_env(&["diff", "--stat", "--stat-count=2", "HEAD"], lp);
+        let g_out = diff_p6_git(gp, &["diff", "--stat", "--stat-count=2", "HEAD"]);
+        assert_cli_success(&l_out, "DIFF-28 AC5");
+        assert!(g_out.status.success());
+        assert!(l_out.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "DIFF-28 AC5 must match Git t4049:17 byte-for-byte"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// DIFF-29 (V1 / AC1–AC4; #836): `--stat-name-width=<N>` is implemented (no
+/// longer `LBR-UNSUPPORTED-001`), left-truncates long paths with `...`, handles
+/// multi-byte UTF-8 display widths (`t4073`), and appears in `libra diff --help`.
+#[test]
+fn stat_name_width_truncates_long_paths() {
+    // AC1: long ASCII path + short path with `--stat-name-width=15`.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        let long_rel = "aaaaaaaa/bbbbbbbb/cccccccc.txt";
+        for root in [lp, gp] {
+            fs::create_dir_all(root.join("aaaaaaaa/bbbbbbbb")).expect("mkdir");
+            fs::write(root.join(long_rel), "1\n").expect("write long");
+            fs::write(root.join("x.txt"), "1\n").expect("write x");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit",
+        );
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "init"])
+                .status
+                .success()
+        );
+
+        for root in [lp, gp] {
+            fs::write(root.join(long_rel), "2\n").expect("modify long");
+            fs::write(root.join("x.txt"), "2\n").expect("modify x");
+        }
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_ac1 = diff_p5_run_clean_env(&["diff", "--stat", "--stat-name-width=15"], lp);
+        let g_ac1 = diff_p6_git(gp, &["diff", "--stat", "--stat-name-width=15"]);
+        assert_cli_success(&l_ac1, "DIFF-29 AC1");
+        assert!(g_ac1.status.success());
+        assert!(l_ac1.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_ac1.stdout),
+            String::from_utf8_lossy(&g_ac1.stdout),
+            "DIFF-29 AC1 must match Git byte-for-byte"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // AC2 & AC3: upstream t4073-diff-stat-name-width.sh UTF-8 display widths.
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.quotepath", "false"], lp),
+            "libra quotepath",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "commit",
+                    "-m",
+                    "Initial commit",
+                    "--allow-empty",
+                    "--no-verify",
+                ],
+                lp,
+            ),
+            "libra empty commit",
+        );
+        assert!(
+            diff_p6_git(gp, &["config", "core.quotepath", "off"])
+                .status
+                .success()
+        );
+        assert!(
+            diff_p6_git(
+                gp,
+                &["commit", "-q", "-m", "Initial commit", "--allow-empty"]
+            )
+            .status
+            .success()
+        );
+
+        for root in [lp, gp] {
+            fs::create_dir_all(root.join("d你好")).expect("mkdir utf8");
+            fs::write(root.join("d你好/f再见"), "").expect("write utf8");
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add utf8");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "Added files", "--no-verify"], lp),
+            "libra commit utf8",
+        );
+        assert!(diff_p6_git(gp, &["add", "."]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "Added files"])
+                .status
+                .success()
+        );
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        for width in [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1] {
+            let flag = format!("--stat-name-width={width}");
+            let l_out = diff_p5_run_clean_env(&["diff", "HEAD~1", "HEAD", "--stat", &flag], lp);
+            let g_out = diff_p6_git(gp, &["diff", "HEAD~1", "HEAD", "--stat", &flag]);
+            assert_cli_success(&l_out, &flag);
+            assert!(g_out.status.success());
+            assert!(l_out.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&l_out.stdout),
+                String::from_utf8_lossy(&g_out.stdout),
+                "DIFF-29 t4073 width={width} must match Git byte-for-byte"
+            );
+            if width >= 11 {
+                assert!(String::from_utf8_lossy(&l_out.stdout).contains("d你好/f再见 |"));
+            }
+        }
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+
+    // AC4: `libra diff --help` mentions `--stat-name-width`.
+    let repo = tempdir().expect("help tempdir");
+    let help = diff_p5_run_clean_env(&["diff", "--help"], repo.path());
+    assert_cli_success(&help, "DIFF-29 AC4 --help");
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("--stat-name-width"),
+        "libra diff --help must list --stat-name-width"
+    );
+}
+
+/// DIFF-30 (V1 / AC1–AC2; #846): default `noncumulative` `--dirstat` rolls
+/// sibling subdirs below the 3% threshold into their parent directory, while
+/// `cumulative` adds child percentages into ancestors.
+#[test]
+fn dirstat_rollup_respects_threshold_and_cumulative() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let write_lines = |root: &Path, rel: &str, line: &str, count: usize| {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(&full, line.repeat(count)).expect("write lines");
+    };
+
+    for root in [lp, gp] {
+        write_lines(root, "a/b/x.txt", "old-line\n", 48);
+        write_lines(root, "a/c/y.txt", "old-line\n", 2);
+        write_lines(root, "a/d/z.txt", "old-line\n", 2);
+        write_lines(root, "e/w.txt", "old-line\n", 48);
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+        "libra commit c1",
+    );
+    let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    assert!(diff_p6_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+    let g_c1 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+
+    for root in [lp, gp] {
+        write_lines(root, "a/b/x.txt", "new-line\n", 48);
+        write_lines(root, "a/c/y.txt", "new-line\n", 2);
+        write_lines(root, "a/d/z.txt", "new-line\n", 2);
+        write_lines(root, "e/w.txt", "new-line\n", 48);
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+        "libra commit c2",
+    );
+    let l_c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    assert!(diff_p6_git(gp, &["add", "."]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "c2"])
+            .status
+            .success()
+    );
+    let g_c2 = String::from_utf8_lossy(&diff_p6_git(gp, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+
+    let snap = diff_p5_readonly_snapshot(lp);
+    // AC1: noncumulative rollup.
+    let l_ac1 = diff_p5_run_clean_env(&["diff", "--dirstat", &l_c1, &l_c2], lp);
+    let g_ac1 = diff_p6_git(gp, &["diff", "--dirstat", &g_c1, &g_c2]);
+    assert_cli_success(&l_ac1, "DIFF-30 AC1");
+    assert!(g_ac1.status.success());
+    assert!(l_ac1.stderr.is_empty());
+    let l_ac1_str = String::from_utf8_lossy(&l_ac1.stdout);
+    assert_eq!(
+        l_ac1_str,
+        String::from_utf8_lossy(&g_ac1.stdout),
+        "DIFF-30 AC1 must match Git byte-for-byte"
+    );
+    assert!(l_ac1_str.contains("a/b/") && l_ac1_str.contains("a/") && l_ac1_str.contains("e/"));
+    assert!(!l_ac1_str.contains("a/c/") && !l_ac1_str.contains("a/d/"));
+
+    // AC2: cumulative.
+    let l_ac2 = diff_p5_run_clean_env(&["diff", "--dirstat=cumulative", &l_c1, &l_c2], lp);
+    let g_ac2 = diff_p6_git(gp, &["diff", "--dirstat=cumulative", &g_c1, &g_c2]);
+    assert_cli_success(&l_ac2, "DIFF-30 AC2");
+    assert!(g_ac2.status.success());
+    assert!(l_ac2.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&l_ac2.stdout),
+        String::from_utf8_lossy(&g_ac2.stdout),
+        "DIFF-30 AC2 must match Git byte-for-byte"
+    );
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DIFF-30 (V2 / AC3; #846): upstream `t4047-diff-dirstat.sh:337`
+/// (`vanilla --dirstat`) outputs the exact 9 leaf directories at 10.8% without
+/// spurious `changed/` or `rearranged/` lines.
+#[test]
+fn dirstat_noncumulative_rolls_low_children_into_parent() {
+    let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    let l_out = diff_p5_run_clean_env(&["diff", "--dirstat", "HEAD^..HEAD"], lp);
+    let g_out = diff_p6_git(gp, &["diff", "--dirstat", "HEAD^..HEAD"]);
+    assert_cli_success(&l_out, "DIFF-30 AC3");
+    assert!(g_out.status.success());
+    assert!(l_out.stderr.is_empty());
+    let l_text = String::from_utf8_lossy(&l_out.stdout);
+    let g_text = String::from_utf8_lossy(&g_out.stdout);
+    assert_eq!(
+        l_text, g_text,
+        "DIFF-30 AC3 vanilla --dirstat must match Git t4047:337 byte-for-byte"
+    );
+    assert_eq!(l_text.lines().count(), 9);
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DIFF-31 (V1 / AC1–AC5; #847): short `-X<param>` accepts glued parameters
+/// (`-Xchanges,10`, `-Xcumulative`, `-Xchanges,noncumulative,3` per `t4047:364`),
+/// bare `-X` does not swallow a following revision or pathspec, and
+/// `--dirstat=<param>` keeps working.
+#[test]
+fn dirstat_short_x_attached_params() {
+    let (libra_repo, git_repo) = setup_t4047_dirstat_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let snap = diff_p5_readonly_snapshot(lp);
+
+    let cases: &[(&str, Vec<&str>)] = &[
+        (
+            "AC1 -Xchanges,10",
+            vec!["diff", "-Xchanges,10", "HEAD^..HEAD"],
+        ),
+        (
+            "AC2 -Xcumulative",
+            vec!["diff", "-Xcumulative", "HEAD^..HEAD"],
+        ),
+        (
+            "AC3 bare -X with rev and pathspec",
+            vec!["diff", "-X", "HEAD^..HEAD", "--", "dst"],
+        ),
+        (
+            "AC4 --dirstat=files,5",
+            vec!["diff", "--dirstat=files,5", "HEAD^..HEAD"],
+        ),
+        (
+            "AC5 -Xchanges,noncumulative,3 (t4047:364)",
+            vec!["diff", "-Xchanges,noncumulative,3", "HEAD^..HEAD"],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let l_out = diff_p5_run_clean_env(args, lp);
+        let g_out = diff_p6_git(gp, args);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success());
+        assert!(l_out.stderr.is_empty());
+        let l_text = String::from_utf8_lossy(&l_out.stdout);
+        let g_text = String::from_utf8_lossy(&g_out.stdout);
+        assert_eq!(
+            l_text, g_text,
+            "DIFF-31 {label} must match Git byte-for-byte"
+        );
+        if label.starts_with("AC3") {
+            assert!(!l_text.is_empty());
+            assert!(l_text.lines().all(|line| line.contains(" dst/")));
+        }
+    }
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+}
+
+/// DIFF-32 (V1 / AC1–AC5; #816): `libra diff --check --exit-code` exits 0 when
+/// clean, 1 for clean differences, and 3 with Git-identical warning + offending
+/// `+` line stdout for whitespace errors (`t4015-diff-whitespace.sh:668`).
+#[test]
+fn check_exit_code_and_output_match_git() {
+    // AC1-AC4: F32 worktree clean (N), clean diff (L), whitespace error (W).
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("f"), "a\n").expect("write f");
+        }
+        assert_cli_success(&run_libra_command(&["add", "f"], lp), "libra add f");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], lp),
+            "libra commit f",
+        );
+        assert!(diff_p6_git(gp, &["add", "f"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "init"])
+                .status
+                .success()
+        );
+
+        // AC1 (subcase N): no changes -> exit 0, empty stdout.
+        let snap_n = diff_p5_readonly_snapshot(lp);
+        let l_n = diff_p5_run_clean_env(&["diff", "--check", "--exit-code"], lp);
+        let g_n = diff_p6_git(gp, &["diff", "--check", "--exit-code"]);
+        assert_eq!(l_n.status.code(), Some(0));
+        assert_eq!(g_n.status.code(), Some(0));
+        assert!(l_n.stdout.is_empty());
+        assert!(l_n.stderr.is_empty());
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_n);
+
+        // AC2 (subcase L): clean modification -> exit 1, empty stdout.
+        for root in [lp, gp] {
+            fs::write(root.join("f"), "b\n").expect("write f L");
+        }
+        let snap_l = diff_p5_readonly_snapshot(lp);
+        let l_l = diff_p5_run_clean_env(&["diff", "--check", "--exit-code"], lp);
+        let g_l = diff_p6_git(gp, &["diff", "--check", "--exit-code"]);
+        assert_eq!(l_l.status.code(), Some(1));
+        assert_eq!(g_l.status.code(), Some(1));
+        assert!(l_l.stdout.is_empty());
+        assert!(l_l.stderr.is_empty());
+
+        // AC4 (subcase L): `--exit-code` without `--check` -> exit 1.
+        let l_ec = diff_p5_run_clean_env(&["diff", "--exit-code"], lp);
+        let g_ec = diff_p6_git(gp, &["diff", "--exit-code"]);
+        assert_eq!(l_ec.status.code(), Some(1));
+        assert_eq!(g_ec.status.code(), Some(1));
+        assert!(l_ec.stderr.is_empty());
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_l);
+
+        // AC3 (subcase W): trailing whitespace -> exit 3, stdout matches Git verbatim.
+        for root in [lp, gp] {
+            fs::write(root.join("f"), "b \n").expect("write f W");
+        }
+        let snap_w = diff_p5_readonly_snapshot(lp);
+        let l_w = diff_p5_run_clean_env(&["diff", "--check", "--exit-code"], lp);
+        let g_w = diff_p6_git(gp, &["diff", "--check", "--exit-code"]);
+        assert_eq!(l_w.status.code(), Some(3));
+        assert_eq!(g_w.status.code(), Some(3));
+        assert!(l_w.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&l_w.stdout),
+            String::from_utf8_lossy(&g_w.stdout),
+            "DIFF-32 AC3 stdout must match Git byte-for-byte"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&l_w.stdout),
+            "f:1: trailing whitespace.\n+b \n"
+        );
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap_w);
+    }
+
+    // AC5: upstream t4015-diff-whitespace.sh:668 (`--check and --exit-code are not exclusive`).
+    {
+        let (libra_repo, git_repo) = diff_p6_init_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        for root in [lp, gp] {
+            fs::write(root.join("x"), "foo();\n").expect("write x");
+        }
+        assert_cli_success(&run_libra_command(&["add", "x"], lp), "libra add x");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "snapshot", "--no-verify"], lp),
+            "libra commit snapshot",
+        );
+        assert!(diff_p6_git(gp, &["add", "x"]).status.success());
+        assert!(
+            diff_p6_git(gp, &["commit", "-q", "-m", "snapshot"])
+                .status
+                .success()
+        );
+
+        let snap = diff_p5_readonly_snapshot(lp);
+        let l_t4015 = diff_p5_run_clean_env(&["diff", "--check", "--exit-code"], lp);
+        let g_t4015 = diff_p6_git(gp, &["diff", "--check", "--exit-code"]);
+        assert_eq!(l_t4015.status.code(), g_t4015.status.code());
+        assert_eq!(l_t4015.status.code(), Some(0));
+        assert!(l_t4015.stdout.is_empty());
+        assert!(l_t4015.stderr.is_empty());
+        assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+    }
+}
+
+/// Regression for Codex finding #9: combined unmerged diff (`diff --cc`) must
+/// emit parent lines deleted from the worktree (`- `, ` -`, `--`) alongside
+/// accurate `@@@` hunk header counts, matching Git.
+#[test]
+fn unmerged_combined_diff_emits_parent_deletions_matching_git() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let base = "top\nshared_del\nmid\nbot\n";
+    let theirs = "top\nshared_del\ntheirs_only\nbot\n";
+    let ours = "top\nshared_del\nours_only\nbot\n";
+
+    // Base commit in both repos.
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), base).expect("write base");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], lp),
+        "libra add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "libra commit base",
+    );
+    assert!(diff_p6_git(gp, &["add", "conflict.txt"]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+
+    // Side branch (`theirs`).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], lp),
+        "libra switch side",
+    );
+    assert!(
+        diff_p6_git(gp, &["switch", "-q", "-c", "side"])
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), theirs).expect("write theirs");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], lp),
+        "libra add side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], lp),
+        "libra commit side",
+    );
+    assert!(diff_p6_git(gp, &["add", "conflict.txt"]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "side"])
+            .status
+            .success()
+    );
+
+    // Main branch (`ours`).
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], lp),
+        "libra switch main",
+    );
+    assert!(diff_p6_git(gp, &["switch", "-q", "main"]).status.success());
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), ours).expect("write ours");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], lp),
+        "libra add main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], lp),
+        "libra commit main",
+    );
+    assert!(diff_p6_git(gp, &["add", "conflict.txt"]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "main"])
+            .status
+            .success()
+    );
+
+    // Trigger content conflict in both repos.
+    let l_merge = run_libra_command(&["merge", "side"], lp);
+    assert!(!l_merge.status.success(), "libra merge must conflict");
+    let g_merge = diff_p6_git(gp, &["merge", "side"]);
+    assert!(!g_merge.status.success(), "git merge must conflict");
+
+    // Case 1: delete shared_del (both), ours_only (ours), theirs_only (theirs), add resolved.
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), "top\nresolved\nbot\n").expect("write resolved");
+    }
+    let l_resolved = diff_p5_run_clean_env(&["diff"], lp);
+    assert_cli_success(&l_resolved, "libra diff resolved conflict");
+    let g_resolved = diff_p6_git(gp, &["diff"]);
+    assert!(g_resolved.status.success());
+    let l_resolved_out = String::from_utf8_lossy(&l_resolved.stdout);
+    let g_resolved_out = String::from_utf8_lossy(&g_resolved.stdout);
+    assert_eq!(
+        l_resolved_out, g_resolved_out,
+        "combined diff with deleted shared/ours/theirs lines must match Git byte-for-byte"
+    );
+    assert!(l_resolved_out.contains("@@@ -1,4 -1,4 +1,3 @@@\n"));
+    assert!(l_resolved_out.contains("\n--shared_del\n- ours_only\n -theirs_only\n++resolved\n"));
+
+    // Case 2: empty worktree deletes all lines from both parents.
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), "").expect("write empty worktree");
+    }
+    let l_empty = diff_p5_run_clean_env(&["diff"], lp);
+    assert_cli_success(&l_empty, "libra diff empty worktree conflict");
+    let g_empty = diff_p6_git(gp, &["diff"]);
+    assert!(g_empty.status.success());
+    let l_empty_out = String::from_utf8_lossy(&l_empty.stdout);
+    let g_empty_out = String::from_utf8_lossy(&g_empty.stdout);
+    assert_eq!(
+        l_empty_out, g_empty_out,
+        "combined diff with empty worktree must match Git byte-for-byte"
+    );
+    assert!(l_empty_out.contains("@@@ -1,4 -1,4 +1,0 @@@\n"));
+    assert!(l_empty_out.contains("\n--top\n--shared_del\n- ours_only\n -theirs_only\n--bot\n"));
+
+    // Case 3: keep ours_only while deleting shared_del and theirs_only.
+    for root in [lp, gp] {
+        fs::write(root.join("conflict.txt"), "top\nours_only\nbot\n").expect("write partial keep");
+    }
+    let l_partial = diff_p5_run_clean_env(&["diff"], lp);
+    assert_cli_success(&l_partial, "libra diff partial keep conflict");
+    let g_partial = diff_p6_git(gp, &["diff"]);
+    assert!(g_partial.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_partial.stdout),
+        String::from_utf8_lossy(&g_partial.stdout),
+        "combined diff deleting shared_del + theirs_only while keeping ours_only must match Git"
+    );
+}
+
+/// Regression for Codex finding #10: unmerged diff headers must quote/escape
+/// control bytes such as ESC (`\x1b`) and newline (`\n`) so terminal escape
+/// sequences cannot be injected when rendering patches or unmerged notices.
+#[cfg(unix)]
+#[test]
+fn unmerged_diff_headers_quote_esc_and_newline_paths() {
+    let repo = tempdir().expect("create unmerged quoting tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    let dangerous = "esc\x1b[31mred\nline.txt";
+    let expected_quoted = "\"esc\\033[31mred\\nline.txt\"";
+    let expected_a = "\"a/esc\\033[31mred\\nline.txt\"";
+    let expected_b = "\"b/esc\\033[31mred\\nline.txt\"";
+
+    fs::write(root.join(dangerous), "base\n").expect("write dangerous base");
+    assert_cli_success(
+        &run_libra_command(&["add", "--", dangerous], root),
+        "add dangerous base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit dangerous base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch side",
+    );
+    fs::write(root.join(dangerous), "side\n").expect("write dangerous side");
+    assert_cli_success(
+        &run_libra_command(&["add", "--", dangerous], root),
+        "add dangerous side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], root),
+        "commit dangerous side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join(dangerous), "main\n").expect("write dangerous main");
+    assert_cli_success(
+        &run_libra_command(&["add", "--", dangerous], root),
+        "add dangerous main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], root),
+        "commit dangerous main",
+    );
+
+    let merge = run_libra_command(&["merge", "side"], root);
+    assert!(!merge.status.success(), "merge must stop on conflict");
+
+    // Combined diff header (`libra diff`) must escape ESC and newline.
+    let diff = diff_p5_run_clean_env(&["diff"], root);
+    assert_cli_success(&diff, "libra diff on dangerous unmerged path");
+    assert!(
+        !diff.stdout.contains(&0x1b),
+        "libra diff stdout must never contain raw ESC bytes: {:?}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+    let diff_text = String::from_utf8(diff.stdout).expect("diff stdout utf8");
+    let lines: Vec<&str> = diff_text.lines().collect();
+    assert!(
+        lines.len() >= 4,
+        "expected combined diff headers, got:\n{diff_text}"
+    );
+    assert_eq!(lines[0], format!("diff --cc {expected_quoted}"));
+    assert!(
+        lines[1].starts_with("index ") && lines[1].ends_with("..0000000"),
+        "expected combined index line, got: {}",
+        lines[1]
+    );
+    assert_eq!(lines[2], format!("--- {expected_a}"));
+    assert_eq!(lines[3], format!("+++ {expected_b}"));
+
+    // Unmerged notice (`libra diff --staged`) must also escape ESC and newline.
+    let staged = diff_p5_run_clean_env(&["diff", "--staged"], root);
+    assert_cli_success(&staged, "libra diff --staged on dangerous unmerged path");
+    assert!(
+        !staged.stdout.contains(&0x1b),
+        "libra diff --staged stdout must never contain raw ESC bytes: {:?}",
+        String::from_utf8_lossy(&staged.stdout)
+    );
+    let staged_text = String::from_utf8(staged.stdout).expect("staged diff stdout utf8");
+    assert_eq!(staged_text, format!("* Unmerged path {expected_quoted}\n"));
 }

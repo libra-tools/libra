@@ -22,14 +22,18 @@ use clap::Parser;
 use git_internal::{
     diff::compute_diff,
     errors::GitError,
-    hash::ObjectHash,
-    internal::object::{
-        ObjectTrait,
-        blob::Blob,
-        commit::Commit,
-        tree::{Tree, TreeItem, TreeItemMode},
-        types::ObjectType,
+    hash::{HashKind, ObjectHash},
+    internal::{
+        index::Index,
+        object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+            types::ObjectType,
+        },
     },
+    utils::HashAlgorithm,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -228,6 +232,40 @@ pub(crate) struct BlameTargetSpec {
     pub path: String,
 }
 
+const UNCOMMITTED_AUTHOR: &str = "Not Committed Yet";
+const UNCOMMITTED_EMAIL: &str = "not.committed.yet";
+const REGULAR_FILE_MODE_MASK: u32 = 0o170000;
+const REGULAR_FILE_MODE_BITS: u32 = 0o100000;
+const SYMLINK_MODE: u32 = 0o120000;
+const GITLINK_MODE: u32 = 0o160000;
+const MAX_STAGED_PATH_DEPTH: usize = 256;
+
+/// Attribution origin of a blamed line: either a real commit object or a
+/// synthetic uncommitted (staged worktree) change. Never impersonates a
+/// committed object with a bare all-zero `ObjectHash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LineOrigin {
+    Committed(ObjectHash),
+    Uncommitted,
+}
+
+fn uncommitted_summary(file_path: &str) -> String {
+    format!("Version of {file_path} from {file_path}")
+}
+
+fn current_uncommitted_timestamp_and_tz() -> (i64, String) {
+    let now = chrono::Local::now();
+    (now.timestamp(), now.format("%z").to_string())
+}
+
+fn compute_blob_oid_for_kind(kind: HashKind, data: &[u8]) -> ObjectHash {
+    let mut hasher = HashAlgorithm::new_for_kind(kind);
+    let header = format!("blob {}\0", data.len());
+    hasher.update(header.as_bytes());
+    hasher.update(data);
+    hasher.finalize_object_hash()
+}
+
 /// Single attributed line of a blame report. Serialised verbatim to JSON.
 #[derive(Debug, Clone, Serialize)]
 pub struct BlameLine {
@@ -254,6 +292,10 @@ pub struct BlameLine {
     pub excluded_boundary: bool,
     #[serde(skip)]
     pub source_file: String,
+    /// True when this line originates from an uncommitted staged-only file
+    /// (renders synthetic metadata and an all-zero OID without loading a commit).
+    #[serde(skip)]
+    pub uncommitted: bool,
 }
 
 /// Whole-file result of a `libra blame` invocation.
@@ -262,15 +304,20 @@ pub struct BlameOutput {
     pub file: String,
     pub revision: String,
     pub lines: Vec<BlameLine>,
+    /// True when the target was loaded via the staged-only index/worktree path
+    /// (absent from `HEAD` with no explicit positive revision).
+    #[serde(skip)]
+    pub is_staged_only: bool,
 }
 
 /// Internal mutable state for one source line during the back-walk.
-/// `commit_id` is updated whenever an older ancestor still contains the same
-/// text — the final value is the line's introducing commit.
+/// `origin` is updated whenever an older ancestor still contains the same
+/// text — the final value is the line's introducing commit (or `Uncommitted`
+/// for staged-only additions).
 struct LineBlame {
     line_number: usize,
     orig_line_number: usize,
-    commit_id: ObjectHash,
+    origin: LineOrigin,
     author: String,
     author_email: String,
     author_tz: String,
@@ -344,6 +391,11 @@ enum BlameError {
     /// Tree enumeration exceeded its entry-count, byte-footprint, or nesting limit.
     #[error("blame tree enumeration exceeded limit: {0}")]
     TreeLimitExceeded(String),
+
+    /// Staged-only worktree/index target failed validation or concurrent-race
+    /// verification (mapped to `CliInvalidTarget`).
+    #[error("{0}")]
+    StagedTargetInvalid(String),
 }
 
 impl From<std::io::Error> for BlameError {
@@ -401,6 +453,9 @@ impl From<BlameError> for CliError {
                     .with_hint(
                         "narrow the history range with ^<rev> or -L, or reduce -C copy-search depth",
                     )
+            }
+            BlameError::StagedTargetInvalid(_) => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidTarget)
             }
         }
     }
@@ -553,8 +608,26 @@ fn format_human_date(blame: &BlameLine, raw_timestamp: bool, has_custom_date: bo
 pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResult<()> {
     let result = run_blame(&args).await.map_err(CliError::from)?;
 
+    // B548-45 transitional fail-closed guards: `--json` (unlocked by B548-41 /
+    // B548-47) and `--incremental` (unlocked by B548-46 / B548-59) remain
+    // explicitly rejected for staged-only targets without ever reporting
+    // `RepoCorrupt` or emitting blame stdout.
+    if result.is_staged_only && out_config.is_json() {
+        return Err(
+            CliError::command_usage("--json is not yet supported for staged-only files")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+
     if out_config.is_json() {
         return emit_json_data("blame", &result, out_config);
+    }
+
+    if result.is_staged_only && args.incremental && !args.porcelain && !args.line_porcelain {
+        return Err(CliError::command_usage(
+            "--incremental is not yet supported for staged-only files",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
     if out_config.quiet {
@@ -1929,7 +2002,7 @@ fn score_candidate_against_ranges(
     true
 }
 
-/// Migrate remaining lines attributed to `(current_id, current_file)` to the
+/// Migrate remaining lines attributed to `(current_origin, current_file)` to the
 /// highest-scoring contiguous matching blocks streamed one candidate at a time
 /// (for `-M` or `-C`), keeping peak working memory O(single candidate file)
 /// while delegating candidate filtering and `CopyScanBudget` accounting to
@@ -1937,7 +2010,7 @@ fn score_candidate_against_ranges(
 #[allow(clippy::too_many_arguments)]
 fn migrate_chunks_streaming<FName, FLoad>(
     blame_lines: &mut [LineBlame],
-    current_id: ObjectHash,
+    current_origin: LineOrigin,
     current_file: &str,
     current_lines: &[String],
     parent_id: ObjectHash,
@@ -1956,7 +2029,7 @@ where
 
     let unattributed_indices: BTreeSet<usize> = blame_lines
         .iter()
-        .filter(|b| b.commit_id == current_id && b.source_file == current_file)
+        .filter(|b| b.origin == current_origin && b.source_file == current_file)
         .filter_map(|b| {
             let idx = b.orig_line_number.checked_sub(1)?;
             (idx < current_lines.len()).then_some(idx)
@@ -2058,7 +2131,7 @@ where
             let best_file = candidate_name(best.cand_idx);
             let mut moved_any = false;
             for blame in blame_lines.iter_mut() {
-                if blame.commit_id != current_id || blame.source_file != current_file {
+                if blame.origin != current_origin || blame.source_file != current_file {
                     continue;
                 }
                 let Some(cur_idx) = blame.orig_line_number.checked_sub(1) else {
@@ -2066,7 +2139,7 @@ where
                 };
                 if cur_idx >= best.cur_start && cur_idx < best.cur_start + best.len {
                     let offset = cur_idx - best.cur_start;
-                    blame.commit_id = parent_id;
+                    blame.origin = LineOrigin::Committed(parent_id);
                     blame.source_file = best_file.clone();
                     blame.orig_line_number = best.cand_start + offset + 1;
                     blame.author = parent_commit.author.name.clone();
@@ -2112,18 +2185,150 @@ fn walk_blame_history(
     minimal: bool,
     limits: BlameLimits,
 ) -> Result<(), BlameError> {
+    let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
+    walk_blame_history_from_seeds(
+        store,
+        cache,
+        vec![(commit_id, commit_obj.clone(), target_file.to_string())],
+        blame_lines,
+        excluded_commits,
+        shallow,
+        copy_move,
+        ignore_whitespace,
+        minimal,
+        limits,
+        0,
+        &mut copy_budget,
+    )
+}
+
+/// Staged-only history walk: performs step-0 `-C` copy attribution from the
+/// synthetic uncommitted file against `HEAD`'s tree (respecting `-C` / `-C -C` /
+/// `-C -C -C` and shared walk/copy budgets), then continues tracing any
+/// migrated source files backwards from `HEAD`. Lines that cannot be attributed
+/// to `HEAD` stay `LineOrigin::Uncommitted`.
+#[allow(clippy::too_many_arguments)]
+fn walk_staged_blame_history(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    head_id: ObjectHash,
+    head_commit: &Commit,
+    target_file: &str,
+    staged_lines: &[String],
+    index: &Index,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    limits: BlameLimits,
+) -> Result<(), BlameError> {
+    if copy_move.copy_level == 0 {
+        return Ok(());
+    }
+    if !blame_lines
+        .iter()
+        .any(|b| b.origin == LineOrigin::Uncommitted && b.source_file == target_file)
+    {
+        return Ok(());
+    }
+    if limits.max_walk_steps == 0 {
+        return Err(BlameError::WalkLimitExceeded(limits.max_walk_steps));
+    }
+
+    let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
+    let head_entries = cache.tree_entries(store, &head_commit.tree_id)?;
+    if head_entries.is_empty() {
+        return Ok(());
+    }
+
+    // The staged-only file does not exist in `HEAD`, so it is newly created in
+    // the synthetic uncommitted commit: `-C -C` (level >= 2) scans all files in
+    // `HEAD`'s tree, while single `-C` (level == 1) scans only files modified
+    // or deleted in the index relative to `HEAD`.
+    let scan_all_files = copy_move.copy_level >= 2;
+    let migrated_files = migrate_chunks_streaming(
+        blame_lines,
+        LineOrigin::Uncommitted,
+        target_file,
+        staged_lines,
+        head_id,
+        head_commit,
+        head_entries.len(),
+        |idx| canonical_tree_path(&head_entries[idx].0),
+        |idx| {
+            let (path, blob_hash) = &head_entries[idx];
+            copy_budget.charge(tree_entry_scan_cost(path))?;
+            if !scan_all_files {
+                let canonical = canonical_tree_path(path);
+                if index
+                    .get(&canonical, 0)
+                    .is_some_and(|entry| entry.hash == *blob_hash)
+                {
+                    return Ok(None);
+                }
+            }
+            cache.candidate_blob_lines(store, blob_hash, &mut copy_budget, ignore_whitespace)
+        },
+        copy_move.copy_threshold,
+        ignore_whitespace,
+    )?;
+
+    if migrated_files.is_empty() {
+        return Ok(());
+    }
+
+    let seeds: Vec<(ObjectHash, Commit, String)> = migrated_files
+        .into_iter()
+        .map(|file| (head_id, head_commit.clone(), file))
+        .collect();
+    walk_blame_history_from_seeds(
+        store,
+        cache,
+        seeds,
+        blame_lines,
+        excluded_commits,
+        shallow,
+        copy_move,
+        ignore_whitespace,
+        minimal,
+        limits,
+        1,
+        &mut copy_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_blame_history_from_seeds(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    seeds: Vec<(ObjectHash, Commit, String)>,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    limits: BlameLimits,
+    initial_steps: usize,
+    copy_budget: &mut CopyScanBudget,
+) -> Result<(), BlameError> {
     use std::collections::{HashSet, VecDeque};
 
     let mut queue: VecDeque<(ObjectHash, Commit, String)> = VecDeque::new();
     let mut in_queue: HashSet<(ObjectHash, String)> = HashSet::new();
-    let mut total_steps = 0usize;
-    let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
+    let mut total_steps = initial_steps;
 
-    let start_key = (commit_id, target_file.to_string());
-    in_queue.insert(start_key);
-    queue.push_back((commit_id, commit_obj.clone(), target_file.to_string()));
+    for (seed_id, seed_commit, seed_file) in seeds {
+        let seed_key = (seed_id, seed_file.clone());
+        if in_queue.insert(seed_key) {
+            queue.push_back((seed_id, seed_commit, seed_file));
+        }
+    }
 
     while let Some((current_id, current_commit, current_file)) = queue.pop_front() {
+        let current_origin = LineOrigin::Committed(current_id);
         let node_key = (current_id, current_file.clone());
         in_queue.remove(&node_key);
 
@@ -2132,7 +2337,7 @@ fn walk_blame_history(
         }
         if !blame_lines
             .iter()
-            .any(|b| b.commit_id == current_id && b.source_file == current_file)
+            .any(|b| b.origin == current_origin && b.source_file == current_file)
         {
             continue;
         }
@@ -2159,7 +2364,7 @@ fn walk_blame_history(
 
         let mut cur_to_final: Vec<Vec<usize>> = vec![Vec::new(); current_lines.len()];
         for (final_idx, blame) in blame_lines.iter().enumerate() {
-            if blame.commit_id == current_id
+            if blame.origin == current_origin
                 && blame.source_file == current_file
                 && let Some(line_idx) = blame.orig_line_number.checked_sub(1)
                 && let Some(slot) = cur_to_final.get_mut(line_idx)
@@ -2213,7 +2418,7 @@ fn walk_blame_history(
                             .and_then(|idx| parent_lines.get(idx));
                         for &final_idx in final_indices {
                             if let Some(blame) = blame_lines.get_mut(final_idx)
-                                && blame.commit_id == current_id
+                                && blame.origin == current_origin
                                 && blame.source_file == current_file
                             {
                                 let is_match = if ignore_whitespace {
@@ -2224,7 +2429,7 @@ fn walk_blame_history(
                                     parent_line == Some(&blame.content)
                                 };
                                 if is_match {
-                                    blame.commit_id = parent_id;
+                                    blame.origin = LineOrigin::Committed(parent_id);
                                     blame.orig_line_number = old_line;
                                     blame.author = parent_commit.author.name.clone();
                                     blame.author_email = parent_commit.author.email.clone();
@@ -2258,7 +2463,7 @@ fn walk_blame_history(
         }
         if !blame_lines
             .iter()
-            .any(|b| b.commit_id == current_id && b.source_file == current_file)
+            .any(|b| b.origin == current_origin && b.source_file == current_file)
         {
             continue;
         }
@@ -2274,7 +2479,7 @@ fn walk_blame_history(
                 }
                 let migrated = migrate_chunks_streaming(
                     blame_lines,
-                    current_id,
+                    current_origin,
                     &current_file,
                     &current_lines,
                     *parent_id,
@@ -2297,7 +2502,7 @@ fn walk_blame_history(
         if copy_move.copy_level > 0
             && blame_lines
                 .iter()
-                .any(|b| b.commit_id == current_id && b.source_file == current_file)
+                .any(|b| b.origin == current_origin && b.source_file == current_file)
         {
             let current_workdir_path = store.resolve_tree_path(&current_file);
             let needs_current_tree = copy_move.copy_level < 3
@@ -2321,7 +2526,7 @@ fn walk_blame_history(
             for (parent_id, parent_commit, parent_blob) in &loaded_parents {
                 if !blame_lines
                     .iter()
-                    .any(|b| b.commit_id == current_id && b.source_file == current_file)
+                    .any(|b| b.origin == current_origin && b.source_file == current_file)
                 {
                     break;
                 }
@@ -2336,7 +2541,7 @@ fn walk_blame_history(
 
                 let migrated = migrate_chunks_streaming(
                     blame_lines,
-                    current_id,
+                    current_origin,
                     &current_file,
                     &current_lines,
                     *parent_id,
@@ -2356,12 +2561,7 @@ fn walk_blame_history(
                         {
                             return Ok(None);
                         }
-                        cache.candidate_blob_lines(
-                            store,
-                            blob_hash,
-                            &mut copy_budget,
-                            ignore_whitespace,
-                        )
+                        cache.candidate_blob_lines(store, blob_hash, copy_budget, ignore_whitespace)
                     },
                     copy_move.copy_threshold,
                     ignore_whitespace,
@@ -2379,11 +2579,665 @@ fn walk_blame_history(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedIndexMeta {
+    blob_hash: ObjectHash,
+    mode: u32,
+    size: u32,
+}
+
+struct StagedWorktreeSnapshot {
+    index_key: String,
+    bytes: Vec<u8>,
+    index: Index,
+}
+
+fn staged_worktree_unsupported_on_windows_error(path: &str) -> BlameError {
+    BlameError::StagedTargetInvalid(format!(
+        "staged-only worktree blame for '{path}' is not supported on Windows (DEFER-548-05)"
+    ))
+}
+
+/// Normalize a workdir-relative target path into its non-empty list of safe
+/// path components and canonical `/`-separated index key, rejecting traversal
+/// (`..`), roots, prefixes, non-UTF-8 components, or excessive depth.
+fn normalize_staged_rel_path(
+    rel_path: &std::path::Path,
+    display_path: &str,
+) -> Result<(Vec<std::ffi::OsString>, String), BlameError> {
+    use std::path::Component;
+
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    let mut utf8_parts: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os_str) => {
+                let Some(name) = os_str.to_str() else {
+                    return Err(BlameError::StagedTargetInvalid(format!(
+                        "staged path '{display_path}' contains non-UTF-8 component"
+                    )));
+                };
+                if name.is_empty() {
+                    return Err(BlameError::StagedTargetInvalid(format!(
+                        "staged path '{display_path}' contains empty component"
+                    )));
+                }
+                components.push(os_str.to_os_string());
+                utf8_parts.push(name.to_string());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "refusing non-workdir-relative staged path '{display_path}'"
+                )));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "staged path '{display_path}' is empty"
+        )));
+    }
+    if components.len() > MAX_STAGED_PATH_DEPTH {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "staged path '{display_path}' exceeds maximum nesting depth of {MAX_STAGED_PATH_DEPTH}"
+        )));
+    }
+    Ok((components, utf8_parts.join("/")))
+}
+
+/// Read-only index loader for staged-only blame. Returns `Ok(None)` when the
+/// index file does not exist; fails closed as `RepoCorrupt` if the index file
+/// is not a regular file (e.g. symlink) or cannot be parsed.
+fn load_index_readonly(index_path: &std::path::Path) -> Result<Option<Index>, BlameError> {
+    match std::fs::symlink_metadata(index_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(BlameError::ObjectLoad {
+                    kind: "index",
+                    object_id: index_path.display().to_string(),
+                    detail: "index path is not a regular file".to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BlameError::ObjectLoad {
+                kind: "index",
+                object_id: index_path.display().to_string(),
+                detail: err.to_string(),
+            });
+        }
+    }
+    Index::load(index_path)
+        .map(Some)
+        .map_err(|err| BlameError::ObjectLoad {
+            kind: "index",
+            object_id: index_path.display().to_string(),
+            detail: err.to_string(),
+        })
+}
+
+/// Inspect `index` for `index_key` according to B548-21 / B548-31 / B548-44:
+/// - conflict stages 1/2/3 -> fail-closed `CliInvalidTarget`
+/// - absent from stage 0 -> `Ok(None)` (caller maps to `FileNotFound`)
+/// - intent-to-add / skip-worktree / symlink (`0120000`) / gitlink (`0160000`)
+///   / non-regular mode -> fail-closed `CliInvalidTarget`
+/// - eligible regular file stage-0 entry -> `Ok(Some(StagedIndexMeta))`
+fn validate_staged_index_entry(
+    index: &Index,
+    index_key: &str,
+    display_path: &str,
+) -> Result<Option<StagedIndexMeta>, BlameError> {
+    if (1..=3).any(|stage| index.tracked(index_key, stage)) {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "cannot blame unmerged staged path '{display_path}' with conflict stages"
+        )));
+    }
+    let Some(entry) = index.get(index_key, 0) else {
+        return Ok(None);
+    };
+    if entry.flags.intent_to_add || entry.flags.skip_worktree {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "staged path '{display_path}' is not an eligible regular staged entry"
+        )));
+    }
+    if entry.mode == SYMLINK_MODE {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "cannot blame staged symlink '{display_path}' (mode 0120000)"
+        )));
+    }
+    if entry.mode == GITLINK_MODE {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "cannot blame staged gitlink '{display_path}' (mode 0160000)"
+        )));
+    }
+    if (entry.mode & REGULAR_FILE_MODE_MASK) != REGULAR_FILE_MODE_BITS {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "cannot blame non-regular staged entry '{display_path}' (mode {:06o})",
+            entry.mode
+        )));
+    }
+    Ok(Some(StagedIndexMeta {
+        blob_hash: entry.hash,
+        mode: entry.mode,
+        size: entry.size,
+    }))
+}
+
+#[cfg(unix)]
+fn unix_fstat(fd: std::os::fd::RawFd, display_path: &str) -> Result<libc::stat, BlameError> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is a valid open file descriptor owned by the caller and `st`
+    // is writable storage for `libc::stat`.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "failed to stat staged target '{display_path}': {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `libc::fstat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(unix)]
+fn unix_fstatat_nofollow(
+    dirfd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    display_path: &str,
+) -> Result<libc::stat, BlameError> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dirfd` is a valid open directory fd, `name` is a NUL-terminated
+    // single path component, and `st` is writable `libc::stat` storage.
+    let rc = unsafe {
+        libc::fstatat(
+            dirfd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "failed to re-stat staged target '{display_path}': {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `libc::fstatat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(unix)]
+fn unix_open_dir(
+    path: &std::path::Path,
+    display_path: &str,
+) -> Result<std::os::fd::OwnedFd, BlameError> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, io::FromRawFd},
+    };
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        BlameError::StagedTargetInvalid(format!(
+            "invalid worktree root path for staged target '{display_path}'"
+        ))
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_DIRECTORY | O_CLOEXEC`
+    // opens the worktree root directory read-only without leaking fds.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "failed to open worktree root for staged target '{display_path}': {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is uniquely owned here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn unix_openat(
+    dirfd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    display_path: &str,
+) -> Result<std::os::fd::OwnedFd, BlameError> {
+    use std::os::unix::io::FromRawFd;
+
+    // SAFETY: `dirfd` is a valid open directory fd and `name` is a valid
+    // NUL-terminated component; `flags` always includes `O_NOFOLLOW | O_CLOEXEC`.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(BlameError::StagedTargetInvalid(format!(
+            "failed to open staged worktree path '{display_path}': {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `fd` was just returned by `libc::openat` and is uniquely owned here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Concurrency-safe read-only staged worktree snapshot (B548-21 / B548-40 /
+/// B548-31 / B548-44).
+fn read_staged_worktree_snapshot(
+    workdir: &std::path::Path,
+    index_path: &std::path::Path,
+    rel_path: &std::path::Path,
+    display_path: &str,
+    store: &dyn BlameObjectStore,
+) -> Result<StagedWorktreeSnapshot, BlameError> {
+    read_staged_worktree_snapshot_with_hook(
+        workdir,
+        index_path,
+        rel_path,
+        display_path,
+        store,
+        || Ok(()),
+    )
+}
+
+/// Inner implementation of [`read_staged_worktree_snapshot`] accepting a
+/// post-read/pre-verification hook so tests can deterministically exercise
+/// concurrent parent-directory rename, file replacement, and index mutation
+/// races without timing flakiness.
+fn read_staged_worktree_snapshot_with_hook<FAfterRead>(
+    workdir: &std::path::Path,
+    index_path: &std::path::Path,
+    rel_path: &std::path::Path,
+    display_path: &str,
+    store: &dyn BlameObjectStore,
+    after_read_hook: FAfterRead,
+) -> Result<StagedWorktreeSnapshot, BlameError>
+where
+    FAfterRead: FnOnce() -> Result<(), BlameError>,
+{
+    let (components, index_key) = normalize_staged_rel_path(rel_path, display_path)?;
+
+    let Some(pre_index) = load_index_readonly(index_path)? else {
+        return Err(BlameError::FileNotFound {
+            path: display_path.to_string(),
+            revision: "HEAD".to_string(),
+        });
+    };
+    let Some(meta) = validate_staged_index_entry(&pre_index, &index_key, display_path)? else {
+        return Err(BlameError::FileNotFound {
+            path: display_path.to_string(),
+            revision: "HEAD".to_string(),
+        });
+    };
+
+    // Verify the index entry's blob exists and is valid in the object store
+    // (B548-44: missing/corrupt blob fails closed as `RepoCorrupt`).
+    let index_blob = store.load_blob(&meta.blob_hash)?;
+    let expected_len = index_blob.data.len() as u64;
+
+    #[cfg(not(unix))]
+    {
+        let _ = (workdir, components, expected_len, after_read_hook);
+        return Err(staged_worktree_unsupported_on_windows_error(display_path));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            io::Read,
+            os::unix::{ffi::OsStrExt, io::AsRawFd},
+        };
+
+        let Some((leaf_os, dir_os_parts)) = components.split_last() else {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "staged path '{display_path}' is empty"
+            )));
+        };
+
+        let mut c_dirs: Vec<CString> = Vec::with_capacity(dir_os_parts.len());
+        for part in dir_os_parts {
+            let c_part = CString::new(part.as_bytes()).map_err(|_| {
+                BlameError::StagedTargetInvalid(format!(
+                    "staged path '{display_path}' contains interior NUL byte"
+                ))
+            })?;
+            c_dirs.push(c_part);
+        }
+        let c_leaf = CString::new(leaf_os.as_bytes()).map_err(|_| {
+            BlameError::StagedTargetInvalid(format!(
+                "staged path '{display_path}' leaf contains interior NUL byte"
+            ))
+        })?;
+
+        // Step 1: Open worktree root `dirfd_0` and step through every parent
+        // component using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`,
+        // keeping the full parent fd chain open and recording `(st_dev, st_ino)`.
+        let root_fd = unix_open_dir(workdir, display_path)?;
+        let root_st = unix_fstat(root_fd.as_raw_fd(), display_path)?;
+        if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || root_st.st_nlink == 0 {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "worktree root for staged target '{display_path}' is not a live directory"
+            )));
+        }
+        let mut dir_chain: Vec<(std::os::fd::OwnedFd, (libc::dev_t, libc::ino_t))> =
+            Vec::with_capacity(c_dirs.len() + 1);
+        dir_chain.push((root_fd, (root_st.st_dev, root_st.st_ino)));
+
+        for c_dir in &c_dirs {
+            let Some((parent_fd, _)) = dir_chain.last() else {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "internal directory chain missing parent for '{display_path}'"
+                )));
+            };
+            let next_fd = unix_openat(
+                parent_fd.as_raw_fd(),
+                c_dir,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                display_path,
+            )?;
+            let st = unix_fstat(next_fd.as_raw_fd(), display_path)?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_nlink == 0 {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "parent component of staged target '{display_path}' is not a live directory"
+                )));
+            }
+            dir_chain.push((next_fd, (st.st_dev, st.st_ino)));
+        }
+
+        // Step 2: Open leaf relative to `dirfd_n` with `O_NOFOLLOW | O_NONBLOCK`
+        // and verify `S_ISREG`, `st_nlink > 0`, and exact expected byte length.
+        let Some((leaf_parent_fd, _)) = dir_chain.last() else {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "internal directory chain missing leaf parent for '{display_path}'"
+            )));
+        };
+        let leaf_fd = unix_openat(
+            leaf_parent_fd.as_raw_fd(),
+            &c_leaf,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            display_path,
+        )?;
+        let file_st = unix_fstat(leaf_fd.as_raw_fd(), display_path)?;
+        if (file_st.st_mode & libc::S_IFMT) != libc::S_IFREG || file_st.st_nlink == 0 {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "staged worktree path '{display_path}' is not a live regular file"
+            )));
+        }
+        if file_st.st_size < 0 || (file_st.st_size as u64) != expected_len {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "worktree file '{display_path}' differs from staged index entry (size mismatch)"
+            )));
+        }
+        let file_dev_ino = (file_st.st_dev, file_st.st_ino);
+        let file_mtime = (file_st.st_mtime, file_st.st_mtime_nsec);
+        let file_ctime = (file_st.st_ctime, file_st.st_ctime_nsec);
+
+        // Step 3: Read bytes once from `file_fd` with a hard upper bound of
+        // `expected_len + 1` bytes, verifying length, OID, and exact content.
+        let file = std::fs::File::from(leaf_fd);
+        let initial_cap = usize::try_from(expected_len)
+            .unwrap_or(64 * 1024)
+            .min(64 * 1024);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        (&file)
+            .take(expected_len.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                BlameError::StagedTargetInvalid(format!(
+                    "failed to read staged worktree file '{display_path}': {err}"
+                ))
+            })?;
+        if bytes.len() as u64 != expected_len
+            || compute_blob_oid_for_kind(meta.blob_hash.kind(), &bytes) != meta.blob_hash
+            || bytes != index_blob.data
+        {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "worktree file '{display_path}' does not match staged index content"
+            )));
+        }
+        drop(index_blob);
+
+        // Deterministic test hook (no-op in production).
+        after_read_hook()?;
+
+        // Step 4 (Post-read check ①): Re-read index stage-0 and verify
+        // `(blob_hash, mode, size)` did not change during the read.
+        let Some(post_index) = load_index_readonly(index_path).map_err(|_| {
+            BlameError::StagedTargetInvalid(format!(
+                "index became unreadable during staged snapshot of '{display_path}'"
+            ))
+        })?
+        else {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "index disappeared during staged snapshot of '{display_path}'"
+            )));
+        };
+        let Some(post_meta) = validate_staged_index_entry(&post_index, &index_key, display_path)?
+        else {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "staged index entry for '{display_path}' disappeared during read"
+            )));
+        };
+        if post_meta != meta {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "staged index entry for '{display_path}' changed concurrently during read"
+            )));
+        }
+
+        // Step 5 (Post-read check ②): Verify `st_nlink > 0` and stable identity
+        // across every open directory fd `dirfd_0..dirfd_n` and `file_fd`.
+        for (fd, expected_dev_ino) in &dir_chain {
+            let st = unix_fstat(fd.as_raw_fd(), display_path)?;
+            if st.st_nlink == 0
+                || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || (st.st_dev, st.st_ino) != *expected_dev_ino
+            {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "parent directory of staged path '{display_path}' was unlinked or modified concurrently"
+                )));
+            }
+        }
+        let post_file_st = unix_fstat(file.as_raw_fd(), display_path)?;
+        if post_file_st.st_nlink == 0
+            || (post_file_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || (post_file_st.st_dev, post_file_st.st_ino) != file_dev_ino
+            || post_file_st.st_size < 0
+            || (post_file_st.st_size as u64) != expected_len
+            || (post_file_st.st_mtime, post_file_st.st_mtime_nsec) != file_mtime
+            || (post_file_st.st_ctime, post_file_st.st_ctime_nsec) != file_ctime
+        {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "staged worktree file '{display_path}' was modified or replaced concurrently"
+            )));
+        }
+
+        // Step 6 (Post-read check ③): For every `dirfd_i` (`i >= 1`), open `".."`
+        // via `openat(dirfd_i, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+        // and verify `(st_dev, st_ino)` still equals `dirfd_{i-1}` (detects
+        // `rename()` moving an open directory out of its original parent).
+        for idx in 1..dir_chain.len() {
+            let parent_via_dotdot = unix_openat(
+                dir_chain[idx].0.as_raw_fd(),
+                c"..",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                display_path,
+            )?;
+            let parent_st = unix_fstat(parent_via_dotdot.as_raw_fd(), display_path)?;
+            if (parent_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || parent_st.st_nlink == 0
+                || (parent_st.st_dev, parent_st.st_ino) != dir_chain[idx - 1].1
+            {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "parent directory of staged path '{display_path}' was moved concurrently"
+                )));
+            }
+        }
+
+        // Step 7 (Post-read check ④): Re-walk from `workdir` component by
+        // component with `O_NOFOLLOW`, verifying every `(st_dev, st_ino)` matches
+        // `dir_chain[i]` and `fstatat(dirfd_n, leaf, AT_SYMLINK_NOFOLLOW)` still
+        // matches `file_fd`.
+        let mut recheck_dir = unix_open_dir(workdir, display_path)?;
+        let recheck_root_st = unix_fstat(recheck_dir.as_raw_fd(), display_path)?;
+        if recheck_root_st.st_nlink == 0
+            || (recheck_root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || (recheck_root_st.st_dev, recheck_root_st.st_ino) != dir_chain[0].1
+        {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "worktree root changed concurrently while reading staged path '{display_path}'"
+            )));
+        }
+        for (idx, c_dir) in c_dirs.iter().enumerate() {
+            let next_recheck = unix_openat(
+                recheck_dir.as_raw_fd(),
+                c_dir,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                display_path,
+            )?;
+            let st = unix_fstat(next_recheck.as_raw_fd(), display_path)?;
+            if st.st_nlink == 0
+                || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                || (st.st_dev, st.st_ino) != dir_chain[idx + 1].1
+            {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "parent directory of staged path '{display_path}' was replaced concurrently"
+                )));
+            }
+            recheck_dir = next_recheck;
+        }
+        let Some((orig_leaf_parent_fd, _)) = dir_chain.last() else {
+            return Err(BlameError::StagedTargetInvalid(format!(
+                "internal directory chain missing leaf parent for '{display_path}'"
+            )));
+        };
+        for leaf_dir_fd in [orig_leaf_parent_fd.as_raw_fd(), recheck_dir.as_raw_fd()] {
+            let leaf_recheck_st = unix_fstatat_nofollow(leaf_dir_fd, &c_leaf, display_path)?;
+            if leaf_recheck_st.st_nlink == 0
+                || (leaf_recheck_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || (leaf_recheck_st.st_dev, leaf_recheck_st.st_ino) != file_dev_ino
+                || leaf_recheck_st.st_size < 0
+                || (leaf_recheck_st.st_size as u64) != expected_len
+                || (leaf_recheck_st.st_mtime, leaf_recheck_st.st_mtime_nsec) != file_mtime
+                || (leaf_recheck_st.st_ctime, leaf_recheck_st.st_ctime_nsec) != file_ctime
+            {
+                return Err(BlameError::StagedTargetInvalid(format!(
+                    "staged worktree file '{display_path}' was replaced concurrently"
+                )));
+            }
+        }
+
+        Ok(StagedWorktreeSnapshot {
+            index_key,
+            bytes,
+            index: post_index,
+        })
+    }
+}
+
+/// Directory-scoped object store for isolated integration tests that exercise
+/// `read_staged_worktree_snapshot` without changing process CWD.
+struct DirBlobStore {
+    storage: crate::utils::client_storage::ClientStorage,
+}
+
+impl BlameObjectStore for DirBlobStore {
+    fn resolve_tree_path(&self, file_path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(file_path)
+    }
+
+    fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError> {
+        Err(BlameError::ObjectLoad {
+            kind: "commit",
+            object_id: id.to_string(),
+            detail: "commit loads are not supported by DirBlobStore".to_string(),
+        })
+    }
+
+    fn load_tree(&self, id: &ObjectHash) -> Result<Tree, BlameError> {
+        Err(BlameError::ObjectLoad {
+            kind: "tree",
+            object_id: id.to_string(),
+            detail: "tree loads are not supported by DirBlobStore".to_string(),
+        })
+    }
+
+    fn blob_size(&self, id: &ObjectHash) -> Result<Option<u64>, BlameError> {
+        self.storage
+            .decoded_object_size(id)
+            .map_err(|err| BlameError::ObjectLoad {
+                kind: "blob",
+                object_id: id.to_string(),
+                detail: err.to_string(),
+            })
+    }
+
+    fn load_blob(&self, id: &ObjectHash) -> Result<Blob, BlameError> {
+        let (data, obj_type) = self
+            .storage
+            .get_typed_with_limit(id, MAX_TREE_OBJECT_BYTES)
+            .map_err(|err| BlameError::ObjectLoad {
+                kind: "blob",
+                object_id: id.to_string(),
+                detail: err.to_string(),
+            })?;
+        if obj_type != ObjectType::Blob {
+            return Err(BlameError::ObjectLoad {
+                kind: "blob",
+                object_id: id.to_string(),
+                detail: format!("expected blob object, found {obj_type}"),
+            });
+        }
+        Ok(Blob { id: *id, data })
+    }
+}
+
+/// Integration-test hook for B548-40: exercises the production
+/// `read_staged_worktree_snapshot` with an injected post-read/pre-verification
+/// callback against an isolated repository directory (no process CWD mutation).
+#[doc(hidden)]
+pub fn read_staged_worktree_snapshot_for_test<FAfterRead>(
+    repo_dir: &std::path::Path,
+    rel_path: &str,
+    after_read_hook: FAfterRead,
+) -> CliResult<Vec<u8>>
+where
+    FAfterRead: FnOnce() -> Result<(), String>,
+{
+    let index_path = repo_dir.join(util::ROOT_DIR).join("index");
+    let objects_dir = repo_dir.join(util::ROOT_DIR).join("objects");
+    let store = DirBlobStore {
+        storage: crate::utils::client_storage::ClientStorage::init_local_existing(objects_dir),
+    };
+    read_staged_worktree_snapshot_with_hook(
+        repo_dir,
+        &index_path,
+        std::path::Path::new(rel_path),
+        rel_path,
+        &store,
+        || after_read_hook().map_err(BlameError::StagedTargetInvalid),
+    )
+    .map(|snap| snap.bytes)
+    .map_err(CliError::from)
+}
+
+/// Integration-test hook for B548-40 AC7/AC8: returns the exact fail-closed
+/// `CliError` produced by the `cfg(windows)` staged worktree read branch
+/// (`DEFER-548-05`) so non-Windows CI runners can still pin its contract.
+#[doc(hidden)]
+pub fn staged_worktree_windows_fail_closed_error(path: &str) -> CliError {
+    CliError::from(staged_worktree_unsupported_on_windows_error(path))
+}
+
 /// Compute the per-line attribution.
 ///
 /// Functional scope:
 /// - Resolves positional revision/path arguments (including `^<rev>` excluded
-///   boundaries) and reads the file's lines at the positive start revision.
+///   boundaries) and reads the file's lines at the positive start revision (or
+///   from a concurrency-verified staged-only worktree snapshot when no explicit
+///   positive revision is specified and the path is absent from `HEAD`).
 /// - Applies optional `-L` range selection before walking history so only
 ///   selected lines are tracked (while diffs run on full file contents so
 ///   `orig_line_number` stays exact).
@@ -2430,39 +3284,83 @@ async fn run_blame_with_limits(
     let commit_obj = store.load_commit(&commit_id)?;
 
     let mut cache = BlameObjectCache::with_limits(limits);
-    let target_blob_id = cache
-        .lookup_blob_in_tree(&store, &commit_obj.tree_id, target_file)?
-        .ok_or_else(|| BlameError::FileNotFound {
+    let (target_lines, staged_snapshot, display_file): (
+        Arc<[String]>,
+        Option<StagedWorktreeSnapshot>,
+        String,
+    ) = if let Some(target_blob_id) =
+        cache.lookup_blob_in_tree(&store, &commit_obj.tree_id, target_file)?
+    {
+        let lines = cache.blob_lines(&store, &target_blob_id)?;
+        (lines, None, target_file.clone())
+    } else if target.positive.is_none() {
+        let workdir = util::try_working_dir().map_err(|_| BlameError::NotInRepo)?;
+        let index_path = crate::utils::path::try_index().map_err(|_| BlameError::NotInRepo)?;
+        let rel_path = util::to_workdir_path(target_file);
+        let snapshot =
+            read_staged_worktree_snapshot(&workdir, &index_path, &rel_path, target_file, &store)?;
+        let lines: Arc<[String]> = String::from_utf8_lossy(&snapshot.bytes)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into();
+        let display = snapshot.index_key.clone();
+        (lines, Some(snapshot), display)
+    } else {
+        return Err(BlameError::FileNotFound {
             path: target_file.clone(),
             revision: target_rev_label.to_string(),
-        })?;
-    let target_lines = cache.blob_lines(&store, &target_blob_id)?;
+        });
+    };
 
+    let is_staged_only = staged_snapshot.is_some();
     if target_lines.is_empty() {
         return Ok(BlameOutput {
-            file: target_file.clone(),
+            file: display_file,
             revision: commit_id.to_string(),
             lines: Vec::new(),
+            is_staged_only,
         });
     }
 
-    let all_blame_lines: Vec<LineBlame> = target_lines
-        .iter()
-        .enumerate()
-        .map(|(idx, content)| LineBlame {
-            line_number: idx + 1,
-            orig_line_number: idx + 1,
-            commit_id,
-            author: commit_obj.author.name.clone(),
-            author_email: commit_obj.author.email.clone(),
-            author_tz: commit_obj.author.timezone.clone(),
-            timestamp: commit_obj.author.timestamp as i64,
-            content: content.clone(),
-            boundary: false,
-            excluded_boundary: false,
-            source_file: target_file.clone(),
-        })
-        .collect();
+    let all_blame_lines: Vec<LineBlame> = if is_staged_only {
+        let (uncommitted_ts, uncommitted_tz) = current_uncommitted_timestamp_and_tz();
+        target_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, content)| LineBlame {
+                line_number: idx + 1,
+                orig_line_number: idx + 1,
+                origin: LineOrigin::Uncommitted,
+                author: UNCOMMITTED_AUTHOR.to_string(),
+                author_email: UNCOMMITTED_EMAIL.to_string(),
+                author_tz: uncommitted_tz.clone(),
+                timestamp: uncommitted_ts,
+                content: content.clone(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: display_file.clone(),
+            })
+            .collect()
+    } else {
+        target_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, content)| LineBlame {
+                line_number: idx + 1,
+                orig_line_number: idx + 1,
+                origin: LineOrigin::Committed(commit_id),
+                author: commit_obj.author.name.clone(),
+                author_email: commit_obj.author.email.clone(),
+                author_tz: commit_obj.author.timezone.clone(),
+                timestamp: commit_obj.author.timestamp as i64,
+                content: content.clone(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: display_file.clone(),
+            })
+            .collect()
+    };
 
     // Restrict tracked lines to `-L` before walking history (matching Git's
     // blame scoreboard), while keeping full blobs for diff alignment.
@@ -2476,7 +3374,7 @@ async fn run_blame_with_limits(
                     LineRangeError::Invalid(message) => BlameError::InvalidLineRange(message),
                     LineRangeError::Fatal(message) => BlameError::LineRangeFatal(message),
                     LineRangeError::StartOutOfBounds => BlameError::LineRangeStartOutOfBounds {
-                        path: target_file.clone(),
+                        path: display_file.clone(),
                         lines: all_blame_lines.len(),
                         plural: if all_blame_lines.len() == 1 { "" } else { "s" },
                     },
@@ -2492,35 +3390,60 @@ async fn run_blame_with_limits(
     let excluded_commits =
         collect_excluded_ancestors(&store, &excluded_ids, &shallow, limits.max_walk_steps)?;
 
-    walk_blame_history(
-        &store,
-        &mut cache,
-        commit_id,
-        &commit_obj,
-        target_file,
-        &mut blame_lines,
-        &excluded_commits,
-        &shallow,
-        copy_move,
-        args.ignore_whitespace,
-        args.minimal,
-        limits,
-    )?;
+    if let Some(snapshot) = staged_snapshot {
+        walk_staged_blame_history(
+            &store,
+            &mut cache,
+            commit_id,
+            &commit_obj,
+            &display_file,
+            &target_lines,
+            &snapshot.index,
+            &mut blame_lines,
+            &excluded_commits,
+            &shallow,
+            copy_move,
+            args.ignore_whitespace,
+            args.minimal,
+            limits,
+        )?;
+    } else {
+        walk_blame_history(
+            &store,
+            &mut cache,
+            commit_id,
+            &commit_obj,
+            &display_file,
+            &mut blame_lines,
+            &excluded_commits,
+            &shallow,
+            copy_move,
+            args.ignore_whitespace,
+            args.minimal,
+            limits,
+        )?;
+    }
 
     // Boundary commits: roots of the (shallow) walk OR excluded `^<rev>`
-    // commits. Resolve once per attributing commit.
+    // commits. Resolve once per attributing commit; synthetic uncommitted lines
+    // never load a commit object and are never boundary commits.
     let mut root_cache: std::collections::HashMap<ObjectHash, bool> =
         std::collections::HashMap::new();
     for line in &mut blame_lines {
-        let is_excluded_boundary = excluded_commits.contains(&line.commit_id);
-        let is_root = match root_cache.get(&line.commit_id) {
+        let LineOrigin::Committed(oid) = line.origin else {
+            line.excluded_boundary = false;
+            line.boundary = false;
+            continue;
+        };
+        let is_excluded_boundary = excluded_commits.contains(&oid);
+        let is_root = match root_cache.get(&oid) {
             Some(is_root) => *is_root,
             None => {
-                let commit = store.load_commit(&line.commit_id)?;
+                let commit = store.load_commit(&oid)?;
                 let root = shallow
                     .parents_for_walk(&commit.id, &commit.parent_commit_ids)
                     .is_empty();
-                root_cache.insert(line.commit_id, root);
+                root_cache.insert(oid, root);
                 root
             }
         };
@@ -2528,13 +3451,18 @@ async fn run_blame_with_limits(
         line.boundary = is_excluded_boundary || is_root;
     }
 
+    let zero_oid_str = ObjectHash::zero_str(commit_id.kind());
     Ok(BlameOutput {
-        file: target_file.clone(),
+        file: display_file,
         revision: commit_id.to_string(),
+        is_staged_only,
         lines: blame_lines
             .into_iter()
             .map(|line| {
-                let hash = line.commit_id.to_string();
+                let (hash, uncommitted) = match line.origin {
+                    LineOrigin::Committed(oid) => (oid.to_string(), false),
+                    LineOrigin::Uncommitted => (zero_oid_str.clone(), true),
+                };
                 BlameLine {
                     line_number: line.line_number,
                     short_hash: hash.chars().take(8).collect(),
@@ -2549,6 +3477,7 @@ async fn run_blame_with_limits(
                     boundary: line.boundary,
                     excluded_boundary: line.excluded_boundary,
                     source_file: line.source_file,
+                    uncommitted,
                 }
             })
             .collect(),
@@ -2556,34 +3485,29 @@ async fn run_blame_with_limits(
 }
 
 /// Returns whether two adjacent output lines belong to the same contiguous
-/// porcelain / incremental group: identical commit OID, identical source file,
-/// and both original and final line numbers incrementing by exactly 1.
+/// porcelain / incremental group: identical commit OID, identical uncommitted
+/// state, identical source file, and both original and final line numbers
+/// incrementing by exactly 1.
 fn is_contiguous_porcelain_group(prev: &BlameLine, curr: &BlameLine) -> bool {
-    curr.hash == prev.hash
+    curr.uncommitted == prev.uncommitted
+        && curr.hash == prev.hash
         && curr.source_file == prev.source_file
         && prev.orig_line_number.checked_add(1) == Some(curr.orig_line_number)
         && prev.line_number.checked_add(1) == Some(curr.line_number)
 }
 
-/// Render blame output in Git's porcelain format. With `line_porcelain`, the
-/// commit metadata header is repeated for every line; otherwise it is printed
-/// once per commit (subsequent groups from the same commit omit metadata unless
-/// `source_file` changed, in which case `filename` is re-emitted).
-fn render_blame_porcelain(
+/// Render blame output in Git's porcelain format into a `String`, reading
+/// committed metadata through `store` and emitting synthetic uncommitted
+/// metadata without calling `load_commit` for `line.uncommitted` lines.
+fn render_blame_porcelain_with_store(
+    store: &dyn BlameObjectStore,
+    shallow: &ShallowSet,
     result: &BlameOutput,
-    _file: &str,
     line_porcelain: bool,
     show_root: bool,
-) -> CliResult<()> {
-    use std::{collections::HashMap, io::Write};
+) -> CliResult<String> {
+    use std::collections::HashMap;
 
-    let shallow = ShallowSet::load().map_err(|error| {
-        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-            .with_hint(
-                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
-            )
-    })?;
     let lines = &result.lines;
     // Record group size on the first line of each contiguous run (same OID,
     // same source file, and consecutive orig + final line numbers).
@@ -2610,52 +3534,63 @@ fn render_blame_porcelain(
 
         let first_for_commit = !emitted_filename.contains_key(&line.hash);
         if line_porcelain || first_for_commit {
-            let hash =
-                crate::internal::object_format::parse_repo_oid(&line.hash).map_err(|_| {
-                    CliError::fatal(format!("invalid blame commit hash '{}'", line.hash))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-            let commit = load_object::<Commit>(&hash).map_err(|e| {
-                CliError::fatal(format!("failed to load commit {}: {e}", line.hash))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-            })?;
-            // Strip any gpgsig/header block so the summary is the real subject.
-            let (parsed_message, _) = crate::common_utils::parse_commit_msg(&commit.message);
-            let summary = parsed_message
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            buf.push_str(&format!("author {}\n", commit.author.name));
-            buf.push_str(&format!("author-mail <{}>\n", commit.author.email));
-            buf.push_str(&format!("author-time {}\n", commit.author.timestamp));
-            buf.push_str(&format!("author-tz {}\n", commit.author.timezone));
-            buf.push_str(&format!("committer {}\n", commit.committer.name));
-            buf.push_str(&format!("committer-mail <{}>\n", commit.committer.email));
-            buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
-            buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
-            buf.push_str(&format!("summary {summary}\n"));
-            let effective_boundary = is_effective_boundary(line, show_root);
-            if effective_boundary {
-                buf.push_str("boundary\n");
-            } else if !line.boundary
-                && let Some(parent_id) = shallow
-                    .parents_for_walk(&commit.id, &commit.parent_commit_ids)
-                    .first()
-            {
-                let parent_commit = load_object::<Commit>(parent_id).map_err(|e| {
-                    CliError::fatal(format!("failed to load commit {parent_id}: {e}"))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-                if tree_contains_path_checked(&parent_commit, &line.source_file)
-                    .map_err(CliError::from)?
+            if line.uncommitted {
+                // Synthetic uncommitted metadata: never load a commit object.
+                buf.push_str(&format!("author {}\n", line.author));
+                buf.push_str(&format!("author-mail <{}>\n", line.author_email));
+                buf.push_str(&format!("author-time {}\n", line.timestamp));
+                buf.push_str(&format!("author-tz {}\n", line.author_tz));
+                buf.push_str(&format!("committer {}\n", line.author));
+                buf.push_str(&format!("committer-mail <{}>\n", line.author_email));
+                buf.push_str(&format!("committer-time {}\n", line.timestamp));
+                buf.push_str(&format!("committer-tz {}\n", line.author_tz));
+                buf.push_str(&format!("summary {}\n", uncommitted_summary(&result.file)));
+                buf.push_str(&format!("filename {}\n", line.source_file));
+                emitted_filename.insert(line.hash.clone(), line.source_file.clone());
+            } else {
+                let hash =
+                    crate::internal::object_format::parse_repo_oid(&line.hash).map_err(|_| {
+                        CliError::fatal(format!("invalid blame commit hash '{}'", line.hash))
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                let commit = store.load_commit(&hash).map_err(CliError::from)?;
+                // Strip any gpgsig/header block so the summary is the real subject.
+                let (parsed_message, _) = crate::common_utils::parse_commit_msg(&commit.message);
+                let summary = parsed_message
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                buf.push_str(&format!("author {}\n", commit.author.name));
+                buf.push_str(&format!("author-mail <{}>\n", commit.author.email));
+                buf.push_str(&format!("author-time {}\n", commit.author.timestamp));
+                buf.push_str(&format!("author-tz {}\n", commit.author.timezone));
+                buf.push_str(&format!("committer {}\n", commit.committer.name));
+                buf.push_str(&format!("committer-mail <{}>\n", commit.committer.email));
+                buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
+                buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
+                buf.push_str(&format!("summary {summary}\n"));
+                let effective_boundary = is_effective_boundary(line, show_root);
+                if effective_boundary {
+                    buf.push_str("boundary\n");
+                } else if !line.boundary
+                    && let Some(parent_id) = shallow
+                        .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                        .first()
                 {
-                    buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                    let parent_commit = store.load_commit(parent_id).map_err(CliError::from)?;
+                    let target_path = store.resolve_tree_path(&line.source_file);
+                    if lookup_blob_in_tree_direct(store, &parent_commit.tree_id, &target_path)
+                        .map_err(CliError::from)?
+                        .is_some()
+                    {
+                        buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                    }
                 }
+                buf.push_str(&format!("filename {}\n", line.source_file));
+                emitted_filename.insert(line.hash.clone(), line.source_file.clone());
             }
-            buf.push_str(&format!("filename {}\n", line.source_file));
-            emitted_filename.insert(line.hash.clone(), line.source_file.clone());
         } else if emitted_filename.get(&line.hash).map(String::as_str)
             != Some(line.source_file.as_str())
         {
@@ -2664,6 +3599,32 @@ fn render_blame_porcelain(
         }
         buf.push_str(&format!("\t{}\n", line.content));
     }
+
+    Ok(buf)
+}
+
+/// Render blame output in Git's porcelain format. With `line_porcelain`, the
+/// commit metadata header is repeated for every line; otherwise it is printed
+/// once per commit (subsequent groups from the same commit omit metadata unless
+/// `source_file` changed, in which case `filename` is re-emitted).
+fn render_blame_porcelain(
+    result: &BlameOutput,
+    _file: &str,
+    line_porcelain: bool,
+    show_root: bool,
+) -> CliResult<()> {
+    use std::io::Write;
+
+    let shallow = ShallowSet::load().map_err(|error| {
+        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint(
+                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
+            )
+    })?;
+    let store = RepoObjectStore;
+    let buf =
+        render_blame_porcelain_with_store(&store, &shallow, result, line_porcelain, show_root)?;
 
     let stdout = std::io::stdout();
     match stdout.lock().write_all(buf.as_bytes()) {
@@ -2680,6 +3641,13 @@ fn render_blame_porcelain(
 /// group, `boundary` for boundary commits, and a single trailing `filename`.
 fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<()> {
     use std::{collections::HashSet, io::Write};
+
+    if result.is_staged_only || result.lines.iter().any(|l| l.uncommitted) {
+        return Err(CliError::command_usage(
+            "--incremental is not yet supported for staged-only files",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
 
     let shallow = ShallowSet::load().map_err(|error| {
         CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
@@ -2983,7 +3951,7 @@ mod tests {
             .map(|n| LineBlame {
                 line_number: n,
                 orig_line_number: n,
-                commit_id: oid,
+                origin: LineOrigin::Committed(oid),
                 author: "Author".to_string(),
                 author_email: "author@example.com".to_string(),
                 author_tz: "+0000".to_string(),
@@ -3259,6 +4227,7 @@ mod tests {
             boundary: false,
             excluded_boundary: false,
             source_file: source_file.to_string(),
+            uncommitted: false,
         };
         let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -3486,6 +4455,7 @@ mod tests {
         trees: std::collections::HashMap<ObjectHash, Tree>,
         blobs: std::collections::HashMap<ObjectHash, Blob>,
         next_subtree_seed: u64,
+        load_commit_calls: std::cell::RefCell<Vec<ObjectHash>>,
         load_blob_calls: std::cell::RefCell<Vec<ObjectHash>>,
         blob_size_calls: std::cell::RefCell<Vec<ObjectHash>>,
         load_tree_calls: std::cell::RefCell<Vec<ObjectHash>>,
@@ -3587,6 +4557,7 @@ mod tests {
         }
 
         fn load_commit(&self, id: &ObjectHash) -> Result<Commit, BlameError> {
+            self.load_commit_calls.borrow_mut().push(*id);
             self.commits
                 .get(id)
                 .cloned()
@@ -3641,7 +4612,7 @@ mod tests {
             .map(|(idx, content)| LineBlame {
                 line_number: idx + 1,
                 orig_line_number: idx + 1,
-                commit_id: commit.id,
+                origin: LineOrigin::Committed(commit.id),
                 author: commit.author.name.clone(),
                 author_email: commit.author.email.clone(),
                 author_tz: commit.author.timezone.clone(),
@@ -3965,13 +4936,13 @@ mod tests {
         )
         .expect("streaming copy attribution succeeds");
 
-        assert_eq!(lines[0].commit_id, c1.id);
+        assert_eq!(lines[0].origin, LineOrigin::Committed(c1.id));
         assert_eq!(lines[0].source_file, "alpha.txt");
-        assert_eq!(lines[1].commit_id, c1.id);
+        assert_eq!(lines[1].origin, LineOrigin::Committed(c1.id));
         assert_eq!(lines[1].source_file, "alpha.txt");
-        assert_eq!(lines[2].commit_id, c1.id);
+        assert_eq!(lines[2].origin, LineOrigin::Committed(c1.id));
         assert_eq!(lines[2].source_file, "beta.txt");
-        assert_eq!(lines[3].commit_id, c1.id);
+        assert_eq!(lines[3].origin, LineOrigin::Committed(c1.id));
         assert_eq!(lines[3].source_file, "beta.txt");
 
         // Tight cumulative copy-scan budget fails closed with CopySearchLimitExceeded.
@@ -4097,8 +5068,8 @@ mod tests {
             sufficient,
         )
         .expect("4 walk steps covers 5-commit chain");
-        assert_eq!(ok_lines[0].commit_id, root.id);
-        assert_eq!(ok_lines[4].commit_id, head.id);
+        assert_eq!(ok_lines[0].origin, LineOrigin::Committed(root.id));
+        assert_eq!(ok_lines[4].origin, LineOrigin::Committed(head.id));
     }
 
     /// Excluded `^<rev>` ancestor closure MUST enforce `max_walk_steps`, failing
@@ -4623,6 +5594,392 @@ mod tests {
                 matches!(err, Err(BlameError::ObjectLoad { kind: "tree", .. })),
                 "cyclic tree must fail closed as ObjectLoad, got: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn staged_index_validation_enforces_conflicts_modes_and_flags() {
+        use git_internal::internal::index::IndexEntry;
+
+        let mut index = Index::new();
+        let oid = MockObjectStore::oid(42);
+
+        // Missing path -> Ok(None)
+        assert_eq!(
+            validate_staged_index_entry(&index, "missing", "missing").expect("missing ok none"),
+            None
+        );
+
+        // Valid regular file (0100644) -> Ok(Some(...))
+        let mut reg = IndexEntry::new_from_blob("reg.txt".to_string(), oid, 10);
+        reg.mode = 0o100644;
+        index.add(reg);
+        assert_eq!(
+            validate_staged_index_entry(&index, "reg.txt", "reg.txt").expect("regular file"),
+            Some(StagedIndexMeta {
+                blob_hash: oid,
+                mode: 0o100644,
+                size: 10,
+            })
+        );
+
+        // Valid executable regular file (0100755) -> Ok(Some(...))
+        let mut exec = IndexEntry::new_from_blob("run.sh".to_string(), oid, 5);
+        exec.mode = 0o100755;
+        index.add(exec);
+        assert!(
+            validate_staged_index_entry(&index, "run.sh", "run.sh")
+                .expect("executable file")
+                .is_some()
+        );
+
+        // Conflict stages 1, 2, 3 -> Err(StagedTargetInvalid) -> CliInvalidTarget
+        for stage in 1u8..=3 {
+            let name = format!("conflict_{stage}");
+            let mut e = IndexEntry::new_from_blob(name.clone(), oid, 4);
+            e.mode = 0o100644;
+            e.flags.stage = stage;
+            index.add(e);
+            let err = validate_staged_index_entry(&index, &name, &name)
+                .expect_err("conflict stage must fail closed");
+            assert_eq!(
+                CliError::from(err).stable_code(),
+                StableErrorCode::CliInvalidTarget
+            );
+        }
+
+        // Symlink (0120000) & gitlink (0160000) -> Err(StagedTargetInvalid) -> CliInvalidTarget
+        for (name, mode) in [("sym", SYMLINK_MODE), ("submod", GITLINK_MODE)] {
+            let mut e = IndexEntry::new_from_blob(name.to_string(), oid, 4);
+            e.mode = mode;
+            index.add(e);
+            let err = validate_staged_index_entry(&index, name, name)
+                .expect_err("non-regular mode must fail closed");
+            assert_eq!(
+                CliError::from(err).stable_code(),
+                StableErrorCode::CliInvalidTarget
+            );
+        }
+
+        // intent-to-add & skip-worktree -> Err(StagedTargetInvalid)
+        let mut ita = IndexEntry::new_from_blob("ita".to_string(), oid, 0);
+        ita.mode = 0o100644;
+        ita.flags.intent_to_add = true;
+        index.add(ita);
+        assert!(matches!(
+            validate_staged_index_entry(&index, "ita", "ita"),
+            Err(BlameError::StagedTargetInvalid(_))
+        ));
+
+        let mut sw = IndexEntry::new_from_blob("sw".to_string(), oid, 4);
+        sw.mode = 0o100644;
+        sw.flags.skip_worktree = true;
+        index.add(sw);
+        assert!(matches!(
+            validate_staged_index_entry(&index, "sw", "sw"),
+            Err(BlameError::StagedTargetInvalid(_))
+        ));
+
+        // Windows fail-closed branch returns CliInvalidTarget
+        let win_err = staged_worktree_windows_fail_closed_error("horse");
+        assert_eq!(win_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[test]
+    fn compute_blob_oid_matches_git_hash_for_sha1_and_sha256() {
+        let payload = b"one\ntwo\n";
+        let sha1 = compute_blob_oid_for_kind(HashKind::Sha1, payload);
+        assert_eq!(sha1.kind(), HashKind::Sha1);
+        assert_eq!(sha1.to_string().len(), 40);
+        // Well-known Git SHA-1 for "blob 8\0one\ntwo\n"
+        assert_eq!(
+            sha1,
+            ObjectHash::from_type_and_data(ObjectType::Blob, payload)
+        );
+
+        let sha256 = compute_blob_oid_for_kind(HashKind::Sha256, payload);
+        assert_eq!(sha256.kind(), HashKind::Sha256);
+        assert_eq!(sha256.to_string().len(), 64);
+    }
+
+    #[test]
+    fn staged_walk_and_porcelain_never_load_commit_for_uncommitted_lines() {
+        let mut store = MockObjectStore::default();
+        let m1 = store.insert_blob(1, b"one\n".to_vec());
+        let m2 = store.insert_blob(2, b"one\ntwo\n".to_vec());
+        let m3 = store.insert_blob(3, b"one\ntwo\nthree\n".to_vec());
+        let cow5 = store.insert_blob(4, b"one\ntwo\ninserted\nthree\n".to_vec());
+
+        let t1 = store.insert_tree(10, vec![("mouse", m1)]);
+        let c1 = store.insert_commit("Initial", t1, vec![], "Initial");
+        let t2 = store.insert_tree(11, vec![("mouse", m2)]);
+        let c2 = store.insert_commit("Second", t2, vec![c1.id], "Second");
+        let t3 = store.insert_tree(12, vec![("mouse", m3)]);
+        let c3 = store.insert_commit("Third", t3, vec![c2.id], "Third");
+        let t4 = store.insert_tree(13, vec![("mouse", m3), ("cow", m3)]);
+        let c4 = store.insert_commit("Fourth", t4, vec![c3.id], "Fourth");
+        let t5 = store.insert_tree(14, vec![("mouse", m3), ("cow", cow5)]);
+        let c5 = store.insert_commit("Fifth", t5, vec![c4.id], "Fifth");
+
+        let staged_lines: Vec<String> = ["one", "two", "inserted", "uncommitted-line", "three"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut lines: Vec<LineBlame> = staged_lines
+            .iter()
+            .enumerate()
+            .map(|(idx, content)| LineBlame {
+                line_number: idx + 1,
+                orig_line_number: idx + 1,
+                origin: LineOrigin::Uncommitted,
+                author: UNCOMMITTED_AUTHOR.to_string(),
+                author_email: UNCOMMITTED_EMAIL.to_string(),
+                author_tz: "+0000".to_string(),
+                timestamp: 1_700_000_999,
+                content: content.clone(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: "horse".to_string(),
+            })
+            .collect();
+
+        let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+        let shallow = ShallowSet::empty();
+        let copy_cc1 = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 2,
+            copy_threshold: 1,
+        };
+        walk_staged_blame_history(
+            &store,
+            &mut cache,
+            c5.id,
+            &c5,
+            "horse",
+            &staged_lines,
+            &Index::new(),
+            &mut lines,
+            &std::collections::HashSet::new(),
+            &shallow,
+            copy_cc1,
+            false,
+            false,
+            BlameLimits::default(),
+        )
+        .expect("staged copy walk succeeds");
+
+        assert_eq!(lines[0].origin, LineOrigin::Committed(c1.id));
+        assert_eq!(lines[0].source_file, "mouse");
+        assert_eq!(lines[1].origin, LineOrigin::Committed(c2.id));
+        assert_eq!(lines[1].source_file, "mouse");
+        assert_eq!(lines[2].origin, LineOrigin::Committed(c5.id));
+        assert_eq!(lines[2].source_file, "cow");
+        assert_eq!(lines[3].origin, LineOrigin::Uncommitted);
+        assert_eq!(lines[3].source_file, "horse");
+        assert_eq!(lines[4].origin, LineOrigin::Committed(c3.id));
+        assert_eq!(lines[4].source_file, "mouse");
+
+        // Zero OID must NEVER be passed to load_commit during walk OR porcelain rendering.
+        let zero_sha1 = ObjectHash::zero_str(HashKind::Sha1);
+        let zero_sha1_oid = zero_sha1.parse::<ObjectHash>().expect("zero sha1");
+        assert!(!store.load_commit_calls.borrow().contains(&zero_sha1_oid));
+
+        // Render both `--porcelain` and `--line-porcelain` on pure uncommitted lines
+        // for BOTH SHA-1 (40 zeros) and SHA-256 (64 zeros) and prove 0 `load_commit` calls!
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let zero_hex = ObjectHash::zero_str(kind);
+            let output = BlameOutput {
+                file: "horse".to_string(),
+                revision: c5.id.to_string(),
+                is_staged_only: true,
+                lines: vec![
+                    BlameLine {
+                        line_number: 1,
+                        short_hash: "00000000".to_string(),
+                        hash: zero_hex.clone(),
+                        author: UNCOMMITTED_AUTHOR.to_string(),
+                        author_email: UNCOMMITTED_EMAIL.to_string(),
+                        date: "2023-11-14T22:29:59+00:00".to_string(),
+                        timestamp: 1_700_000_999,
+                        content: "u1".to_string(),
+                        orig_line_number: 1,
+                        author_tz: "+0000".to_string(),
+                        boundary: false,
+                        excluded_boundary: false,
+                        source_file: "horse".to_string(),
+                        uncommitted: true,
+                    },
+                    BlameLine {
+                        line_number: 2,
+                        short_hash: "00000000".to_string(),
+                        hash: zero_hex.clone(),
+                        author: UNCOMMITTED_AUTHOR.to_string(),
+                        author_email: UNCOMMITTED_EMAIL.to_string(),
+                        date: "2023-11-14T22:29:59+00:00".to_string(),
+                        timestamp: 1_700_000_999,
+                        content: "u2".to_string(),
+                        orig_line_number: 2,
+                        author_tz: "+0000".to_string(),
+                        boundary: false,
+                        excluded_boundary: false,
+                        source_file: "horse".to_string(),
+                        uncommitted: true,
+                    },
+                ],
+            };
+            let empty_store = MockObjectStore::default();
+            let porc =
+                render_blame_porcelain_with_store(&empty_store, &shallow, &output, false, false)
+                    .expect("porcelain renders uncommitted lines without commit loads");
+            assert!(
+                empty_store.load_commit_calls.borrow().is_empty(),
+                "porcelain must never call load_commit on uncommitted lines ({kind:?})"
+            );
+            assert!(porc.starts_with(&format!("{zero_hex} 1 1 2\n")));
+            assert_eq!(porc.matches("author Not Committed Yet\n").count(), 1);
+            assert!(porc.contains("committer Not Committed Yet\n"));
+            assert!(porc.contains("summary Version of horse from horse\n"));
+            assert!(porc.contains("filename horse\n"));
+            assert!(porc.contains(&format!("{zero_hex} 2 2\n\tu2\n")));
+
+            let line_porc =
+                render_blame_porcelain_with_store(&empty_store, &shallow, &output, true, false)
+                    .expect("line-porcelain renders uncommitted lines without commit loads");
+            assert!(
+                empty_store.load_commit_calls.borrow().is_empty(),
+                "line-porcelain must never call load_commit on uncommitted lines ({kind:?})"
+            );
+            assert_eq!(line_porc.matches("author Not Committed Yet\n").count(), 2);
+            assert_eq!(
+                line_porc.matches("committer Not Committed Yet\n").count(),
+                2
+            );
+            assert_eq!(
+                line_porc
+                    .matches("summary Version of horse from horse\n")
+                    .count(),
+                2
+            );
+            assert_eq!(line_porc.matches("filename horse\n").count(), 2);
+        }
+
+        // Enforce step & copy-scan budgets on `walk_staged_blame_history`, and
+        // verify single `-C1` skips files unchanged in the index while scanning
+        // files modified/deleted in the index.
+        {
+            let mut zero_step_lines = vec![LineBlame {
+                line_number: 1,
+                orig_line_number: 1,
+                origin: LineOrigin::Uncommitted,
+                author: UNCOMMITTED_AUTHOR.to_string(),
+                author_email: UNCOMMITTED_EMAIL.to_string(),
+                author_tz: "+0000".to_string(),
+                timestamp: 1_700_000_999,
+                content: "one".to_string(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: "horse".to_string(),
+            }];
+            let mut c0 = BlameObjectCache::with_limits(BlameLimits {
+                max_walk_steps: 0,
+                ..BlameLimits::default()
+            });
+            let err0 = walk_staged_blame_history(
+                &store,
+                &mut c0,
+                c5.id,
+                &c5,
+                "horse",
+                &["one".to_string()],
+                &Index::new(),
+                &mut zero_step_lines,
+                &std::collections::HashSet::new(),
+                &shallow,
+                copy_cc1,
+                false,
+                false,
+                BlameLimits {
+                    max_walk_steps: 0,
+                    ..BlameLimits::default()
+                },
+            );
+            assert!(matches!(err0, Err(BlameError::WalkLimitExceeded(0))));
+
+            // Tight copy scan budget fails closed with CopySearchLimitExceeded.
+            let tight = BlameLimits {
+                max_copy_scan_bytes: 32,
+                ..BlameLimits::default()
+            };
+            let mut ct = BlameObjectCache::with_limits(tight);
+            let err_budget = walk_staged_blame_history(
+                &store,
+                &mut ct,
+                c5.id,
+                &c5,
+                "horse",
+                &["one".to_string()],
+                &Index::new(),
+                &mut zero_step_lines,
+                &std::collections::HashSet::new(),
+                &shallow,
+                copy_cc1,
+                false,
+                false,
+                tight,
+            );
+            assert!(matches!(
+                err_budget,
+                Err(BlameError::CopySearchLimitExceeded(32))
+            ));
+
+            // Single `-C1` skips `mouse` and `cow` when index matches `HEAD`, keeping line uncommitted.
+            let mut unchanged_index = Index::new();
+            unchanged_index.add(git_internal::internal::index::IndexEntry::new_from_blob(
+                "mouse".to_string(),
+                m3,
+                14,
+            ));
+            unchanged_index.add(git_internal::internal::index::IndexEntry::new_from_blob(
+                "cow".to_string(),
+                cow5,
+                23,
+            ));
+            let mut single_c_lines = vec![LineBlame {
+                line_number: 1,
+                orig_line_number: 1,
+                origin: LineOrigin::Uncommitted,
+                author: UNCOMMITTED_AUTHOR.to_string(),
+                author_email: UNCOMMITTED_EMAIL.to_string(),
+                author_tz: "+0000".to_string(),
+                timestamp: 1_700_000_999,
+                content: "one".to_string(),
+                boundary: false,
+                excluded_boundary: false,
+                source_file: "horse".to_string(),
+            }];
+            let mut c1_cache = BlameObjectCache::with_limits(BlameLimits::default());
+            walk_staged_blame_history(
+                &store,
+                &mut c1_cache,
+                c5.id,
+                &c5,
+                "horse",
+                &["one".to_string()],
+                &unchanged_index,
+                &mut single_c_lines,
+                &std::collections::HashSet::new(),
+                &shallow,
+                CopyMoveConfig {
+                    move_threshold: None,
+                    copy_level: 1,
+                    copy_threshold: 1,
+                },
+                false,
+                false,
+                BlameLimits::default(),
+            )
+            .expect("single -C1 on unchanged index succeeds");
+            assert_eq!(single_c_lines[0].origin, LineOrigin::Uncommitted);
         }
     }
 }

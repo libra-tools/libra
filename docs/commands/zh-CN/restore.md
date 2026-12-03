@@ -63,7 +63,7 @@ restore --merge checks every matched path before it writes the index or the work
 | Merge | | `--merge` | 对未合并路径，从索引 stage 重建冲突标记写回工作树（ours=stage 2、theirs=stage 3），索引保持未合并。Libra 写整文件 `ours`/`theirs` 标记（标签为通用 `ours`/`theirs`），非 Git 行级 3-way。（注：`libra merge`/`cherry-pick` 现经三方合并引擎写行级标记；restore 的索引-stage 重建仍为整文件。）互斥关系同 `--ours`。 |
 | 冲突风格 | | `--conflict <style>` | 隐含 `--merge`。`merge`（默认）写 `ours`/`theirs` 块；`diff3` 额外含 base 块（stage 1）。`zdiff3` 不支持。 |
 | 忽略未合并 | | `--ignore-unmerged` | 跳过未合并路径而非报错；其余路径仍正常恢复。 |
-| 从文件读取 pathspec | | `--pathspec-from-file <FILE>` | 从 `<FILE>` 读取共享匹配器 pathspec（每行一个，`-` 读 stdin）。给出此选项时，文件内容会替换位置 pathspec（此时无需再提供位置参数）。`pathspec-from-file decodes C-style quotes in newline mode`（换行模式下解码 C 风格引号；坏引号在恢复任何路径前整批失败，解码为空的条目被丢弃）。 |
+| 从文件读取 pathspec | | `--pathspec-from-file <FILE>` | 从 `<FILE>` 读取共享匹配器 pathspec（每行一个，`-` 读 stdin）。给出此选项时，文件内容会替换位置 pathspec（此时无需再提供位置参数）。`pathspec-from-file decodes C-style quotes in newline mode`（换行模式下解码 C 风格引号；坏引号在恢复任何路径前整批失败，解码为空的条目被丢弃）。流式读取受 16 MiB（16,777,216 字节）与 100,000 条目硬上限约束，超限在修改仓库前以 `LBR-IO-001` fail-closed。 |
 | pathspec 文件 NUL 分隔 | | `--pathspec-file-nul` | 经 `--pathspec-from-file` 读取的 pathspec 以 NUL 而非换行分隔（要求同时给出 `--pathspec-from-file`）。NUL 模式不解码引号，条目按字面路径匹配。 |
 | 不显示进度条 | | `--no-progress` | 不显示进度条。为对齐 Git 而接受的 no-op：Libra 的 restore 从不渲染进度条。 |
 | Overlay | | `--overlay` | 以 overlay 模式恢复：仅创建/更新 source 中存在的路径；source 中缺失的已跟踪路径保持不动而非被移除。与 `--no-overlay` 构成切换对（后者优先=最后给出的生效）。 |

@@ -7296,10 +7296,10 @@ mod tests {
     #[cfg(feature = "storage-sqlite")]
     fn report_modes() -> [(&'static str, OutputConfig); 4] {
         let resolve = |flags: &[&str]| {
-            let argv: Vec<String> = std::iter::once("libra")
+            let argv: Vec<std::ffi::OsString> = std::iter::once("libra")
                 .chain(flags.iter().copied())
                 .chain(["cloud", "sync"])
-                .map(str::to_string)
+                .map(std::ffi::OsString::from)
                 .collect();
             OutputConfig::resolve_from_argv(&argv)
         };

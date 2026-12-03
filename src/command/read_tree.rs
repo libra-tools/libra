@@ -3915,25 +3915,14 @@ fn save_target_index(
             .map(|_| ())
             .map_err(|err| io::Error::other(err.to_string()))
     } else {
-        let parent = snapshot
-            .resolved_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let temp = tempfile::NamedTempFile::new_in(parent)?;
-        let temp_path = temp.path().to_path_buf();
-        index
-            .save(&temp_path)
-            .map_err(|err| io::Error::other(err.to_string()))?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = snapshot.mode.unwrap_or_else(default_umask_file_mode);
-            fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode))?;
-        }
-        temp.persist(&snapshot.resolved_path)
-            .map(|_| ())
-            .map_err(|err| err.error)
+        let mode = Some(snapshot.mode.unwrap_or_else(default_umask_file_mode));
+        crate::utils::index_tx::write_external_index(
+            index,
+            &snapshot.resolved_path,
+            #[cfg(unix)]
+            mode,
+        )
     }
 }
 

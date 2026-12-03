@@ -162,6 +162,7 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
             patch_omitted: false,
             omitted_reason: None,
             combined_parents: Some(parent_meta),
+            unmerged: false,
         });
     }
 
@@ -506,8 +507,17 @@ pub(crate) async fn run_diff(
         &first_modes,
         &second_modes,
     );
-    if args.old.is_none() && args.new.is_none() && !args.staged {
-        apply_unmerged_worktree_diff(&mut files, &index, &diff_pathspecs)?;
+    if (args.old.is_none() && args.new.is_none() && !args.staged)
+        || (args.staged && args.new.is_none())
+    {
+        let need_combined_patch = !args.staged && patch_body_is_shown(args);
+        apply_unmerged_index_entries(
+            &mut files,
+            &index,
+            &diff_pathspecs,
+            args.staged,
+            need_combined_patch,
+        )?;
     }
     filter_diff_files_by_pathspec(&mut files, &pathspecs);
 
@@ -662,9 +672,12 @@ pub(crate) async fn run_diff(
     // unmerged `U` entries) whenever rename detection runs alongside at least
     // one deleted entry. Mirror that so `--raw` reports the hashed worktree OID
     // for unmerged paths in mixed delete+conflict diffs (e.g. `t4013:664`).
-    if config.rename_threshold.is_some() && files.iter().any(|f| f.status == "deleted") {
+    if !args.staged
+        && config.rename_threshold.is_some()
+        && files.iter().any(|f| f.status == "deleted")
+    {
         for file in &mut files {
-            if file.raw_diff.starts_with("diff --cc ")
+            if file.is_unmerged()
                 && file.new_mode.is_some()
                 && file.new_id.is_none()
                 && let Ok(bytes) = read_worktree_blob_content(&PathBuf::from(&file.path))
@@ -1050,7 +1063,7 @@ pub(crate) fn populate_diff_metadata(
     new_is_worktree: bool,
 ) {
     for file in files {
-        if file.raw_diff.starts_with("diff --cc ") {
+        if file.is_unmerged() {
             continue;
         }
         let old_path = PathBuf::from(file.rename_from.as_deref().unwrap_or(&file.path));
@@ -1083,10 +1096,7 @@ pub(crate) fn populate_diff_metadata(
 /// metadata keep the text-derived status.
 pub(crate) fn refresh_status_from_modes(files: &mut [DiffFileStat]) {
     for file in files.iter_mut() {
-        if file.status == "renamed"
-            || file.status == "copied"
-            || file.raw_diff.starts_with("diff --cc ")
-        {
+        if file.status == "renamed" || file.status == "copied" || file.is_unmerged() {
             continue;
         }
         let derived = match (file.old_mode, file.new_mode) {
@@ -1102,7 +1112,7 @@ pub(crate) fn refresh_status_from_modes(files: &mut [DiffFileStat]) {
 }
 
 pub(crate) fn apply_mode_metadata_to_patch(file: &mut DiffFileStat) {
-    if file.raw_diff.starts_with("diff --cc ") {
+    if file.is_unmerged() {
         return;
     }
     let trailing_newline = file.raw_diff.ends_with('\n');
@@ -1158,7 +1168,7 @@ pub(crate) fn apply_mode_metadata_to_patch(file: &mut DiffFileStat) {
 /// (`old_mode`/`new_mode`) is authoritative here: rewrite the labels back to
 /// `a/<path>` / `b/<path>` when both sides exist.
 pub(crate) fn fix_empty_side_labels(file: &mut DiffFileStat) {
-    if file.raw_diff.starts_with("diff --cc ") {
+    if file.is_unmerged() {
         return;
     }
     if !matches!((file.old_mode, file.new_mode), (Some(_), Some(_))) {
@@ -1604,10 +1614,7 @@ pub(crate) fn apply_break_and_rename_detection(
     // `DEFAULT_BREAK_SCORE` (50%) and `MINIMUM_BREAK_SIZE` (400 bytes).
     let mut broken: HashMap<usize, BrokenRewriteCandidate> = HashMap::new();
     for (idx, file) in files.iter().enumerate() {
-        if file.status != "modified"
-            || file.binary.is_some()
-            || file.raw_diff.starts_with("diff --cc ")
-        {
+        if file.status != "modified" || file.binary.is_some() || file.is_unmerged() {
             continue;
         }
         let pb = PathBuf::from(&file.path);
@@ -2459,6 +2466,7 @@ fn make_omitted_file_stat(
         patch_omitted: true,
         omitted_reason: Some(reason),
         combined_parents: None,
+        unmerged: false,
     }
 }
 
@@ -2739,6 +2747,7 @@ pub(crate) async fn run_diff_bounded(
                                 patch_omitted: false,
                                 omitted_reason: None,
                                 combined_parents: None,
+                                unmerged: false,
                             }
                         } else {
                             let total_lines = count_diff_lines(&old_bytes)
@@ -2832,6 +2841,7 @@ pub(crate) async fn run_diff_bounded(
                                     patch_omitted: false,
                                     omitted_reason: None,
                                     combined_parents: None,
+                                    unmerged: false,
                                 }
                             }
                         }
@@ -3222,6 +3232,7 @@ pub(crate) async fn run_diff_bounded(
                                 patch_omitted: false,
                                 omitted_reason: None,
                                 combined_parents: None,
+                                unmerged: false,
                             }
                         } else {
                             // Step 5: line count bound (10 000 combined lines) BEFORE running diff.
@@ -3327,6 +3338,7 @@ pub(crate) async fn run_diff_bounded(
                                     patch_omitted: false,
                                     omitted_reason: None,
                                     combined_parents: None,
+                                    unmerged: false,
                                 }
                             }
                         }

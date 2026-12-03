@@ -19,7 +19,7 @@ use serde::Serialize;
 use super::{WorktreeError, WorktreeResult};
 use crate::{
     internal::head::Head,
-    utils::{atomic_write, path, util},
+    utils::{index_tx, path, util},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -190,39 +190,7 @@ pub(crate) async fn repair_index_paths(dry_run: bool) -> WorktreeResult<IndexPat
 
     let repaired = apply_rewrites(index, &rewrites)?;
     if !dry_run {
-        let parent = index_path.parent().ok_or_else(|| {
-            WorktreeError::IoWrite(format!(
-                "cannot repair index '{}': path has no parent directory",
-                index_path.display()
-            ))
-        })?;
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let temporary = parent.join(format!(
-            ".libra-index-repair-{}-{nonce}.tmp",
-            std::process::id()
-        ));
-        if let Err(error) = repaired.save(&temporary) {
-            let _ = fs::remove_file(&temporary);
-            return Err(WorktreeError::IoWrite(format!(
-                "cannot serialize repaired index '{}': {error}",
-                index_path.display()
-            )));
-        }
-        let bytes = match fs::read(&temporary) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(WorktreeError::IoWrite(format!(
-                    "cannot read repaired index staging file '{}': {error}",
-                    temporary.display()
-                )));
-            }
-        };
-        let _ = fs::remove_file(&temporary);
-        atomic_write::write_atomic(&index_path, &bytes, true).map_err(|error| {
+        index_tx::publish(&repaired, &index_path).map_err(|error| {
             WorktreeError::IoWrite(format!(
                 "cannot replace index '{}' with the repaired version: {error}",
                 index_path.display()

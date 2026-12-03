@@ -8,7 +8,7 @@
 
 - 兼容级别：`supported`。
 
-- 当前矩阵承诺常用 Git 行为已支持；`-z`、`--find-renames`、`--renames`/`--no-renames`、`--column`/`--no-column`、`--ahead-behind`/`--no-ahead-behind` 已补齐。新增语义必须同步矩阵、用户文档和测试。
+- 当前矩阵承诺常用 Git 行为已支持；`-z`、`--find-renames`、`--renames`/`--no-renames`、`--column`/`--no-column`、`--ahead-behind`/`--no-ahead-behind` 已补齐，长格式上游跟踪文案已与 Git 对齐（落后文案含 `, and can be fast-forwarded.`、分叉提示含 `if you want to integrate the remote branch with yours`，并经 `format_branch_tracking_status` / `render_upstream_human` 与 `checkout` 共用，`CSR-08`）。新增语义必须同步矩阵、用户文档和测试。
 
 
 ## 设计方案

@@ -671,7 +671,11 @@ while rejecting, EOF or a changed key fails closed at `LBR-NET-001`. JSON,
 machine and non-TTY callers never prompt and never invoke `ssh-keyscan`; they
 keep the existing fixed unknown-key error. Prompt bytes are built locally from
 verified host-key metadata; no raw remote stderr, banner or control sequence is
-rendered.
+rendered. Unreadable or invalid `ssh.strictHostKeyChecking` policy sources
+(env / `-c` / local / global / system) fail closed before any SSH or
+`ssh-keyscan` subprocess starts: storage read failures map to `LBR-IO-001` and
+invalid values map to `LBR-CLI-002`, omitting raw values, secrets, and private
+paths (`SHK-04`).
 
 A stderr collection timeout does not by itself discard complete protocol output
 and an observed local exit status. Non-zero exit status and primary read errors

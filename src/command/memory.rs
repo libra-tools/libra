@@ -12,13 +12,20 @@
 //! (DM-01/DM-10/DM-02/DM-13). `--json` output is deterministic and never
 //! contains host-absolute paths (ER-11).
 
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 use crate::{
     internal::{
         ai::memory::{
-            EpisodeView, MemoryError, list_episodes, read_episode, rebuild as do_rebuild,
+            DEFAULT_RECALL_LIMIT, EpisodeView, MAX_RECALL_LIMIT, MemoryError, list_episodes,
+            list_episodes_with_store, projection_is_stale_with_capture,
+            projection_is_stale_with_stores, read_episode, read_episode_with_store,
+            read_status_with_capture, read_status_with_stores, rebuild_all, rebuild_all_with_store,
+            recall_by_path, recall_by_path_with_store, render_recall_hit_human,
+            resolve_current_head_tree,
         },
         config::ConfigKv,
         db,
@@ -32,11 +39,12 @@ use crate::{
 
 pub const MEMORY_EXAMPLES: &str = "\
 EXAMPLES:
-    libra memory status          Show the projection freshness / horizon state
-    libra memory list            List derived memory episodes in the window
-    libra memory show <id>       Show a single derived memory episode
-    libra memory rebuild         Rebuild the zero-authority projection (GC-DM-01)
-    libra --json memory status   Structured JSON envelope for agents
+    libra memory status                    Show the projection freshness / horizon state
+    libra memory list                      List derived memory episodes in the window
+    libra memory show <id>                 Show a single derived memory episode
+    libra memory recall --path <path>      Recall episodes for a path with read-time drift
+    libra memory rebuild                   Rebuild the zero-authority projection (GC-DM-01)
+    libra --json memory status             Structured JSON envelope for agents
 
 NOTES:
     The projection is zero-authority and fully rebuildable. Read subcommands
@@ -55,7 +63,7 @@ pub struct MemoryArgs {
     pub allow_stale: bool,
 }
 
-/// Read-only subcommands; behavior is DM-11.
+/// Read-only subcommands; behavior is DM-11 / DM-04 / DM-05.
 #[derive(Subcommand, Debug)]
 pub enum MemoryCommand {
     /// Report projection freshness / horizon state.
@@ -71,8 +79,43 @@ pub enum MemoryCommand {
         #[arg(long)]
         reveal: bool,
     },
+    /// Recall memory episodes touching a code path with read-time drift.
+    Recall {
+        /// Repository-relative code path (raw Unix bytes preserved).
+        #[arg(
+            long,
+            value_name = "PATH",
+            value_parser = clap::builder::OsStringValueParser::new()
+        )]
+        path: OsString,
+        /// Maximum number of recalled episodes (and drift checks) to return.
+        #[arg(long, default_value_t = DEFAULT_RECALL_LIMIT)]
+        limit: usize,
+    },
     /// Rebuild the zero-authority projection.
     Rebuild,
+}
+
+fn os_str_to_raw_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn validate_cli_recall_limit(limit: usize) -> CliResult<()> {
+    if limit == 0 || limit > MAX_RECALL_LIMIT {
+        return Err(CliError::failure(format!(
+            "invalid --limit value '{limit}': expected an integer between 1 and {MAX_RECALL_LIMIT}"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(())
 }
 
 /// Resolve the repository database connection and repo id, then dispatch.
@@ -84,6 +127,9 @@ pub async fn execute(args: MemoryArgs) -> CliResult<()> {
 }
 
 pub async fn execute_safe(args: MemoryArgs, output: &OutputConfig) -> CliResult<()> {
+    if let MemoryCommand::Recall { limit, .. } = &args.command {
+        validate_cli_recall_limit(*limit)?;
+    }
     if util::require_repo().is_err() {
         return Err(CliError::repo_not_found());
     }
@@ -105,21 +151,43 @@ pub async fn execute_safe(args: MemoryArgs, output: &OutputConfig) -> CliResult<
                 MemoryCommand::Show { episode_id, reveal } => {
                     show_redb(&repo_id, &episode_id, reveal, args.allow_stale, output).await
                 }
+                MemoryCommand::Recall { path, limit } => {
+                    let raw_path = os_str_to_raw_bytes(path.as_os_str());
+                    recall_redb(&repo_id, &raw_path, limit, args.allow_stale, output).await
+                }
                 MemoryCommand::Rebuild => rebuild_redb(&repo_id, output).await,
             }
         }
         Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
-            let connection = open_repo_db().await?;
+            let (connection, capture_conn) = open_repo_and_capture_dbs().await?;
             let repo_id = current_repo_id(&connection).await?;
+            let effective_capture = capture_conn.as_ref().unwrap_or(&connection);
 
             match args.command {
                 MemoryCommand::Status => {
-                    status(&connection, &repo_id, args.allow_stale, output).await
+                    status(
+                        &connection,
+                        effective_capture,
+                        &repo_id,
+                        args.allow_stale,
+                        output,
+                    )
+                    .await
                 }
-                MemoryCommand::List => list(&connection, &repo_id, args.allow_stale, output).await,
+                MemoryCommand::List => {
+                    list(
+                        &connection,
+                        effective_capture,
+                        &repo_id,
+                        args.allow_stale,
+                        output,
+                    )
+                    .await
+                }
                 MemoryCommand::Show { episode_id, reveal } => {
                     show(
                         &connection,
+                        effective_capture,
                         &repo_id,
                         &episode_id,
                         reveal,
@@ -128,9 +196,46 @@ pub async fn execute_safe(args: MemoryArgs, output: &OutputConfig) -> CliResult<
                     )
                     .await
                 }
-                MemoryCommand::Rebuild => rebuild(&connection, &repo_id, output).await,
+                MemoryCommand::Recall { path, limit } => {
+                    let raw_path = os_str_to_raw_bytes(path.as_os_str());
+                    recall(
+                        &connection,
+                        effective_capture,
+                        &repo_id,
+                        &raw_path,
+                        limit,
+                        args.allow_stale,
+                        output,
+                    )
+                    .await
+                }
+                MemoryCommand::Rebuild => {
+                    rebuild(&connection, effective_capture, &repo_id, output).await
+                }
             }
         }
+    }
+}
+
+async fn open_optional_capture_store_redb()
+-> CliResult<Option<std::sync::Arc<dyn crate::storage::CaptureStore>>> {
+    #[cfg(feature = "storage-redb")]
+    {
+        let storage = crate::storage::runtime::current_repo_storage_dir()
+            .map_err(|e| CliError::fatal(format!("failed to resolve repository storage: {e}")))?;
+        let capture_path = crate::storage::runtime::resolve_repo_capture_redb_path(&storage)
+            .map_err(|e| CliError::fatal(format!("failed to resolve capture store path: {e}")))?;
+        if !capture_path.exists() {
+            return Ok(None);
+        }
+        let store = crate::storage::runtime::open_capture_store_read_only(&storage)
+            .await
+            .map_err(|e| CliError::fatal(format!("failed to open redb capture store: {e}")))?;
+        Ok(Some(store))
+    }
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        Ok(None)
     }
 }
 
@@ -138,8 +243,9 @@ async fn status_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) ->
     let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
+    let capture_store = open_optional_capture_store_redb().await?;
     let projection =
-        crate::internal::ai::memory::reader::read_status_with_store(state_store.as_ref(), repo_id)
+        read_status_with_stores(state_store.as_ref(), capture_store.as_deref(), repo_id)
             .await
             .map_err(|e| map_memory_error("failed to read memory projection status", e))?;
     let Some(projection) = projection else {
@@ -176,67 +282,15 @@ async fn status_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) ->
     emit_status(report, stale, allow_stale, output)
 }
 
-async fn episode_view_from_redb(
-    state_store: &dyn crate::storage::git_state_store::GitStateStore,
-    rec: crate::storage::MemoryEpisodeRecord,
-) -> CliResult<EpisodeView> {
-    let evidence_rows = state_store
-        .list_memory_episode_evidence(&rec.episode_id)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory episode evidence: {e}")))?;
-    let path_rows = state_store
-        .list_memory_episode_paths(&rec.episode_id)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory episode paths: {e}")))?;
-    let evidence = evidence_rows
-        .into_iter()
-        .map(|row| crate::internal::ai::memory::reader::EvidenceView {
-            kind: row.kind.as_str().to_string(),
-            ref_id: row.ref_id,
-            link_confidence: row.link_confidence.as_str().to_string(),
-            resolution_status: row.resolution_status.as_str().to_string(),
-        })
-        .collect();
-    let paths = path_rows
-        .into_iter()
-        .map(|row| crate::internal::ai::memory::reader::PathView {
-            code_path: crate::internal::ai::memory::render_code_path(&row.code_path),
-            change_kind: row.change_kind.as_str().to_string(),
-            blob_oid_at_end: row.blob_oid_at_end,
-            ended_at: row.ended_at,
-        })
-        .collect();
-    Ok(EpisodeView {
-        episode_id: rec.episode_id,
-        repo_id: rec.repo_id,
-        source_kind: rec.source_kind.as_str().to_string(),
-        source_key: rec.source_key,
-        outcome: rec.outcome.as_str().to_string(),
-        actor: rec.actor,
-        started_at: rec.started_at,
-        ended_at: rec.ended_at,
-        anchor_commit: rec.anchor_commit,
-        change_id: rec.change_id,
-        title: rec.title,
-        body: rec.body,
-        content_digest: rec.content_digest,
-        producer: rec.producer,
-        rules_version: rec.rules_version,
-        evidence,
-        paths,
-    })
-}
-
 async fn list_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) -> CliResult<()> {
     let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    let stale = crate::internal::ai::memory::reader::projection_is_stale_with_store(
-        state_store.as_ref(),
-        repo_id,
-    )
-    .await
-    .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    let capture_store = open_optional_capture_store_redb().await?;
+    let stale =
+        projection_is_stale_with_stores(state_store.as_ref(), capture_store.as_deref(), repo_id)
+            .await
+            .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
     if let Some(true) = stale
         && !allow_stale
     {
@@ -246,15 +300,12 @@ async fn list_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) -> C
         .with_stable_code(StableErrorCode::MemoryProjectionStale)
         .with_hint("run 'libra memory rebuild' to refresh the projection"));
     }
-    let rows = state_store
-        .list_memory_episodes(repo_id)
+    let rows = list_episodes_with_store(state_store.as_ref(), repo_id)
         .await
-        .map_err(|e| CliError::fatal(format!("failed to list memory episodes: {e}")))?;
-    let mut episodes = Vec::with_capacity(rows.len());
-    for row in rows {
-        episodes.push(episode_view_from_redb(state_store.as_ref(), row).await?);
-    }
-    let report = ListOutput { episodes };
+        .map_err(|e| map_memory_error("failed to list memory episodes", e))?;
+    let report = ListOutput {
+        episodes: rows.iter().map(EpisodeView::from_episode).collect(),
+    };
     if output.is_json() {
         return emit_json_data("memory", &report, output);
     }
@@ -280,11 +331,10 @@ async fn show_redb(
     let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    let episode = state_store
-        .get_memory_episode(episode_id)
+    let capture_store = open_optional_capture_store_redb().await?;
+    let episode = read_episode_with_store(state_store.as_ref(), repo_id, episode_id)
         .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory episode: {e}")))?
-        .filter(|ep| ep.repo_id == repo_id);
+        .map_err(|e| map_memory_error("failed to read memory episode", e))?;
     let Some(episode) = episode else {
         return Err(CliError::failure(format!(
             "memory episode '{episode_id}' not found in this repository"
@@ -292,12 +342,10 @@ async fn show_redb(
         .with_stable_code(StableErrorCode::MemoryEpisodeNotFound)
         .with_hint("run 'libra memory list' to see available episode ids"));
     };
-    let stale = crate::internal::ai::memory::reader::projection_is_stale_with_store(
-        state_store.as_ref(),
-        repo_id,
-    )
-    .await
-    .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    let stale =
+        projection_is_stale_with_stores(state_store.as_ref(), capture_store.as_deref(), repo_id)
+            .await
+            .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
     if let Some(true) = stale
         && !allow_stale
     {
@@ -307,7 +355,7 @@ async fn show_redb(
         .with_stable_code(StableErrorCode::MemoryProjectionStale)
         .with_hint("run 'libra memory rebuild' to refresh the projection"));
     }
-    let view = episode_view_from_redb(state_store.as_ref(), episode).await?;
+    let view = EpisodeView::from_episode(&episode);
     if output.is_json() {
         return emit_json_data("memory", &view, output);
     }
@@ -316,6 +364,48 @@ async fn show_redb(
     }
     print_episode_human(&view, reveal);
     Ok(())
+}
+
+async fn recall_redb(
+    repo_id: &str,
+    query_path: &[u8],
+    limit: usize,
+    allow_stale: bool,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    validate_cli_recall_limit(limit)?;
+    let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
+        .await
+        .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
+    let capture_store = open_optional_capture_store_redb().await?;
+    let stale_opt =
+        projection_is_stale_with_stores(state_store.as_ref(), capture_store.as_deref(), repo_id)
+            .await
+            .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    let stale = stale_opt.unwrap_or(false);
+    if stale && !allow_stale {
+        return Err(CliError::failure(
+            "the memory projection is stale; run 'libra memory rebuild' or pass --allow-stale",
+        )
+        .with_stable_code(StableErrorCode::MemoryProjectionStale)
+        .with_hint("run 'libra memory rebuild' to refresh the projection"));
+    }
+    let (storage, head_tree) = resolve_current_head_tree()
+        .await
+        .map_err(|e| map_memory_error("failed to resolve HEAD tree for drift", e))?;
+    let result = recall_by_path_with_store(
+        state_store.as_ref(),
+        repo_id,
+        query_path,
+        limit,
+        stale,
+        &storage,
+        head_tree.as_ref(),
+        None,
+    )
+    .await
+    .map_err(|e| map_memory_error("memory recall failed", e))?;
+    emit_recall_result(result, output)
 }
 
 async fn rebuild_redb(repo_id: &str, output: &OutputConfig) -> CliResult<()> {
@@ -344,10 +434,15 @@ async fn rebuild_redb(repo_id: &str, output: &OutputConfig) -> CliResult<()> {
     let state_store = crate::storage::runtime::open_current_git_state_store_read_write()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    let report =
-        crate::internal::ai::memory::rebuild_with_store(state_store.as_ref(), repo_id, horizon)
-            .await
-            .map_err(|e| map_memory_error("memory rebuild failed", e))?;
+    let capture_store = open_optional_capture_store_redb().await?;
+    let report = rebuild_all_with_store(
+        state_store.as_ref(),
+        capture_store.as_deref(),
+        repo_id,
+        horizon,
+    )
+    .await
+    .map_err(|e| map_memory_error("memory rebuild failed", e))?;
     if output.is_json() {
         return emit_json_data("memory", &report, output);
     }
@@ -362,8 +457,12 @@ async fn rebuild_redb(repo_id: &str, output: &OutputConfig) -> CliResult<()> {
     Ok(())
 }
 
-/// Open the repository database (same pattern as `automation`).
-async fn open_repo_db() -> CliResult<sea_orm::DatabaseConnection> {
+/// Open the SQLite repository database and, when present, `.libra/private/capture.db`
+/// without creating a missing capture database on read-only commands.
+async fn open_repo_and_capture_dbs() -> CliResult<(
+    sea_orm::DatabaseConnection,
+    Option<sea_orm::DatabaseConnection>,
+)> {
     let storage = util::try_get_storage_path(None).map_err(|error| {
         CliError::repo_not_found()
             .with_hint(format!("failed to resolve repository storage: {error}"))
@@ -374,14 +473,30 @@ async fn open_repo_db() -> CliResult<sea_orm::DatabaseConnection> {
         )),
         Ok(crate::storage::StorageBackendKind::Sqlite) => {
             let db_path = storage.join(util::DATABASE);
-            db::get_db_conn_instance_for_path(&db_path)
+            let repo_conn = db::get_db_conn_instance_for_path(&db_path)
                 .await
                 .map_err(|error| {
                     CliError::failure(format!(
                         "failed to open repository database {}: {error}",
                         db_path.display()
                     ))
-                })
+                })?;
+            let capture_path = storage.join("private").join("capture.db");
+            let capture_conn = if capture_path.is_file() {
+                Some(
+                    db::get_db_conn_instance_for_path(&capture_path)
+                        .await
+                        .map_err(|error| {
+                            CliError::failure(format!(
+                                "failed to open capture database {}: {error}",
+                                capture_path.display()
+                            ))
+                        })?,
+                )
+            } else {
+                None
+            };
+            Ok((repo_conn, capture_conn))
         }
         Err(error) => Err(CliError::failure(format!(
             "failed to detect repository backend: {error}"
@@ -424,11 +539,12 @@ struct StatusOutput {
 
 async fn status(
     connection: &sea_orm::DatabaseConnection,
+    capture_conn: &sea_orm::DatabaseConnection,
     repo_id: &str,
     allow_stale: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
-    let projection = crate::internal::ai::memory::read_status(connection, repo_id)
+    let projection = read_status_with_capture(connection, Some(capture_conn), repo_id)
         .await
         .map_err(|e| map_memory_error("failed to read memory projection status", e))?;
     let Some(projection) = projection else {
@@ -494,6 +610,25 @@ fn emit_status(
     Ok(())
 }
 
+fn emit_recall_result(
+    result: crate::internal::ai::memory::RecallResult,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    if output.is_json() {
+        return emit_json_data("memory", &result, output);
+    }
+    if output.quiet {
+        return Ok(());
+    }
+    if result.stale {
+        println!("memory projection is stale");
+    }
+    for hit in &result.hits {
+        println!("{}", render_recall_hit_human(hit));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 struct ListOutput {
     episodes: Vec<EpisodeView>,
@@ -501,6 +636,7 @@ struct ListOutput {
 
 async fn list(
     connection: &sea_orm::DatabaseConnection,
+    capture_conn: &sea_orm::DatabaseConnection,
     repo_id: &str,
     allow_stale: bool,
     output: &OutputConfig,
@@ -511,7 +647,7 @@ async fn list(
 
     // Fail-closed when there is a projection but it is stale. If there is no
     // projection at all (nothing derived yet), list an empty window gracefully.
-    let stale = crate::internal::ai::memory::projection_is_stale(connection, repo_id)
+    let stale = projection_is_stale_with_capture(connection, Some(capture_conn), repo_id)
         .await
         .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
     if let Some(true) = stale
@@ -544,6 +680,7 @@ async fn list(
 
 async fn show(
     connection: &sea_orm::DatabaseConnection,
+    capture_conn: &sea_orm::DatabaseConnection,
     repo_id: &str,
     episode_id: &str,
     reveal: bool,
@@ -562,7 +699,7 @@ async fn show(
     };
 
     // Fail-closed when stale, unless --allow-stale.
-    let stale = crate::internal::ai::memory::projection_is_stale(connection, repo_id)
+    let stale = projection_is_stale_with_capture(connection, Some(capture_conn), repo_id)
         .await
         .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
     if let Some(true) = stale
@@ -586,6 +723,45 @@ async fn show(
     Ok(())
 }
 
+async fn recall(
+    connection: &sea_orm::DatabaseConnection,
+    capture_conn: &sea_orm::DatabaseConnection,
+    repo_id: &str,
+    query_path: &[u8],
+    limit: usize,
+    allow_stale: bool,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    validate_cli_recall_limit(limit)?;
+    let stale_opt = projection_is_stale_with_capture(connection, Some(capture_conn), repo_id)
+        .await
+        .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    let stale = stale_opt.unwrap_or(false);
+    if stale && !allow_stale {
+        return Err(CliError::failure(
+            "the memory projection is stale; run 'libra memory rebuild' or pass --allow-stale",
+        )
+        .with_stable_code(StableErrorCode::MemoryProjectionStale)
+        .with_hint("run 'libra memory rebuild' to refresh the projection"));
+    }
+    let (storage, head_tree) = resolve_current_head_tree()
+        .await
+        .map_err(|e| map_memory_error("failed to resolve HEAD tree for drift", e))?;
+    let result = recall_by_path(
+        connection,
+        repo_id,
+        query_path,
+        limit,
+        stale,
+        &storage,
+        head_tree.as_ref(),
+        None,
+    )
+    .await
+    .map_err(|e| map_memory_error("memory recall failed", e))?;
+    emit_recall_result(result, output)
+}
+
 fn print_episode_human(view: &EpisodeView, reveal: bool) {
     println!("episode_id:  {}", view.episode_id);
     println!("source_kind: {}", view.source_kind);
@@ -596,15 +772,41 @@ fn print_episode_human(view: &EpisodeView, reveal: bool) {
     } else {
         println!("body:        (use --reveal for full body)");
     }
+    if !view.citations.is_empty() {
+        let rendered: Vec<String> = view
+            .citations
+            .iter()
+            .map(|c| format!("{}:{} ({})", c.kind, c.ref_id, c.resolution_status))
+            .collect();
+        println!("citations:   {}", rendered.join(", "));
+    }
+    let temporal: Vec<_> = view.evidence.iter().filter(|e| e.is_temporal()).collect();
+    if !temporal.is_empty() {
+        let rendered: Vec<String> = temporal
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}:{} [confidence: {}] ({})",
+                    t.kind, t.ref_id, t.confidence, t.resolution_status
+                )
+            })
+            .collect();
+        println!("temporal:    {}", rendered.join(", "));
+    }
+    if !view.paths.is_empty() {
+        let rendered: Vec<&str> = view.paths.iter().map(|p| p.code_path.as_str()).collect();
+        println!("paths:       {}", rendered.join(", "));
+    }
 }
 
 async fn rebuild(
     connection: &sea_orm::DatabaseConnection,
+    capture_conn: &sea_orm::DatabaseConnection,
     repo_id: &str,
     output: &OutputConfig,
 ) -> CliResult<()> {
     let horizon = memory_horizon(connection).await?;
-    let report = do_rebuild(connection, repo_id, horizon)
+    let report = rebuild_all(connection, Some(capture_conn), repo_id, horizon)
         .await
         .map_err(|e| map_memory_error("memory rebuild failed", e))?;
     if output.is_json() {

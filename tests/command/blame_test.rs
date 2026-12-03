@@ -3495,3 +3495,1007 @@ fn test_blame_copy_detection_skips_uncached_oversized_candidate_and_streams_nest
         lines[1]
     );
 }
+
+/// Initialize a paired `(libra_dir, git_dir)` using an explicit object format
+/// (`"sha1"` or `"sha256"`) with identical author identity.
+fn init_paired_repos_with_format(object_format: &str) -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("tempdir for libra");
+    let git_repo = tempdir().expect("tempdir for git");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--object-format", object_format],
+            libra_repo.path(),
+        ),
+        &format!("libra init --object-format {object_format}"),
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], libra_repo.path()),
+        "libra config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            libra_repo.path(),
+        ),
+        "libra config user.email",
+    );
+
+    let g_init = run_isolated_git(
+        &["init", "-q", &format!("--object-format={object_format}")],
+        git_repo.path(),
+        &[],
+    );
+    assert!(
+        g_init.status.success(),
+        "git init --object-format={object_format} failed: {}",
+        String::from_utf8_lossy(&g_init.stderr)
+    );
+    assert!(
+        run_isolated_git(&["config", "user.name", "A U Thor"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated_git(
+            &["config", "user.email", "author@example.com"],
+            git_repo.path(),
+            &[]
+        )
+        .status
+        .success()
+    );
+
+    (libra_repo, git_repo)
+}
+
+/// Build the `t8003 #14` (`TC-3029`) `mouse` -> `cow` -> staged-only `horse`
+/// fixture in paired Libra + Git repositories with identical commit OIDs.
+fn setup_paired_horse_repos(
+    object_format: &str,
+    horse_content: &str,
+) -> (tempfile::TempDir, tempfile::TempDir) {
+    let (libra_repo, git_repo) = init_paired_repos_with_format(object_format);
+
+    let (c1_l, c1_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\n")],
+        "Initial",
+        "init@example.com",
+        "Initial",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "Initial OID parity ({object_format})");
+
+    let (c2_l, c2_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\ntwo\n")],
+        "Second",
+        "second@example.com",
+        "Second",
+        "1700000100 +0000",
+    );
+    assert_eq!(c2_l, c2_g, "Second OID parity ({object_format})");
+
+    let (c3_l, c3_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("mouse", "one\ntwo\nthree\n")],
+        "Third",
+        "third@example.com",
+        "Third",
+        "1700000200 +0000",
+    );
+    assert_eq!(c3_l, c3_g, "Third OID parity ({object_format})");
+
+    let (c4_l, c4_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("cow", "one\ntwo\nthree\n")],
+        "Fourth",
+        "fourth@example.com",
+        "Fourth",
+        "1700000300 +0000",
+    );
+    assert_eq!(c4_l, c4_g, "Fourth OID parity ({object_format})");
+
+    let (c5_l, c5_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("cow", "one\ntwo\ninserted\nthree\n")],
+        "Fifth",
+        "fifth@example.com",
+        "Fifth",
+        "1700000400 +0000",
+    );
+    assert_eq!(c5_l, c5_g, "Fifth OID parity ({object_format})");
+
+    // Stage new file `horse` (absent from HEAD) in both repos without committing.
+    fs::write(libra_repo.path().join("horse"), horse_content).expect("write libra horse");
+    fs::write(git_repo.path().join("horse"), horse_content).expect("write git horse");
+    assert_cli_success(
+        &run_libra_command(&["add", "horse"], libra_repo.path()),
+        "libra add horse",
+    );
+    assert!(
+        run_isolated_git(&["add", "horse"], git_repo.path(), &[])
+            .status
+            .success(),
+        "git add horse failed"
+    );
+
+    (libra_repo, git_repo)
+}
+
+/// Normalize the wall-clock timestamp on `Not Committed Yet` porcelain/line-porcelain
+/// blocks so paired Git vs Libra runs that straddle a 1-second tick still compare
+/// byte-for-byte after verifying the raw timestamps agree within `5` seconds.
+fn normalize_porcelain_uncommitted_timestamps(text: &str) -> (String, Vec<i64>) {
+    let mut out = String::with_capacity(text.len());
+    let mut timestamps = Vec::new();
+    let mut in_uncommitted = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        if trimmed == "author Not Committed Yet" {
+            in_uncommitted = true;
+            out.push_str(line);
+        } else if in_uncommitted && let Some(rest) = trimmed.strip_prefix("author-time ") {
+            let ts = rest.parse::<i64>().expect("numeric author-time");
+            timestamps.push(ts);
+            out.push_str("author-time <UNCOMMITTED_TS>\n");
+        } else if in_uncommitted && let Some(rest) = trimmed.strip_prefix("committer-time ") {
+            let ts = rest.parse::<i64>().expect("numeric committer-time");
+            timestamps.push(ts);
+            out.push_str("committer-time <UNCOMMITTED_TS>\n");
+        } else {
+            if trimmed.starts_with('\t') {
+                in_uncommitted = false;
+            }
+            out.push_str(line);
+        }
+    }
+    (out, timestamps)
+}
+
+/// Normalize the wall-clock `YYYY-MM-DD HH:MM:SS +0000` timestamp on `Not Committed Yet`
+/// human blame rows, returning the normalized output and parsed epoch seconds.
+fn normalize_human_uncommitted_timestamps(text: &str) -> (String, Vec<i64>) {
+    let mut out = String::with_capacity(text.len());
+    let mut timestamps = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(pos) = line.find("Not Committed Yet ") {
+            let after_author = &line[pos + "Not Committed Yet ".len()..];
+            let trimmed_start = after_author.trim_start();
+            let pad_len = after_author.len() - trimmed_start.len();
+            // Timestamp format: "YYYY-MM-DD HH:MM:SS +0000" (25 bytes).
+            if trimmed_start.len() >= 25 {
+                let ts_str = &trimmed_start[..25];
+                let dt = DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S %z")
+                    .unwrap_or_else(|e| panic!("invalid uncommitted date '{ts_str}': {e}"));
+                timestamps.push(dt.timestamp());
+                out.push_str(&line[..pos + "Not Committed Yet ".len() + pad_len]);
+                out.push_str("<UNCOMMITTED_DATE>");
+                out.push_str(&trimmed_start[25..]);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (out, timestamps)
+}
+
+/// B548-21 (post-B548-11 migration): staged input version selection and read-only
+/// invariants (`HEAD` + index absent -> `CliInvalidTarget` with zero stdout;
+/// explicit revision `HEAD -- horse` and `HEAD`-tracked files read commit tree
+/// rather than index/worktree; neither `.libra/index` nor worktree is modified).
+/// Transitional staged-only default CLI rejection migrated to `issue_548_staged_horse`
+/// in B548-11.
+#[test]
+fn issue_548_staged_horse_safety() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("tracked.txt"), "committed-v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+
+    // Modify `tracked.txt` in index AND worktree (must still read HEAD tree).
+    fs::write(p.join("tracked.txt"), "staged-v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "stage v2");
+    fs::write(p.join("tracked.txt"), "worktree-v3\n").unwrap();
+
+    // Stage a brand-new file `horse` (absent from HEAD, matching worktree).
+    fs::write(p.join("horse"), "staged-horse-line\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "horse"], p), "stage horse");
+
+    let index_before = fs::read(p.join(".libra/index")).expect("read index before");
+    let tracked_before = fs::read(p.join("tracked.txt")).expect("read tracked before");
+    let horse_before = fs::read(p.join("horse")).expect("read horse before");
+
+    // AC1 & AC2: missing in both HEAD and index -> CliInvalidTarget (LBR-CLI-003), zero stdout.
+    let missing = run_libra_command(&["blame", "--", "no-such-file.txt"], p);
+    assert!(!missing.status.success(), "AC1 missing target must fail");
+    assert!(
+        missing.stdout.is_empty(),
+        "AC2 missing target must emit zero stdout"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&missing.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003", "AC1 CliInvalidTarget");
+
+    // AC3: explicit revision (`HEAD -- horse` and `HEAD -- tracked.txt`) reads commit tree only.
+    let explicit_horse = run_libra_command(&["blame", "HEAD", "--", "horse"], p);
+    assert!(
+        !explicit_horse.status.success(),
+        "AC3 HEAD -- horse must fail because horse is not in HEAD tree"
+    );
+    assert!(
+        explicit_horse.stdout.is_empty(),
+        "AC3 HEAD -- horse zero stdout"
+    );
+    let (_stderr, exp_report) = parse_cli_error_stderr(&explicit_horse.stderr);
+    assert_eq!(
+        exp_report.error_code, "LBR-CLI-003",
+        "AC3 HEAD -- horse CliInvalidTarget"
+    );
+
+    let explicit_tracked = run_libra_command(&["blame", "HEAD", "--", "tracked.txt"], p);
+    assert_cli_success(&explicit_tracked, "AC3 HEAD -- tracked.txt");
+    let explicit_tracked_out = String::from_utf8_lossy(&explicit_tracked.stdout);
+    assert!(
+        explicit_tracked_out.contains("committed-v1")
+            && !explicit_tracked_out.contains("staged-v2")
+            && !explicit_tracked_out.contains("worktree-v3"),
+        "AC3 explicit revision must read HEAD tree, got: {explicit_tracked_out}"
+    );
+
+    // AC4: HEAD-tracked file without explicit revision still reads HEAD commit tree,
+    // never index or worktree.
+    for args in [
+        &["blame", "tracked.txt"][..],
+        &["blame", "--", "tracked.txt"][..],
+    ] {
+        let default_tracked = run_libra_command(args, p);
+        assert_cli_success(&default_tracked, "AC4 default tracked.txt");
+        let text = String::from_utf8_lossy(&default_tracked.stdout);
+        assert!(
+            text.contains("committed-v1")
+                && !text.contains("staged-v2")
+                && !text.contains("worktree-v3"),
+            "AC4 default blame on HEAD-tracked file must read commit tree, got: {text}"
+        );
+    }
+
+    // Exercise staged-only blame as well and verify read-only invariants.
+    let staged_out = run_libra_command(&["blame", "--", "horse"], p);
+    assert_cli_success(&staged_out, "staged blame -- horse");
+
+    // AC5 & AC6: neither `.libra/index` nor worktree files are mutated.
+    assert_eq!(
+        fs::read(p.join(".libra/index")).expect("read index after"),
+        index_before,
+        "AC5 blame must never modify .libra/index"
+    );
+    assert_eq!(
+        fs::read(p.join("tracked.txt")).expect("read tracked after"),
+        tracked_before,
+        "AC6 blame must never modify tracked worktree file"
+    );
+    assert_eq!(
+        fs::read(p.join("horse")).expect("read horse after"),
+        horse_before,
+        "AC6 blame must never modify staged worktree file"
+    );
+}
+
+/// B548-40: Unix `openat(..., O_DIRECTORY | O_NOFOLLOW)` safe snapshot,
+/// parent symlink escape rejection, post-read `".."` parent-chain and re-walk
+/// `fstat` concurrent parent-rename/replace race detection, concurrent file
+/// replacement & index-mutation detection, and `cfg(windows)` fail-closed
+/// `CliInvalidTarget` contract (`DEFER-548-05`).
+#[test]
+fn issue_548_staged_snapshot_races() {
+    use libra::utils::error::StableErrorCode;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // AC1 & AC2 (Unix): parent directory symlink escape rejected with CliInvalidTarget
+    // and zero stdout via `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempdir().expect("outside tempdir");
+        let payload = "staged-secret-payload\n";
+        fs::write(outside.path().join("horse"), payload).unwrap();
+
+        fs::create_dir_all(p.join("esc")).unwrap();
+        fs::write(p.join("esc/horse"), payload).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "esc/horse"], p),
+            "stage esc/horse",
+        );
+
+        // Replace real parent dir `esc` with a symlink pointing outside the worktree.
+        fs::remove_dir_all(p.join("esc")).unwrap();
+        symlink(outside.path(), p.join("esc")).expect("symlink parent dir");
+
+        let out = run_libra_command(&["blame", "--", "esc/horse"], p);
+        assert!(!out.status.success(), "AC1 parent symlink escape must fail");
+        assert!(
+            out.stdout.is_empty(),
+            "AC2 parent symlink escape must emit zero stdout"
+        );
+        let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-003", "AC1 CliInvalidTarget");
+
+        // Also reject leaf symlink replacement (`O_NOFOLLOW`).
+        fs::write(p.join("leaf_target"), payload).unwrap();
+        fs::write(p.join("leaf_horse"), payload).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "leaf_horse"], p),
+            "stage leaf_horse",
+        );
+        fs::remove_file(p.join("leaf_horse")).unwrap();
+        symlink(p.join("leaf_target"), p.join("leaf_horse")).expect("symlink leaf");
+
+        let leaf_out = run_libra_command(&["blame", "--", "leaf_horse"], p);
+        assert!(!leaf_out.status.success(), "leaf symlink must fail");
+        assert!(leaf_out.stdout.is_empty(), "leaf symlink zero stdout");
+        let (_stderr, leaf_report) = parse_cli_error_stderr(&leaf_out.stderr);
+        assert_eq!(leaf_report.error_code, "LBR-CLI-003");
+    }
+
+    // AC3 & AC4 (Unix): concurrent parent directory rename/replace races during
+    // read detected by `".."` parent-chain check & worktree-root re-walk `fstat`.
+    #[cfg(unix)]
+    {
+        let payload = "nested-staged-line\n";
+
+        // Sub-case 3a: move `a/b` to `moved_parent/b` during read -> `openat(dirfd_b, "..")`
+        // sees `moved_parent` instead of `a` (Check ③).
+        fs::create_dir_all(p.join("a/b")).unwrap();
+        fs::create_dir_all(p.join("moved_parent")).unwrap();
+        fs::write(p.join("a/b/horse"), payload).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "a/b/horse"], p),
+            "stage a/b/horse",
+        );
+        let err_move = blame::read_staged_worktree_snapshot_for_test(p, "a/b/horse", || {
+            fs::rename(p.join("a/b"), p.join("moved_parent/b"))
+                .map_err(|e| format!("rename failed: {e}"))
+        })
+        .expect_err("AC3 parent move out of parent dir must fail closed");
+        assert_eq!(
+            err_move.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+            "AC3 parent move returns CliInvalidTarget"
+        );
+        // Restore and confirm healthy snapshot passes without race.
+        fs::rename(p.join("moved_parent/b"), p.join("a/b")).unwrap();
+        let healthy = blame::read_staged_worktree_snapshot_for_test(p, "a/b/horse", || Ok(()))
+            .expect("healthy staged snapshot succeeds");
+        assert_eq!(healthy, payload.as_bytes());
+
+        // Sub-case 3b: rename `a/b` aside and swap in a fresh directory `a/b` with
+        // identical `horse` bytes -> re-walk `fstat` sees new dir inode (Check ④).
+        let err_swap = blame::read_staged_worktree_snapshot_for_test(p, "a/b/horse", || {
+            fs::rename(p.join("a/b"), p.join("a/b_old"))
+                .map_err(|e| format!("rename aside failed: {e}"))?;
+            fs::create_dir(p.join("a/b")).map_err(|e| format!("mkdir failed: {e}"))?;
+            fs::write(p.join("a/b/horse"), payload).map_err(|e| format!("write failed: {e}"))?;
+            Ok(())
+        })
+        .expect_err("AC3 parent dir swap race must fail closed");
+        assert_eq!(
+            err_swap.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+            "AC3 parent swap returns CliInvalidTarget"
+        );
+    }
+
+    // AC5 & AC6 (Unix): concurrent file replacement & index stage-0 mutation during
+    // read detected by `fstat`/`fstatat` and index re-read (Checks ①, ②, ④).
+    #[cfg(unix)]
+    {
+        let payload = "file-race-line\n";
+        fs::create_dir_all(p.join("frace")).unwrap();
+        fs::write(p.join("frace/horse"), payload).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "frace/horse"], p),
+            "stage frace/horse",
+        );
+
+        // Sub-case 5a: atomic file replacement (identical bytes, new inode -> Check ④).
+        let err_replace = blame::read_staged_worktree_snapshot_for_test(p, "frace/horse", || {
+            fs::write(p.join("frace/horse.tmp"), payload)
+                .map_err(|e| format!("write tmp failed: {e}"))?;
+            fs::rename(p.join("frace/horse.tmp"), p.join("frace/horse"))
+                .map_err(|e| format!("rename tmp failed: {e}"))?;
+            Ok(())
+        })
+        .expect_err("AC5 concurrent file replacement must fail closed");
+        assert_eq!(
+            err_replace.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+            "AC5 file replacement returns CliInvalidTarget"
+        );
+
+        // Sub-case 5b: file unlinked during read (`st_nlink == 0` -> Check ②).
+        let err_unlink = blame::read_staged_worktree_snapshot_for_test(p, "frace/horse", || {
+            fs::remove_file(p.join("frace/horse")).map_err(|e| format!("unlink failed: {e}"))
+        })
+        .expect_err("AC5 concurrent file unlink must fail closed");
+        assert_eq!(
+            err_unlink.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+            "AC5 file unlink returns CliInvalidTarget"
+        );
+        fs::write(p.join("frace/horse"), payload).unwrap();
+
+        // Sub-case 5c: index stage-0 entry mutated concurrently during read (Check ①).
+        let err_idx = blame::read_staged_worktree_snapshot_for_test(p, "frace/horse", || {
+            let idx_path = p.join(".libra/index");
+            let mut idx = git_internal::internal::index::Index::load(&idx_path)
+                .map_err(|e| format!("load index: {e}"))?;
+            let (hash, size) = idx
+                .get("frace/horse", 0)
+                .map(|e| (e.hash, e.size))
+                .ok_or_else(|| "missing stage-0 entry".to_string())?;
+            let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+                "frace/horse".to_string(),
+                hash,
+                size,
+            );
+            entry.mode = 0o100755;
+            idx.update(entry);
+            idx.save(&idx_path)
+                .map_err(|e| format!("save index: {e}"))?;
+            Ok(())
+        })
+        .expect_err("AC5 concurrent index stage-0 mutation must fail closed");
+        assert_eq!(
+            err_idx.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+            "AC5 index mutation returns CliInvalidTarget"
+        );
+    }
+
+    // AC7 & AC8: `cfg(windows)` staged worktree branch fail-closed contract (`DEFER-548-05`)
+    // returns `CliInvalidTarget`, non-zero exit code, and emits zero stdout.
+    let win_err = blame::staged_worktree_windows_fail_closed_error("horse");
+    assert_eq!(
+        win_err.stable_code(),
+        StableErrorCode::CliInvalidTarget,
+        "AC7 Windows staged branch must return CliInvalidTarget"
+    );
+    assert_ne!(win_err.exit_code(), 0, "AC7 Windows branch non-zero exit");
+    assert!(
+        win_err.to_string().contains("DEFER-548-05"),
+        "AC7 Windows branch diagnostic references DEFER-548-05: {win_err}"
+    );
+}
+
+/// B548-31: fail-closed rejection (non-zero, zero stdout, `CliInvalidTarget`) for
+/// staged-only entries with index conflict stages (1/2/3), missing worktree file,
+/// or worktree bytes differing from index stage 0.
+#[test]
+fn issue_548_staged_horse_rejections() {
+    use git_internal::internal::index::{Index, IndexEntry};
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // Stage a valid new file `horse` so we have a real blob OID in the store.
+    fs::write(p.join("horse"), "stage-content\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "horse"], p), "add horse");
+    let idx_path = p.join(".libra/index");
+    let base_index = Index::load(&idx_path).expect("load index");
+    let horse_oid = base_index.get("horse", 0).expect("horse stage 0").hash;
+
+    // AC1 & AC2: conflict stages 1, 2, 3 (both alone and alongside stage 0).
+    for stage in 1u8..=3 {
+        let name = format!("conflict_stage_{stage}");
+        fs::write(p.join(&name), "stage-content\n").unwrap();
+        let mut idx = Index::load(&idx_path).expect("load index");
+        let mut entry = IndexEntry::new_from_blob(name.clone(), horse_oid, 14);
+        entry.mode = 0o100644;
+        entry.flags.stage = stage;
+        idx.add(entry);
+        idx.save(&idx_path).expect("save conflict index");
+
+        let out = run_libra_command(&["blame", "--", &name], p);
+        assert!(
+            !out.status.success(),
+            "AC1 conflict stage {stage} must fail closed"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "AC2 conflict stage {stage} must emit zero stdout"
+        );
+        let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-003");
+    }
+
+    // AC3 & AC4: index stage 0 exists but worktree file is missing.
+    fs::write(p.join("missing_wt"), "only-in-index\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "missing_wt"], p),
+        "add missing_wt",
+    );
+    fs::remove_file(p.join("missing_wt")).unwrap();
+
+    let missing_out = run_libra_command(&["blame", "--", "missing_wt"], p);
+    assert!(
+        !missing_out.status.success(),
+        "AC3 missing worktree file must fail closed"
+    );
+    assert!(
+        missing_out.stdout.is_empty(),
+        "AC4 missing worktree file must emit zero stdout"
+    );
+    let (_stderr, missing_report) = parse_cli_error_stderr(&missing_out.stderr);
+    assert_eq!(missing_report.error_code, "LBR-CLI-003");
+
+    // AC5 & AC6: index stage 0 exists but worktree bytes differ (both different length
+    // and identical length with different bytes).
+    for (label, content) in [
+        ("different length", "stage-content-modified-longer\n"),
+        ("same length different bytes", "stage-CONTENT\n"),
+    ] {
+        fs::write(p.join("horse"), content).unwrap();
+        let mismatch = run_libra_command(&["blame", "--", "horse"], p);
+        assert!(
+            !mismatch.status.success(),
+            "AC5 worktree mismatch ({label}) must fail closed"
+        );
+        assert!(
+            mismatch.stdout.is_empty(),
+            "AC6 worktree mismatch ({label}) must emit zero stdout"
+        );
+        let (_stderr, report) = parse_cli_error_stderr(&mismatch.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-003");
+    }
+}
+
+/// B548-44: fail-closed rejection for staged-only entries pointing to a missing
+/// blob object (`RepoCorrupt` / `LBR-REPO-002`, zero stdout) and non-regular
+/// index modes (symlink `0120000` and gitlink `0160000`, non-zero, zero stdout).
+#[test]
+fn issue_548_staged_blob_mode_rejections() {
+    use git_internal::internal::index::{Index, IndexEntry};
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // AC1 & AC2: stage `corrupt_horse` then delete its loose blob object -> RepoCorrupt.
+    fs::write(p.join("corrupt_horse"), "missing-blob-payload\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "corrupt_horse"], p),
+        "add corrupt_horse",
+    );
+    let idx_path = p.join(".libra/index");
+    let idx = Index::load(&idx_path).expect("load index");
+    let blob_oid = idx
+        .get("corrupt_horse", 0)
+        .expect("corrupt_horse stage 0")
+        .hash
+        .to_string();
+    fs::remove_file(loose_object_path(p, &blob_oid)).expect("delete staged loose blob");
+
+    let missing_blob_out = run_libra_command(&["blame", "--", "corrupt_horse"], p);
+    assert_eq!(
+        missing_blob_out.status.code(),
+        Some(128),
+        "AC1 missing staged blob must exit 128"
+    );
+    assert!(
+        missing_blob_out.stdout.is_empty(),
+        "AC2 missing staged blob must emit zero stdout"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&missing_blob_out.stderr);
+    assert_eq!(
+        report.error_code, "LBR-REPO-002",
+        "AC1 missing staged blob must report RepoCorrupt"
+    );
+
+    // AC3 & AC4: symlink mode `0120000` -> fail closed, zero stdout.
+    // AC5 & AC6: gitlink mode `0160000` -> fail closed, zero stdout.
+    let head_oid_str =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+    let head_oid = head_oid_str
+        .parse::<git_internal::hash::ObjectHash>()
+        .expect("head oid");
+
+    for (label, name, mode) in [
+        ("AC3/4 symlink 0120000", "staged_symlink", 0o120000u32),
+        ("AC5/6 gitlink 0160000", "staged_gitlink", 0o160000u32),
+    ] {
+        fs::write(p.join(name), "dummy\n").unwrap();
+        let mut idx = Index::load(&idx_path).expect("load index");
+        let mut entry = IndexEntry::new_from_blob(name.to_string(), head_oid, 6);
+        entry.mode = mode;
+        idx.add(entry);
+        idx.save(&idx_path).expect("save index with mode");
+
+        let out = run_libra_command(&["blame", "--", name], p);
+        assert!(!out.status.success(), "{label} must fail closed");
+        assert!(out.stdout.is_empty(), "{label} must emit zero stdout");
+        let (_stderr, mode_report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(mode_report.error_code, "LBR-CLI-003", "{label} error code");
+    }
+}
+
+/// B548-38 (post-B548-30 & B548-58 migration): `--porcelain` and `--line-porcelain`
+/// transitional rejections have been unlocked and migrated to
+/// `issue_548_staged_horse_renderers` (B548-30) and
+/// `issue_548_staged_horse_line_porcelain` (B548-58). Retains the non-`RepoCorrupt`
+/// contract regression for staged-only targets on both SHA-1 and SHA-256 repos.
+#[test]
+fn issue_548_staged_renderer_guards() {
+    for object_format in ["sha1", "sha256"] {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["init", "--object-format", object_format], p),
+            "init",
+        );
+        configure_identity_via_cli(p);
+        fs::write(p.join("base.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit init",
+        );
+        fs::write(p.join("horse"), "uncommitted-one\nuncommitted-two\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "horse"], p), "add horse");
+
+        for flag in ["--porcelain", "--line-porcelain"] {
+            let out = run_libra_command(&["blame", flag, "--", "horse"], p);
+            assert_cli_success(&out, &format!("{object_format} {flag} non-RepoCorrupt"));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains("LBR-REPO-002"),
+                "{object_format} {flag} must never report RepoCorrupt: {stderr}"
+            );
+        }
+    }
+}
+
+/// B548-45: staged-only targets remain fail-closed guarded for `--incremental`
+/// (until B548-46/B548-59) and `--json` (until B548-41/B548-47) on BOTH SHA-1
+/// and SHA-256 repos, emitting zero blame stdout, structured JSON error under
+/// `--json`, and never reporting `RepoCorrupt` (`LBR-REPO-002`).
+#[test]
+fn issue_548_staged_inc_json_guards() {
+    for object_format in ["sha1", "sha256"] {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["init", "--object-format", object_format], p),
+            "init",
+        );
+        configure_identity_via_cli(p);
+        fs::write(p.join("base.txt"), "base\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit init",
+        );
+        fs::write(p.join("horse"), "base\nstaged-only-line\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "horse"], p), "add horse");
+
+        // AC1, AC2, AC3: `--incremental` fails closed, zero stdout, never RepoCorrupt.
+        for args in [
+            &["blame", "--incremental", "--", "horse"][..],
+            &["blame", "--incremental", "-C", "-C1", "--", "horse"][..],
+        ] {
+            let inc = run_libra_command(args, p);
+            assert!(
+                !inc.status.success(),
+                "AC1 {object_format} {args:?} must fail closed"
+            );
+            assert!(
+                inc.stdout.is_empty(),
+                "AC2 {object_format} {args:?} must emit zero stdout, got: {}",
+                String::from_utf8_lossy(&inc.stdout)
+            );
+            let (_stderr, report) = parse_cli_error_stderr(&inc.stderr);
+            assert_eq!(
+                report.error_code, "LBR-CLI-002",
+                "AC3 {object_format} {args:?} must not report RepoCorrupt"
+            );
+        }
+
+        // AC4, AC5, AC6: `--json` emits structured JSON error, zero blame stdout, never RepoCorrupt.
+        for args in [
+            &["--json", "blame", "--", "horse"][..],
+            &["--json", "blame", "-C", "-C1", "--", "horse"][..],
+        ] {
+            let json_out = run_libra_command(args, p);
+            assert!(
+                !json_out.status.success(),
+                "AC4 {object_format} {args:?} must fail closed"
+            );
+            assert!(
+                json_out.stdout.is_empty(),
+                "AC5 {object_format} {args:?} must emit zero blame stdout, got: {}",
+                String::from_utf8_lossy(&json_out.stdout)
+            );
+            let err_json: serde_json::Value = serde_json::from_slice(&json_out.stderr)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "AC4 {object_format} {args:?} stderr must be valid JSON ({e}): {}",
+                        String::from_utf8_lossy(&json_out.stderr)
+                    )
+                });
+            assert_eq!(err_json["ok"], false, "AC4 structured error ok=false");
+            assert_eq!(
+                err_json["error_code"], "LBR-CLI-002",
+                "AC6 {object_format} {args:?} must not report RepoCorrupt"
+            );
+            assert_ne!(err_json["error_code"], "LBR-REPO-002");
+        }
+    }
+}
+
+/// B548-11: staged new file copy attribution (`TC-3029` / `t8003 #14`:
+/// `blame -f -C -C1 -- horse`) and explicit uncommitted attribution model
+/// (`Not Committed Yet`, repo hash-kind all-zero OID, no `load_object::<Commit>`).
+#[test]
+fn issue_548_staged_horse() {
+    let horse_content = "one\ntwo\ninserted\nnew-uncommitted-line\nthree\n";
+    let (libra_repo, git_repo) = setup_paired_horse_repos("sha1", horse_content);
+    let tz_env = [("TZ", "UTC")];
+
+    // AC1–AC5: `blame -f -C -C1 -- horse` attributes lines 1..5 to:
+    // mouse-Initial, mouse-Second, cow-Fifth, horse-Not Committed Yet, mouse-Third,
+    // matching Git 2.56.0 byte-for-byte (with wall-clock timestamp tolerance).
+    let g_human = run_isolated_git(
+        &["blame", "-f", "-C", "-C1", "--", "horse"],
+        git_repo.path(),
+        &tz_env,
+    );
+    let l_human = run_libra_command_with_env(
+        &["blame", "-f", "-C", "-C1", "--", "horse"],
+        libra_repo.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_human, "TC-3029 blame -f -C -C1 -- horse");
+    assert_eq!(l_human.status.code(), g_human.status.code());
+
+    let l_text = String::from_utf8_lossy(&l_human.stdout);
+    let g_text = String::from_utf8_lossy(&g_human.stdout);
+    let (l_norm, l_ts) = normalize_human_uncommitted_timestamps(&l_text);
+    let (g_norm, g_ts) = normalize_human_uncommitted_timestamps(&g_text);
+    assert_eq!(
+        l_norm, g_norm,
+        "TC-3029 human parity mismatch:\nlibra:\n{l_text}\ngit:\n{g_text}"
+    );
+    assert_eq!(l_ts.len(), 1);
+    assert_eq!(g_ts.len(), 1);
+    assert!(
+        (l_ts[0] - g_ts[0]).abs() <= 5,
+        "uncommitted timestamp diverged: libra={} git={}",
+        l_ts[0],
+        g_ts[0]
+    );
+
+    let rows: Vec<&str> = l_text.lines().collect();
+    assert_eq!(rows.len(), 5);
+    assert!(rows[0].contains(" mouse (Initial "), "AC1 mouse-Initial");
+    assert!(rows[1].contains(" mouse (Second "), "AC2 mouse-Second");
+    assert!(rows[2].contains(" cow   (Fifth "), "AC3 cow-Fifth");
+    assert!(
+        rows[3].starts_with("00000000 ") && rows[3].contains(" horse (Not Committed Yet "),
+        "AC4/AC7 horse-Not Committed Yet: {}",
+        rows[3]
+    );
+    assert!(rows[4].contains(" mouse (Third "), "AC5 mouse-Third");
+
+    // AC6 & AC7: full all-zero OID (`-l`) on SHA-1 (40 zeros) and `-e` (`<not.committed.yet>`).
+    let l_long = run_libra_command_with_env(
+        &["blame", "-l", "-e", "-f", "-C", "-C1", "--", "horse"],
+        libra_repo.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_long, "AC6/AC7 SHA-1 -l -e");
+    let long_lines: Vec<&str> = std::str::from_utf8(&l_long.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert!(
+        long_lines[3].starts_with(&format!("{} ", "0".repeat(40))),
+        "AC6 SHA-1 uncommitted OID must be 40 zeros: {}",
+        long_lines[3]
+    );
+    assert!(
+        long_lines[3].contains("(<not.committed.yet>"),
+        "AC7 uncommitted email must be <not.committed.yet>: {}",
+        long_lines[3]
+    );
+
+    // AC6 & AC8 on SHA-256 repository: 64-zero OID and no RepoCorrupt / commit load.
+    let (libra_256, git_256) = setup_paired_horse_repos("sha256", horse_content);
+    let g_256 = run_isolated_git(
+        &["blame", "-l", "-f", "-C", "-C1", "--", "horse"],
+        git_256.path(),
+        &tz_env,
+    );
+    let l_256 = run_libra_command_with_env(
+        &["blame", "-l", "-f", "-C", "-C1", "--", "horse"],
+        libra_256.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_256, "AC6/AC8 SHA-256 -l -f -C -C1 -- horse");
+    let l_256_text = String::from_utf8_lossy(&l_256.stdout);
+    let g_256_text = String::from_utf8_lossy(&g_256.stdout);
+    let (l_256_norm, _) = normalize_human_uncommitted_timestamps(&l_256_text);
+    let (g_256_norm, _) = normalize_human_uncommitted_timestamps(&g_256_text);
+    assert_eq!(
+        l_256_norm, g_256_norm,
+        "SHA-256 human parity mismatch:\nlibra:\n{l_256_text}\ngit:\n{g_256_text}"
+    );
+    let s256_lines: Vec<&str> = l_256_text.lines().collect();
+    assert!(
+        s256_lines[3].starts_with(&format!("{} ", "0".repeat(64))),
+        "AC6 SHA-256 uncommitted OID must be 64 zeros: {}",
+        s256_lines[3]
+    );
+}
+
+/// B548-30: staged uncommitted lines in `--porcelain` (skips `load_object::<Commit>`,
+/// grouping, `author`, `committer`, `summary`, `filename`, SHA-1 40 zeros and
+/// SHA-256 64 zeros matching Git byte-for-byte).
+#[test]
+fn issue_548_staged_horse_renderers() {
+    // Include TWO contiguous uncommitted lines (4 & 5) plus a later uncommitted line (7)
+    // to exercise both contiguous grouping and repeated-commit metadata suppression.
+    let horse_content = "one\ntwo\ninserted\nuncommitted-a\nuncommitted-b\nthree\nuncommitted-c\n";
+    let tz_env = [("TZ", "UTC")];
+
+    for (object_format, zero_len) in [("sha1", 40usize), ("sha256", 64usize)] {
+        let (libra_repo, git_repo) = setup_paired_horse_repos(object_format, horse_content);
+        let zero_oid = "0".repeat(zero_len);
+
+        let g_out = run_isolated_git(
+            &["blame", "--porcelain", "-C", "-C1", "--", "horse"],
+            git_repo.path(),
+            &tz_env,
+        );
+        let l_out = run_libra_command_with_env(
+            &["blame", "--porcelain", "-C", "-C1", "--", "horse"],
+            libra_repo.path(),
+            &tz_env,
+        );
+        assert_cli_success(&l_out, &format!("{object_format} --porcelain"));
+
+        let l_text = String::from_utf8_lossy(&l_out.stdout);
+        let g_text = String::from_utf8_lossy(&g_out.stdout);
+        let (l_norm, l_ts) = normalize_porcelain_uncommitted_timestamps(&l_text);
+        let (g_norm, g_ts) = normalize_porcelain_uncommitted_timestamps(&g_text);
+        assert_eq!(
+            l_norm, g_norm,
+            "{object_format} --porcelain parity mismatch:\nlibra:\n{l_text}\ngit:\n{g_text}"
+        );
+        assert_eq!(l_ts.len(), g_ts.len());
+        for (lt, gt) in l_ts.iter().zip(g_ts.iter()) {
+            assert!(
+                (lt - gt).abs() <= 5,
+                "{object_format} uncommitted porcelain timestamp mismatch: libra={lt} git={gt}"
+            );
+        }
+
+        // AC2–AC8 explicit field checks
+        assert!(l_text.contains(&format!("{zero_oid} 4 4 2\n")));
+        assert!(l_text.contains(&format!("{zero_oid} 5 5\n\tuncommitted-b\n")));
+        assert!(l_text.contains(&format!("{zero_oid} 7 7 1\n\tuncommitted-c\n")));
+        assert_eq!(l_text.matches("author Not Committed Yet\n").count(), 1);
+        assert!(l_text.contains("author-mail <not.committed.yet>\n"));
+        assert!(l_text.contains("committer Not Committed Yet\n"));
+        assert!(l_text.contains("committer-mail <not.committed.yet>\n"));
+        assert!(l_text.contains("summary Version of horse from horse\n"));
+        assert!(l_text.contains("filename horse\n"));
+    }
+}
+
+/// B548-58: staged uncommitted lines in `--line-porcelain` (skips `load_object::<Commit>`,
+/// per-line headers, `author`, `committer`, `summary`, `filename`, SHA-1 40 zeros
+/// and SHA-256 64 zeros matching Git byte-for-byte).
+#[test]
+fn issue_548_staged_horse_line_porcelain() {
+    let horse_content = "one\ntwo\ninserted\nuncommitted-a\nuncommitted-b\nthree\n";
+    let tz_env = [("TZ", "UTC")];
+
+    for (object_format, zero_len) in [("sha1", 40usize), ("sha256", 64usize)] {
+        let (libra_repo, git_repo) = setup_paired_horse_repos(object_format, horse_content);
+        let zero_oid = "0".repeat(zero_len);
+
+        let g_out = run_isolated_git(
+            &["blame", "--line-porcelain", "-C", "-C1", "--", "horse"],
+            git_repo.path(),
+            &tz_env,
+        );
+        let l_out = run_libra_command_with_env(
+            &["blame", "--line-porcelain", "-C", "-C1", "--", "horse"],
+            libra_repo.path(),
+            &tz_env,
+        );
+        assert_cli_success(&l_out, &format!("{object_format} --line-porcelain"));
+
+        let l_text = String::from_utf8_lossy(&l_out.stdout);
+        let g_text = String::from_utf8_lossy(&g_out.stdout);
+        let (l_norm, l_ts) = normalize_porcelain_uncommitted_timestamps(&l_text);
+        let (g_norm, g_ts) = normalize_porcelain_uncommitted_timestamps(&g_text);
+        assert_eq!(
+            l_norm, g_norm,
+            "{object_format} --line-porcelain parity mismatch:\nlibra:\n{l_text}\ngit:\n{g_text}"
+        );
+        assert_eq!(l_ts.len(), g_ts.len());
+        for (lt, gt) in l_ts.iter().zip(g_ts.iter()) {
+            assert!(
+                (lt - gt).abs() <= 5,
+                "{object_format} uncommitted line-porcelain timestamp mismatch: libra={lt} git={gt}"
+            );
+        }
+
+        // AC2–AC8: both uncommitted lines (4 & 5) repeat full synthetic metadata blocks.
+        assert!(l_text.contains(&format!("{zero_oid} 4 4 2\n")));
+        assert!(l_text.contains(&format!("{zero_oid} 5 5\n")));
+        assert_eq!(l_text.matches("author Not Committed Yet\n").count(), 2);
+        assert_eq!(
+            l_text.matches("author-mail <not.committed.yet>\n").count(),
+            2
+        );
+        assert_eq!(l_text.matches("committer Not Committed Yet\n").count(), 2);
+        assert_eq!(
+            l_text
+                .matches("committer-mail <not.committed.yet>\n")
+                .count(),
+            2
+        );
+        assert_eq!(
+            l_text
+                .matches("summary Version of horse from horse\n")
+                .count(),
+            2
+        );
+        assert_eq!(l_text.matches("filename horse\n").count(), 2);
+    }
+}

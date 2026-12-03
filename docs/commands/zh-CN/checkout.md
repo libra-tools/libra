@@ -8,10 +8,12 @@
 ```
 libra checkout [<branch>]
 libra checkout -
-libra checkout -b <name> [<start-point>]
-libra checkout -B <name> [<start-point>]
+libra checkout -b <name> [--track[=direct|inherit] | --no-track] [<start-point>]
+libra checkout -B <name> [--track[=direct|inherit] | --no-track] [<start-point>]
+libra checkout --track <remote>/<branch>
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
 libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
@@ -32,7 +34,7 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 
 路径恢复**有、无** `--` 分隔符都可以，与 Git 一致：
 
-- `libra checkout <path>`：当 `<path>` 不是分支/tag/提交、但命中已跟踪的索引条目时，按 Git 的消歧规则从索引恢复该路径；能解析为分支的 token 仍然按分支处理。
+- `libra checkout <path>`：当 `<path>` 不是分支/tag/提交、但命中已跟踪的索引条目时，按 Git 的消歧规则从索引恢复该路径；包含仓库根目录与子目录中的 `.`（只恢复当前目录下的已跟踪文件、保留未跟踪文件且不触碰引用与 reflog）及目录前缀；能解析为分支的 token 仍然按分支处理。
 - `libra checkout <tree-ish> <path>`：从该版本同时恢复索引与工作树。
 - `libra checkout -- <path>`：**始终**按路径处理，即使存在同名分支（这正是分隔符的作用）。`--` 后的 pathspec 使用与 `libra restore` 相同的共享 Git 风格匹配器：普通前缀、通配符 pathspec，以及 `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic 都会生效；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
 
@@ -57,10 +59,14 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | `-B` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 强制创建/重置分支并切换到它；已有分支会被重置到该提交 |
 | | `[<start-point>]` | 位置参数 | 与 `-b` / `-B` 搭配使用的可选提交、标签或分支，作为新分支 tip |
 | | `--orphan` | `<name>` | 创建 unborn orphan 分支，保留索引/工作树，并把 HEAD 切到该分支。不支持额外 start-point。工作树有本地修改时原样带过去（Git 的 `--orphan` 不会切换工作树，因此不做 clean 检查；`-f` 被接受但非必需）。 |
-| `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128） |
-| `-t` | `--track` | | 为通过 `-b` / `-B` 创建的分支配置 upstream。远程跟踪 start-point 默认通过 DWIM 建立跟踪；显式 `--track` 也可跟踪本地分支 start-point。仅指向标签或 commit 的 start-point 不是有效的跟踪分支。remote HEAD/tracking 查询在创建分支前完成；`-b`/`-B` 后续失败时，若刚创建的分支不是当前 HEAD 则会被删除。 |
+| `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128）。与 `-b/-B/--orphan` 及 `--pathspec-from-file` 互斥（`LBR-CLI-002`）。不输出上游追踪状态。 |
+| `-t` | `--track` | `[=direct\|inherit]` | 通过 `-b` / `-B` 创建或重置分支时设置上游追踪，或在不带 `-b` / `-B` 时从 `<remote>/<branch>` 自动推导本地分支名并创建切换（如 `libra checkout --track origin/main`）。不带值的 `-t` / `--track` 等同 `--track=direct`（直接追踪起点，本地分支使用 `remote = .`）；`--track=inherit` 复制本地起点分支的上游配置；非法值以 `LBR-CLI-002` 拒绝。未显式指定 `--track` 或 `--no-track` 时按 `branch.autoSetupMerge`（默认 `true`，支持 `always`/`inherit`/`false`/`simple`）决定是否自动配置上游。与 `--no-track` 互覆盖（后出现者生效）。 |
+| | `--no-track` | | 创建或重置分支时不设置上游追踪配置，覆盖 `branch.autoSetupMerge` 及更早出现的 `--track`。 |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
-| | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
+| | `--progress` | | 显示进度状态。为 Git 兼容而接受（包括 `--quiet --progress` 组合）；no-op，Libra 的 checkout 从不渲染进度条。与 `--no-progress` 互为最后出现者生效。 |
+| | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。与 `--progress` 互为最后出现者生效。 |
+| | `--pathspec-from-file` | `<file>` | 从 `<file>` 读取 pathspec 列表替代命令行位置参数（`--pathspec-from-file=-` 从标准输入读取；空标准输入退出 0 且不改动仓库）。默认按行分隔，配合 `--pathspec-file-nul` 时按 NUL 分隔；复用 `restore` 的共享有界读取器（单次输入上限 16 MiB / 16,777,216 字节、最多 100,000 条目，超限在修改仓库前以 `LBR-IO-001` fail-closed）。与 `--detach`、`-p`/`--patch`、位置 pathspec 及 `-b`/`-B`/`--orphan` 互斥（`LBR-CLI-002`）。 |
+| | `--pathspec-file-nul` | | 将 `--pathspec-from-file`（文件或 `-` 标准输入）中的条目按 NUL 字节而非换行符分隔。必须与 `--pathspec-from-file` 联用（单独使用返回 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`，`LBR-CLI-002`）。 |
 | | `--overlay` | | 以 overlay 模式检出路径（默认行为，对齐 Git）：仅创建或更新源树中存在的路径，保留源树中缺失的已跟踪路径。与 `--no-overlay` 互为最后出现者生效。与 `-p`/`--patch` 同用（`options '-p' and '--overlay' cannot be used together`）或用于切换分支时以 `LBR-CLI-002` 拒绝。 |
 | | `--no-overlay` | | 关闭 overlay 模式：从工作树与索引中移除源树中缺失的已跟踪路径。`checkout --no-overlay <tag>` 会将轻量 tag 与附注 tag（无论是否带 `--`）剥离解析为目标提交/源树，以支持通配符 pathspec 恢复并删除源树缺失的已跟踪路径；未知 tag 以 `LBR-CLI-003` 拒绝。与 `--ours`/`--theirs` 联用时，从工作树删除缺失所选冲突阶段的路径。与 `--overlay` 互为最后出现者生效。用于切换分支时以 `LBR-CLI-002` 拒绝。 |
 | `-2` | `--ours` | | 对匹配的未合并路径从未合并索引写出 stage #2（ours）到工作树，保持索引未合并状态。与 `--theirs`、`<tree-ish>`、`-b`、`-B`、`--orphan`、`--detach` 及 `-p`/`--patch` 互斥（`LBR-CLI-002`）。 |
@@ -146,11 +152,22 @@ Current branch is main.
 HEAD detached at abc1234d
 ```
 
-切换到已有分支：
+切换到已有分支时，`Switched to branch '<name>'` 输出到 `stderr`；若目标分支已配置上游（含 `remote = .` 本地上游），会在 `stdout` 输出与 `libra status` 同口径的追踪状态段：
 
 ```text
+# stderr:
 Switched to branch 'main'
+
+# stdout（示例）:
+Your branch is up to date with 'origin/main'.
+Your branch is behind 'origin/main' by 1 commit, and can be fast-forwarded.
+  (use "libra pull" to update your local branch)
+Your branch and 'origin/main' have diverged,
+and have 1 and 1 different commits each, respectively.
+  (use "libra pull" if you want to integrate the remote branch with yours)
 ```
+
+`--detach` 与 `--quiet` 不输出追踪状态段；`--json` 保持单个合法 JSON 对象；上游引用缺失（gone）时仍正常完成分支切换。
 
 创建并切换到新分支：
 

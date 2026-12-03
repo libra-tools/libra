@@ -3501,7 +3501,7 @@ async fn test_status_branch_counts_behind_and_diverged() {
         repo.path(),
         "[behind 2]",
         "+0 -2",
-        "Your branch is behind 'origin/main' by 2 commits.",
+        "Your branch is behind 'origin/main' by 2 commits, and can be fast-forwarded.",
     );
 
     commit_named_file(repo.path(), "l1");

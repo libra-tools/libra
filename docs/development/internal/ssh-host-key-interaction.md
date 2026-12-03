@@ -132,3 +132,10 @@ Untrusted + Eligible
 > **移交判定：** 移交後不允許同時存在兩份平行 SSH implementation 卡。HKT-01（政策 cascade）與
 > HKT-02（human confirmation）是唯一持有該行為軸的卡；HP-17 的 `done/complete` 屬性保留為歷史
 > 證據，但其「互動確認」承諾由 HKT-02 交付。
+
+## `#560` 收口強化（`SHK-01..SHK-06`，2026-12-03）
+
+- **移除測試捷徑與嚴格 TTY 資格（`SHK-03`）：** 刪除 `LIBRA_SSH_HOST_KEY_CONFIRM` 環境覆蓋；`host_key_confirmation_eligible(output, stdin_is_tty, stdout_is_tty, stderr_is_tty)` 僅在 human 輸出且三個標準流皆為 TTY 時放行，Unix 互動測試改由真實 `portable-pty` 與 `ssh-keygen` 驗證。
+- **策略來源 fail-closed（`SHK-04`）：** `load_ssh_host_key_checking_mode_from_sources` 按 `env → -c → local → global → system` 級聯，儲存讀取失敗映至 `LBR-IO-001`、非法值映至 `LBR-CLI-002` 且不回顯原始值/密鑰/私有路徑，在任何 SSH / `ssh-keyscan` 子行程前收口（涵蓋 `clone`/`fetch`/`pull`/`push`/`ls-remote`/`mega2 traces`）。
+- **`ssh -G` 有效策略與有界擷取（`SHK-02`）：** 解析 `OpenSshStrictHostKeyChecking`、`KnownHostsDestination`（含 `none`/`/dev/null` 停用）與 `proxy_active`（`ProxyCommand`/`ProxyJump`）；所有外部子行程經 `run_bounded_command` 強制 64 KiB 單流上限、逾時終止並顯式 reap。
+- **規範公鑰驗證與大小寫敏感指紋選擇（`SHK-05`/`SHK-06`）：** 透過 `ssh-key`（`=0.7.0-rc.11`, `crypto`）以嚴格 `STANDARD` Base64 + `PublicKey::from_bytes` + 5 種允許演算法 + `to_bytes()` 往返校驗每條 keyscan 候選並校驗 `known_hosts` token 安全性；`HostKeySelection` 接受可選大小寫不敏感 `SHA256:` 前綴但對 Base64 主體保持**大小寫敏感**；`write_known_hosts` 保留既有位元組且在部分寫入錯誤時不重試。

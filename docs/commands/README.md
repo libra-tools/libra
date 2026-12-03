@@ -24,6 +24,7 @@ Every Libra command accepts the following global flags:
 | `--json` | `-J` | Output as JSON (formats: `pretty`, `compact`, `ndjson`) |
 | `--machine` | | Strict machine mode (implies `--json=ndjson --no-pager --color=never --quiet`) |
 | `-C <path>` | | Change to `<path>` before running the command; repeatable in order and usable after other global flags. Empty path is a no-op. |
+| `-c <key>=<value>` | | Override a configuration key for this invocation only (repeatable, last wins; valueless `-c <key>` and protected keys fail closed with `LBR-CLI-002`; full edge-case rollout tracked under `issues/557` / `REL-CFG-01`). |
 | `--bare` | | Treat the current directory as a bare repository for this invocation (does not write `core.bare`); with `init`, same as `init --bare`. |
 | `--git-dir=<path>` / `--git-dir <path>` | | Use `<path>` as the repository storage directory. |
 | `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree. |

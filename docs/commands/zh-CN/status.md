@@ -93,7 +93,7 @@ libra status --no-branch          # 抑制配置的 status.branch=true
 
 控制分支 tracking 行中是否显示 ahead/behind 计数。`--no-ahead-behind` 抑制计数，但仍显示 upstream 分支名。默认是在配置了 upstream 时显示计数。
 
-计数是只能从一侧到达的提交数，与 `libra rev-list --left-right --count <upstream>...HEAD` 输出的两个数字相同（先 behind 后 ahead）。计数由与 `merge-base` 共用的标记遍历算出，因此 merge、criss-cross 与日期偏斜的历史都与 Git 的计数一致；shallow 仓库中的边界提交视为根。计数无法计算时（任一侧历史中有提交读不到），status 仍然成功：短格式不带括号，porcelain v2 省略 `# branch.ab`，长格式不输出 tracking 句子，JSON 的 `ahead`/`behind` 为 `null`，并发出 `cannot count commits ahead/behind '<upstream>'` warning（code `upstream_counts_unavailable`，source `metadata`；shallow 边界列表格式错误或读不到时同样如此，而 Git 会直接退出）。unborn 分支同样省略计数，但不发 warning。
+计数是只能从一侧到达的提交数，与 `libra rev-list --left-right --count <upstream>...HEAD` 输出的两个数字相同（先 behind 后 ahead）。计数由与 `merge-base` 共用的标记遍历算出，因此 merge、criss-cross 与日期偏斜的历史都与 Git 的计数一致；shallow 仓库中的边界提交视为根。在人类可读长格式（与 `libra checkout` 切分支共用）中，落后于上游时输出 `Your branch is behind '<upstream>' by N commit(s), and can be fast-forwarded.`，分叉时提示 `use "libra pull" if you want to integrate the remote branch with yours`，并与后续区块以空行分隔。计数无法计算时（任一侧历史中有提交读不到），status 仍然成功：短格式不带括号，porcelain v2 省略 `# branch.ab`，长格式不输出 tracking 句子，JSON 的 `ahead`/`behind` 为 `null`，并发出 `cannot count commits ahead/behind '<upstream>'` warning（code `upstream_counts_unavailable`，source `metadata`；shallow 边界列表格式错误或读不到时同样如此，而 Git 会直接退出）。unborn 分支同样省略计数，但不发 warning。
 
 ```bash
 libra status --short --branch --no-ahead-behind

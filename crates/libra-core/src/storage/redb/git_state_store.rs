@@ -7,7 +7,7 @@
 //! `[schema_ver: u16_le][postcard]` envelopes (`crate::storage::codec`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, BinaryHeap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -41,8 +41,9 @@ use crate::{
             AutomationLogRecord, BisectStateRecord, BridgeIndexPublicationRecord,
             ChangeIdentityRecord, ChangePredecessorRecord, ChangeRevisionRecord, GitStateStore,
             INITIAL_WORKTREE_REGISTRY_CAPABILITIES, LayerPathRecord, LayerRecord,
-            MEMORY_BY_PATH_INDEX_NAME, MemoryEpisodeEvidenceRecord, MemoryEpisodePathRecord,
-            MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord, MemoryProjectionStateRecord,
+            MEMORY_BY_PATH_INDEX_NAME, MemoryEpisodeBundle, MemoryEpisodeEvidenceRecord,
+            MemoryEpisodePathRecord, MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord,
+            MemoryPathRecallMatch, MemoryProjectionReplaceScope, MemoryProjectionStateRecord,
             MemorySourceKind, OP_HEAD_GENERATION_SENTINEL, OperationHeadCasOutcome,
             OperationHeadConvergeOutcome, OperationHeadsSnapshot, OperationJournalRecord,
             OperationRecord, RB05_WORKFLOW_STATE_SOURCE_TABLES,
@@ -50,7 +51,9 @@ use crate::{
             SourceCallLogRecord, SparseViewSnapshot, WorkingDirtyEntryRecord,
             WorkingDirtyMetaRecord, WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome,
             WorkspaceRecordKind, WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentRecord,
-            WorktreeIntentWrite, WorktreeLifecycleRecord, invert_ended_at, normalize_op_heads,
+            WorktreeIntentWrite, WorktreeLifecycleRecord, invert_ended_at,
+            memory_outcome_rank_weight, memory_recall_directory_prefixes,
+            memory_recall_rank_descendant_ranges, normalize_op_heads,
             validate_ai_decision_proposal, validate_ai_final_decision,
             validate_ai_index_intent_context_frame, validate_ai_index_intent_plan,
             validate_ai_index_intent_task, validate_ai_index_plan_step_task,
@@ -64,8 +67,10 @@ use crate::{
             validate_bisect_state, validate_bridge_operation_id, validate_change_identity,
             validate_change_predecessor, validate_change_revision, validate_layer_path_record,
             validate_layer_record, validate_memory_code_path, validate_memory_episode,
-            validate_memory_episode_evidence, validate_memory_episode_path,
-            validate_memory_projection_state, validate_no_nul, validate_operation_journal,
+            validate_memory_episode_bundles, validate_memory_episode_evidence,
+            validate_memory_episode_path, validate_memory_projection_state,
+            validate_memory_recall_limit, validate_memory_recall_path,
+            validate_memory_recall_scan_budget, validate_no_nul, validate_operation_journal,
             validate_operation_record, validate_opt_hex_oid, validate_opt_no_nul,
             validate_rebase_state, validate_sequence_state, validate_source_call_log,
             validate_working_dirty_entry, validate_working_dirty_meta, validate_workspace_record,
@@ -5393,6 +5398,373 @@ impl GitStateStore for RedbGitStateStore {
         .await
     }
 
+    async fn project_memory_episodes_atomic(
+        &self,
+        bundles: &[MemoryEpisodeBundle],
+    ) -> StorageResult<()> {
+        validate_memory_episode_bundles(bundles, None)?;
+        if bundles.is_empty() {
+            return Ok(());
+        }
+        let owned_bundles = bundles.to_vec();
+        self.run_write_conditional(move |wtx| {
+            apply_memory_projection_write_in_wtx(wtx, None, &owned_bundles, &[])?;
+            Ok((true, ()))
+        })
+        .await
+    }
+
+    async fn replace_memory_projection_atomic(
+        &self,
+        repo_id: &str,
+        scope: MemoryProjectionReplaceScope,
+        bundles: &[MemoryEpisodeBundle],
+        states: &[MemoryProjectionStateRecord],
+    ) -> StorageResult<()> {
+        validate_non_empty_identifier(repo_id, "memory projection repo_id")?;
+        if let MemoryProjectionReplaceScope::EpisodeIds(ids) = &scope {
+            for id in ids {
+                validate_non_empty_identifier(id, "memory projection delete episode_id")?;
+            }
+        }
+        validate_memory_episode_bundles(bundles, Some(repo_id))?;
+        for state in states {
+            validate_memory_projection_state(state)?;
+            if state.repo_id != repo_id {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "memory_projection_state repo_id mismatch: expected `{repo_id}`, got `{}`",
+                        state.repo_id
+                    ),
+                });
+            }
+        }
+
+        let rid = repo_id.to_string();
+        let owned_bundles = bundles.to_vec();
+        let owned_states = states.to_vec();
+        self.run_write_conditional(move |wtx| {
+            apply_memory_projection_write_in_wtx(
+                wtx,
+                Some((rid.as_str(), &scope)),
+                &owned_bundles,
+                &owned_states,
+            )?;
+            Ok((true, ()))
+        })
+        .await
+    }
+
+    async fn recall_memory_episodes_by_path_with_budget(
+        &self,
+        repo_id: &str,
+        normalized_query_path: &[u8],
+        limit: usize,
+        max_scan_candidates: usize,
+    ) -> StorageResult<Vec<MemoryPathRecallMatch>> {
+        validate_non_empty_identifier(repo_id, "memory recall repo_id")?;
+        validate_memory_recall_path(normalized_query_path)?;
+        validate_memory_recall_limit(limit)?;
+        validate_memory_recall_scan_budget(max_scan_candidates)?;
+        if normalized_query_path.is_empty() || normalized_query_path[0] == b'/' {
+            return Ok(Vec::new());
+        }
+
+        let rid = repo_id.to_string();
+        let query = normalized_query_path.to_vec();
+        self.run_read(move |rtx| {
+            let Some(idx_table) = open_opt_table(rtx, MEMORY_BY_PATH_TABLE, "open MEMORY_BY_PATH")?
+            else {
+                return Ok(Vec::new());
+            };
+            let Some(path_table) =
+                open_opt_table(rtx, MEMORY_EPISODE_PATH_TABLE, "open memory_episode_path")?
+            else {
+                return Ok(Vec::new());
+            };
+            let Some(ep_table) = open_opt_table(rtx, MEMORY_EPISODE_TABLE, "open memory_episode")?
+            else {
+                return Ok(Vec::new());
+            };
+
+            #[derive(Debug, Clone, Eq, PartialEq)]
+            struct RankHeapEntry {
+                ended_at: i64,
+                outcome_weight: u8,
+                episode_id: String,
+                matched_code_path: Vec<u8>,
+            }
+
+            impl Ord for RankHeapEntry {
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                    // Max-heap places the WORST top-k candidate at `peek()` so eviction is O(log k).
+                    // Worse = smaller ended_at, smaller outcome_weight, larger episode_id.
+                    other
+                        .ended_at
+                        .cmp(&self.ended_at)
+                        .then_with(|| other.outcome_weight.cmp(&self.outcome_weight))
+                        .then_with(|| self.episode_id.cmp(&other.episode_id))
+                }
+            }
+
+            impl PartialOrd for RankHeapEntry {
+                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+
+            let initial_cap = limit.min(64);
+            let mut accepted_ids: HashSet<String> = HashSet::with_capacity(initial_cap);
+            let mut winner_keys: Vec<(usize, String, Vec<u8>)> = Vec::with_capacity(initial_cap);
+            let mut scanned_candidates: usize = 0;
+
+            let charge_scan_candidate = |scanned: &mut usize| -> StorageResult<()> {
+                *scanned = scanned.saturating_add(1);
+                if *scanned > max_scan_candidates {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: format!(
+                            "memory recall candidate scan exceeded budget of {max_scan_candidates} path entries"
+                        ),
+                    });
+                }
+                Ok(())
+            };
+
+            // Rank 0: exact path match on `MEMORY_BY_PATH_TABLE`, bounded by
+            // `max_scan_candidates`. We do not early-stop mid-rank on the index
+            // `ended_at` because ranking orders by `episode.ended_at`, which may
+            // differ if a path row carries a mismatched timestamp.
+            {
+                let mut heap: BinaryHeap<RankHeapEntry> = BinaryHeap::with_capacity(initial_cap);
+                let range = idx_table
+                    .range((query.as_slice(), 0u64, "")..)
+                    .map_err(|err| map_redb_storage_err(err, "scan MEMORY_BY_PATH exact"))?;
+                for entry in range {
+                    let (k, _) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read MEMORY_BY_PATH exact"))?;
+                    let (found_path, _found_inv_ts, ep_id) = k.value();
+                    if found_path != query.as_slice() {
+                        break;
+                    }
+                    charge_scan_candidate(&mut scanned_candidates)?;
+                    let Some(ep_guard) = ep_table
+                        .get(ep_id)
+                        .map_err(|err| map_redb_storage_err(err, "get memory_episode recall"))?
+                    else {
+                        continue;
+                    };
+                    let ep: MemoryEpisodeRecord =
+                        decode_versioned(ep_guard.value(), GIT_STATE_CODEC_VERSION)?;
+                    if ep.repo_id != rid {
+                        continue;
+                    }
+                    let cand = RankHeapEntry {
+                        ended_at: ep.ended_at,
+                        outcome_weight: memory_outcome_rank_weight(ep.outcome),
+                        episode_id: ep.episode_id,
+                        matched_code_path: found_path.to_vec(),
+                    };
+                    if heap.len() < limit {
+                        heap.push(cand);
+                    } else if heap.peek().is_some_and(|worst| cand < *worst) {
+                        let _ = heap.pop();
+                        heap.push(cand);
+                    }
+                }
+                let mut ranked = heap.into_vec();
+                ranked.sort();
+                for entry in ranked {
+                    accepted_ids.insert(entry.episode_id.clone());
+                    winner_keys.push((0usize, entry.episode_id, entry.matched_code_path));
+                }
+            }
+
+            // Ranks 1..=depth: direct directory (`rank = 1`) followed by
+            // nearest-to-farthest ancestor directories (`rank = 2..`). Stops as
+            // soon as `winner_keys.len() >= limit` without scanning farther ancestors.
+            if winner_keys.len() < limit {
+                let prefixes = memory_recall_directory_prefixes(&query);
+                for (idx, &(rank, prefix)) in prefixes.iter().enumerate() {
+                    if winner_keys.len() >= limit {
+                        break;
+                    }
+                    let remaining = limit - winner_keys.len();
+                    let rank_cap = remaining.min(64);
+                    let mut heap: BinaryHeap<RankHeapEntry> = BinaryHeap::with_capacity(rank_cap);
+                    let mut heap_ids: HashSet<String> = HashSet::with_capacity(rank_cap);
+
+                    // Helper closure to evaluate one `(found_path, ep_id)` in ascending
+                    // `code_path` order while keeping at most `remaining` candidates in memory.
+                    let mut consider = |found_path: &[u8], ep_id: &str| -> StorageResult<()> {
+                        if accepted_ids.contains(ep_id) || heap_ids.contains(ep_id) {
+                            return Ok(());
+                        }
+                        let Some(ep_guard) = ep_table.get(ep_id).map_err(|err| {
+                            map_redb_storage_err(err, "get memory_episode recall")
+                        })?
+                        else {
+                            return Ok(());
+                        };
+                        let ep: MemoryEpisodeRecord =
+                            decode_versioned(ep_guard.value(), GIT_STATE_CODEC_VERSION)?;
+                        if ep.repo_id != rid {
+                            return Ok(());
+                        }
+                        let outcome_weight = memory_outcome_rank_weight(ep.outcome);
+                        if heap.len() == remaining {
+                            let beats_worst = heap.peek().is_some_and(|worst| {
+                                ep.ended_at
+                                    .cmp(&worst.ended_at)
+                                    .then_with(|| outcome_weight.cmp(&worst.outcome_weight))
+                                    .then_with(|| worst.episode_id.cmp(&ep.episode_id))
+                                    .is_gt()
+                            });
+                            if !beats_worst {
+                                return Ok(());
+                            }
+                            if let Some(evicted) = heap.pop() {
+                                heap_ids.remove(&evicted.episode_id);
+                            }
+                        }
+                        heap_ids.insert(ep.episode_id.clone());
+                        heap.push(RankHeapEntry {
+                            ended_at: ep.ended_at,
+                            outcome_weight,
+                            episode_id: ep.episode_id,
+                            matched_code_path: found_path.to_vec(),
+                        });
+                        Ok(())
+                    };
+
+                    // For ancestor ranks (`rank >= 2`), check exact `code_path == prefix`
+                    // before descendants so lexicographically smaller `prefix`
+                    // always wins over `prefix/...`.
+                    if rank >= 2 {
+                        let exact_range = idx_table.range((prefix, 0u64, "")..).map_err(|err| {
+                            map_redb_storage_err(err, "scan MEMORY_BY_PATH ancestor exact")
+                        })?;
+                        for entry in exact_range {
+                            let (k, _) = entry.map_err(|err| {
+                                map_redb_storage_err(err, "read MEMORY_BY_PATH ancestor exact")
+                            })?;
+                            let (found_path, _, ep_id) = k.value();
+                            if found_path != prefix {
+                                break;
+                            }
+                            charge_scan_candidate(&mut scanned_candidates)?;
+                            consider(found_path, ep_id)?;
+                        }
+                    }
+
+                    // Range scan `[prefix/, prefix0)` minus any narrower subtree already
+                    // scanned in strictly better ranks, in strictly ascending byte order.
+                    let prev_prefix = if idx > 0 {
+                        Some(prefixes[idx - 1].1)
+                    } else {
+                        None
+                    };
+                    for (lower, upper) in memory_recall_rank_descendant_ranges(prefix, prev_prefix)
+                    {
+                        let prefix_range = idx_table
+                            .range((lower.as_slice(), 0u64, "")..(upper.as_slice(), 0u64, ""))
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "scan MEMORY_BY_PATH directory prefix")
+                            })?;
+                        for entry in prefix_range {
+                            let (k, _) = entry.map_err(|err| {
+                                map_redb_storage_err(err, "read MEMORY_BY_PATH directory prefix")
+                            })?;
+                            let (found_path, _, ep_id) = k.value();
+                            charge_scan_candidate(&mut scanned_candidates)?;
+                            consider(found_path, ep_id)?;
+                        }
+                    }
+
+                    let mut ranked = heap.into_vec();
+                    ranked.sort();
+                    for entry in ranked {
+                        accepted_ids.insert(entry.episode_id.clone());
+                        winner_keys.push((rank, entry.episode_id, entry.matched_code_path));
+                    }
+                }
+            }
+
+            if winner_keys.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            // Hydrate full episode + evidence + paths ONLY for the `<= limit` winners.
+            let ev_table = open_opt_table(
+                rtx,
+                MEMORY_EPISODE_EVIDENCE_TABLE,
+                "open memory_episode_evidence",
+            )?;
+            let mut results = Vec::with_capacity(winner_keys.len());
+            for (match_rank, ep_id, matched_code_path) in winner_keys {
+                let ep_guard = ep_table
+                    .get(ep_id.as_str())
+                    .map_err(|err| map_redb_storage_err(err, "hydrate winning memory_episode"))?
+                    .ok_or_else(|| StorageBackendError::BackendInternal {
+                        detail: "winning memory_episode disappeared within read transaction"
+                            .to_string(),
+                    })?;
+                let episode: MemoryEpisodeRecord =
+                    decode_versioned(ep_guard.value(), GIT_STATE_CODEC_VERSION)?;
+
+                let matched_guard = path_table
+                    .get((ep_id.as_str(), matched_code_path.as_slice()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "hydrate matched memory_episode_path")
+                    })?
+                    .ok_or_else(|| StorageBackendError::BackendInternal {
+                        detail: "MEMORY_BY_PATH references missing memory_episode_path row"
+                            .to_string(),
+                    })?;
+                let matched_path: MemoryEpisodePathRecord =
+                    decode_versioned(matched_guard.value(), GIT_STATE_CODEC_VERSION)?;
+
+                let mut evidence = Vec::new();
+                if let Some(ref ev_tbl) = ev_table {
+                    let ev_range = ev_tbl
+                        .range((ep_id.as_str(), i64::MIN)..=(ep_id.as_str(), i64::MAX))
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "hydrate memory_episode_evidence")
+                        })?;
+                    for entry in ev_range {
+                        let (_, v) = entry.map_err(|err| {
+                            map_redb_storage_err(err, "read memory_episode_evidence")
+                        })?;
+                        evidence.push(decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?);
+                    }
+                }
+
+                let mut paths = Vec::new();
+                let ep_path_range = path_table
+                    .range((ep_id.as_str(), &[][..])..)
+                    .map_err(|err| map_redb_storage_err(err, "hydrate memory_episode_path"))?;
+                for entry in ep_path_range {
+                    let (k, v) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read memory_episode_path"))?;
+                    if k.value().0 != ep_id {
+                        break;
+                    }
+                    paths.push(decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?);
+                }
+
+                results.push(MemoryPathRecallMatch {
+                    match_rank,
+                    matched_path,
+                    episode,
+                    evidence,
+                    paths,
+                });
+            }
+
+            Ok(results)
+        })
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // RB-05b AC4: Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
     // -------------------------------------------------------------------------
@@ -5944,6 +6316,320 @@ fn ensure_memory_episode_exists_in_wtx(
     Ok(())
 }
 
+fn apply_memory_projection_write_in_wtx(
+    wtx: &WriteTransaction,
+    replace_scope: Option<(&str, &MemoryProjectionReplaceScope)>,
+    bundles: &[MemoryEpisodeBundle],
+    states: &[MemoryProjectionStateRecord],
+) -> StorageResult<()> {
+    let mut ids_to_delete: BTreeSet<String> = BTreeSet::new();
+
+    if let Some((repo_id, scope)) = replace_scope {
+        let ep_table = wtx
+            .open_table(MEMORY_EPISODE_TABLE)
+            .map_err(|err| map_redb_table_err(err, "open memory_episode"))?;
+        match scope {
+            MemoryProjectionReplaceScope::AllForRepo => {
+                for entry in ep_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "scan memory_episode for repo"))?
+                {
+                    let (_, v) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read memory_episode for repo"))?;
+                    let rec: MemoryEpisodeRecord =
+                        decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    if rec.repo_id == repo_id {
+                        ids_to_delete.insert(rec.episode_id);
+                    }
+                }
+            }
+            MemoryProjectionReplaceScope::BySourceKind(kind) => {
+                for entry in ep_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "scan memory_episode for source"))?
+                {
+                    let (_, v) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read memory_episode for source")
+                    })?;
+                    let rec: MemoryEpisodeRecord =
+                        decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    if rec.repo_id == repo_id && rec.source_kind == *kind {
+                        ids_to_delete.insert(rec.episode_id);
+                    }
+                }
+            }
+            MemoryProjectionReplaceScope::EpisodeIds(ids) => {
+                for id in ids {
+                    if let Some(g) = ep_table
+                        .get(id.as_str())
+                        .map_err(|err| map_redb_storage_err(err, "get memory_episode for delete"))?
+                    {
+                        let rec: MemoryEpisodeRecord =
+                            decode_versioned(g.value(), GIT_STATE_CODEC_VERSION)?;
+                        if rec.repo_id == repo_id {
+                            ids_to_delete.insert(rec.episode_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for bundle in bundles {
+        ids_to_delete.insert(bundle.episode.episode_id.clone());
+    }
+
+    if !ids_to_delete.is_empty() {
+        // 1. Cascade delete `memory_episode_evidence`.
+        {
+            let mut ev_table = wtx
+                .open_table(MEMORY_EPISODE_EVIDENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_evidence"))?;
+            for eid in &ids_to_delete {
+                let mut ords = Vec::new();
+                {
+                    let range = ev_table
+                        .range((eid.as_str(), i64::MIN)..=(eid.as_str(), i64::MAX))
+                        .map_err(|err| map_redb_storage_err(err, "scan memory_episode_evidence"))?;
+                    for entry in range {
+                        let (k, _) = entry.map_err(|err| {
+                            map_redb_storage_err(err, "read memory_episode_evidence")
+                        })?;
+                        ords.push(k.value().1);
+                    }
+                }
+                for ord in ords {
+                    let _ = ev_table.remove((eid.as_str(), ord)).map_err(|err| {
+                        map_redb_storage_err(err, "delete memory_episode_evidence")
+                    })?;
+                }
+            }
+        }
+
+        // 2. Cascade delete `memory_episode_path` + same-tx `MEMORY_BY_PATH` index.
+        {
+            let mut path_table = wtx
+                .open_table(MEMORY_EPISODE_PATH_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_path"))?;
+            let mut idx_table = wtx
+                .open_table(MEMORY_BY_PATH_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open MEMORY_BY_PATH"))?;
+            for eid in &ids_to_delete {
+                let mut to_remove: Vec<(Vec<u8>, u64)> = Vec::new();
+                {
+                    let range = path_table
+                        .range((eid.as_str(), &[][..])..)
+                        .map_err(|err| map_redb_storage_err(err, "scan memory_episode_path"))?;
+                    for entry in range {
+                        let (k, v) = entry
+                            .map_err(|err| map_redb_storage_err(err, "read memory_episode_path"))?;
+                        if k.value().0 != eid.as_str() {
+                            break;
+                        }
+                        let rec: MemoryEpisodePathRecord =
+                            decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                        to_remove.push((rec.code_path, invert_ended_at(rec.ended_at)));
+                    }
+                }
+                for (code_path, inv_ts) in to_remove {
+                    let _ = path_table
+                        .remove((eid.as_str(), code_path.as_slice()))
+                        .map_err(|err| map_redb_storage_err(err, "delete memory_episode_path"))?;
+                    let _ = idx_table
+                        .remove((code_path.as_slice(), inv_ts, eid.as_str()))
+                        .map_err(|err| map_redb_storage_err(err, "delete MEMORY_BY_PATH"))?;
+                }
+            }
+        }
+
+        // 3. Cascade delete `memory_episode_search_doc` in a single pass.
+        {
+            let mut doc_table = wtx
+                .open_table(MEMORY_EPISODE_SEARCH_DOC_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_search_doc"))?;
+            let mut rowids_to_remove = Vec::new();
+            {
+                for entry in doc_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "scan memory_episode_search_doc"))?
+                {
+                    let (k, v) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read memory_episode_search_doc")
+                    })?;
+                    let rec: MemoryEpisodeSearchDocRecord =
+                        decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    if ids_to_delete.contains(&rec.episode_id) {
+                        rowids_to_remove.push(k.value());
+                    }
+                }
+            }
+            for rid in rowids_to_remove {
+                let _ = doc_table
+                    .remove(rid)
+                    .map_err(|err| map_redb_storage_err(err, "delete memory_episode_search_doc"))?;
+            }
+        }
+
+        // 4. Delete `memory_episode` rows.
+        {
+            let mut ep_table = wtx
+                .open_table(MEMORY_EPISODE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode"))?;
+            for eid in &ids_to_delete {
+                let _ = ep_table
+                    .remove(eid.as_str())
+                    .map_err(|err| map_redb_storage_err(err, "delete memory_episode"))?;
+            }
+        }
+    }
+
+    if !bundles.is_empty() {
+        // Enforce SQLite's `UNIQUE(repo_id, source_kind, source_key)` against
+        // surviving rows before writing any replacement rows.
+        {
+            let incoming_keys: BTreeSet<(&str, &str, &str)> = bundles
+                .iter()
+                .map(|b| {
+                    (
+                        b.episode.repo_id.as_str(),
+                        b.episode.source_kind.as_str(),
+                        b.episode.source_key.as_str(),
+                    )
+                })
+                .collect();
+            let mut ep_table = wtx
+                .open_table(MEMORY_EPISODE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode"))?;
+            {
+                for entry in ep_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "scan memory_episode unique"))?
+                {
+                    let (_, v) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read memory_episode unique"))?;
+                    let existing: MemoryEpisodeRecord =
+                        decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    if incoming_keys.contains(&(
+                        existing.repo_id.as_str(),
+                        existing.source_kind.as_str(),
+                        existing.source_key.as_str(),
+                    )) {
+                        return Err(StorageBackendError::BackendInternal {
+                            detail:
+                                "duplicate (repo_id, source_kind, source_key) in memory_episode"
+                                    .to_string(),
+                        });
+                    }
+                }
+            }
+            for bundle in bundles {
+                let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &bundle.episode)?;
+                ep_table
+                    .insert(bundle.episode.episode_id.as_str(), bytes.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "insert memory_episode"))?;
+            }
+        }
+
+        // Insert evidence edges.
+        {
+            let mut ev_table = wtx
+                .open_table(MEMORY_EPISODE_EVIDENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_evidence"))?;
+            for bundle in bundles {
+                for ev in &bundle.evidence {
+                    let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, ev)?;
+                    ev_table
+                        .insert((ev.episode_id.as_str(), ev.ordinal), bytes.as_slice())
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "insert memory_episode_evidence")
+                        })?;
+                }
+            }
+        }
+
+        // Insert code paths + `MEMORY_BY_PATH` secondary index entries.
+        {
+            let mut path_table = wtx
+                .open_table(MEMORY_EPISODE_PATH_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_path"))?;
+            let mut idx_table = wtx
+                .open_table(MEMORY_BY_PATH_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open MEMORY_BY_PATH"))?;
+            let marker = encode_versioned(GIT_STATE_CODEC_VERSION, &UnitMarker)?;
+            for bundle in bundles {
+                for path in &bundle.paths {
+                    let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, path)?;
+                    path_table
+                        .insert(
+                            (path.episode_id.as_str(), path.code_path.as_slice()),
+                            bytes.as_slice(),
+                        )
+                        .map_err(|err| map_redb_storage_err(err, "insert memory_episode_path"))?;
+                    idx_table
+                        .insert(
+                            (
+                                path.code_path.as_slice(),
+                                invert_ended_at(path.ended_at),
+                                path.episode_id.as_str(),
+                            ),
+                            marker.as_slice(),
+                        )
+                        .map_err(|err| map_redb_storage_err(err, "insert MEMORY_BY_PATH"))?;
+                }
+            }
+        }
+
+        // Insert search documents with monotonic rowids.
+        {
+            let mut doc_table = wtx
+                .open_table(MEMORY_EPISODE_SEARCH_DOC_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open memory_episode_search_doc"))?;
+            let mut next_rowid = doc_table
+                .last()
+                .map_err(|err| {
+                    map_redb_storage_err(err, "read last memory_episode_search_doc rowid")
+                })?
+                .map(|(k, _)| k.value())
+                .unwrap_or(0);
+            for bundle in bundles {
+                next_rowid = next_rowid.checked_add(1).ok_or_else(|| {
+                    StorageBackendError::BackendInternal {
+                        detail: "memory_episode_search_doc rowid overflowed i64".to_string(),
+                    }
+                })?;
+                let rec = MemoryEpisodeSearchDocRecord {
+                    rowid: next_rowid,
+                    episode_id: bundle.episode.episode_id.clone(),
+                    title: bundle.episode.title.clone(),
+                    body: bundle.episode.body.clone(),
+                    paths_text: bundle.paths_text.clone(),
+                };
+                let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &rec)?;
+                doc_table
+                    .insert(next_rowid, bytes.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "insert memory_episode_search_doc"))?;
+            }
+        }
+    }
+
+    if !states.is_empty() {
+        let mut state_table = wtx
+            .open_table(MEMORY_PROJECTION_STATE_TABLE)
+            .map_err(|err| map_redb_table_err(err, "open memory_projection_state"))?;
+        for state in states {
+            let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, state)?;
+            state_table
+                .insert(
+                    (state.repo_id.as_str(), state.source_kind.as_str()),
+                    bytes.as_slice(),
+                )
+                .map_err(|err| map_redb_storage_err(err, "upsert memory_projection_state"))?;
+        }
+    }
+
+    Ok(())
+}
+
 fn delete_str_pair_prefix(
     wtx: &WriteTransaction,
     def: TableDefinition<'static, (&'static str, &'static str), &'static [u8]>,
@@ -6037,4 +6723,219 @@ fn clear_latest_for_thread<T: Serialize + serde::de::DeserializeOwned>(
             .map_err(|err| map_redb_storage_err(err, label))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod memory_bounded_recall_tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::storage::git_state_store::{
+        MemoryEvidenceKind, MemoryLinkConfidence, MemoryOutcome, MemoryPathChangeKind,
+        MemoryResolutionStatus,
+    };
+
+    #[tokio::test]
+    async fn redb_recall_skips_unrelated_and_beyond_limit_episodes_and_children() {
+        let dir = tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.redb");
+        let repo_id = "repo-redb-bounded-proof";
+        let valid_oid = "b".repeat(40);
+
+        {
+            let store = RedbGitStateStore::create(&redb_path).expect("create redb store");
+            let mut bundles = Vec::new();
+            for i in 0..40i64 {
+                let eid = format!("ep-hot-{i:02}");
+                let ended_at = 1000 + i;
+                bundles.push(MemoryEpisodeBundle {
+                    episode: MemoryEpisodeRecord {
+                        episode_id: eid.clone(),
+                        repo_id: repo_id.to_string(),
+                        source_kind: MemorySourceKind::Commit,
+                        source_key: format!("k-hot-{i:02}"),
+                        outcome: MemoryOutcome::Succeeded,
+                        actor: None,
+                        started_at: ended_at - 10,
+                        ended_at,
+                        anchor_commit: Some(valid_oid.clone()),
+                        change_id: None,
+                        title: format!("hot {i}"),
+                        body: format!("body {i}"),
+                        content_digest: format!("dig-hot-{i}"),
+                        producer: "derived-v1".to_string(),
+                        rules_version: 1,
+                    },
+                    evidence: vec![MemoryEpisodeEvidenceRecord {
+                        episode_id: eid.clone(),
+                        ordinal: 0,
+                        kind: MemoryEvidenceKind::Commit,
+                        ref_id: valid_oid.clone(),
+                        link_confidence: MemoryLinkConfidence::Identity,
+                        resolution_status: MemoryResolutionStatus::Resolved,
+                    }],
+                    paths: vec![MemoryEpisodePathRecord {
+                        episode_id: eid,
+                        code_path: b"hot.rs".to_vec(),
+                        change_kind: MemoryPathChangeKind::Modified,
+                        blob_oid_at_end: Some(valid_oid.clone()),
+                        ended_at,
+                    }],
+                    paths_text: "hot.rs".to_string(),
+                });
+            }
+            for i in 0..30i64 {
+                let eid = format!("ep-other-{i:02}");
+                let ended_at = 5000 + i;
+                bundles.push(MemoryEpisodeBundle {
+                    episode: MemoryEpisodeRecord {
+                        episode_id: eid.clone(),
+                        repo_id: repo_id.to_string(),
+                        source_kind: MemorySourceKind::Commit,
+                        source_key: format!("k-other-{i:02}"),
+                        outcome: MemoryOutcome::Failed,
+                        actor: None,
+                        started_at: ended_at - 10,
+                        ended_at,
+                        anchor_commit: Some(valid_oid.clone()),
+                        change_id: None,
+                        title: format!("other {i}"),
+                        body: format!("body {i}"),
+                        content_digest: format!("dig-other-{i}"),
+                        producer: "derived-v1".to_string(),
+                        rules_version: 1,
+                    },
+                    evidence: vec![MemoryEpisodeEvidenceRecord {
+                        episode_id: eid.clone(),
+                        ordinal: 0,
+                        kind: MemoryEvidenceKind::Commit,
+                        ref_id: valid_oid.clone(),
+                        link_confidence: MemoryLinkConfidence::Identity,
+                        resolution_status: MemoryResolutionStatus::Resolved,
+                    }],
+                    paths: vec![MemoryEpisodePathRecord {
+                        episode_id: eid,
+                        code_path: format!("unrelated/file_{i:02}.rs").into_bytes(),
+                        change_kind: MemoryPathChangeKind::Added,
+                        blob_oid_at_end: Some(valid_oid.clone()),
+                        ended_at,
+                    }],
+                    paths_text: format!("unrelated/file_{i:02}.rs"),
+                });
+            }
+            for i in 0..30i64 {
+                let eid = format!("ep-desc-{i:02}");
+                let ended_at = 6000 + i;
+                bundles.push(MemoryEpisodeBundle {
+                    episode: MemoryEpisodeRecord {
+                        episode_id: eid.clone(),
+                        repo_id: repo_id.to_string(),
+                        source_kind: MemorySourceKind::Commit,
+                        source_key: format!("k-desc-{i:02}"),
+                        outcome: MemoryOutcome::Succeeded,
+                        actor: None,
+                        started_at: ended_at - 10,
+                        ended_at,
+                        anchor_commit: Some(valid_oid.clone()),
+                        change_id: None,
+                        title: format!("desc {i}"),
+                        body: format!("body {i}"),
+                        content_digest: format!("dig-desc-{i}"),
+                        producer: "derived-v1".to_string(),
+                        rules_version: 1,
+                    },
+                    evidence: vec![MemoryEpisodeEvidenceRecord {
+                        episode_id: eid.clone(),
+                        ordinal: 0,
+                        kind: MemoryEvidenceKind::Commit,
+                        ref_id: valid_oid.clone(),
+                        link_confidence: MemoryLinkConfidence::Identity,
+                        resolution_status: MemoryResolutionStatus::Resolved,
+                    }],
+                    paths: vec![MemoryEpisodePathRecord {
+                        episode_id: eid,
+                        code_path: format!("hot.rs/child_{i:02}.rs").into_bytes(),
+                        change_kind: MemoryPathChangeKind::Added,
+                        blob_oid_at_end: Some(valid_oid.clone()),
+                        ended_at,
+                    }],
+                    paths_text: format!("hot.rs/child_{i:02}.rs"),
+                });
+            }
+            store
+                .project_memory_episodes_atomic(&bundles)
+                .await
+                .expect("project atomic batch");
+        }
+
+        // Corrupt ALL unrelated and lower-rank descendant episodes (both
+        // `MEMORY_EPISODE_TABLE` and `MEMORY_EPISODE_EVIDENCE_TABLE`), plus the
+        // 30 oldest beyond-limit `hot.rs` evidence child rows (indices 0..30;
+        // top-5 are 35..40). Any full-table scan, missing inter-rank early-stop,
+        // or unbounded child hydration will immediately fail to decode these bytes.
+        {
+            let db = Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin raw write");
+            {
+                let mut ep_tbl = wtx.open_table(MEMORY_EPISODE_TABLE).expect("ep tbl");
+                let mut ev_tbl = wtx
+                    .open_table(MEMORY_EPISODE_EVIDENCE_TABLE)
+                    .expect("ev tbl");
+                let corrupt: &[u8] = b"\xff\xffCORRUPT";
+                for i in 0..30i64 {
+                    let hot_id = format!("ep-hot-{i:02}");
+                    ev_tbl
+                        .insert((hot_id.as_str(), 0i64), corrupt)
+                        .expect("poison hot ev");
+
+                    let other_id = format!("ep-other-{i:02}");
+                    ep_tbl
+                        .insert(other_id.as_str(), corrupt)
+                        .expect("poison other");
+                    ev_tbl
+                        .insert((other_id.as_str(), 0i64), corrupt)
+                        .expect("poison other ev");
+
+                    let desc_id = format!("ep-desc-{i:02}");
+                    ep_tbl
+                        .insert(desc_id.as_str(), corrupt)
+                        .expect("poison desc");
+                    ev_tbl
+                        .insert((desc_id.as_str(), 0i64), corrupt)
+                        .expect("poison desc ev");
+                }
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbGitStateStore::open_read_only(&redb_path).expect("reopen ro");
+        // Confirm an unbounded full scan fails on the poisoned rows.
+        assert!(
+            ro.list_memory_episodes(repo_id).await.is_err(),
+            "full episode scan must hit poisoned rows"
+        );
+
+        // Bounded indexed recall for `hot.rs` with `limit = 5` must SUCCEED
+        // without touching any poisoned beyond-limit or unrelated rows!
+        let hits = ro
+            .recall_memory_episodes_by_path(repo_id, b"hot.rs", 5)
+            .await
+            .expect("bounded path recall must never touch poisoned beyond-limit/unrelated rows");
+        let got_ids: Vec<&str> = hits.iter().map(|m| m.episode.episode_id.as_str()).collect();
+        assert_eq!(
+            got_ids,
+            vec![
+                "ep-hot-39",
+                "ep-hot-38",
+                "ep-hot-37",
+                "ep-hot-36",
+                "ep-hot-35"
+            ]
+        );
+        for hit in &hits {
+            assert_eq!(hit.match_rank, 0);
+            assert_eq!(hit.evidence.len(), 1);
+            assert_eq!(hit.paths.len(), 1);
+        }
+    }
 }

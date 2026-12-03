@@ -58,31 +58,32 @@ use crate::{
             AgentAuditLogRecord, AgentBridgeCheckpointRecord, AgentBridgeEventRecord,
             AgentBridgeLinkRecord, AgentBridgeOperationRecord, AgentBridgeSessionRecord,
             AgentBridgeStore, AgentCaptureCloudBaseRecord, AgentCaptureIncarnationRecord,
-            AgentCheckpointPruneTombstoneRecord, AgentCheckpointRecord, AgentCoverageClaimRecord,
-            AgentCoverageConflictRecord, AgentCoverageRevisionRecord, AgentExportJobRecord,
-            AgentImportIdentityRecord, AgentImportTombstoneRecord, AgentSessionCommitRecord,
+            AgentCheckpointMemoryRecord, AgentCheckpointPruneTombstoneRecord,
+            AgentCheckpointRecord, AgentCoverageClaimRecord, AgentCoverageConflictRecord,
+            AgentCoverageRevisionRecord, AgentExportJobRecord, AgentImportIdentityRecord,
+            AgentImportTombstoneRecord, AgentSessionCommitRecord, AgentSessionMemoryRecord,
             AgentSessionRecord, AgentSubagentContentClaimRecord,
             AgentSubagentContentRevisionRecord, AgentSubagentLinkRecord, AgentUsageStatsRecord,
             AgentWorkspaceScopeAuditRecord, BRIDGE_SOURCE_DEEPSEEK_HARNESS, BridgeEventAppendInput,
             BridgeEventAppendOutcome, BridgeEventStatus, BridgeLinkWrite, BridgeSessionOpenInput,
-            BridgeSessionState, CAPTURE_SOURCE_TABLES, CaptureBatchItem, CaptureBatchOutcome,
-            CaptureBatchPayload, CaptureCatalogCopyReceiptRecord, CaptureHashKind,
-            CaptureQueueHighwater, CaptureQueueLane, CaptureSchemaVersionRecord, CaptureStore,
-            CaptureSubagentLinkState, MAX_BRIDGE_EVENT_PAYLOAD_BYTES, capture_sha256_hex,
-            invert_capture_timestamp, validate_agent_checkpoint_record,
-            validate_agent_session_record, validate_audit_log_record,
-            validate_bridge_checkpoint_record, validate_bridge_link_write,
-            validate_bridge_operation_record, validate_bridge_session_open,
-            validate_capture_batch_item, validate_checkpoint_prune_tombstone,
-            validate_cloud_base_record, validate_copy_receipt_record,
-            validate_coverage_claim_record, validate_coverage_conflict_record,
-            validate_coverage_revision_record, validate_export_job_record,
-            validate_import_identity_record, validate_import_tombstone_record,
-            validate_incarnation_record, validate_non_empty_no_nul, validate_schema_version_record,
-            validate_scope_immutability, validate_session_commit_record,
-            validate_subagent_content_claim, validate_subagent_content_revision,
-            validate_subagent_link_record, validate_usage_stats_record,
-            validate_workspace_scope_audit_record,
+            BridgeSessionState, CAPTURE_SOURCE_TABLES, CaptureAgentKind, CaptureBatchItem,
+            CaptureBatchOutcome, CaptureBatchPayload, CaptureCatalogCopyReceiptRecord,
+            CaptureHashKind, CaptureQueueHighwater, CaptureQueueLane, CaptureSchemaVersionRecord,
+            CaptureScopeState, CaptureSessionState, CaptureStore, CaptureSubagentLinkState,
+            MAX_BRIDGE_EVENT_PAYLOAD_BYTES, capture_sha256_hex, invert_capture_timestamp,
+            validate_agent_checkpoint_record, validate_agent_session_record,
+            validate_audit_log_record, validate_bridge_checkpoint_record,
+            validate_bridge_link_write, validate_bridge_operation_record,
+            validate_bridge_session_open, validate_capture_batch_item,
+            validate_checkpoint_prune_tombstone, validate_cloud_base_record,
+            validate_copy_receipt_record, validate_coverage_claim_record,
+            validate_coverage_conflict_record, validate_coverage_revision_record,
+            validate_export_job_record, validate_import_identity_record,
+            validate_import_tombstone_record, validate_incarnation_record,
+            validate_non_empty_no_nul, validate_schema_version_record, validate_scope_immutability,
+            validate_session_commit_record, validate_subagent_content_claim,
+            validate_subagent_content_revision, validate_subagent_link_record,
+            validate_usage_stats_record, validate_workspace_scope_audit_record,
         },
         codec::{decode_versioned, encode_versioned},
         error::{StorageBackendError, StorageResult},
@@ -271,6 +272,169 @@ struct BridgeLinkIndexEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TombstoneIndexEntry {
     tombstone_id: String,
+}
+
+/// Wire-compatible storage representation of `agent_session.state` in Redb.
+///
+/// Variants `0..=4` serialize identically in `postcard` to [`CaptureSessionState`],
+/// keeping all existing v1 records and external readers byte-for-byte compatible.
+/// Variant `5` (`Unknown(String)`) preserves any non-empty unrecognized future
+/// state string so Redb achieves parity with SQLite under `plan-20260926 DM-05`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum StoredCaptureSessionState {
+    Pending,
+    Active,
+    Condensed,
+    Stopped,
+    Quarantined,
+    Unknown(String),
+}
+
+impl StoredCaptureSessionState {
+    fn from_known(state: CaptureSessionState) -> Self {
+        match state {
+            CaptureSessionState::Pending => Self::Pending,
+            CaptureSessionState::Active => Self::Active,
+            CaptureSessionState::Condensed => Self::Condensed,
+            CaptureSessionState::Stopped => Self::Stopped,
+            CaptureSessionState::Quarantined => Self::Quarantined,
+        }
+    }
+
+    fn from_raw(raw: &str) -> StorageResult<Self> {
+        validate_non_empty_no_nul(raw, "agent_session.state")?;
+        Ok(match raw {
+            "pending" => Self::Pending,
+            "active" => Self::Active,
+            "condensed" => Self::Condensed,
+            "stopped" => Self::Stopped,
+            "quarantined" => Self::Quarantined,
+            other => Self::Unknown(other.to_string()),
+        })
+    }
+
+    fn into_raw_string(self) -> StorageResult<String> {
+        match self {
+            Self::Pending => Ok("pending".to_string()),
+            Self::Active => Ok("active".to_string()),
+            Self::Condensed => Ok("condensed".to_string()),
+            Self::Stopped => Ok("stopped".to_string()),
+            Self::Quarantined => Ok("quarantined".to_string()),
+            Self::Unknown(raw) => {
+                validate_non_empty_no_nul(&raw, "agent_session.state")?;
+                Ok(raw)
+            }
+        }
+    }
+
+    fn try_into_known(self) -> StorageResult<CaptureSessionState> {
+        match self {
+            Self::Pending => Ok(CaptureSessionState::Pending),
+            Self::Active => Ok(CaptureSessionState::Active),
+            Self::Condensed => Ok(CaptureSessionState::Condensed),
+            Self::Stopped => Ok(CaptureSessionState::Stopped),
+            Self::Quarantined => Ok(CaptureSessionState::Quarantined),
+            Self::Unknown(_) => Err(StorageBackendError::BackendInternal {
+                detail: "invalid agent_session.state value".to_string(),
+            }),
+        }
+    }
+}
+
+/// Wire-compatible storage mirror of [`AgentSessionRecord`] that can also
+/// round-trip unrecognized future `agent_session.state` strings.
+///
+/// Field declaration order and types (except `state`) MUST remain identical to
+/// [`AgentSessionRecord`] because `postcard` encodes struct fields positionally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredAgentSessionRecord {
+    session_id: String,
+    agent_kind: CaptureAgentKind,
+    provider_session_id: String,
+    thread_id: Option<String>,
+    state: StoredCaptureSessionState,
+    working_dir: String,
+    worktree_id: Option<String>,
+    parent_commit: Option<String>,
+    parent_session_id: Option<String>,
+    metadata_json: String,
+    redaction_report: String,
+    started_at: i64,
+    last_event_at: i64,
+    stopped_at: Option<i64>,
+    schema_version: i64,
+    sync_revision: i64,
+    repo_id: Option<String>,
+    workspace_id: Option<String>,
+    workspace_fence: Option<i64>,
+    scope_state: CaptureScopeState,
+}
+
+impl StoredAgentSessionRecord {
+    fn from_record(rec: &AgentSessionRecord, state: StoredCaptureSessionState) -> Self {
+        Self {
+            session_id: rec.session_id.clone(),
+            agent_kind: rec.agent_kind,
+            provider_session_id: rec.provider_session_id.clone(),
+            thread_id: rec.thread_id.clone(),
+            state,
+            working_dir: rec.working_dir.clone(),
+            worktree_id: rec.worktree_id.clone(),
+            parent_commit: rec.parent_commit.clone(),
+            parent_session_id: rec.parent_session_id.clone(),
+            metadata_json: rec.metadata_json.clone(),
+            redaction_report: rec.redaction_report.clone(),
+            started_at: rec.started_at,
+            last_event_at: rec.last_event_at,
+            stopped_at: rec.stopped_at,
+            schema_version: rec.schema_version,
+            sync_revision: rec.sync_revision,
+            repo_id: rec.repo_id.clone(),
+            workspace_id: rec.workspace_id.clone(),
+            workspace_fence: rec.workspace_fence,
+            scope_state: rec.scope_state,
+        }
+    }
+
+    fn try_into_session_record(self) -> StorageResult<AgentSessionRecord> {
+        Ok(AgentSessionRecord {
+            session_id: self.session_id,
+            agent_kind: self.agent_kind,
+            provider_session_id: self.provider_session_id,
+            thread_id: self.thread_id,
+            state: self.state.try_into_known()?,
+            working_dir: self.working_dir,
+            worktree_id: self.worktree_id,
+            parent_commit: self.parent_commit,
+            parent_session_id: self.parent_session_id,
+            metadata_json: self.metadata_json,
+            redaction_report: self.redaction_report,
+            started_at: self.started_at,
+            last_event_at: self.last_event_at,
+            stopped_at: self.stopped_at,
+            schema_version: self.schema_version,
+            sync_revision: self.sync_revision,
+            repo_id: self.repo_id,
+            workspace_id: self.workspace_id,
+            workspace_fence: self.workspace_fence,
+            scope_state: self.scope_state,
+        })
+    }
+
+    fn into_memory_record(self) -> StorageResult<AgentSessionMemoryRecord> {
+        validate_non_empty_no_nul(&self.session_id, "agent_session.session_id")?;
+        let state = self.state.into_raw_string()?;
+        Ok(AgentSessionMemoryRecord {
+            session_id: self.session_id,
+            agent_kind: self.agent_kind.as_str().to_string(),
+            state,
+            started_at: self.started_at,
+            last_event_at: self.last_event_at,
+            stopped_at: self.stopped_at,
+            sync_revision: self.sync_revision,
+            repo_id: self.repo_id,
+        })
+    }
 }
 
 enum RedbCaptureHandle {
@@ -657,6 +821,17 @@ fn ensure_not_tombstoned_by_session(
 }
 
 fn upsert_session_in_wtx(wtx: &WriteTransaction, rec: &AgentSessionRecord) -> StorageResult<()> {
+    let stored = StoredAgentSessionRecord::from_record(
+        rec,
+        StoredCaptureSessionState::from_known(rec.state),
+    );
+    upsert_stored_session_in_wtx(wtx, &stored)
+}
+
+fn upsert_stored_session_in_wtx(
+    wtx: &WriteTransaction,
+    rec: &StoredAgentSessionRecord,
+) -> StorageResult<()> {
     // RB-06c AC1: Enforce same-transaction agent_import_tombstone re-import rejection
     // on both (agent_kind, provider_session_id) and erased_session_id.
     ensure_not_tombstoned_by_provider(
@@ -681,7 +856,7 @@ fn upsert_session_in_wtx(wtx: &WriteTransaction, rec: &AgentSessionRecord) -> St
     let existing = sessions
         .get(rec.session_id.as_str())
         .map_err(|e| map_redb_storage_err(e, "read existing agent_session"))?
-        .map(|g| dec::<AgentSessionRecord>(g.value()))
+        .map(|g| dec::<StoredAgentSessionRecord>(g.value()))
         .transpose()?;
 
     // O(log N) UNIQUE(agent_kind, provider_session_id) enforcement
@@ -773,7 +948,7 @@ fn upsert_checkpoint_in_wtx(
                 detail: "agent_checkpoint foreign key violation: session_id not found".to_string(),
             });
         };
-        dec::<AgentSessionRecord>(raw.value())?
+        dec::<StoredAgentSessionRecord>(raw.value())?
     };
     ensure_not_tombstoned_by_provider(
         wtx,
@@ -2702,6 +2877,24 @@ impl RedbCaptureStore {
         self.write_tx_count.fetch_add(1, Ordering::Release);
     }
 
+    /// Persist an `agent_session` row with an explicit raw `state` string
+    /// (allowing forward-compatible unknown future states beyond
+    /// [`CaptureSessionState`] to round-trip in Redb with SQLite parity while
+    /// still failing closed on empty/NUL state strings).
+    pub async fn upsert_session_with_raw_state(
+        &self,
+        record: &AgentSessionRecord,
+        raw_state: &str,
+    ) -> StorageResult<()> {
+        validate_agent_session_record(record)?;
+        let state = StoredCaptureSessionState::from_raw(raw_state)?;
+        let stored = StoredAgentSessionRecord::from_record(record, state);
+        self.write_tx("upsert_session_with_raw_state", move |wtx| {
+            upsert_stored_session_in_wtx(wtx, &stored)
+        })
+        .await
+    }
+
     /// Read an `agent_session` inside an existing read transaction (used by
     /// frozen cross-store consistent snapshots).
     pub(crate) fn read_session_in_rtx(
@@ -2714,7 +2907,7 @@ impl RedbCaptureStore {
             .map_err(|e| map_redb_table_err(e, "open agent_session for snapshot read"))?;
         tbl.get(session_id)
             .map_err(|e| map_redb_storage_err(e, "get agent_session in snapshot"))?
-            .map(|g| dec(g.value()))
+            .map(|g| dec::<StoredAgentSessionRecord>(g.value())?.try_into_session_record())
             .transpose()
     }
 
@@ -3952,7 +4145,7 @@ impl CaptureStore for RedbCaptureStore {
                 .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
             tbl.get(sid.as_str())
                 .map_err(|e| map_redb_storage_err(e, "get agent_session"))?
-                .map(|g| dec(g.value()))
+                .map(|g| dec::<StoredAgentSessionRecord>(g.value())?.try_into_session_record())
                 .transpose()
         })
         .await
@@ -3977,10 +4170,103 @@ impl CaptureStore for RedbCaptureStore {
                     .get(sid)
                     .map_err(|e| map_redb_storage_err(e, "get session from index"))?
                 {
-                    out.push(dec(raw.value())?);
+                    let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                    out.push(stored.try_into_session_record()?);
                 }
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn list_sessions_for_memory(&self) -> StorageResult<Vec<AgentSessionMemoryRecord>> {
+        self.read_tx(|rtx| {
+            let by_time = rtx
+                .open_table(SESSIONS_BY_TIME_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
+            let sessions = rtx
+                .open_table(AGENT_SESSION_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
+            let mut out = Vec::new();
+            for entry in by_time
+                .iter()
+                .map_err(|e| map_redb_storage_err(e, "iter sessions_by_time"))?
+            {
+                let (k, _) = entry.map_err(|e| map_redb_storage_err(e, "read sessions_by_time"))?;
+                let sid = k.value().1;
+                if let Some(raw) = sessions
+                    .get(sid)
+                    .map_err(|e| map_redb_storage_err(e, "get session from index"))?
+                {
+                    let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                    out.push(stored.into_memory_record()?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_sessions_and_checkpoints_for_memory(
+        &self,
+    ) -> StorageResult<(
+        Vec<AgentSessionMemoryRecord>,
+        Vec<AgentCheckpointMemoryRecord>,
+    )> {
+        self.read_tx(|rtx| {
+            let by_time = rtx
+                .open_table(SESSIONS_BY_TIME_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
+            let sessions_tbl = rtx
+                .open_table(AGENT_SESSION_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
+            let mut sessions = Vec::new();
+            for entry in by_time
+                .iter()
+                .map_err(|e| map_redb_storage_err(e, "iter sessions_by_time"))?
+            {
+                let (k, _) = entry.map_err(|e| map_redb_storage_err(e, "read sessions_by_time"))?;
+                let sid = k.value().1;
+                if let Some(raw) = sessions_tbl
+                    .get(sid)
+                    .map_err(|e| map_redb_storage_err(e, "get session from index"))?
+                {
+                    let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                    sessions.push(stored.into_memory_record()?);
+                }
+            }
+
+            let cps_tbl = rtx
+                .open_table(AGENT_CHECKPOINT_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open agent_checkpoint"))?;
+            let mut checkpoints = Vec::new();
+            for entry in cps_tbl
+                .iter()
+                .map_err(|e| map_redb_storage_err(e, "iter agent_checkpoint"))?
+            {
+                let (_, raw) =
+                    entry.map_err(|e| map_redb_storage_err(e, "read agent_checkpoint"))?;
+                let cp: AgentCheckpointRecord = dec(raw.value())?;
+                validate_non_empty_no_nul(&cp.checkpoint_id, "agent_checkpoint.checkpoint_id")?;
+                validate_non_empty_no_nul(&cp.session_id, "agent_checkpoint.session_id")?;
+                checkpoints.push(AgentCheckpointMemoryRecord {
+                    checkpoint_id: cp.checkpoint_id,
+                    session_id: cp.session_id,
+                    scope: cp.scope.as_str().to_string(),
+                    parent_commit: cp.parent_commit,
+                    description: cp.description,
+                    created_at: cp.created_at,
+                    sync_revision: cp.sync_revision,
+                });
+            }
+            checkpoints.sort_by(|a, b| {
+                a.session_id
+                    .cmp(&b.session_id)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
+            });
+
+            Ok((sessions, checkpoints))
         })
         .await
     }
@@ -3996,7 +4282,7 @@ impl CaptureStore for RedbCaptureStore {
                 sessions
                     .remove(sid.as_str())
                     .map_err(|e| map_redb_storage_err(e, "remove agent_session"))?
-                    .map(|g| dec::<AgentSessionRecord>(g.value()))
+                    .map(|g| dec::<StoredAgentSessionRecord>(g.value()))
                     .transpose()?
             };
             let Some(sess) = existing else {
@@ -5369,5 +5655,224 @@ mod create_guard_tests {
             .await
             .expect("retry create after handoff cancellation must succeed");
         assert!(created.path().exists());
+    }
+
+    #[tokio::test]
+    async fn stored_agent_session_wire_parity_and_unknown_state_roundtrip() {
+        let base_rec = |sid: &str, state: CaptureSessionState| AgentSessionRecord {
+            session_id: sid.to_string(),
+            agent_kind: CaptureAgentKind::ClaudeCode,
+            provider_session_id: format!("prov-{sid}"),
+            thread_id: Some("t-1".to_string()),
+            state,
+            working_dir: "/repo".to_string(),
+            worktree_id: Some("wt-1".to_string()),
+            parent_commit: Some("1111111111111111111111111111111111111111".to_string()),
+            parent_session_id: None,
+            metadata_json: "{}".to_string(),
+            redaction_report: "{}".to_string(),
+            started_at: 100,
+            last_event_at: 200,
+            stopped_at: Some(200),
+            schema_version: 1,
+            sync_revision: 1,
+            repo_id: Some("repo-wire".to_string()),
+            workspace_id: Some("ws-1".to_string()),
+            workspace_fence: Some(1),
+            scope_state: CaptureScopeState::Scoped,
+        };
+
+        // 1. All 5 canonical variants serialize byte-for-byte identically between
+        // `AgentSessionRecord` and `StoredAgentSessionRecord`.
+        for state in [
+            CaptureSessionState::Pending,
+            CaptureSessionState::Active,
+            CaptureSessionState::Condensed,
+            CaptureSessionState::Stopped,
+            CaptureSessionState::Quarantined,
+        ] {
+            let rec = base_rec("s-wire", state);
+            let stored = StoredAgentSessionRecord::from_record(
+                &rec,
+                StoredCaptureSessionState::from_known(state),
+            );
+            let raw_public = enc(&rec).expect("encode AgentSessionRecord");
+            let raw_stored = enc(&stored).expect("encode StoredAgentSessionRecord");
+            assert_eq!(
+                raw_public, raw_stored,
+                "postcard wire bytes must match identically for {state:?}"
+            );
+            let decoded_back: AgentSessionRecord =
+                dec(&raw_stored).expect("decode stored bytes as AgentSessionRecord");
+            assert_eq!(decoded_back, rec);
+        }
+
+        // 2. Unknown future state round-trips through `list_sessions_for_memory`,
+        // while empty state fails closed and strict `list_sessions_by_started_desc`
+        // rejects unknown state identically to SQLite.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.gen-000001.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let empty_err = store
+            .upsert_session_with_raw_state(&base_rec("s-empty", CaptureSessionState::Active), "")
+            .await
+            .expect_err("empty raw state must fail closed");
+        assert!(
+            empty_err.to_string().contains("agent_session.state"),
+            "unexpected error for empty state: {empty_err}"
+        );
+
+        store
+            .upsert_session_with_raw_state(
+                &base_rec("s-future", CaptureSessionState::Active),
+                "future_state_v2",
+            )
+            .await
+            .expect("upsert unknown future state");
+
+        let mem_rows = store
+            .list_sessions_for_memory()
+            .await
+            .expect("list_sessions_for_memory must preserve unknown future state");
+        assert_eq!(mem_rows.len(), 1);
+        assert_eq!(mem_rows[0].session_id, "s-future");
+        assert_eq!(mem_rows[0].state, "future_state_v2");
+
+        let strict_err = store
+            .list_sessions_by_started_desc()
+            .await
+            .expect_err("strict typed listing must reject unknown state identically to SQLite");
+        assert!(
+            strict_err.to_string().contains("agent_session.state"),
+            "unexpected strict listing error: {strict_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_sessions_and_checkpoints_for_memory_bulk_single_pass() {
+        use crate::storage::capture_store::CaptureCheckpointScope;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.gen-000001.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let make_session = |id: &str, started_at: i64| AgentSessionRecord {
+            session_id: id.to_string(),
+            agent_kind: CaptureAgentKind::ClaudeCode,
+            provider_session_id: format!("prov-{id}"),
+            thread_id: None,
+            state: CaptureSessionState::Stopped,
+            working_dir: "/repo".to_string(),
+            worktree_id: Some("wt-1".to_string()),
+            parent_commit: None,
+            parent_session_id: None,
+            metadata_json: "{}".to_string(),
+            redaction_report: "{}".to_string(),
+            started_at,
+            last_event_at: started_at + 10,
+            stopped_at: Some(started_at + 10),
+            schema_version: 1,
+            sync_revision: 1,
+            repo_id: Some("repo-bulk".to_string()),
+            workspace_id: Some("ws-1".to_string()),
+            workspace_fence: Some(1),
+            scope_state: CaptureScopeState::Scoped,
+        };
+        let make_cp = |cp_id: &str,
+                       sid: &str,
+                       scope: CaptureCheckpointScope,
+                       desc: Option<&str>,
+                       created_at: i64,
+                       sync_rev: i64| AgentCheckpointRecord {
+            checkpoint_id: cp_id.to_string(),
+            session_id: sid.to_string(),
+            parent_checkpoint_id: None,
+            scope,
+            parent_commit: Some("a".repeat(40)),
+            tree_oid: "b".repeat(40),
+            metadata_blob_oid: "c".repeat(40),
+            traces_commit: "d".repeat(40),
+            tool_use_id: None,
+            subagent_session_id: None,
+            description: desc.map(str::to_string),
+            created_at,
+            sync_revision: sync_rev,
+        };
+
+        store
+            .upsert_session(&make_session("s-1", 100))
+            .await
+            .expect("upsert s-1");
+        store
+            .upsert_session(&make_session("s-2", 200))
+            .await
+            .expect("upsert s-2");
+        store
+            .upsert_session(&make_session("s-3", 300))
+            .await
+            .expect("upsert s-3");
+        store
+            .upsert_checkpoint(&make_cp(
+                "cp-b",
+                "s-1",
+                CaptureCheckpointScope::Committed,
+                Some("second"),
+                120,
+                2,
+            ))
+            .await
+            .expect("upsert cp-b");
+        store
+            .upsert_checkpoint(&make_cp(
+                "cp-a",
+                "s-1",
+                CaptureCheckpointScope::Temporary,
+                Some("first"),
+                110,
+                1,
+            ))
+            .await
+            .expect("upsert cp-a");
+        store
+            .upsert_checkpoint(&make_cp(
+                "cp-c",
+                "s-3",
+                CaptureCheckpointScope::Subagent,
+                None,
+                310,
+                5,
+            ))
+            .await
+            .expect("upsert cp-c");
+
+        let (sessions, checkpoints) = store
+            .list_sessions_and_checkpoints_for_memory()
+            .await
+            .expect("bulk memory read");
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-3", "s-2", "s-1"]
+        );
+        assert_eq!(checkpoints.len(), 3);
+        assert_eq!(checkpoints[0].checkpoint_id, "cp-a");
+        assert_eq!(checkpoints[0].scope, "temporary");
+        assert_eq!(checkpoints[0].description.as_deref(), Some("first"));
+        assert_eq!(checkpoints[0].sync_revision, 1);
+        assert_eq!(checkpoints[1].checkpoint_id, "cp-b");
+        assert_eq!(checkpoints[1].scope, "committed");
+        assert_eq!(checkpoints[1].description.as_deref(), Some("second"));
+        assert_eq!(checkpoints[1].sync_revision, 2);
+        assert_eq!(checkpoints[2].checkpoint_id, "cp-c");
+        assert_eq!(checkpoints[2].scope, "subagent");
+        assert_eq!(checkpoints[2].description, None);
+        assert_eq!(checkpoints[2].sync_revision, 5);
     }
 }

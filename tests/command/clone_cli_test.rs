@@ -237,67 +237,55 @@ fn test_clone_ssh_uses_global_host_key_policy() {
     );
 }
 
-/// A fake `ssh` that reports a host-key verification failure on its first
-/// invocation, then executes the remote command. The counter file drives the
-/// state so a retry transport can succeed after an interactive accept.
+/// Generate a real SSH host key fixture via `ssh-keygen` and return
+/// `(key_type, base64_blob, sha256_fingerprint)`.
 #[cfg(unix)]
-fn create_stateful_hostkey_ssh_script(root: &Path, counter: &Path, log: &Path) -> PathBuf {
-    let script_path = root.join("hostkey_ssh.sh");
-    use std::os::unix::fs::PermissionsExt;
-    let text = format!(
-        r#"#!/bin/sh
-set -eu
-for arg in "$@"; do
-  if [ "$arg" = "-G" ]; then
-    printf 'host fakehost\nhostname fakehost\nport 22\nuserknownhostsfile %s\n' "$HOME/.ssh/known_hosts"
-    exit 0
-  fi
-done
-count=0
-[ -f {counter} ] && count=$(cat {counter})
-printf '%s\n' "$@" >> {log}
-if [ "$count" -lt 1 ]; then
-  echo "Host key verification failed." >&2
-  printf '%s' "$((count+1))" > {counter}
-  exit 255
-fi
-remote_cmd=""
-for arg in "$@"; do remote_cmd="$arg"; done
-exec sh -c "$remote_cmd"
-"#,
-        counter = counter.to_string_lossy(),
-        log = log.to_string_lossy(),
+fn generate_ssh_keygen_host_key(
+    root: &Path,
+    stem: &str,
+    key_type_arg: &str,
+) -> (String, String, String) {
+    let key_base = root.join(stem);
+    let pubfile = root.join(format!("{stem}.pub"));
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.args([
+        "-t",
+        key_type_arg,
+        "-f",
+        key_base.to_str().unwrap(),
+        "-N",
+        "",
+    ]);
+    if key_type_arg == "rsa" {
+        cmd.args(["-b", "2048"]);
+    }
+    assert!(
+        cmd.status().expect("run ssh-keygen").success(),
+        "ssh-keygen must generate {key_type_arg} fixture key"
     );
-    fs::write(&script_path, text).expect("write stateful ssh");
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
-        .expect("chmod stateful ssh");
-    script_path
+    let pubtext = fs::read_to_string(&pubfile).expect("read generated pubkey");
+    let mut parts = pubtext.split_whitespace();
+    let key_type = parts.next().expect("pubkey type").to_string();
+    let blob = parts.next().expect("pubkey blob").to_string();
+    let fp_out = Command::new("ssh-keygen")
+        .args(["-E", "sha256", "-lf", pubfile.to_str().unwrap()])
+        .output()
+        .expect("run ssh-keygen -lf");
+    assert!(fp_out.status.success(), "ssh-keygen -lf must succeed");
+    let fp = String::from_utf8(fp_out.stdout)
+        .expect("utf8 fingerprint")
+        .split_whitespace()
+        .nth(1)
+        .expect("fingerprint token")
+        .to_string();
+    (key_type, blob, fp)
 }
 
+/// Seed a committed bare git remote for SSH clone CLI tests.
 #[cfg(unix)]
-fn create_keyscan_script(root: &Path, line: &str) -> PathBuf {
-    let script_path = root.join("keyscan.sh");
-    use std::os::unix::fs::PermissionsExt;
-    let text = format!("#!/bin/sh\necho '{line}'\n");
-    fs::write(&script_path, text).expect("write keyscan");
-    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod keyscan");
-    script_path
-}
-
-#[cfg(unix)]
-#[test]
-#[serial(cwd, env)]
-fn test_clone_ssh_host_key_interactive_accepts_and_writes_trust() {
-    use std::{io::Write, process::Stdio};
-
-    let root = tempdir().expect("clone interactive fixture root");
-    let remote_dir = root.path().join("remote.git");
-    let work_dir = root.path().join("git_work");
-    let dest = root.path().join("clone-out");
-    let counter = root.path().join("count");
-    let log = root.path().join("ssh.log");
-    let config = ConfigDbFixture::new().expect("isolate configuration paths");
-
+fn init_bare_git_remote_for_clone(root: &Path, readme_body: &str) -> PathBuf {
+    let remote_dir = root.join("remote.git");
+    let work_dir = root.join("git_work");
     assert!(
         Command::new("git")
             .args(["init", "--bare", remote_dir.to_str().unwrap()])
@@ -330,7 +318,7 @@ fn test_clone_ssh_host_key_interactive_accepts_and_writes_trust() {
             .unwrap()
             .success()
     );
-    fs::write(work_dir.join("README.md"), "interactive clone").expect("write README");
+    fs::write(work_dir.join("README.md"), readme_body).expect("write README");
     assert!(
         Command::new("git")
             .current_dir(&work_dir)
@@ -363,40 +351,237 @@ fn test_clone_ssh_host_key_interactive_accepts_and_writes_trust() {
             .unwrap()
             .success()
     );
+    remote_dir
+}
 
-    let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
-    let keyscan = create_keyscan_script(
-        root.path(),
-        "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv",
+/// A fake `ssh` that reports a host-key verification failure on its first
+/// invocation, then executes the remote command. The counter file drives the
+/// state so a retry transport can succeed after an interactive accept.
+#[cfg(unix)]
+fn create_stateful_hostkey_ssh_script(root: &Path, counter: &Path, log: &Path) -> PathBuf {
+    create_stateful_hostkey_ssh_script_with_policy(
+        root,
+        "hostkey_ssh.sh",
+        counter,
+        log,
+        "ask",
+        "Host key verification failed.",
+    )
+}
+
+#[cfg(unix)]
+fn create_stateful_hostkey_ssh_script_with_policy(
+    root: &Path,
+    filename: &str,
+    counter: &Path,
+    log: &Path,
+    ssh_g_strict: &str,
+    fail_stderr: &str,
+) -> PathBuf {
+    let script_path = root.join(filename);
+    use std::os::unix::fs::PermissionsExt;
+    let text = format!(
+        r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+  if [ "$arg" = "-G" ]; then
+    printf 'host fakehost\nhostname fakehost\nport 22\nstricthostkeychecking {strict}\nuserknownhostsfile %s\n' "$HOME/.ssh/known_hosts"
+    exit 0
+  fi
+done
+count=0
+[ -f '{counter}' ] && count=$(cat '{counter}')
+printf '%s\n' "$@" >> '{log}'
+printf '%s' "$((count+1))" > '{counter}'
+if [ "$count" -lt 1 ]; then
+  printf '%s\n' '{fail_stderr}' >&2
+  exit 255
+fi
+remote_cmd=""
+for arg in "$@"; do remote_cmd="$arg"; done
+exec sh -c "$remote_cmd"
+"#,
+        strict = ssh_g_strict,
+        counter = counter.to_string_lossy(),
+        log = log.to_string_lossy(),
+        fail_stderr = fail_stderr,
     );
+    fs::write(&script_path, text).expect("write stateful ssh");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod stateful ssh");
+    script_path
+}
+
+#[cfg(unix)]
+fn create_keyscan_script(root: &Path, lines: &str, marker: Option<&Path>) -> PathBuf {
+    let script_path = root.join("keyscan.sh");
+    use std::os::unix::fs::PermissionsExt;
+    let marker_cmd = match marker {
+        Some(path) => format!("printf 'ran\\n' > '{}'\n", path.to_string_lossy()),
+        None => String::new(),
+    };
+    let text = format!("#!/bin/sh\n{marker_cmd}cat <<'EOF'\n{lines}\nEOF\n");
+    fs::write(&script_path, text).expect("write keyscan");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod keyscan");
+    script_path
+}
+
+/// Spawn `libra` under a real Unix `portable-pty` so stdin, stdout, and stderr
+/// are all natural terminals without any `LIBRA_SSH_HOST_KEY_CONFIRM` override.
+#[cfg(unix)]
+fn run_libra_clone_in_pty(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(&str, String)],
+    wait_for_prompt: Option<&str>,
+    input_bytes: Option<&[u8]>,
+) -> (bool, String) {
+    use std::io::{Read, Write};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let home = cwd.join(".home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("create isolated home/config");
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_libra"));
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd.cwd(cwd);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
+    cmd.env("XDG_CONFIG_HOME", &config_home);
+    cmd.env(
+        "LIBRA_CONFIG_GLOBAL_DB",
+        home.join(".libra").join("config.db"),
+    );
+    cmd.env(
+        "LIBRA_CONFIG_SYSTEM_DB",
+        home.join(".libra").join("system-config.db"),
+    );
+    cmd.env("LANG", "C");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TERM", "dumb");
+    cmd.env(LIBRA_TEST_ENV, "1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = pair.slave.spawn_command(cmd).expect("spawn clone in pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let drain_sink = std::sync::Arc::clone(&sink);
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        while let Ok(read) = reader.read(&mut buf) {
+            if read == 0 {
+                break;
+            }
+            drain_sink
+                .lock()
+                .expect("pty sink")
+                .extend_from_slice(&buf[..read]);
+        }
+    });
+
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    if let Some(needle) = wait_for_prompt {
+        let prompt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let seen = String::from_utf8_lossy(&sink.lock().expect("pty sink")).into_owned();
+            if seen.contains(needle) {
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "clone exited ({status:?}) before prompt containing '{needle}' appeared; output:\n{seen}"
+                );
+            }
+            assert!(
+                std::time::Instant::now() < prompt_deadline,
+                "timed out waiting for prompt containing '{needle}'; output:\n{seen}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if let Some(bytes) = input_bytes {
+            writer.write_all(bytes).expect("write answer into pty");
+            writer.flush().expect("flush pty answer");
+        }
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait().expect("poll pty child") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let seen = String::from_utf8_lossy(&sink.lock().expect("pty sink")).into_owned();
+                panic!("libra clone did not exit within 60s on pty; output:\n{seen}");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    };
+    drop(writer);
+    drop(pair.master);
+    let _ = drain.join();
+    let seen = String::from_utf8_lossy(&sink.lock().expect("pty sink")).into_owned();
+    (status.success(), seen)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial(cwd, env)]
+fn test_clone_ssh_host_key_interactive_accepts_and_writes_trust() {
+    let root = tempdir().expect("clone interactive fixture root");
+    let _config = ConfigDbFixture::new().expect("isolate configuration paths");
+    let remote_dir = init_bare_git_remote_for_clone(root.path(), "interactive clone");
+    let dest = root.path().join("clone-out");
+    let counter = root.path().join("count");
+    let log = root.path().join("ssh.log");
+
+    let (key_type, blob, expected_fp) =
+        generate_ssh_keygen_host_key(root.path(), "host_ed25519", "ed25519");
+    let keyscan_line = format!("fakehost {key_type} {blob}");
+    let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
+    let keyscan = create_keyscan_script(root.path(), &keyscan_line, None);
     let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
 
-    let mut child = clone_command(root.path(), &config)
-        .env("LIBRA_SSH_HOST_KEY_CONFIRM", "1")
-        .env("LIBRA_SSH_COMMAND", &ssh)
-        .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args([
-            "clone",
-            &format!("git@fakehost:{}", remote_dir.to_string_lossy()),
-            dest.to_str().unwrap(),
-        ])
-        .spawn()
-        .expect("spawn clone");
-    child
-        .stdin
-        .take()
-        .expect("clone stdin")
-        .write_all(b"yes\n")
-        .expect("feed yes");
-    let output = child.wait_with_output().expect("wait for clone");
+    let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+    let (success, terminal) = run_libra_clone_in_pty(
+        root.path(),
+        &["clone", &remote_spec, dest.to_str().unwrap()],
+        &[
+            ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+            (
+                "LIBRA_SSH_KEYSCAN_COMMAND",
+                keyscan.to_string_lossy().into_owned(),
+            ),
+        ],
+        Some("Are you sure you want to continue connecting"),
+        Some(b"yes\n"),
+    );
 
     assert!(
-        output.status.success(),
-        "interactive clone must succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        success,
+        "natural PTY interactive clone must succeed, terminal:\n{terminal}"
+    );
+    assert!(
+        terminal.contains(&key_type) && terminal.contains(&expected_fp),
+        "PTY prompt must show local algorithm and SHA-256 fingerprint ({key_type}, {expected_fp}), got:\n{terminal}"
     );
     assert!(dest.exists(), "clone must create the destination");
     assert!(
@@ -405,8 +590,652 @@ fn test_clone_ssh_host_key_interactive_accepts_and_writes_trust() {
     );
     let content = fs::read_to_string(&known_hosts).expect("read known_hosts");
     assert!(
-        content.contains("fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv"),
+        content.contains(&keyscan_line),
         "known_hosts must contain the accepted host key, got: {content}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ssh_host_key_tty_integration_boundaries() {
+    use std::{collections::BTreeSet, process::Stdio};
+
+    let sentinel =
+        b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockSentinelKey00000000000000000000000=\n";
+    let mut executed = BTreeSet::new();
+
+    // (a) Eligible full-TTY portable-pty reject and EOF: must reach keyscan and
+    // prompt with local SHA-256 fingerprint, leave known_hosts sentinel
+    // untouched, not retry discovery, and fail with untrusted error.
+    for (case_id, answer_bytes) in [
+        ("pty-reject", b"no\n".as_slice()),
+        ("pty-eof", &[0x04_u8, 0x04_u8][..]),
+    ] {
+        let root = tempdir().expect("pty reject/eof root");
+        let remote_dir = init_bare_git_remote_for_clone(root.path(), case_id);
+        let dest = root.path().join("clone-out");
+        let counter = root.path().join("count");
+        let log = root.path().join("ssh.log");
+        let marker = root.path().join("keyscan.marker");
+        let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+        fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+        fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+        let (key_type, blob, expected_fp) =
+            generate_ssh_keygen_host_key(root.path(), "host_ed25519", "ed25519");
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
+        let keyscan = create_keyscan_script(root.path(), &keyscan_line, Some(&marker));
+        let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+        let (success, terminal) = run_libra_clone_in_pty(
+            root.path(),
+            &["clone", &remote_spec, dest.to_str().unwrap()],
+            &[
+                ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+                (
+                    "LIBRA_SSH_KEYSCAN_COMMAND",
+                    keyscan.to_string_lossy().into_owned(),
+                ),
+            ],
+            Some("Are you sure you want to continue connecting"),
+            Some(answer_bytes),
+        );
+        assert!(
+            !success,
+            "{case_id}: clone must fail when host key is not accepted, terminal:\n{terminal}"
+        );
+        assert!(
+            marker.exists(),
+            "{case_id}: eligible full-TTY unknown host must reach keyscan"
+        );
+        assert!(
+            terminal.contains(&expected_fp),
+            "{case_id}: prompt must show SHA-256 fingerprint {expected_fp}, terminal:\n{terminal}"
+        );
+        assert_eq!(
+            fs::read(&known_hosts).expect("read sentinel").as_slice(),
+            sentinel,
+            "{case_id}: known_hosts sentinel must be unchanged byte-for-byte"
+        );
+        let attempts = fs::read_to_string(&counter)
+            .expect("read counter")
+            .trim()
+            .parse::<u32>()
+            .expect("parse attempt count");
+        assert_eq!(
+            attempts, 1,
+            "{case_id}: must not retry discovery after reject/EOF"
+        );
+        assert!(
+            !dest.exists(),
+            "{case_id}: failed clone must not leave dest"
+        );
+        executed.insert(case_id.to_string());
+    }
+
+    // (b1) Eligible full-TTY changed host key: zero keyscan, zero prompt,
+    // sentinel unchanged, changed-key error reported.
+    {
+        let case_id = "pty-changed";
+        let root = tempdir().expect("pty changed root");
+        let remote_dir = init_bare_git_remote_for_clone(root.path(), case_id);
+        let dest = root.path().join("clone-out");
+        let counter = root.path().join("count");
+        let log = root.path().join("ssh.log");
+        let marker = root.path().join("keyscan.marker");
+        let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+        fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+        fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+        let (key_type, blob, _) =
+            generate_ssh_keygen_host_key(root.path(), "host_ed25519", "ed25519");
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let ssh = create_stateful_hostkey_ssh_script_with_policy(
+            root.path(),
+            "changed_ssh.sh",
+            &counter,
+            &log,
+            "ask",
+            "REMOTE HOST IDENTIFICATION HAS CHANGED; Host key verification failed.",
+        );
+        let keyscan = create_keyscan_script(root.path(), &keyscan_line, Some(&marker));
+        let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+        let (success, terminal) = run_libra_clone_in_pty(
+            root.path(),
+            &["clone", &remote_spec, dest.to_str().unwrap()],
+            &[
+                ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+                (
+                    "LIBRA_SSH_KEYSCAN_COMMAND",
+                    keyscan.to_string_lossy().into_owned(),
+                ),
+            ],
+            None,
+            None,
+        );
+        assert!(!success, "{case_id}: changed key must fail");
+        assert!(
+            !marker.exists(),
+            "{case_id}: changed key must never invoke keyscan"
+        );
+        assert!(
+            !terminal.contains("The authenticity of host")
+                && !terminal.contains("key fingerprint is")
+                && !terminal.contains("Are you sure you want to continue connecting"),
+            "{case_id}: changed key must not emit interactive prompt:\n{terminal}"
+        );
+        assert!(
+            terminal.contains("SSH host identity has changed"),
+            "{case_id}: must report changed host identity:\n{terminal}"
+        );
+        assert_eq!(
+            fs::read(&known_hosts).expect("read sentinel").as_slice(),
+            sentinel,
+            "{case_id}: known_hosts sentinel must be unchanged"
+        );
+        executed.insert(case_id.to_string());
+    }
+
+    // (b2) Ineligible boundaries: json, machine, and non-TTY human pipe, each
+    // tested with LIBRA_SSH_HOST_KEY_CONFIRM unset and set to "1".
+    let boundary_cases: [(&str, Vec<&str>, bool, bool); 6] = [
+        ("json-unset", vec!["--json"], true, false),
+        ("json-override", vec!["--json"], true, true),
+        ("machine-unset", vec!["--machine"], true, false),
+        ("machine-override", vec!["--machine"], true, true),
+        ("pipe-human-unset", vec![], false, false),
+        ("pipe-human-override", vec![], false, true),
+    ];
+    for (case_id, prefix_args, use_pty, set_override) in boundary_cases {
+        let root = tempdir().expect("boundary case root");
+        let remote_dir = init_bare_git_remote_for_clone(root.path(), case_id);
+        let dest = root.path().join("clone-out");
+        let counter = root.path().join("count");
+        let log = root.path().join("ssh.log");
+        let marker = root.path().join("keyscan.marker");
+        let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+        fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+        fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+        let (key_type, blob, _) =
+            generate_ssh_keygen_host_key(root.path(), "host_ed25519", "ed25519");
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
+        let keyscan = create_keyscan_script(root.path(), &keyscan_line, Some(&marker));
+        let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+        let mut args: Vec<&str> = prefix_args;
+        args.extend(["clone", &remote_spec, dest.to_str().unwrap()]);
+
+        let combined = if use_pty {
+            let mut env = vec![
+                ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+                (
+                    "LIBRA_SSH_KEYSCAN_COMMAND",
+                    keyscan.to_string_lossy().into_owned(),
+                ),
+            ];
+            if set_override {
+                env.push(("LIBRA_SSH_HOST_KEY_CONFIRM", "1".to_string()));
+            }
+            let (success, terminal) = run_libra_clone_in_pty(root.path(), &args, &env, None, None);
+            assert!(!success, "{case_id}: must fail closed");
+            assert!(
+                terminal.contains("LBR-NET-001"),
+                "{case_id}: JSON/machine output must preserve LBR-NET-001, got:\n{terminal}"
+            );
+            terminal
+        } else {
+            let home = root.path().join(".home");
+            let config_home = home.join(".config");
+            fs::create_dir_all(&config_home).expect("create config home");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+            cmd.current_dir(root.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("XDG_CONFIG_HOME", &config_home)
+                .env(
+                    "LIBRA_CONFIG_GLOBAL_DB",
+                    home.join(".libra").join("config.db"),
+                )
+                .env(
+                    "LIBRA_CONFIG_SYSTEM_DB",
+                    home.join(".libra").join("system-config.db"),
+                )
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
+                .env(LIBRA_TEST_ENV, "1")
+                .env("LIBRA_SSH_COMMAND", &ssh)
+                .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .args(&args);
+            if set_override {
+                cmd.env("LIBRA_SSH_HOST_KEY_CONFIRM", "1");
+            }
+            let output = cmd.output().expect("run piped clone");
+            assert!(!output.status.success(), "{case_id}: must fail closed");
+            assert_eq!(output.status.code(), Some(128));
+            let (_, report) = parse_cli_error_stderr(&output.stderr);
+            assert_eq!(report.error_code, "LBR-NET-001", "{case_id}: {report:?}");
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )
+        };
+
+        assert!(
+            !marker.exists(),
+            "{case_id}: ineligible boundary must not invoke keyscan"
+        );
+        assert!(
+            !combined.contains("The authenticity of host")
+                && !combined.contains("key fingerprint is")
+                && !combined.contains("Are you sure you want to continue connecting"),
+            "{case_id}: ineligible boundary must not emit interactive prompt:\n{combined}"
+        );
+        assert_eq!(
+            fs::read(&known_hosts).expect("read sentinel").as_slice(),
+            sentinel,
+            "{case_id}: known_hosts sentinel must be unchanged byte-for-byte"
+        );
+        executed.insert(case_id.to_string());
+    }
+
+    let expected: BTreeSet<String> = [
+        "pty-reject",
+        "pty-eof",
+        "pty-changed",
+        "json-unset",
+        "json-override",
+        "machine-unset",
+        "machine-override",
+        "pipe-human-unset",
+        "pipe-human-override",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(executed, expected);
+}
+
+/// Outside any repository, corrupt global/system config DBs or invalid
+/// env/global/system `ssh.strictHostKeyChecking` values must fail closed before
+/// invoking SSH or `ssh-keyscan`, preserving config-error classification (SHK-04).
+#[cfg(unix)]
+#[test]
+fn test_clone_ssh_policy_read_error_blocks_transport() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().expect("clone policy error root");
+    let home = root.path().join(".home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("mkdir config home");
+
+    let ssh_marker = root.path().join("ssh_ran");
+    let keyscan_marker = root.path().join("keyscan_ran");
+    let ssh_script = root.path().join("marker_ssh.sh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\nprintf 'ran\\n' > '{}'\nexit 0\n",
+            ssh_marker.to_string_lossy()
+        ),
+    )
+    .expect("write marker ssh");
+    fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    let keyscan_script = create_keyscan_script(root.path(), "", Some(&keyscan_marker));
+
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    let isolated_cmd = |g_db: &Path, s_db: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.current_dir(root.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", g_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", s_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env(LIBRA_TEST_ENV, "1")
+            .env("LIBRA_SSH_COMMAND", &ssh_script)
+            .env("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan_script);
+        cmd
+    };
+
+    let dest = root.path().join("clone-dest");
+    let assert_blocked =
+        |label: &str, out: &std::process::Output, expected_code: &str, scope_fragment: &str| {
+            assert!(
+                !out.status.success(),
+                "{label}: clone must fail closed, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !ssh_marker.exists(),
+                "{label}: SSH transport must never be spawned"
+            );
+            assert!(
+                !keyscan_marker.exists(),
+                "{label}: ssh-keyscan must never be spawned"
+            );
+            assert!(!dest.exists(), "{label}: dest must not be created");
+            let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+            assert_eq!(
+                report.error_code, expected_code,
+                "{label}: expected {expected_code}, got {report:?}\nstderr: {stderr}"
+            );
+            assert_ne!(
+                report.error_code, "LBR-CLI-003",
+                "{label}: must not misclassify as malformed URL"
+            );
+            assert!(
+                stderr.contains("ssh.strictHostKeyChecking"),
+                "{label}: error must name ssh.strictHostKeyChecking, stderr: {stderr}"
+            );
+            assert!(
+                stderr.contains(scope_fragment),
+                "{label}: error must identify scope '{scope_fragment}', stderr: {stderr}"
+            );
+        };
+
+    // 1. Corrupt global DB.
+    let corrupt_global = root.path().join("corrupt-global.db");
+    fs::write(&corrupt_global, b"not-a-db").expect("corrupt global");
+    let out = isolated_cmd(&corrupt_global, &system_db)
+        .args(["clone", "git@fakehost:org/repo.git", dest.to_str().unwrap()])
+        .output()
+        .expect("clone corrupt global");
+    assert_blocked("corrupt-global", &out, "LBR-IO-001", "global config");
+
+    // 2. Corrupt system DB.
+    let corrupt_system = root.path().join("corrupt-system.db");
+    fs::write(&corrupt_system, b"not-a-db").expect("corrupt system");
+    let out = isolated_cmd(&global_db, &corrupt_system)
+        .args(["clone", "git@fakehost:org/repo.git", dest.to_str().unwrap()])
+        .output()
+        .expect("clone corrupt system");
+    assert_blocked("corrupt-system", &out, "LBR-IO-001", "system config");
+
+    // 3. Invalid env policy value.
+    let out = isolated_cmd(&global_db, &system_db)
+        .env("LIBRA_SSH_STRICT_HOST_KEY_CHECKING", "invalid-clone-env")
+        .args(["clone", "git@fakehost:org/repo.git", dest.to_str().unwrap()])
+        .output()
+        .expect("clone invalid env");
+    assert_blocked(
+        "invalid-env",
+        &out,
+        "LBR-CLI-002",
+        "LIBRA_SSH_STRICT_HOST_KEY_CHECKING",
+    );
+
+    // 4. Invalid system policy value.
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args([
+                "config",
+                "set",
+                "--system",
+                "ssh.strictHostKeyChecking",
+                "bogus-sys",
+            ])
+            .output()
+            .expect("seed invalid system")
+            .status
+            .success()
+    );
+    let out = isolated_cmd(&global_db, &system_db)
+        .args(["clone", "git@fakehost:org/repo.git", dest.to_str().unwrap()])
+        .output()
+        .expect("clone invalid system");
+    assert_blocked("invalid-system", &out, "LBR-CLI-002", "system config");
+
+    // 5. Invalid global policy value (overrides system).
+    assert!(
+        isolated_cmd(&global_db, &system_db)
+            .args([
+                "config",
+                "set",
+                "--global",
+                "ssh.strictHostKeyChecking",
+                "bogus-glb",
+            ])
+            .output()
+            .expect("seed invalid global")
+            .status
+            .success()
+    );
+    let out = isolated_cmd(&global_db, &system_db)
+        .args(["clone", "git@fakehost:org/repo.git", dest.to_str().unwrap()])
+        .output()
+        .expect("clone invalid global");
+    assert_blocked("invalid-global", &out, "LBR-CLI-002", "global config");
+}
+
+/// Natural PTY `clone` with Libra policy unset and OpenSSH effective
+/// `stricthostkeychecking true` must fail closed without invoking keyscan,
+/// prompting, or modifying `.home/.ssh/known_hosts` (SHK-02).
+#[cfg(unix)]
+#[test]
+fn test_clone_ssh_openssh_strict_yes_never_prompts() {
+    let root = tempdir().expect("openssh strict yes root");
+    let remote_dir = init_bare_git_remote_for_clone(root.path(), "strict-yes");
+    let dest = root.path().join("clone-out");
+    let counter = root.path().join("count");
+    let log = root.path().join("ssh.log");
+    let marker = root.path().join("keyscan.marker");
+    let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+    let sentinel =
+        b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelStrictYes000000000000000=\n";
+    fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+    fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+    let (key_type, blob, _) =
+        generate_ssh_keygen_host_key(root.path(), "strict_ed25519", "ed25519");
+    let keyscan_line = format!("fakehost {key_type} {blob}");
+    let ssh = create_stateful_hostkey_ssh_script_with_policy(
+        root.path(),
+        "strict_yes_ssh.sh",
+        &counter,
+        &log,
+        "true",
+        "Host key verification failed.",
+    );
+    let keyscan = create_keyscan_script(root.path(), &keyscan_line, Some(&marker));
+    let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+    let (success, terminal) = run_libra_clone_in_pty(
+        root.path(),
+        &["clone", &remote_spec, dest.to_str().unwrap()],
+        &[
+            ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+            (
+                "LIBRA_SSH_KEYSCAN_COMMAND",
+                keyscan.to_string_lossy().into_owned(),
+            ),
+        ],
+        None,
+        None,
+    );
+
+    assert!(
+        !success,
+        "OpenSSH effective strict=true must fail closed, terminal:\n{terminal}"
+    );
+    assert!(
+        !marker.exists(),
+        "OpenSSH effective strict=true must never invoke ssh-keyscan"
+    );
+    assert!(
+        !terminal.contains("The authenticity of host")
+            && !terminal.contains("Are you sure you want to continue connecting"),
+        "OpenSSH effective strict=true must never emit acceptance prompt:\n{terminal}"
+    );
+    assert!(
+        terminal.contains("SSH host key could not be verified"),
+        "unknown host-key error must be preserved:\n{terminal}"
+    );
+    assert_eq!(
+        fs::read(&known_hosts).expect("read sentinel").as_slice(),
+        sentinel,
+        "known_hosts sentinel must be untouched byte-for-byte"
+    );
+    assert!(!dest.exists(), "failed clone must not leave destination");
+}
+
+/// Natural PTY `clone` receiving mixed invalid + multi-key host-key candidates:
+/// answering `yes` preserves pre-existing sentinel bytes, explains that `yes`
+/// trusts all displayed keys, excludes invalid entries, appends the exact
+/// validated set, and succeeds on retry (SHK-05).
+#[cfg(unix)]
+#[test]
+fn test_clone_ssh_multikey_yes_preserves_existing_trust() {
+    let root = tempdir().expect("multikey yes root");
+    let remote_dir = init_bare_git_remote_for_clone(root.path(), "multikey-yes");
+    let dest = root.path().join("clone-out");
+    let counter = root.path().join("count");
+    let log = root.path().join("ssh.log");
+    let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+    let sentinel =
+        b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelMultiYes0000000000000000=\n";
+    fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+    fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+    let (ed_type, ed_blob, ed_fp) =
+        generate_ssh_keygen_host_key(root.path(), "multi_ed25519", "ed25519");
+    let (ec_type, ec_blob, ec_fp) =
+        generate_ssh_keygen_host_key(root.path(), "multi_ecdsa", "ecdsa");
+    let mixed_keyscan = format!(
+        "fakehost ssh-ed25519 !!!invalid-front!!!\n\
+         fakehost {ed_type} {ed_blob}\n\
+         fakehost ssh-rsa {ed_blob}\n\
+         fakehost {ec_type} {ec_blob}\n\
+         fakehost ssh-ed25519 AAAATruncated"
+    );
+    let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
+    let keyscan = create_keyscan_script(root.path(), &mixed_keyscan, None);
+    let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+    let (success, terminal) = run_libra_clone_in_pty(
+        root.path(),
+        &["clone", &remote_spec, dest.to_str().unwrap()],
+        &[
+            ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+            (
+                "LIBRA_SSH_KEYSCAN_COMMAND",
+                keyscan.to_string_lossy().into_owned(),
+            ),
+        ],
+        Some("Are you sure you want to continue connecting"),
+        Some(b"yes\n"),
+    );
+
+    assert!(
+        success,
+        "multikey yes clone must retry and succeed, terminal:\n{terminal}"
+    );
+    assert!(
+        terminal.contains("trust all displayed keys"),
+        "prompt must explain yes trusts all displayed keys:\n{terminal}"
+    );
+    assert!(
+        terminal.contains(&format!("{ed_type} key fingerprint is {ed_fp}."))
+            && terminal.contains(&format!("{ec_type} key fingerprint is {ec_fp}.")),
+        "prompt must bind each validated algorithm and fingerprint:\n{terminal}"
+    );
+    assert!(
+        !terminal.contains("ssh-rsa"),
+        "mismatched invalid ssh-rsa entry must not appear in prompt:\n{terminal}"
+    );
+    assert!(dest.join("README.md").exists());
+
+    let actual = fs::read(&known_hosts).expect("read known_hosts");
+    let mut expected = sentinel.to_vec();
+    expected.extend_from_slice(
+        format!("fakehost {ed_type} {ed_blob}\nfakehost {ec_type} {ec_blob}\n").as_bytes(),
+    );
+    assert_eq!(
+        actual, expected,
+        "known_hosts must preserve sentinel and append ONLY the exact validated candidates"
+    );
+}
+
+/// Natural PTY `clone` with multiple valid host keys: entering one `ssh-keygen`
+/// verified SHA-256 fingerprint appends ONLY that matched key while preserving
+/// existing sentinel trust and leaving the unselected key absent (SHK-06).
+#[cfg(unix)]
+#[test]
+fn test_clone_ssh_multikey_fingerprint_trust_is_scoped() {
+    let root = tempdir().expect("multikey fp root");
+    let remote_dir = init_bare_git_remote_for_clone(root.path(), "multikey-fp");
+    let dest = root.path().join("clone-out");
+    let counter = root.path().join("count");
+    let log = root.path().join("ssh.log");
+    let known_hosts = root.path().join(".home").join(".ssh").join("known_hosts");
+    let sentinel =
+        b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelMultiFp00000000000000000=\n";
+    fs::create_dir_all(known_hosts.parent().unwrap()).expect("create .ssh");
+    fs::write(&known_hosts, sentinel).expect("seed sentinel");
+
+    let (ed_type, ed_blob, ed_fp) =
+        generate_ssh_keygen_host_key(root.path(), "scoped_ed25519", "ed25519");
+    let (ec_type, ec_blob, ec_fp) =
+        generate_ssh_keygen_host_key(root.path(), "scoped_ecdsa", "ecdsa");
+    let mixed_keyscan = format!(
+        "fakehost ssh-ed25519 !!!invalid-front!!!\n\
+         fakehost {ed_type} {ed_blob}\n\
+         fakehost {ec_type} {ec_blob}\n\
+         fakehost ssh-ed25519 AAAATruncated"
+    );
+    let ssh = create_stateful_hostkey_ssh_script(root.path(), &counter, &log);
+    let keyscan = create_keyscan_script(root.path(), &mixed_keyscan, None);
+    let remote_spec = format!("git@fakehost:{}", remote_dir.to_string_lossy());
+
+    let answer = format!("{ec_fp}\n");
+    let (success, terminal) = run_libra_clone_in_pty(
+        root.path(),
+        &["clone", &remote_spec, dest.to_str().unwrap()],
+        &[
+            ("LIBRA_SSH_COMMAND", ssh.to_string_lossy().into_owned()),
+            (
+                "LIBRA_SSH_KEYSCAN_COMMAND",
+                keyscan.to_string_lossy().into_owned(),
+            ),
+        ],
+        Some("Are you sure you want to continue connecting"),
+        Some(answer.as_bytes()),
+    );
+
+    assert!(
+        success,
+        "single-fingerprint clone must retry and succeed, terminal:\n{terminal}"
+    );
+    assert!(
+        terminal.contains(&ed_fp) && terminal.contains(&ec_fp),
+        "prompt must display both valid fingerprints:\n{terminal}"
+    );
+    assert!(dest.join("README.md").exists());
+
+    let actual = fs::read(&known_hosts).expect("read known_hosts");
+    let mut expected = sentinel.to_vec();
+    expected.extend_from_slice(format!("fakehost {ec_type} {ec_blob}\n").as_bytes());
+    assert_eq!(
+        actual, expected,
+        "known_hosts must preserve sentinel and append ONLY the selected ecdsa key"
+    );
+    assert!(
+        !String::from_utf8_lossy(&actual).contains(&ed_blob),
+        "unselected ed25519 key must not be written"
     );
 }
 

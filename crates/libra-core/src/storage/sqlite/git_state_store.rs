@@ -4,7 +4,11 @@
 //! OpLog v2, change-lineage, and dirty/layer/sparse tables inside single
 //! `BEGIN IMMEDIATE` write transactions (`begin_write_transaction`).
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use sea_orm::{
@@ -31,9 +35,10 @@ use crate::{
             AiThreadRecord, AiValidationReportRecord, ApprovedPermissionRecord,
             AutomationLogRecord, BisectStateRecord, BridgeIndexPublicationRecord,
             ChangeIdentityRecord, ChangePredecessorRecord, ChangeRevisionRecord, GitStateStore,
-            LayerPathRecord, LayerRecord, MemoryEpisodeEvidenceRecord, MemoryEpisodePathRecord,
-            MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord, MemoryEvidenceKind,
-            MemoryLinkConfidence, MemoryOutcome, MemoryPathChangeKind, MemoryProjectionStateRecord,
+            LayerPathRecord, LayerRecord, MemoryEpisodeBundle, MemoryEpisodeEvidenceRecord,
+            MemoryEpisodePathRecord, MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord,
+            MemoryEvidenceKind, MemoryLinkConfidence, MemoryOutcome, MemoryPathChangeKind,
+            MemoryPathRecallMatch, MemoryProjectionReplaceScope, MemoryProjectionStateRecord,
             MemoryResolutionStatus, MemorySourceKind, OP_HEAD_GENERATION_SENTINEL,
             OperationHeadCasOutcome, OperationHeadConvergeOutcome, OperationHeadsSnapshot,
             OperationJournalRecord, OperationRecord, OperationScopeKind, OperationScopeProvenance,
@@ -42,7 +47,9 @@ use crate::{
             WorkspaceLeaseMutationOutcome, WorkspaceRecordKind, WorkspaceRecordOwnerKind,
             WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentOp, WorktreeIntentRecord,
             WorktreeIntentWrite, WorktreeLifecycleRecord, WorktreeLifecycleState,
-            normalize_op_heads, validate_ai_decision_proposal, validate_ai_final_decision,
+            memory_outcome_rank_weight, memory_recall_directory_prefixes,
+            memory_recall_rank_descendant_ranges, normalize_op_heads,
+            validate_ai_decision_proposal, validate_ai_final_decision,
             validate_ai_index_intent_context_frame, validate_ai_index_intent_plan,
             validate_ai_index_intent_task, validate_ai_index_plan_step_task,
             validate_ai_index_run_event, validate_ai_index_run_patchset,
@@ -55,8 +62,10 @@ use crate::{
             validate_bisect_state, validate_bridge_operation_id, validate_change_identity,
             validate_change_predecessor, validate_change_revision, validate_layer_path_record,
             validate_layer_record, validate_memory_code_path, validate_memory_episode,
-            validate_memory_episode_evidence, validate_memory_episode_path,
-            validate_memory_projection_state, validate_no_nul, validate_operation_journal,
+            validate_memory_episode_bundles, validate_memory_episode_evidence,
+            validate_memory_episode_path, validate_memory_projection_state,
+            validate_memory_recall_limit, validate_memory_recall_path,
+            validate_memory_recall_scan_budget, validate_no_nul, validate_operation_journal,
             validate_operation_record, validate_opt_hex_oid, validate_opt_no_nul,
             validate_rebase_state, validate_sequence_state, validate_source_call_log,
             validate_working_dirty_entry, validate_working_dirty_meta, validate_workspace_record,
@@ -5382,6 +5391,478 @@ impl GitStateStore for SqliteGitStateStore {
         rows.iter().map(decode_memory_episode_search_doc).collect()
     }
 
+    async fn project_memory_episodes_atomic(
+        &self,
+        bundles: &[MemoryEpisodeBundle],
+    ) -> StorageResult<()> {
+        self.ensure_writable()?;
+        validate_memory_episode_bundles(bundles, None)?;
+        if bundles.is_empty() {
+            return Ok(());
+        }
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin project_memory_episodes_atomic",
+                err,
+            )
+        })?;
+        apply_memory_projection_write_in_txn(&txn, None, bundles, &[]).await?;
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit project_memory_episodes_atomic",
+                err,
+            )
+        })
+    }
+
+    async fn replace_memory_projection_atomic(
+        &self,
+        repo_id: &str,
+        scope: MemoryProjectionReplaceScope,
+        bundles: &[MemoryEpisodeBundle],
+        states: &[MemoryProjectionStateRecord],
+    ) -> StorageResult<()> {
+        self.ensure_writable()?;
+        validate_non_empty_identifier(repo_id, "memory projection repo_id")?;
+        if let MemoryProjectionReplaceScope::EpisodeIds(ids) = &scope {
+            for id in ids {
+                validate_non_empty_identifier(id, "memory projection delete episode_id")?;
+            }
+        }
+        validate_memory_episode_bundles(bundles, Some(repo_id))?;
+        for state in states {
+            validate_memory_projection_state(state)?;
+            if state.repo_id != repo_id {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "memory_projection_state repo_id mismatch: expected `{repo_id}`, got `{}`",
+                        state.repo_id
+                    ),
+                });
+            }
+        }
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin replace_memory_projection_atomic",
+                err,
+            )
+        })?;
+        apply_memory_projection_write_in_txn(&txn, Some((repo_id, &scope)), bundles, states)
+            .await?;
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit replace_memory_projection_atomic",
+                err,
+            )
+        })
+    }
+
+    async fn recall_memory_episodes_by_path_with_budget(
+        &self,
+        repo_id: &str,
+        normalized_query_path: &[u8],
+        limit: usize,
+        max_scan_candidates: usize,
+    ) -> StorageResult<Vec<MemoryPathRecallMatch>> {
+        validate_non_empty_identifier(repo_id, "memory recall repo_id")?;
+        validate_memory_recall_path(normalized_query_path)?;
+        validate_memory_recall_limit(limit)?;
+        validate_memory_recall_scan_budget(max_scan_candidates)?;
+        if normalized_query_path.is_empty() || normalized_query_path[0] == b'/' {
+            return Ok(Vec::new());
+        }
+
+        #[derive(Debug, Clone, Eq, PartialEq)]
+        struct RankHeapEntry {
+            ended_at: i64,
+            outcome_weight: u8,
+            episode_id: String,
+            matched_path: MemoryEpisodePathRecord,
+        }
+
+        impl Ord for RankHeapEntry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Max-heap places the WORST top-k candidate at `peek()` so eviction is O(log k).
+                // Worse = smaller ended_at, smaller outcome_weight, larger episode_id.
+                other
+                    .ended_at
+                    .cmp(&self.ended_at)
+                    .then_with(|| other.outcome_weight.cmp(&self.outcome_weight))
+                    .then_with(|| self.episode_id.cmp(&other.episode_id))
+                    .then_with(|| {
+                        self.matched_path
+                            .code_path
+                            .cmp(&other.matched_path.code_path)
+                    })
+            }
+        }
+
+        impl PartialOrd for RankHeapEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let initial_cap = limit.min(64);
+        let mut accepted_ids: HashSet<String> = HashSet::with_capacity(initial_cap);
+        let mut winners: Vec<(usize, MemoryEpisodePathRecord)> = Vec::with_capacity(initial_cap);
+        let mut scanned_candidates: usize = 0;
+
+        let charge_scan_candidate = |scanned: &mut usize| -> StorageResult<()> {
+            *scanned = scanned.saturating_add(1);
+            if *scanned > max_scan_candidates {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!(
+                        "memory recall candidate scan exceeded budget of {max_scan_candidates} path entries"
+                    ),
+                });
+            }
+            Ok(())
+        };
+
+        let backend = self.conn.get_database_backend();
+
+        // Rank 0: exact path match via `(code_path, ended_at DESC)` index.
+        // Mirrors Redb's early-stop rule: once `limit` episodes are collected and
+        // `path.ended_at` drops strictly below the worst retained `ended_at`
+        // (while `path.ended_at == ep.ended_at`), stop without scanning further rows.
+        {
+            let remaining_budget = max_scan_candidates.saturating_sub(scanned_candidates);
+            let query_limit = i64::try_from(remaining_budget.saturating_add(1)).unwrap_or(i64::MAX);
+            let rows = self
+                .conn
+                .query_all_raw(Statement::from_sql_and_values(
+                    backend,
+                    SQLITE_MEMORY_RECALL_EXACT_SQL,
+                    [
+                        Value::Bytes(Some(normalized_query_path.to_vec())),
+                        query_limit.into(),
+                    ],
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "recall memory episodes exact rank",
+                        err,
+                    )
+                })?;
+
+            let mut heap: BinaryHeap<RankHeapEntry> = BinaryHeap::with_capacity(initial_cap);
+            for row in &rows {
+                charge_scan_candidate(&mut scanned_candidates)?;
+                let idx_ts: i64 = col(row, 4, "memory_episode_path.ended_at")?;
+                let row_repo_id: Option<String> = col(row, 5, "memory_episode.repo_id")?;
+                if row_repo_id.as_deref() != Some(repo_id) {
+                    continue;
+                }
+                let Some(ep_ended_at): Option<i64> = col(row, 6, "memory_episode.ended_at")? else {
+                    continue;
+                };
+                let Some(outcome_str): Option<String> = col(row, 7, "memory_episode.outcome")?
+                else {
+                    continue;
+                };
+                let outcome = MemoryOutcome::parse(&outcome_str)?;
+                let ep_id: String = col(row, 0, "memory_episode_path.episode_id")?;
+                let ck: String = col(row, 2, "memory_episode_path.change_kind")?;
+                let matched_path = MemoryEpisodePathRecord {
+                    episode_id: ep_id.clone(),
+                    code_path: col(row, 1, "memory_episode_path.code_path")?,
+                    change_kind: MemoryPathChangeKind::parse(&ck)?,
+                    blob_oid_at_end: col(row, 3, "memory_episode_path.blob_oid_at_end")?,
+                    ended_at: idx_ts,
+                };
+                let cand = RankHeapEntry {
+                    ended_at: ep_ended_at,
+                    outcome_weight: memory_outcome_rank_weight(outcome),
+                    episode_id: ep_id,
+                    matched_path,
+                };
+                if heap.len() < limit {
+                    heap.push(cand);
+                } else if heap.peek().is_some_and(|worst| cand < *worst) {
+                    let _ = heap.pop();
+                    heap.push(cand);
+                }
+            }
+            let mut ranked = heap.into_vec();
+            ranked.sort();
+            for entry in ranked {
+                accepted_ids.insert(entry.episode_id);
+                winners.push((0usize, entry.matched_path));
+            }
+        }
+
+        // Ranks 1..=depth: direct directory (`rank = 1`) followed by
+        // nearest-to-farthest ancestor directories (`rank = 2..`), stopping
+        // immediately once `winners.len() >= limit` without scanning worse ranks.
+        if winners.len() < limit {
+            let prefixes = memory_recall_directory_prefixes(normalized_query_path);
+            for (idx, &(rank, prefix)) in prefixes.iter().enumerate() {
+                if winners.len() >= limit {
+                    break;
+                }
+                let remaining = limit - winners.len();
+                let rank_cap = remaining.min(64);
+                let mut heap: BinaryHeap<RankHeapEntry> = BinaryHeap::with_capacity(rank_cap);
+                let mut heap_ids: HashSet<String> = HashSet::with_capacity(rank_cap);
+
+                let consider_rows = |rows: &[QueryResult],
+                                     scanned: &mut usize,
+                                     heap: &mut BinaryHeap<RankHeapEntry>,
+                                     heap_ids: &mut HashSet<String>|
+                 -> StorageResult<()> {
+                    for row in rows {
+                        charge_scan_candidate(scanned)?;
+                        let ep_id: String = col(row, 0, "memory_episode_path.episode_id")?;
+                        if accepted_ids.contains(&ep_id) || heap_ids.contains(&ep_id) {
+                            continue;
+                        }
+                        let row_repo_id: Option<String> = col(row, 5, "memory_episode.repo_id")?;
+                        if row_repo_id.as_deref() != Some(repo_id) {
+                            continue;
+                        }
+                        let Some(ep_ended_at): Option<i64> =
+                            col(row, 6, "memory_episode.ended_at")?
+                        else {
+                            continue;
+                        };
+                        let Some(outcome_str): Option<String> =
+                            col(row, 7, "memory_episode.outcome")?
+                        else {
+                            continue;
+                        };
+                        let outcome_weight =
+                            memory_outcome_rank_weight(MemoryOutcome::parse(&outcome_str)?);
+                        if heap.len() == remaining {
+                            let beats_worst = heap.peek().is_some_and(|worst| {
+                                ep_ended_at
+                                    .cmp(&worst.ended_at)
+                                    .then_with(|| outcome_weight.cmp(&worst.outcome_weight))
+                                    .then_with(|| worst.episode_id.cmp(&ep_id))
+                                    .is_gt()
+                            });
+                            if !beats_worst {
+                                continue;
+                            }
+                            if let Some(evicted) = heap.pop() {
+                                heap_ids.remove(&evicted.episode_id);
+                            }
+                        }
+                        let ck: String = col(row, 2, "memory_episode_path.change_kind")?;
+                        let matched_path = MemoryEpisodePathRecord {
+                            episode_id: ep_id.clone(),
+                            code_path: col(row, 1, "memory_episode_path.code_path")?,
+                            change_kind: MemoryPathChangeKind::parse(&ck)?,
+                            blob_oid_at_end: col(row, 3, "memory_episode_path.blob_oid_at_end")?,
+                            ended_at: col(row, 4, "memory_episode_path.ended_at")?,
+                        };
+                        heap_ids.insert(ep_id.clone());
+                        heap.push(RankHeapEntry {
+                            ended_at: ep_ended_at,
+                            outcome_weight,
+                            episode_id: ep_id,
+                            matched_path,
+                        });
+                    }
+                    Ok(())
+                };
+
+                // For ancestor ranks (`rank >= 2`), check exact `code_path == prefix`
+                // (including the farthest `top_prefix`) before descendants so
+                // lexicographically smaller `prefix` always wins over `prefix/...`.
+                if rank >= 2 {
+                    let remaining_budget = max_scan_candidates.saturating_sub(scanned_candidates);
+                    let query_limit =
+                        i64::try_from(remaining_budget.saturating_add(1)).unwrap_or(i64::MAX);
+                    let exact_rows = self
+                        .conn
+                        .query_all_raw(Statement::from_sql_and_values(
+                            backend,
+                            SQLITE_MEMORY_RECALL_EXACT_SQL,
+                            [Value::Bytes(Some(prefix.to_vec())), query_limit.into()],
+                        ))
+                        .await
+                        .map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "recall memory episodes ancestor exact",
+                                err,
+                            )
+                        })?;
+                    consider_rows(
+                        &exact_rows,
+                        &mut scanned_candidates,
+                        &mut heap,
+                        &mut heap_ids,
+                    )?;
+                }
+
+                // Scan disjoint descendant sub-ranges of `[prefix/, prefix0)` excluding
+                // narrower subtrees already covered by strictly better ranks.
+                let prev_prefix = if idx > 0 {
+                    Some(prefixes[idx - 1].1)
+                } else {
+                    None
+                };
+                for (lower, upper) in memory_recall_rank_descendant_ranges(prefix, prev_prefix) {
+                    let remaining_budget = max_scan_candidates.saturating_sub(scanned_candidates);
+                    let query_limit =
+                        i64::try_from(remaining_budget.saturating_add(1)).unwrap_or(i64::MAX);
+                    let range_rows = self
+                        .conn
+                        .query_all_raw(Statement::from_sql_and_values(
+                            backend,
+                            SQLITE_MEMORY_RECALL_RANGE_SQL,
+                            [
+                                Value::Bytes(Some(lower)),
+                                Value::Bytes(Some(upper)),
+                                query_limit.into(),
+                            ],
+                        ))
+                        .await
+                        .map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "recall memory episodes directory prefix",
+                                err,
+                            )
+                        })?;
+                    consider_rows(
+                        &range_rows,
+                        &mut scanned_candidates,
+                        &mut heap,
+                        &mut heap_ids,
+                    )?;
+                }
+
+                let mut ranked = heap.into_vec();
+                ranked.sort();
+                for entry in ranked {
+                    accepted_ids.insert(entry.episode_id);
+                    winners.push((rank, entry.matched_path));
+                }
+            }
+        }
+
+        if winners.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Batch-hydrate episode, evidence, and paths ONLY for the `<= limit` winning episodes.
+        let winner_ids: Vec<String> = winners.iter().map(|(_, p)| p.episode_id.clone()).collect();
+        let mut ep_map: HashMap<String, MemoryEpisodeRecord> =
+            HashMap::with_capacity(winner_ids.len());
+        let mut ev_map: HashMap<String, Vec<MemoryEpisodeEvidenceRecord>> =
+            HashMap::with_capacity(winner_ids.len());
+        let mut path_map: HashMap<String, Vec<MemoryEpisodePathRecord>> =
+            HashMap::with_capacity(winner_ids.len());
+
+        for chunk in winner_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let vals: Vec<Value> = chunk.iter().cloned().map(Value::from).collect();
+
+            let ep_rows = self
+                .conn
+                .query_all_raw(Statement::from_sql_and_values(
+                    backend,
+                    format!(
+                        "SELECT episode_id, repo_id, source_kind, source_key, outcome, actor, \
+                                started_at, ended_at, anchor_commit, change_id, title, body, \
+                                content_digest, producer, rules_version \
+                         FROM memory_episode WHERE episode_id IN ({placeholders})"
+                    ),
+                    vals.clone(),
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "hydrate memory_episode for recall",
+                        err,
+                    )
+                })?;
+            for row in &ep_rows {
+                let rec = decode_memory_episode(row)?;
+                if rec.repo_id == repo_id {
+                    ep_map.insert(rec.episode_id.clone(), rec);
+                }
+            }
+
+            let ev_rows = self
+                .conn
+                .query_all_raw(Statement::from_sql_and_values(
+                    backend,
+                    format!(
+                        "SELECT episode_id, ordinal, kind, ref_id, link_confidence, resolution_status \
+                         FROM memory_episode_evidence WHERE episode_id IN ({placeholders}) \
+                         ORDER BY episode_id ASC, ordinal ASC"
+                    ),
+                    vals.clone(),
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "hydrate memory_episode_evidence for recall",
+                        err,
+                    )
+                })?;
+            for row in &ev_rows {
+                let rec = decode_memory_episode_evidence(row)?;
+                ev_map.entry(rec.episode_id.clone()).or_default().push(rec);
+            }
+
+            let p_rows = self
+                .conn
+                .query_all_raw(Statement::from_sql_and_values(
+                    backend,
+                    format!(
+                        "SELECT episode_id, code_path, change_kind, blob_oid_at_end, ended_at \
+                         FROM memory_episode_path WHERE episode_id IN ({placeholders}) \
+                         ORDER BY episode_id ASC, code_path ASC"
+                    ),
+                    vals,
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "hydrate memory_episode_path for recall",
+                        err,
+                    )
+                })?;
+            for row in &p_rows {
+                let rec = decode_memory_episode_path(row)?;
+                path_map
+                    .entry(rec.episode_id.clone())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        let mut results = Vec::with_capacity(winners.len());
+        for (match_rank, matched_path) in winners {
+            if let Some(episode) = ep_map.remove(&matched_path.episode_id) {
+                let evidence = ev_map.remove(&episode.episode_id).unwrap_or_default();
+                let paths = path_map.remove(&episode.episode_id).unwrap_or_default();
+                results.push(MemoryPathRecallMatch {
+                    match_rank,
+                    matched_path,
+                    episode,
+                    evidence,
+                    paths,
+                });
+            }
+        }
+        Ok(results)
+    }
+
     // -------------------------------------------------------------------------
     // RB-05b AC4: Governance & Audit (`approved_permission`, `automation_log`, `source_call_log`)
     // -------------------------------------------------------------------------
@@ -6401,6 +6882,315 @@ fn decode_ai_final_decision(row: &QueryResult) -> StorageResult<AiFinalDecisionR
         created_at: col(row, 9, "ai_final_decision.created_at")?,
         updated_at: col(row, 10, "ai_final_decision.updated_at")?,
     })
+}
+
+const SQLITE_MEMORY_RECALL_EXACT_SQL: &str = "\
+SELECT p.episode_id, p.code_path, p.change_kind, p.blob_oid_at_end, p.ended_at AS path_ended_at, \
+       e.repo_id, e.ended_at AS ep_ended_at, e.outcome \
+FROM memory_episode_path p \
+LEFT JOIN memory_episode e ON e.episode_id = p.episode_id \
+WHERE p.code_path = ? \
+ORDER BY p.ended_at DESC \
+LIMIT ?";
+
+const SQLITE_MEMORY_RECALL_RANGE_SQL: &str = "\
+SELECT p.episode_id, p.code_path, p.change_kind, p.blob_oid_at_end, p.ended_at AS path_ended_at, \
+       e.repo_id, e.ended_at AS ep_ended_at, e.outcome \
+FROM memory_episode_path p \
+LEFT JOIN memory_episode e ON e.episode_id = p.episode_id \
+WHERE p.code_path >= ? AND p.code_path < ? \
+ORDER BY p.code_path ASC, p.ended_at DESC \
+LIMIT ?";
+
+async fn apply_memory_projection_write_in_txn<C: ConnectionTrait>(
+    txn: &C,
+    replace_scope: Option<(&str, &MemoryProjectionReplaceScope)>,
+    bundles: &[MemoryEpisodeBundle],
+    states: &[MemoryProjectionStateRecord],
+) -> StorageResult<()> {
+    let backend = txn.get_database_backend();
+
+    if let Some((repo_id, scope)) = replace_scope {
+        match scope {
+            MemoryProjectionReplaceScope::AllForRepo => {
+                for table in [
+                    "memory_episode_evidence",
+                    "memory_episode_path",
+                    "memory_episode_search_doc",
+                ] {
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        format!(
+                            "DELETE FROM `{table}` WHERE episode_id IN \
+                             (SELECT episode_id FROM memory_episode WHERE repo_id = ?)"
+                        ),
+                        [repo_id.into()],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "clear memory child table for repo",
+                            err,
+                        )
+                    })?;
+                }
+                txn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "DELETE FROM memory_episode WHERE repo_id = ?",
+                    [repo_id.into()],
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "clear memory_episode for repo",
+                        err,
+                    )
+                })?;
+            }
+            MemoryProjectionReplaceScope::BySourceKind(kind) => {
+                for table in [
+                    "memory_episode_evidence",
+                    "memory_episode_path",
+                    "memory_episode_search_doc",
+                ] {
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        format!(
+                            "DELETE FROM `{table}` WHERE episode_id IN \
+                             (SELECT episode_id FROM memory_episode WHERE repo_id = ? AND source_kind = ?)"
+                        ),
+                        [repo_id.into(), kind.as_str().into()],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "clear memory child table for source",
+                            err,
+                        )
+                    })?;
+                }
+                txn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "DELETE FROM memory_episode WHERE repo_id = ? AND source_kind = ?",
+                    [repo_id.into(), kind.as_str().into()],
+                ))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(
+                        DatabaseRole::Repository,
+                        "clear memory_episode for source",
+                        err,
+                    )
+                })?;
+            }
+            MemoryProjectionReplaceScope::EpisodeIds(ids) => {
+                for id in ids {
+                    for table in [
+                        "memory_episode_evidence",
+                        "memory_episode_path",
+                        "memory_episode_search_doc",
+                    ] {
+                        txn.execute_raw(Statement::from_sql_and_values(
+                            backend,
+                            format!(
+                                "DELETE FROM `{table}` WHERE episode_id = ? AND episode_id IN \
+                                 (SELECT episode_id FROM memory_episode WHERE repo_id = ?)"
+                            ),
+                            [id.clone().into(), repo_id.into()],
+                        ))
+                        .await
+                        .map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "delete memory child table by episode_id",
+                                err,
+                            )
+                        })?;
+                    }
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        "DELETE FROM memory_episode WHERE repo_id = ? AND episode_id = ?",
+                        [repo_id.into(), id.clone().into()],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        map_sqlite_db_err(
+                            DatabaseRole::Repository,
+                            "delete memory_episode by episode_id",
+                            err,
+                        )
+                    })?;
+                }
+            }
+        }
+    }
+
+    for bundle in bundles {
+        let ep = &bundle.episode;
+        for sql in [
+            "DELETE FROM memory_episode_evidence WHERE episode_id = ?",
+            "DELETE FROM memory_episode_path WHERE episode_id = ?",
+            "DELETE FROM memory_episode_search_doc WHERE episode_id = ?",
+            "DELETE FROM memory_episode WHERE episode_id = ?",
+        ] {
+            txn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                [ep.episode_id.clone().into()],
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "clear prior memory_episode before atomic insert",
+                    err,
+                )
+            })?;
+        }
+
+        txn.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO memory_episode \
+             (episode_id, repo_id, source_kind, source_key, outcome, actor, started_at, \
+              ended_at, anchor_commit, change_id, title, body, content_digest, producer, rules_version) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ep.episode_id.clone().into(),
+                ep.repo_id.clone().into(),
+                ep.source_kind.as_str().into(),
+                ep.source_key.clone().into(),
+                ep.outcome.as_str().into(),
+                ep.actor.clone().into(),
+                ep.started_at.into(),
+                ep.ended_at.into(),
+                ep.anchor_commit.clone().into(),
+                ep.change_id.clone().into(),
+                ep.title.clone().into(),
+                ep.body.clone().into(),
+                ep.content_digest.clone().into(),
+                ep.producer.clone().into(),
+                ep.rules_version.into(),
+            ],
+        ))
+        .await
+        .map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "insert memory_episode atomic",
+                err,
+            )
+        })?;
+
+        for ev in &bundle.evidence {
+            txn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO memory_episode_evidence \
+                 (episode_id, ordinal, kind, ref_id, link_confidence, resolution_status) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ev.episode_id.clone().into(),
+                    ev.ordinal.into(),
+                    ev.kind.as_str().into(),
+                    ev.ref_id.clone().into(),
+                    ev.link_confidence.as_str().into(),
+                    ev.resolution_status.as_str().into(),
+                ],
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert memory_episode_evidence atomic",
+                    err,
+                )
+            })?;
+        }
+
+        for path in &bundle.paths {
+            txn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO memory_episode_path \
+                 (episode_id, code_path, change_kind, blob_oid_at_end, ended_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                [
+                    path.episode_id.clone().into(),
+                    Value::Bytes(Some(path.code_path.clone())),
+                    path.change_kind.as_str().into(),
+                    path.blob_oid_at_end.clone().into(),
+                    path.ended_at.into(),
+                ],
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert memory_episode_path atomic",
+                    err,
+                )
+            })?;
+        }
+
+        txn.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO memory_episode_search_doc (episode_id, title, body, paths_text) \
+             VALUES (?, ?, ?, ?)",
+            [
+                ep.episode_id.clone().into(),
+                ep.title.clone().into(),
+                ep.body.clone().into(),
+                bundle.paths_text.clone().into(),
+            ],
+        ))
+        .await
+        .map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "insert memory_episode_search_doc atomic",
+                err,
+            )
+        })?;
+    }
+
+    for state in states {
+        txn.execute_raw(Statement::from_sql_and_values(
+            backend,
+            "INSERT INTO memory_projection_state \
+             (repo_id, source_kind, cursor_json, fingerprint, rules_version, schema_version, \
+              horizon_truncated, revoked_count, aged_out_count, rebuilt_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(repo_id, source_kind) DO UPDATE SET \
+               cursor_json = excluded.cursor_json, fingerprint = excluded.fingerprint, \
+               rules_version = excluded.rules_version, schema_version = excluded.schema_version, \
+               horizon_truncated = excluded.horizon_truncated, \
+               revoked_count = excluded.revoked_count, aged_out_count = excluded.aged_out_count, \
+               rebuilt_at = excluded.rebuilt_at",
+            [
+                state.repo_id.clone().into(),
+                state.source_kind.as_str().into(),
+                state.cursor_json.clone().into(),
+                state.fingerprint.clone().into(),
+                state.rules_version.into(),
+                state.schema_version.into(),
+                i64::from(state.horizon_truncated).into(),
+                state.revoked_count.into(),
+                state.aged_out_count.into(),
+                state.rebuilt_at.into(),
+            ],
+        ))
+        .await
+        .map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "upsert memory_projection_state atomic",
+                err,
+            )
+        })?;
+    }
+
+    Ok(())
 }
 
 fn decode_memory_episode(row: &QueryResult) -> StorageResult<MemoryEpisodeRecord> {
