@@ -840,7 +840,8 @@ fn collect_unmerged_paths(index: &Index) -> Vec<String> {
 }
 
 fn path_has_conflict_stages(index: &Index, name: &str) -> bool {
-    (1..=3).any(|stage| index.tracked(name, stage))
+    let key = crate::utils::index_path::normalize(name);
+    (1..=3).any(|stage| index.tracked(key.as_ref(), stage))
 }
 
 fn clear_conflict_stages(
@@ -851,8 +852,9 @@ fn clear_conflict_stages(
     Option<crate::utils::index_tx::ResolveUndoStage>,
     Option<crate::utils::index_tx::ResolveUndoStage>,
 )> {
+    let key = crate::utils::index_path::normalize(name);
     let capture = |idx: &Index, stage: u8| {
-        idx.get(name, stage)
+        idx.get(key.as_ref(), stage)
             .map(|entry| crate::utils::index_tx::ResolveUndoStage {
                 mode: entry.mode,
                 hash: entry.hash.to_string(),
@@ -862,7 +864,7 @@ fn clear_conflict_stages(
     let s2 = capture(index, 2);
     let s3 = capture(index, 3);
     for stage in 1..=3 {
-        index.remove(name, stage);
+        index.remove(key.as_ref(), stage);
     }
     if s1.is_some() || s2.is_some() || s3.is_some() {
         Some((s1, s2, s3))
@@ -897,8 +899,9 @@ fn index_paths_any_stage(index: &Index) -> Vec<PathBuf> {
 }
 
 fn remove_all_stages(index: &mut Index, name: &str) {
+    let key = crate::utils::index_path::normalize(name);
     for stage in 0..=3 {
-        index.remove(name, stage);
+        index.remove(key.as_ref(), stage);
     }
 }
 
@@ -2679,9 +2682,12 @@ fn renormalize_entry(
     workdir: &Path,
     file_mode: bool,
 ) -> Result<StagedAction, AddError> {
-    let file_str = file.to_str().ok_or_else(|| AddError::InvalidPathEncoding {
-        path: file.to_path_buf(),
+    let file_key = crate::utils::index_path::key_from_path(file).ok_or_else(|| {
+        AddError::InvalidPathEncoding {
+            path: file.to_path_buf(),
+        }
     })?;
+    let file_str = file_key.as_str();
     let file_abs = workdir.join(file);
     // Reject symlink ancestors; only an absent path beneath the sealed root
     // can be staged as a deletion. A dangling leaf symlink remains present.
@@ -3216,9 +3222,12 @@ async fn stage_a_file(
         return Ok(StagedAction::Unchanged);
     }
 
-    let file_str = file.to_str().ok_or_else(|| AddError::InvalidPathEncoding {
-        path: file.to_path_buf(),
+    let file_key = crate::utils::index_path::key_from_path(file).ok_or_else(|| {
+        AddError::InvalidPathEncoding {
+            path: file.to_path_buf(),
+        }
     })?;
+    let file_str = file_key.as_str();
 
     // Skip real directories - symlinks to directories are staged as link blobs.
     if file_abs
@@ -3363,7 +3372,8 @@ fn mode_only_worktree_change(
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return false;
     }
-    index.get(file_str, 0).is_some_and(|entry| {
+    let key = crate::utils::index_path::normalize(file_str);
+    index.get(key.as_ref(), 0).is_some_and(|entry| {
         entry.mode & 0o100000 == 0o100000
             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
     })

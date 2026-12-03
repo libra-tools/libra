@@ -606,7 +606,9 @@ where
                  install",
             )
             .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("supported platforms: linux-amd64, linux-arm64, darwin-arm64"))
+            .with_hint(
+                "supported platforms: linux-amd64, linux-arm64, darwin-arm64, windows-amd64",
+            ))
         }
         ManualCheckOutcome::UpToDate { installed, latest } => {
             report_status_to(

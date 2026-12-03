@@ -9572,6 +9572,8 @@ mod tests {
             ("receive-pack", vec!["libra", "receive-pack", "."], false),
             ("upload-pack", vec!["libra", "upload-pack", "."], false),
             ("fsck", vec!["libra", "fsck"], false),
+            ("receive-pack", vec!["libra", "receive-pack", "."], false),
+            ("upload-pack", vec!["libra", "upload-pack", "."], false),
             ("init", vec!["libra", "init"], false),
             (
                 "clone",

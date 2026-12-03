@@ -2,9 +2,9 @@
 //! §A.1/§A.6).
 //!
 //! The manifest's `artifacts` must cover this exact matrix, and a client only
-//! ever selects its own platform. Windows is published but explicitly
-//! unsupported for auto-upgrade in the first phase (§A.1): selecting it
-//! reports [`PlatformSupport::Unsupported`] before any download path runs.
+//! ever selects its own platform. Windows is part of the signed stable/beta
+//! upgrade matrix; its install transaction uses handle-relative file
+//! publication so a running executable can be replaced atomically.
 
 use std::fmt;
 
@@ -17,7 +17,7 @@ pub enum Platform {
     LinuxArm64,
     /// `libra-darwin-arm64`
     DarwinArm64,
-    /// `libra-windows-amd64` (published; auto-upgrade unsupported in R0)
+    /// `libra-windows-amd64`
     WindowsAmd64,
 }
 
@@ -26,8 +26,7 @@ pub enum Platform {
 pub enum PlatformSupport {
     /// Auto-upgrade fully supported.
     Supported,
-    /// Published platform, but auto-upgrade must return `UnsupportedPlatform`
-    /// and leave the installed binary untouched (Windows in R0).
+    /// Published platform for which this build cannot auto-upgrade.
     Unsupported,
 }
 
@@ -65,8 +64,9 @@ impl Platform {
     /// §A.1 first-phase support matrix.
     pub fn support(self) -> PlatformSupport {
         match self {
-            Self::LinuxAmd64 | Self::LinuxArm64 | Self::DarwinArm64 => PlatformSupport::Supported,
-            Self::WindowsAmd64 => PlatformSupport::Unsupported,
+            Self::LinuxAmd64 | Self::LinuxArm64 | Self::DarwinArm64 | Self::WindowsAmd64 => {
+                PlatformSupport::Supported
+            }
         }
     }
 
@@ -123,11 +123,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_is_published_but_unsupported() {
-        assert_eq!(
-            Platform::WindowsAmd64.support(),
-            PlatformSupport::Unsupported
-        );
+    fn windows_is_supported_by_the_signed_upgrade_channel() {
+        assert_eq!(Platform::WindowsAmd64.support(), PlatformSupport::Supported);
         assert_eq!(Platform::LinuxAmd64.support(), PlatformSupport::Supported);
     }
 }

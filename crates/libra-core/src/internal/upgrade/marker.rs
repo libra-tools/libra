@@ -35,6 +35,9 @@ pub const MARKER_FILE_NAME: &str = ".libra-official-install.json";
 pub const OFFICIAL_INSTALL_SOURCE: &str = "official_signed_manifest";
 
 /// Installed target name required on the normal command path (§A.2).
+#[cfg(windows)]
+pub const TARGET_BINARY_NAME: &str = "libra.exe";
+#[cfg(not(windows))]
 pub const TARGET_BINARY_NAME: &str = "libra";
 
 /// On-disk marker document (§A.4).

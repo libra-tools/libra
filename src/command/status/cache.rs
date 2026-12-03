@@ -433,7 +433,8 @@ fn cached_entry_modified(
             "cached file metadata read exceeded the status I/O deadline",
         )
     })??;
-    if index.get(path, 0).is_none_or(|entry| {
+    let key = crate::utils::index_path::normalize(path);
+    if index.get(key.as_ref(), 0).is_none_or(|entry| {
         (entry.mode & 0o170000 == 0o120000) != stat.is_symlink
             || stat.is_dir
             || (file_mode && stat.is_file && (entry.mode & 0o111 != 0) != (stat.mode & 0o111 != 0))
@@ -442,7 +443,7 @@ fn cached_entry_modified(
     }
     conversion
         .hash(abs)
-        .map(|hash| !index.verify_hash(path, 0, &hash))
+        .map(|hash| !index.verify_hash(key.as_ref(), 0, &hash))
 }
 
 fn cached_path_state(abs: &Path) -> CachedPathState {

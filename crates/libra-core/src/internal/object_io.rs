@@ -109,6 +109,7 @@ pub fn verified_index_entry(
     use git_internal::internal::index::Time;
 
     let mut entry = git_internal::internal::index::IndexEntry::new_from_file(name, hash, workdir)?;
+    crate::utils::index_path::canonicalize_entry(&mut entry);
     if !pre_read.is_some_and(|pre_read| entry_stat_matches_metadata(&entry, pre_read)) {
         entry.ctime = Time::from_system_time(std::time::UNIX_EPOCH);
         entry.mtime = Time::from_system_time(std::time::UNIX_EPOCH);

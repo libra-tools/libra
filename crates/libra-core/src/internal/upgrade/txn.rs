@@ -29,6 +29,9 @@ use super::{
 /// Transaction journal file name (fd-relative, `0600`).
 pub const TXN_FILE_NAME: &str = ".libra-upgrade-txn.json";
 /// Candidate (newly downloaded, verified) binary name during a transaction.
+#[cfg(windows)]
+pub const CANDIDATE_NAME: &str = ".libra-upgrade-candidate.exe";
+#[cfg(not(windows))]
 pub const CANDIDATE_NAME: &str = ".libra-upgrade-candidate";
 /// Backup of the previous target binary during a Present-branch transaction.
 pub const BACKUP_NAME: &str = ".libra-upgrade-backup";
@@ -186,7 +189,18 @@ fn finish_commit(dir: &InstallDir, txn: &Txn) -> Result<TxnOutcome, TxnError> {
             detail: "committed target hash does not match the transaction".into(),
         });
     }
-    dir.remove_file(BACKUP_NAME)?;
+    if let Err(error) = dir.remove_file(BACKUP_NAME) {
+        #[cfg(windows)]
+        if error.is_sharing_violation() {
+            // The currently running image now lives under BACKUP_NAME and
+            // cannot be unlinked until this process exits. State and marker
+            // are already committed; leaving the journal lets the next
+            // process retry cleanup before dispatching its command.
+            dir.fsync_dir()?;
+            return Ok(TxnOutcome::Installed);
+        }
+        return Err(error.into());
+    }
     dir.remove_file(CANDIDATE_NAME)?;
     dir.fsync_dir()?;
     dir.remove_file(TXN_FILE_NAME)?;
@@ -235,7 +249,7 @@ fn finish_rollback(dir: &InstallDir, txn: &Txn) -> Result<TxnOutcome, TxnError> 
                 detail: "neither target nor backup carries the previous hash".into(),
             });
         }
-        dir.rename_entry(BACKUP_NAME, TARGET_BINARY_NAME)?;
+        dir.rename_entry_replacing(BACKUP_NAME, TARGET_BINARY_NAME)?;
     }
     // Restore or clear the previous marker snapshot.
     match marker_snapshot {
@@ -345,12 +359,7 @@ fn probe_and_resolve(
             Ok(Some(guard)) => {
                 txn.state = TxnState::PostProbePassed;
                 store_txn(dir, txn)?;
-                #[cfg(not(windows))]
                 drop(guard);
-                // Windows upgrade locks are empty: auto-upgrade fails closed
-                // before constructing this unsupported-platform guard.
-                #[cfg(windows)]
-                let _ = guard;
                 false
             }
             Ok(None) => true,
@@ -1460,5 +1469,151 @@ mod tests {
             recover(&d, &pass()).expect("test fixture operation should succeed"),
             TxnOutcome::NoOp
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::{fs::File, os::windows::io::FromRawHandle, ptr::null_mut};
+
+    use sha2::Sha256;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, OPEN_EXISTING},
+    };
+
+    use super::*;
+
+    fn hash(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn install_dir() -> (tempfile::TempDir, InstallDir) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().canonicalize().expect("canonical path");
+        let dir = InstallDir::open_validated(&path).expect("validated install dir");
+        (temp, dir)
+    }
+
+    #[test]
+    fn running_backup_cleanup_is_deferred_until_the_next_process() {
+        let (_temp, dir) = install_dir();
+        let old = b"OLD";
+        let new = b"NEW";
+        let old_hash = hash(old);
+        let new_hash = hash(new);
+        dir.write_file_atomic(TARGET_BINARY_NAME, new, 0o755)
+            .expect("write new target");
+        dir.write_file_atomic(BACKUP_NAME, old, 0o755)
+            .expect("write old backup");
+        let marker = InstallMarker {
+            schema_version: 1,
+            installed_at: "2026-12-01T00:00:00Z".into(),
+            install_source: crate::internal::upgrade::marker::OFFICIAL_INSTALL_SOURCE.into(),
+            platform: "windows-amd64".into(),
+            version: "2.0.0".into(),
+            sha256: new_hash.clone(),
+            size: new.len() as u64,
+            manifest_key_id: "test-key-1".into(),
+            channel: Some(UpgradeChannel::Stable),
+        };
+        let txn = Txn {
+            schema_version: 1,
+            state: TxnState::PostProbePassed,
+            old_target: OldTarget::Present {
+                hash: old_hash,
+                marker_snapshot: None,
+            },
+            new_version: "2.0.0".into(),
+            new_hash,
+            marker,
+            new_state: UpgradeState::default(),
+        };
+
+        let backup_path = dir.path().join(BACKUP_NAME);
+        let wide = crate::utils::windows_fs::wide(backup_path.as_os_str()).expect("wide path");
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null_mut(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "open backup handle");
+        let held_backup = unsafe { File::from_raw_handle(handle) };
+        assert_eq!(
+            finish_commit(&dir, &txn).expect("commit keeps running target"),
+            TxnOutcome::Installed
+        );
+        assert!(dir.stat_entry(BACKUP_NAME).expect("stat backup").is_some());
+
+        drop(held_backup);
+        assert_eq!(
+            finish_commit(&dir, &txn).expect("next process cleans backup"),
+            TxnOutcome::Installed
+        );
+        assert!(dir.stat_entry(BACKUP_NAME).expect("stat backup").is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_rollback_tests {
+    use sha2::Sha256;
+
+    use super::*;
+
+    fn hash(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn rollback_replaces_the_installed_candidate_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().canonicalize().expect("canonical path");
+        let dir = InstallDir::open_validated(&path).expect("validated install dir");
+        let old = b"OLD";
+        let new = b"NEW";
+        dir.write_file_atomic(TARGET_BINARY_NAME, new, 0o755)
+            .expect("write candidate target");
+        dir.write_file_atomic(BACKUP_NAME, old, 0o755)
+            .expect("write old backup");
+        let txn = Txn {
+            schema_version: 1,
+            state: TxnState::RollbackIntent,
+            old_target: OldTarget::Present {
+                hash: hash(old),
+                marker_snapshot: None,
+            },
+            new_version: "2.0.0".into(),
+            new_hash: hash(new),
+            marker: InstallMarker {
+                schema_version: 1,
+                installed_at: "2026-12-01T00:00:00Z".into(),
+                install_source: crate::internal::upgrade::marker::OFFICIAL_INSTALL_SOURCE.into(),
+                platform: "windows-amd64".into(),
+                version: "2.0.0".into(),
+                sha256: hash(new),
+                size: new.len() as u64,
+                manifest_key_id: "test-key-1".into(),
+                channel: Some(UpgradeChannel::Stable),
+            },
+            new_state: UpgradeState::default(),
+        };
+
+        assert_eq!(
+            finish_rollback(&dir, &txn).expect("rollback"),
+            TxnOutcome::RolledBack
+        );
+        assert_eq!(
+            dir.read_file(TARGET_BINARY_NAME)
+                .expect("read target")
+                .as_deref(),
+            Some(&old[..])
+        );
+        assert!(dir.stat_entry(BACKUP_NAME).expect("stat backup").is_none());
     }
 }

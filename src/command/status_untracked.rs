@@ -392,12 +392,13 @@ fn collect_tracked_worktree_changes(
         // only fires if a path arrives from somewhere else. Skip the KEYED
         // comparisons rather than failing the whole status — the contract is
         // that a non-UTF-8 name costs rename candidacy, never the command.
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
         // SP-04: look up the stage-0 index entry once and reuse the reference
         // across all checks in this iteration instead of repeating BTreeMap
         // lookups for flags, mode, stat comparison, and hash verification.
+        let file_str = file_key.as_str();
         let stage0_entry = index.get(file_str, 0);
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path
         // whose worktree copy may legitimately be absent or stale; it is
@@ -918,9 +919,9 @@ fn scan_file(
     // classification proceeds on the raw path and the whole status must NOT
     // fail (rename candidacy is skipped separately with a warning).
     let relative = entry.relative;
-    let tracked = match relative.to_str() {
+    let tracked = match crate::utils::index_path::key_from_path(relative) {
         Some(file_str) => {
-            index.tracked(file_str, 0) || tracked_paths.same_file_case_alias(workdir, relative)
+            index.tracked(&file_str, 0) || tracked_paths.same_file_case_alias(workdir, relative)
         }
         None => false,
     };

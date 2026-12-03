@@ -75,14 +75,10 @@ struct InstallContext {
 
 fn resolve_install_context() -> Option<InstallContext> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    // The normal installed target is named `libra` (`libra.exe` on Windows,
-    // so an official Windows install classifies as its platform's
-    // unsupported-upgrade state rather than as "not official"); anything
-    // else (a dev binary, a renamed copy) is not upgrade-manageable.
+    // The normal installed target is named `libra` (`libra.exe` on Windows);
+    // anything else (a dev binary, a renamed copy) is not upgrade-manageable.
     let name = exe.file_name()?.to_str()?;
-    let name_matches =
-        name == TARGET_BINARY_NAME || (cfg!(windows) && name.eq_ignore_ascii_case("libra.exe"));
-    if !name_matches {
+    if !name.eq_ignore_ascii_case(TARGET_BINARY_NAME) {
         return None;
     }
     let dir_path = exe.parent()?.to_path_buf();
@@ -1241,9 +1237,9 @@ pub async fn manual_upgrade_check_with_options(
         // a non-official install (dev builds hit the same guidance).
         return Ok(ManualCheckOutcome::NotOfficialInstall);
     }
-    // Platforms outside the upgrade matrix (Windows R0, unlisted targets)
-    // must report as such even though InstallDir validation — and therefore
-    // resolve_install_context — cannot succeed for them.
+    // Platforms outside the upgrade matrix must report as such even though
+    // InstallDir validation and resolve_install_context cannot succeed for
+    // them.
     if let Some(platform) = Platform::current()
         && platform.support() != PlatformSupport::Supported
     {
