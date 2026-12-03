@@ -9471,6 +9471,8 @@ mod tests {
             // Allowed diagnostics, hooks, global/out-of-repo & pure reads
             ("hooks", vec!["libra", "hooks", "claude", "stop"], false),
             ("fsck", vec!["libra", "fsck"], false),
+            ("receive-pack", vec!["libra", "receive-pack", "."], false),
+            ("upload-pack", vec!["libra", "upload-pack", "."], false),
             ("init", vec!["libra", "init"], false),
             (
                 "clone",
