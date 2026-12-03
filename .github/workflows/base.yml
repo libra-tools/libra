@@ -18,6 +18,7 @@ jobs:
   format:
     name: compat-rustfmt
     runs-on: [self-hosted]
+    timeout-minutes: 15
 
     env:
       CARGO_TERM_COLOR: always
@@ -46,6 +47,7 @@ jobs:
       fail-fast: true
 
     runs-on: [self-hosted]
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
@@ -76,6 +78,7 @@ jobs:
   redundancy:
     name: compat-redundancy
     runs-on: [self-hosted]
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -117,7 +120,7 @@ jobs:
       CARGO_NET_RETRY: "10"
       CARGO_HTTP_TIMEOUT: "120"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
       # libtest runs each test in a thread with a 2 MiB stack. An unoptimized
       # async state machine — `switch::execute` and friends inline every
       # awaited future into one frame — does not fit, and the test process
@@ -330,7 +333,7 @@ jobs:
       CARGO_NET_RETRY: "10"
       CARGO_HTTP_TIMEOUT: "120"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
       RUST_MIN_STACK: "16777216"
 
     steps:
