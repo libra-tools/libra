@@ -1928,6 +1928,149 @@ fn collect_exact_key_ids_wtx(wtx: &WriteTransaction, key: &str) -> StorageResult
     Ok(ids)
 }
 
+fn wtx_has_table(wtx: &WriteTransaction, table_name: &str) -> StorageResult<bool> {
+    Ok(wtx
+        .list_tables()
+        .map_err(|err| map_redb_storage_err(err, "list tables during redb transaction check"))?
+        .any(|handle| handle.name() == table_name))
+}
+
+/// Read a single `metadata_kv` entry inside an existing `redb` read transaction.
+///
+/// Fails closed if `METADATA_KV_TABLE` is missing from the repository database
+/// so damaged databases can never silently bypass branch-policy guards.
+pub(crate) fn read_metadata_in_rtx(
+    rtx: &ReadTransaction,
+    scope: &str,
+    target: &str,
+    key: &str,
+) -> StorageResult<Option<MetadataEntryRecord>> {
+    let table = open_required_read_table(rtx, METADATA_KV_TABLE, "open required metadata_kv")?;
+    let Some(raw) = table
+        .get((scope, target, key))
+        .map_err(|err| map_redb_storage_err(err, "get metadata_kv in read tx"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_metadata_row(scope, target, key, raw.value())?))
+}
+
+/// Read a single `metadata_kv` entry inside an existing `redb` write transaction
+/// without silently creating `METADATA_KV_TABLE` if it is missing on disk.
+///
+/// Fails closed when `METADATA_KV_TABLE` does not already exist so damaged
+/// databases can never silently bypass branch-policy guards.
+pub(crate) fn read_metadata_in_wtx(
+    wtx: &WriteTransaction,
+    scope: &str,
+    target: &str,
+    key: &str,
+) -> StorageResult<Option<MetadataEntryRecord>> {
+    if !wtx_has_table(wtx, METADATA_KV_TABLE_NAME)? {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "missing required redb table `metadata_kv` in repository store; refusing to recreate table on damaged database"
+                .to_string(),
+        });
+    }
+    let table = wtx
+        .open_table(METADATA_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open metadata_kv in write tx"))?;
+    let Some(raw) = table
+        .get((scope, target, key))
+        .map_err(|err| map_redb_storage_err(err, "get metadata_kv in write tx"))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_metadata_row(scope, target, key, raw.value())?))
+}
+
+/// Delete all `metadata_kv` entries for `(scope, target)` inside an existing
+/// `redb` write transaction without silently creating `METADATA_KV_TABLE`.
+pub(crate) fn delete_metadata_target_in_wtx(
+    wtx: &WriteTransaction,
+    scope: &str,
+    target: &str,
+) -> StorageResult<u64> {
+    if !wtx_has_table(wtx, METADATA_KV_TABLE_NAME)? {
+        return Err(StorageBackendError::BackendInternal {
+            detail: "missing required redb table `metadata_kv` in repository store; refusing to recreate table on damaged database"
+                .to_string(),
+        });
+    }
+    let mut table = wtx
+        .open_table(METADATA_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open metadata_kv for target delete in write tx"))?;
+    let mut keys = Vec::new();
+    {
+        let range = table
+            .range((scope, target, "")..)
+            .map_err(|err| map_redb_storage_err(err, "range metadata_kv for delete in write tx"))?;
+        for item in range {
+            let (k_guard, _) = item.map_err(|err| {
+                map_redb_storage_err(err, "iterate metadata_kv for delete in write tx")
+            })?;
+            let (s, t, k) = k_guard.value();
+            if s != scope || t != target {
+                break;
+            }
+            keys.push(k.to_owned());
+        }
+    }
+    let count = keys.len() as u64;
+    for k in keys {
+        table
+            .remove((scope, target, k.as_str()))
+            .map_err(|err| map_redb_storage_err(err, "delete metadata_kv row in write tx"))?;
+    }
+    Ok(count)
+}
+
+/// Read the latest `config_kv` value for `key` inside an existing `redb` write
+/// transaction without creating `config_kv` tables on standalone stores.
+pub(crate) fn read_config_value_in_wtx(
+    wtx: &WriteTransaction,
+    key: &str,
+) -> StorageResult<Option<String>> {
+    let mut has_primary = false;
+    let mut has_index = false;
+    for handle in wtx
+        .list_tables()
+        .map_err(|err| map_redb_storage_err(err, "list tables for config lookup in write tx"))?
+    {
+        match handle.name() {
+            CONFIG_KV_TABLE_NAME => has_primary = true,
+            CONFIG_KV_BY_KEY_INDEX_NAME => has_index = true,
+            _ => {}
+        }
+    }
+    if !has_primary || !has_index {
+        return Ok(None);
+    }
+    let index = wtx
+        .open_table(CONFIG_KV_BY_KEY_INDEX)
+        .map_err(|err| map_redb_table_err(err, "open config_kv_by_key for lookup in write tx"))?;
+    let primary = wtx
+        .open_table(CONFIG_KV_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open config_kv for lookup in write tx"))?;
+    let mut range = index
+        .range((key, 0u64)..=(key, u64::MAX))
+        .map_err(|err| map_redb_storage_err(err, "range config_kv_by_key get in write tx"))?;
+    let Some(last_item) = range.next_back() else {
+        return Ok(None);
+    };
+    let (k_guard, v_guard) =
+        last_item.map_err(|err| map_redb_storage_err(err, "read last config_kv id in write tx"))?;
+    verify_index_marker(v_guard.value())?;
+    let (_, id) = k_guard.value();
+    let raw = primary
+        .get(id)
+        .map_err(|err| map_redb_storage_err(err, "read config_kv row by id in write tx"))?
+        .ok_or_else(|| StorageBackendError::BackendInternal {
+            detail: "config_kv secondary index points to missing primary row".to_string(),
+        })?;
+    Ok(Some(decode_config_row(raw.value())?.value))
+}
+
 #[async_trait]
 impl ConfigStore for RedbConfigStore {
     fn role(&self) -> DatabaseRole {

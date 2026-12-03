@@ -394,6 +394,43 @@ impl Storage for TieredStorage {
         self.remote.object_type_bounded_probe(hash).await
     }
 
+    async fn object_type_streaming_probe(
+        &self,
+        hash: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        let policy = read_policy();
+        if policy == ReadPolicy::Remote {
+            match self
+                .remote
+                .object_type_streaming_probe(hash, max_tag_bytes)
+                .await
+            {
+                Ok(object_type) => return Ok(object_type),
+                Err(GitError::ObjectNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        match self
+            .local
+            .object_type_streaming_probe(hash, max_tag_bytes)
+            .await
+        {
+            Ok(object_type) => return Ok(object_type),
+            Err(GitError::ObjectNotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if policy == ReadPolicy::LocalOnly {
+            return Err(GitError::ObjectNotFound(format!(
+                "object {hash} is not in the local store; the offline/local read policy forbids fetching it from the durable tier (drop --offline/--local or run without it to fetch)"
+            )));
+        }
+        self.remote
+            .object_type_streaming_probe(hash, max_tag_bytes)
+            .await
+    }
+
     async fn object_types_bounded_probe(
         &self,
         hashes: &[ObjectHash],
@@ -2054,6 +2091,77 @@ mod tests {
                 .await
                 .expect("tiered single decoded size"),
             Some(10_400)
+        );
+    }
+
+    #[tokio::test]
+    async fn urt01_tiered_routes_remote_only_streaming_probe_without_4mib_cap() {
+        use std::sync::Arc;
+
+        use git_internal::hash::{HashKind, set_hash_kind_for_test};
+
+        let _kind = set_hash_kind_for_test(HashKind::Sha1);
+        let local_dir = tempdir().expect("tempdir");
+        let local = LocalStorage::try_new(local_dir.path().to_path_buf()).expect("local storage");
+        let remote = RemoteStorage::new(Arc::new(object_store::memory::InMemory::new()));
+        let max_tag_bytes = 1024 * 1024u64;
+
+        // Seed a >4 MiB remote-only blob and a 2 MiB remote-only tag.
+        let mut blob_payload = vec![0u8; 5 * 1024 * 1024 + 73];
+        for (i, byte) in blob_payload.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8;
+        }
+        let blob_hash = ObjectHash::from_type_and_data_for_kind(
+            HashKind::Sha1,
+            ObjectType::Blob,
+            &blob_payload,
+        )
+        .expect("hash 5 MiB blob");
+        remote
+            .put(&blob_hash, &blob_payload, ObjectType::Blob)
+            .await
+            .expect("seed remote-only 5 MiB blob");
+
+        let mut big_tag = b"object 1111111111111111111111111111111111111111\n\
+type commit\n\
+tag big\n\
+tagger Test <test@example.com> 0 +0000\n\n"
+            .to_vec();
+        big_tag.resize(2 * 1024 * 1024, b'z');
+        let big_tag_hash =
+            ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Tag, &big_tag)
+                .expect("hash 2 MiB tag");
+        remote
+            .put(&big_tag_hash, &big_tag, ObjectType::Tag)
+            .await
+            .expect("seed remote-only 2 MiB tag");
+
+        let tiered = TieredStorage::new(local, remote, 1 << 20, 1 << 20);
+
+        // Streaming probe routes remote-only >4 MiB blob without 4 MiB cap and
+        // without materializing it into the local cache.
+        let kind = tiered
+            .object_type_streaming_probe(&blob_hash, max_tag_bytes)
+            .await
+            .expect("tiered streaming probe must accept >4 MiB remote-only blob");
+        assert_eq!(kind, ObjectType::Blob);
+        assert!(
+            !tiered.local.exist(&blob_hash).await,
+            "streaming probe must not materialize remote-only blob into local cache"
+        );
+
+        // Oversized remote-only tag is rejected at the 1 MiB tag bound without caching.
+        let err = tiered
+            .object_type_streaming_probe(&big_tag_hash, max_tag_bytes)
+            .await
+            .expect_err("tiered streaming probe must reject >1 MiB remote-only tag");
+        assert!(
+            err.to_string().contains("exceeds 1048576 bytes"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !tiered.local.exist(&big_tag_hash).await,
+            "rejected oversized tag must not be cached locally"
         );
     }
 }

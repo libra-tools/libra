@@ -474,7 +474,7 @@ pub(crate) async fn diff_data_bounded(
                 (Some(patch.to_string()), false, None)
             } else {
                 budget_exhausted = true;
-                (None, true, Some("budget_exhausted"))
+                (None, true, Some("budget"))
             }
         };
         let mut entry = json!({
@@ -511,6 +511,10 @@ pub(crate) async fn diff_data_bounded(
         )}));
     }
 
+    let files_omitted = output
+        .files_omitted
+        .saturating_add(total_files.saturating_sub(limit));
+
     let data = json!({
         "mode": mode.as_str(),
         "old_ref": output.old_ref,
@@ -519,6 +523,7 @@ pub(crate) async fn diff_data_bounded(
         "insertions": output.total_insertions,
         "deletions": output.total_deletions,
         "limit": limit,
+        "files_omitted": files_omitted,
         "files": files,
     });
     Ok((data, warnings))

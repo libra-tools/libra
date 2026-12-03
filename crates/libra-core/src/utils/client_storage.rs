@@ -3241,6 +3241,26 @@ impl ClientStorage {
         self.block_on_storage(async move { storage.object_type_bounded_probe(&hash).await })
     }
 
+    /// Tag-aware streaming object type and integrity probe (issues/541 URT-01).
+    ///
+    /// Accepts arbitrarily large valid remote-only blobs/trees by verifying
+    /// their full `ObjectHash` incrementally in `O(chunk)` memory, while
+    /// aborting tag objects exceeding `max_tag_bytes` as soon as the header
+    /// (or decoded count) exceeds the cap.
+    pub fn get_object_type_streaming(
+        &self,
+        obj_id: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        let storage = self.ready_storage()?;
+        let hash = *obj_id;
+        self.block_on_storage(async move {
+            storage
+                .object_type_streaming_probe(&hash, max_tag_bytes)
+                .await
+        })
+    }
+
     /// Batch variant of [`Self::get_object_type_bounded`]. Missing IDs are
     /// omitted; callers inspecting advertised refs must reject absent keys.
     pub fn get_object_types_bounded_many(
@@ -3876,6 +3896,16 @@ impl Storage for ClientStorage {
 
     async fn object_type_bounded_probe(&self, hash: &ObjectHash) -> Result<ObjectType, GitError> {
         self.ready_storage()?.object_type_bounded_probe(hash).await
+    }
+
+    async fn object_type_streaming_probe(
+        &self,
+        hash: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        self.ready_storage()?
+            .object_type_streaming_probe(hash, max_tag_bytes)
+            .await
     }
 
     async fn object_types_bounded_probe(

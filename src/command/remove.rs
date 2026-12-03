@@ -262,7 +262,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         .collect::<Vec<_>>();
     remove_list.sort();
     remove_list.dedup();
-    let matched_dirs = matched_directory_prefixes(&compiled, &workdir);
+    let matched_dirs = matched_directory_prefixes(&compiled, &remove_list, &workdir);
 
     if let Some(dir) = matched_dirs.first()
         && !args.recursive
@@ -271,7 +271,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         return Err(CliError::fatal(error_msg));
     }
     let remove_dir_list = if args.recursive && !args.cached {
-        plain_directory_prefixes_for_removal(&compiled, &workdir)
+        directory_prefixes_for_removal(&compiled, &remove_list, &workdir)
     } else {
         Vec::new()
     };
@@ -512,21 +512,65 @@ const fn broken_pipe_exit_code() -> i32 {
     }
 }
 
-fn matched_directory_prefixes(pathspecs: &PathspecSet, workdir: &std::path::Path) -> Vec<PathBuf> {
-    pathspecs
-        .positive_prefixes()
-        .into_iter()
-        .filter(|path| workdir.join(path).is_dir())
-        .collect()
-}
-
-fn plain_directory_prefixes_for_removal(
+fn matched_directory_prefixes(
     pathspecs: &PathspecSet,
+    matched_tracked_files: &[String],
     workdir: &std::path::Path,
 ) -> Vec<PathBuf> {
-    pathspecs
-        .plain_positive_prefixes()
-        .unwrap_or_default()
+    let mut dirs = Vec::new();
+    for root in pathspecs.positive_prefix_roots() {
+        if !root.icase() {
+            let path = if root.path().as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                root.path().to_path_buf()
+            };
+            if workdir.join(&path).is_dir() && !dirs.contains(&path) {
+                dirs.push(path);
+            }
+            continue;
+        }
+        if root.path().as_os_str().is_empty() {
+            if !matched_tracked_files.is_empty() {
+                let dot = PathBuf::from(".");
+                if !dirs.contains(&dot) {
+                    dirs.push(dot);
+                }
+            }
+            continue;
+        }
+        for file in matched_tracked_files {
+            let mut cursor = std::path::Path::new(file).parent();
+            while let Some(parent) = cursor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if root.matches_exact_path(parent) {
+                    let dir = parent.to_path_buf();
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+                cursor = parent.parent();
+            }
+        }
+    }
+    dirs
+}
+
+fn directory_prefixes_for_removal(
+    pathspecs: &PathspecSet,
+    matched_tracked_files: &[String],
+    workdir: &std::path::Path,
+) -> Vec<PathBuf> {
+    if let Some(plain) = pathspecs.plain_positive_prefixes() {
+        return plain
+            .into_iter()
+            .filter(|path| path != std::path::Path::new(".") && !path.as_os_str().is_empty())
+            .filter(|path| workdir.join(path).is_dir())
+            .collect();
+    }
+    matched_directory_prefixes(pathspecs, matched_tracked_files, workdir)
         .into_iter()
         .filter(|path| path != std::path::Path::new(".") && !path.as_os_str().is_empty())
         .filter(|path| workdir.join(path).is_dir())

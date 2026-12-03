@@ -96,6 +96,7 @@ fn map_diff_output(output: DiffOutput) -> BridgeDiffOutput {
                 }
             })
             .collect(),
+        files_omitted: output.files_omitted,
     }
 }
 
@@ -192,6 +193,20 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
 
     fn default_core_file_mode(&self) -> bool {
         status::default_core_file_mode()
+    }
+
+    async fn collect_status_json_envelope_bounded(
+        &self,
+        working_dir: &Path,
+        max_entries: usize,
+    ) -> Result<serde_json::Value, BridgeStatusError> {
+        let budget = status::StatusCollectionBudget {
+            max_entries,
+            ..status::StatusCollectionBudget::default()
+        };
+        status::collect_status_json_envelope_bounded(working_dir, budget)
+            .await
+            .map_err(|error| BridgeStatusError::new(error.to_string()))
     }
 
     async fn get_reachable_commits(

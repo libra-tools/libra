@@ -307,6 +307,8 @@ Tool results pass through `mcp_server/output.rs` before they are written (MC-16,
 
 Each MCP request emits one `agent.mcp.request` span (MC-22). `method` is the original name only when it is in the server's known set, otherwise `unknown`. `id_hash` is the first 16 hex characters of SHA-256 over the canonical JSON encoding of the JSON-RPC id; the raw id is not recorded. `repository_id` is `libra.repoid`. A `tools/call` span also has `tool`, the registered tool name or `unknown`. `clientInfo`, `params`, and result content are not span fields. This is not the bridge span, which records the raw method and id.
 
+`mcp_server/rate.rs` implements a transport-agnostic, process-level integer-nanosecond token bucket (`TOOL_CALL_REFILL_PER_SEC = 10`, `TOOL_CALL_BURST_CAPACITY = 20`) shared by stdio and future Streamable HTTP transports (MC-21). Only `tools/call` consumes a token; calls arriving after the bucket is empty bypass tool execution and return tool error `LBR-AGENT-029` (`retryable: true`). `ping`, `tools/list`, `server/discover`, and stateless HTTP `initialize` are exempt.
+
 ## Bridge (plan-20260818 LB-01)
 
 `libra agent bridge --stdio` is the repository-scoped DeepSeek Harness ingress.

@@ -19,17 +19,67 @@ use super::{
 };
 use crate::storage::{CaptureStore, ConfigStore, GitStateStore, GitStore, StorageBackendError};
 
+/// Fixed SQL table names belonging to a [`BridgeSource`] (GC-MC-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeTables {
+    pub session: &'static str,
+    pub event: Option<&'static str>,
+    pub operation: &'static str,
+    pub checkpoint: &'static str,
+    pub link: &'static str,
+}
+
+/// Trusted caller source selecting which bridge table family a context uses
+/// (plan-20261019 MC-04 / ADR-MC-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeSource {
+    DeepseekHarness,
+    Mcp,
+}
+
+impl BridgeSource {
+    /// Fixed source string recorded in `*_session.source` and lease owners.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeepseekHarness => super::protocol::SOURCE_DEEPSEEK_HARNESS,
+            Self::Mcp => super::protocol::SOURCE_MCP,
+        }
+    }
+
+    /// Fixed SQL table names for this source. Harness stays on `agent_bridge_*`;
+    /// MCP uses `agent_mcp_*` and has no event table (`event: None`).
+    pub const fn tables(self) -> BridgeTables {
+        match self {
+            Self::DeepseekHarness => BridgeTables {
+                session: "agent_bridge_session",
+                event: Some("agent_bridge_event"),
+                operation: "agent_bridge_operation",
+                checkpoint: "agent_bridge_checkpoint",
+                link: "agent_bridge_link",
+            },
+            Self::Mcp => BridgeTables {
+                session: "agent_mcp_session",
+                event: None,
+                operation: "agent_mcp_operation",
+                checkpoint: "agent_mcp_checkpoint",
+                link: "agent_mcp_link",
+            },
+        }
+    }
+}
+
 /// Trusted bridge scope derived from the repository/context at handshake
 /// (GC-LB-06/07). The request body never supplies these.
 #[derive(Debug, Clone)]
 pub struct BridgeContext {
-    /// Capture catalog (`agent_bridge_*`, checkpoints, sessions).
+    /// Capture catalog (`agent_bridge_*` or `agent_mcp_*`, checkpoints, sessions).
     pub conn: DatabaseConnection,
     /// Repository metadata (`config_kv`, `workspace_record`). Never attached
     /// to `conn`. A combined test database may use the same pool for both.
     pub repo: DatabaseConnection,
     pub repository_id: String,
     pub worktree_id: Option<String>,
+    pub source: BridgeSource,
 }
 
 /// Backend-agnostic trusted bridge scope backed by trait stores (`RB-25`).
@@ -80,7 +130,7 @@ fn ok_result(data: Value, id: Value) -> BridgeResponse {
 /// context (fail-closed on mismatch — a session created by another repository
 /// can never be written to from here).
 async fn require_session_in_repo(ctx: &BridgeContext, session_id: &str) -> Result<(), BridgeError> {
-    let session = storage::get_session(&ctx.conn, session_id)
+    let session = storage::get_session_for_source(&ctx.conn, ctx.source, session_id)
         .await
         .map_err(db_error("look up bridge session"))?;
     match session {
@@ -151,8 +201,9 @@ async fn session_open(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let (row, created) = storage::open_session(
+    let (row, created) = storage::open_session_for_source(
         &ctx.conn,
+        ctx.source,
         &session_id,
         &ctx.repository_id,
         ctx.worktree_id.as_deref(),
@@ -226,6 +277,11 @@ async fn event_append(
     request: &BridgeRequest,
     id: Value,
 ) -> Result<BridgeResponse, BridgeError> {
+    if ctx.source.tables().event.is_none() {
+        return Err(BridgeError::scope_mismatch(
+            "event.append is only available for the deepseek-harness bridge source",
+        ));
+    }
     let session_id = param_str(&request.params, "session_id")?;
     require_session_in_repo(ctx, &session_id).await?;
 
@@ -252,16 +308,17 @@ async fn event_append(
         });
     }
 
-    let outcome = storage::append_events(&ctx.conn, &session_id, &redacted, now_ms())
-        .await
-        .map_err(db_error("append bridge events"))?;
+    let outcome =
+        storage::append_events_for_source(&ctx.conn, ctx.source, &session_id, &redacted, now_ms())
+            .await
+            .map_err(db_error("append bridge events"))?;
 
     // Advance the ack cursor to the highest contiguous accepted sequence.
-    let contiguous = storage::contiguous_acked_seq(&ctx.conn, &session_id)
+    let contiguous = storage::contiguous_acked_seq_for_source(&ctx.conn, ctx.source, &session_id)
         .await
         .map_err(db_error("compute contiguous ack"))?;
     if contiguous > outcome.last_acked_seq {
-        storage::mark_acked(&ctx.conn, &session_id, contiguous, now_ms())
+        storage::mark_acked_for_source(&ctx.conn, ctx.source, &session_id, contiguous, now_ms())
             .await
             .map_err(db_error("mark acked"))?;
     }
@@ -341,12 +398,17 @@ async fn session_flush(
     request: &BridgeRequest,
     id: Value,
 ) -> Result<BridgeResponse, BridgeError> {
+    if ctx.source.tables().event.is_none() {
+        return Err(BridgeError::scope_mismatch(
+            "session.flush is only available for the deepseek-harness bridge source",
+        ));
+    }
     let session_id = param_str(&request.params, "session_id")?;
     require_session_in_repo(ctx, &session_id).await?;
-    storage::set_session_state(&ctx.conn, &session_id, "flushing", now_ms())
+    storage::set_session_state_for_source(&ctx.conn, ctx.source, &session_id, "flushing", now_ms())
         .await
         .map_err(db_error("flush bridge session"))?;
-    let last_acked = storage::contiguous_acked_seq(&ctx.conn, &session_id)
+    let last_acked = storage::contiguous_acked_seq_for_source(&ctx.conn, ctx.source, &session_id)
         .await
         .map_err(db_error("read ack"))?;
     Ok(ok_result(
@@ -360,12 +422,17 @@ async fn session_close(
     request: &BridgeRequest,
     id: Value,
 ) -> Result<BridgeResponse, BridgeError> {
+    if ctx.source.tables().event.is_none() {
+        return Err(BridgeError::scope_mismatch(
+            "session.close is only available for the deepseek-harness bridge source",
+        ));
+    }
     let session_id = param_str(&request.params, "session_id")?;
     require_session_in_repo(ctx, &session_id).await?;
-    storage::set_session_state(&ctx.conn, &session_id, "closed", now_ms())
+    storage::set_session_state_for_source(&ctx.conn, ctx.source, &session_id, "closed", now_ms())
         .await
         .map_err(db_error("close bridge session"))?;
-    let last_acked = storage::contiguous_acked_seq(&ctx.conn, &session_id)
+    let last_acked = storage::contiguous_acked_seq_for_source(&ctx.conn, ctx.source, &session_id)
         .await
         .map_err(db_error("read ack"))?;
     Ok(ok_result(
@@ -383,14 +450,20 @@ async fn evidence_append(
     id: Value,
     source_type: &str,
 ) -> Result<BridgeResponse, BridgeError> {
+    if ctx.source.tables().event.is_none() {
+        return Err(BridgeError::scope_mismatch(format!(
+            "{source_type}.append is only available for the deepseek-harness bridge source"
+        )));
+    }
     let session_id = param_str(&request.params, "session_id")?;
     require_session_in_repo(ctx, &session_id).await?;
     let source_id = param_str(&request.params, "source_id")?;
     let target_type = param_str(&request.params, "target_type")?;
     let target_id = param_str(&request.params, "target_id")?;
 
-    let outcome = storage::insert_link(
+    let outcome = storage::insert_link_for_source(
         &ctx.conn,
+        ctx.source,
         &session_id,
         source_type,
         &source_id,
@@ -698,4 +771,33 @@ async fn evidence_append_with_store(
         }),
         id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_table_names_unchanged() {
+        assert_eq!(
+            BridgeSource::DeepseekHarness.tables(),
+            BridgeTables {
+                session: "agent_bridge_session",
+                event: Some("agent_bridge_event"),
+                operation: "agent_bridge_operation",
+                checkpoint: "agent_bridge_checkpoint",
+                link: "agent_bridge_link",
+            }
+        );
+        assert_eq!(
+            BridgeSource::Mcp.tables(),
+            BridgeTables {
+                session: "agent_mcp_session",
+                event: None,
+                operation: "agent_mcp_operation",
+                checkpoint: "agent_mcp_checkpoint",
+                link: "agent_mcp_link",
+            }
+        );
+    }
 }

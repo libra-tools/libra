@@ -109,8 +109,8 @@ pub struct ConfigArgs {
     /// Prefix each read/list record with its scope (`git config --show-scope`)
     #[clap(long("show-scope"), hide = true)]
     pub show_scope: bool,
-    /// Read configuration from a Git-style INI file instead of the stores
-    /// (`git config --file`). Read-only.
+    /// Read or write configuration in a Git-style INI file instead of the stores
+    /// (`git config --file` / `-f`).
     #[clap(short = 'f', long = "file", value_name = "PATH", hide = true)]
     pub file: Option<String>,
     /// Read configuration from a blob (`<rev>:<path>`)
@@ -975,6 +975,82 @@ fn parse_read_operands(
     ))
 }
 
+/// Pre-clap raw-argv check for the reserved `upgrade.*` namespace (ADR-CG-01).
+///
+/// Invoked from `cli::parse_async_scoped` on the un-normalized raw `&[OsString]`
+/// slice before legacy config normalization and `Cli::try_parse_from`, so
+/// conflicting action spellings or unsupported flags targeting `upgrade.*`
+/// fail closed on the caller's original spelling rather than after rewriting.
+pub(crate) fn check_upgrade_raw_argv(raw_argv: &[std::ffi::OsString]) -> CliResult<()> {
+    let Some(info) = crate::cli::inspect_legacy_config_raw_argv(raw_argv) else {
+        return Ok(());
+    };
+    let Some(first_key) = info.first_positional.as_deref() else {
+        return Ok(());
+    };
+    if !is_upgrade_namespace_key(first_key) {
+        return Ok(());
+    }
+    if info.has_file_or_blob {
+        return Err(upgrade_namespace_usage_error("--file/--blob"));
+    }
+    if info.has_default {
+        return Err(upgrade_namespace_usage_error("--default"));
+    }
+    if info.has_replace_all {
+        return Err(upgrade_namespace_usage_error("--replace-all"));
+    }
+    if info.has_list_or_import {
+        return Err(upgrade_namespace_usage_error(
+            "--list/--import with a reserved key operand",
+        ));
+    }
+    if info.has_post_key_action_flag || info.action_flag_count > 1 {
+        return Err(upgrade_namespace_usage_error(
+            "combining multiple action spellings",
+        ));
+    }
+    if info.has_second_positional && info.has_get_or_unset_before_key {
+        return Err(upgrade_namespace_usage_error(
+            "a value-pattern operand on get/unset",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `args` is a legacy ordinary bare-key read with `--default`/`-d`
+/// (no explicit subcommand, no value operand, no write/other action flags,
+/// and not targeting a sensitive or reserved `upgrade.*` key).
+pub(crate) fn is_bare_key_default_read(args: &ConfigArgs) -> bool {
+    if args.command.is_some()
+        || args.default.is_none()
+        || args.get
+        || args.get_all
+        || args.get_regexp
+        || args.list
+        || args.remove_section
+        || args.rename_section
+        || args.unset
+        || args.unset_all
+        || args.add
+        || args.replace_all
+        || args.import
+        || args.edit
+    {
+        return false;
+    }
+    let normalized = strip_first_dashdash(&args.operands);
+    if normalized.len() != 1 {
+        return false;
+    }
+    let key = normalized[0];
+    !key.is_empty()
+        && key != "edit"
+        && key != "path"
+        && !is_sensitive_key(key)
+        && !is_upgrade_namespace_key(key)
+}
+
 fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
     let normalized_operands = strip_first_dashdash(&args.operands);
     let raw_key = normalized_operands.first().copied();
@@ -1429,17 +1505,16 @@ fn upgrade_list_entries(
     let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
         return Ok(Vec::new());
     };
-    let origin = if with_scope {
-        Some("global".to_string())
-    } else if with_origin {
+    let origin = if with_origin {
         Some(
             upgrade_settings_path()
-                .map(|p| format!("file:{}", p.display()))
+                .map(|p| format!("file:{}", quote_origin_path(&p)))
                 .map_err(upgrade_settings_cli_error)?,
         )
     } else {
         None
     };
+    let _ = with_scope;
     let mut entries = Vec::with_capacity(if settings.channel.is_some() { 2 } else { 1 });
     entries.push(ConfigListEntry {
         key: UPGRADE_MODE_KEY.to_string(),
@@ -1822,6 +1897,7 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             || args.add
             || args.replace_all
             || args.import
+            || args.edit
             || arg_key == Some("edit")
             || arg_key == Some("path");
         if other_action {
@@ -1839,6 +1915,19 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                 return Err(CliError::failure(
                     "--default cannot be combined with a value argument",
                 )
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            if !key.contains('.') {
+                return Err(
+                    CliError::failure(format!("key does not contain a section: {key}"))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_exit_code(1),
+                );
+            }
+            if is_sensitive_key(key) {
+                return Err(CliError::command_usage(format!(
+                    "--default cannot be used with protected key '{key}'"
+                ))
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
             return Ok(ResolvedCommand::Get {
@@ -2764,24 +2853,123 @@ fn apply_value_type(value: String, ty: Option<ConfigValueType>) -> CliResult<Str
     }
 }
 
+/// Format the `--show-scope` / `--show-origin` prefix for a single record
+/// (ADR-CG-02 / ADR-CF-05).
+///
+/// - Only `--show-scope`:  `<scope>`
+/// - Only `--show-origin`: `<origin>`
+/// - Both:                 `<scope>\t<origin>` (human) or `<scope>\0<origin>` (`-z`)
+/// - Neither:              empty string
+fn format_scope_origin_prefix(
+    scope: Option<&str>,
+    origin: Option<&str>,
+    show_scope: bool,
+    show_origin: bool,
+    null: bool,
+) -> String {
+    let sep = if null { "\0" } else { "\t" };
+    match (
+        show_scope.then_some(scope).flatten(),
+        show_origin.then_some(origin).flatten(),
+    ) {
+        (Some(s), Some(o)) => format!("{s}{sep}{o}"),
+        (Some(s), None) => s.to_string(),
+        (None, Some(o)) => o.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+/// Emit a `--default` fallback value uniformly across `handle_get`,
+/// `handle_explicit_read_error`, and `serve_config_file` with `command line:` /
+/// `command` origin and scope metadata.
+#[allow(clippy::too_many_arguments)]
+fn emit_default_fallback_value(
+    action: &str,
+    key: &str,
+    default: &str,
+    value_type: Option<ConfigValueType>,
+    show_origin: bool,
+    show_scope: bool,
+    null: bool,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let display_value = apply_value_type(default.to_string(), value_type)?;
+    if output.is_json() {
+        if action == "get-all" {
+            return emit_json_data(
+                "config",
+                &serde_json::json!({
+                    "action": "get-all",
+                    "key": key,
+                    "entries": [{
+                        "value": display_value,
+                        "origin": "command line:",
+                        "scope": "command",
+                    }],
+                    "default_applied": true,
+                }),
+                output,
+            );
+        }
+        return emit_json_data(
+            "config",
+            &serde_json::json!({
+                "action": action,
+                "key": key,
+                "value": display_value,
+                "origin": "command line:",
+                "scope": "command",
+                "default_applied": true,
+            }),
+            output,
+        );
+    }
+    if !output.quiet {
+        let prefix = format_scope_origin_prefix(
+            Some("command"),
+            Some("command line:"),
+            show_scope,
+            show_origin,
+            null,
+        );
+        if null {
+            if !prefix.is_empty() {
+                print!("{prefix}\0");
+            }
+            print!("{display_value}\0");
+        } else if !prefix.is_empty() {
+            println!("{prefix}\t{display_value}");
+        } else {
+            println!("{display_value}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_explicit_read_error(
     err: String,
+    action: &str,
+    key: &str,
     default: Option<&str>,
     value_type: Option<ConfigValueType>,
+    show_origin: bool,
+    show_scope: bool,
     null: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
     if err.starts_with("NOT_FOUND:") {
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if !output.quiet {
-                if null {
-                    print!("{d}\0");
-                } else {
-                    println!("{d}");
-                }
-            }
-            return Ok(());
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         return Err(CliError::silent_exit(1));
     }
@@ -2791,15 +2979,16 @@ fn handle_explicit_read_error(
         let reason = parts.get(2).unwrap_or(&"Permission denied");
         crate::utils::error::emit_warning(format!("unable to access '{path}': {reason}"));
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if !output.quiet {
-                if null {
-                    print!("{d}\0");
-                } else {
-                    println!("{d}");
-                }
-            }
-            return Ok(());
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         return Err(CliError::silent_exit(1));
     }
@@ -2840,15 +3029,23 @@ async fn handle_get(
     {
         emit_warning(format!("unable to access '{}': {error}", path.display()));
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if !output.quiet {
-                if null {
-                    print!("{d}\0");
-                } else {
-                    println!("{d}");
-                }
-            }
-            return Ok(());
+            let action = if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         return Err(CliError::silent_exit(1));
     }
@@ -2868,7 +3065,7 @@ async fn handle_get(
                 let has_db = if s != ConfigScope::Local {
                     s.get_config_path().is_some_and(|path| path.exists())
                 } else {
-                    true
+                    crate::utils::util::try_get_storage_path(None).is_ok()
                 };
                 if has_db {
                     let scope_entries = match ScopedConfig::get_regexp(s, key).await {
@@ -2917,14 +3114,34 @@ async fn handle_get(
                         Vec::new()
                     }
                     Err(err) => {
-                        return handle_explicit_read_error(err, default, value_type, null, output);
+                        return handle_explicit_read_error(
+                            err,
+                            "get-regexp",
+                            key,
+                            default,
+                            value_type,
+                            show_origin,
+                            show_scope,
+                            null,
+                            output,
+                        );
                     }
                 };
             if scope == ConfigScope::Global && matches_upgrade_channel {
                 if let Some(projected) = upgrade_channel_regexp_entry()? {
                     explicit_entries.push(projected);
                 } else if let Some(err) = explicit_not_found {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+                    return handle_explicit_read_error(
+                        err,
+                        "get-regexp",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
             explicit_entries
@@ -2947,15 +3164,16 @@ async fn handle_get(
         // Git exits 1 when a `--get-regexp` pattern matches nothing.
         if entries.is_empty() {
             if let Some(d) = default {
-                let d = apply_value_type(d.to_string(), value_type)?;
-                if !output.quiet {
-                    if null {
-                        print!("{d}\0");
-                    } else {
-                        println!("{d}");
-                    }
-                }
-                return Ok(());
+                return emit_default_fallback_value(
+                    "get-regexp",
+                    key,
+                    d,
+                    value_type,
+                    show_origin,
+                    show_scope,
+                    null,
+                    output,
+                );
             }
             return Err(CliError::silent_exit(1));
         }
@@ -2988,7 +3206,7 @@ async fn handle_get(
                             "key": e.key,
                             "value": val,
                             "scope": scope_name(**s),
-                            "origin": read_record_prefix_with_path(**s, origin_path, true, false),
+                            "origin": read_record_prefix_with_path(**s, origin_path, true, false, false),
                             "encrypted": e.encrypted,
                         })
                     }).collect::<Vec<_>>(),
@@ -3004,10 +3222,10 @@ async fn handle_get(
                 };
                 let origin_path = (*custom_origin).or(fallback_origin.as_deref());
                 let prefix =
-                    read_record_prefix_with_path(**s, origin_path, show_origin, show_scope);
+                    read_record_prefix_with_path(**s, origin_path, show_origin, show_scope, null);
                 if null {
-                    // `git config -z --get-regexp`: [origin\0]key\nvalue\0.
-                    // If name_only: [origin\0]key\0
+                    // `git config -z --get-regexp`: [prefix\0]key\nvalue\0.
+                    // If name_only: [prefix\0]key\0
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
@@ -3040,7 +3258,17 @@ async fn handle_get(
             match ScopedConfig::get_all(scope, key).await {
                 Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
                 Err(err) => {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+                    return handle_explicit_read_error(
+                        err,
+                        "get-all",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
         };
@@ -3064,27 +3292,16 @@ async fn handle_get(
 
         if entries.is_empty() {
             if let Some(d) = default {
-                // Canonicalize the default through `--type` like a stored value.
-                let d = apply_value_type(d.to_string(), value_type)?;
-                if output.is_json() {
-                    emit_json_data(
-                        "config",
-                        &serde_json::json!({
-                            "action": "get-all",
-                            "key": key,
-                            "entries": [{"value": d, "origin": serde_json::Value::Null}],
-                            "default_applied": true,
-                        }),
-                        output,
-                    )?;
-                } else if !output.quiet {
-                    if null {
-                        print!("{d}\0");
-                    } else {
-                        println!("{d}");
-                    }
-                }
-                return Ok(());
+                return emit_default_fallback_value(
+                    "get-all",
+                    key,
+                    d,
+                    value_type,
+                    show_origin,
+                    show_scope,
+                    null,
+                    output,
+                );
             }
             return Err(
                 CliError::failure(format!("key '{key}' not found in any scope"))
@@ -3111,7 +3328,8 @@ async fn handle_get(
                     "key": key,
                     "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
                         "value": val,
-                        "origin": read_record_prefix(**s, true, false),
+                        "origin": read_record_prefix(**s, true, false, false),
+                        "scope": scope_name(**s),
                         "encrypted": e.encrypted,
                     })).collect::<Vec<_>>(),
                     "default_applied": false,
@@ -3119,17 +3337,16 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope);
+            for (_e, s, val) in &display_entries {
+                let prefix = read_record_prefix(**s, show_origin, show_scope, null);
                 if null {
-                    if !prefix.is_empty() && show_origin {
+                    if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
                     print!("{val}\0");
                 } else if !prefix.is_empty() {
                     println!("{prefix}\t{val}");
                 } else {
-                    let _ = e;
                     println!("{val}");
                 }
             }
@@ -3145,7 +3362,17 @@ async fn handle_get(
                 match ScopedConfig::get_all(scope, key).await {
                     Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
                     Err(err) => {
-                        return handle_explicit_read_error(err, default, value_type, null, output);
+                        return handle_explicit_read_error(
+                            err,
+                            "get",
+                            key,
+                            default,
+                            value_type,
+                            show_origin,
+                            show_scope,
+                            null,
+                            output,
+                        );
                     }
                 }
             };
@@ -3163,22 +3390,41 @@ async fn handle_get(
             match ScopedConfig::get(scope, key).await {
                 Ok(opt) => opt.map(|e| (e, scope)),
                 Err(err) => {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+                    return handle_explicit_read_error(
+                        err,
+                        "get",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
         };
 
-        let (display_value, default_applied, origin_scope) = match entry {
+        let (display_value, origin_scope) = match entry {
             Some((ref e, s)) => {
                 let val = apply_value_type(
                     render_get_value(e, reveal, s, use_cascade).await?,
                     value_type,
                 )?;
-                (val, false, Some(s))
+                (val, s)
             }
             None => {
                 if let Some(d) = default {
-                    (apply_value_type(d.to_string(), value_type)?, true, None)
+                    return emit_default_fallback_value(
+                        "get",
+                        key,
+                        d,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 } else if !use_cascade {
                     return Err(CliError::silent_exit(1));
                 } else {
@@ -3193,6 +3439,8 @@ async fn handle_get(
                                 if !path.exists() {
                                     continue;
                                 }
+                            } else if crate::utils::util::try_get_storage_path(None).is_err() {
+                                continue;
                             }
                             if let Ok(entries) = ScopedConfig::list_all(s).await {
                                 for e in entries {
@@ -3241,32 +3489,16 @@ async fn handle_get(
                     "action": "get",
                     "key": key,
                     "value": display_value,
-                    "origin": origin_scope
-                        .map(|scope| read_record_prefix(scope, true, false))
-                        .or_else(|| default_applied.then(|| "command line:".to_string())),
-                    "scope": origin_scope.map(scope_name),
-                    "default_applied": default_applied,
+                    "origin": read_record_prefix(origin_scope, true, false, false),
+                    "scope": scope_name(origin_scope),
+                    "default_applied": false,
                 }),
                 output,
             )?;
         } else if !output.quiet {
-            let prefix = origin_scope
-                .map(|s| read_record_prefix(s, show_origin, show_scope))
-                .unwrap_or_else(|| {
-                    if default_applied {
-                        if show_scope {
-                            "command".to_string()
-                        } else if show_origin {
-                            "command line:".to_string()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    }
-                });
+            let prefix = read_record_prefix(origin_scope, show_origin, show_scope, null);
             if null {
-                if !prefix.is_empty() && show_origin {
+                if !prefix.is_empty() {
                     print!("{prefix}\0");
                 }
                 print!("{display_value}\0");
@@ -3280,9 +3512,6 @@ async fn handle_get(
     Ok(())
 }
 
-/// Read-only `--file <path>` support: parse a Git-style INI file and answer
-/// get/get-all/get-regexp/list from it. Writes are refused so a file target can
-/// never be silently redirected to the SQLite store.
 /// Translate a write-shaped `ResolvedCommand` into a config-file mutation.
 ///
 /// Returns `Ok(None)` for read commands. Vault/encryption options are refused
@@ -3583,8 +3812,95 @@ async fn serve_config_file(
         }
         return write_config_file(path, &mutation, args, output);
     }
+    let (
+        key,
+        all,
+        regexp,
+        value_pattern,
+        default,
+        value_type,
+        list,
+        name_only,
+        null,
+        cmd_show_origin,
+        cmd_show_scope,
+    ) = match cmd {
+        ResolvedCommand::Get {
+            key,
+            all,
+            regexp,
+            value_pattern,
+            default,
+            value_type,
+            name_only,
+            null,
+            show_origin,
+            show_scope,
+            ..
+        } => (
+            key.as_str(),
+            *all,
+            *regexp,
+            value_pattern.as_deref(),
+            default.as_deref(),
+            *value_type,
+            false,
+            *name_only,
+            *null,
+            *show_origin,
+            *show_scope,
+        ),
+        ResolvedCommand::List {
+            name_only,
+            null,
+            show_origin,
+            show_scope,
+            value_type,
+            ..
+        } => (
+            "",
+            false,
+            false,
+            None,
+            None,
+            *value_type,
+            true,
+            *name_only,
+            *null,
+            *show_origin,
+            *show_scope,
+        ),
+        _ => {
+            return Err(CliError::command_usage(
+                "--file supports read operations only (--get/--get-all/--get-regexp/--list)",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    };
+    let show_origin = args.show_origin || cmd_show_origin;
+    let show_scope = args.show_scope || cmd_show_scope;
+
     let blob_spec = path.strip_prefix("blob:");
     if blob_spec.is_none() && path != "-" && !Path::new(path).exists() {
+        if let Some(d) = default {
+            let action = if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
+        }
         if matches!(cmd, ResolvedCommand::List { .. }) {
             return Err(CliError::fatal(format!(
                 "unable to read config file '{}': No such file or directory",
@@ -3594,8 +3910,6 @@ async fn serve_config_file(
         }
         return Err(CliError::silent_exit(1));
     }
-    let show_origin = args.show_origin;
-    let show_scope = args.show_scope;
     let entries = if let Some(spec) = blob_spec {
         parse_git_config_text(&read_config_blob(spec).await?)
     } else if path == "-" {
@@ -3620,46 +3934,13 @@ async fn serve_config_file(
     } else {
         format!("file:{}", quote_origin_path(Path::new(path)))
     };
-    let prefix = if show_scope {
-        "command".to_string()
-    } else if show_origin {
-        origin.clone()
-    } else {
-        String::new()
-    };
-
-    let (key, all, regexp, value_pattern, default, value_type, list, name_only, null) = match cmd {
-        ResolvedCommand::Get {
-            key,
-            all,
-            regexp,
-            value_pattern,
-            default,
-            value_type,
-            name_only,
-            null,
-            ..
-        } => (
-            key.as_str(),
-            *all,
-            *regexp,
-            value_pattern.as_deref(),
-            default.as_deref(),
-            *value_type,
-            false,
-            *name_only,
-            *null,
-        ),
-        ResolvedCommand::List {
-            name_only, null, ..
-        } => ("", false, false, None, None, None, true, *name_only, *null),
-        _ => {
-            return Err(CliError::command_usage(
-                "--file supports read operations only (--get/--get-all/--get-regexp/--list)",
-            )
-            .with_stable_code(StableErrorCode::CliInvalidArguments));
-        }
-    };
+    let prefix = format_scope_origin_prefix(
+        Some("command"),
+        Some(origin.as_str()),
+        show_scope,
+        show_origin,
+        null,
+    );
 
     let value_re = value_pattern.map(compile_config_regexp).transpose()?;
     let mut matches: Vec<(String, String)> = if list {
@@ -3683,23 +3964,25 @@ async fn serve_config_file(
 
     if matches.is_empty() {
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if output.is_json() {
-                return emit_json_data(
-                    "config",
-                    &serde_json::json!({
-                        "action": if list { "list" } else { "get" },
-                        "key": key,
-                        "value": d,
-                        "default_applied": true,
-                    }),
-                    output,
-                );
-            }
-            if !output.quiet {
-                println!("{d}");
-            }
-            return Ok(());
+            let action = if list {
+                "list"
+            } else if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         if list {
             return Ok(());
@@ -3709,15 +3992,25 @@ async fn serve_config_file(
             .with_exit_code(1));
     }
 
+    let mut typed_matches = Vec::with_capacity(matches.len());
+    for (k, v) in matches {
+        let v = apply_value_type(v, value_type)?;
+        typed_matches.push((k, v));
+    }
+    let matches = typed_matches;
+
     if output.is_json() {
         return emit_json_data(
             "config",
             &serde_json::json!({
-                "action": if list { "list" } else if regexp { "get-regexp" } else { "get" },
+                "action": if list { "list" } else if regexp { "get-regexp" } else if all { "get-all" } else { "get" },
                 "file": path,
+                "scope": "command",
+                "origin": origin,
                 "entries": matches.iter().map(|(k, v)| serde_json::json!({
                     "key": k,
                     "value": v,
+                    "scope": "command",
                     "origin": origin,
                 })).collect::<Vec<_>>(),
             }),
@@ -3731,7 +4024,11 @@ async fn serve_config_file(
         for (k, v) in &matches {
             if null {
                 if name_only {
-                    print!("{k}\0");
+                    if prefix.is_empty() {
+                        print!("{k}\0");
+                    } else {
+                        print!("{prefix}\0{k}\0");
+                    }
                 } else if prefix.is_empty() {
                     print!("{k}\n{v}\0");
                 } else {
@@ -3753,7 +4050,11 @@ async fn serve_config_file(
         for (k, v) in &matches {
             if null {
                 if name_only {
-                    print!("{k}\0");
+                    if prefix.is_empty() {
+                        print!("{k}\0");
+                    } else {
+                        print!("{prefix}\0{k}\0");
+                    }
                 } else if prefix.is_empty() {
                     print!("{k}\n{v}\0");
                 } else {
@@ -3771,17 +4072,26 @@ async fn serve_config_file(
                 println!("{prefix}\t{k} {v}");
             }
         }
-    } else {
-        let value = if all {
-            matches
-                .iter()
-                .map(|(_, v)| v.clone())
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            matches.last().map(|(_, v)| v.clone()).unwrap_or_default()
-        };
-        if prefix.is_empty() {
+    } else if all {
+        for (_, v) in &matches {
+            if null {
+                if !prefix.is_empty() {
+                    print!("{prefix}\0");
+                }
+                print!("{v}\0");
+            } else if prefix.is_empty() {
+                println!("{v}");
+            } else {
+                println!("{prefix}\t{v}");
+            }
+        }
+    } else if let Some((_, value)) = matches.last() {
+        if null {
+            if !prefix.is_empty() {
+                print!("{prefix}\0");
+            }
+            print!("{value}\0");
+        } else if prefix.is_empty() {
             println!("{value}");
         } else {
             println!("{prefix}\t{value}");
@@ -3943,27 +4253,30 @@ fn read_record_prefix_with_path(
     origin_path: Option<&Path>,
     show_origin: bool,
     show_scope: bool,
+    null: bool,
 ) -> String {
-    if show_scope {
-        let name = scope_name(scope);
-        if show_origin && let Some(path) = origin_path {
-            return format!("{name}\tfile:{}", quote_origin_path(path));
-        }
-        return name.to_string();
-    }
-    if show_origin && let Some(path) = origin_path {
-        return format!("file:{}", quote_origin_path(path));
-    }
-    String::new()
+    let origin = origin_path.map(|path| format!("file:{}", quote_origin_path(path)));
+    format_scope_origin_prefix(
+        Some(scope_name(scope)),
+        origin.as_deref(),
+        show_scope,
+        show_origin,
+        null,
+    )
 }
 
-fn read_record_prefix(scope: ConfigScope, show_origin: bool, show_scope: bool) -> String {
+fn read_record_prefix(
+    scope: ConfigScope,
+    show_origin: bool,
+    show_scope: bool,
+    null: bool,
+) -> String {
     let path = if show_origin {
         scope_origin_path(scope)
     } else {
         None
     };
-    read_record_prefix_with_path(scope, path.as_deref(), show_origin, show_scope)
+    read_record_prefix_with_path(scope, path.as_deref(), show_origin, show_scope, null)
 }
 
 /// Database path backing `scope`, for `--show-origin` display only.
@@ -4301,10 +4614,8 @@ async fn handle_list(
                 } else {
                     ""
                 };
-                let origin = if show_scope {
-                    Some(scope_name(s).to_string())
-                } else if show_origin {
-                    scope_origin_path(s).map(|path| format!("file:{}", path.display()))
+                let origin = if show_origin {
+                    scope_origin_path(s).map(|path| format!("file:{}", quote_origin_path(&path)))
                 } else {
                     None
                 };
@@ -4358,10 +4669,14 @@ async fn handle_list(
         )?;
     } else if !output.quiet {
         for e in &entries {
-            let prefix = match (&e.origin, show_scope || show_origin) {
-                (Some(origin), true) => Some(origin.as_str()),
-                _ => None,
-            };
+            let prefix_buf = format_scope_origin_prefix(
+                e.scope.as_deref(),
+                e.origin.as_deref(),
+                show_scope,
+                show_origin,
+                null,
+            );
+            let prefix = (!prefix_buf.is_empty()).then_some(prefix_buf.as_str());
             match (&e.value, prefix) {
                 // `git config -z`: origin\0key\nvalue\0 (origin omitted when
                 // not requested; value omitted with --name-only).
@@ -6203,7 +6518,11 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
 
 async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>, String> {
     for scope in ConfigScope::CASCADE_ORDER {
-        if scope != ConfigScope::Local {
+        if scope == ConfigScope::Local {
+            if crate::utils::util::try_get_storage_path(None).is_err() {
+                continue;
+            }
+        } else {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };
@@ -6226,7 +6545,11 @@ async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>,
 async fn get_all_cascaded(key: &str) -> Result<Vec<(ConfigKvEntry, ConfigScope)>, String> {
     let mut out = Vec::new();
     for scope in ConfigScope::CASCADE_ORDER {
-        if scope != ConfigScope::Local {
+        if scope == ConfigScope::Local {
+            if crate::utils::util::try_get_storage_path(None).is_err() {
+                continue;
+            }
+        } else {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };

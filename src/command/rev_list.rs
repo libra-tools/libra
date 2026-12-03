@@ -4,23 +4,19 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use clap::Parser;
 use git_internal::{
-    errors::GitError,
     hash::ObjectHash,
     internal::object::{
-        ObjectTrait,
         commit::Commit,
-        tree::{Tree, TreeItemMode},
+        tree::{TreeItem, TreeItemMode},
     },
 };
 
 use crate::{
-    command::{
-        load_object, log, replace,
-        rev_list_input::{
-            RevListInputItem, normalize_full_ref_glob, normalize_short_ref_glob, wildmatch,
-        },
+    command::rev_list_input::{
+        RevListInputItem, normalize_full_ref_glob, normalize_short_ref_glob, ref_is_hidden,
+        wildmatch,
     },
-    internal::{branch::Branch, config::ConfigKv, head::Head, tag},
+    internal::{branch::Branch, config::ConfigKv, head::Head},
     utils::{
         client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
@@ -35,15 +31,21 @@ mod rev_list_cherry;
 mod rev_list_children;
 #[path = "rev_list_filter.rs"]
 mod rev_list_filter;
+#[path = "rev_list_filter_spec.rs"]
+mod rev_list_filter_spec;
+#[path = "rev_list_objects.rs"]
+mod rev_list_objects;
 #[path = "rev_list_output.rs"]
 mod rev_list_output;
 #[path = "rev_list_spec.rs"]
 mod rev_list_spec;
 
 use rev_list_cherry::{RevListSelectedCommit, apply_cherry_filters, attach_cherry_metadata};
+#[cfg(test)]
+use rev_list_cherry::{mark_cherry_equivalents_with_source, patch_signature_from_blobs};
 use rev_list_children::build_rev_list_children;
 #[cfg(test)]
-use rev_list_filter::{ParentCountFilter, parse_rev_list_count};
+use rev_list_filter::{ParentCountFilter, commit_changes_matching_pathspecs, parse_rev_list_count};
 use rev_list_filter::{
     ResolvedRevListCounts, commit_matches_author, commit_matches_committer, commit_matches_message,
     commit_matches_parent_count, commit_matches_time_window, filter_commits_by_pathspecs,
@@ -51,17 +53,39 @@ use rev_list_filter::{
     rev_list_committer_filter, rev_list_message_filter, rev_list_time_window,
     sort_rev_list_commits,
 };
+use rev_list_filter_spec::resolve_object_filter;
+#[cfg(test)]
+use rev_list_filter_spec::{ObjectFilter, ObjectFilterSpec, parse_filter_spec};
+use rev_list_objects::{
+    HASH_SET_ENTRY_BYTES, MAX_OBJECT_WALK_DEPTH, MAX_TAG_PEEL_DEPTH, ObjectWalkBudget,
+    ObjectWalkOptions, ObjectWalkSource, RevListEvent, collect_rev_list_events_with_budget,
+    commit_memory_bytes, is_missing_object_error, load_local_commit_bounded,
+    load_local_tree_bounded, object_load_cli_error, string_set_entry_bytes,
+    tree_items_memory_bytes,
+};
+#[cfg(test)]
+use rev_list_objects::{
+    LoadedCommit, LoadedTag, LoadedTree, PendingObject, PendingObjectKind, UninterestingObject,
+    collect_rev_list_events,
+};
+use rev_list_output::{REV_LIST_EXAMPLES, RevListEntry, RevListOutput, emit_human_rev_list};
+#[cfg(test)]
 use rev_list_output::{
-    REV_LIST_EXAMPLES, RevListEntry, RevListObject, RevListOutput, emit_human_rev_list,
+    RevListObject, commit_prefix_marker, format_rev_list_object, format_rev_list_object_nul,
+    indent_commit_message, write_rev_list_header_output_with_source,
 };
-#[cfg(test)]
-use rev_list_output::{format_rev_list_object, format_rev_list_object_nul, indent_commit_message};
 use rev_list_spec::{
-    EvaluatedRevInput, RevisionTerm, classify_positional_specs, collect_date_priority_selection,
-    parse_revision_term, resolve_revision_selection, single_positive_tip_spec,
+    EvaluatedRevInput, RevListDebugHookGuard, RevisionTerm, classify_positional_specs,
+    collect_date_priority_selection, parse_revision_term, reset_rev_list_debug_counters,
+    resolve_revision_selection, single_positive_tip_spec,
 };
 #[cfg(test)]
-use rev_list_spec::{RevProbeResult, classify_rev_list_items};
+use rev_list_spec::{
+    ResolvedTarget, RevProbeResult, classify_rev_list_items, collect_head_tree_closure_with_budget,
+    collect_reachable_commits_with_budget, include_tip_hash_with_budget,
+    peel_object_endpoint_with_budget, stage_index_entries_with_budget,
+    walk_date_priority_with_budget,
+};
 
 /// `--missing=<action>` (Git's rev-list missing-object policy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -173,6 +197,19 @@ pub struct RevListArgs {
         action = clap::ArgAction::Append
     )]
     pub exclude: Vec<String>,
+
+    /// Do not include refs that would be hidden by `git-<SECTION>` according
+    /// to `transfer.hideRefs` and `<SECTION>.hideRefs` configuration
+    /// (`fetch`, `receive`, or `uploadpack`). Applies to the following `--all`
+    /// or `--glob`; cannot be combined before `--branches`, `--tags`, or
+    /// `--remotes`.
+    #[clap(
+        long = "exclude-hidden",
+        value_name = "SECTION",
+        require_equals = true,
+        action = clap::ArgAction::Append
+    )]
+    pub exclude_hidden: Vec<String>,
 
     /// Show commits in committer-date order (newest first). This is Libra's
     /// default ordering, so the flag is accepted for Git compatibility and
@@ -337,10 +374,42 @@ pub struct RevListArgs {
     #[clap(long = "no-max-parents")]
     pub no_max_parents: bool,
 
+    /// Pretend as if all objects mentioned as entries in the index are listed
+    /// on the command line at this position. Repeatable; respects preceding
+    /// `--not`.
+    #[clap(long = "indexed-objects", action = clap::ArgAction::Count)]
+    pub indexed_objects: u8,
+
     /// Also list the tree and blob objects reachable from the printed commits
     /// (deduplicated), each as `<oid> <path>` after the commit lines.
     #[clap(long)]
     pub objects: bool,
+
+    /// Emit reachable trees and blobs immediately after the commit that
+    /// references them under `--objects` instead of listing all commits first.
+    #[clap(long = "in-commit-order")]
+    pub in_commit_order: bool,
+
+    /// Omit objects from `--objects` output matching `<FILTER_SPEC>`
+    /// (`blob:none`, `blob:limit=<n>[kmg]`, `tree:<depth>`,
+    /// `object:type=<commit|tag|tree|blob>`, `combine:<a>+<b>`). Repeatable
+    /// (filters are intersected); `--no-filter` clears previous filters.
+    #[clap(
+        long = "filter",
+        value_name = "FILTER_SPEC",
+        allow_hyphen_values = true,
+        action = clap::ArgAction::Append
+    )]
+    pub filter: Vec<String>,
+
+    /// Clear any preceding `--filter=<spec>` options.
+    #[clap(long = "no-filter", action = clap::ArgAction::Count)]
+    pub no_filter: u8,
+
+    /// Apply `--filter=<spec>` to objects explicitly provided on the command
+    /// line as well as objects reached during traversal.
+    #[clap(long = "filter-provided-objects")]
+    pub filter_provided_objects: bool,
 
     /// Print object names (paths) after each object ID under `--objects`
     /// (default; overrides `--no-object-names`, human output only).
@@ -425,8 +494,18 @@ pub struct RevListArgs {
 /// Total on-disk size of the selected objects: loose objects use their
 /// compressed file size, packed objects their entry size in the pack (no
 /// decompression needed).
-async fn disk_usage_bytes(commit_ids: &[String], include_objects: bool) -> CliResult<u64> {
+async fn disk_usage_bytes(
+    commit_ids: &[String],
+    include_objects: bool,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<u64> {
+    const DISK_USAGE_CONTEXT: &str = "rev-list --disk-usage";
     let pack_sizes = pack_disk_sizes();
+    let storage = if include_objects {
+        Some(ClientStorage::try_init(path::objects())?)
+    } else {
+        None
+    };
     let mut seen: HashSet<ObjectHash> = HashSet::new();
     for id in commit_ids {
         let hash = crate::internal::object_format::parse_repo_oid(id)
@@ -434,10 +513,13 @@ async fn disk_usage_bytes(commit_ids: &[String], include_objects: bool) -> CliRe
         if !seen.insert(hash) {
             continue;
         }
-        if include_objects {
-            let commit = load_object::<Commit>(&hash)
-                .map_err(|error| CliError::fatal(format!("failed to load commit {id}: {error}")))?;
-            collect_tree_ids(&commit.tree_id, &mut seen)?;
+        budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
+        if let Some(storage) = storage.as_ref() {
+            let commit_limit = budget.commit_read_limit(DISK_USAGE_CONTEXT)?;
+            let loaded_commit = load_local_commit_bounded(storage, &hash, commit_limit)
+                .map_err(|error| object_load_cli_error("commit", &hash, None, error))?;
+            budget.charge_decoded(loaded_commit.raw_bytes, DISK_USAGE_CONTEXT)?;
+            collect_tree_ids(storage, &loaded_commit.commit.tree_id, &mut seen, budget)?;
         }
     }
     Ok(seen
@@ -487,17 +569,103 @@ fn object_disk_size(hash: &ObjectHash, pack_sizes: &HashMap<ObjectHash, u64>) ->
         .unwrap_or(0)
 }
 
-fn collect_tree_ids(tree_id: &ObjectHash, seen: &mut HashSet<ObjectHash>) -> CliResult<()> {
-    if !seen.insert(*tree_id) {
+fn collect_tree_ids(
+    storage: &ClientStorage,
+    root_tree_id: &ObjectHash,
+    seen: &mut HashSet<ObjectHash>,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
+    const DISK_USAGE_CONTEXT: &str = "rev-list --disk-usage";
+    struct DiskUsageFrame {
+        tree_id: ObjectHash,
+        items: Vec<TreeItem>,
+        next_idx: usize,
+        charged_bytes: usize,
+    }
+
+    if seen.contains(root_tree_id) {
         return Ok(());
     }
-    let tree = load_object::<Tree>(tree_id)
-        .map_err(|error| CliError::fatal(format!("failed to load tree {tree_id}: {error}")))?;
-    for item in &tree.tree_items {
-        if item.mode == TreeItemMode::Tree {
-            collect_tree_ids(&item.id, seen)?;
-        } else {
-            seen.insert(item.id);
+    let root_limit = budget.tree_read_limit(DISK_USAGE_CONTEXT)?;
+    let loaded_root = load_local_tree_bounded(storage, root_tree_id, root_limit)
+        .map_err(|error| object_load_cli_error("tree", root_tree_id, None, error))?;
+    budget.charge_decoded(loaded_root.raw_bytes, DISK_USAGE_CONTEXT)?;
+    budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
+    seen.insert(*root_tree_id);
+
+    let root_frame_bytes = std::mem::size_of::<DiskUsageFrame>()
+        .saturating_add(tree_items_memory_bytes(&loaded_root.tree.tree_items))
+        .saturating_add(HASH_SET_ENTRY_BYTES);
+    budget.charge_frame(root_frame_bytes, DISK_USAGE_CONTEXT)?;
+
+    let mut active_ancestors = HashSet::new();
+    active_ancestors.insert(*root_tree_id);
+    let mut stack = vec![DiskUsageFrame {
+        tree_id: *root_tree_id,
+        items: loaded_root.tree.tree_items,
+        next_idx: 0,
+        charged_bytes: root_frame_bytes,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx >= frame.items.len() {
+            if let Some(finished) = stack.pop() {
+                budget.release_frame(finished.charged_bytes);
+                active_ancestors.remove(&finished.tree_id);
+            }
+            continue;
+        }
+        budget.charge_entry(DISK_USAGE_CONTEXT)?;
+        let (item_id, item_mode) = {
+            let item = &frame.items[frame.next_idx];
+            frame.next_idx += 1;
+            (item.id, item.mode)
+        };
+
+        match item_mode {
+            TreeItemMode::Tree => {
+                if active_ancestors.contains(&item_id) {
+                    return Err(CliError::fatal(format!(
+                        "cycle detected in tree object {item_id}"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_exit_code(128));
+                }
+                if seen.contains(&item_id) {
+                    continue;
+                }
+                if stack.len() > MAX_OBJECT_WALK_DEPTH {
+                    return Err(CliError::fatal(format!(
+                        "tree nesting depth exceeds maximum allowed depth ({MAX_OBJECT_WALK_DEPTH})"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_exit_code(128));
+                }
+                let sub_limit = budget.tree_read_limit(DISK_USAGE_CONTEXT)?;
+                let loaded_sub = load_local_tree_bounded(storage, &item_id, sub_limit)
+                    .map_err(|error| object_load_cli_error("tree", &item_id, None, error))?;
+                budget.charge_decoded(loaded_sub.raw_bytes, DISK_USAGE_CONTEXT)?;
+                budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
+                let frame_bytes = std::mem::size_of::<DiskUsageFrame>()
+                    .saturating_add(tree_items_memory_bytes(&loaded_sub.tree.tree_items))
+                    .saturating_add(HASH_SET_ENTRY_BYTES);
+                budget.charge_frame(frame_bytes, DISK_USAGE_CONTEXT)?;
+                seen.insert(item_id);
+                active_ancestors.insert(item_id);
+                stack.push(DiskUsageFrame {
+                    tree_id: item_id,
+                    items: loaded_sub.tree.tree_items,
+                    next_idx: 0,
+                    charged_bytes: frame_bytes,
+                });
+            }
+            TreeItemMode::Commit => {}
+            _ => {
+                if !seen.contains(&item_id) {
+                    budget.charge_retained(HASH_SET_ENTRY_BYTES, DISK_USAGE_CONTEXT)?;
+                    seen.insert(item_id);
+                }
+            }
         }
     }
     Ok(())
@@ -593,10 +761,11 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
         .with_hint("drop --objects, or count without the marked-count modes"));
     }
 
-    let result = resolve_rev_list(&args, counts).await?;
+    let mut walk_budget = ObjectWalkBudget::default();
+    let result = resolve_rev_list(&args, counts, &mut walk_budget).await?;
 
     if let Some(format) = &args.disk_usage {
-        let bytes = disk_usage_bytes(&result.commits, args.objects).await?;
+        let bytes = disk_usage_bytes(&result.commits, args.objects, &mut walk_budget).await?;
         let rendered = match format.as_str() {
             "raw" => bytes.to_string(),
             "human" => human_bytes(bytes),
@@ -616,7 +785,7 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     if output.is_json() {
         emit_json_data("rev-list", &result, output)
     } else {
-        emit_human_rev_list(output, &result)
+        emit_human_rev_list(output, &result, &mut walk_budget)
     }
 }
 
@@ -629,6 +798,12 @@ fn synthesize_fallback_inputs(args: &RevListArgs) -> (Vec<RevListInputItem>, boo
         items.push(RevListInputItem::Exclude {
             pattern: pat.clone(),
             raw: format!("--exclude={pat}"),
+        });
+    }
+    for section in &args.exclude_hidden {
+        items.push(RevListInputItem::ExcludeHidden {
+            section: section.clone(),
+            raw: format!("--exclude-hidden={section}"),
         });
     }
     for _ in 0..args.all {
@@ -673,6 +848,18 @@ fn synthesize_fallback_inputs(args: &RevListArgs) -> (Vec<RevListInputItem>, boo
     for _ in 0..args.not {
         items.push(RevListInputItem::Not);
     }
+    for _ in 0..args.indexed_objects {
+        items.push(RevListInputItem::IndexedObjects);
+    }
+    for spec in &args.filter {
+        items.push(RevListInputItem::Filter {
+            spec: spec.clone(),
+            raw: format!("--filter={spec}"),
+        });
+    }
+    for _ in 0..args.no_filter {
+        items.push(RevListInputItem::NoFilter);
+    }
     for spec in &args.specs {
         items.push(RevListInputItem::Spec(spec.clone()));
     }
@@ -686,11 +873,15 @@ fn synthesize_fallback_inputs(args: &RevListArgs) -> (Vec<RevListInputItem>, boo
 async fn resolve_rev_list(
     args: &RevListArgs,
     counts: ResolvedRevListCounts,
+    walk_budget: &mut ObjectWalkBudget,
 ) -> CliResult<RevListOutput> {
     // Reuse the BRL-03 load-count hook so eligible walker calls can assert
     // exact fixture load counts via `LIBRA_TEST_LOG_COMMITS_LOADED_PATH`.
-    log::reset_log_debug_counters();
-    let _log_debug_hooks = log::LogDebugHookGuard;
+    reset_rev_list_debug_counters();
+    let _debug_hooks = RevListDebugHookGuard;
+
+    let want_objects = args.objects || args.objects_edge || args.objects_edge_aggressive;
+    let want_edge = args.objects_edge || args.objects_edge_aggressive;
 
     // RL-05 / RL-06 / ADR-RL-06: use the ordered argv scan produced by `cli.rs`,
     // failing closed if the scanned positional count ever disagrees with clap's
@@ -713,11 +904,35 @@ async fn resolve_rev_list(
         }
         None => synthesize_fallback_inputs(args),
     };
+    // GC-RL-02 / RL-08: validate `--exclude-hidden=<section>` and load its
+    // hideRefs rules fail-closed BEFORE any ref enumeration or object reads.
+    let hidden_rules = validate_and_load_exclude_hidden(&argv_items).await?;
+    // GC-RL-02 / RL-12: validate ordered `--filter=<spec>` / `--no-filter`
+    // before any revision resolution or object walk.
+    let filter_ops: Vec<Option<&str>> = argv_items
+        .iter()
+        .filter_map(|item| match item {
+            RevListInputItem::Filter { spec, .. } => Some(Some(spec.as_str())),
+            RevListInputItem::NoFilter => Some(None),
+            _ => None,
+        })
+        .collect();
+    let object_filter = resolve_object_filter(&filter_ops, want_objects)?;
     let (ordered_rev_items, implicit_paths) =
-        classify_positional_specs(&argv_items, saw_dash_dash).await?;
+        classify_positional_specs(&argv_items, saw_dash_dash, walk_budget).await?;
 
     let mut effective_pathspecs = implicit_paths;
     effective_pathspecs.extend(args.pathspecs.iter().cloned());
+    // Normalize pathspecs once (`util::to_workdir_path`) for both cherry
+    // patch-id scoping (RL-13) and `--objects` walk pruning.
+    let normalized_pathspecs: Vec<String> = effective_pathspecs
+        .iter()
+        .map(|spec| {
+            util::to_workdir_path(spec)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
 
     // Whitelist: only a bare single positive tip with options ⊆
     // {max_count/-n, skip, first_parent, date_order} uses the date-priority
@@ -735,16 +950,24 @@ async fn resolve_rev_list(
     let selection = if let Some(tip) =
         date_priority_walker_tip(args, &plain_specs, effective_pathspecs.is_empty())
     {
-        collect_date_priority_selection(&tip, args.first_parent, counts.skip, counts.max_count)
-            .await?
+        collect_date_priority_selection(
+            &tip,
+            args.first_parent,
+            counts.skip,
+            counts.max_count,
+            walk_budget,
+        )
+        .await?
     } else {
         let (evaluated_inputs, display_inputs) =
-            evaluate_ordered_rev_list_inputs(&ordered_rev_items).await?;
+            evaluate_ordered_rev_list_inputs(&ordered_rev_items, &hidden_rules, walk_budget)
+                .await?;
         let mut selection = resolve_revision_selection(
             &evaluated_inputs,
             display_inputs,
             args.first_parent,
             no_walk,
+            walk_budget,
         )
         .await?;
         if !unsorted {
@@ -752,11 +975,14 @@ async fn resolve_rev_list(
         }
         selection
     };
+    let storage = ClientStorage::try_init(path::objects())?;
     let commits = selection.commits;
     let children = build_rev_list_children(&commits);
-    let commits = filter_commits_by_pathspecs(commits, &effective_pathspecs).await?;
+    let commits =
+        filter_commits_by_pathspecs(commits, &effective_pathspecs, &storage, walk_budget)?;
     let commits = attach_cherry_metadata(commits, &selection.sides);
-    let commits = apply_cherry_filters(commits, args)?;
+    let commits =
+        apply_cherry_filters(commits, args, &normalized_pathspecs, &storage, walk_budget)?;
     let time_window = rev_list_time_window(args)?;
     let author_filter = rev_list_author_filter(args);
     let committer_filter = rev_list_committer_filter(args);
@@ -784,52 +1010,68 @@ async fn resolve_rev_list(
     // `--objects-edge[-aggressive]` emits the excluded frontier commits with a
     // leading `-` (the pack-builder "edge" markers), which is exactly the
     // `--boundary` frontier — so compute it for those flags too.
-    let want_objects = args.objects || args.objects_edge || args.objects_edge_aggressive;
-    let want_edge = args.objects_edge || args.objects_edge_aggressive;
     let boundary = if args.boundary || want_edge {
-        compute_boundary_entries(&commits, args)
+        compute_boundary_entries_with_budget(&storage, &commits, args, walk_budget)?
     } else {
         Vec::new()
     };
 
-    // `--objects`: enumerate the deduplicated tree + blob objects reachable from
-    // the printed commits, in pre-order (root tree, then each subtree before its
-    // contents) matching `git rev-list --objects`. Objects shared with excluded
-    // commits are dropped and a `-- <pathspec>` limit prunes the walk.
-    let object_storage = if want_objects {
-        Some(ClientStorage::try_init(path::objects())?)
-    } else {
-        None
-    };
-    let mut objects = if let Some(storage) = object_storage.as_ref() {
-        // Normalize pathspecs the same way the commit-level filter does
-        // (`util::to_workdir_path`) so the object walk compares git-compatible
-        // spellings (e.g. `./src`) against the workdir-relative tree paths.
-        let normalized_pathspecs: Vec<String> = effective_pathspecs
-            .iter()
-            .map(|spec| {
-                util::to_workdir_path(spec)
-                    .to_string_lossy()
-                    .replace('\\', "/")
+    // `--reverse` reverses the already-limited selection BEFORE object
+    // enumeration so `--in-commit-order --objects --reverse` walks each
+    // reversed commit's tree in output order (matching Git's
+    // `traverse_commit_list`). Order-independent `--count` is unaffected.
+    if args.reverse {
+        commits.reverse();
+    }
+
+    // `--objects`: enumerate deduplicated tag, tree, and blob objects via the
+    // single unified walker in `rev_list_objects.rs` (RL-09..RL-12).
+    let (mut objects, mut walk_events) = if want_objects {
+        walk_budget.release_frame(selection.pending_frame_bytes);
+        let outcome = collect_rev_list_events_with_budget(
+            &storage,
+            &commits,
+            &ObjectWalkOptions {
+                excluded_commits: &selection.excluded,
+                pending_objects: &selection.pending_objects,
+                uninteresting_objects: &selection.uninteresting_objects,
+                provided_commits: &selection.provided_commits,
+                pathspecs: &normalized_pathspecs,
+                in_commit_order: args.in_commit_order,
+                filter: &object_filter,
+                filter_provided_objects: args.filter_provided_objects,
+            },
+            walk_budget,
+        )?;
+        let mut old_to_new: HashMap<usize, usize> =
+            HashMap::with_capacity(outcome.kept_commit_indices.len());
+        let mut kept_commits = Vec::with_capacity(outcome.kept_commit_indices.len());
+        for (new_idx, old_idx) in outcome.kept_commit_indices.into_iter().enumerate() {
+            old_to_new.insert(old_idx, new_idx);
+            kept_commits.push(commits[old_idx].clone());
+        }
+        commits = kept_commits;
+        let remapped_events: Vec<RevListEvent> = outcome
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                RevListEvent::Commit(old_idx) => {
+                    old_to_new.get(&old_idx).copied().map(RevListEvent::Commit)
+                }
+                RevListEvent::Object(obj_idx) => Some(RevListEvent::Object(obj_idx)),
             })
             .collect();
-        collect_rev_list_objects(
-            storage,
-            &commits,
-            &selection.excluded,
-            &normalized_pathspecs,
-        )?
+        (outcome.objects, Some(remapped_events))
     } else {
-        Vec::new()
+        walk_budget.release_frame(selection.pending_frame_bytes);
+        (Vec::new(), None)
     };
     // `--missing`: probe the enumerated objects in one bounded batch. Storage
     // errors are reported (never treated as "missing"), matching
     // `exist_checked_many`'s contract. Probing existence does not read object
     // payloads and never triggers promisor lazy fetches.
     let mut missing_objects: Vec<String> = Vec::new();
-    if let Some(storage) = object_storage.as_ref()
-        && !objects.is_empty()
-    {
+    if want_objects && !objects.is_empty() {
         let hashes: Vec<_> = objects
             .iter()
             .filter_map(|object| crate::internal::object_format::parse_repo_oid(&object.oid).ok())
@@ -838,19 +1080,47 @@ async fn resolve_rev_list(
             CliError::fatal(format!("failed to probe rev-list objects: {error}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-        let mut present = Vec::with_capacity(objects.len());
-        for object in objects.drain(..) {
-            let exists = crate::internal::object_format::parse_repo_oid(&object.oid)
+        let any_missing = objects.iter().any(|object| {
+            !crate::internal::object_format::parse_repo_oid(&object.oid)
                 .ok()
                 .and_then(|hash| existence.get(&hash).copied())
-                .unwrap_or(true);
-            if exists {
-                present.push(object);
-            } else {
-                missing_objects.push(object.oid);
+                .unwrap_or(true)
+        });
+        if any_missing {
+            let mut present = Vec::with_capacity(objects.len());
+            let mut old_to_new_obj: Vec<Option<usize>> = vec![None; objects.len()];
+            for (old_idx, object) in objects.drain(..).enumerate() {
+                let exists = crate::internal::object_format::parse_repo_oid(&object.oid)
+                    .ok()
+                    .and_then(|hash| existence.get(&hash).copied())
+                    .unwrap_or(true);
+                if exists {
+                    old_to_new_obj[old_idx] = Some(present.len());
+                    present.push(object);
+                } else {
+                    missing_objects.push(object.oid);
+                }
+            }
+            objects = present;
+            if let Some(events) = walk_events.as_mut() {
+                let mut write_idx = 0usize;
+                for read_idx in 0..events.len() {
+                    match events[read_idx] {
+                        RevListEvent::Commit(idx) => {
+                            events[write_idx] = RevListEvent::Commit(idx);
+                            write_idx += 1;
+                        }
+                        RevListEvent::Object(old_idx) => {
+                            if let Some(new_idx) = old_to_new_obj.get(old_idx).copied().flatten() {
+                                events[write_idx] = RevListEvent::Object(new_idx);
+                                write_idx += 1;
+                            }
+                        }
+                    }
+                }
+                events.truncate(write_idx);
             }
         }
-        objects = present;
         if !missing_objects.is_empty() {
             match args.missing {
                 MissingAction::Error => {
@@ -864,7 +1134,8 @@ async fn resolve_rev_list(
                 }
                 MissingAction::AllowPromisor => {
                     let unattributed =
-                        unattributed_promisor_missing(storage, &missing_objects).await?;
+                        unattributed_promisor_missing(&storage, &missing_objects, walk_budget)
+                            .await?;
                     if !unattributed.is_empty() {
                         return Err(CliError::fatal(format!(
                             "rev-list --objects: {} missing object(s) cannot be attributed to a promisor remote (first: {})",
@@ -886,12 +1157,6 @@ async fn resolve_rev_list(
         }
     }
 
-    // `--reverse` reverses the already-limited selection (Git applies commit
-    // limiting first, then reverses for output). Order-independent `--count` is
-    // unaffected; boundary row placement is handled in `human_lines`.
-    if args.reverse {
-        commits.reverse();
-    }
     let count_fields = if args.count {
         let mut fields = rev_list_count_fields(&commits, args);
         // Git's `--count --boundary` includes the boundary commits, and
@@ -975,6 +1240,8 @@ async fn resolve_rev_list(
         no_object_names: args.no_object_names,
         header: args.header,
         nul_terminated: args.nul_terminated,
+        in_commit_order: args.in_commit_order,
+        events: walk_events,
         parents: args.parents,
         children: args.children,
         timestamp: args.timestamp,
@@ -1018,6 +1285,11 @@ fn date_priority_walker_tip(
         || args.objects
         || args.objects_edge
         || args.objects_edge_aggressive
+        || args.in_commit_order
+        || !args.filter.is_empty()
+        || args.no_filter > 0
+        || args.filter_provided_objects
+        || args.indexed_objects > 0
         || args.parents
         || args.children
         || args.timestamp
@@ -1030,6 +1302,7 @@ fn date_priority_walker_tip(
         || !args.remotes.is_empty()
         || !args.glob.is_empty()
         || !args.exclude.is_empty()
+        || !args.exclude_hidden.is_empty()
         || args.left_right
         || args.left_only
         || args.right_only
@@ -1057,53 +1330,6 @@ fn date_priority_walker_tip(
     single_positive_tip_spec(classified_revs, true)
 }
 
-/// Enumerate the tree and blob objects reachable from the printed commits for
-/// `--objects`, deduplicated by object id across the whole walk and matching
-/// `git rev-list --objects`:
-///
-/// - Objects reachable from EXCLUDED commits (the parents of a printed commit
-///   that are not themselves printed — e.g. the `A` side of `A..B`, or a `^spec`)
-///   are pre-marked "uninteresting": their tree closures are loaded into `seen`
-///   WITHOUT being emitted, so a range walk emits only the objects new to the
-///   included side. The excluded-side seed is tolerant of missing objects (a
-///   shallow boundary cannot be walked) — it just pre-marks what it can.
-/// - Each printed commit's root tree is then walked in pre-order (the tree
-///   itself, then each entry in tree order, recursing into a subtree immediately
-///   after emitting it). Gitlink (`TreeItemMode::Commit`) entries are skipped, as
-///   Git does. A corrupt/missing tree on the INCLUDED side is a hard error
-///   (`LBR-REPO-002`): an object-enumeration plumbing command must not silently
-///   emit an incomplete closure.
-/// - With a `-- <pathspec>` limit, the walk is pruned to the trees on the path to
-///   a pathspec plus everything under a matched pathspec; blobs are emitted only
-///   when their path is under a pathspec. The root tree is always emitted (Git
-///   does the same), so a pathspec narrows the object set but keeps the root.
-///
-/// Paths are worktree-relative; a root tree has an empty path (rendered as
-/// `<oid> ` with a trailing space).
-/// Tracks object enumeration state across all printed commits. `emitted` is the
-/// per-oid output-dedup set (each object printed at most once); `fully_walked`
-/// records trees whose ENTIRE subtree has already been covered (emitted or marked
-/// uninteresting) so traversal can be pruned. The two are kept separate because
-/// under a `-- <pathspec>` limit the same tree object can be reached at one path
-/// with a narrow scope and at another with a broader scope: deduping emission by
-/// itself must NOT prune the second, broader traversal.
-struct ObjectWalk {
-    emitted: HashSet<ObjectHash>,
-    fully_walked: HashSet<ObjectHash>,
-    out: Vec<RevListObject>,
-}
-
-/// Load an object directly from local storage (honouring `refs/replace/*`),
-/// never triggering on-demand promisor lazy fetches.
-fn load_local_object<T: ObjectTrait>(
-    storage: &ClientStorage,
-    hash: &ObjectHash,
-) -> Result<T, GitError> {
-    let resolved = replace::resolve(*hash);
-    let data = storage.get(&resolved)?;
-    T::from_bytes(&data.to_vec(), resolved)
-}
-
 fn is_git_config_true(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -1120,6 +1346,7 @@ fn is_git_config_true(value: &str) -> bool {
 async fn unattributed_promisor_missing(
     storage: &ClientStorage,
     missing_objects: &[String],
+    budget: &mut ObjectWalkBudget,
 ) -> CliResult<Vec<String>> {
     let entries = ConfigKv::list_all().await.map_err(|error| {
         CliError::fatal(format!("failed to read repository config: {error}"))
@@ -1175,6 +1402,7 @@ async fn unattributed_promisor_missing(
             .with_stable_code(StableErrorCode::RepoCorrupt)
             .with_hint(error.hint())
     })?;
+    const PROMISOR_CONTEXT: &str = "rev-list --missing=allow-promisor";
     let mut seen_commits: HashSet<ObjectHash> = HashSet::new();
     let mut seen_trees: HashSet<ObjectHash> = HashSet::new();
     let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
@@ -1183,33 +1411,53 @@ async fn unattributed_promisor_missing(
         if !seen_commits.insert(commit_id) {
             continue;
         }
+        budget.charge_retained(HASH_SET_ENTRY_BYTES, PROMISOR_CONTEXT)?;
         unattributed.remove(&commit_id);
         if unattributed.is_empty() {
             return Ok(Vec::new());
         }
-        let Ok(commit) = load_local_object::<Commit>(storage, &commit_id) else {
-            continue;
+        let commit_limit = budget.commit_read_limit(PROMISOR_CONTEXT)?;
+        let loaded_commit = match load_local_commit_bounded(storage, &commit_id, commit_limit) {
+            Ok(loaded) => loaded,
+            Err(err) if is_missing_object_error(&err) => continue,
+            Err(err) => {
+                return Err(object_load_cli_error("commit", &commit_id, None, err));
+            }
         };
+        budget.charge_decoded(loaded_commit.raw_bytes, PROMISOR_CONTEXT)?;
+        let commit = loaded_commit.commit;
         tree_queue.push_back(commit.tree_id);
         while let Some(tree_id) = tree_queue.pop_front() {
             if !seen_trees.insert(tree_id) {
                 continue;
             }
+            budget.charge_retained(HASH_SET_ENTRY_BYTES, PROMISOR_CONTEXT)?;
             unattributed.remove(&tree_id);
             if unattributed.is_empty() {
                 return Ok(Vec::new());
             }
-            let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
-                continue;
+            let tree_limit = budget.tree_read_limit(PROMISOR_CONTEXT)?;
+            let loaded_tree = match load_local_tree_bounded(storage, &tree_id, tree_limit) {
+                Ok(loaded) => loaded,
+                Err(err) if is_missing_object_error(&err) => continue,
+                Err(err) => {
+                    return Err(object_load_cli_error("tree", &tree_id, None, err));
+                }
             };
-            for item in &tree.tree_items {
+            budget.charge_decoded(loaded_tree.raw_bytes, PROMISOR_CONTEXT)?;
+            let frame_bytes = tree_items_memory_bytes(&loaded_tree.tree.tree_items);
+            budget.charge_frame(frame_bytes, PROMISOR_CONTEXT)?;
+            for item in &loaded_tree.tree.tree_items {
+                budget.charge_entry(PROMISOR_CONTEXT)?;
                 match item.mode {
                     TreeItemMode::Tree => {
                         unattributed.remove(&item.id);
                         if unattributed.is_empty() {
                             return Ok(Vec::new());
                         }
-                        tree_queue.push_back(item.id);
+                        if !seen_trees.contains(&item.id) {
+                            tree_queue.push_back(item.id);
+                        }
                     }
                     TreeItemMode::Commit => {}
                     _ => {
@@ -1220,6 +1468,7 @@ async fn unattributed_promisor_missing(
                     }
                 }
             }
+            budget.release_frame(frame_bytes);
         }
         for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
             if !seen_commits.contains(&parent) {
@@ -1237,178 +1486,6 @@ async fn unattributed_promisor_missing(
         })
         .cloned()
         .collect())
-}
-
-fn collect_rev_list_objects(
-    storage: &ClientStorage,
-    commits: &[RevListSelectedCommit],
-    excluded_ids: &HashSet<String>,
-    pathspecs: &[String],
-) -> CliResult<Vec<RevListObject>> {
-    let mut walk = ObjectWalk {
-        emitted: HashSet::new(),
-        fully_walked: HashSet::new(),
-        out: Vec::new(),
-    };
-
-    // Pre-mark the uninteresting closure from the EXPLICITLY excluded commits
-    // (`^spec` / range start / `...` merge base) — their full reachability
-    // closure as computed by revision resolution. Each excluded commit's tree
-    // closure is marked covered WITHOUT being emitted, so the interesting walk
-    // emits only objects new to the included side. Commits merely omitted by
-    // `--max-count`/`--skip`/filters are NOT here, so their objects are NOT
-    // suppressed (matching Git).
-    for id in excluded_ids {
-        if let Ok(commit_id) = crate::internal::object_format::parse_repo_oid(id) {
-            seed_uninteresting_objects(storage, commit_id, &mut walk);
-        }
-    }
-
-    let fully_included = pathspecs.is_empty();
-    for selected in commits {
-        collect_tree_objects(
-            storage,
-            selected.commit.tree_id,
-            String::new(),
-            fully_included,
-            pathspecs,
-            &mut walk,
-        )?;
-    }
-    Ok(walk.out)
-}
-
-/// Load an excluded commit and mark its entire tree closure as covered WITHOUT
-/// emitting it, so the interesting walk skips objects shared with the excluded
-/// side. Tolerant of missing objects (a shallow boundary): it pre-marks what it
-/// can and gives up on what it cannot load.
-fn seed_uninteresting_objects(
-    storage: &ClientStorage,
-    commit_id: ObjectHash,
-    walk: &mut ObjectWalk,
-) {
-    let Ok(commit) = load_local_object::<Commit>(storage, &commit_id) else {
-        return;
-    };
-    seed_uninteresting_tree(storage, commit.tree_id, walk);
-}
-
-fn seed_uninteresting_tree(storage: &ClientStorage, tree_id: ObjectHash, walk: &mut ObjectWalk) {
-    if walk.fully_walked.contains(&tree_id) {
-        return;
-    }
-    // Load BEFORE marking covered: a tree we cannot load must NOT be recorded as
-    // uninteresting, otherwise the interesting walk would skip it (returning a
-    // truncated listing) instead of raising the corruption error. Trees form a
-    // DAG, so deferring the insert cannot cause infinite recursion.
-    let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
-        return;
-    };
-    walk.emitted.insert(tree_id);
-    walk.fully_walked.insert(tree_id);
-    for item in &tree.tree_items {
-        match item.mode {
-            TreeItemMode::Tree => seed_uninteresting_tree(storage, item.id, walk),
-            TreeItemMode::Commit => {} // gitlink — not an object Libra stores
-            _ => {
-                walk.emitted.insert(item.id);
-            }
-        }
-    }
-}
-
-fn collect_tree_objects(
-    storage: &ClientStorage,
-    tree_id: ObjectHash,
-    prefix: String,
-    fully_included: bool,
-    pathspecs: &[String],
-    walk: &mut ObjectWalk,
-) -> CliResult<()> {
-    // A fully-covered tree (whole subtree already emitted/uninteresting) needs no
-    // re-traversal. A merely-`emitted` tree may still need re-walking at a
-    // broader pathspec scope, so we do NOT prune on `emitted` alone.
-    if walk.fully_walked.contains(&tree_id) {
-        return Ok(());
-    }
-    if walk.emitted.insert(tree_id) {
-        walk.out.push(RevListObject {
-            oid: tree_id.to_string(),
-            path: prefix.clone(),
-        });
-    }
-    // A missing tree cannot be expanded; the caller's `--missing` probe decides
-    // whether that is an error, a skipped row, or a `?<oid>` line. The tree
-    // itself was already emitted above, so a missing subtree still shows up in
-    // the probe. (A corrupt-but-present object also stops the descent; the
-    // probe reports it as present, matching Git's "cannot read" behaviour.)
-    // Read strictly locally so `--missing` never triggers promisor lazy fetches.
-    let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
-        return Ok(());
-    };
-    for item in &tree.tree_items {
-        let path = if prefix.is_empty() {
-            item.name.clone()
-        } else {
-            format!("{prefix}/{}", item.name)
-        };
-        match item.mode {
-            TreeItemMode::Tree => {
-                // Descend into a subtree when it is fully included, sits under a
-                // pathspec, or is an ancestor of one (so we reach matches below).
-                if fully_included || pathspec_descend_tree(&path, pathspecs) {
-                    let child_full = fully_included || pathspec_matches(&path, pathspecs);
-                    collect_tree_objects(storage, item.id, path, child_full, pathspecs, walk)?;
-                }
-            }
-            // Gitlink/submodule pointer: Git omits these from `--objects`, and the
-            // commit object it names is not part of this tree's object closure.
-            TreeItemMode::Commit => {}
-            _ => {
-                if (fully_included || pathspec_matches(&path, pathspecs))
-                    && walk.emitted.insert(item.id)
-                {
-                    walk.out.push(RevListObject {
-                        oid: item.id.to_string(),
-                        path,
-                    });
-                }
-            }
-        }
-    }
-    // Only a fully-included pass guarantees the whole subtree was emitted; a
-    // pathspec-narrowed pass may have skipped siblings, so it must not prune a
-    // later broader visit to the same tree object.
-    if fully_included {
-        walk.fully_walked.insert(tree_id);
-    }
-    Ok(())
-}
-
-/// A path is "under" a pathspec when it equals, or is nested below, one of the
-/// limit paths (a trailing `/` on the pathspec is ignored; `.`/`` match all).
-fn pathspec_matches(path: &str, pathspecs: &[String]) -> bool {
-    pathspecs.iter().any(|spec| {
-        let spec = spec.trim_end_matches('/');
-        spec.is_empty() || spec == "." || path == spec || path.starts_with(&format!("{spec}/"))
-    })
-}
-
-/// A tree should be descended into when it is under a pathspec OR an ancestor of
-/// one (i.e. some pathspec lives inside it), so the walk reaches matches below
-/// while pruning unrelated sibling subtrees.
-fn pathspec_descend_tree(path: &str, pathspecs: &[String]) -> bool {
-    if path.is_empty() {
-        return true; // the root tree is the ancestor of every pathspec
-    }
-    pathspecs.iter().any(|spec| {
-        let spec = spec.trim_end_matches('/');
-        spec.is_empty()
-            || spec == "."
-            || path == spec
-            || path.starts_with(&format!("{spec}/"))
-            || spec.starts_with(&format!("{path}/"))
-    })
 }
 
 /// Compute the `--boundary` frontier from the FINAL output set: the parents of a
@@ -1432,14 +1509,42 @@ fn pathspec_descend_tree(path: &str, pathspecs: &[String]) -> bool {
 /// - `--first-parent --parents`: Git prints NO parents for a boundary that was never
 ///   entered by the walk (an un-walked second parent); only first-parent boundaries
 ///   keep their parents.
-fn compute_boundary_entries(
+fn rev_list_entry_memory_bytes(entry: &RevListEntry) -> usize {
+    let parents_bytes = entry.parents.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(std::mem::size_of::<String>().saturating_add(s.len()))
+    });
+    let children_bytes = entry.children.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(std::mem::size_of::<String>().saturating_add(s.len()))
+    });
+    std::mem::size_of::<RevListEntry>()
+        .saturating_add(entry.commit.len())
+        .saturating_add(parents_bytes)
+        .saturating_add(children_bytes)
+}
+
+fn compute_boundary_entries_with_budget<S: ObjectWalkSource>(
+    source: &S,
     output: &[RevListSelectedCommit],
     args: &RevListArgs,
-) -> Vec<RevListEntry> {
-    let output_ids: HashSet<String> = output
-        .iter()
-        .map(|selected| selected.commit.id.to_string())
-        .collect();
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<Vec<RevListEntry>> {
+    const BOUNDARY_CONTEXT: &str = "rev-list --boundary";
+    let mut transient_frame_bytes = 0usize;
+
+    let mut output_ids: HashSet<String> = HashSet::new();
+    for selected in output {
+        let id = selected.commit.id.to_string();
+        if output_ids.contains(&id) {
+            continue;
+        }
+        let charge = string_set_entry_bytes(id.len());
+        if let Err(err) = budget.charge_frame(charge, BOUNDARY_CONTEXT) {
+            budget.release_frame(transient_frame_bytes);
+            return Err(err);
+        }
+        transient_frame_bytes = transient_frame_bytes.saturating_add(charge);
+        output_ids.insert(id);
+    }
 
     // Children for boundary commits must be derived from the OUTPUT set: a boundary
     // commit is by definition NOT in the selected set, so the traversal child map
@@ -1455,6 +1560,17 @@ fn compute_boundary_entries(
                 // SHALLOW-DISPLAY: --boundary/--children edges among shown commits
                 let pid = parent.to_string();
                 if !output_ids.contains(&pid) {
+                    let mut charge = std::mem::size_of::<String>().saturating_add(child_id.len());
+                    if !boundary_children.contains_key(&pid) {
+                        charge = charge
+                            .saturating_add(string_set_entry_bytes(pid.len()))
+                            .saturating_add(std::mem::size_of::<Vec<String>>());
+                    }
+                    if let Err(err) = budget.charge_frame(charge, BOUNDARY_CONTEXT) {
+                        budget.release_frame(transient_frame_bytes);
+                        return Err(err);
+                    }
+                    transient_frame_bytes = transient_frame_bytes.saturating_add(charge);
                     boundary_children
                         .entry(pid)
                         .or_default()
@@ -1468,16 +1584,24 @@ fn compute_boundary_entries(
     // never entered by the walk (an un-walked second parent of a merge), printing it
     // bare. Only boundaries reached AS the first parent of a listed commit keep their
     // parents. Without `--first-parent`, every boundary shows its real parents.
-    let first_parent_boundary: HashSet<String> = if args.first_parent && args.parents {
-        output
-            .iter()
-            .filter_map(|selected| selected.commit.parent_commit_ids.first()) // SHALLOW-DISPLAY
-            .map(ToString::to_string)
-            .filter(|pid| !output_ids.contains(pid))
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut first_parent_boundary: HashSet<String> = HashSet::new();
+    if args.first_parent && args.parents {
+        for selected in output {
+            if let Some(first_parent) = selected.commit.parent_commit_ids.first() {
+                // SHALLOW-DISPLAY: first-parent boundary metadata tracking
+                let pid = first_parent.to_string();
+                if !output_ids.contains(&pid) && !first_parent_boundary.contains(&pid) {
+                    let charge = string_set_entry_bytes(pid.len());
+                    if let Err(err) = budget.charge_frame(charge, BOUNDARY_CONTEXT) {
+                        budget.release_frame(transient_frame_bytes);
+                        return Err(err);
+                    }
+                    transient_frame_bytes = transient_frame_bytes.saturating_add(charge);
+                    first_parent_boundary.insert(pid);
+                }
+            }
+        }
+    }
 
     let mut seen = HashSet::new();
     let mut boundary: Vec<Commit> = Vec::new();
@@ -1485,11 +1609,47 @@ fn compute_boundary_entries(
         for parent in &selected.commit.parent_commit_ids {
             // SHALLOW-DISPLAY: --boundary lists recorded missing-side parents
             let pid = parent.to_string();
-            if !output_ids.contains(&pid)
-                && seen.insert(pid.clone())
-                && let Ok(parent_commit) = load_object::<Commit>(parent)
-            {
-                boundary.push(parent_commit);
+            if output_ids.contains(&pid) || seen.contains(&pid) {
+                continue;
+            }
+            let seen_charge = string_set_entry_bytes(pid.len());
+            if let Err(err) = budget.charge_frame(seen_charge, BOUNDARY_CONTEXT) {
+                budget.release_frame(transient_frame_bytes);
+                return Err(err);
+            }
+            transient_frame_bytes = transient_frame_bytes.saturating_add(seen_charge);
+            seen.insert(pid);
+
+            let commit_limit = match budget.commit_read_limit(BOUNDARY_CONTEXT) {
+                Ok(limit) => limit,
+                Err(err) => {
+                    budget.release_frame(transient_frame_bytes);
+                    return Err(err);
+                }
+            };
+            match source.load_commit_local(parent, commit_limit) {
+                Ok(loaded_parent) => {
+                    if let Err(err) =
+                        budget.charge_decoded(loaded_parent.raw_bytes, BOUNDARY_CONTEXT)
+                    {
+                        budget.release_frame(transient_frame_bytes);
+                        return Err(err);
+                    }
+                    let commit_charge = commit_memory_bytes(&loaded_parent.commit);
+                    if let Err(err) = budget.charge_frame(commit_charge, BOUNDARY_CONTEXT) {
+                        budget.release_frame(transient_frame_bytes);
+                        return Err(err);
+                    }
+                    transient_frame_bytes = transient_frame_bytes.saturating_add(commit_charge);
+                    boundary.push(loaded_parent.commit);
+                }
+                Err(err) if is_missing_object_error(&err) => {
+                    // Shallow graft parents may legitimately be absent locally.
+                }
+                Err(err) => {
+                    budget.release_frame(transient_frame_bytes);
+                    return Err(object_load_cli_error("commit", parent, None, err));
+                }
             }
         }
     }
@@ -1499,7 +1659,7 @@ fn compute_boundary_entries(
             .cmp(&a.committer.timestamp)
             .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
     });
-    boundary
+    let entries: Vec<RevListEntry> = boundary
         .into_iter()
         .map(|commit| RevListEntry {
             commit: commit.id.to_string(),
@@ -1527,7 +1687,16 @@ fn compute_boundary_entries(
             timestamp: args.timestamp.then_some(commit.committer.timestamp),
             boundary: true,
         })
-        .collect()
+        .collect();
+    drop(seen);
+    drop(first_parent_boundary);
+    drop(boundary_children);
+    drop(output_ids);
+    budget.release_frame(transient_frame_bytes);
+    for entry in &entries {
+        budget.charge_retained(rev_list_entry_memory_bytes(entry), BOUNDARY_CONTEXT)?;
+    }
+    Ok(entries)
 }
 
 /// Snapshot of repository refs used by ordered ref-collection pseudo-options
@@ -1562,7 +1731,6 @@ const MAX_LOOSE_REF_DIR_DEPTH: usize = 128;
 const MAX_LOOSE_REF_FILE_BYTES: u64 = 64 * 1024;
 const MAX_LOOSE_REF_ENTRIES: usize = 100_000;
 const MAX_LOOSE_REF_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TAG_PEEL_DEPTH: usize = 1024;
 const MAX_LOOSE_SYMREF_DEPTH: usize = 16;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1765,10 +1933,11 @@ fn collect_loose_refs_under(
     Ok(())
 }
 
-fn oid_peels_to_commit(
-    storage: &ClientStorage,
+fn oid_peels_to_commit<S: ObjectWalkSource>(
+    source: &S,
     oid: ObjectHash,
     ref_name: &str,
+    budget: &mut ObjectWalkBudget,
 ) -> CliResult<bool> {
     let mut current = oid;
     let mut visited = HashSet::new();
@@ -1780,26 +1949,26 @@ fn oid_peels_to_commit(
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::RepoCorrupt));
         }
-        match storage.get_object_type(&current) {
+        let tag_limit = budget.tag_read_limit("rev-list")?;
+        match source.probe_object_type_local(&current, tag_limit) {
             Ok(git_internal::internal::object::types::ObjectType::Commit) => return Ok(true),
             Ok(git_internal::internal::object::types::ObjectType::Tag) => {
-                let tag_obj = load_object::<git_internal::internal::object::tag::Tag>(&current)
-                    .map_err(|source| {
-                        CliError::fatal(format!(
-                            "failed to load tag object {current} while peeling '{ref_name}': {source}"
-                        ))
-                        .with_exit_code(128)
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                let loaded_tag = source
+                    .load_tag_local(&current, tag_limit)
+                    .map_err(|error| {
+                        object_load_cli_error("tag", &current, Some(ref_name), error)
                     })?;
-                current = tag_obj.object_hash;
+                budget.charge_decoded(loaded_tag.raw_bytes, "rev-list")?;
+                current = loaded_tag.tag.object_hash;
             }
             Ok(_) => return Ok(false),
-            Err(source) => {
-                return Err(CliError::fatal(format!(
-                    "failed to inspect object {current} while peeling '{ref_name}': {source}"
-                ))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::RepoCorrupt));
+            Err(error) => {
+                return Err(object_load_cli_error(
+                    "object",
+                    &current,
+                    Some(ref_name),
+                    error,
+                ));
             }
         }
     }
@@ -1818,14 +1987,26 @@ fn normalize_stored_remote_short_name(remote: &str, name: &str) -> String {
     }
 }
 
-async fn load_stored_remotes_and_namespace_refs(
+struct StoredRefInventory {
+    remotes: Vec<(String, String)>,
+    tags: Vec<(String, String)>,
+    namespace_refs: Vec<(String, ObjectHash)>,
+}
+
+async fn load_stored_refs_inventory(
     load_remotes: bool,
+    load_tags: bool,
     load_namespace_refs: bool,
-) -> CliResult<(Vec<(String, String)>, Vec<(String, ObjectHash)>)> {
+) -> CliResult<StoredRefInventory> {
     let mut remotes = Vec::new();
+    let mut tags = Vec::new();
     let mut namespace_refs = Vec::new();
-    if !load_remotes && !load_namespace_refs {
-        return Ok((remotes, namespace_refs));
+    if !load_remotes && !load_tags && !load_namespace_refs {
+        return Ok(StoredRefInventory {
+            remotes,
+            tags,
+            namespace_refs,
+        });
     }
 
     match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
@@ -1834,7 +2015,7 @@ async fn load_stored_remotes_and_namespace_refs(
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
         crate::storage::StorageBackendKind::Redb => {
-            if load_remotes {
+            if load_remotes || load_tags {
                 let store = crate::storage::runtime::open_current_git_store_read_only()
                     .await
                     .map_err(|source| {
@@ -1843,24 +2024,47 @@ async fn load_stored_remotes_and_namespace_refs(
                             .with_stable_code(StableErrorCode::IoReadFailed)
                     })?;
                 let records = store.list_refs(None).await.map_err(|source| {
-                    CliError::fatal(format!("failed to list remote branches: {source}"))
+                    CliError::fatal(format!("failed to list stored references: {source}"))
                         .with_exit_code(128)
                         .with_stable_code(StableErrorCode::IoReadFailed)
                 })?;
                 for rec in records {
-                    if let crate::storage::RefKey::RemoteBranch { remote, name } = rec.key
-                        && let crate::storage::RefTarget::Direct(commit_str) = rec.target
-                    {
-                        let commit = crate::internal::object_format::parse_repo_oid(&commit_str)
-                            .map_err(|source| {
-                                CliError::fatal(format!(
-                                    "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
-                                ))
-                                .with_exit_code(128)
-                                .with_stable_code(StableErrorCode::RepoCorrupt)
-                            })?;
-                        let short = normalize_stored_remote_short_name(&remote, &name);
-                        remotes.push((short, commit.to_string()));
+                    match rec.key {
+                        crate::storage::RefKey::RemoteBranch { remote, name } if load_remotes => {
+                            if let crate::storage::RefTarget::Direct(commit_str) = rec.target {
+                                let commit =
+                                    crate::internal::object_format::parse_repo_oid(&commit_str)
+                                        .map_err(|source| {
+                                            CliError::fatal(format!(
+                                                "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                                            ))
+                                            .with_exit_code(128)
+                                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                                        })?;
+                                let short = normalize_stored_remote_short_name(&remote, &name);
+                                remotes.push((short, commit.to_string()));
+                            }
+                        }
+                        crate::storage::RefKey::Tag { name: stored_name } if load_tags => {
+                            let target_str = match rec.target {
+                                crate::storage::RefTarget::Direct(s)
+                                | crate::storage::RefTarget::Symbolic(s) => s,
+                            };
+                            let oid = crate::internal::object_format::parse_repo_oid(&target_str)
+                                .map_err(|source| {
+                                    CliError::fatal(format!(
+                                        "stored tag '{stored_name}' has invalid object id '{target_str}': {source}"
+                                    ))
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                                })?;
+                            let short = stored_name
+                                .strip_prefix("refs/tags/")
+                                .unwrap_or(&stored_name)
+                                .to_string();
+                            tags.push((short, oid.to_string()));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1911,6 +2115,45 @@ async fn load_stored_remotes_and_namespace_refs(
                 }
             }
 
+            if load_tags {
+                let rows = reference::Entity::find()
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                    .all(&db)
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!("failed to list tags: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for row in rows {
+                    let stored_name = row.name.ok_or_else(|| {
+                        CliError::fatal("stored tag reference is missing its name")
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                    let target_str = row.commit.ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "stored tag '{stored_name}' is missing its object id"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                    let oid = crate::internal::object_format::parse_repo_oid(&target_str)
+                        .map_err(|source| {
+                            CliError::fatal(format!(
+                                "stored tag '{stored_name}' has invalid object id '{target_str}': {source}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                    let short = stored_name
+                        .strip_prefix("refs/tags/")
+                        .unwrap_or(&stored_name)
+                        .to_string();
+                    tags.push((short, oid.to_string()));
+                }
+            }
+
             if load_namespace_refs {
                 let ns_rows =
                     crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(&db)
@@ -1939,7 +2182,11 @@ async fn load_stored_remotes_and_namespace_refs(
         }
     }
 
-    Ok((remotes, namespace_refs))
+    Ok(StoredRefInventory {
+        remotes,
+        tags,
+        namespace_refs,
+    })
 }
 
 fn route_loose_ref(
@@ -1962,7 +2209,7 @@ fn route_loose_ref(
 }
 
 impl RevListRefInventory {
-    async fn load(needs: RefInventoryNeeds) -> CliResult<Self> {
+    async fn load(needs: RefInventoryNeeds, budget: &mut ObjectWalkBudget) -> CliResult<Self> {
         let head = if needs.head {
             Head::current_commit_result()
                 .await
@@ -1989,35 +2236,11 @@ impl RevListRefInventory {
             Vec::new()
         };
 
-        let (mut remotes, db_extra_refs) =
-            load_stored_remotes_and_namespace_refs(needs.remotes, needs.all_refs).await?;
-
-        let mut tags: Vec<(String, String)> = if needs.tags {
-            tag::list()
-                .await
-                .map_err(|source| {
-                    CliError::fatal(format!("failed to list tags: {source}"))
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?
-                .into_iter()
-                .map(|t| {
-                    let short = t
-                        .name
-                        .strip_prefix("refs/tags/")
-                        .unwrap_or(&t.name)
-                        .to_string();
-                    let oid = match &t.object {
-                        tag::TagObject::Commit(commit) => commit.id,
-                        tag::TagObject::Tag(tag_obj) => tag_obj.id,
-                        tag::TagObject::Tree(tree) => tree.id,
-                        tag::TagObject::Blob(blob) => blob.id,
-                    };
-                    (short, oid.to_string())
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let StoredRefInventory {
+            mut remotes,
+            mut tags,
+            namespace_refs: db_extra_refs,
+        } = load_stored_refs_inventory(needs.remotes, needs.tags, needs.all_refs).await?;
 
         // Enumerate requested namespaces under `<storage>/refs/` (and DB-stored
         // `namespace_reference` rows when `all_refs` is requested).
@@ -2039,7 +2262,7 @@ impl RevListRefInventory {
                 continue;
             }
             if let Some(storage) = obj_storage.as_ref()
-                && !oid_peels_to_commit(storage, oid, &full)?
+                && !oid_peels_to_commit(storage, oid, &full, budget)?
             {
                 continue;
             }
@@ -2142,7 +2365,7 @@ impl RevListRefInventory {
                         continue;
                     }
                     if let Some(storage) = obj_storage.as_ref()
-                        && !oid_peels_to_commit(storage, *oid, full)?
+                        && !oid_peels_to_commit(storage, *oid, full, budget)?
                     {
                         continue;
                     }
@@ -2189,7 +2412,7 @@ impl RevListRefInventory {
                     }
                     if let Some(oid) = resolved_oid {
                         if let Some(storage) = obj_storage.as_ref()
-                            && !oid_peels_to_commit(storage, oid, &full)?
+                            && !oid_peels_to_commit(storage, oid, &full, budget)?
                         {
                             continue;
                         }
@@ -2259,21 +2482,113 @@ fn ref_is_excluded(name: &str, excludes: &[String]) -> bool {
     excludes.iter().any(|pattern| wildmatch(pattern, name))
 }
 
-/// Evaluate ordered revision inputs (`--not`, `--exclude`, `--all`,
-/// `--branches`, `--tags`, `--remotes`, `--glob`, and positional revision
-/// specs) into polarity-resolved [`EvaluatedRevInput`] entries (ADR-RL-06).
+const VALID_HIDE_REF_SECTIONS: [&str; 3] = ["fetch", "receive", "uploadpack"];
+
+/// Validate all `--exclude-hidden=<section>` occurrences and load their
+/// `transfer.hideRefs` + `<section>.hideRefs` rules fail-closed before any
+/// ref inventory load or object read (GC-RL-02 / ADR-RL-06 / RL-08).
+async fn validate_and_load_exclude_hidden(
+    items: &[RevListInputItem],
+) -> CliResult<Vec<Vec<String>>> {
+    let mut sections_to_load: Vec<&str> = Vec::new();
+    let mut pending_hidden = false;
+
+    for item in items {
+        match item {
+            RevListInputItem::ExcludeHidden { section, .. } => {
+                if !VALID_HIDE_REF_SECTIONS.contains(&section.as_str()) {
+                    return Err(CliError::fatal(format!(
+                        "unsupported section for hidden refs: {section}"
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(129));
+                }
+                if pending_hidden {
+                    return Err(CliError::fatal("--exclude-hidden= passed more than once")
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_exit_code(129));
+                }
+                sections_to_load.push(section.as_str());
+                pending_hidden = true;
+            }
+            RevListInputItem::Branches { .. } => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--branches' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevListInputItem::Tags { .. } => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--tags' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevListInputItem::Remotes { .. } => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--remotes' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevListInputItem::All | RevListInputItem::Glob { .. } => {
+                pending_hidden = false;
+            }
+            _ => {}
+        }
+    }
+
+    let mut loaded_rules = Vec::with_capacity(sections_to_load.len());
+    for section in sections_to_load {
+        let section_key = format!("{section}.hideRefs");
+        let entries = crate::internal::config::read_cascaded_config_values_fail_closed(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &["transfer.hideRefs", &section_key],
+        )
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                scope = err.scope.as_str(),
+                section,
+                error = %format!("{:#}", err.source),
+                "failed to read hideRefs configuration"
+            );
+            CliError::fatal(format!(
+                "failed to read hideRefs configuration from {} config",
+                err.scope.as_str()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128)
+        })?;
+        loaded_rules.push(entries.into_iter().map(|(value, _scope)| value).collect());
+    }
+
+    Ok(loaded_rules)
+}
+
+/// Evaluate ordered revision inputs (`--not`, `--exclude`, `--exclude-hidden`,
+/// `--all`, `--branches`, `--tags`, `--remotes`, `--glob`, and positional
+/// revision specs) into polarity-resolved [`EvaluatedRevInput`] entries (ADR-RL-06).
 async fn evaluate_ordered_rev_list_inputs(
     items: &[RevListInputItem],
+    hidden_rules: &[Vec<String>],
+    budget: &mut ObjectWalkBudget,
 ) -> CliResult<(Vec<EvaluatedRevInput>, Vec<String>)> {
     let needs = RefInventoryNeeds::from_items(items);
     let inventory = if needs.any() {
-        Some(RevListRefInventory::load(needs).await?)
+        Some(RevListRefInventory::load(needs, budget).await?)
     } else {
         None
     };
 
     let mut negated = false;
     let mut pending_excludes: Vec<String> = Vec::new();
+    let mut pending_hidden: Option<&[String]> = None;
+    let mut hidden_cursor = 0usize;
     let mut evaluated: Vec<EvaluatedRevInput> = Vec::new();
     let mut display_inputs: Vec<String> = Vec::new();
     let mut saw_revision_source = false;
@@ -2286,11 +2601,17 @@ async fn evaluate_ordered_rev_list_inputs(
             RevListInputItem::Exclude { pattern, .. } => {
                 pending_excludes.push(pattern.clone());
             }
+            RevListInputItem::ExcludeHidden { .. } => {
+                pending_hidden = hidden_rules.get(hidden_cursor).map(Vec::as_slice);
+                hidden_cursor += 1;
+            }
             RevListInputItem::All => {
                 saw_revision_source = true;
                 if let Some(inv) = inventory.as_ref() {
                     for (full_name, oid) in inv.all_full_refs() {
-                        if !ref_is_excluded(&full_name, &pending_excludes) {
+                        if !ref_is_excluded(&full_name, &pending_excludes)
+                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
+                        {
                             display_inputs.push(if negated {
                                 format!("^{oid}")
                             } else {
@@ -2301,6 +2622,7 @@ async fn evaluate_ordered_rev_list_inputs(
                     }
                 }
                 pending_excludes.clear();
+                pending_hidden = None;
             }
             RevListInputItem::Branches { pattern, .. } => {
                 saw_revision_source = true;
@@ -2369,6 +2691,7 @@ async fn evaluate_ordered_rev_list_inputs(
                     for (full_name, oid) in inv.refs_under_refs_namespace() {
                         if wildmatch(&glob, &full_name)
                             && !ref_is_excluded(&full_name, &pending_excludes)
+                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
                         {
                             display_inputs.push(if negated {
                                 format!("^{oid}")
@@ -2380,6 +2703,7 @@ async fn evaluate_ordered_rev_list_inputs(
                     }
                 }
                 pending_excludes.clear();
+                pending_hidden = None;
             }
             RevListInputItem::Spec(raw) => {
                 saw_revision_source = true;
@@ -2416,7 +2740,15 @@ async fn evaluate_ordered_rev_list_inputs(
                     }
                 }
             }
-            RevListInputItem::Opt { .. } | RevListInputItem::DashDash => {}
+            RevListInputItem::IndexedObjects => {
+                saw_revision_source = true;
+                display_inputs.push("--indexed-objects".to_string());
+                evaluated.push(EvaluatedRevInput::IndexedObjects { negated });
+            }
+            RevListInputItem::Filter { .. }
+            | RevListInputItem::NoFilter
+            | RevListInputItem::Opt { .. }
+            | RevListInputItem::DashDash => {}
         }
     }
 

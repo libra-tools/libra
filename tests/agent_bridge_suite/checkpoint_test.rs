@@ -26,6 +26,7 @@ async fn ctx() -> BridgeContext {
         conn,
         repository_id: "repo-1".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     }
 }
 
@@ -123,12 +124,14 @@ async fn checkpoint_reads_are_repository_scoped() {
         conn: conn.clone(),
         repository_id: "repo-1".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
     let c2 = BridgeContext {
         repo: conn.clone(),
         conn: conn.clone(),
         repository_id: "repo-2".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
 
     // Open a session and create a checkpoint in repo-1.

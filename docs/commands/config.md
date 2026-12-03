@@ -64,13 +64,13 @@ consumed by repository commands and is unchanged by this guard.
 
 ### Hyphen-prefixed values
 
-A value that starts with a dash (for example `-trailing-space`, `--no-ff`, `-n`, `--stat`, `-refname`, `--log=3`, or `---weird`) is accepted verbatim once the key has been given, including tokens that spell a top-level option name such as `--get`; options are recognised only before the key (`libra config <options> <key> <value>` and `libra config set <key> <value>`). Legacy `--` separation (`libra config <key> -- <value>`) remains supported but is no longer required.
+Values beginning with '-' are accepted after the key. A value that starts with a dash (for example `-trailing-space`, `--no-ff`, `-n`, `--stat`, `-refname`, `--log=3`, or `---weird`) is accepted verbatim once the key has been given, including tokens that spell a top-level option name such as `--get`, `--json=compact`, or `--global`; options are recognised only before the key (`libra config <options> <key> <value>` and `libra config set <key> <value>`), except that `-d` / `--default` (including `--default=<val>` and `-d<val>`) remains parsed as the default-value option when passed after a bare key. Legacy `--` separation (`libra config <key> -- <value>`) remains supported but is no longer required.
 
 ### Bare `libra config <key>`
 
-A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
+A single positional argument with no value is a **read**, matching `git config <key>`. A default is supported for an ordinary bare-key read. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). When `--default <val>` / `-d <val>` is supplied (before or after `<key>`), a missing key falls back to `<val>` (including empty `--default ""`), respects `--type` / `-z` / `--json` / `--machine` / `--file`, and emits `command line:` for `--show-origin` and `command` for `--show-scope`; outside a repository, bare-key default reads cascade across global/system scopes without requiring a local repository and are classified as read-only (`MutationClass::ReadOnly`). A key that is not set without `--default` exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
 
-**Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one. With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
+**Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one (and refuses bare protected keys combined with `--default` without prompting or writing). With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
 
 ## Configuration schema compatibility
 
@@ -933,8 +933,8 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Env var resolution | No fallback | No fallback | **CLI -> env -> repo -> global** |
 | Config file path | N/A | `jj config path` | **`libra config path`** |
 | Conditional config | `includeIf` | `[[when]]` blocks | Not supported |
-| Worktree scope | `--worktree` | `--workspace` | Not supported |
-| Arbitrary file | `--file <path>` | No | Not supported |
+| Worktree scope | `--worktree` | `--workspace` | **`--worktree`** |
+| Arbitrary file | `--file <path>` | No | **`--file <path>` / `-f <path>`** (read/write Git-format files; `--file -` reads stdin) |
 | Storage format | INI text files | TOML text files | **SQLite + vault** |
 | Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree** (system: plain config only, no vault) |
 | Name-only listing | `--name-only` | No | **`--name-only`** |

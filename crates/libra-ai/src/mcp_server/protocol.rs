@@ -282,6 +282,17 @@ impl Default for Session {
 /// Handle one accepted line. `None` means the client gets no stdout line
 /// (empty input or a notification).
 pub fn handle_message(session: &mut Session, line: &InboundLine) -> Option<Value> {
+    handle_message_with_rate(session, line, None)
+}
+
+/// Handle one accepted line with an optional pre-evaluated `tools/call` rate
+/// decision from the transport ingress layer (`None` evaluates the process
+/// limiter inline).
+pub(crate) fn handle_message_with_rate(
+    session: &mut Session,
+    line: &InboundLine,
+    rate_admitted: Option<bool>,
+) -> Option<Value> {
     if matches!(line, InboundLine::Empty) {
         return None;
     }
@@ -303,7 +314,7 @@ pub fn handle_message(session: &mut Session, line: &InboundLine) -> Option<Value
             JSONRPC_INVALID_REQUEST,
             "MCP message exceeds 256 KiB; send a shorter line",
         )),
-        InboundLine::Message(bytes) => handle_bytes(session, bytes),
+        InboundLine::Message(bytes) => handle_bytes(session, bytes, rate_admitted),
         InboundLine::Empty => None,
     }
 }
@@ -400,7 +411,7 @@ fn id_hash(id: &Value) -> String {
     encoded
 }
 
-fn handle_bytes(session: &mut Session, bytes: &[u8]) -> Option<Value> {
+fn handle_bytes(session: &mut Session, bytes: &[u8], rate_admitted: Option<bool>) -> Option<Value> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
@@ -469,7 +480,7 @@ fn handle_bytes(session: &mut Session, bytes: &[u8]) -> Option<Value> {
         "initialize" => Some(handle_initialize(session, id, message.get("params"))),
         "ping" => Some(jsonrpc_result(id, serde_json::json!({}))),
         "tools/list" => Some(handle_tools_list(id, message.get("params"))),
-        "tools/call" => Some(handle_tools_call(id, message.get("params"))),
+        "tools/call" => Some(handle_tools_call(id, message.get("params"), rate_admitted)),
         _ => Some(jsonrpc_error(
             id,
             JSONRPC_METHOD_NOT_FOUND,
@@ -507,7 +518,7 @@ fn handle_tools_list(id: Value, params: Option<&Value>) -> Value {
     )
 }
 
-fn handle_tools_call(id: Value, params: Option<&Value>) -> Value {
+fn handle_tools_call(id: Value, params: Option<&Value>, rate_admitted: Option<bool>) -> Value {
     let Some(params) = params.and_then(Value::as_object) else {
         return jsonrpc_error(
             id,
@@ -533,6 +544,17 @@ fn handle_tools_call(id: Value, params: Option<&Value>) -> Value {
             );
         }
     };
+    let allowed = rate_admitted.unwrap_or_else(super::rate::try_acquire_tool_call);
+    if !allowed {
+        return jsonrpc_result(
+            id,
+            tool_error_result(
+                "LBR-AGENT-029",
+                "MCP tool call rate limit exceeded (10 calls/s, burst 20); retry shortly",
+                true,
+            ),
+        );
+    }
     match crate::internal::ai::mcp_server::tools::call_tool(name, &arguments) {
         Ok(outcome) => jsonrpc_result(id, outcome),
         Err(message) => jsonrpc_error(id, JSONRPC_INVALID_PARAMS, &message),

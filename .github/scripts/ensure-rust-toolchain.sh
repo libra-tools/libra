@@ -139,12 +139,30 @@ CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME CARGO_HOME
 
 # 5. If rustup or cargo is genuinely absent on this runner after all probes,
-#    bootstrap rustup non-interactively with the default profile.
-if ! command -v rustup >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+#    bootstrap rustup non-interactively with the default profile. Serialize
+#    with flock when available so two concurrent runners on the same host do
+#    not race rustup-init against the same CARGO_HOME/RUSTUP_HOME.
+bootstrap_rustup() {
+  add_path_dir "$CARGO_HOME/bin"
+  if command -v rustup >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+    return 0
+  fi
   echo "Rust toolchain not found in PATH ($PATH); bootstrapping rustup into CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile default --default-toolchain stable
   add_path_dir "$CARGO_HOME/bin"
+}
+
+if ! command -v rustup >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+  if command -v flock >/dev/null 2>&1; then
+    lock_file="${TMPDIR:-/tmp}/libra-ensure-rust-toolchain-$(id -u).lock"
+    exec 9>"$lock_file"
+    flock -w 300 9
+    bootstrap_rustup
+    exec 9>&-
+  else
+    bootstrap_rustup
+  fi
 fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then

@@ -120,6 +120,32 @@ pub trait Storage: Send + Sync {
             .map(|(_, object_type)| object_type)
     }
 
+    /// Tag-aware streaming object type and integrity probe (issues/541 URT-01).
+    ///
+    /// Local storage inspects loose/pack headers without materializing large
+    /// payloads and rejects oversized tag objects exceeding `max_tag_bytes`.
+    /// Remote storage streams compressed chunks incrementally, parses the
+    /// `<type> <size>\0` header, immediately aborts and drops the stream
+    /// without draining the body if `object_type == ObjectType::Tag` exceeds
+    /// `max_tag_bytes`, and otherwise verifies the full `ObjectHash` in
+    /// `O(chunk)` memory without a 4 MiB payload cap.
+    async fn object_type_streaming_probe(
+        &self,
+        hash: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        let obj_type = self.object_type_bounded_probe(hash).await?;
+        if obj_type == ObjectType::Tag
+            && let Some(size) = self.decoded_object_size(hash).await?
+            && size > max_tag_bytes
+        {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "tag object {hash} exceeds {max_tag_bytes} bytes"
+            )));
+        }
+        Ok(obj_type)
+    }
+
     /// Probe many object types without unbounded reads. Missing IDs are absent
     /// from the returned map; all other failures retain their failing OID.
     /// Remote fallback limits both each object and aggregate downloaded body

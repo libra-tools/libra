@@ -19,7 +19,7 @@ libra rm [--json|--machine] --dry-run <pathspec>...
 
 移除目录需要 `-r`（recursive）标志。没有该标志时，指定目录路径会产生错误。传入 `-r` 后，Libra 只删除 pathspec 匹配到的已跟踪文件，并仅在目录变空后清理空父目录；未跟踪文件和被 exclude 的已跟踪文件会让目录继续保留在磁盘上。
 
-Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理。看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀，以保留 Git 对 bracket 文件名和目录名的行为。
+Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。子目录中使用 `:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理。看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀，以保留 Git 对 bracket 文件名和目录名的行为。
 
 intent-to-add 条目（`libra add -N`）只是占位，不是已暂存内容：对它可以成功执行
 `libra rm --cached <path>`；而工作树形式的 `libra rm <path>` 会按 Git 的

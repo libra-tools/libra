@@ -1359,3 +1359,11 @@ scan_budget_marks_incomplete	lane:cwd	classifier-derived cwd lane for MC-33 boun
 tg15_concurrent_force_updates_preserve_reflog_chain_redb	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent Redb tag reflog test
 tg15_concurrent_force_updates_preserve_reflog_chain_sqlite	lane:cwd+env+hash_kind	classifier-derived cwd/env/hash_kind lane for TG-15 concurrent SQLite tag reflog test
 am_three_way_full_oid_propagates_dangling_pack_idx_as_error_not_conflict	lane:cwd	classifier-derived cwd lane for am_test direct execute_safe dangling pack idx test
+harness_checkpoint_list_excludes_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_status_unaffected_by_mcp_rows	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_checkpoint_show_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_checkpoint_diff_cannot_see_mcp	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+same_operation_id_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+same_operation_id_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_digest_unaffected_harness_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create
+harness_digest_unaffected_mcp_first	lane:cwd	classifier-derived cwd lane for MC-04 agent_bridge source_isolation_test checkpoint.create

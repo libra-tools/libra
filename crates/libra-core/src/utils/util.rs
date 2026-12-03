@@ -3129,8 +3129,17 @@ fn object_type_typed(
     object_id: &ObjectHash,
     display_name: &str,
 ) -> Result<ObjectType, CommitBaseError> {
+    object_type_typed_with_tag_limit(storage, object_id, display_name, u64::MAX)
+}
+
+fn object_type_typed_with_tag_limit(
+    storage: &ClientStorage,
+    object_id: &ObjectHash,
+    display_name: &str,
+    max_tag_bytes: u64,
+) -> Result<ObjectType, CommitBaseError> {
     storage
-        .get_object_type(object_id)
+        .get_object_type_streaming(object_id, max_tag_bytes)
         .map_err(|error| match error {
             GitError::ObjectNotFound(_) => CommitBaseError::InvalidReference(format!(
                 "object {object_id} does not exist while resolving '{display_name}'"
@@ -3147,15 +3156,31 @@ fn validate_referenced_object(
     display_name: &str,
     expected_type: Option<ObjectType>,
 ) -> Result<ObjectHash, CommitBaseError> {
+    validate_referenced_object_with_tag_limit(
+        storage,
+        object_id,
+        display_name,
+        expected_type,
+        u64::MAX,
+    )
+}
+
+fn validate_referenced_object_with_tag_limit(
+    storage: &ClientStorage,
+    object_id: ObjectHash,
+    display_name: &str,
+    expected_type: Option<ObjectType>,
+    max_tag_bytes: u64,
+) -> Result<ObjectHash, CommitBaseError> {
     let object_id = ensure_hash_kind(object_id, display_name, true)?;
     let actual_type = storage
-        .get_object_type(&object_id)
+        .get_object_type_streaming(&object_id, max_tag_bytes)
         .or_else(|error| {
             // Promisor clones fetch a missing object on demand.
             if matches!(error, GitError::ObjectNotFound(_))
                 && crate::internal::object_io::try_lazy_fetch_object(&object_id)
             {
-                storage.get_object_type(&object_id)
+                storage.get_object_type_streaming(&object_id, max_tag_bytes)
             } else {
                 Err(error)
             }
@@ -3191,6 +3216,7 @@ pub fn require_object_exists_typed(
 async fn resolve_tag_atom_typed(
     name: &str,
     display_name: &str,
+    max_tag_bytes: u64,
 ) -> Result<Option<ResolvedAtom>, CommitBaseError> {
     let tag_name = name.strip_prefix("refs/tags/").unwrap_or(name);
     let tag_ref = tag::find_tag_ref(tag_name).await.map_err(|error| {
@@ -3210,7 +3236,13 @@ async fn resolve_tag_atom_typed(
         ))
     })?;
     let storage = objects_storage()?;
-    let object_id = validate_referenced_object(&storage, object_id, display_name, None)?;
+    let object_id = validate_referenced_object_with_tag_limit(
+        &storage,
+        object_id,
+        display_name,
+        None,
+        max_tag_bytes,
+    )?;
     Ok(Some(ResolvedAtom {
         object_id,
         reflog_ref: Some(format!("refs/tags/{tag_name}")),
@@ -3332,7 +3364,10 @@ async fn resolve_remote_head_atom_typed(
     }))
 }
 
-async fn resolve_hash_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBaseError> {
+async fn resolve_hash_atom_typed(
+    name: &str,
+    max_tag_bytes: u64,
+) -> Result<ResolvedAtom, CommitBaseError> {
     let hash_kind = git_internal::hash::get_hash_kind();
     let expected_len = hash_kind.hex_len();
     if name.len() == expected_len && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -3377,7 +3412,8 @@ async fn resolve_hash_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBaseE
             // the rare ambiguous path — per the MX-02 performance budget.
             let mut candidates = Vec::with_capacity(ambiguous.len());
             for object_id in ambiguous {
-                let object_type = object_type_typed(&storage, object_id, name)?;
+                let object_type =
+                    object_type_typed_with_tag_limit(&storage, object_id, name, max_tag_bytes)?;
                 let abbrev = find_unique_abbrev_typed(&storage, object_id, expected_len).await?;
                 candidates.push(AmbiguousCandidate {
                     oid: *object_id,
@@ -3418,18 +3454,28 @@ async fn find_unique_abbrev_typed(
 }
 
 async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBaseError> {
+    let mut limits = SpecReadLimits::unbounded();
+    resolve_object_atom_inner(name, &mut limits).await
+}
+
+async fn resolve_object_atom_inner(
+    name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<ResolvedAtom, CommitBaseError> {
     if let Some(pattern) = name.strip_prefix(":/") {
         // Git's `get_oid_oneline` skips empty patterns, so `:/` resolves
         // nothing; only `<rev>^{/}` (empty pattern, explicit start) is a match.
         if pattern.is_empty() {
             return Err(invalid_reference(name));
         }
-        let object_id = resolve_message_search_typed(None, pattern, name).await?;
+        let object_id = resolve_message_search_typed(None, pattern, name, limits).await?;
         return Ok(ResolvedAtom {
             object_id,
             reflog_ref: None,
         });
     }
+
+    let max_tag_bytes = limits.tag_probe_limit(name)?;
 
     if name == "HEAD" || name == "@" {
         let object_id = match Head::current_commit_result().await {
@@ -3443,8 +3489,13 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
             }
         };
         let storage = objects_storage()?;
-        let object_id =
-            validate_referenced_object(&storage, object_id, "HEAD", Some(ObjectType::Commit))?;
+        let object_id = validate_referenced_object_with_tag_limit(
+            &storage,
+            object_id,
+            "HEAD",
+            Some(ObjectType::Commit),
+            max_tag_bytes,
+        )?;
         return Ok(ResolvedAtom {
             object_id,
             reflog_ref: Some("HEAD".to_string()),
@@ -3453,7 +3504,7 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
 
     if name.starts_with("refs/tags/") || name.starts_with("tags/") {
         let canonical = name.strip_prefix("tags/").unwrap_or(name);
-        if let Some(tag) = resolve_tag_atom_typed(canonical, name).await? {
+        if let Some(tag) = resolve_tag_atom_typed(canonical, name, max_tag_bytes).await? {
             return Ok(tag);
         }
         // Git resolves the complete name against the other namespaces before it
@@ -3465,7 +3516,7 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
             return Ok(branch);
         }
         if let Some((_base, _count, hash)) = split_describe_name(canonical) {
-            return resolve_describe_hash_typed(&hash, name).await;
+            return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
         }
         return Err(invalid_reference(name));
     }
@@ -3476,14 +3527,14 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
         }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
-        if let Some(tag) = resolve_tag_atom_typed(name, name).await? {
+        if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
             return Ok(tag);
         }
         if let Some(branch) = resolve_remote_branch_atom_typed(name, name).await? {
             return Ok(branch);
         }
         if let Some((_base, _count, hash)) = split_describe_name(canonical) {
-            return resolve_describe_hash_typed(&hash, name).await;
+            return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
         }
         return Err(invalid_reference(name));
     }
@@ -3494,20 +3545,20 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
         }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
-        if let Some(tag) = resolve_tag_atom_typed(name, name).await? {
+        if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
             return Ok(tag);
         }
         if let Some(branch) = resolve_local_branch_atom_typed(name, name).await? {
             return Ok(branch);
         }
         if let Some((_base, _count, hash)) = split_describe_name(canonical) {
-            return resolve_describe_hash_typed(&hash, name).await;
+            return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
         }
         return Err(invalid_reference(name));
     }
 
     // Git's short-ref precedence checks tags before local and remote branches.
-    if let Some(tag) = resolve_tag_atom_typed(name, name).await? {
+    if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
         return Ok(tag);
     }
     if let Some(branch) = resolve_local_branch_atom_typed(name, name).await? {
@@ -3520,10 +3571,10 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
     // Git's describe suffix (`<ref>-<count>-g<hex>`): the literal lookups above
     // win, then the trailing object id names the commit (ADR-DESC-03).
     if let Some((_base, _count, hash)) = split_describe_name(name) {
-        return resolve_describe_hash_typed(&hash, name).await;
+        return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
     }
 
-    resolve_hash_atom_typed(name).await
+    resolve_hash_atom_typed(name, max_tag_bytes).await
 }
 
 /// Resolve the trailing object id of a describe name.
@@ -3535,6 +3586,7 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
 async fn resolve_describe_hash_typed(
     hash: &str,
     display_name: &str,
+    max_tag_bytes: u64,
 ) -> Result<ResolvedAtom, CommitBaseError> {
     let hash_kind = git_internal::hash::get_hash_kind();
     let expected_len = hash_kind.hex_len();
@@ -3550,7 +3602,10 @@ async fn resolve_describe_hash_typed(
         // A full id is NOT trusted blindly on this path: it must exist.
         let object_id = crate::internal::object_format::parse_repo_oid(hash)
             .map_err(|_| invalid_reference(display_name))?;
-        if storage.get_object_type(&object_id).is_err() {
+        if storage
+            .get_object_type_streaming(&object_id, max_tag_bytes)
+            .is_err()
+        {
             return Err(invalid_reference(display_name));
         }
         vec![object_id]
@@ -3572,7 +3627,7 @@ async fn resolve_describe_hash_typed(
     for object_id in matches {
         typed.push((
             object_id,
-            object_type_typed(&storage, &object_id, display_name)?,
+            object_type_typed_with_tag_limit(&storage, &object_id, display_name, max_tag_bytes)?,
         ));
     }
     pick_describe_candidate(&typed)
@@ -3636,17 +3691,181 @@ fn split_describe_name(name: &str) -> Option<(String, String, String)> {
     None
 }
 
-fn peel_tag_target_typed(
+const MAX_SPEC_TAG_PEEL_DEPTH: usize = 64;
+const MAX_SPEC_TAG_BYTES: u64 = 1024 * 1024;
+const MAX_SPEC_COMMIT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SPEC_TREE_BYTES: u64 = 32 * 1024 * 1024;
+const DEFAULT_MESSAGE_SEARCH_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct SpecReadLimits {
+    max_tag_bytes: u64,
+    max_commit_bytes: u64,
+    max_tree_bytes: u64,
+    max_tag_peel_depth: Option<usize>,
+    max_total_bytes: Option<usize>,
+    decoded_bytes: usize,
+}
+
+impl SpecReadLimits {
+    const fn unbounded() -> Self {
+        Self {
+            max_tag_bytes: u64::MAX,
+            max_commit_bytes: u64::MAX,
+            max_tree_bytes: u64::MAX,
+            max_tag_peel_depth: Some(MAX_SPEC_TAG_PEEL_DEPTH),
+            max_total_bytes: None,
+            decoded_bytes: 0,
+        }
+    }
+
+    const fn bounded(
+        max_tag_bytes: u64,
+        max_commit_bytes: u64,
+        max_tree_bytes: u64,
+        max_total_bytes: Option<usize>,
+    ) -> Self {
+        Self {
+            max_tag_bytes,
+            max_commit_bytes,
+            max_tree_bytes,
+            max_tag_peel_depth: Some(MAX_SPEC_TAG_PEEL_DEPTH),
+            max_total_bytes,
+            decoded_bytes: 0,
+        }
+    }
+
+    fn effective_limit(
+        &self,
+        per_object_limit: u64,
+        display_name: &str,
+    ) -> Result<u64, CommitBaseError> {
+        let Some(max_total) = self.max_total_bytes else {
+            return Ok(per_object_limit);
+        };
+        let remaining = max_total.saturating_sub(self.decoded_bytes);
+        if remaining == 0 {
+            return Err(CommitBaseError::CorruptReference(format!(
+                "revision resolution for '{display_name}' exceeded maximum memory budget ({max_total} bytes)"
+            )));
+        }
+        let remaining_u64 = u64::try_from(remaining).unwrap_or(u64::MAX);
+        Ok(per_object_limit.min(remaining_u64))
+    }
+
+    fn tag_probe_limit(&self, display_name: &str) -> Result<u64, CommitBaseError> {
+        self.effective_limit(self.max_tag_bytes, display_name)
+    }
+
+    fn charge_decoded(
+        &mut self,
+        raw_bytes: usize,
+        display_name: &str,
+    ) -> Result<(), CommitBaseError> {
+        let next = self.decoded_bytes.saturating_add(raw_bytes);
+        if let Some(max_total) = self.max_total_bytes
+            && next > max_total
+        {
+            return Err(CommitBaseError::CorruptReference(format!(
+                "revision resolution for '{display_name}' exceeded maximum memory budget ({max_total} bytes)"
+            )));
+        }
+        self.decoded_bytes = next;
+        Ok(())
+    }
+
+    fn clamp_for_message_search(&self) -> Self {
+        let max_total = match self.max_total_bytes {
+            Some(cap) => cap
+                .saturating_sub(self.decoded_bytes)
+                .min(DEFAULT_MESSAGE_SEARCH_TOTAL_BYTES),
+            None => DEFAULT_MESSAGE_SEARCH_TOTAL_BYTES,
+        };
+        Self {
+            max_tag_bytes: self.max_tag_bytes.min(MAX_SPEC_TAG_BYTES),
+            max_commit_bytes: self.max_commit_bytes.min(MAX_SPEC_COMMIT_BYTES),
+            max_tree_bytes: self.max_tree_bytes.min(MAX_SPEC_TREE_BYTES),
+            max_tag_peel_depth: Some(
+                self.max_tag_peel_depth
+                    .map_or(MAX_SPEC_TAG_PEEL_DEPTH, |d| d.min(MAX_SPEC_TAG_PEEL_DEPTH)),
+            ),
+            max_total_bytes: Some(max_total),
+            decoded_bytes: 0,
+        }
+    }
+}
+
+fn load_spec_typed_object<T: git_internal::internal::object::ObjectTrait>(
+    storage: &ClientStorage,
+    object_id: ObjectHash,
+    expected_type: ObjectType,
+    per_object_limit: u64,
+    kind: &str,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<T, CommitBaseError> {
+    if per_object_limit < u64::MAX || limits.max_total_bytes.is_some() {
+        let read_limit = limits.effective_limit(per_object_limit, display_name)?;
+        let resolved = crate::internal::replace::resolve(object_id);
+        let (raw, obj_type) = storage
+            .get_typed_with_limit(&resolved, read_limit)
+            .or_else(|error| {
+                if matches!(error, GitError::ObjectNotFound(_))
+                    && crate::internal::object_io::try_lazy_fetch_object(&resolved)
+                {
+                    storage.get_typed_with_limit(&resolved, read_limit)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| {
+                CommitBaseError::classify_storage_failure(format!(
+                    "failed to load {kind} object {object_id} while resolving '{display_name}': {error}"
+                ))
+            })?;
+        if obj_type != expected_type {
+            return Err(CommitBaseError::CorruptReference(format!(
+                "expected {kind} object {object_id} while resolving '{display_name}', got {obj_type}"
+            )));
+        }
+        limits.charge_decoded(raw.len(), display_name)?;
+        T::from_bytes(&raw, resolved).map_err(|error| {
+            CommitBaseError::CorruptReference(format!(
+                "failed to parse {kind} object {object_id} while resolving '{display_name}': {error}"
+            ))
+        })
+    } else {
+        load_object(&object_id).map_err(|error| {
+            CommitBaseError::classify_storage_failure(format!(
+                "failed to load {kind} object {object_id} while resolving '{display_name}': {error}"
+            ))
+        })
+    }
+}
+
+fn peel_tag_target_typed_with_limits(
     storage: &ClientStorage,
     object_id: ObjectHash,
     display_name: &str,
+    limits: &mut SpecReadLimits,
 ) -> Result<ObjectHash, CommitBaseError> {
-    let tag_object: GitTag = load_object(&object_id).map_err(|error| {
-        CommitBaseError::classify_storage_failure(format!(
-            "failed to load tag object {object_id} while resolving '{display_name}': {error}"
-        ))
-    })?;
-    validate_referenced_object(storage, tag_object.object_hash, display_name, None)
+    let tag_object: GitTag = load_spec_typed_object(
+        storage,
+        object_id,
+        ObjectType::Tag,
+        limits.max_tag_bytes,
+        "tag",
+        display_name,
+        limits,
+    )?;
+    let probe_limit = limits.tag_probe_limit(display_name)?;
+    validate_referenced_object_with_tag_limit(
+        storage,
+        tag_object.object_hash,
+        display_name,
+        None,
+        probe_limit,
+    )
 }
 
 fn peel_object_to_type_typed(
@@ -3654,7 +3873,19 @@ fn peel_object_to_type_typed(
     expected: Option<ObjectType>,
     display_name: &str,
 ) -> Result<ObjectHash, CommitBaseError> {
-    let (end, _) = peel_object_to_type_with_chain_typed(object_id, expected, display_name)?;
+    let mut limits = SpecReadLimits::unbounded();
+    let (end, _) =
+        peel_object_to_type_with_chain_inner(object_id, expected, display_name, &mut limits)?;
+    Ok(end)
+}
+
+fn peel_object_to_type_with_limits(
+    object_id: ObjectHash,
+    expected: Option<ObjectType>,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<ObjectHash, CommitBaseError> {
+    let (end, _) = peel_object_to_type_with_chain_inner(object_id, expected, display_name, limits)?;
     Ok(end)
 }
 
@@ -3663,6 +3894,67 @@ fn peel_object_to_type_with_chain_typed(
     expected: Option<ObjectType>,
     display_name: &str,
 ) -> Result<(ObjectHash, Vec<ObjectHash>), CommitBaseError> {
+    let mut limits = SpecReadLimits::unbounded();
+    peel_object_to_type_with_chain_inner(object_id, expected, display_name, &mut limits)
+}
+
+enum PeelOutcome {
+    Matched(ObjectHash, Vec<ObjectHash>),
+    TypeMismatch {
+        current_type: ObjectType,
+        expected_type: ObjectType,
+        peeled_through_tag: bool,
+    },
+}
+
+fn peel_object_to_type_with_chain_inner(
+    object_id: ObjectHash,
+    expected: Option<ObjectType>,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<(ObjectHash, Vec<ObjectHash>), CommitBaseError> {
+    match peel_object_to_type_with_chain_outcome(object_id, expected, display_name, limits)? {
+        PeelOutcome::Matched(end, chain) => Ok((end, chain)),
+        PeelOutcome::TypeMismatch {
+            current_type,
+            expected_type,
+            peeled_through_tag,
+        } => {
+            let tag_detail = if peeled_through_tag {
+                format!(" (tag points to {current_type})")
+            } else {
+                String::new()
+            };
+            Err(CommitBaseError::InvalidReference(format!(
+                "reference '{display_name}' cannot be peeled from {current_type} to \
+                 {expected_type}{tag_detail}"
+            )))
+        }
+    }
+}
+
+fn peel_object_to_commit_optional_with_limits(
+    object_id: ObjectHash,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<Option<ObjectHash>, CommitBaseError> {
+    match peel_object_to_type_with_chain_outcome(
+        object_id,
+        Some(ObjectType::Commit),
+        display_name,
+        limits,
+    )? {
+        PeelOutcome::Matched(commit, _) => Ok(Some(commit)),
+        PeelOutcome::TypeMismatch { .. } => Ok(None),
+    }
+}
+
+fn peel_object_to_type_with_chain_outcome(
+    object_id: ObjectHash,
+    expected: Option<ObjectType>,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<PeelOutcome, CommitBaseError> {
     let storage = objects_storage()?;
     let mut current = ensure_hash_kind(object_id, display_name, false)?;
     let mut seen = HashSet::new();
@@ -3672,6 +3964,7 @@ fn peel_object_to_type_with_chain_typed(
     // which object to fix (e.g. `rev-list <tag>` where the tag targets a
     // tree).
     let mut peeled_through_tag = false;
+    let mut tag_hops: usize = 0;
 
     loop {
         if !seen.insert(current) {
@@ -3679,82 +3972,108 @@ fn peel_object_to_type_with_chain_typed(
                 "tag cycle detected while resolving '{display_name}'"
             )));
         }
-        let current_type = object_type_typed(&storage, &current, display_name)?;
+        let probe_limit = limits.tag_probe_limit(display_name)?;
+        let current_type =
+            object_type_typed_with_tag_limit(&storage, &current, display_name, probe_limit)?;
         chain.push(current);
         match expected {
             Some(ObjectType::Commit) if current_type == ObjectType::Commit => {
-                return Ok((current, chain));
+                return Ok(PeelOutcome::Matched(current, chain));
             }
             Some(ObjectType::Tree) if current_type == ObjectType::Tree => {
-                return Ok((current, chain));
+                return Ok(PeelOutcome::Matched(current, chain));
             }
             Some(ObjectType::Blob) if current_type == ObjectType::Blob => {
-                return Ok((current, chain));
+                return Ok(PeelOutcome::Matched(current, chain));
             }
             Some(ObjectType::Tag) if current_type == ObjectType::Tag => {
-                return Ok((current, chain));
+                return Ok(PeelOutcome::Matched(current, chain));
             }
-            Some(expected_type) if expected_type == current_type => return Ok((current, chain)),
-            None if current_type != ObjectType::Tag => return Ok((current, chain)),
+            Some(expected_type) if expected_type == current_type => {
+                return Ok(PeelOutcome::Matched(current, chain));
+            }
+            None if current_type != ObjectType::Tag => {
+                return Ok(PeelOutcome::Matched(current, chain));
+            }
             Some(ObjectType::Tree) if current_type == ObjectType::Commit => {
-                let commit: Commit = load_object(&current).map_err(|error| {
-                    CommitBaseError::classify_storage_failure(format!(
-                        "failed to load commit {current} while resolving '{display_name}': {error}"
-                    ))
-                })?;
-                let tree_id = validate_referenced_object(
+                let commit: Commit = load_spec_typed_object(
+                    &storage,
+                    current,
+                    ObjectType::Commit,
+                    limits.max_commit_bytes,
+                    "commit",
+                    display_name,
+                    limits,
+                )?;
+                let probe_limit = limits.tag_probe_limit(display_name)?;
+                let tree_id = validate_referenced_object_with_tag_limit(
                     &storage,
                     commit.tree_id,
                     display_name,
                     Some(ObjectType::Tree),
+                    probe_limit,
                 )?;
                 chain.push(tree_id);
-                return Ok((tree_id, chain));
+                return Ok(PeelOutcome::Matched(tree_id, chain));
             }
             _ if current_type == ObjectType::Tag => {
+                if let Some(max_depth) = limits.max_tag_peel_depth
+                    && tag_hops >= max_depth
+                {
+                    return Err(CommitBaseError::CorruptReference(format!(
+                        "tag peel depth exceeded {max_depth} while resolving '{display_name}'"
+                    )));
+                }
+                tag_hops += 1;
                 peeled_through_tag = true;
-                current = peel_tag_target_typed(&storage, current, display_name)?;
+                current =
+                    peel_tag_target_typed_with_limits(&storage, current, display_name, limits)?;
             }
             Some(expected_type) => {
-                let tag_detail = if peeled_through_tag {
-                    format!(" (tag points to {current_type})")
-                } else {
-                    String::new()
-                };
-                return Err(CommitBaseError::InvalidReference(format!(
-                    "reference '{display_name}' cannot be peeled from {current_type} to \
-                     {expected_type}{tag_detail}"
-                )));
+                return Ok(PeelOutcome::TypeMismatch {
+                    current_type,
+                    expected_type,
+                    peeled_through_tag,
+                });
             }
-            None => return Ok((current, chain)),
+            None => return Ok(PeelOutcome::Matched(current, chain)),
         }
     }
 }
 
-fn nth_parent_commit_typed(
+fn nth_parent_commit_typed_with_limits(
     commit_id: ObjectHash,
     n: usize,
     display_name: &str,
+    limits: &mut SpecReadLimits,
 ) -> Result<ObjectHash, CommitBaseError> {
-    let commit_id = peel_object_to_type_typed(commit_id, Some(ObjectType::Commit), display_name)?;
+    let commit_id =
+        peel_object_to_type_with_limits(commit_id, Some(ObjectType::Commit), display_name, limits)?;
     if n == 0 {
         return Ok(commit_id);
     }
-    let commit: Commit = load_object(&commit_id).map_err(|error| {
-        CommitBaseError::classify_storage_failure(format!(
-            "failed to load commit {commit_id} while resolving '{display_name}': {error}"
-        ))
-    })?;
+    let storage = objects_storage()?;
+    let commit: Commit = load_spec_typed_object(
+        &storage,
+        commit_id,
+        ObjectType::Commit,
+        limits.max_commit_bytes,
+        "commit",
+        display_name,
+        limits,
+    )?;
     let parent = commit
         .parent_commit_ids
         .get(n - 1)
         .copied()
         .ok_or_else(|| invalid_reference(display_name))?;
-    validate_referenced_object(
-        &objects_storage()?,
+    let probe_limit = limits.tag_probe_limit(display_name)?;
+    validate_referenced_object_with_tag_limit(
+        &storage,
         parent,
         display_name,
         Some(ObjectType::Commit),
+        probe_limit,
     )
 }
 
@@ -4615,7 +4934,10 @@ async fn resolve_push_atom_typed(
     }
 }
 
-async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, CommitBaseError> {
+async fn resolve_revision_expression_typed(
+    spec: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<ObjectHash, CommitBaseError> {
     if spec.is_empty() {
         return Err(invalid_reference(spec));
     }
@@ -4625,7 +4947,7 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
     let mut atom = if atom_text.is_empty() {
         None
     } else {
-        Some(resolve_object_atom_typed(atom_text).await?)
+        Some(resolve_object_atom_inner(atom_text, limits).await?)
     };
 
     while !rest.is_empty() {
@@ -4713,7 +5035,8 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
             let close = peel.find('}').ok_or_else(|| invalid_reference(spec))?;
             // `<rev>^{/<pattern>}` commit-message search (RV-02).
             if let Some(pattern) = peel[..close].strip_prefix('/') {
-                let object_id = resolve_message_search_typed(Some(current), pattern, spec).await?;
+                let object_id =
+                    resolve_message_search_typed(Some(current), pattern, spec, limits).await?;
                 atom = Some(ResolvedAtom {
                     object_id,
                     reflog_ref: None,
@@ -4723,14 +5046,22 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
             }
             let expected = match &peel[..close] {
                 "" => None,
-                "object" => Some(object_type_typed(&objects_storage()?, &current, spec)?),
+                "object" => {
+                    let probe_limit = limits.tag_probe_limit(spec)?;
+                    Some(object_type_typed_with_tag_limit(
+                        &objects_storage()?,
+                        &current,
+                        spec,
+                        probe_limit,
+                    )?)
+                }
                 "commit" => Some(ObjectType::Commit),
                 "tree" => Some(ObjectType::Tree),
                 "blob" => Some(ObjectType::Blob),
                 "tag" => Some(ObjectType::Tag),
                 _ => return Err(invalid_reference(spec)),
             };
-            let object_id = peel_object_to_type_typed(current, expected, spec)?;
+            let object_id = peel_object_to_type_with_limits(current, expected, spec, limits)?;
             atom = Some(ResolvedAtom {
                 object_id,
                 reflog_ref: None,
@@ -4740,7 +5071,8 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         }
         if let Some(parent) = rest.strip_prefix('^') {
             let (parent_number, consumed) = parse_decimal_prefix(parent, 1, spec)?;
-            let object_id = nth_parent_commit_typed(current, parent_number, spec)?;
+            let object_id =
+                nth_parent_commit_typed_with_limits(current, parent_number, spec, limits)?;
             atom = Some(ResolvedAtom {
                 object_id,
                 reflog_ref: None,
@@ -4750,9 +5082,10 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         }
         if let Some(ancestor) = rest.strip_prefix('~') {
             let (generations, consumed) = parse_decimal_prefix(ancestor, 1, spec)?;
-            let mut object_id = peel_object_to_type_typed(current, Some(ObjectType::Commit), spec)?;
+            let mut object_id =
+                peel_object_to_type_with_limits(current, Some(ObjectType::Commit), spec, limits)?;
             for _ in 0..generations {
-                object_id = nth_parent_commit_typed(object_id, 1, spec)?;
+                object_id = nth_parent_commit_typed_with_limits(object_id, 1, spec, limits)?;
             }
             atom = Some(ResolvedAtom {
                 object_id,
@@ -4792,8 +5125,10 @@ fn resolve_tree_path_context_typed(
     path_spec: &str,
     display_name: &str,
     relative_tree_path: bool,
+    limits: &mut SpecReadLimits,
 ) -> Result<ObjectSpecResolution, CommitBaseError> {
-    let mut current = peel_object_to_type_typed(root, Some(ObjectType::Tree), display_name)?;
+    let mut current =
+        peel_object_to_type_with_limits(root, Some(ObjectType::Tree), display_name, limits)?;
     let resolved_path;
     let effective_path =
         if relative_tree_path && (path_spec.starts_with("./") || path_spec.starts_with("../")) {
@@ -4819,13 +5154,18 @@ fn resolve_tree_path_context_typed(
         )));
     }
 
+    let storage = objects_storage()?;
     let mut final_mode = None;
     for (index, component) in components.iter().enumerate() {
-        let tree: Tree = load_object(&current).map_err(|error| {
-            CommitBaseError::classify_storage_failure(format!(
-                "failed to load tree {current} while resolving '{display_name}': {error}"
-            ))
-        })?;
+        let tree: Tree = load_spec_typed_object(
+            &storage,
+            current,
+            ObjectType::Tree,
+            limits.max_tree_bytes,
+            "tree",
+            display_name,
+            limits,
+        )?;
         let item = tree
             .tree_items
             .iter()
@@ -4835,8 +5175,9 @@ fn resolve_tree_path_context_typed(
                     "path '{effective_path}' does not exist in '{display_name}'"
                 ))
             })?;
-        current = validate_referenced_object(
-            &objects_storage()?,
+        let probe_limit = limits.tag_probe_limit(display_name)?;
+        current = validate_referenced_object_with_tag_limit(
+            &storage,
             item.id,
             display_name,
             if index + 1 < components.len() {
@@ -4844,6 +5185,7 @@ fn resolve_tree_path_context_typed(
             } else {
                 None
             },
+            probe_limit,
         )?;
         if index + 1 == components.len() {
             final_mode = Some(tree_item_mode_to_u32(item.mode));
@@ -5005,19 +5347,25 @@ impl PartialOrd for PendingCommit {
 
 /// Load `object_id` and enqueue it once (deduplicated by object id).
 fn push_pending_commit(
+    storage: &ClientStorage,
     pending: &mut BinaryHeap<PendingCommit>,
     seen: &mut HashSet<ObjectHash>,
     object_id: ObjectHash,
     display_name: &str,
+    limits: &mut SpecReadLimits,
 ) -> Result<(), CommitBaseError> {
     if !seen.insert(object_id) {
         return Ok(());
     }
-    let commit: Commit = load_object(&object_id).map_err(|error| {
-        CommitBaseError::classify_storage_failure(format!(
-            "failed to load commit {object_id} while resolving '{display_name}': {error}"
-        ))
-    })?;
+    let commit: Commit = load_spec_typed_object(
+        storage,
+        object_id,
+        ObjectType::Commit,
+        limits.max_commit_bytes,
+        "commit",
+        display_name,
+        limits,
+    )?;
     pending.push(PendingCommit {
         timestamp: commit.committer.timestamp,
         object_id,
@@ -5025,10 +5373,104 @@ fn push_pending_commit(
     Ok(())
 }
 
+/// List `(short_tag_name, target_oid)` directly from the repository reference
+/// store without loading or materializing target objects.
+async fn list_tag_ref_oids(
+    display_name: &str,
+) -> Result<Vec<(String, ObjectHash)>, CommitBaseError> {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CommitBaseError::ReadFailure(format!(
+            "failed to detect repository backend while resolving '{display_name}': {error}"
+        ))
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to open git store while resolving '{display_name}': {error}"
+                    ))
+                })?;
+            let records = store.list_refs(None).await.map_err(|error| {
+                CommitBaseError::ReadFailure(format!(
+                    "failed to list tags while resolving '{display_name}': {error}"
+                ))
+            })?;
+            let mut tags = Vec::new();
+            for rec in records {
+                let crate::storage::RefKey::Tag { name: stored_name } = rec.key else {
+                    continue;
+                };
+                let target_str = match rec.target {
+                    crate::storage::RefTarget::Direct(s)
+                    | crate::storage::RefTarget::Symbolic(s) => s,
+                };
+                let oid = crate::internal::object_format::parse_repo_oid(&target_str).map_err(
+                    |error| {
+                        CommitBaseError::CorruptReference(format!(
+                            "tag reference '{stored_name}' has invalid object id '{target_str}': {error}"
+                        ))
+                    },
+                )?;
+                let short = stored_name
+                    .strip_prefix("refs/tags/")
+                    .unwrap_or(stored_name.as_str())
+                    .to_string();
+                tags.push((short, oid));
+            }
+            Ok(tags)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+            use crate::internal::model::reference;
+
+            let db = crate::internal::db::get_db_conn_instance().await;
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                .all(&db)
+                .await
+                .map_err(|error| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to list tags while resolving '{display_name}': {error}"
+                    ))
+                })?;
+            let mut tags = Vec::new();
+            for row in rows {
+                let stored_name = row.name.ok_or_else(|| {
+                    CommitBaseError::CorruptReference(
+                        "stored tag reference is missing its name".to_string(),
+                    )
+                })?;
+                let target_str = row.commit.ok_or_else(|| {
+                    CommitBaseError::CorruptReference(format!(
+                        "stored tag '{stored_name}' is missing its object id"
+                    ))
+                })?;
+                let oid = crate::internal::object_format::parse_repo_oid(&target_str).map_err(
+                    |error| {
+                        CommitBaseError::CorruptReference(format!(
+                            "tag reference '{stored_name}' has invalid object id '{target_str}': {error}"
+                        ))
+                    },
+                )?;
+                let short = stored_name
+                    .strip_prefix("refs/tags/")
+                    .unwrap_or(stored_name.as_str())
+                    .to_string();
+                tags.push((short, oid));
+            }
+            Ok(tags)
+        }
+    }
+}
+
 /// The start points for a `:/<pattern>` search: HEAD plus every local branch
-/// and tag (peeled to a commit). Non-commit tags are skipped.
+/// and tag (peeled to a commit). Non-commit tags are skipped; corrupt,
+/// oversized, cyclic, budget-exceeding, or unreadable tag targets fail closed.
 async fn message_search_start_points(
     display_name: &str,
+    limits: &mut SpecReadLimits,
 ) -> Result<Vec<ObjectHash>, CommitBaseError> {
     let mut tips = Vec::new();
 
@@ -5074,22 +5516,11 @@ async fn message_search_start_points(
         tips.extend(remote_branches.into_iter().map(|branch| branch.commit));
     }
 
-    let tags = tag::list().await.map_err(|error| {
-        CommitBaseError::ReadFailure(format!(
-            "failed to list tags while resolving '{display_name}': {error}"
-        ))
-    })?;
-    for entry in tags {
-        let target = match entry.object {
-            tag::TagObject::Commit(commit) => commit.id,
-            tag::TagObject::Tag(tag_object) => tag_object.object_hash,
-            // Tree/Blob tags are not commit tips.
-            tag::TagObject::Tree(_) | tag::TagObject::Blob(_) => continue,
-        };
-        match peel_object_to_type_typed(target, Some(ObjectType::Commit), &entry.name) {
-            Ok(commit) => tips.push(commit),
-            // A tag that does not peel to a commit is not a start point.
-            Err(_) => continue,
+    let tags = list_tag_ref_oids(display_name).await?;
+    for (tag_name, target) in tags {
+        if let Some(commit) = peel_object_to_commit_optional_with_limits(target, &tag_name, limits)?
+        {
+            tips.push(commit);
         }
     }
 
@@ -5107,27 +5538,53 @@ async fn resolve_message_search_typed(
     start: Option<ObjectHash>,
     pattern: &str,
     display_name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<ObjectHash, CommitBaseError> {
+    let mut search_limits = limits.clamp_for_message_search();
+    let oid = resolve_message_search_typed_inner(start, pattern, display_name, &mut search_limits)
+        .await?;
+    limits.charge_decoded(search_limits.decoded_bytes, display_name)?;
+    Ok(oid)
+}
+
+async fn resolve_message_search_typed_inner(
+    start: Option<ObjectHash>,
+    pattern: &str,
+    display_name: &str,
+    limits: &mut SpecReadLimits,
 ) -> Result<ObjectHash, CommitBaseError> {
     let (negated, regex_text) = parse_message_search_pattern(pattern, display_name)?;
     let regex = compile_message_search_regex(regex_text, display_name)?;
 
     let starts = match start {
         Some(object_id) => vec![object_id],
-        None => message_search_start_points(display_name).await?,
+        None => message_search_start_points(display_name, limits).await?,
     };
 
+    let storage = objects_storage()?;
     let mut pending = BinaryHeap::new();
     let mut seen = HashSet::new();
     for object_id in starts {
-        push_pending_commit(&mut pending, &mut seen, object_id, display_name)?;
+        push_pending_commit(
+            &storage,
+            &mut pending,
+            &mut seen,
+            object_id,
+            display_name,
+            limits,
+        )?;
     }
 
     while let Some(PendingCommit { object_id, .. }) = pending.pop() {
-        let commit: Commit = load_object(&object_id).map_err(|error| {
-            CommitBaseError::classify_storage_failure(format!(
-                "failed to load commit {object_id} while resolving '{display_name}': {error}"
-            ))
-        })?;
+        let commit: Commit = load_spec_typed_object(
+            &storage,
+            object_id,
+            ObjectType::Commit,
+            limits.max_commit_bytes,
+            "commit",
+            display_name,
+            limits,
+        )?;
         // Git matches against the whole message block (everything after the
         // blank line that ends the commit header), which is exactly
         // `Commit::message` here.
@@ -5135,7 +5592,14 @@ async fn resolve_message_search_typed(
             return Ok(object_id);
         }
         for parent in commit.parent_commit_ids {
-            push_pending_commit(&mut pending, &mut seen, parent, display_name)?;
+            push_pending_commit(
+                &storage,
+                &mut pending,
+                &mut seen,
+                parent,
+                display_name,
+                limits,
+            )?;
         }
     }
 
@@ -5189,6 +5653,15 @@ pub async fn resolve_object_spec_with_options_context_typed(
     name: &str,
     options: ObjectSpecOptions,
 ) -> Result<ObjectSpecResolution, CommitBaseError> {
+    let mut limits = SpecReadLimits::unbounded();
+    resolve_object_spec_with_options_context_inner(name, options, &mut limits).await
+}
+
+async fn resolve_object_spec_with_options_context_inner(
+    name: &str,
+    options: ObjectSpecOptions,
+    limits: &mut SpecReadLimits,
+) -> Result<ObjectSpecResolution, CommitBaseError> {
     if options.auto_merge {
         for pseudo in [
             crate::internal::pseudo_ref::PseudoRef::AutoMerge,
@@ -5206,12 +5679,13 @@ pub async fn resolve_object_spec_with_options_context_typed(
             return match refs.resolve(pseudo).await {
                 Ok(Some(value)) => {
                     let projected_spec = format!("{}{suffix}", value.oid);
-                    Box::pin(resolve_object_spec_with_options_context_typed(
+                    Box::pin(resolve_object_spec_with_options_context_inner(
                         &projected_spec,
                         ObjectSpecOptions {
                             auto_merge: false,
                             relative_tree_path: options.relative_tree_path,
                         },
+                        limits,
                     ))
                     .await
                 }
@@ -5232,7 +5706,7 @@ pub async fn resolve_object_spec_with_options_context_typed(
     // `:/<pattern>` (RV-02) has no `<rev>:` part — it is a revision atom.
     if name.starts_with(":/") {
         return Ok(ObjectSpecResolution {
-            id: resolve_revision_expression_typed(name).await?,
+            id: resolve_revision_expression_typed(name, limits).await?,
             mode: None,
         });
     }
@@ -5240,13 +5714,61 @@ pub async fn resolve_object_spec_with_options_context_typed(
         if revision.is_empty() {
             return Err(invalid_reference(name));
         }
-        let root = resolve_revision_expression_typed(revision).await?;
-        return resolve_tree_path_context_typed(root, tree_path, name, options.relative_tree_path);
+        let root = resolve_revision_expression_typed(revision, limits).await?;
+        return resolve_tree_path_context_typed(
+            root,
+            tree_path,
+            name,
+            options.relative_tree_path,
+            limits,
+        );
     }
     Ok(ObjectSpecResolution {
-        id: resolve_revision_expression_typed(name).await?,
+        id: resolve_revision_expression_typed(name, limits).await?,
         mode: None,
     })
+}
+
+/// Resolve one strict Git object specification while capping probed/peeled
+/// annotated tag objects at `max_tag_bytes` via the streaming tag-aware probe
+/// and bounded commit/tree reads (issues/541 URT-01).
+pub async fn resolve_object_spec_bounded_typed(
+    name: &str,
+    max_tag_bytes: u64,
+) -> Result<ObjectHash, CommitBaseError> {
+    let mut limits = SpecReadLimits::bounded(
+        max_tag_bytes,
+        MAX_SPEC_COMMIT_BYTES,
+        MAX_SPEC_TREE_BYTES,
+        None,
+    );
+    resolve_object_spec_with_options_context_inner(name, ObjectSpecOptions::default(), &mut limits)
+        .await
+        .map(|resolved| resolved.id)
+}
+
+/// Resolve one strict Git object specification under explicit per-object and
+/// cumulative decoded-byte limits, returning `(object_id, decoded_bytes)`.
+pub async fn resolve_object_spec_bounded_with_limits_typed(
+    name: &str,
+    max_tag_bytes: u64,
+    max_commit_bytes: u64,
+    max_tree_bytes: u64,
+    max_total_bytes: usize,
+) -> Result<(ObjectHash, usize), CommitBaseError> {
+    let mut limits = SpecReadLimits::bounded(
+        max_tag_bytes,
+        max_commit_bytes,
+        max_tree_bytes,
+        Some(max_total_bytes),
+    );
+    let resolved = resolve_object_spec_with_options_context_inner(
+        name,
+        ObjectSpecOptions::default(),
+        &mut limits,
+    )
+    .await?;
+    Ok((resolved.id, limits.decoded_bytes))
 }
 
 /// Single implementation for strict Git object specification resolution with
@@ -5324,11 +5846,39 @@ pub async fn resolve_tree_ish_with_auto_merge_typed(
 }
 
 pub async fn get_commit_base_typed(name: &str) -> Result<ObjectHash, CommitBaseError> {
+    let mut limits = SpecReadLimits::unbounded();
+    get_commit_base_inner(name, &mut limits).await
+}
+
+/// Resolve one strict Git commit-ish specification (peeling annotated tags to
+/// a commit) under explicit per-object and cumulative decoded-byte limits,
+/// returning `(commit_id, decoded_bytes)`.
+pub async fn get_commit_base_bounded_with_limits_typed(
+    name: &str,
+    max_tag_bytes: u64,
+    max_commit_bytes: u64,
+    max_tree_bytes: u64,
+    max_total_bytes: usize,
+) -> Result<(ObjectHash, usize), CommitBaseError> {
+    let mut limits = SpecReadLimits::bounded(
+        max_tag_bytes,
+        max_commit_bytes,
+        max_tree_bytes,
+        Some(max_total_bytes),
+    );
+    let commit_id = get_commit_base_inner(name, &mut limits).await?;
+    Ok((commit_id, limits.decoded_bytes))
+}
+
+async fn get_commit_base_inner(
+    name: &str,
+    limits: &mut SpecReadLimits,
+) -> Result<ObjectHash, CommitBaseError> {
     if let Some((left, right)) = name.split_once("...") {
         let left = if left.is_empty() { "HEAD" } else { left };
         let right = if right.is_empty() { "HEAD" } else { right };
-        let a = Box::pin(get_commit_base_typed(left)).await?;
-        let b = Box::pin(get_commit_base_typed(right)).await?;
+        let a = Box::pin(get_commit_base_inner(left, limits)).await?;
+        let b = Box::pin(get_commit_base_inner(right, limits)).await?;
         let bases = crate::internal::merge_base::merge_bases(&a, &b)
             .map_err(|error| CommitBaseError::ReadFailure(error.to_string()))?;
         return match bases.as_slice() {
@@ -5339,8 +5889,10 @@ pub async fn get_commit_base_typed(name: &str) -> Result<ObjectHash, CommitBaseE
             ))),
         };
     }
-    let object_id = resolve_object_spec_typed(name).await?;
-    peel_object_to_type_typed(object_id, Some(ObjectType::Commit), name)
+    let resolved =
+        resolve_object_spec_with_options_context_inner(name, ObjectSpecOptions::default(), limits)
+            .await?;
+    peel_object_to_type_with_limits(resolved.id, Some(ObjectType::Commit), name, limits)
 }
 
 /// Peel `object_id` through any chain of annotated tags to the first non-tag
@@ -8345,6 +8897,176 @@ mod test {
         assert!(
             is_nofollow_symlink_errno(&err) || err.raw_os_error() == Some(libc::ENOTDIR),
             "expected ELOOP or ENOTDIR on symlinked dir, got: {err}"
+        );
+    }
+
+    #[test]
+    fn spec_read_limits_clamp_for_message_search_enforces_defaults_and_remaining_budget() {
+        let clamped_unbounded = SpecReadLimits::unbounded().clamp_for_message_search();
+        assert_eq!(clamped_unbounded.max_tag_bytes, MAX_SPEC_TAG_BYTES);
+        assert_eq!(clamped_unbounded.max_commit_bytes, MAX_SPEC_COMMIT_BYTES);
+        assert_eq!(clamped_unbounded.max_tree_bytes, MAX_SPEC_TREE_BYTES);
+        assert_eq!(
+            clamped_unbounded.max_tag_peel_depth,
+            Some(MAX_SPEC_TAG_PEEL_DEPTH)
+        );
+        assert_eq!(
+            clamped_unbounded.max_total_bytes,
+            Some(DEFAULT_MESSAGE_SEARCH_TOTAL_BYTES)
+        );
+        assert_eq!(clamped_unbounded.decoded_bytes, 0);
+
+        let mut bounded_caller =
+            SpecReadLimits::bounded(64 * 1024, 128 * 1024, 256 * 1024, Some(1024));
+        bounded_caller
+            .charge_decoded(700, "prior")
+            .expect("charge 700 within 1024");
+        let clamped_bounded = bounded_caller.clamp_for_message_search();
+        assert_eq!(clamped_bounded.max_tag_bytes, 64 * 1024);
+        assert_eq!(clamped_bounded.max_commit_bytes, 128 * 1024);
+        assert_eq!(clamped_bounded.max_tree_bytes, 256 * 1024);
+        assert_eq!(clamped_bounded.max_total_bytes, Some(324));
+        assert_eq!(clamped_bounded.decoded_bytes, 0);
+
+        bounded_caller
+            .charge_decoded(324, "exhaust")
+            .expect("charge remaining 324");
+        assert_eq!(
+            bounded_caller.clamp_for_message_search().max_total_bytes,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn message_search_enforces_cumulative_budget_and_chargeback_across_chained_searches() {
+        use git_internal::internal::object::{
+            blob::Blob,
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+
+        let repo = tempdir().expect("create temp repo");
+        test::setup_with_new_libra_in(repo.path()).await;
+        let _guard = test::ChangeDirGuard::new(repo.path());
+
+        let blob = Blob::from_content("hello\n");
+        crate::internal::object_io::save_object(&blob, &blob.id).expect("save blob");
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            "f".to_string(),
+        )])
+        .expect("tree");
+        crate::internal::object_io::save_object(&tree, &tree.id).expect("save tree");
+
+        let pad = "x".repeat(400);
+        let c1 = Commit::from_tree_id(tree.id, vec![], &format!("c1-needle {pad}"));
+        crate::internal::object_io::save_object(&c1, &c1.id).expect("save c1");
+        let c2 = Commit::from_tree_id(tree.id, vec![c1.id], &format!("c2-middle {pad}"));
+        crate::internal::object_io::save_object(&c2, &c2.id).expect("save c2");
+        let c3 = Commit::from_tree_id(tree.id, vec![c2.id], &format!("c3-tip {pad}"));
+        crate::internal::object_io::save_object(&c3, &c3.id).expect("save c3");
+
+        // 1. Measure the exact decoded bytes of one traversal (`c3 -> c2 -> c1`)
+        //    charged back to the caller's SpecReadLimits.
+        let mut baseline = SpecReadLimits::bounded(
+            MAX_SPEC_TAG_BYTES,
+            MAX_SPEC_COMMIT_BYTES,
+            MAX_SPEC_TREE_BYTES,
+            Some(64 * 1024),
+        );
+        let found = resolve_message_search_typed(
+            Some(c3.id),
+            "c1-needle",
+            "HEAD^{/c1-needle}",
+            &mut baseline,
+        )
+        .await
+        .expect("baseline message search should find c1");
+        assert_eq!(found, c1.id);
+        let single_search_bytes = baseline.decoded_bytes;
+        assert!(
+            single_search_bytes > 1_200,
+            "expected decoded_bytes to charge all traversed commits, got {single_search_bytes}"
+        );
+
+        // 2. Per-commit cap rejects a commit larger than `max_commit_bytes`.
+        let mut small_commit_cap = SpecReadLimits::bounded(
+            MAX_SPEC_TAG_BYTES,
+            100,
+            MAX_SPEC_TREE_BYTES,
+            Some(64 * 1024),
+        );
+        let commit_cap_err = resolve_message_search_typed(
+            Some(c3.id),
+            "c1-needle",
+            "HEAD^{/c1-needle}",
+            &mut small_commit_cap,
+        )
+        .await
+        .expect_err("per-commit cap must fail closed");
+        assert!(
+            matches!(commit_cap_err, CommitBaseError::CorruptReference(_)),
+            "expected CorruptReference on commit cap, got {commit_cap_err:?}"
+        );
+
+        // 3. Cumulative total budget smaller than one traversal fails closed.
+        let mut too_small_total = SpecReadLimits::bounded(
+            MAX_SPEC_TAG_BYTES,
+            MAX_SPEC_COMMIT_BYTES,
+            MAX_SPEC_TREE_BYTES,
+            Some(single_search_bytes - 1),
+        );
+        let budget_err = resolve_message_search_typed(
+            Some(c3.id),
+            "c1-needle",
+            "HEAD^{/c1-needle}",
+            &mut too_small_total,
+        )
+        .await
+        .expect_err("cumulative budget smaller than traversal must fail closed");
+        let budget_msg = budget_err.to_string();
+        assert!(
+            matches!(budget_err, CommitBaseError::CorruptReference(_))
+                && (budget_msg.contains("exceeds preview limit")
+                    || budget_msg.contains("exceeded maximum memory budget")),
+            "expected pre-allocation memory budget rejection, got {budget_err}"
+        );
+
+        // 4. Charge-back across chained searches: budget fits one search plus
+        //    headroom, but NOT two; the 1st search succeeds and reduces the
+        //    caller's remaining budget so the 2nd chained search fails closed.
+        let mut chained = SpecReadLimits::bounded(
+            MAX_SPEC_TAG_BYTES,
+            MAX_SPEC_COMMIT_BYTES,
+            MAX_SPEC_TREE_BYTES,
+            Some(single_search_bytes + (single_search_bytes / 2)),
+        );
+        let first = resolve_message_search_typed(
+            Some(c3.id),
+            "c1-needle",
+            "HEAD^{/c1-needle}",
+            &mut chained,
+        )
+        .await
+        .expect("first chained search fits budget");
+        assert_eq!(first, c1.id);
+        assert_eq!(chained.decoded_bytes, single_search_bytes);
+
+        let second_err = resolve_message_search_typed(
+            Some(c3.id),
+            "c1-needle",
+            "HEAD^{/c1-needle}",
+            &mut chained,
+        )
+        .await
+        .expect_err("second chained search must fail closed on reduced remaining budget");
+        let second_msg = second_err.to_string();
+        assert!(
+            matches!(second_err, CommitBaseError::CorruptReference(_))
+                && (second_msg.contains("exceeds preview limit")
+                    || second_msg.contains("exceeded maximum memory budget")),
+            "expected pre-allocation memory budget rejection on second chained search, got {second_err}"
         );
     }
 }

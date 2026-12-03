@@ -5286,3 +5286,153 @@ fn lf10_eolattr_blocks_symlink_and_fifo_gitattributes() {
         "FIFO .gitattributes must be skipped without blocking"
     );
 }
+
+fn setup_lf08_icase_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create lf08 tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo/BaR")).expect("mkdir fOo/BaR");
+    fs::create_dir_all(root.join("fOo/baz")).expect("mkdir fOo/baz");
+    fs::create_dir_all(root.join("foo/BaR")).expect("mkdir foo/BaR");
+    fs::create_dir_all(root.join("FOO/bar")).expect("mkdir FOO/bar");
+
+    for rel in [
+        "fOo/bar",
+        "fOo/BAR2",
+        "fOo/BaR/file.txt",
+        "fOo/baz/y",
+        "foo/bar",
+        "foo/BAR2",
+        "foo/BaR/file.txt",
+        "foo/only_in_lower",
+        "FOO/bar/x",
+        "bar",
+        "BAR",
+    ] {
+        fs::write(root.join(rel), format!("{rel}\n")).expect("write fixture file");
+    }
+
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add lf08 files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "lf08 fixture", "--no-verify"], root),
+        "commit lf08 fixture",
+    );
+
+    fs::create_dir_all(root.join("fOo/UNTR")).expect("mkdir fOo/UNTR");
+    fs::create_dir_all(root.join("foo/UNTR")).expect("mkdir foo/UNTR");
+    fs::write(root.join("fOo/UNTR/f1"), "u1\n").expect("write fOo/UNTR/f1");
+    fs::write(root.join("foo/UNTR/f2"), "u2\n").expect("write foo/UNTR/f2");
+
+    repo
+}
+
+#[test]
+fn lf08_icase_cwd() {
+    let repo = setup_lf08_icase_repo();
+    let sub = repo.path().join("fOo");
+    let deep = repo.path().join("fOo/BaR");
+
+    // TC-3400: subdirectory :(icase) keeps cwd prefix literal and folds only body.
+    let out = run_libra_command(&["ls-files", ":(icase)bar"], &sub);
+    assert_cli_success(&out, "ls-files :(icase)bar from fOo");
+    assert_eq!(stdout_lines(&out), vec!["BaR/file.txt", "bar"]);
+
+    // TC-3401: multi-pathspec :(icase)bar + ../bar.
+    let out = run_libra_command(&["ls-files", ":(icase)bar", "../bar"], &sub);
+    assert_cli_success(&out, "ls-files :(icase)bar ../bar from fOo");
+    assert_eq!(stdout_lines(&out), vec!["../bar", "BaR/file.txt", "bar"]);
+
+    // Parent traversal popping cwd folds repo-root body.
+    let out = run_libra_command(&["ls-files", ":(icase)../bar"], &sub);
+    assert_cli_success(&out, "ls-files :(icase)../bar from fOo");
+    assert_eq!(stdout_lines(&out), vec!["../BAR", "../bar"]);
+
+    // Partial parent traversal from fOo/BaR keeps literal fOo prefix.
+    let out = run_libra_command(&["ls-files", ":(icase)../bar"], &deep);
+    assert_cli_success(&out, "ls-files :(icase)../bar from fOo/BaR");
+    assert_eq!(stdout_lines(&out), vec!["file.txt", "../bar"]);
+
+    // Wildcard body + literal cwd prefix.
+    let out = run_libra_command(&["ls-files", ":(icase)b*"], &sub);
+    assert_cli_success(&out, "ls-files :(icase)b* from fOo");
+    assert_eq!(
+        stdout_lines(&out),
+        vec!["BAR2", "BaR/file.txt", "bar", "baz/y"]
+    );
+
+    // :(top) and :(icase,top) match from repository root.
+    let out = run_libra_command(&["ls-files", ":(top)bar"], &sub);
+    assert_cli_success(&out, "ls-files :(top)bar from fOo");
+    assert_eq!(stdout_lines(&out), vec!["../bar"]);
+
+    let out = run_libra_command(&["ls-files", ":(icase,top)foo/bar"], &sub);
+    assert_cli_success(&out, "ls-files :(icase,top)foo/bar from fOo");
+    assert_eq!(
+        stdout_lines(&out),
+        vec![
+            "../FOO/bar/x",
+            "BaR/file.txt",
+            "bar",
+            "../foo/BaR/file.txt",
+            "../foo/bar",
+        ]
+    );
+
+    // --directory -o also respects literal cwd prefix.
+    let out = run_libra_command(&["ls-files", "-o", "--directory", ":(icase)untr"], &sub);
+    assert_cli_success(&out, "ls-files -o --directory :(icase)untr from fOo");
+    assert_eq!(stdout_lines(&out), vec!["UNTR/"]);
+
+    // --error-unmatch does not match sibling directory with different case.
+    let out = run_libra_command(
+        &["ls-files", "--error-unmatch", ":(icase)only_in_lower"],
+        &sub,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "only_in_lower exists only under foo/, must fail --error-unmatch from fOo"
+    );
+
+    // Escaping the repository via ../ still fails closed.
+    let out = run_libra_command(&["ls-files", ":(icase)../../outside"], &sub);
+    assert!(
+        !out.status.success(),
+        "pathspec escaping repository must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("outside repository"),
+        "expected OutsideRepository error, got: {stderr}"
+    );
+}
+
+#[test]
+fn lf08_read_only() {
+    let repo = setup_lf08_icase_repo();
+    let root = repo.path();
+    let sub = root.join("fOo");
+
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let before = snapshot_repo_persistent_state(root);
+    assert_cli_success(
+        &run_libra_command(&["ls-files", ":(icase)bar"], &sub),
+        "ls-files :(icase)bar",
+    );
+    assert_cli_success(
+        &run_libra_command(&["ls-files", "-o", "--directory", ":(icase)untr"], &sub),
+        "ls-files -o --directory :(icase)untr",
+    );
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let after = snapshot_repo_persistent_state(root);
+    assert_eq!(
+        refs_after, refs_before,
+        "ls-files :(icase) queries must not mutate refs"
+    );
+    assert_eq!(
+        after, before,
+        "ls-files :(icase) queries must remain strictly read-only"
+    );
+}

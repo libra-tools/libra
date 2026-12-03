@@ -2,15 +2,15 @@ use std::io::Write;
 
 use serde::Serialize;
 
-use super::rev_list_spec::RevListSide;
-use crate::{
-    command::replace,
-    utils::{
-        client_storage::ClientStorage,
-        error::{CliError, CliResult, StableErrorCode},
-        output::OutputConfig,
-        path,
-    },
+use super::{
+    rev_list_objects::{ObjectWalkBudget, ObjectWalkSource, RevListEvent, object_load_cli_error},
+    rev_list_spec::RevListSide,
+};
+use crate::utils::{
+    client_storage::ClientStorage,
+    error::{CliError, CliResult, StableErrorCode},
+    output::OutputConfig,
+    path,
 };
 
 /// `--help` examples shown in `libra rev-list --help` output.
@@ -92,11 +92,10 @@ fn is_not_boundary(boundary: &bool) -> bool {
     !*boundary
 }
 
-/// A tree or blob object reachable from the printed commits (`--objects`). The
-/// `path` is worktree-relative and empty for a commit's root tree, matching
-/// `git rev-list --objects`, which prints the root tree as `<oid> ` (a trailing
-/// space) and named objects as `<oid> <path>`.
-#[derive(Debug, Clone, Serialize)]
+/// A tag, tree, or blob object enumerated under `--objects`. The `path` is
+/// worktree-relative and empty for a commit's root tree (rendered as `<oid> `
+/// with a trailing space) or the stored tag name for annotated tag objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct RevListObject {
     pub(super) oid: String,
     pub(super) path: String,
@@ -148,6 +147,14 @@ pub(super) struct RevListOutput {
     /// `\0boundary=yes` framing (`--count` and JSON unchanged).
     #[serde(skip)]
     pub(super) nul_terminated: bool,
+    /// `--in-commit-order`: human output only — interleave pending/tree object
+    /// events after each commit instead of printing all commits first.
+    #[serde(skip)]
+    pub(super) in_commit_order: bool,
+    /// Ordered event stream produced by `rev_list_objects` when `--objects` is
+    /// active (`#[serde(skip)]` keeps the JSON contract unchanged).
+    #[serde(skip)]
+    pub(super) events: Option<Vec<RevListEvent>>,
     pub(super) first_parent: bool,
     pub(super) author: Option<String>,
     pub(super) committer: Option<String>,
@@ -201,6 +208,48 @@ impl RevListOutput {
         fields.join(" ")
     }
 
+    fn write_plain_commit_at<W: Write>(&self, writer: &mut W, idx: usize) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            if let Some(entry) = entries.get(idx) {
+                return write_line_bytes(writer, self.format_one(entry).as_bytes(), b"\n");
+            }
+        } else if let Some(commit) = self.commits.get(idx) {
+            return write_line_bytes(writer, commit.as_bytes(), b"\n");
+        }
+        Ok(true)
+    }
+
+    fn write_header_commit_at<W: Write, S: ObjectWalkSource>(
+        &self,
+        writer: &mut W,
+        source: &S,
+        budget: &mut ObjectWalkBudget,
+        idx: usize,
+    ) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            if let Some(entry) = entries.get(idx) {
+                let raw = load_raw_commit_bytes(source, &entry.commit, budget)?;
+                let line = self.format_one(entry);
+                return write_commit_header_block(writer, &line, &raw);
+            }
+        } else if let Some(commit) = self.commits.get(idx) {
+            let raw = load_raw_commit_bytes(source, commit, budget)?;
+            return write_commit_header_block(writer, commit, &raw);
+        }
+        Ok(true)
+    }
+
+    fn write_nul_commit_at<W: Write>(&self, writer: &mut W, idx: usize) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            if let Some(entry) = entries.get(idx) {
+                return write_line_bytes(writer, self.format_one_nul(entry).as_bytes(), b"\0");
+            }
+        } else if let Some(commit) = self.commits.get(idx) {
+            return write_line_bytes(writer, commit.as_bytes(), b"\0");
+        }
+        Ok(true)
+    }
+
     fn write_plain_listed<W: Write>(&self, writer: &mut W) -> CliResult<bool> {
         if let Some(entries) = &self.entries {
             for entry in entries {
@@ -235,14 +284,15 @@ impl RevListOutput {
         Ok(true)
     }
 
-    fn write_header_listed<W: Write>(
+    fn write_header_listed<W: Write, S: ObjectWalkSource>(
         &self,
         writer: &mut W,
-        storage: &ClientStorage,
+        source: &S,
+        budget: &mut ObjectWalkBudget,
     ) -> CliResult<bool> {
         if let Some(entries) = &self.entries {
             for entry in entries {
-                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let raw = load_raw_commit_bytes(source, &entry.commit, budget)?;
                 let line = self.format_one(entry);
                 if !write_commit_header_block(writer, &line, &raw)? {
                     return Ok(false);
@@ -250,7 +300,7 @@ impl RevListOutput {
             }
         } else {
             for commit in &self.commits {
-                let raw = load_raw_commit_bytes(storage, commit)?;
+                let raw = load_raw_commit_bytes(source, commit, budget)?;
                 if !write_commit_header_block(writer, commit, &raw)? {
                     return Ok(false);
                 }
@@ -259,15 +309,16 @@ impl RevListOutput {
         Ok(true)
     }
 
-    fn write_header_boundary<W: Write>(
+    fn write_header_boundary<W: Write, S: ObjectWalkSource>(
         &self,
         writer: &mut W,
-        storage: &ClientStorage,
+        source: &S,
+        budget: &mut ObjectWalkBudget,
         reversed: bool,
     ) -> CliResult<bool> {
         if reversed {
             for entry in self.boundary.iter().rev() {
-                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let raw = load_raw_commit_bytes(source, &entry.commit, budget)?;
                 let line = self.format_one(entry);
                 if !write_commit_header_block(writer, &line, &raw)? {
                     return Ok(false);
@@ -275,7 +326,7 @@ impl RevListOutput {
             }
         } else {
             for entry in &self.boundary {
-                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let raw = load_raw_commit_bytes(source, &entry.commit, budget)?;
                 let line = self.format_one(entry);
                 if !write_commit_header_block(writer, &line, &raw)? {
                     return Ok(false);
@@ -343,16 +394,23 @@ fn write_line_bytes<W: Write>(writer: &mut W, payload: &[u8], suffix: &[u8]) -> 
     Ok(true)
 }
 
-fn load_raw_commit_bytes(storage: &ClientStorage, oid: &str) -> CliResult<Vec<u8>> {
+fn load_raw_commit_bytes<S: ObjectWalkSource>(
+    source: &S,
+    oid: &str,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<Vec<u8>> {
+    const HEADER_CONTEXT: &str = "rev-list --header";
     let hash = crate::internal::object_format::parse_repo_oid(oid).map_err(|error| {
         CliError::fatal(format!("bad object id '{oid}': {error}"))
             .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(128)
     })?;
-    let resolved = replace::resolve(hash);
-    storage.get(&resolved).map_err(|error| {
-        CliError::fatal(format!("failed to load commit {oid}: {error}"))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-    })
+    let commit_limit = budget.commit_read_limit(HEADER_CONTEXT)?;
+    let data = source
+        .load_raw_commit_local(&hash, commit_limit)
+        .map_err(|error| object_load_cli_error("commit", &hash, None, error))?;
+    budget.charge_decoded(data.len(), HEADER_CONTEXT)?;
+    Ok(data)
 }
 
 /// Indent a commit message according to Git's `CMIT_FMT_RAW` (`--header`) rule
@@ -453,22 +511,90 @@ pub(super) fn format_rev_list_object_nul(
 }
 
 fn write_rev_list_plain_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
-    if result.reverse {
-        if !result.write_plain_boundary(writer, true)? || !result.write_plain_listed(writer)? {
-            return Ok(());
-        }
-    } else if result.objects_edge {
-        if !result.write_plain_boundary(writer, false)? || !result.write_plain_listed(writer)? {
-            return Ok(());
-        }
-    } else if !result.write_plain_listed(writer)? || !result.write_plain_boundary(writer, false)? {
-        return Ok(());
-    }
     let show_object_names = !result.no_object_names;
-    for object in &result.objects {
-        let line = format_rev_list_object(object, show_object_names);
-        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+    if let Some(events) = &result.events {
+        if result.in_commit_order {
+            if result.reverse {
+                if !result.write_plain_boundary(writer, true)? {
+                    return Ok(());
+                }
+            } else if result.objects_edge && !result.write_plain_boundary(writer, false)? {
+                return Ok(());
+            }
+            for event in events {
+                match event {
+                    RevListEvent::Commit(idx) => {
+                        if !result.write_plain_commit_at(writer, *idx)? {
+                            return Ok(());
+                        }
+                    }
+                    RevListEvent::Object(obj_idx) => {
+                        if let Some(object) = result.objects.get(*obj_idx) {
+                            let line = format_rev_list_object(object, show_object_names);
+                            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            if !result.reverse
+                && !result.objects_edge
+                && !result.write_plain_boundary(writer, false)?
+            {
+                return Ok(());
+            }
+        } else {
+            if result.reverse {
+                if !result.write_plain_boundary(writer, true)? {
+                    return Ok(());
+                }
+            } else if result.objects_edge && !result.write_plain_boundary(writer, false)? {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Commit(idx) = event
+                    && !result.write_plain_commit_at(writer, *idx)?
+                {
+                    return Ok(());
+                }
+            }
+            if !result.reverse
+                && !result.objects_edge
+                && !result.write_plain_boundary(writer, false)?
+            {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Object(obj_idx) = event
+                    && let Some(object) = result.objects.get(*obj_idx)
+                {
+                    let line = format_rev_list_object(object, show_object_names);
+                    if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else {
+        if result.reverse {
+            if !result.write_plain_boundary(writer, true)? || !result.write_plain_listed(writer)? {
+                return Ok(());
+            }
+        } else if result.objects_edge {
+            if !result.write_plain_boundary(writer, false)? || !result.write_plain_listed(writer)? {
+                return Ok(());
+            }
+        } else if !result.write_plain_listed(writer)?
+            || !result.write_plain_boundary(writer, false)?
+        {
             return Ok(());
+        }
+        for object in &result.objects {
+            let line = format_rev_list_object(object, show_object_names);
+            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                return Ok(());
+            }
         }
     }
     for oid in &result.missing {
@@ -480,30 +606,113 @@ fn write_rev_list_plain_output<W: Write>(writer: &mut W, result: &RevListOutput)
     Ok(())
 }
 
-fn write_rev_list_header_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
+fn write_rev_list_header_output<W: Write>(
+    writer: &mut W,
+    result: &RevListOutput,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
     let storage = ClientStorage::try_init(path::objects())?;
-    if result.reverse {
-        if !result.write_header_boundary(writer, &storage, true)?
-            || !result.write_header_listed(writer, &storage)?
-        {
-            return Ok(());
-        }
-    } else if result.objects_edge {
-        if !result.write_header_boundary(writer, &storage, false)?
-            || !result.write_header_listed(writer, &storage)?
-        {
-            return Ok(());
-        }
-    } else if !result.write_header_listed(writer, &storage)?
-        || !result.write_header_boundary(writer, &storage, false)?
-    {
-        return Ok(());
-    }
+    write_rev_list_header_output_with_source(writer, result, &storage, budget)
+}
+
+pub(super) fn write_rev_list_header_output_with_source<W: Write, S: ObjectWalkSource>(
+    writer: &mut W,
+    result: &RevListOutput,
+    source: &S,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
     let show_object_names = !result.no_object_names;
-    for object in &result.objects {
-        let line = format_rev_list_object(object, show_object_names);
-        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+    if let Some(events) = &result.events {
+        if result.in_commit_order {
+            if result.reverse {
+                if !result.write_header_boundary(writer, source, budget, true)? {
+                    return Ok(());
+                }
+            } else if result.objects_edge
+                && !result.write_header_boundary(writer, source, budget, false)?
+            {
+                return Ok(());
+            }
+            for event in events {
+                match event {
+                    RevListEvent::Commit(idx) => {
+                        if !result.write_header_commit_at(writer, source, budget, *idx)? {
+                            return Ok(());
+                        }
+                    }
+                    RevListEvent::Object(obj_idx) => {
+                        if let Some(object) = result.objects.get(*obj_idx) {
+                            let line = format_rev_list_object(object, show_object_names);
+                            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            if !result.reverse
+                && !result.objects_edge
+                && !result.write_header_boundary(writer, source, budget, false)?
+            {
+                return Ok(());
+            }
+        } else {
+            if result.reverse {
+                if !result.write_header_boundary(writer, source, budget, true)? {
+                    return Ok(());
+                }
+            } else if result.objects_edge
+                && !result.write_header_boundary(writer, source, budget, false)?
+            {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Commit(idx) = event
+                    && !result.write_header_commit_at(writer, source, budget, *idx)?
+                {
+                    return Ok(());
+                }
+            }
+            if !result.reverse
+                && !result.objects_edge
+                && !result.write_header_boundary(writer, source, budget, false)?
+            {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Object(obj_idx) = event
+                    && let Some(object) = result.objects.get(*obj_idx)
+                {
+                    let line = format_rev_list_object(object, show_object_names);
+                    if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else {
+        if result.reverse {
+            if !result.write_header_boundary(writer, source, budget, true)?
+                || !result.write_header_listed(writer, source, budget)?
+            {
+                return Ok(());
+            }
+        } else if result.objects_edge {
+            if !result.write_header_boundary(writer, source, budget, false)?
+                || !result.write_header_listed(writer, source, budget)?
+            {
+                return Ok(());
+            }
+        } else if !result.write_header_listed(writer, source, budget)?
+            || !result.write_header_boundary(writer, source, budget, false)?
+        {
             return Ok(());
+        }
+        for object in &result.objects {
+            let line = format_rev_list_object(object, show_object_names);
+            if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+                return Ok(());
+            }
         }
     }
     for oid in &result.missing {
@@ -516,18 +725,70 @@ fn write_rev_list_header_output<W: Write>(writer: &mut W, result: &RevListOutput
 }
 
 fn write_rev_list_nul_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
-    if result.reverse {
-        if !result.write_nul_boundary(writer, true)? || !result.write_nul_listed(writer)? {
+    let show_object_names = !result.no_object_names;
+    if let Some(events) = &result.events {
+        if result.in_commit_order {
+            if result.reverse && !result.write_nul_boundary(writer, true)? {
+                return Ok(());
+            }
+            for event in events {
+                match event {
+                    RevListEvent::Commit(idx) => {
+                        if !result.write_nul_commit_at(writer, *idx)? {
+                            return Ok(());
+                        }
+                    }
+                    RevListEvent::Object(obj_idx) => {
+                        if let Some(object) = result.objects.get(*obj_idx) {
+                            let framed = format_rev_list_object_nul(object, show_object_names);
+                            if !write_line_bytes(writer, &framed, b"")? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            if !result.reverse && !result.write_nul_boundary(writer, false)? {
+                return Ok(());
+            }
+        } else {
+            if result.reverse && !result.write_nul_boundary(writer, true)? {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Commit(idx) = event
+                    && !result.write_nul_commit_at(writer, *idx)?
+                {
+                    return Ok(());
+                }
+            }
+            if !result.reverse && !result.write_nul_boundary(writer, false)? {
+                return Ok(());
+            }
+            for event in events {
+                if let RevListEvent::Object(obj_idx) = event
+                    && let Some(object) = result.objects.get(*obj_idx)
+                {
+                    let framed = format_rev_list_object_nul(object, show_object_names);
+                    if !write_line_bytes(writer, &framed, b"")? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else {
+        if result.reverse {
+            if !result.write_nul_boundary(writer, true)? || !result.write_nul_listed(writer)? {
+                return Ok(());
+            }
+        } else if !result.write_nul_listed(writer)? || !result.write_nul_boundary(writer, false)? {
             return Ok(());
         }
-    } else if !result.write_nul_listed(writer)? || !result.write_nul_boundary(writer, false)? {
-        return Ok(());
-    }
-    let show_object_names = !result.no_object_names;
-    for object in &result.objects {
-        let framed = format_rev_list_object_nul(object, show_object_names);
-        if !write_line_bytes(writer, &framed, b"")? {
-            return Ok(());
+        for object in &result.objects {
+            let framed = format_rev_list_object_nul(object, show_object_names);
+            if !write_line_bytes(writer, &framed, b"")? {
+                return Ok(());
+            }
         }
     }
     for oid in &result.missing {
@@ -539,7 +800,11 @@ fn write_rev_list_nul_output<W: Write>(writer: &mut W, result: &RevListOutput) -
     Ok(())
 }
 
-pub(super) fn emit_human_rev_list(output: &OutputConfig, result: &RevListOutput) -> CliResult<()> {
+pub(super) fn emit_human_rev_list(
+    output: &OutputConfig,
+    result: &RevListOutput,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<()> {
     if output.quiet {
         Ok(())
     } else if result.count_only {
@@ -549,7 +814,7 @@ pub(super) fn emit_human_rev_list(output: &OutputConfig, result: &RevListOutput)
     } else if result.header {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
-        write_rev_list_header_output(&mut writer, result)
+        write_rev_list_header_output(&mut writer, result, budget)
     } else if result.nul_terminated {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
@@ -630,27 +895,30 @@ pub(super) fn format_rev_list_entry(
     fields.join(" ")
 }
 
-fn format_entry_commit(
-    entry: &RevListEntry,
+/// Compute the commit prefix marker (`-`, `<`, `>`, `=`, `+`, or `""`)
+/// matching Git's `rev-list` rendering rules (ADR-RL-09 / RL-14):
+/// - Boundary commits always carry `-`.
+/// - Under `--cherry-mark` or `--cherry`, equivalent commits carry `=`, while
+///   non-equivalent commits carry `<`/`>` when `--left-right` is also active
+///   and `+` otherwise.
+/// - Under `--left-right` alone, commits carry `<`/`>` by side.
+pub(super) fn commit_prefix_marker(
+    boundary: bool,
+    side: Option<RevListSide>,
+    cherry_equivalent: Option<bool>,
     show_left_right: bool,
     show_cherry_mark: bool,
     show_cherry: bool,
-) -> String {
+) -> &'static str {
     // Boundary commits are always marked `-` and never carry side/cherry markers.
-    if entry.boundary {
-        return format!("-{}", entry.commit);
+    if boundary {
+        return "-";
     }
-    let marker = if show_cherry_mark {
-        if entry.cherry_equivalent.unwrap_or(false) {
-            "="
-        } else {
-            "+"
-        }
-    } else if show_cherry {
-        if entry.cherry_equivalent.unwrap_or(false) {
+    if show_cherry_mark || show_cherry {
+        if cherry_equivalent.unwrap_or(false) {
             "="
         } else if show_left_right {
-            match entry.side {
+            match side {
                 Some(RevListSide::Left) => "<",
                 Some(RevListSide::Right) => ">",
                 None => "",
@@ -659,13 +927,29 @@ fn format_entry_commit(
             "+"
         }
     } else if show_left_right {
-        match entry.side {
+        match side {
             Some(RevListSide::Left) => "<",
             Some(RevListSide::Right) => ">",
             None => "",
         }
     } else {
         ""
-    };
+    }
+}
+
+fn format_entry_commit(
+    entry: &RevListEntry,
+    show_left_right: bool,
+    show_cherry_mark: bool,
+    show_cherry: bool,
+) -> String {
+    let marker = commit_prefix_marker(
+        entry.boundary,
+        entry.side,
+        entry.cherry_equivalent,
+        show_left_right,
+        show_cherry_mark,
+        show_cherry,
+    );
     format!("{marker}{}", entry.commit)
 }

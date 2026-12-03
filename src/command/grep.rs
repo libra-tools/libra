@@ -2148,7 +2148,7 @@ impl MaxDepthPolicy {
             if !single.has_positive() {
                 continue;
             }
-            if single.positive_prefixes().is_empty() {
+            if single.positive_prefix_roots().is_empty() {
                 wildcard_matchers.push(single);
             } else {
                 literal_roots.extend(single.positive_depth_roots());
@@ -2214,26 +2214,18 @@ fn apply_max_depth(
             _ => cwd.clone(),
         };
         let mut wildcard_matchers: Vec<PathspecSet> = Vec::new();
-        let mut literal_roots: Vec<PathspecDepthRoot> = Vec::new();
+        let mut base_literal_roots: Vec<PathspecDepthRoot> = Vec::new();
+        let mut cwd_literal_roots: Vec<PathspecDepthRoot> = Vec::new();
         for raw in pathspec {
             match PathspecSet::from_workdir(std::slice::from_ref(raw), &cwd, &base_dir) {
                 Ok(single) => {
                     if !single.has_positive() {
                         continue;
                     }
-                    if single.positive_prefixes().is_empty() {
+                    if single.positive_prefix_roots().is_empty() {
                         wildcard_matchers.push(single);
                     } else {
-                        for root in single.positive_depth_roots() {
-                            let abs = base_dir.join(root.path());
-                            let rel = pathdiff::diff_paths(&abs, &cwd)
-                                .unwrap_or_else(|| root.path().to_path_buf());
-                            literal_roots.push(if root.icase() {
-                                root
-                            } else {
-                                PathspecDepthRoot::case_sensitive(rel)
-                            });
-                        }
+                        base_literal_roots.extend(single.positive_depth_roots());
                     }
                 }
                 Err(PathspecError::OutsideRepository { .. }) => {
@@ -2243,7 +2235,7 @@ fn apply_max_depth(
                     } else {
                         cwd.join(&path)
                     };
-                    literal_roots.push(PathspecDepthRoot::case_sensitive(
+                    cwd_literal_roots.push(PathspecDepthRoot::case_sensitive(
                         pathdiff::diff_paths(&absolute, &cwd).unwrap_or(path),
                     ));
                 }
@@ -2264,8 +2256,12 @@ fn apply_max_depth(
                 {
                     return true;
                 }
-                if !literal_roots.is_empty() {
-                    return within_max_depth(&file.path, &literal_roots, max_depth);
+                if !base_literal_roots.is_empty() || !cwd_literal_roots.is_empty() {
+                    let base_ok = !base_literal_roots.is_empty()
+                        && within_max_depth(&rel_to_base, &base_literal_roots, max_depth);
+                    let cwd_ok = !cwd_literal_roots.is_empty()
+                        && within_max_depth(&file.path, &cwd_literal_roots, max_depth);
+                    return base_ok || cwd_ok;
                 }
                 if wildcard_matchers.is_empty() {
                     return within_max_depth(&file.path, &[], max_depth);
@@ -2334,29 +2330,7 @@ fn within_max_depth(file: &Path, specs: &[PathspecDepthRoot], max_depth: usize) 
 }
 
 fn depth_root_matches(file: &Path, spec: &PathspecDepthRoot) -> bool {
-    if !spec.icase() {
-        return file == spec.path() || util::is_sub_path(file, spec.path());
-    }
-
-    let file = slash_path(file).to_lowercase();
-    let spec = slash_path(spec.path()).to_lowercase();
-    spec.is_empty()
-        || file == spec
-        || file
-            .strip_prefix(spec.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn slash_path(path: &Path) -> String {
-    path.components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(part) => Some(part.to_string_lossy().replace('\\', "/")),
-            std::path::Component::CurDir => None,
-            std::path::Component::ParentDir => Some("..".to_string()),
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+    spec.matches_path(file)
 }
 
 /// Count the path components that contribute to directory depth, ignoring
@@ -3022,8 +2996,22 @@ fn gitlink_in_scope(
             continue;
         }
         if let Some((spec_norm, icase)) = single.positive_spec_match_path(raw) {
+            let literal_cwd_ok = single.positive_depth_roots().iter().all(|root| {
+                let lit = root.literal_prefix().to_string_lossy().replace('\\', "/");
+                lit.is_empty()
+                    || gitlink_norm == lit
+                    || gitlink_norm
+                        .strip_prefix(lit.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                    || lit
+                        .strip_prefix(gitlink_norm.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if !literal_cwd_ok {
+                continue;
+            }
             let spec_norm = spec_norm.trim_end_matches('/');
-            if !single.positive_prefixes().is_empty() {
+            if !single.positive_prefix_roots().is_empty() {
                 if path_has_component_prefix(spec_norm, &gitlink_norm, icase) {
                     positive_matches = true;
                 }

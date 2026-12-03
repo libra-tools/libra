@@ -17,6 +17,10 @@ use serde_json::Value;
 /// `AgentKind`; it is the source label on every bridge durable row.
 pub const SOURCE_DEEPSEEK_HARNESS: &str = "deepseek-harness";
 
+/// Fixed MCP server source identity (plan-20261019 MC-04 / ADR-MC-05).
+/// `mcp` is NOT an `AgentKind` and uses the isolated `agent_mcp_*` table family.
+pub const SOURCE_MCP: &str = "mcp";
+
 /// The negotiated protocol version. `major` is a hard fail-closed contract:
 /// a peer that declares a different major is refused before any request is
 /// processed (GC-LB-05). `minor` allows additive, backward-compatible fields

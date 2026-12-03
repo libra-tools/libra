@@ -826,8 +826,8 @@ async fn blame_runs_with_sha1() {
 
     // should not panic for SHA-1 repo
     blame::execute(BlameArgs {
-        file: "foo.txt".into(),
-        commit: "HEAD".into(),
+        positionals: vec!["foo.txt".into()],
+        after_dash_dash: Vec::new(),
         line_range: Vec::new(),
         porcelain: false,
         line_porcelain: false,
@@ -863,8 +863,8 @@ async fn blame_runs_with_sha256() {
 
     // should not panic for SHA-256 repo
     blame::execute(BlameArgs {
-        file: "foo.txt".into(),
-        commit: "HEAD".into(),
+        positionals: vec!["foo.txt".into()],
+        after_dash_dash: Vec::new(),
         line_range: Vec::new(),
         porcelain: false,
         line_porcelain: false,
@@ -982,8 +982,8 @@ async fn blame_root_flag_is_accepted_noop() {
     // `--root` is accepted and is a no-op: Libra's blame never prefixes
     // boundary/root commits with `^`, so the output is unchanged.
     blame::execute(BlameArgs {
-        file: "foo.txt".into(),
-        commit: "HEAD".into(),
+        positionals: vec!["foo.txt".into()],
+        after_dash_dash: Vec::new(),
         line_range: Vec::new(),
         porcelain: false,
         line_porcelain: false,
@@ -1519,4 +1519,653 @@ fn blame_minimal_matches_t8015_and_minimum_edit_scripts() {
         "AC6"
     );
     assert_eq!(counts(&["blame", "-w", "--minimal", "g.txt"]), 684, "AC8");
+}
+
+/// Run system `git` in an isolated environment (ignoring host global/system gitconfig)
+/// so parity assertions against real Git are deterministic across machines.
+fn run_isolated_git(
+    args: &[&str],
+    cwd: &std::path::Path,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to execute system git")
+}
+
+/// Initialize a paired `(libra_dir, git_dir)` with identical user identity so
+/// commits created with identical files, messages, and fixed timestamps share
+/// the exact same commit OIDs for byte-for-byte parity checks.
+fn init_paired_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("tempdir for libra");
+    let git_repo = tempdir().expect("tempdir for git");
+
+    init_repo_via_cli(libra_repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], libra_repo.path()),
+        "libra config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            libra_repo.path(),
+        ),
+        "libra config user.email",
+    );
+
+    let g_init = run_isolated_git(&["init", "-q"], git_repo.path(), &[]);
+    assert!(g_init.status.success(), "git init failed");
+    assert!(
+        run_isolated_git(&["config", "user.name", "A U Thor"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated_git(
+            &["config", "user.email", "author@example.com"],
+            git_repo.path(),
+            &[]
+        )
+        .status
+        .success()
+    );
+
+    (libra_repo, git_repo)
+}
+
+/// Write `files` into both paired repos, stage them, and commit with identical
+/// timestamps and message (returning `(libra_oid, git_oid)`).
+fn commit_paired(
+    libra_dir: &std::path::Path,
+    git_dir: &std::path::Path,
+    files: &[(&str, &str)],
+    message: &str,
+    date: &str,
+) -> (String, String) {
+    for (rel, content) in files {
+        let lp = libra_dir.join(rel);
+        if let Some(parent) = lp.parent() {
+            fs::create_dir_all(parent).expect("create parent in libra");
+        }
+        fs::write(&lp, content).expect("write file in libra");
+
+        let gp = git_dir.join(rel);
+        if let Some(parent) = gp.parent() {
+            fs::create_dir_all(parent).expect("create parent in git");
+        }
+        fs::write(&gp, content).expect("write file in git");
+    }
+
+    let verbatim_msg = if message.ends_with('\n') {
+        message.to_string()
+    } else {
+        format!("{message}\n")
+    };
+    let env = [("GIT_AUTHOR_DATE", date), ("GIT_COMMITTER_DATE", date)];
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "-A"], libra_dir, &env),
+        "libra add -A",
+    );
+    let libra_commit_args = [
+        "commit",
+        "--cleanup=verbatim",
+        "-m",
+        &verbatim_msg,
+        "--no-verify",
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(&libra_commit_args, libra_dir, &env),
+        "libra commit",
+    );
+    let libra_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], libra_dir).stdout)
+            .trim()
+            .to_string();
+
+    assert!(
+        run_isolated_git(&["add", "-A"], git_dir, &env)
+            .status
+            .success()
+    );
+    let git_commit_args = ["commit", "-q", "--cleanup=verbatim", "-m", &verbatim_msg];
+    let gc = run_isolated_git(&git_commit_args, git_dir, &env);
+    assert!(
+        gc.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let git_oid =
+        String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "HEAD"], git_dir, &[]).stdout)
+            .trim()
+            .to_string();
+
+    (libra_oid, git_oid)
+}
+
+/// B548-01: `-L n,-m` negative range selects backward relative to `n` matching
+/// Git (`-L3,-4`, `-L3,-10` cross-BOF exit/stdout/stderr byte-for-byte parity,
+/// invalid counts `-L3,-0`/`-L3,-abc`, and LG-17 clamping & multi-range).
+#[test]
+fn issue_548_negative_range() {
+    let (libra_repo, git_repo) = init_paired_repos();
+    let (libra_oid, git_oid) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            ("nine_lines", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+            ("tres", "a\nb\nc\n"),
+        ],
+        "add fixtures",
+        "1700000000 +0000",
+    );
+    assert_eq!(
+        libra_oid, git_oid,
+        "paired repos should produce identical commit OIDs"
+    );
+
+    // AC1: `-L3,-4 nine_lines` selects lines 1..=3 matching Git.
+    let g_3_4 = run_isolated_git(&["blame", "-L3,-4", "nine_lines"], git_repo.path(), &[]);
+    let l_3_4 = run_libra_command(&["blame", "-L3,-4", "nine_lines"], libra_repo.path());
+    assert_cli_success(&l_3_4, "blame -L3,-4 nine_lines");
+    assert_eq!(l_3_4.status.code(), g_3_4.status.code());
+    assert_eq!(
+        l_3_4.stdout,
+        g_3_4.stdout,
+        "libra -L3,-4 stdout must match git:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_3_4.stdout),
+        String::from_utf8_lossy(&g_3_4.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_3_4.stdout).lines().count(),
+        3,
+        "expected lines 1..=3"
+    );
+
+    // AC2, AC3, AC4: cross-BOF `-L3,-10 nine_lines` matches Git exit code,
+    // stdout bytes, and stderr bytes identically.
+    let g_bof = run_isolated_git(&["blame", "-L3,-10", "nine_lines"], git_repo.path(), &[]);
+    let l_bof = run_libra_command(&["blame", "-L3,-10", "nine_lines"], libra_repo.path());
+    assert_eq!(l_bof.status.code(), g_bof.status.code(), "AC2 exit code");
+    assert_eq!(
+        l_bof.stdout,
+        g_bof.stdout,
+        "AC3 stdout bytes mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_bof.stdout),
+        String::from_utf8_lossy(&g_bof.stdout)
+    );
+    assert_eq!(
+        l_bof.stderr,
+        g_bof.stderr,
+        "AC4 stderr bytes mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_bof.stderr),
+        String::from_utf8_lossy(&g_bof.stderr)
+    );
+
+    // Additional backward offsets (`-L5,-2` -> 4..=5, `-L1,-4` -> 1..=1, `-L10,-2` -> 9..=9).
+    for spec in ["-L5,-2", "-L1,-4", "-L10,-2", "-L3,-1", "-L3,-2", "-L3,-3"] {
+        let g = run_isolated_git(&["blame", spec, "nine_lines"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", spec, "nine_lines"], libra_repo.path());
+        assert_eq!(l.status.code(), g.status.code(), "exit code for {spec}");
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "stdout for {spec}:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    // AC5 & AC6: invalid counts match Git exit codes and diagnostics.
+    // Zero count (`-L3,-0`, `-L3,+0`): exit 128 with `fatal: -L invalid empty range`.
+    for zero_spec in ["-L3,-0", "-L3,+0"] {
+        let g = run_isolated_git(&["blame", zero_spec, "nine_lines"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", zero_spec, "nine_lines"], libra_repo.path());
+        assert_eq!(g.status.code(), Some(128));
+        assert_eq!(
+            l.status.code(),
+            g.status.code(),
+            "exit code for {zero_spec}"
+        );
+        assert!(l.stdout.is_empty(), "zero stdout for {zero_spec}");
+        let l_err = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            l_err.contains("fatal: -L invalid empty range"),
+            "expected Git empty-range diagnostic for {zero_spec}, got: {l_err}"
+        );
+    }
+
+    // Non-numeric count (`-L3,-abc`, `-L3,-`): exit 129 usage error (`LBR-CLI-002`).
+    for bad_spec in ["-L3,-abc", "-L3,-", "-L3,+abc"] {
+        let g = run_isolated_git(&["blame", bad_spec, "nine_lines"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", bad_spec, "nine_lines"], libra_repo.path());
+        assert_eq!(g.status.code(), Some(129));
+        assert_eq!(l.status.code(), g.status.code(), "exit code for {bad_spec}");
+        assert!(l.stdout.is_empty(), "zero stdout for {bad_spec}");
+        let (_stderr, report) = parse_cli_error_stderr(&l.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "error code for {bad_spec}"
+        );
+    }
+
+    // AC7: LG-17 end-clamping regression (`-L1,5 tres` on 3-line file).
+    let g_clamp = run_isolated_git(&["blame", "-L1,5", "tres"], git_repo.path(), &[]);
+    let l_clamp = run_libra_command(&["blame", "-L1,5", "tres"], libra_repo.path());
+    assert_cli_success(&l_clamp, "LG-17 clamp -L1,5 tres");
+    assert_eq!(l_clamp.stdout, g_clamp.stdout, "AC7 clamping matches Git");
+
+    // AC8: LG-17 multi-range regression (`-L1,1 -L3,3 tres`).
+    let g_multi = run_isolated_git(&["blame", "-L1,1", "-L3,3", "tres"], git_repo.path(), &[]);
+    let l_multi = run_libra_command(&["blame", "-L1,1", "-L3,3", "tres"], libra_repo.path());
+    assert_cli_success(&l_multi, "LG-17 multi -L1,1 -L3,3 tres");
+    assert_eq!(
+        l_multi.stdout, g_multi.stdout,
+        "AC8 multi-range matches Git"
+    );
+}
+
+/// B548-02 (post-B548-18 migration): `--`-preserving positional parsing for
+/// `HEAD -- file`, `-- file`, legacy `<FILE> <COMMIT>`, and transitional
+/// fail-closed rejection of `^rev` (held until B548-03).
+#[test]
+fn issue_548_basic_positions() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("file.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("file.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c1, c2);
+
+    // AC1 & AC2: `HEAD -- file.txt` resolves positive=HEAD and path=file.txt.
+    let head_dd = run_libra_command(&["--json", "blame", "HEAD", "--", "file.txt"], p);
+    assert_cli_success(&head_dd, "blame HEAD -- file.txt");
+    let head_json = parse_json_stdout(&head_dd);
+    assert_eq!(head_json["data"]["revision"], c2);
+    assert_eq!(head_json["data"]["file"], "file.txt");
+    assert_eq!(head_json["data"]["lines"][0]["content"], "v2");
+
+    // Explicit older rev with `--`: `<c1> -- file.txt`.
+    let c1_dd = run_libra_command(&["--json", "blame", &c1, "--", "file.txt"], p);
+    assert_cli_success(&c1_dd, "blame <c1> -- file.txt");
+    let c1_json = parse_json_stdout(&c1_dd);
+    assert_eq!(c1_json["data"]["revision"], c1);
+    assert_eq!(c1_json["data"]["file"], "file.txt");
+    assert_eq!(c1_json["data"]["lines"][0]["content"], "v1");
+
+    // AC3 & AC4: `-- file.txt` resolves positive=None (defaults to HEAD) and path=file.txt.
+    let dd_only = run_libra_command(&["--json", "blame", "--", "file.txt"], p);
+    assert_cli_success(&dd_only, "blame -- file.txt");
+    let dd_json = parse_json_stdout(&dd_only);
+    assert_eq!(dd_json["data"]["revision"], c2);
+    assert_eq!(dd_json["data"]["file"], "file.txt");
+    assert_eq!(dd_json["data"]["lines"][0]["content"], "v2");
+
+    // AC5 & AC6: unambiguous legacy `<FILE> <COMMIT>` preserves path and revision.
+    let legacy = run_libra_command(&["--json", "blame", "file.txt", &c1], p);
+    assert_cli_success(&legacy, "blame file.txt <c1>");
+    let legacy_json = parse_json_stdout(&legacy);
+    assert_eq!(legacy_json["data"]["file"], "file.txt");
+    assert_eq!(legacy_json["data"]["revision"], c1);
+    assert_eq!(legacy_json["data"]["lines"][0]["content"], "v1");
+
+    // AC8: `^rev` remains fail-closed (non-zero, zero stdout) until B548-03.
+    for excluded_args in [
+        &["blame", "^HEAD", "--", "file.txt"][..],
+        &["blame", "^HEAD", "file.txt"][..],
+        &["blame", "HEAD", "^HEAD", "--", "file.txt"][..],
+    ] {
+        let out = run_libra_command(excluded_args, p);
+        assert!(
+            !out.status.success(),
+            "excluded rev must fail closed: {excluded_args:?}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "excluded rev must emit zero stdout: {excluded_args:?}"
+        );
+    }
+}
+
+/// B548-39: fail-closed positional error contract and `--json` structured error
+/// for missing path (0 args), `-- a b`, and `a b c`.
+#[test]
+fn issue_548_position_errors() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(p.join(name), format!("{name}\n")).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    let invalid_cases: &[(&str, &[&str])] = &[
+        ("0 args", &["blame"]),
+        ("-- a b", &["blame", "--", "a.txt", "b.txt"]),
+        ("a b c", &["blame", "a.txt", "b.txt", "c.txt"]),
+        (
+            "two revs before --",
+            &["blame", "HEAD", "HEAD", "--", "a.txt"],
+        ),
+    ];
+
+    for (label, args) in invalid_cases {
+        // Human mode: exit 129, LBR-CLI-002 (CliInvalidArguments), zero stdout.
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(129), "{label}: exit 129");
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: must produce zero stdout, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "{label}: expected CliInvalidArguments"
+        );
+
+        // `--json` mode: exit 129, structured JSON error on stderr, zero blame stdout.
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = run_libra_command(&json_args, p);
+        assert_eq!(
+            json_out.status.code(),
+            Some(129),
+            "{label} --json: exit 129"
+        );
+        assert!(
+            json_out.stdout.is_empty(),
+            "{label} --json: must produce zero blame stdout, got: {}",
+            String::from_utf8_lossy(&json_out.stdout)
+        );
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&json_out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "{label} --json stderr must be valid structured JSON ({e}): {}",
+                    String::from_utf8_lossy(&json_out.stderr)
+                )
+            });
+        assert_eq!(err_json["ok"], false, "{label} --json ok=false");
+        assert_eq!(
+            err_json["error_code"], "LBR-CLI-002",
+            "{label} --json error_code"
+        );
+        assert_eq!(err_json["exit_code"], 129, "{label} --json exit_code");
+    }
+}
+
+/// B548-18: unambiguous Git bare `<rev> <file>` order (`HEAD file`,
+/// `--abbrev=30|40|9000 HEAD abbrev.t`, `--porcelain $final giraffe`, and
+/// `--porcelain HEAD -- file` leading-blank-line subject).
+#[test]
+fn issue_548_git_bare_positions() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    // Commit 1 (root): initial abbrev.t and giraffe.
+    let (c1_l, c1_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("abbrev.t", "line1\n"), ("giraffe", "g1\ng2\ng3\n")],
+        "initial",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "commit 1 OID parity");
+
+    // Commit 2 ($final): update abbrev.t and middle line of giraffe.
+    let (final_l, final_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            ("abbrev.t", "line1\nline2\n"),
+            ("giraffe", "g1\ng2-updated\ng3\n"),
+        ],
+        "final update",
+        "1700000100 +0000",
+    );
+    assert_eq!(final_l, final_g, "commit 2 ($final) OID parity");
+
+    // Commit 3: add single-file with leading blank lines in commit message.
+    let (subj_l, subj_g) = commit_paired(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("single-file", "hello\n")],
+        "\n\n   \nFirst non-blank subject\n\nBody text\n",
+        "1700000200 +0000",
+    );
+    assert_eq!(subj_l, subj_g, "commit 3 OID parity");
+
+    // AC1, AC2, AC3: unambiguous `HEAD abbrev.t` selects HEAD, selects abbrev.t, and succeeds.
+    let bare_json_out =
+        run_libra_command(&["--json", "blame", "HEAD", "abbrev.t"], libra_repo.path());
+    assert_cli_success(&bare_json_out, "AC3 blame HEAD abbrev.t");
+    let bare_json = parse_json_stdout(&bare_json_out);
+    assert_eq!(bare_json["data"]["revision"], subj_l, "AC1 selects HEAD");
+    assert_eq!(
+        bare_json["data"]["file"], "abbrev.t",
+        "AC2 selects abbrev.t"
+    );
+    assert_eq!(bare_json["data"]["lines"].as_array().unwrap().len(), 2);
+
+    // AC4, AC5, AC6: `--abbrev=30|40|9000 HEAD abbrev.t` matches real Git byte-for-byte.
+    for abbrev in ["--abbrev=30", "--abbrev=40", "--abbrev=9000"] {
+        let g = run_isolated_git(&["blame", abbrev, "HEAD", "abbrev.t"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", abbrev, "HEAD", "abbrev.t"], libra_repo.path());
+        assert_cli_success(&l, &format!("blame {abbrev} HEAD abbrev.t"));
+        assert_eq!(l.status.code(), g.status.code());
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "stdout mismatch for {abbrev}:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    // AC7: `--porcelain $final giraffe` matches real Git byte-for-byte.
+    let g_porc = run_isolated_git(
+        &["blame", "--porcelain", &final_g, "giraffe"],
+        git_repo.path(),
+        &[],
+    );
+    let l_porc = run_libra_command(
+        &["blame", "--porcelain", &final_l, "giraffe"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_porc, "AC7 blame --porcelain $final giraffe");
+    assert_eq!(
+        l_porc.stdout,
+        g_porc.stdout,
+        "AC7 porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_porc.stdout),
+        String::from_utf8_lossy(&g_porc.stdout)
+    );
+
+    // AC8: `--porcelain HEAD -- single-file` outputs first non-blank line as summary,
+    // matching real Git byte-for-byte.
+    let g_subj = run_isolated_git(
+        &["blame", "--porcelain", "HEAD", "--", "single-file"],
+        git_repo.path(),
+        &[],
+    );
+    let l_subj = run_libra_command(
+        &["blame", "--porcelain", "HEAD", "--", "single-file"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_subj, "AC8 blame --porcelain HEAD -- single-file");
+    let subj_stdout = String::from_utf8_lossy(&l_subj.stdout);
+    assert!(
+        subj_stdout.contains("\nsummary First non-blank subject\n"),
+        "AC8 missing expected summary: {subj_stdout}"
+    );
+    assert_eq!(
+        l_subj.stdout,
+        g_subj.stdout,
+        "AC8 porcelain subject mismatch:\nlibra:\n{}\ngit:\n{}",
+        subj_stdout,
+        String::from_utf8_lossy(&g_subj.stdout)
+    );
+}
+
+/// B548-12: disambiguate two bare positional arguments when arg1 is both a
+/// valid revision and a path, preserve legacy `<file> <rev>` when arg1 is only
+/// a path and arg2 is a revision, and report path / invalid-revision errors.
+#[test]
+fn issue_548_ambiguous_positions() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // Commit 1: files `ambig`, `target.txt`, `legacy.txt`.
+    fs::write(p.join("ambig"), "ambig-v1\n").unwrap();
+    fs::write(p.join("target.txt"), "target-v1\n").unwrap();
+    fs::write(p.join("legacy.txt"), "legacy-v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    // Create a tag named `ambig` pointing to c1 so `ambig` is BOTH a valid
+    // revision AND a tracked file path.
+    assert_cli_success(&run_libra_command(&["tag", "ambig"], p), "tag ambig");
+
+    // Commit 2: modify all three files and tag `target.txt` so even when BOTH
+    // bare args could be valid revisions and paths, arg1 still wins as revision.
+    fs::write(p.join("ambig"), "ambig-v2\n").unwrap();
+    fs::write(p.join("target.txt"), "target-v2\n").unwrap();
+    fs::write(p.join("legacy.txt"), "legacy-v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c1, c2);
+    assert_cli_success(
+        &run_libra_command(&["tag", "target.txt"], p),
+        "tag target.txt",
+    );
+
+    // AC1: arg1 (`ambig`) is both a valid revision (c1) and a path -> Git order
+    // wins: revision=`ambig` (c1), path=`target.txt` (shows target-v1, not target-v2).
+    let ambig_out = run_libra_command(&["--json", "blame", "ambig", "target.txt"], p);
+    assert_cli_success(&ambig_out, "AC1 blame ambig target.txt");
+    let ambig_json = parse_json_stdout(&ambig_out);
+    assert_eq!(ambig_json["data"]["revision"], c1, "AC1 revision=ambig");
+    assert_eq!(
+        ambig_json["data"]["file"], "target.txt",
+        "AC1 file=target.txt"
+    );
+    assert_eq!(ambig_json["data"]["lines"][0]["content"], "target-v1");
+
+    // Explicit `--` still disambiguates `ambig` as a file at HEAD.
+    let dd_ambig = run_libra_command(&["--json", "blame", "--", "ambig"], p);
+    assert_cli_success(&dd_ambig, "blame -- ambig");
+    let dd_json = parse_json_stdout(&dd_ambig);
+    assert_eq!(dd_json["data"]["revision"], c2);
+    assert_eq!(dd_json["data"]["file"], "ambig");
+    assert_eq!(dd_json["data"]["lines"][0]["content"], "ambig-v2");
+
+    // AC2 & AC3: arg1 (`legacy.txt`) is NOT a revision and IS a path, arg2 (`ambig`)
+    // IS a revision -> preserves legacy `<file> <rev>` path and revision selection.
+    let legacy_out = run_libra_command(&["--json", "blame", "legacy.txt", "ambig"], p);
+    assert_cli_success(&legacy_out, "AC2/3 blame legacy.txt ambig");
+    let legacy_json = parse_json_stdout(&legacy_out);
+    assert_eq!(legacy_json["data"]["file"], "legacy.txt", "AC2 path");
+    assert_eq!(legacy_json["data"]["revision"], c1, "AC3 revision");
+    assert_eq!(legacy_json["data"]["lines"][0]["content"], "legacy-v1");
+
+    // AC4: arg1 is a revision (`HEAD` / `ambig`) and arg2 does not exist -> path error.
+    let missing_path = run_libra_command(&["blame", "HEAD", "no-such-file.txt"], p);
+    assert!(!missing_path.status.success(), "AC4 must fail");
+    assert!(missing_path.stdout.is_empty(), "AC4 zero stdout");
+    let (missing_stderr, missing_report) = parse_cli_error_stderr(&missing_path.stderr);
+    assert_eq!(missing_report.error_code, "LBR-CLI-003");
+    assert!(
+        missing_stderr.contains("file 'no-such-file.txt' not found in revision 'HEAD'"),
+        "AC4 expected path error, got: {missing_stderr}"
+    );
+
+    // AC5: arg1 is not a revision and legacy arg2 is invalid -> reports error.
+    let bad_legacy = run_libra_command(&["blame", "legacy.txt", "no-such-rev"], p);
+    assert!(!bad_legacy.status.success(), "AC5 legacy bad rev must fail");
+    assert!(bad_legacy.stdout.is_empty(), "AC5 zero stdout");
+    let (bad_legacy_stderr, bad_legacy_report) = parse_cli_error_stderr(&bad_legacy.stderr);
+    assert_eq!(bad_legacy_report.error_code, "LBR-CLI-003");
+    assert!(
+        bad_legacy_stderr.contains("invalid revision: 'no-such-rev'"),
+        "AC5 expected invalid revision for arg2, got: {bad_legacy_stderr}"
+    );
+
+    let bad_git = run_libra_command(&["blame", "no-such-rev", "legacy.txt"], p);
+    assert!(!bad_git.status.success(), "AC5 bad git rev must fail");
+    assert!(bad_git.stdout.is_empty(), "AC5 bad git rev zero stdout");
+    let (bad_git_stderr, bad_git_report) = parse_cli_error_stderr(&bad_git.stderr);
+    assert_eq!(bad_git_report.error_code, "LBR-CLI-003");
+    assert!(
+        bad_git_stderr.contains("invalid revision: 'no-such-rev'"),
+        "AC5 expected invalid revision for arg1, got: {bad_git_stderr}"
+    );
+
+    // SHA-256 subprocess isolation check: bare `<rev> <file>` and `<rev> -- <file>`.
+    let sha256_repo = tempdir().expect("tempdir sha256");
+    let s256 = sha256_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format", "sha256"], s256),
+        "init sha256",
+    );
+    configure_identity_via_cli(s256);
+    fs::write(s256.join("s.txt"), "sha256-line\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], s256), "add sha256");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sha256 init", "--no-verify"], s256),
+        "commit sha256",
+    );
+    let s256_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], s256).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(s256_oid.len(), 64);
+
+    let s256_bare = run_libra_command(&["--json", "blame", "HEAD", "s.txt"], s256);
+    assert_cli_success(&s256_bare, "sha256 blame HEAD s.txt");
+    let s256_json = parse_json_stdout(&s256_bare);
+    assert_eq!(s256_json["data"]["revision"], s256_oid);
+    assert_eq!(s256_json["data"]["file"], "s.txt");
 }

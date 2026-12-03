@@ -7,14 +7,24 @@
 //! and other full-path options stay on `sort_rev_list_commits` (ADR-BRL-02
 //! asymmetry vs `log`, which still walks date-priority when ineligible).
 
-use git_internal::internal::object::commit::Commit;
+use std::{collections::HashMap, path::PathBuf};
 
-use super::RevListArgs;
+use git_internal::{
+    hash::ObjectHash,
+    internal::object::{commit::Commit, tree::TreeItemMode},
+};
+
+use super::{
+    RevListArgs,
+    rev_list_objects::{
+        ObjectWalkBudget, ObjectWalkSource, collect_tree_entries_bounded, object_load_cli_error,
+    },
+};
 use crate::{
-    command::log,
     internal::{
         config::{LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict},
         log::date_parser::parse_date,
+        shallow::ShallowSet,
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -228,14 +238,24 @@ pub(super) fn commit_matches_message(
         .any(|pattern| pattern.is_match(message).unwrap_or(false))
 }
 
-pub(super) async fn filter_commits_by_pathspecs(
+const PATHSPEC_FILTER_CONTEXT: &str = "rev-list pathspec filter";
+
+pub(super) fn filter_commits_by_pathspecs<S: ObjectWalkSource>(
     commits: Vec<Commit>,
     pathspecs: &[String],
+    source: &S,
+    budget: &mut ObjectWalkBudget,
 ) -> CliResult<Vec<Commit>> {
     if pathspecs.is_empty() {
         return Ok(commits);
     }
 
+    let shallow = ShallowSet::load().map_err(|error| {
+        CliError::fatal(error.to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(128)
+            .with_hint(error.hint())
+    })?;
     let filters = pathspecs
         .iter()
         .map(util::to_workdir_path)
@@ -243,13 +263,89 @@ pub(super) async fn filter_commits_by_pathspecs(
     let mut filtered = Vec::new();
 
     for commit in commits {
-        let changes = log::get_changed_files_for_commit(&commit, &filters).await?;
-        if !changes.is_empty() {
+        if commit_changes_matching_pathspecs(source, &commit, &filters, &shallow, budget)? {
             filtered.push(commit);
         }
     }
 
     Ok(filtered)
+}
+
+pub(super) fn commit_changes_matching_pathspecs<S: ObjectWalkSource>(
+    source: &S,
+    commit: &Commit,
+    filters: &[PathBuf],
+    shallow: &ShallowSet,
+    budget: &mut ObjectWalkBudget,
+) -> CliResult<bool> {
+    let (new_entries, new_frame_bytes) = collect_tree_entries_bounded(
+        source,
+        &commit.tree_id,
+        true,
+        budget,
+        PATHSPEC_FILTER_CONTEXT,
+    )?;
+    let (old_entries, old_frame_bytes) = if let Some(parent_id) = shallow
+        .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+        .first()
+    {
+        let commit_limit = match budget.commit_read_limit(PATHSPEC_FILTER_CONTEXT) {
+            Ok(limit) => limit,
+            Err(err) => {
+                budget.release_frame(new_frame_bytes);
+                return Err(err);
+            }
+        };
+        let loaded_parent = match source.load_commit_local(parent_id, commit_limit) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                budget.release_frame(new_frame_bytes);
+                return Err(object_load_cli_error("commit", parent_id, None, error));
+            }
+        };
+        if let Err(err) = budget.charge_decoded(loaded_parent.raw_bytes, PATHSPEC_FILTER_CONTEXT) {
+            budget.release_frame(new_frame_bytes);
+            return Err(err);
+        }
+        match collect_tree_entries_bounded(
+            source,
+            &loaded_parent.commit.tree_id,
+            true,
+            budget,
+            PATHSPEC_FILTER_CONTEXT,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                budget.release_frame(new_frame_bytes);
+                return Err(err);
+            }
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let matches = |path: &PathBuf| {
+        filters.is_empty()
+            || filters
+                .iter()
+                .any(|filter| util::is_sub_path(path.as_path(), filter))
+    };
+    let old_map: HashMap<PathBuf, (TreeItemMode, ObjectHash)> = old_entries
+        .into_iter()
+        .filter(|(path, _, _)| matches(path))
+        .map(|(path, mode, oid)| (path, (mode, oid)))
+        .collect();
+    let new_map: HashMap<PathBuf, (TreeItemMode, ObjectHash)> = new_entries
+        .into_iter()
+        .filter(|(path, _, _)| matches(path))
+        .map(|(path, mode, oid)| (path, (mode, oid)))
+        .collect();
+    let changed = old_map != new_map;
+    drop(old_map);
+    drop(new_map);
+    budget.release_frame(old_frame_bytes);
+    budget.release_frame(new_frame_bytes);
+    Ok(changed)
 }
 
 pub(super) fn commit_matches_parent_count(commit: &Commit, filter: ParentCountFilter) -> bool {

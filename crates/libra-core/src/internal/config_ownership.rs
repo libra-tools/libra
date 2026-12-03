@@ -267,6 +267,37 @@ pub const CODE_AGENT_TABLE_OWNERSHIP: &[(&str, ConfigOwner)] = &[
         "agent_bridge_link_relations_down_guard",
         ConfigOwner::RepositoryWithWorkspaceSessionScope,
     ),
+    // MCP durable store (plan-20261019 MC-03): repository-scoped tables with
+    // an independent keyspace from `agent_bridge_*` plus its migration down guard.
+    (
+        "agent_mcp_session",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    (
+        "agent_mcp_operation",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    (
+        "agent_mcp_checkpoint",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    (
+        "agent_mcp_link",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    (
+        "agent_mcp_intent",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    (
+        "agent_mcp_lease",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
+    ("agent_mcp_usage", ConfigOwner::Repository),
+    (
+        "agent_mcp_store_down_guard",
+        ConfigOwner::RepositoryWithWorkspaceSessionScope,
+    ),
     (
         "agent_subagent_content_claim",
         ConfigOwner::RepositoryWithWorkspaceSessionScope,
@@ -361,6 +392,12 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
         source_path: "crates/libra-ai/src/mcp_server/exec.rs",
         static_name: "SLOTS",
         discipline: "process-local count of free MCP read-worker slots; holds no repository state",
+    },
+    ProcessCacheSurface {
+        source_path: "crates/libra-ai/src/mcp_server/rate.rs",
+        static_name: "TOOL_CALL_LIMITER",
+        discipline: "process-local token bucket limiting MCP tools/call rate (10/s, burst 20); \
+                     holds no repository state",
     },
     ProcessCacheSurface {
         source_path: "crates/libra-ai/src/authorized_read.rs",

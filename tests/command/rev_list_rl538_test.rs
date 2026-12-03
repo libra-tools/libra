@@ -213,6 +213,29 @@ fn expected_i_json(msg: &str) -> serde_json::Value {
     })
 }
 
+fn expected_c_json(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-002",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "error",
+        "message": msg,
+    })
+}
+
+fn expected_x_json(msg: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-UNSUPPORTED-001",
+        "category": "internal",
+        "exit_code": 128,
+        "severity": "error",
+        "message": msg,
+        "hints": [hint],
+    })
+}
+
 /// GC-RL-05 refusal gate family generator.
 /// - U / T / I expand into 7 independent single-predicate test functions
 ///   (`__msg`, `__code`, `__exit`, `__stdout`, `__json`, `__machine_lines`, `__machine_json`).
@@ -543,6 +566,176 @@ macro_rules! rl_refusal_gates {
             let parsed: serde_json::Value = serde_json::from_str(line)
                 .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
             assert_eq!(parsed, expected_i_json($msg));
+        }
+    };
+    (
+        C,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        $msg:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-CLI-002", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run(&["--json", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_c_json($msg));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_c_json($msg));
+        }
+    };
+    (
+        X,
+        ($fn_msg:ident, $fn_code:ident, $fn_exit:ident, $fn_stdout:ident, $fn_json:ident, $fn_mlines:ident, $fn_mjson:ident, $fn_hint:ident),
+        $fixture:expr,
+        [$($arg:expr),+ $(,)?],
+        $msg:expr,
+        $hint:expr
+    ) => {
+        #[test]
+        fn $fn_msg() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("error: {}", $msg), "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_code() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-UNSUPPORTED-001", "stderr was:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_exit() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr was:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn $fn_stdout() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        fn $fn_json() {
+            let fx = $fixture;
+            let out = fx.run(&["--json", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|err| panic!("invalid --json stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_x_json($msg, $hint));
+        }
+
+        #[test]
+        fn $fn_mlines() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 stderr line, got:\n{stderr}");
+        }
+
+        #[test]
+        fn $fn_mjson() {
+            let fx = $fixture;
+            let out = fx.run(&["--machine", $($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid --machine stderr ({err}):\n{stderr}"));
+            assert_eq!(parsed, expected_x_json($msg, $hint));
+        }
+
+        #[test]
+        fn $fn_hint() {
+            let fx = $fixture;
+            let out = fx.run(&[$($arg),+]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {}", $hint);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one '{expected}' line, stderr was:\n{stderr}"
+            );
         }
     };
 }
@@ -3087,4 +3280,1887 @@ fn rl07_unreadable_loose_ref_fails_closed_unix() {
             "expected LBR-IO-001 for {args:?}, got:\n{stderr}"
         );
     }
+}
+
+// ===========================================================================
+// RL-08: `--exclude-hidden=<section>` (69 integration gates)
+// ===========================================================================
+
+fn rl_f6_with_garbage_system_config() -> RlFixture {
+    let fx = rl_f6();
+    fs::write(&fx.system_db, "garbage").expect("write garbage system db");
+    fx
+}
+
+fn rl_f6_with_garbage_global_config() -> RlFixture {
+    let fx = rl_f6();
+    fs::write(&fx.global_db, "garbage").expect("write garbage global db");
+    fx
+}
+
+fn rl_f6_with_future_global_schema() -> RlFixture {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&[
+            "config",
+            "set",
+            "--global",
+            "transfer.hideRefs",
+            "refs/heads/feat",
+        ]),
+        "config set --global transfer.hideRefs",
+    );
+    let url = format!("sqlite://{}?mode=rw", fx.global_db.display());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async {
+        let conn = Database::connect(&url)
+            .await
+            .expect("connect to global config db");
+        conn.execute_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)".to_string(),
+        ))
+        .await
+        .expect("ensure schema_versions table");
+        conn.execute_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "INSERT INTO schema_versions (version, name, applied_at) VALUES (2099010101, 'future-reader', '2000-01-01T00:00:00Z')".to_string(),
+        ))
+        .await
+        .expect("insert future-reader schema receipt");
+        conn.close().await.expect("close global config db");
+    });
+    fx
+}
+
+// 2 U-type refusal families (14 gates)
+rl_refusal_gates!(
+    U,
+    (
+        rl08_bad_section__msg,
+        rl08_bad_section__code,
+        rl08_bad_section__exit,
+        rl08_bad_section__stdout,
+        rl08_bad_section__json,
+        rl08_bad_section__machine_lines,
+        rl08_bad_section__machine_json
+    ),
+    rl_f6(),
+    ["rev-list", "--exclude-hidden=bogus", "--all"],
+    "unsupported section for hidden refs: bogus"
+);
+
+rl_refusal_gates!(
+    U,
+    (
+        rl08_twice__msg,
+        rl08_twice__code,
+        rl08_twice__exit,
+        rl08_twice__stdout,
+        rl08_twice__json,
+        rl08_twice__machine_lines,
+        rl08_twice__machine_json
+    ),
+    rl_f6(),
+    [
+        "rev-list",
+        "--exclude-hidden=fetch",
+        "--exclude-hidden=fetch",
+        "--all",
+    ],
+    "--exclude-hidden= passed more than once"
+);
+
+// 3 C-type refusal families (21 gates)
+rl_refusal_gates!(
+    C,
+    (
+        rl08_then_branches__msg,
+        rl08_then_branches__code,
+        rl08_then_branches__exit,
+        rl08_then_branches__stdout,
+        rl08_then_branches__json,
+        rl08_then_branches__machine_lines,
+        rl08_then_branches__machine_json
+    ),
+    rl_f6(),
+    ["rev-list", "--exclude-hidden=fetch", "--branches"],
+    "options '--exclude-hidden' and '--branches' cannot be used together"
+);
+
+rl_refusal_gates!(
+    C,
+    (
+        rl08_then_tags__msg,
+        rl08_then_tags__code,
+        rl08_then_tags__exit,
+        rl08_then_tags__stdout,
+        rl08_then_tags__json,
+        rl08_then_tags__machine_lines,
+        rl08_then_tags__machine_json
+    ),
+    rl_f6(),
+    ["rev-list", "--exclude-hidden=fetch", "--tags"],
+    "options '--exclude-hidden' and '--tags' cannot be used together"
+);
+
+rl_refusal_gates!(
+    C,
+    (
+        rl08_then_remotes__msg,
+        rl08_then_remotes__code,
+        rl08_then_remotes__exit,
+        rl08_then_remotes__stdout,
+        rl08_then_remotes__json,
+        rl08_then_remotes__machine_lines,
+        rl08_then_remotes__machine_json
+    ),
+    rl_f6(),
+    ["rev-list", "--exclude-hidden=fetch", "--remotes"],
+    "options '--exclude-hidden' and '--remotes' cannot be used together"
+);
+
+// 3 I-type refusal families (21 gates)
+rl_refusal_gates!(
+    I,
+    (
+        rl08_system_config_unreadable__msg,
+        rl08_system_config_unreadable__code,
+        rl08_system_config_unreadable__exit,
+        rl08_system_config_unreadable__stdout,
+        rl08_system_config_unreadable__json,
+        rl08_system_config_unreadable__machine_lines,
+        rl08_system_config_unreadable__machine_json
+    ),
+    rl_f6_with_garbage_system_config(),
+    ["rev-list", "--exclude-hidden=fetch", "--all"],
+    [],
+    "failed to read hideRefs configuration from system config"
+);
+
+rl_refusal_gates!(
+    I,
+    (
+        rl08_global_config_unreadable__msg,
+        rl08_global_config_unreadable__code,
+        rl08_global_config_unreadable__exit,
+        rl08_global_config_unreadable__stdout,
+        rl08_global_config_unreadable__json,
+        rl08_global_config_unreadable__machine_lines,
+        rl08_global_config_unreadable__machine_json
+    ),
+    rl_f6_with_garbage_global_config(),
+    ["rev-list", "--exclude-hidden=fetch", "--all"],
+    [],
+    "failed to read hideRefs configuration from global config"
+);
+
+rl_refusal_gates!(
+    I,
+    (
+        rl08_global_config_newer_schema__msg,
+        rl08_global_config_newer_schema__code,
+        rl08_global_config_newer_schema__exit,
+        rl08_global_config_newer_schema__stdout,
+        rl08_global_config_newer_schema__json,
+        rl08_global_config_newer_schema__machine_lines,
+        rl08_global_config_newer_schema__machine_json
+    ),
+    rl_f6_with_future_global_schema(),
+    ["rev-list", "--exclude-hidden=fetch", "--all"],
+    [],
+    "failed to read hideRefs configuration from global config"
+);
+
+// 13 integration success gates
+#[test]
+fn rl08_all_includes_f1() {
+    let fx = rl_f6();
+    let f1 = fx.rev_parse("feat");
+    let out = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&out, "rev-list --all");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line == f1),
+        "expected --all to include f1 ({f1}), got:\n{stdout}"
+    );
+}
+
+#[test]
+fn rl08_global_only_hide() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&[
+            "config",
+            "set",
+            "--global",
+            "transfer.hideRefs",
+            "refs/heads/feat",
+        ]),
+        "config set --global transfer.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/feat", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/feat --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_system_only_hide() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&[
+            "config",
+            "set",
+            "--system",
+            "fetch.hideRefs",
+            "refs/heads/feat",
+        ]),
+        "config set --system fetch.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/feat", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/feat --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_unconfigured() {
+    let fx = rl_f6();
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_transfer() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "transfer.hideRefs", "refs/heads/feat"]),
+        "config set transfer.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/feat", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/feat --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_section() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "fetch.hideRefs", "refs/heads/feat"]),
+        "config set fetch.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/feat", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/feat --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_other_section_ignored() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "receive.hideRefs", "refs/heads/feat"]),
+        "config set receive.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_negation() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "transfer.hideRefs", "refs/heads/feat"]),
+        "config set transfer.hideRefs",
+    );
+    assert_cli_success(
+        &fx.run(&["config", "set", "fetch.hideRefs", "!refs/heads/feat"]),
+        "config set fetch.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_trailing_slash() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "transfer.hideRefs", "refs/heads/sub/"]),
+        "config set transfer.hideRefs refs/heads/sub/",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/sub/*", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/sub/* --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_uploadpack() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "uploadpack.hideRefs", "refs/heads/feat"]),
+        "config set uploadpack.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=uploadpack", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=uploadpack --all");
+    let expected = fx.run(&["rev-list", "--exclude=refs/heads/feat", "--all"]);
+    assert_cli_success(&expected, "rev-list --exclude=refs/heads/feat --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_not_all() {
+    let fx = rl_f6();
+    let out = fx.run(&[
+        "rev-list",
+        "--all",
+        "--exclude-hidden=fetch",
+        "--not",
+        "--all",
+    ]);
+    assert_cli_success(&out, "rev-list --all --exclude-hidden=fetch --not --all");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl08_repeated_values() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&["config", "set", "transfer.hideRefs", "refs/heads/feat"]),
+        "config set transfer.hideRefs",
+    );
+    assert_cli_success(
+        &fx.run(&[
+            "config",
+            "set",
+            "--add",
+            "transfer.hideRefs",
+            "!refs/heads/feat",
+        ]),
+        "config set --add transfer.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl08_global_hide_local_unhide() {
+    let fx = rl_f6();
+    assert_cli_success(
+        &fx.run(&[
+            "config",
+            "set",
+            "--global",
+            "transfer.hideRefs",
+            "refs/heads/feat",
+        ]),
+        "config set --global transfer.hideRefs",
+    );
+    assert_cli_success(
+        &fx.run(&["config", "set", "fetch.hideRefs", "!refs/heads/feat"]),
+        "config set fetch.hideRefs",
+    );
+    let actual = fx.run(&["rev-list", "--exclude-hidden=fetch", "--all"]);
+    assert_cli_success(&actual, "rev-list --exclude-hidden=fetch --all");
+    let expected = fx.run(&["rev-list", "--all"]);
+    assert_cli_success(&expected, "rev-list --all");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+// --- RL-09: Non-commit endpoints & Git pending object order (11 integration gates) ---
+
+const G2_ROOT_TWO: &str = "4158b467b3785792a82c1d90816426808b0558c2";
+const G2_TREE_FOO: &str = "df2b8fc99e1c1d4dbc0a854d9f72157f1d6ea078";
+const G2_BLOB_EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const G2_BLOB_UNWANTED: &str = "637f0347d31dad180d6fc7f6720c187b05a8754c";
+const G2_BLOB_WANTED: &str = "ac3e272b72bbf89def8657766b855d0656630ed4";
+const G2_ROOT_ONE: &str = "94cb0eb5dd7d7427095bdce335effc1f13582448";
+
+/// Return `<TAG>`: the tag object OID of `refs/tags/v1.0` from `libra show-ref` (GC-RL-04).
+fn rl_f2_tag_oid(fx: &RlFixture) -> String {
+    let out = fx.run(&["show-ref"]);
+    assert_cli_success(&out, "show-ref");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let oid = parts.next()?;
+            let name = parts.next()?;
+            (name == "refs/tags/v1.0").then(|| oid.to_string())
+        })
+        .expect("refs/tags/v1.0 must exist in show-ref output")
+}
+
+#[test]
+fn rl09_tree_tip() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--objects", "HEAD^{tree}"]);
+    assert_cli_success(&out, "rev-list --objects HEAD^{tree}");
+    let expected = format!(
+        "{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl09_tree_uninteresting() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--objects", "^HEAD^{tree}", "HEAD^{tree}"]);
+    assert_cli_success(&out, "rev-list --objects ^HEAD^{tree} HEAD^{tree}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl09_non_commit_without_objects() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "HEAD^{tree}", "HEAD:wanted_file"]);
+    assert_cli_success(&out, "rev-list HEAD^{tree} HEAD:wanted_file");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl09_count_tree() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--count", "--objects", "HEAD^{tree}"]);
+    assert_cli_success(&out, "rev-list --count --objects HEAD^{tree}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+}
+
+#[test]
+fn rl09_blob_tip() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--objects", "HEAD:wanted_file"]);
+    assert_cli_success(&out, "rev-list --objects HEAD:wanted_file");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{G2_BLOB_WANTED} wanted_file\n")
+    );
+}
+
+#[test]
+fn rl09_pending_order() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "HEAD", "HEAD:foo"]);
+    assert_cli_success(&out, "rev-list --objects HEAD HEAD:foo");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_ROOT_TWO} \n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl09_tag_object() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let tag = rl_f2_tag_oid(&fx);
+    let out = fx.run(&["rev-list", "--objects", "v1.0"]);
+    assert_cli_success(&out, "rev-list --objects v1.0");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{tag} v1.0\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl09_exclude_subtree() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "^HEAD:foo", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects ^HEAD:foo HEAD");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_ROOT_TWO} \n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl09_tag_raw_oid() {
+    let fx = rl_f2();
+    let tag = rl_f2_tag_oid(&fx);
+    let out = fx.run(&["rev-list", "--objects", &tag]);
+    assert_cli_success(&out, "rev-list --objects <TAG>");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected_line = format!("{tag} v1.0");
+    assert!(
+        stdout.lines().any(|line| line == expected_line),
+        "expected line '{expected_line}' in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn rl09_tag_alias_ref() {
+    let fx = rl_f2();
+    let tag = rl_f2_tag_oid(&fx);
+    assert_cli_success(
+        &fx.run(&["update-ref", "refs/tags/alias", &tag]),
+        "update-ref refs/tags/alias <TAG>",
+    );
+    let out = fx.run(&["rev-list", "--objects", "alias"]);
+    assert_cli_success(&out, "rev-list --objects alias");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected_line = format!("{tag} v1.0");
+    assert!(
+        stdout.lines().any(|line| line == expected_line),
+        "expected stored tag name '{expected_line}' in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn rl09_tag_chain() {
+    let fx = rl_f2();
+    let tag = rl_f2_tag_oid(&fx);
+    let raw_outer = format!(
+        "object {tag}\ntype tag\ntag outer\ntagger RL Tester <rl@example.com> 1700000200 +0000\n\nouter tag\n"
+    );
+    let outer_out = fx.run_with_stdin(&["hash-object", "-t", "tag", "-w", "--stdin"], &raw_outer);
+    assert_cli_success(&outer_out, "hash-object -t tag -w --stdin");
+    let outer = String::from_utf8_lossy(&outer_out.stdout)
+        .trim()
+        .to_string();
+
+    let out = fx.run(&["rev-list", "--objects", &outer]);
+    assert_cli_success(&out, "rev-list --objects <OUTER>");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let outer_line = format!("{outer} outer");
+    let inner_line = format!("{tag} v1.0");
+    let outer_pos = lines
+        .iter()
+        .position(|&line| line == outer_line)
+        .expect("outer tag line must appear");
+    let inner_pos = lines
+        .iter()
+        .position(|&line| line == inner_line)
+        .expect("inner tag line must appear");
+    assert!(
+        outer_pos < inner_pos,
+        "expected outer tag ({outer_pos}) before inner tag ({inner_pos}) in:\n{stdout}"
+    );
+}
+
+// --- RL-10: `--indexed-objects` (8 integration gates) ---
+
+/// GC-RL-04 fixture `rl_f8()`: merge conflict leaving `f` at stages 1/2/3.
+fn rl_f8() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f8 tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let fx = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(&fx.run(&["init"]), "init rl_f8");
+    fs::write(fx.repo_dir.join("f"), "base\n").expect("write base f");
+    assert_cli_success(&fx.run(&["add", "f"]), "add base f");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "base", "--no-verify"], 1_700_000_000),
+        "commit base",
+    );
+
+    assert_cli_success(&fx.run(&["switch", "-c", "other"]), "switch -c other");
+    fs::write(fx.repo_dir.join("f"), "theirs\n").expect("write theirs f");
+    assert_cli_success(&fx.run(&["add", "f"]), "add theirs f");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "theirs", "--no-verify"], 1_700_000_100),
+        "commit theirs",
+    );
+
+    assert_cli_success(&fx.run(&["switch", "main"]), "switch main");
+    fs::write(fx.repo_dir.join("f"), "ours\n").expect("write ours f");
+    assert_cli_success(&fx.run(&["add", "f"]), "add ours f");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "ours", "--no-verify"], 1_700_000_200),
+        "commit ours",
+    );
+
+    let merge = fx.run_with_dates(&["merge", "other"], 1_700_000_300);
+    assert!(
+        !merge.status.success(),
+        "expected merge conflict in rl_f8 fixture"
+    );
+    fx
+}
+
+#[test]
+fn rl10_staged_new_file() {
+    let fx = rl_f2();
+    fs::write(fx.repo_dir.join("newf"), "x\n").expect("write newf");
+    assert_cli_success(&fx.run(&["add", "newf"]), "add newf");
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = format!(
+        "{G2_BLOB_EMPTY} foo/file\n\
+587be6b4c3f93f93c489c0111bba5596147a26cb newf\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl10_clean_index() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = format!(
+        "{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl10_without_objects() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --indexed-objects");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl10_negate() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&[
+        "rev-list",
+        "-1",
+        "--objects",
+        "HEAD",
+        "--not",
+        "--indexed-objects",
+    ]);
+    assert_cli_success(&out, "rev-list -1 --objects HEAD --not --indexed-objects");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{head}\n"));
+}
+
+#[test]
+fn rl10_duplicate_blob() {
+    let fx = rl_f2();
+    fs::write(fx.repo_dir.join("dup"), "content1\n").expect("write dup");
+    assert_cli_success(&fx.run(&["add", "dup"]), "add dup");
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = format!(
+        "{G2_BLOB_WANTED} dup\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl10_intent_to_add_root() {
+    let fx = rl_f2();
+    fs::write(fx.repo_dir.join("a_new"), "pending\n").expect("write a_new");
+    assert_cli_success(&fx.run(&["add", "-N", "a_new"]), "add -N a_new");
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = format!(
+        "{G2_BLOB_EMPTY} a_new\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl10_intent_to_add_subdir() {
+    let fx = rl_f2();
+    fs::write(fx.repo_dir.join("foo/new"), "pending\n").expect("write foo/new");
+    assert_cli_success(&fx.run(&["add", "-N", "foo/new"]), "add -N foo/new");
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = format!(
+        "{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl10_conflict_stages() {
+    let fx = rl_f8();
+    let out = fx.run(&["rev-list", "--objects", "--indexed-objects"]);
+    assert_cli_success(&out, "rev-list --objects --indexed-objects");
+    let expected = "\
+df967b96a579e45a18b8251732d16804b2e56a55 f\n\
+b19a1e93bec1317dc6097229e12afaffbfa74dc2 f\n\
+950b81b7eee953d050aa05a641f8e056c85dd1bd f\n";
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+// --- RL-11: `--in-commit-order` (6 integration gates) ---
+
+#[test]
+fn rl11_interleaved() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--in-commit-order", "--objects", "HEAD"]);
+    assert_cli_success(&out, "rev-list --in-commit-order --objects HEAD");
+    let expected = format!(
+        "{head}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{head_prev}\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl11_reverse() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--in-commit-order",
+        "--objects",
+        "--reverse",
+        "HEAD",
+    ]);
+    assert_cli_success(&out, "rev-list --in-commit-order --objects --reverse HEAD");
+    let expected = format!(
+        "{head_prev}\n\
+{G2_ROOT_ONE} \n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{head}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl11_pending_after_first() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--in-commit-order",
+        "--objects",
+        "HEAD",
+        "HEAD:foo",
+    ]);
+    assert_cli_success(&out, "rev-list --in-commit-order --objects HEAD HEAD:foo");
+    let expected = format!(
+        "{head}\n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_ROOT_TWO} \n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{head_prev}\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl11_tag_after_first() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let tag = rl_f2_tag_oid(&fx);
+    let out = fx.run(&["rev-list", "--in-commit-order", "--objects", "v1.0"]);
+    assert_cli_success(&out, "rev-list --in-commit-order --objects v1.0");
+    let expected = format!(
+        "{head}\n\
+{tag} v1.0\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{head_prev}\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl11_no_objects() {
+    let fx = rl_f2();
+    let actual = fx.run(&["rev-list", "--in-commit-order", "HEAD"]);
+    assert_cli_success(&actual, "rev-list --in-commit-order HEAD");
+    let expected = fx.run(&["rev-list", "HEAD"]);
+    assert_cli_success(&expected, "rev-list HEAD");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl11_count() {
+    let fx = rl_f2();
+    let out = fx.run(&[
+        "rev-list",
+        "--in-commit-order",
+        "--count",
+        "--objects",
+        "HEAD",
+    ]);
+    assert_cli_success(&out, "rev-list --in-commit-order --count --objects HEAD");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n");
+}
+
+// --- RL-12: `--filter=<spec>`, `--no-filter`, `--filter-provided-objects` (85 refusal + 25 success = 110 gates) ---
+
+const RL12_HINT_SPARSE_OID: &str = "use blob:none, blob:limit, tree:<depth> or object:type filters";
+
+rl_refusal_gates!(
+    U,
+    (
+        rl12_bogus__msg,
+        rl12_bogus__code,
+        rl12_bogus__exit,
+        rl12_bogus__stdout,
+        rl12_bogus__json,
+        rl12_bogus__machine_lines,
+        rl12_bogus__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=bogus", "HEAD"],
+    "invalid filter-spec 'bogus'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_limit_bad__msg,
+        rl12_limit_bad__code,
+        rl12_limit_bad__exit,
+        rl12_limit_bad__stdout,
+        rl12_limit_bad__json,
+        rl12_limit_bad__machine_lines,
+        rl12_limit_bad__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=blob:limit=x", "HEAD"],
+    "invalid filter-spec 'blob:limit=x'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_limit_negative__msg,
+        rl12_limit_negative__code,
+        rl12_limit_negative__exit,
+        rl12_limit_negative__stdout,
+        rl12_limit_negative__json,
+        rl12_limit_negative__machine_lines,
+        rl12_limit_negative__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=blob:limit=-1", "HEAD"],
+    "invalid filter-spec 'blob:limit=-1'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_empty__msg,
+        rl12_empty__code,
+        rl12_empty__exit,
+        rl12_empty__stdout,
+        rl12_empty__json,
+        rl12_empty__machine_lines,
+        rl12_empty__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=", "HEAD"],
+    "invalid filter-spec ''"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_plus_without_combine__msg,
+        rl12_plus_without_combine__code,
+        rl12_plus_without_combine__exit,
+        rl12_plus_without_combine__stdout,
+        rl12_plus_without_combine__json,
+        rl12_plus_without_combine__machine_lines,
+        rl12_plus_without_combine__machine_json
+    ),
+    rl_f2(),
+    [
+        "rev-list",
+        "--objects",
+        "--filter=blob:none+object:type=tree",
+        "HEAD"
+    ],
+    "invalid filter-spec 'blob:none+object:type=tree'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_tree_bad__msg,
+        rl12_tree_bad__code,
+        rl12_tree_bad__exit,
+        rl12_tree_bad__stdout,
+        rl12_tree_bad__json,
+        rl12_tree_bad__machine_lines,
+        rl12_tree_bad__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=tree:x", "HEAD"],
+    "expected 'tree:<depth>'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_tree_negative__msg,
+        rl12_tree_negative__code,
+        rl12_tree_negative__exit,
+        rl12_tree_negative__stdout,
+        rl12_tree_negative__json,
+        rl12_tree_negative__machine_lines,
+        rl12_tree_negative__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=tree:-1", "HEAD"],
+    "expected 'tree:<depth>'"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_type_bad__msg,
+        rl12_type_bad__code,
+        rl12_type_bad__exit,
+        rl12_type_bad__stdout,
+        rl12_type_bad__json,
+        rl12_type_bad__machine_lines,
+        rl12_type_bad__machine_json
+    ),
+    rl_f2(),
+    [
+        "rev-list",
+        "--objects",
+        "--filter=object:type=bogus",
+        "HEAD"
+    ],
+    "'bogus' for 'object:type=<type>' is not a valid object type"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_combine_empty__msg,
+        rl12_combine_empty__code,
+        rl12_combine_empty__exit,
+        rl12_combine_empty__stdout,
+        rl12_combine_empty__json,
+        rl12_combine_empty__machine_lines,
+        rl12_combine_empty__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=combine:", "HEAD"],
+    "expected something after combine:"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_sparse_path__msg,
+        rl12_sparse_path__code,
+        rl12_sparse_path__exit,
+        rl12_sparse_path__stdout,
+        rl12_sparse_path__json,
+        rl12_sparse_path__machine_lines,
+        rl12_sparse_path__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--objects", "--filter=sparse:path=x", "HEAD"],
+    "sparse:path filters support has been dropped"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl12_requires_objects__msg,
+        rl12_requires_objects__code,
+        rl12_requires_objects__exit,
+        rl12_requires_objects__stdout,
+        rl12_requires_objects__json,
+        rl12_requires_objects__machine_lines,
+        rl12_requires_objects__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "--filter=blob:none", "HEAD"],
+    "object filtering requires --objects"
+);
+rl_refusal_gates!(
+    X,
+    (
+        rl12_sparse_oid__msg,
+        rl12_sparse_oid__code,
+        rl12_sparse_oid__exit,
+        rl12_sparse_oid__stdout,
+        rl12_sparse_oid__json,
+        rl12_sparse_oid__machine_lines,
+        rl12_sparse_oid__machine_json,
+        rl12_sparse_oid__hint
+    ),
+    rl_f2(),
+    [
+        "rev-list",
+        "--objects",
+        "--filter=sparse:oid=HEAD:wanted_file",
+        "HEAD~1"
+    ],
+    "--filter=sparse:oid=HEAD:wanted_file is not supported by libra rev-list",
+    RL12_HINT_SPARSE_OID
+);
+
+/// GC-RL-04 fixture `rl_f9()`: single commit where `a/b/x` and `z/x` share the
+/// exact same subtree OID `ab69b4abf3bb84d4e268bd42d84e4a9a5e242bd3`.
+fn rl_f9() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f9 tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let fx = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(&fx.run(&["init"]), "init rl_f9");
+    fs::create_dir_all(fx.repo_dir.join("a/b")).expect("create a/b");
+    fs::create_dir_all(fx.repo_dir.join("z")).expect("create z");
+    fs::write(fx.repo_dir.join("a/b/x"), "x\n").expect("write a/b/x");
+    fs::write(fx.repo_dir.join("z/x"), "x\n").expect("write z/x");
+    assert_cli_success(&fx.run(&["add", "a/b/x", "z/x"]), "add a/b/x z/x");
+    assert_cli_success(
+        &fx.run_with_dates(
+            &["commit", "-m", "shared-tree", "--no-verify"],
+            1_700_000_000,
+        ),
+        "commit shared-tree",
+    );
+    fx
+}
+
+fn rl12_expected_blob_none(fx: &RlFixture) -> String {
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_ROOT_ONE} \n"
+    )
+}
+
+#[test]
+fn rl12_blob_none() {
+    let fx = rl_f2();
+    let expected = rl12_expected_blob_none(&fx);
+    let out = fx.run(&["rev-list", "--objects", "--filter=blob:none", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=blob:none HEAD");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_blob_limit_below() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "--filter=blob:limit=8", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=blob:limit=8 HEAD");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_blob_limit_equal() {
+    let fx = rl_f2();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "--filter=blob:limit=9", "HEAD~1"]);
+    assert_cli_success(&out, "rev-list --objects --filter=blob:limit=9 HEAD~1");
+    let expected = format!("{head_prev}\n{G2_ROOT_ONE} \n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_blob_limit_above() {
+    let fx = rl_f2();
+    let actual = fx.run(&["rev-list", "--objects", "--filter=blob:limit=10", "HEAD~1"]);
+    assert_cli_success(&actual, "rev-list --objects --filter=blob:limit=10 HEAD~1");
+    let expected = fx.run(&["rev-list", "--objects", "HEAD~1"]);
+    assert_cli_success(&expected, "rev-list --objects HEAD~1");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl12_blob_limit_unit() {
+    let fx = rl_f2();
+    let actual = fx.run(&["rev-list", "--objects", "--filter=blob:limit=1K", "HEAD"]);
+    assert_cli_success(&actual, "rev-list --objects --filter=blob:limit=1K HEAD");
+    let expected = fx.run(&["rev-list", "--objects", "HEAD"]);
+    assert_cli_success(&expected, "rev-list --objects HEAD");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl12_tree0() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "--filter=tree:0", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:0 HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{head}\n{head_prev}\n")
+    );
+}
+
+#[test]
+fn rl12_tree1() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "--filter=tree:1", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:1 HEAD");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_ROOT_TWO} \n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_tree2() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--objects", "--filter=tree:2", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:2 HEAD");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_tree0_provided_tree() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=tree:0",
+        "HEAD",
+        "HEAD:foo",
+    ]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:0 HEAD HEAD:foo");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_tree1_provided_tree() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=tree:1",
+        "HEAD",
+        "HEAD:foo",
+    ]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:1 HEAD HEAD:foo");
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_TREE_FOO} foo\n\
+{G2_BLOB_EMPTY} foo/file\n\
+{G2_ROOT_TWO} \n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_type_tree() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&["rev-list", "--objects", "--filter=object:type=tree", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=object:type=tree HEAD");
+    let expected = format!(
+        "{head}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_type_commit() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=object:type=commit",
+        "HEAD",
+    ]);
+    assert_cli_success(&out, "rev-list --objects --filter=object:type=commit HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{head}\n{head_prev}\n")
+    );
+}
+
+#[test]
+fn rl12_type_tag() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let tag = rl_f2_tag_oid(&fx);
+    let out = fx.run(&["rev-list", "--objects", "--filter=object:type=tag", "v1.0"]);
+    assert_cli_success(&out, "rev-list --objects --filter=object:type=tag v1.0");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{head}\n{tag} v1.0\n")
+    );
+}
+
+#[test]
+fn rl12_provided_tag() {
+    let fx = rl_f2();
+    let tag = rl_f2_tag_oid(&fx);
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter-provided-objects",
+        "--filter=object:type=tag",
+        "v1.0",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter-provided-objects --filter=object:type=tag v1.0",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{tag} v1.0\n")
+    );
+}
+
+#[test]
+fn rl12_provided_blob_kept() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "HEAD",
+        "HEAD:wanted_file",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=blob:none HEAD HEAD:wanted_file",
+    );
+    let expected = format!(
+        "{head}\n\
+{head_prev}\n\
+{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_provided_blob_filtered() {
+    let fx = rl_f2();
+    let expected = rl12_expected_blob_none(&fx);
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "--filter-provided-objects",
+        "HEAD",
+        "HEAD:wanted_file",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=blob:none --filter-provided-objects HEAD HEAD:wanted_file",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_two_filters() {
+    let fx = rl_f2();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:limit=1000",
+        "--filter=object:type=blob",
+        "HEAD~1",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=blob:limit=1000 --filter=object:type=blob HEAD~1",
+    );
+    let expected = format!(
+        "{head_prev}\n\
+{G2_BLOB_UNWANTED} unwanted_file\n\
+{G2_BLOB_WANTED} wanted_file\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_combine() {
+    let fx = rl_f2();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=combine:blob:none+object:type=tree",
+        "HEAD~1",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=combine:blob:none+object:type=tree HEAD~1",
+    );
+    let expected = format!("{head_prev}\n{G2_ROOT_ONE} \n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_no_filter() {
+    let fx = rl_f2();
+    let actual = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "--no-filter",
+        "HEAD~1",
+    ]);
+    assert_cli_success(
+        &actual,
+        "rev-list --objects --filter=blob:none --no-filter HEAD~1",
+    );
+    let expected = fx.run(&["rev-list", "--objects", "HEAD~1"]);
+    assert_cli_success(&expected, "rev-list --objects HEAD~1");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn rl12_count() {
+    let fx = rl_f2();
+    let out = fx.run(&[
+        "rev-list",
+        "--filter=blob:none",
+        "--count",
+        "--objects",
+        "HEAD",
+    ]);
+    assert_cli_success(&out, "rev-list --filter=blob:none --count --objects HEAD");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+}
+
+#[test]
+fn rl12_in_commit_order() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--in-commit-order",
+        "--objects",
+        "--filter=blob:none",
+        "HEAD",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --in-commit-order --objects --filter=blob:none HEAD",
+    );
+    let expected = format!(
+        "{head}\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n\
+{head_prev}\n\
+{G2_ROOT_ONE} \n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_root_tree_collision() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=tree:0",
+        "HEAD",
+        "HEAD^{tree}",
+    ]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:0 HEAD HEAD^{tree}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{head}\n{head_prev}\n")
+    );
+}
+
+#[test]
+fn rl12_blob_after_tree() {
+    let fx = rl_f2();
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "HEAD^{tree}",
+        "HEAD:wanted_file",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=blob:none HEAD^{tree} HEAD:wanted_file",
+    );
+    let expected = format!(
+        "{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_blob_before_tree() {
+    let fx = rl_f2();
+    let out = fx.run(&[
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "HEAD:wanted_file",
+        "HEAD^{tree}",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --objects --filter=blob:none HEAD:wanted_file HEAD^{tree}",
+    );
+    let expected = format!(
+        "{G2_BLOB_WANTED} wanted_file\n\
+{G2_ROOT_TWO} \n\
+{G2_TREE_FOO} foo\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn rl12_tree_revisit_shallower() {
+    let fx = rl_f9();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&["rev-list", "--objects", "--filter=tree:3", "HEAD"]);
+    assert_cli_success(&out, "rev-list --objects --filter=tree:3 HEAD");
+    let expected = format!(
+        "{head}\n\
+ea0350ec1bdf9ee67331e8ffe1753e06fb490817 \n\
+c3d11b97056b899a974f7d526f3bb86c8d299e30 a\n\
+ab69b4abf3bb84d4e268bd42d84e4a9a5e242bd3 a/b\n\
+ab69b4abf3bb84d4e268bd42d84e4a9a5e242bd3 z\n\
+587be6b4c3f93f93c489c0111bba5596147a26cb z/x\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+// --- RL-13: Cherry equivalence scoped to pathspec (8 integration gates) ---
+
+/// GC-RL-04 fixture `rl_f3()`: t6007 shape with strictly increasing commit
+/// timestamps in creation order `A`, `C`, `E`, `B`, `D`, `F` and matching
+/// lightweight tags.
+fn rl_f3() -> RlFixture {
+    let root = tempfile::tempdir().expect("create rl_f3 tempdir");
+    let repo_dir = root.path().join("repo");
+    let home_dir = root.path().join("home");
+    let xdg_dir = root.path().join("xdg");
+    let global_db = root.path().join("global.db");
+    let system_db = root.path().join("system.db");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+
+    let fx = RlFixture {
+        _root: root,
+        repo_dir,
+        home_dir,
+        xdg_dir,
+        global_db,
+        system_db,
+    };
+
+    assert_cli_success(&fx.run(&["init"]), "init rl_f3");
+    // A (main): foo = Hallo
+    fs::write(fx.repo_dir.join("foo"), "Hallo\n").expect("write foo A");
+    assert_cli_success(&fx.run(&["add", "foo"]), "add foo A");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "A", "--no-verify"], 1_700_000_000),
+        "commit A",
+    );
+    assert_cli_success(&fx.run(&["tag", "A"]), "tag A");
+
+    // branch: C (foo = Bello, bar = Cello), E (bar = Dello)
+    assert_cli_success(&fx.run(&["switch", "-c", "branch"]), "switch -c branch");
+    fs::write(fx.repo_dir.join("foo"), "Bello\n").expect("write foo C");
+    fs::write(fx.repo_dir.join("bar"), "Cello\n").expect("write bar C");
+    assert_cli_success(&fx.run(&["add", "foo", "bar"]), "add foo bar C");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "C", "--no-verify"], 1_700_000_100),
+        "commit C",
+    );
+    assert_cli_success(&fx.run(&["tag", "C"]), "tag C");
+
+    fs::write(fx.repo_dir.join("bar"), "Dello\n").expect("write bar E");
+    assert_cli_success(&fx.run(&["add", "bar"]), "add bar E");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "E", "--no-verify"], 1_700_000_200),
+        "commit E",
+    );
+    assert_cli_success(&fx.run(&["tag", "E"]), "tag E");
+
+    // main: B (foo = Bello), D (bar = Cello), F (bar = Nello)
+    assert_cli_success(&fx.run(&["switch", "main"]), "switch main");
+    fs::write(fx.repo_dir.join("foo"), "Bello\n").expect("write foo B");
+    assert_cli_success(&fx.run(&["add", "foo"]), "add foo B");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "B", "--no-verify"], 1_700_000_300),
+        "commit B",
+    );
+    assert_cli_success(&fx.run(&["tag", "B"]), "tag B");
+
+    fs::write(fx.repo_dir.join("bar"), "Cello\n").expect("write bar D");
+    assert_cli_success(&fx.run(&["add", "bar"]), "add bar D");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "D", "--no-verify"], 1_700_000_400),
+        "commit D",
+    );
+    assert_cli_success(&fx.run(&["tag", "D"]), "tag D");
+
+    fs::write(fx.repo_dir.join("bar"), "Nello\n").expect("write bar F");
+    assert_cli_success(&fx.run(&["add", "bar"]), "add bar F");
+    assert_cli_success(
+        &fx.run_with_dates(&["commit", "-m", "F", "--no-verify"], 1_700_000_500),
+        "commit F",
+    );
+    assert_cli_success(&fx.run(&["tag", "F"]), "tag F");
+
+    fx
+}
+
+#[test]
+fn rl13_pick_foo_empty() {
+    let fx = rl_f3();
+    let out = fx.run(&[
+        "rev-list",
+        "--left-right",
+        "--cherry-pick",
+        "B...C",
+        "--",
+        "foo",
+    ]);
+    assert_cli_success(&out, "rev-list --left-right --cherry-pick B...C -- foo");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rl13_pick_bar_b_c() {
+    let fx = rl_f3();
+    let c = fx.rev_parse("C");
+    let out = fx.run(&[
+        "rev-list",
+        "--left-right",
+        "--cherry-pick",
+        "B...C",
+        "--",
+        "bar",
+    ]);
+    assert_cli_success(&out, "rev-list --left-right --cherry-pick B...C -- bar");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!(">{c}\n"));
+}
+
+#[test]
+fn rl13_pick_bar_f_e() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let e = fx.rev_parse("E");
+    let out = fx.run(&[
+        "rev-list",
+        "--left-right",
+        "--cherry-pick",
+        "F...E",
+        "--",
+        "bar",
+    ]);
+    assert_cli_success(&out, "rev-list --left-right --cherry-pick F...E -- bar");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("<{f}\n>{e}\n")
+    );
+}
+
+#[test]
+fn rl13_mark_lr_count() {
+    let fx = rl_f3();
+    let out = fx.run(&[
+        "rev-list",
+        "--cherry-mark",
+        "--left-right",
+        "--count",
+        "F...E",
+        "--",
+        "bar",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --cherry-mark --left-right --count F...E -- bar",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\t1\t2\n");
+}
+
+#[test]
+fn rl13_cherry_count() {
+    let fx = rl_f3();
+    let out = fx.run(&["rev-list", "--cherry", "--count", "F...E", "--", "bar"]);
+    assert_cli_success(&out, "rev-list --cherry --count F...E -- bar");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\t1\n");
+}
+
+#[test]
+fn rl13_mark_count() {
+    let fx = rl_f3();
+    let out = fx.run(&["rev-list", "--cherry-mark", "--count", "F...E", "--", "bar"]);
+    assert_cli_success(&out, "rev-list --cherry-mark --count F...E -- bar");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\t2\n");
+}
+
+#[test]
+fn rl13_mark_plain() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let d = fx.rev_parse("D");
+    let e = fx.rev_parse("E");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&["rev-list", "--cherry-mark", "F...E", "--", "bar"]);
+    assert_cli_success(&out, "rev-list --cherry-mark F...E -- bar");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("+{f}\n={d}\n+{e}\n={c}\n")
+    );
+}
+
+#[test]
+fn rl13_no_pathspec_unchanged() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let d = fx.rev_parse("D");
+    let b = fx.rev_parse("B");
+    let e = fx.rev_parse("E");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&["rev-list", "--left-right", "--cherry-pick", "F...E"]);
+    assert_cli_success(&out, "rev-list --left-right --cherry-pick F...E");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("<{f}\n<{d}\n<{b}\n>{e}\n>{c}\n")
+    );
+}
+
+// --- RL-14: `--cherry-mark --left-right` markers (5 integration gates) ---
+
+#[test]
+fn rl14_mark_lr() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let d = fx.rev_parse("D");
+    let e = fx.rev_parse("E");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&[
+        "rev-list",
+        "--cherry-mark",
+        "--left-right",
+        "F...E",
+        "--",
+        "bar",
+    ]);
+    assert_cli_success(&out, "rev-list --cherry-mark --left-right F...E -- bar");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("<{f}\n={d}\n>{e}\n={c}\n")
+    );
+}
+
+#[test]
+fn rl14_mark_lr_left_only() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let d = fx.rev_parse("D");
+    let out = fx.run(&[
+        "rev-list",
+        "--cherry-mark",
+        "--left-right",
+        "--left-only",
+        "F...E",
+        "--",
+        "bar",
+    ]);
+    assert_cli_success(
+        &out,
+        "rev-list --cherry-mark --left-right --left-only F...E -- bar",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("<{f}\n={d}\n")
+    );
+}
+
+#[test]
+fn rl14_cherry_lr() {
+    let fx = rl_f3();
+    let e = fx.rev_parse("E");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&["rev-list", "--cherry", "--left-right", "F...E", "--", "bar"]);
+    assert_cli_success(&out, "rev-list --cherry --left-right F...E -- bar");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(">{e}\n={c}\n")
+    );
+}
+
+#[test]
+fn rl14_mark_lr_no_pathspec() {
+    let fx = rl_f3();
+    let f = fx.rev_parse("F");
+    let d = fx.rev_parse("D");
+    let b = fx.rev_parse("B");
+    let e = fx.rev_parse("E");
+    let c = fx.rev_parse("C");
+    let out = fx.run(&["rev-list", "--cherry-mark", "--left-right", "F...E"]);
+    assert_cli_success(&out, "rev-list --cherry-mark --left-right F...E");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("<{f}\n<{d}\n<{b}\n>{e}\n>{c}\n")
+    );
+}
+
+#[test]
+fn rl14_count_unchanged() {
+    let fx = rl_f3();
+    let out = fx.run(&[
+        "rev-list",
+        "--cherry-mark",
+        "--left-right",
+        "--count",
+        "F...E",
+    ]);
+    assert_cli_success(&out, "rev-list --cherry-mark --left-right --count F...E");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\t2\t0\n");
 }

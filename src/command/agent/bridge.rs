@@ -266,6 +266,8 @@ pub async fn execute_safe(args: BridgeArgs, _output: &OutputConfig) -> CliResult
                     // Worktree binding is refined in LB-06; the bridge command currently
                     // binds repository scope only.
                     worktree_id: None,
+                    source:
+                        crate::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
                 };
 
                 let handler = IngressBridgeHandler::new(ctx);

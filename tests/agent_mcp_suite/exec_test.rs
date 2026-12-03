@@ -1222,13 +1222,14 @@ fn real_bounded_diff_times_out() {
         assert!(out.status.success());
     }
 
-    // Create 400 files, each with 5 000 lines (~40 KiB each < 1 MiB, combined
-    // old + new = 10 000 lines <= 10 000 line cap) so bounded diff actually runs
-    // Myers diff across all 400 files and exceeds the 2 s read deadline.
+    // Create 400 files, each with 5 000 lines (~65 KiB each < 1 MiB, combined
+    // old + new = 10 000 lines <= 10 000 line cap) with a single changed line
+    // per file so total patch output stays well under MC-37's 256 KiB budget
+    // and Myers diff runs across all 400 files until the read deadline fires.
     let base_body: String = (0..5_000).map(|i| format!("old_line_{i:04}\n")).collect();
     let mod_body: String = (0..5_000)
         .map(|i| {
-            if i % 2 == 0 {
+            if i == 2_500 {
                 format!("new_line_{i:04}\n")
             } else {
                 format!("old_line_{i:04}\n")
@@ -1265,7 +1266,7 @@ fn real_bounded_diff_times_out() {
     let output = run_mcp(
         repo.path(),
         &session(&call),
-        &[("LIBRA_MCP_TEST_READ_DEADLINE_MS", "2000")],
+        &[("LIBRA_MCP_TEST_READ_DEADLINE_MS", "100")],
     );
     let elapsed = started.elapsed();
     assert!(

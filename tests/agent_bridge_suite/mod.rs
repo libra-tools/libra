@@ -11,6 +11,7 @@ mod read_methods_test;
 mod redaction_test;
 mod schema_test;
 mod security_test;
+mod source_isolation_test;
 mod stdio_test;
 mod vcs_test;
 mod workspace_test;

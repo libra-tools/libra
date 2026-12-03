@@ -3203,8 +3203,20 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
                 utils::util::try_get_storage_path(None).map_err(|error| repo_resolution_error(error, None))?;
             Ok(CommandPreflight::repo(storage))
         }
-        // Config global/system scopes don't require a repository.
-        Commands::Config(cfg) if cfg.global || cfg.system || command::config::is_schema_doctor_request(cfg) => Ok(CommandPreflight::none()),
+        // Config global/system scopes and ordinary bare-key default reads without
+        // explicit repo-scoped flags don't require a repository (ADR-CG-02).
+        Commands::Config(cfg)
+            if cfg.global
+                || cfg.system
+                || command::config::is_schema_doctor_request(cfg)
+                || (command::config::is_bare_key_default_read(cfg)
+                    && !cfg.local
+                    && !cfg.worktree
+                    && cfg.file.is_none()
+                    && cfg.blob.is_none()) =>
+        {
+            Ok(CommandPreflight::none())
+        }
         // `agent doctor` opens the repository database itself so a missing
         // or damaged database is reported without its resolved filesystem
         // path, and it pins the hash kind only after that open succeeds.
@@ -4137,6 +4149,7 @@ fn config_command_is_read_only(args: &command::config::ConfigArgs) -> bool {
         || args.list
         || args.get_regexp
         || args.show_origin
+        || command::config::is_bare_key_default_read(args)
         || matches!(
             &args.command,
             Some(
@@ -4397,6 +4410,9 @@ fn apply_global_runtime_flags(args: &Cli) -> CliResult<()> {
 }
 
 async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()> {
+    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty()) {
+        return Ok(());
+    }
     let issues = utils::client_storage::inspect_configuration_schema_issues().await;
     let Some(first_issue) = issues.first() else {
         return Ok(());
@@ -5313,6 +5329,631 @@ fn reject_unsupported_single_dash_control(utf8_argv: &[String]) -> CliResult<()>
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyConfigOptionArity {
+    Zero,
+    One,
+}
+
+/// Summary of a raw (pre-normalization) legacy `config`/`cfg` invocation for
+/// `command::config::check_upgrade_raw_argv` (ADR-CG-01).
+#[derive(Debug, Default)]
+pub(crate) struct LegacyConfigRawInspection {
+    pub(crate) first_positional: Option<String>,
+    pub(crate) has_second_positional: bool,
+    pub(crate) has_file_or_blob: bool,
+    pub(crate) has_default: bool,
+    pub(crate) has_replace_all: bool,
+    pub(crate) has_list_or_import: bool,
+    pub(crate) has_get_or_unset_before_key: bool,
+    pub(crate) has_post_key_action_flag: bool,
+    pub(crate) action_flag_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LegacyConfigScanState {
+    key_idx: usize,
+    has_explicit_read: bool,
+    has_unset: bool,
+    has_other_action: bool,
+    has_default_before: bool,
+}
+
+fn legacy_clap_option_arity(
+    cmd: &clap::Command,
+    root_cmd: &clap::Command,
+    token: &str,
+) -> Option<LegacyConfigOptionArity> {
+    if !token.starts_with('-') || token == "-" || token == "--" {
+        return None;
+    }
+    let find_long = |name: &str| {
+        cmd.get_arguments()
+            .chain(root_cmd.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| {
+                arg.get_long() == Some(name)
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&name))
+            })
+    };
+    let find_short = |ch: char| {
+        cmd.get_arguments()
+            .chain(root_cmd.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| {
+                arg.get_short() == Some(ch)
+                    || arg
+                        .get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.contains(&ch))
+            })
+    };
+
+    if let Some(long_body) = token.strip_prefix("--") {
+        let (name, has_eq) = match long_body.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (long_body, false),
+        };
+        if matches!(name, "help" | "version") {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        let arg = find_long(name)?;
+        if !arg.get_action().takes_values() || has_eq || arg.is_require_equals_set() {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        return Some(LegacyConfigOptionArity::One);
+    }
+
+    let short_body = &token[1..];
+    let mut chars = short_body.chars();
+    let first = chars.next()?;
+    if matches!(first, 'h' | 'V') && short_body.len() == first.len_utf8() {
+        return Some(LegacyConfigOptionArity::Zero);
+    }
+    let arg = find_short(first)?;
+    if arg.get_action().takes_values() {
+        if short_body.len() > first.len_utf8() || arg.is_require_equals_set() {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        return Some(LegacyConfigOptionArity::One);
+    }
+    // Validate any remaining chars in a clustered short flag (e.g. `-lz`).
+    let mut remaining = &short_body[first.len_utf8()..];
+    while let Some(ch) = remaining.chars().next() {
+        let next_arg = find_short(ch)?;
+        remaining = &remaining[ch.len_utf8()..];
+        if next_arg.get_action().takes_values() {
+            if !remaining.is_empty() || next_arg.is_require_equals_set() {
+                return Some(LegacyConfigOptionArity::Zero);
+            }
+            return Some(LegacyConfigOptionArity::One);
+        }
+    }
+    Some(LegacyConfigOptionArity::Zero)
+}
+
+fn is_legacy_config_explicit_subcommand(config_cmd: &clap::Command, token: &str) -> bool {
+    if token == "help" {
+        return true;
+    }
+    config_cmd
+        .get_subcommands()
+        .any(|sub| sub.get_name() == token || sub.get_all_aliases().any(|alias| alias == token))
+}
+
+fn legacy_default_option_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    if token == "-d" || token == "--default" {
+        Some(LegacyConfigOptionArity::One)
+    } else if token.starts_with("--default=") || (token.starts_with("-d") && token.len() > 2) {
+        Some(LegacyConfigOptionArity::Zero)
+    } else {
+        None
+    }
+}
+
+fn legacy_config_action_kind(token: &str) -> Option<&'static str> {
+    match token {
+        "--get" => Some("get"),
+        "--get-all" => Some("get-all"),
+        "--get-regexp" => Some("get-regexp"),
+        "--unset" => Some("unset"),
+        "--unset-all" => Some("unset-all"),
+        "--add" => Some("add"),
+        "--replace-all" => Some("replace-all"),
+        "--list" | "-l" => Some("list"),
+        "--import" => Some("import"),
+        "--edit" | "-e" => Some("edit"),
+        "--remove-section" => Some("remove-section"),
+        "--rename-section" => Some("rename-section"),
+        _ => None,
+    }
+}
+
+/// Allowed read formatting / type / scope / global output modifiers after
+/// `<key> --default <val>` (ADR-CG-01). Action flags (`--get`, `--unset`, ...)
+/// and non-read options (`--file`, `-f`, `--blob`, ...) are intentionally
+/// excluded so they remain isolated behind `--`.
+fn post_default_read_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    match token {
+        "--show-origin" | "--show-scope" | "-z" | "--null" | "--bool" | "--int" | "--path"
+        | "--expiry-date" | "--bool-or-int" | "--bool-or-str" | "--local" | "--global"
+        | "--system" | "--json" | "-J" | "--machine" | "--no-pager" => {
+            Some(LegacyConfigOptionArity::Zero)
+        }
+        "--type" => Some(LegacyConfigOptionArity::One),
+        _ if token.starts_with("--type=") || token.starts_with("--json=") => {
+            Some(LegacyConfigOptionArity::Zero)
+        }
+        _ => None,
+    }
+}
+
+/// Allowed trailing read modifiers after `<key>` when an explicit read action
+/// (`--get`, `--get-all`, `--get-regexp`) appeared before `<key>`.
+fn post_explicit_read_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    if let Some(arity) = legacy_default_option_arity(token) {
+        return Some(arity);
+    }
+    if let Some(arity) = post_default_read_modifier_arity(token) {
+        return Some(arity);
+    }
+    match token {
+        "--name-only" | "--fixed-value" | "--worktree" => Some(LegacyConfigOptionArity::Zero),
+        _ => None,
+    }
+}
+
+fn post_unset_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    match token {
+        "--fixed-value" | "--local" | "--global" | "--system" | "--worktree" | "--json" | "-J"
+        | "--machine" | "--no-pager" => Some(LegacyConfigOptionArity::Zero),
+        _ if token.starts_with("--json=") => Some(LegacyConfigOptionArity::Zero),
+        _ => None,
+    }
+}
+
+fn find_config_subcommand_start(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<usize> {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let tok = argv[i].to_str()?;
+        if tok == "--" {
+            return None;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            match legacy_clap_option_arity(root_cmd, root_cmd, tok)? {
+                LegacyConfigOptionArity::Zero => i += 1,
+                LegacyConfigOptionArity::One => i += 2,
+            }
+            continue;
+        }
+        if tok == "config" || tok == "cfg" {
+            return Some(i + 1);
+        }
+        return None;
+    }
+    None
+}
+
+fn scan_legacy_config_key(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<LegacyConfigScanState> {
+    let start = find_config_subcommand_start(argv, root_cmd)?;
+    let config_cmd = root_cmd.find_subcommand("config")?;
+
+    let mut i = start;
+    let mut has_explicit_read = false;
+    let mut has_unset = false;
+    let mut has_other_action = false;
+    let mut has_default_before = false;
+
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            return Some(LegacyConfigScanState {
+                key_idx: i,
+                has_explicit_read,
+                has_unset,
+                has_other_action,
+                has_default_before,
+            });
+        };
+        if tok == "--" {
+            // Caller already provided an explicit `--` delimiter before `<key>`.
+            return None;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            let arity = legacy_clap_option_arity(config_cmd, root_cmd, tok)?;
+            if legacy_default_option_arity(tok).is_some() {
+                has_default_before = true;
+            }
+            match legacy_config_action_kind(tok) {
+                Some("get" | "get-all" | "get-regexp") => has_explicit_read = true,
+                Some("unset" | "unset-all") => has_unset = true,
+                Some(_) => has_other_action = true,
+                None => {}
+            }
+            i += match arity {
+                LegacyConfigOptionArity::Zero => 1,
+                LegacyConfigOptionArity::One => 2,
+            };
+            continue;
+        }
+        if !has_explicit_read
+            && !has_unset
+            && !has_other_action
+            && is_legacy_config_explicit_subcommand(config_cmd, tok)
+        {
+            return None;
+        }
+        return Some(LegacyConfigScanState {
+            key_idx: i,
+            has_explicit_read,
+            has_unset,
+            has_other_action,
+            has_default_before,
+        });
+    }
+    None
+}
+
+/// Inspect a raw pre-normalization argv slice for `command::config::check_upgrade_raw_argv`
+/// using the compiled `Cli` / `ConfigArgs` clap metadata (ADR-CG-01).
+pub(crate) fn inspect_legacy_config_raw_argv(
+    raw_argv: &[std::ffi::OsString],
+) -> Option<LegacyConfigRawInspection> {
+    let root_cmd = build_cli_command();
+    let start = find_config_subcommand_start(raw_argv, &root_cmd)?;
+    let config_cmd = root_cmd.find_subcommand("config")?;
+
+    let mut info = LegacyConfigRawInspection::default();
+    let mut i = start;
+    let mut seen_dashdash = false;
+    let mut has_any_action_before = false;
+
+    while i < raw_argv.len() {
+        let tok_opt = raw_argv[i].to_str();
+        if !seen_dashdash && tok_opt == Some("--") {
+            seen_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !seen_dashdash
+            && info.first_positional.is_none()
+            && let Some(tok) = tok_opt
+            && tok.starts_with('-')
+            && tok != "-"
+        {
+            let arity = legacy_clap_option_arity(config_cmd, &root_cmd, tok)?;
+            if tok == "--file"
+                || tok == "-f"
+                || tok.starts_with("--file=")
+                || (tok.starts_with("-f") && tok.len() > 2)
+                || tok == "--blob"
+                || tok.starts_with("--blob=")
+            {
+                info.has_file_or_blob = true;
+            }
+            if legacy_default_option_arity(tok).is_some() {
+                info.has_default = true;
+            }
+            match legacy_config_action_kind(tok) {
+                Some("get" | "get-all" | "unset" | "unset-all") => {
+                    info.action_flag_count += 1;
+                    info.has_get_or_unset_before_key = true;
+                    has_any_action_before = true;
+                }
+                Some("replace-all") => {
+                    info.has_replace_all = true;
+                    has_any_action_before = true;
+                }
+                Some("list" | "import") => {
+                    info.has_list_or_import = true;
+                    info.action_flag_count += 1;
+                    has_any_action_before = true;
+                }
+                Some(_) => {
+                    info.action_flag_count += 1;
+                    has_any_action_before = true;
+                }
+                None => {}
+            }
+            i += match arity {
+                LegacyConfigOptionArity::Zero => 1,
+                LegacyConfigOptionArity::One => 2,
+            };
+            continue;
+        }
+
+        if info.first_positional.is_none() {
+            let tok = tok_opt?;
+            if !seen_dashdash
+                && !has_any_action_before
+                && is_legacy_config_explicit_subcommand(config_cmd, tok)
+            {
+                return None;
+            }
+            info.first_positional = Some(tok.to_string());
+            i += 1;
+            continue;
+        }
+
+        // Tokens after the first positional operand (only relevant when first_positional
+        // targets `upgrade.*`).
+        if !seen_dashdash && let Some(tok) = tok_opt {
+            if legacy_default_option_arity(tok).is_some() {
+                info.has_default = true;
+                i += match legacy_default_option_arity(tok) {
+                    Some(LegacyConfigOptionArity::One) => 2,
+                    _ => 1,
+                };
+                continue;
+            }
+            if legacy_config_action_kind(tok).is_some() {
+                info.has_post_key_action_flag = true;
+                i += 1;
+                continue;
+            }
+            if tok == "--file"
+                || tok == "-f"
+                || tok.starts_with("--file=")
+                || (tok.starts_with("-f") && tok.len() > 2)
+                || tok == "--blob"
+                || tok.starts_with("--blob=")
+            {
+                info.has_file_or_blob = true;
+                i += match legacy_clap_option_arity(config_cmd, &root_cmd, tok) {
+                    Some(LegacyConfigOptionArity::One) => 2,
+                    _ => 1,
+                };
+                continue;
+            }
+        }
+        info.has_second_positional = true;
+        i += 1;
+    }
+
+    Some(info)
+}
+
+/// Conservatively normalize legacy `config`/`cfg` argv before `Cli::try_parse_from`
+/// (ADR-CG-01):
+/// - Preserves `-d`/`--default`/`--default=<v>`/`-d<v>` immediately after `<key>`
+///   (and allowed read modifiers thereafter) without inserting `--` before them.
+/// - Isolates hyphen-prefixed values / flag-like values / negative value-patterns
+///   after `<key>` behind `--` so clap treats them as positional operands.
+/// - Leaves explicit subcommands, already-delimited argv, unknown pre-key flags,
+///   and all other commands completely unchanged.
+fn normalize_legacy_config_argv(
+    argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let Some(state) = scan_legacy_config_key(&argv, root_cmd) else {
+        return argv;
+    };
+    let after_key = state.key_idx + 1;
+    if after_key >= argv.len() || argv[after_key] == "--" {
+        return argv;
+    }
+
+    // Mode 1: Bare legacy (`config <key> ...` with no action flag before `<key>`).
+    if !state.has_explicit_read && !state.has_unset && !state.has_other_action {
+        if !state.has_default_before
+            && let Some(first_after) = argv[after_key].to_str()
+            && let Some(def_arity) = legacy_default_option_arity(first_after)
+        {
+            let mut out = Vec::with_capacity(argv.len() + 1);
+            out.extend_from_slice(&argv[..=state.key_idx]);
+            let mut j = after_key;
+            match def_arity {
+                LegacyConfigOptionArity::Zero => {
+                    out.push(argv[j].clone());
+                    j += 1;
+                }
+                LegacyConfigOptionArity::One => {
+                    out.push(argv[j].clone());
+                    j += 1;
+                    if j < argv.len() {
+                        out.push(argv[j].clone());
+                        j += 1;
+                    }
+                }
+            }
+            while j < argv.len() {
+                let Some(tok) = argv[j].to_str() else {
+                    out.extend_from_slice(&argv[j..]);
+                    return out;
+                };
+                if tok == "--" {
+                    out.extend_from_slice(&argv[j..]);
+                    return out;
+                }
+                if let Some(mod_arity) = post_default_read_modifier_arity(tok) {
+                    out.push(argv[j].clone());
+                    j += 1;
+                    if mod_arity == LegacyConfigOptionArity::One && j < argv.len() {
+                        out.push(argv[j].clone());
+                        j += 1;
+                    }
+                    continue;
+                }
+                // Any non-allowed flag or extra operand after `<key> --default <val>`
+                // is isolated behind `--` so action/file flags never execute as options.
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            return out;
+        }
+
+        // First token after `<key>` is NOT a default option: isolate hyphen-prefixed
+        // values / flag-like values immediately after `<key>` behind `--`.
+        let needs_delimiter = argv[after_key..].iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|tok| tok.starts_with('-') && tok != "-" && tok != "--")
+        });
+        if needs_delimiter {
+            let mut out = Vec::with_capacity(argv.len() + 1);
+            out.extend_from_slice(&argv[..=state.key_idx]);
+            out.push(std::ffi::OsString::from("--"));
+            out.extend_from_slice(&argv[after_key..]);
+            return out;
+        }
+        return argv;
+    }
+
+    // Mode 2: Explicit read action (`--get`, `--get-all`, `--get-regexp`).
+    if state.has_explicit_read {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        let mut j = after_key;
+        while j < argv.len() {
+            let Some(tok) = argv[j].to_str() else {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            };
+            if tok == "--" {
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            if let Some(arity) = post_explicit_read_modifier_arity(tok) {
+                out.push(argv[j].clone());
+                j += 1;
+                if arity == LegacyConfigOptionArity::One && j < argv.len() {
+                    out.push(argv[j].clone());
+                    j += 1;
+                }
+                continue;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            out.push(argv[j].clone());
+            j += 1;
+        }
+        return out;
+    }
+
+    // Mode 3: Explicit unset (`--unset`, `--unset-all`).
+    if state.has_unset {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        let mut j = after_key;
+        while j < argv.len() {
+            let Some(tok) = argv[j].to_str() else {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            };
+            if tok == "--" {
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            if post_unset_modifier_arity(tok).is_some() {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            out.push(argv[j].clone());
+            j += 1;
+        }
+        return out;
+    }
+
+    // Mode 4: Other explicit actions (`--add`, `--replace-all`, etc.).
+    let needs_delimiter = argv[after_key..].iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|tok| tok.starts_with('-') && tok != "-" && tok != "--")
+    });
+    if needs_delimiter {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        out.push(std::ffi::OsString::from("--"));
+        out.extend_from_slice(&argv[after_key..]);
+        return out;
+    }
+    argv
+}
+
+/// Prepare an already-normalized legacy `config`/`cfg` argv for `Cli::try_parse_from`
+/// (which uses `trailing_var_arg = true` on `ConfigArgs::operands`):
+/// lifts un-delimited post-key options ahead of `<key>` and places `--` before
+/// the positional operands so global flags like `--json=compact`/`--machine`/
+/// `--global`/`-z` placed as literal values are never parsed as flags, while
+/// un-delimited `-d`/`--default` and allowed read modifiers ARE parsed by clap.
+fn prepare_config_argv_for_clap(
+    argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let Some(state) = scan_legacy_config_key(&argv, root_cmd) else {
+        return argv;
+    };
+    let after_key = state.key_idx + 1;
+    if after_key >= argv.len() {
+        return argv;
+    }
+
+    let mut lifted_options: Vec<std::ffi::OsString> = Vec::new();
+    let mut positionals: Vec<std::ffi::OsString> = Vec::new();
+    positionals.push(argv[state.key_idx].clone());
+
+    let mut j = after_key;
+    let mut after_dashdash = false;
+    while j < argv.len() {
+        if !after_dashdash && argv[j] == "--" {
+            after_dashdash = true;
+            j += 1;
+            continue;
+        }
+        if !after_dashdash
+            && let Some(tok) = argv[j].to_str()
+            && tok.starts_with('-')
+            && tok != "-"
+        {
+            let opt_arity = if state.has_explicit_read {
+                post_explicit_read_modifier_arity(tok)
+            } else if state.has_unset {
+                post_unset_modifier_arity(tok)
+            } else if !state.has_other_action {
+                legacy_default_option_arity(tok).or_else(|| post_default_read_modifier_arity(tok))
+            } else {
+                None
+            };
+            if let Some(arity) = opt_arity {
+                lifted_options.push(argv[j].clone());
+                j += 1;
+                if arity == LegacyConfigOptionArity::One && j < argv.len() {
+                    lifted_options.push(argv[j].clone());
+                    j += 1;
+                }
+                continue;
+            }
+        }
+        positionals.push(argv[j].clone());
+        j += 1;
+    }
+
+    if lifted_options.is_empty() && !after_dashdash {
+        return argv;
+    }
+
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.extend_from_slice(&argv[..state.key_idx]);
+    out.extend(lifted_options);
+    out.push(std::ffi::OsString::from("--"));
+    out.extend(positionals);
+    out
+}
+
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let argv = expand_git_aliases(argv).await?;
     remember_error_render_argv(&argv);
@@ -5353,6 +5994,11 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let argv = strip_empty_leading_dash_c(argv);
     let argv = extract_single_external_strategy(argv)?;
     reject_external_strategy_chain(&argv)?;
+    let raw_before_normalize = argv.clone();
+    command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
+    let argv = normalize_legacy_config_argv(argv, &root_cmd);
+    let argv = prepare_config_argv_for_clap(argv, &root_cmd);
+    remember_error_render_argv(&argv);
     let mut args = match Cli::try_parse_from(argv.clone()) {
         Ok(args) => args,
         Err(err) => match err.kind() {
@@ -8996,6 +9642,143 @@ mod tests {
             .map(std::ffi::OsString::from)
             .collect();
         assert_eq!(rewrite_rev_list_count_args(input.clone(), &root_cmd), input);
+    }
+
+    fn os_vec(args: &[&str]) -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-d", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("-d"));
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-d", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(4).and_then(|s| s.to_str()), Some("fallback"));
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn cg01_bare_key_long_default_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("--default"));
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_long_default_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(4).and_then(|s| s.to_str()), Some("fallback"));
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn cg01_bare_key_default_equals_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default=fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(
+            out.get(3).and_then(|s| s.to_str()),
+            Some("--default=fallback")
+        );
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn cg01_bare_key_default_equals_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default=fallback"]),
+            &root_cmd,
+        );
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_attached_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-dfallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("-dfallback"));
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_attached_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-dfallback"]),
+            &root_cmd,
+        );
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg02_read_only_operation_class_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        for raw in [
+            vec!["libra", "config", "--default", "fallback", "user.missing"],
+            vec!["libra", "config", "user.missing", "--default", "fallback"],
+            vec!["libra", "config", "user.missing", "-d", "fallback"],
+            vec!["libra", "config", "user.missing", "--default=fallback"],
+            vec!["libra", "config", "user.missing", "-dfallback"],
+        ] {
+            let norm = normalize_legacy_config_argv(os_vec(&raw), &root_cmd);
+            let prepared = prepare_config_argv_for_clap(norm, &root_cmd);
+            let cli = Cli::try_parse_from(prepared).expect("bare default read parses");
+            let Commands::Config(cfg) = &cli.command else {
+                panic!("expected Commands::Config");
+            };
+            assert!(
+                config_command_is_read_only(cfg),
+                "expected config_command_is_read_only=true for {raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cg02_read_only_operation_class_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        for raw in [
+            vec!["libra", "config", "--default", "fallback", "user.missing"],
+            vec!["libra", "config", "user.missing", "--default", "fallback"],
+            vec!["libra", "config", "user.missing", "-d", "fallback"],
+            vec!["libra", "config", "user.missing", "--default=fallback"],
+            vec!["libra", "config", "user.missing", "-dfallback"],
+        ] {
+            let norm = normalize_legacy_config_argv(os_vec(&raw), &root_cmd);
+            let prepared = prepare_config_argv_for_clap(norm, &root_cmd);
+            let cli = Cli::try_parse_from(prepared).expect("bare default read parses");
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                crate::internal::operation::MutationClass::ReadOnly,
+                "expected MutationClass::ReadOnly for {raw:?}"
+            );
+        }
     }
 }
 

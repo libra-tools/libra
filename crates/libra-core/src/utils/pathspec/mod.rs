@@ -62,6 +62,7 @@ pub struct PathspecSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathspecDepthRoot {
     path: PathBuf,
+    literal_prefix_components: usize,
     icase: bool,
 }
 
@@ -78,11 +79,13 @@ struct Pathspec {
 #[derive(Debug, Clone)]
 enum PathMatcher {
     Prefix {
-        pattern: String,
+        literal_prefix: String,
+        body: String,
         icase: bool,
     },
     Regex {
-        pattern: String,
+        literal_prefix: String,
+        body: String,
         regex: Regex,
         icase: bool,
     },
@@ -140,10 +143,11 @@ impl PathspecSet {
         matches!(
             self.specs.as_slice(),
             [Pathspec {
-                matcher: PathMatcher::Prefix { pattern, .. },
+                normalized,
+                matcher: PathMatcher::Prefix { .. },
                 exclude: false,
                 ..
-            }] if pattern.is_empty()
+            }] if normalized.is_empty()
         )
     }
 
@@ -259,11 +263,11 @@ impl PathspecSet {
         let mut prefixes = Vec::new();
         for spec in &self.specs {
             match &spec.matcher {
-                PathMatcher::Prefix { pattern, icase } if !icase => {
-                    prefixes.push(if pattern.is_empty() {
+                PathMatcher::Prefix { icase, .. } if !icase => {
+                    prefixes.push(if spec.normalized.is_empty() {
                         PathBuf::from(".")
                     } else {
-                        PathBuf::from(pattern)
+                        PathBuf::from(&spec.normalized)
                     });
                 }
                 _ => return None,
@@ -277,13 +281,24 @@ impl PathspecSet {
             .iter()
             .filter(|spec| !spec.exclude)
             .filter_map(|spec| match &spec.matcher {
-                PathMatcher::Prefix { pattern, .. } => Some(if pattern.is_empty() {
+                PathMatcher::Prefix { .. } => Some(if spec.normalized.is_empty() {
                     PathBuf::from(".")
                 } else {
-                    PathBuf::from(pattern)
+                    PathBuf::from(&spec.normalized)
                 }),
                 PathMatcher::Regex { .. } => None,
             })
+            .collect()
+    }
+
+    /// Return positive non-wildcard prefix roots carrying their literal cwd
+    /// prefix boundary (for consumers like `rm` and `grep` that distinguish
+    /// prefix specs from wildcard specs under `:(icase)`).
+    pub fn positive_prefix_roots(&self) -> Vec<PathspecDepthRoot> {
+        self.specs
+            .iter()
+            .filter(|spec| !spec.exclude && matches!(spec.matcher, PathMatcher::Prefix { .. }))
+            .map(Pathspec::depth_root)
             .collect()
     }
 
@@ -298,7 +313,30 @@ impl PathspecSet {
 
 impl PathspecDepthRoot {
     pub fn case_sensitive(path: PathBuf) -> Self {
-        Self { path, icase: false }
+        let literal_prefix_components = count_path_components(&path);
+        Self {
+            path,
+            literal_prefix_components,
+            icase: false,
+        }
+    }
+
+    pub fn with_literal_prefix(
+        path: PathBuf,
+        literal_prefix_components: usize,
+        icase: bool,
+    ) -> Self {
+        let total = count_path_components(&path);
+        let literal_prefix_components = if icase {
+            literal_prefix_components.min(total)
+        } else {
+            total
+        };
+        Self {
+            path,
+            literal_prefix_components,
+            icase,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -307,6 +345,86 @@ impl PathspecDepthRoot {
 
     pub fn icase(&self) -> bool {
         self.icase
+    }
+
+    /// Number of leading path components inherited from the caller's cwd that
+    /// must be matched literally (case-sensitively) even when `icase()` is true.
+    pub fn literal_prefix_components(&self) -> usize {
+        self.literal_prefix_components
+    }
+
+    /// Leading workdir-relative literal prefix of this depth root.
+    pub fn literal_prefix(&self) -> PathBuf {
+        let mut out = PathBuf::new();
+        let mut taken = 0usize;
+        for component in self.path.components() {
+            if matches!(component, Component::CurDir) {
+                continue;
+            }
+            if taken >= self.literal_prefix_components {
+                break;
+            }
+            out.push(component.as_os_str());
+            taken += 1;
+        }
+        out
+    }
+
+    /// Narrowest case-sensitive filesystem directory root guaranteed to contain
+    /// every path matched by this depth root (empty `PathBuf` means repository
+    /// root).
+    pub fn safe_case_sensitive_root(&self) -> PathBuf {
+        if !self.icase {
+            self.path.clone()
+        } else {
+            self.literal_prefix()
+        }
+    }
+
+    /// Whether `candidate` equals this depth root or lies inside it, matching
+    /// the leading `literal_prefix_components` case-sensitively and the
+    /// remaining body according to `self.icase`.
+    pub fn matches_path(&self, candidate: impl AsRef<Path>) -> bool {
+        let candidate = normalize_candidate(candidate.as_ref());
+        let (literal_prefix, body) = self.split_slash_parts();
+        match_literal_prefix_and_body(&literal_prefix, &body, &candidate, self.icase)
+    }
+
+    /// Whether `candidate` matches this depth root path itself (not a strict
+    /// descendant), honoring the literal cwd prefix boundary.
+    pub fn matches_exact_path(&self, candidate: impl AsRef<Path>) -> bool {
+        let candidate = normalize_candidate(candidate.as_ref());
+        let (literal_prefix, body) = self.split_slash_parts();
+        if literal_prefix.is_empty() && body.is_empty() {
+            return candidate.is_empty();
+        }
+        if literal_prefix.is_empty() {
+            return if self.icase {
+                candidate.to_lowercase() == body.to_lowercase()
+            } else {
+                candidate == body
+            };
+        }
+        if body.is_empty() {
+            return candidate == literal_prefix;
+        }
+        strip_literal_prefix(&candidate, &literal_prefix).is_some_and(|rest| {
+            if self.icase {
+                rest.to_lowercase() == body.to_lowercase()
+            } else {
+                rest == body
+            }
+        })
+    }
+
+    fn split_slash_parts(&self) -> (String, String) {
+        let normalized = normalize_candidate(&self.path);
+        if normalized.is_empty() {
+            return (String::new(), String::new());
+        }
+        let parts: Vec<&str> = normalized.split('/').collect();
+        let split_at = self.literal_prefix_components.min(parts.len());
+        (parts[..split_at].join("/"), parts[split_at..].join("/"))
     }
 }
 
@@ -329,23 +447,31 @@ impl Pathspec {
         } else {
             parse_magic(raw)?
         };
-        let normalized = resolve_body(raw, body, magic.top, current_dir, workdir)?;
+        let resolved = resolve_body(raw, body, magic.top, current_dir, workdir)?;
         let icase = magic.icase || default_icase;
-        let matcher = if force_literal || magic.literal || !has_wildcard(&normalized) {
+        let (literal_prefix, body_suffix) = if default_icase && !magic.icase {
+            (String::new(), resolved.normalized.clone())
+        } else {
+            (resolved.literal_prefix, resolved.body_suffix)
+        };
+        let matcher = if force_literal || magic.literal || !has_wildcard(&body_suffix) {
             PathMatcher::Prefix {
-                pattern: normalized.clone(),
+                literal_prefix,
+                body: body_suffix,
                 icase,
             }
         } else {
+            let regex = compile_pattern(raw, &body_suffix, magic.glob, icase)?;
             PathMatcher::Regex {
-                pattern: normalized.clone(),
-                regex: compile_pattern(raw, &normalized, magic.glob, icase)?,
+                literal_prefix,
+                body: body_suffix,
+                regex,
                 icase,
             }
         };
         Ok(Self {
             raw: raw.to_string(),
-            normalized,
+            normalized: resolved.normalized,
             matcher,
             exclude: magic.exclude,
             icase,
@@ -354,13 +480,49 @@ impl Pathspec {
     }
 
     fn depth_root(&self) -> PathspecDepthRoot {
-        let path = match &self.matcher {
-            PathMatcher::Prefix { pattern, .. } => PathBuf::from(pattern),
-            PathMatcher::Regex { .. } => wildcard_base(&self.normalized),
-        };
-        PathspecDepthRoot {
-            path,
-            icase: self.icase,
+        match &self.matcher {
+            PathMatcher::Prefix {
+                literal_prefix,
+                icase,
+                ..
+            } => {
+                let path = PathBuf::from(&self.normalized);
+                let lit_components = if *icase {
+                    slash_component_count(literal_prefix)
+                } else {
+                    count_path_components(&path)
+                };
+                PathspecDepthRoot {
+                    path,
+                    literal_prefix_components: lit_components,
+                    icase: *icase,
+                }
+            }
+            PathMatcher::Regex {
+                literal_prefix,
+                body,
+                icase,
+                ..
+            } => {
+                let body_base = wildcard_base(body);
+                let path = if literal_prefix.is_empty() {
+                    body_base
+                } else if body_base.as_os_str().is_empty() {
+                    PathBuf::from(literal_prefix)
+                } else {
+                    PathBuf::from(literal_prefix).join(body_base)
+                };
+                let lit_components = if *icase {
+                    slash_component_count(literal_prefix)
+                } else {
+                    count_path_components(&path)
+                };
+                PathspecDepthRoot {
+                    path,
+                    literal_prefix_components: lit_components,
+                    icase: *icase,
+                }
+            }
         }
     }
 }
@@ -368,12 +530,25 @@ impl Pathspec {
 impl PathMatcher {
     fn matches(&self, path: &str) -> bool {
         match self {
-            Self::Prefix { pattern, icase } => prefix_matches(pattern, path, *icase),
+            Self::Prefix {
+                literal_prefix,
+                body,
+                icase,
+            } => match_literal_prefix_and_body(literal_prefix, body, path, *icase),
             Self::Regex {
-                pattern,
+                literal_prefix,
+                body,
                 regex,
                 icase,
-            } => prefix_matches(pattern, path, *icase) || regex.is_match(path),
+            } => {
+                if literal_prefix.is_empty() {
+                    prefix_matches(body, path, *icase) || regex.is_match(path)
+                } else {
+                    strip_literal_prefix(path, literal_prefix).is_some_and(|rest| {
+                        prefix_matches(body, rest, *icase) || regex.is_match(rest)
+                    })
+                }
+            }
         }
     }
 }
@@ -435,13 +610,33 @@ fn parse_magic(raw: &str) -> Result<(Magic, &str), PathspecError> {
     Ok((magic, &long[close + 1..]))
 }
 
+struct ResolvedBody {
+    normalized: String,
+    literal_prefix: String,
+    body_suffix: String,
+}
+
+/// Resolve a pathspec body against `current_dir`/`workdir` while returning the
+/// split `(literal_cwd_prefix, body_suffix)` so callers such as directory
+/// collapse matchers preserve case-sensitive cwd prefixes under `:(icase)`.
+pub fn resolve_literal_cwd_parts(
+    raw: &str,
+    body: &str,
+    top: bool,
+    current_dir: &Path,
+    workdir: &Path,
+) -> Result<(String, String), PathspecError> {
+    let resolved = resolve_body(raw, body, top, current_dir, workdir)?;
+    Ok((resolved.literal_prefix, resolved.body_suffix))
+}
+
 fn resolve_body(
     raw: &str,
     body: &str,
     top: bool,
     current_dir: &Path,
     workdir: &Path,
-) -> Result<String, PathspecError> {
+) -> Result<ResolvedBody, PathspecError> {
     let body_path = Path::new(body);
     let base = if top { workdir } else { current_dir };
     let absolute = if body_path.is_absolute() {
@@ -449,20 +644,104 @@ fn resolve_body(
     } else {
         base.join(body_path)
     };
-    let normalized = normalize_lexical(&absolute);
-    if !util::is_sub_path(&normalized, workdir) {
+    let normalized_abs = normalize_lexical(&absolute);
+    if !util::is_sub_path(&normalized_abs, workdir) {
         return Err(PathspecError::OutsideRepository {
             spec: raw.to_string(),
             workdir: workdir.to_path_buf(),
         });
     }
-    let relative = pathdiff::diff_paths(&normalized, workdir).ok_or_else(|| {
+    let relative = pathdiff::diff_paths(&normalized_abs, workdir).ok_or_else(|| {
         PathspecError::InvalidPattern {
             spec: raw.to_string(),
             detail: "failed to relativize pathspec to repository root".to_string(),
         }
     })?;
-    Ok(normalize_pattern(relative))
+    let normalized = normalize_pattern(relative);
+
+    let lit_components = if top || body_path.is_absolute() {
+        0
+    } else {
+        let cwd_norm = normalize_lexical(current_dir);
+        let workdir_norm = normalize_lexical(workdir);
+        if util::is_sub_path(&cwd_norm, &workdir_norm) {
+            let cwd_rel = pathdiff::diff_paths(&cwd_norm, &workdir_norm)
+                .map(normalize_pattern)
+                .unwrap_or_default();
+            let initial_len = slash_component_count(&cwd_rel);
+            let mut stack_len = initial_len as isize;
+            let mut lit_len = initial_len;
+            for component in body_path.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        stack_len -= 1;
+                        if stack_len < 0 {
+                            lit_len = 0;
+                        } else {
+                            lit_len = lit_len.min(stack_len as usize);
+                        }
+                    }
+                    Component::Normal(_) => {
+                        stack_len += 1;
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        lit_len = 0;
+                    }
+                }
+            }
+            lit_len
+        } else {
+            0
+        }
+    };
+
+    let (literal_prefix, body_suffix) = if lit_components == 0 || normalized.is_empty() {
+        (String::new(), normalized.clone())
+    } else {
+        let parts: Vec<&str> = normalized.split('/').collect();
+        let split_at = lit_components.min(parts.len());
+        (parts[..split_at].join("/"), parts[split_at..].join("/"))
+    };
+
+    Ok(ResolvedBody {
+        normalized,
+        literal_prefix,
+        body_suffix,
+    })
+}
+
+fn slash_component_count(normalized: &str) -> usize {
+    if normalized.is_empty() {
+        0
+    } else {
+        normalized.split('/').count()
+    }
+}
+
+fn count_path_components(path: &Path) -> usize {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .count()
+}
+
+fn strip_literal_prefix<'a>(path: &'a str, literal_prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(literal_prefix)?.strip_prefix('/')
+}
+
+fn match_literal_prefix_and_body(
+    literal_prefix: &str,
+    body: &str,
+    path: &str,
+    icase: bool,
+) -> bool {
+    if literal_prefix.is_empty() {
+        return prefix_matches(body, path, icase);
+    }
+    if body.is_empty() {
+        return prefix_matches(literal_prefix, path, false);
+    }
+    strip_literal_prefix(path, literal_prefix).is_some_and(|rest| prefix_matches(body, rest, icase))
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -743,6 +1022,7 @@ mod tests {
             specs.positive_depth_roots(),
             vec![PathspecDepthRoot {
                 path: PathBuf::from("src/case.txt"),
+                literal_prefix_components: 0,
                 icase: true,
             }]
         );
@@ -838,5 +1118,103 @@ mod tests {
         assert_eq!(missing.positive_spec_match_path("b.txt"), None);
         let excluded = set(&[":(exclude)a.txt"], "");
         assert_eq!(excluded.positive_spec_match_path(":(exclude)a.txt"), None);
+    }
+
+    #[test]
+    fn lf08_matcher_and_projection() {
+        // 1. Subdirectory :(icase) keeps cwd prefix literal and folds only body.
+        let sub_icase = set(&[":(icase)bar"], "fOo");
+        assert!(sub_icase.matches_path("fOo/bar"));
+        assert!(sub_icase.matches_path("fOo/BaR/file.txt"));
+        assert!(!sub_icase.matches_path("foo/bar"));
+        assert!(!sub_icase.matches_path("FOO/bar/x"));
+        assert!(!sub_icase.matches_path("fOo/bar2"));
+
+        // 2. unmatched_positive honors the literal cwd boundary.
+        assert_eq!(
+            sub_icase.unmatched_positive(["foo/bar", "FOO/BAR"]),
+            Some(":(icase)bar")
+        );
+        assert_eq!(
+            sub_icase.unmatched_positive(["foo/bar", "fOo/BaR/file.txt"]),
+            None
+        );
+
+        // 3. Multi-pathspec (TC-3401): :(icase)bar + ../bar from fOo.
+        let multi = set(&[":(icase)bar", "../bar"], "fOo");
+        assert!(multi.matches_path("fOo/bar"));
+        assert!(multi.matches_path("fOo/BaR/file.txt"));
+        assert!(multi.matches_path("bar"));
+        assert!(!multi.matches_path("BAR"));
+        assert!(!multi.matches_path("foo/bar"));
+
+        // 4. Parent traversal pops only the traversed cwd components.
+        let partial_pop = set(&[":(icase)../bar"], "fOo/BaR");
+        assert!(partial_pop.matches_path("fOo/bar"));
+        assert!(partial_pop.matches_path("fOo/BaR/file.txt"));
+        assert!(!partial_pop.matches_path("foo/bar"));
+
+        let full_pop = set(&[":(icase)../bar"], "fOo");
+        assert!(full_pop.matches_path("bar"));
+        assert!(full_pop.matches_path("BAR"));
+
+        // 5. Wildcard body + literal cwd prefix.
+        let wild = set(&[":(icase)b*"], "fOo");
+        assert!(wild.matches_path("fOo/BAR2"));
+        assert!(wild.matches_path("fOo/BaR/file.txt"));
+        assert!(!wild.matches_path("foo/bar"));
+        assert!(!wild.matches_path("FOO/bar"));
+
+        let glob = set(&[":(icase,glob)*.txt"], "fOo");
+        assert!(glob.matches_path("fOo/A.TXT"));
+        assert!(!glob.matches_path("foo/A.TXT"));
+        assert!(!glob.matches_path("fOo/sub/A.TXT"));
+
+        // 6. :(top) and :(icase,top) match from repository root.
+        let top_icase = set(&[":(icase,top)foo/bar"], "fOo");
+        assert!(top_icase.matches_path("fOo/bar"));
+        assert!(top_icase.matches_path("foo/BaR/file.txt"));
+        assert!(top_icase.matches_path("FOO/bar/x"));
+
+        // 7. Projection APIs carry the literal cwd boundary while keeping legacy getters usable.
+        assert_eq!(
+            sub_icase.positive_prefixes(),
+            vec![PathBuf::from("fOo/bar")]
+        );
+        assert_eq!(sub_icase.plain_positive_prefixes(), None);
+        let prefix_roots = sub_icase.positive_prefix_roots();
+        assert_eq!(prefix_roots.len(), 1);
+        let root = &prefix_roots[0];
+        assert_eq!(root.path(), Path::new("fOo/bar"));
+        assert!(root.icase());
+        assert_eq!(root.literal_prefix_components(), 1);
+        assert_eq!(root.literal_prefix(), PathBuf::from("fOo"));
+        assert_eq!(root.safe_case_sensitive_root(), PathBuf::from("fOo"));
+        assert!(root.matches_path("fOo/BaR/file.txt"));
+        assert!(!root.matches_path("foo/BaR/file.txt"));
+        assert!(root.matches_exact_path("fOo/BaR"));
+        assert!(!root.matches_exact_path("fOo/BaR/file.txt"));
+        assert!(!root.matches_exact_path("foo/BaR"));
+
+        let wild_roots = wild.positive_depth_roots();
+        assert!(wild.positive_prefix_roots().is_empty());
+        assert_eq!(wild_roots.len(), 1);
+        assert_eq!(wild_roots[0].path(), Path::new("fOo"));
+        assert_eq!(wild_roots[0].literal_prefix(), PathBuf::from("fOo"));
+        assert_eq!(
+            wild_roots[0].safe_case_sensitive_root(),
+            PathBuf::from("fOo")
+        );
+
+        let top_roots = top_icase.positive_depth_roots();
+        assert_eq!(top_roots[0].literal_prefix_components(), 0);
+        assert_eq!(top_roots[0].safe_case_sensitive_root(), PathBuf::new());
+
+        // 8. Escaping the repository still fails closed with OutsideRepository.
+        let workdir = Path::new("/repo");
+        let cwd = workdir.join("fOo");
+        let err = PathspecSet::from_workdir(&[":(icase)../../outside".to_string()], &cwd, workdir)
+            .expect_err("pathspec escaping repository must fail");
+        assert!(matches!(err, PathspecError::OutsideRepository { .. }));
     }
 }

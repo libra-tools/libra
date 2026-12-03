@@ -33,9 +33,11 @@ link target is listed as modified.
 Pathspecs are resolved from the caller's current working directory, not forced
 to the repository root. Exact-file and directory-prefix filtering are both
 supported, and the shared pathspec engine also accepts `:(top)`, `:(exclude)`,
-`:(icase)`, `:(literal)`, and `:(glob)` magic. Pathspecs that resolve outside
-the repository are rejected. The resolve-undo and sparse-checkout integration
-remain deferred.
+`:(icase)`, `:(literal)`, and `:(glob)` magic. When `:(icase)` is used from a
+subdirectory without `:(top)`, the current working directory prefix remains
+literal and case-folding applies only to the pathspec body. Pathspecs that
+resolve outside the repository are rejected. The resolve-undo and
+sparse-checkout integration remain deferred.
 
 Skip-worktree entries (see [`update-index`](update-index.md)) are visible in
 plain, `-t`, and `-v` listings — tagged `S` — but are excluded from `-d` and

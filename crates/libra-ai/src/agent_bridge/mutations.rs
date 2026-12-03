@@ -34,7 +34,7 @@ use super::{
     authorization::{Approval, bind_actor, enforce},
     ingress::BridgeContext,
     methods::resolve_checkpoint_commit,
-    protocol::{BridgeError, BridgeRequest, BridgeResponse, SOURCE_DEEPSEEK_HARNESS},
+    protocol::{BridgeError, BridgeRequest, BridgeResponse},
     provenance, publication, storage, vcs,
 };
 
@@ -112,8 +112,9 @@ async fn dispatch_mutation(
     };
 
     let digest = params_digest(&request.params);
-    let (fresh, existing) = storage::upsert_operation(
+    let (fresh, existing) = storage::upsert_operation_for_source(
         &ctx.conn,
+        ctx.source,
         &operation_id,
         &session_id,
         method,
@@ -149,9 +150,14 @@ async fn dispatch_mutation(
     // 5. Approval gate (dangerous actions default deny). A denial is recorded
     //    durably so audit can trace it (never swallowed as success).
     if let Err(e) = enforce(method, approval.as_ref()) {
-        let recorded = storage::fail_operation_keep_result(&ctx.conn, &operation_id, now_ms())
-            .await
-            .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
+        let recorded = storage::fail_operation_keep_result_for_source(
+            &ctx.conn,
+            ctx.source,
+            &operation_id,
+            now_ms(),
+        )
+        .await
+        .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
         return Err(if recorded {
             e
         } else {
@@ -175,13 +181,18 @@ async fn dispatch_mutation(
         && let Err(e) = bind_actor(
             method,
             Some((rk, ri)),
-            Some("deepseek-harness"),
+            Some(ctx.source.as_str()),
             session.agent_id.as_deref(),
         )
     {
-        let recorded = storage::fail_operation_keep_result(&ctx.conn, &operation_id, now_ms())
-            .await
-            .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
+        let recorded = storage::fail_operation_keep_result_for_source(
+            &ctx.conn,
+            ctx.source,
+            &operation_id,
+            now_ms(),
+        )
+        .await
+        .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
         return Err(if recorded {
             e
         } else {
@@ -197,9 +208,10 @@ async fn dispatch_mutation(
     //    is intrinsically idempotent and re-runs instead, so its replay keeps
     //    reporting `created: false`.
     if !fresh && replays_recorded_result(method) {
-        let recorded = storage::get_operation_result(&ctx.conn, &operation_id)
-            .await
-            .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
+        let recorded =
+            storage::get_operation_result_for_source(&ctx.conn, ctx.source, &operation_id)
+                .await
+                .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
         // A terminal outcome is the operation's final answer. Every later
         // replay reports it and never runs the operation again.
         if let Some(result) = recorded.as_ref()
@@ -440,11 +452,12 @@ async fn dispatch_mutation(
                 let _claim = try_acquire_bridge_write_claim()?;
                 // The row is re-read under the claim: the executor may have
                 // recorded its result while this replay waited for the claim.
-                let fresh = storage::get_operation_result(&ctx.conn, &operation_id)
-                    .await
-                    .map_err(|error| {
-                        vcs::internal_hiding_host_paths("read bridge operation", error)
-                    })?;
+                let fresh =
+                    storage::get_operation_result_for_source(&ctx.conn, ctx.source, &operation_id)
+                        .await
+                        .map_err(|error| {
+                            vcs::internal_hiding_host_paths("read bridge operation", error)
+                        })?;
                 if let Some(result) = fresh.as_ref()
                     && result.terminal_outcome
                     && let Some(digest) = result.result_digest.as_ref()
@@ -512,11 +525,15 @@ async fn dispatch_mutation(
                     // result or started meanwhile is honoured, never answered
                     // for.
                     let _claim = try_acquire_bridge_write_claim()?;
-                    let fresh = storage::get_operation_result(&ctx.conn, &operation_id)
-                        .await
-                        .map_err(|error| {
-                            vcs::internal_hiding_host_paths("read bridge operation", error)
-                        })?;
+                    let fresh = storage::get_operation_result_for_source(
+                        &ctx.conn,
+                        ctx.source,
+                        &operation_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        vcs::internal_hiding_host_paths("read bridge operation", error)
+                    })?;
                     if let Some(result) = fresh.as_ref()
                         && (result.terminal_outcome
                             || result
@@ -589,8 +606,9 @@ async fn dispatch_mutation(
             // operation id, so the caller's documented retry really retries.
             if e.retryable && e.stable_code == "LBR-AGENT-035" {
                 let marker = refusal_marker("the repository was busy when this request arrived");
-                let refused = storage::finish_operation_if_not_started(
+                let refused = storage::finish_operation_if_not_started_for_source(
                     &ctx.conn,
+                    ctx.source,
                     &operation_id,
                     "failed",
                     Some(&marker),
@@ -610,11 +628,15 @@ async fn dispatch_mutation(
                     {
                         return Ok(ok_result(durable, id));
                     }
-                    let recorded = storage::get_operation_result(&ctx.conn, &operation_id)
-                        .await
-                        .map_err(|error| {
-                            vcs::internal_hiding_host_paths("read bridge operation", error)
-                        })?;
+                    let recorded = storage::get_operation_result_for_source(
+                        &ctx.conn,
+                        ctx.source,
+                        &operation_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        vcs::internal_hiding_host_paths("read bridge operation", error)
+                    })?;
                     let refused_before_start = recorded.as_ref().is_some_and(|result| {
                         is_refusal_row(
                             &result.method,
@@ -633,9 +655,14 @@ async fn dispatch_mutation(
                 }
                 return Err(e);
             }
-            let failed = storage::fail_operation_keep_result(&ctx.conn, &operation_id, now_ms())
-                .await
-                .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
+            let failed = storage::fail_operation_keep_result_for_source(
+                &ctx.conn,
+                ctx.source,
+                &operation_id,
+                now_ms(),
+            )
+            .await
+            .map_err(|err| vcs::internal_hiding_host_paths("finish bridge operation", err))?;
             if !failed {
                 // Another request already recorded this operation's final
                 // answer, so the local error would hide it. The error keeps
@@ -654,8 +681,9 @@ async fn dispatch_mutation(
     // oid, review run id), which is exactly what `replayed_result` reads back.
     let result_digest = result_identity(method, &result);
     let result_digest = result_digest.as_deref();
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         &operation_id,
         "applied",
         result_digest,
@@ -750,7 +778,7 @@ async fn ensure_operation_can_start(
     // The row is re-read under the repository claim, so a request that read a
     // stale state earlier cannot execute an operation that another request has
     // since started.
-    let recorded = storage::get_operation_result(&ctx.conn, operation_id)
+    let recorded = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     if let Some(result) = recorded.as_ref()
@@ -818,7 +846,7 @@ async fn reconcile_commit_under_claim(
     method: &str,
 ) -> Result<CommitReconciliation, BridgeError> {
     let _gate = super::vcs_write::acquire_publish_gate().await;
-    let fresh = storage::get_operation_result(&ctx.conn, operation_id)
+    let fresh = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     if let Some(result) = fresh.as_ref()
@@ -1141,7 +1169,7 @@ async fn reconcile_vcs_write(
     // lock: the operation may have completed while this replay waited, and a
     // terminal outcome another replay already recorded must never be
     // overwritten with a different answer.
-    let fresh = storage::get_operation_result(&ctx.conn, operation_id)
+    let fresh = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     if let Some(result) = fresh.as_ref()
@@ -1189,8 +1217,9 @@ async fn reconcile_vcs_write(
             let published_json = serde_json::to_string(&published).map_err(|error| {
                 vcs::internal_hiding_host_paths("record recovered vcs write", error)
             })?;
-            let recorded = storage::finish_operation_unless_terminal(
+            let recorded = storage::finish_operation_unless_terminal_for_source(
                 &ctx.conn,
+                ctx.source,
                 operation_id,
                 "applied",
                 Some(&published_json),
@@ -1201,12 +1230,13 @@ async fn reconcile_vcs_write(
                 vcs::internal_hiding_host_paths("record recovered vcs write", error)
             })?;
             if !recorded {
-                let durable = storage::get_operation_result(&ctx.conn, operation_id)
-                    .await
-                    .map_err(|error| {
-                        vcs::internal_hiding_host_paths("read recovered vcs write", error)
-                    })?
-                    .ok_or_else(|| BridgeError::internal("bridge operation row disappeared"))?;
+                let durable =
+                    storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
+                        .await
+                        .map_err(|error| {
+                            vcs::internal_hiding_host_paths("read recovered vcs write", error)
+                        })?
+                        .ok_or_else(|| BridgeError::internal("bridge operation row disappeared"))?;
                 let digest = durable.result_digest.ok_or_else(|| {
                     BridgeError::internal("bridge operation has no durable result")
                 })?;
@@ -1278,7 +1308,7 @@ async fn reconcile_pending_commit(
     pause_before_reconciliation().await;
     let _claim = try_acquire_bridge_write_claim()?;
 
-    let recorded = storage::get_operation_result(&ctx.conn, operation_id)
+    let recorded = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     if let Some(result) = recorded.as_ref()
@@ -1313,7 +1343,7 @@ async fn reconcile_pending_commit(
     let terminal = {
         let _gate = super::vcs_write::acquire_publish_gate().await;
         let _publishers = super::vcs_write::acquire_repository_write_lock()?;
-        let fresh = storage::get_operation_result(&ctx.conn, operation_id)
+        let fresh = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
             .await
             .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
         if let Some(result) = fresh.as_ref()
@@ -1403,7 +1433,7 @@ async fn reconcile_started_under_claim(
     operation_id: &str,
     method: &str,
 ) -> Result<ReconciledOperation, BridgeError> {
-    let fresh = storage::get_operation_result(&ctx.conn, operation_id)
+    let fresh = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     if let Some(result) = fresh.as_ref()
@@ -1480,8 +1510,9 @@ async fn record_operation_started(
     }
     // The write is conditional: a terminal outcome recorded meanwhile is the
     // operation's final answer and is never overwritten.
-    let applied = storage::finish_operation_unless_terminal(
+    let applied = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "pending",
         Some(&marker),
@@ -1608,9 +1639,15 @@ async fn record_terminal_outcome(
     // The write is conditional: an outcome that is already terminal stays the
     // operation's answer, and the caller re-reads the durable outcome when the
     // update does not apply.
-    storage::finish_operation_terminal(&ctx.conn, operation_id, &terminal_json, now_ms())
-        .await
-        .map_err(|error| vcs::internal_hiding_host_paths("record terminal outcome", error))
+    storage::finish_operation_terminal_for_source(
+        &ctx.conn,
+        ctx.source,
+        operation_id,
+        &terminal_json,
+        now_ms(),
+    )
+    .await
+    .map_err(|error| vcs::internal_hiding_host_paths("record terminal outcome", error))
 }
 
 /// Record a terminal outcome and return what the operation durably holds.
@@ -1630,7 +1667,7 @@ async fn record_terminal_outcome_or_durable(
 
 /// The outcome an operation durably holds right now.
 async fn durable_outcome(ctx: &BridgeContext, operation_id: &str) -> Result<Value, BridgeError> {
-    let recorded = storage::get_operation_result(&ctx.conn, operation_id)
+    let recorded = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     match recorded {
@@ -1657,7 +1694,7 @@ async fn replay_durable_operation(
     method: &str,
     session_id: &str,
 ) -> Result<Option<Value>, BridgeError> {
-    let recorded = storage::get_operation_result(&ctx.conn, operation_id)
+    let recorded = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     let Some(recorded) = recorded else {
@@ -1846,7 +1883,7 @@ async fn record_published_commit_result(
     if let Some(result) = replay_durable_operation(ctx, operation_id, method, session_id).await? {
         return Ok(result);
     }
-    let fresh = storage::get_operation_result(&ctx.conn, operation_id)
+    let fresh = storage::get_operation_result_for_source(&ctx.conn, ctx.source, operation_id)
         .await
         .map_err(|error| vcs::internal_hiding_host_paths("read bridge operation", error))?;
     let has_commit_intent = fresh
@@ -1900,8 +1937,9 @@ async fn record_published_commit_result(
         .await?;
     }
 
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "applied",
         Some(&result_digest),
@@ -2005,8 +2043,9 @@ async fn commit_create(
         "message": message,
     })
     .to_string();
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "pending",
         Some(&intent),
@@ -2044,8 +2083,9 @@ async fn commit_create(
         .to_string();
 
     let evidence_ids = evidence_ids(request);
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "applied",
         Some(&commit),
@@ -2086,7 +2126,7 @@ async fn commit_create(
                 ctx,
                 session_id,
                 operation_id,
-                Some(SOURCE_DEEPSEEK_HARNESS),
+                Some(ctx.source.as_str()),
                 session.agent_id.as_deref(),
                 session.parent_session_id.as_deref(),
                 session.workspace_id.as_deref(),
@@ -2161,8 +2201,9 @@ async fn checkpoint_restore(
     // under the claim before the optional association bookkeeping, so a link
     // failure cannot make a replay restore the worktree a second time.
     let target_oid = target.to_string();
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "applied",
         Some(&target_oid),
@@ -2231,8 +2272,9 @@ async fn review_run(
     )
     .await?;
     let (run_id, mut state) = vcs::review_launch(prepared).await?;
-    let recorded = storage::finish_operation_unless_terminal(
+    let recorded = storage::finish_operation_unless_terminal_for_source(
         &ctx.conn,
+        ctx.source,
         operation_id,
         "applied",
         Some(&run_id),
@@ -2368,8 +2410,9 @@ async fn vcs_write(
                 "paths": paths,
             })
             .to_string();
-            let recorded = storage::finish_operation_unless_terminal(
+            let recorded = storage::finish_operation_unless_terminal_for_source(
                 &ctx.conn,
+                ctx.source,
                 operation_id,
                 "pending",
                 Some(&intent),
@@ -2416,8 +2459,9 @@ async fn vcs_write(
             let published_json = serde_json::to_string(&published).map_err(|error| {
                 vcs::internal_hiding_host_paths("vcs.commit could not record its result", error)
             })?;
-            let recorded = storage::finish_operation_unless_terminal(
+            let recorded = storage::finish_operation_unless_terminal_for_source(
                 &ctx.conn,
+                ctx.source,
                 operation_id,
                 "applied",
                 Some(&published_json),
@@ -2476,8 +2520,9 @@ async fn vcs_write(
             "indexAfter": prepared.digest(),
         })
         .to_string();
-        let recorded = storage::finish_operation_unless_terminal(
+        let recorded = storage::finish_operation_unless_terminal_for_source(
             &ctx.conn,
+            ctx.source,
             operation_id,
             "pending",
             Some(&intent),
@@ -2812,8 +2857,9 @@ async fn checkpoint_create(
         )
         .retryable()
     })?;
-    let created = storage::insert_checkpoint(
+    let created = storage::insert_checkpoint_for_source(
         &ctx.conn,
+        ctx.source,
         &checkpoint_id,
         session_id,
         agent_checkpoint_id,
@@ -2847,7 +2893,7 @@ async fn checkpoint_create(
             ctx,
             session_id,
             operation_id,
-            Some(SOURCE_DEEPSEEK_HARNESS),
+            Some(ctx.source.as_str()),
             session.agent_id.as_deref(),
             session.parent_session_id.as_deref(),
             session.workspace_id.as_deref(),

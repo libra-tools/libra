@@ -24,6 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use git_internal::hash::{HashKind, ObjectHash};
 use redb::{
     Database, ReadOnlyDatabase, ReadTransaction, ReadableTable, TableDefinition, TableHandle,
     WriteTransaction,
@@ -42,13 +43,19 @@ use crate::{
             ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
             RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
             RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
-            RevisionOrdinalMeta, is_valid_bridge_operation_id, obliteration_fenced_read_error,
-            obliteration_fenced_write_error, should_promote_object_index_type,
-            validate_bridge_publication_binding, validate_hex_oid, validate_non_empty_identifier,
-            validate_note_cas_op, validate_notes_ref, validate_object_index_record,
-            validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
-            validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
-            validate_revision_ordinal_entries, validate_worktree_filter,
+            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
+            UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
+            metadata_flag_truthy_fail_closed, missing_local_head_detail,
+            obliteration_fenced_read_error, obliteration_fenced_write_error,
+            should_promote_object_index_type, update_ref_check_canonical_aliases,
+            update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
+            validate_hex_oid, validate_non_empty_identifier, validate_note_cas_op,
+            validate_notes_ref, validate_object_index_record, validate_obliteration_request,
+            validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
+            validate_reflog_writes_for_key, validate_revision_ordinal_append,
+            validate_revision_ordinal_entries, validate_stored_head_oid,
+            validate_update_ref_batch_commands, validate_worktree_filter,
         },
         manifest::fsync_dir,
         meta::{begin_checked_read, begin_checked_write_blocking, init_meta_schema},
@@ -56,7 +63,13 @@ use crate::{
             RedbRepairContext, begin_write_bounded_blocking, create_redb_writable,
             open_redb_read_only, open_redb_writable,
         },
-        redb::{map_redb_commit_err, map_redb_storage_err, map_redb_table_err},
+        redb::{
+            config_store::{
+                delete_metadata_target_in_wtx, read_config_value_in_wtx, read_metadata_in_rtx,
+                read_metadata_in_wtx,
+            },
+            map_redb_commit_err, map_redb_storage_err, map_redb_table_err,
+        },
     },
 };
 
@@ -703,6 +716,278 @@ fn bump_ref_gen_in_wtx(wtx: &WriteTransaction, key: &RefKey) -> StorageResult<u6
         .insert(seq_key.as_str(), encoded.as_slice())
         .map_err(|err| map_redb_storage_err(err, "advance per-ref generation counter"))?;
     Ok(next)
+}
+
+fn read_scoped_head_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+    let head_key = RefKey::LocalHead {
+        worktree_id: worktree_id.map(str::to_string),
+    };
+    let Some(guard) = ref_table
+        .get(encode_ref_key(&head_key))
+        .map_err(|err| map_redb_storage_err(err, "read scoped HEAD in batch"))?
+    else {
+        return Ok(Err(UpdateRefBatchRejection::Storage(
+            missing_local_head_detail(worktree_id),
+        )));
+    };
+    let target = decode_ref_target(guard.value())?;
+    match target {
+        RefTarget::Symbolic(name) => {
+            if name.trim().is_empty() {
+                return Ok(Err(UpdateRefBatchRejection::Storage(
+                    "corrupt reference 'HEAD': symbolic HEAD branch name is empty".to_string(),
+                )));
+            }
+            Ok(Ok(RefTarget::Symbolic(name)))
+        }
+        RefTarget::Direct(oid) => {
+            if let Err(rej) = validate_stored_head_oid(
+                &oid,
+                hash_kind,
+                REFLOG_HEAD_REF_NAME,
+                "detached HEAD commit hash",
+            ) {
+                return Ok(Err(rej));
+            }
+            Ok(Ok(RefTarget::Direct(oid)))
+        }
+    }
+}
+
+fn find_checked_out_elsewhere_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    branch_name: &str,
+    own_worktree_id: Option<&str>,
+) -> StorageResult<Option<String>> {
+    let range = ref_table
+        .range((REF_TAG_LOCAL_HEAD_MAIN, "", "")..(REF_TAG_REMOTE_HEAD, "", ""))
+        .map_err(|err| map_redb_storage_err(err, "scan local HEAD rows for worktree guard"))?;
+    for entry in range {
+        let (k, v) = entry
+            .map_err(|err| map_redb_storage_err(err, "read local HEAD row for worktree guard"))?;
+        let head_key = decode_ref_key(k.value())?;
+        if head_key.worktree_id() == own_worktree_id {
+            continue;
+        }
+        let target = decode_ref_target(v.value())?;
+        if matches!(target, RefTarget::Symbolic(ref b) if b == branch_name) {
+            return Ok(Some(head_key.worktree_id().unwrap_or("(main)").to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn check_branch_policy_in_rtx(
+    rtx: &ReadTransaction,
+    branch_name: &str,
+) -> Result<(), UpdateRefBatchRejection> {
+    let protected = read_metadata_in_rtx(rtx, "branch", branch_name, "protect")
+        .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
+        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
+    if protected {
+        return Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "protected".to_string(),
+        });
+    }
+    let archived = read_metadata_in_rtx(rtx, "branch", branch_name, "archive")
+        .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
+        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
+    if archived {
+        return Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "archived".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn check_branch_policy_in_wtx(
+    wtx: &WriteTransaction,
+    branch_name: &str,
+) -> Result<(), UpdateRefBatchRejection> {
+    let protected = read_metadata_in_wtx(wtx, "branch", branch_name, "protect")
+        .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
+        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
+    if protected {
+        return Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "protected".to_string(),
+        });
+    }
+    let archived = read_metadata_in_wtx(wtx, "branch", branch_name, "archive")
+        .map_err(|err| UpdateRefBatchRejection::Storage(err.to_string()))?
+        .is_some_and(|entry| metadata_flag_truthy_fail_closed(&entry.value));
+    if archived {
+        return Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "archived".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn read_local_branch_oid_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    branch_name: &str,
+) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
+    let key = RefKey::LocalBranch {
+        name: branch_name.to_string(),
+    };
+    let Some(guard) = ref_table
+        .get(encode_ref_key(&key))
+        .map_err(|err| map_redb_storage_err(err, "read local branch ref in batch"))?
+    else {
+        return Ok(Ok(None));
+    };
+    match decode_ref_target(guard.value())? {
+        RefTarget::Direct(oid) => Ok(Ok(Some(oid))),
+        RefTarget::Symbolic(_) => Ok(Err(UpdateRefBatchRejection::Storage(format!(
+            "corrupt ref store: local branch 'refs/heads/{branch_name}' stored symbolic target"
+        )))),
+    }
+}
+
+fn resolve_remote_branch_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    remote: &str,
+    short_name: &str,
+) -> StorageResult<Result<(RefKey, Option<String>), UpdateRefBatchRejection>> {
+    let full_ref = format!("refs/remotes/{remote}/{short_name}");
+    let full_key = RefKey::RemoteBranch {
+        remote: remote.to_string(),
+        name: full_ref.clone(),
+    };
+    let short_key = RefKey::RemoteBranch {
+        remote: remote.to_string(),
+        name: short_name.to_string(),
+    };
+    let full_val = match ref_table
+        .get(encode_ref_key(&full_key))
+        .map_err(|err| map_redb_storage_err(err, "read canonical remote branch ref in batch"))?
+    {
+        Some(g) => Some(decode_ref_target(g.value())?),
+        None => None,
+    };
+    let short_val = match ref_table
+        .get(encode_ref_key(&short_key))
+        .map_err(|err| map_redb_storage_err(err, "read legacy remote branch ref in batch"))?
+    {
+        Some(g) => Some(decode_ref_target(g.value())?),
+        None => None,
+    };
+    if full_val.is_some() && short_val.is_some() {
+        return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+            "corrupt ref store: duplicate remote branch entries for '{full_ref}'"
+        ))));
+    }
+    match (full_val, short_val) {
+        (Some(RefTarget::Direct(oid)), None) => Ok(Ok((full_key, Some(oid)))),
+        (None, Some(RefTarget::Direct(oid))) => Ok(Ok((short_key, Some(oid)))),
+        (Some(RefTarget::Symbolic(_)), _) | (_, Some(RefTarget::Symbolic(_))) => {
+            Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                "corrupt ref store: remote branch '{full_ref}' stored symbolic target"
+            ))))
+        }
+        (Some(RefTarget::Direct(_)), Some(RefTarget::Direct(_))) => {
+            Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                "corrupt ref store: duplicate remote branch entries for '{full_ref}'"
+            ))))
+        }
+        (None, None) => Ok(Ok((full_key, None))),
+    }
+}
+
+fn read_target_current_in_ref_table<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    ref_table: &T,
+    target: &UpdateRefBatchTarget,
+    scoped_head: Option<&RefTarget>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
+    match target {
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            read_local_branch_oid_in_ref_table(ref_table, name)
+        }
+        UpdateRefBatchTarget::RemoteHead { remote } => {
+            let full_ref = target.full_ref_name();
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            let Some(guard) = ref_table
+                .get(encode_ref_key(&key))
+                .map_err(|err| map_redb_storage_err(err, "read remote HEAD in batch"))?
+            else {
+                return Ok(Ok(None));
+            };
+            match decode_ref_target(guard.value())? {
+                RefTarget::Symbolic(sym) if sym.trim().is_empty() => {
+                    Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                        "corrupt reference '{full_ref}': symbolic remote HEAD branch name is empty"
+                    ))))
+                }
+                RefTarget::Symbolic(sym) => Ok(Err(
+                    UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
+                        ref_name: full_ref,
+                        target: sym,
+                    },
+                )),
+                RefTarget::Direct(oid) => {
+                    if let Err(rej) = validate_stored_head_oid(
+                        &oid,
+                        hash_kind,
+                        &full_ref,
+                        "detached remote HEAD commit hash",
+                    ) {
+                        return Ok(Err(rej));
+                    }
+                    Ok(Ok(Some(oid)))
+                }
+            }
+        }
+        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            match resolve_remote_branch_in_ref_table(ref_table, remote, name)? {
+                Ok((_, current)) => Ok(Ok(current)),
+                Err(rej) => Ok(Err(rej)),
+            }
+        }
+        UpdateRefBatchTarget::Tag { .. } => {
+            let key = RefKey::Tag {
+                name: target.full_ref_name(),
+            };
+            let Some(guard) = ref_table
+                .get(encode_ref_key(&key))
+                .map_err(|err| map_redb_storage_err(err, "read tag ref in batch"))?
+            else {
+                return Ok(Ok(None));
+            };
+            match decode_ref_target(guard.value())? {
+                RefTarget::Direct(oid) | RefTarget::Symbolic(oid) => Ok(Ok(Some(oid))),
+            }
+        }
+        UpdateRefBatchTarget::Head => match scoped_head {
+            Some(RefTarget::Symbolic(branch_name)) => {
+                read_local_branch_oid_in_ref_table(ref_table, branch_name)
+            }
+            Some(RefTarget::Direct(oid)) => Ok(Ok(Some(oid.clone()))),
+            None => Ok(Err(UpdateRefBatchRejection::Storage(
+                "missing HEAD snapshot".to_string(),
+            ))),
+        },
+    }
 }
 
 #[derive(Clone)]
@@ -2695,6 +2980,941 @@ impl GitStore for RedbGitStore {
                     destination_existed,
                 },
             ))
+        })
+        .await
+    }
+
+    async fn validate_update_ref_batch(
+        &self,
+        worktree_id: Option<&str>,
+        hash_kind: HashKind,
+        commands: &[UpdateRefBatchCommand],
+    ) -> StorageResult<Option<(Option<usize>, UpdateRefBatchRejection)>> {
+        validate_update_ref_batch_commands(worktree_id, commands)?;
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        let wt_owned = worktree_id.map(str::to_string);
+        let commands_owned = commands.to_vec();
+
+        self.run_read(move |rtx| {
+            let ref_table = rtx.open_table(REFERENCE_TABLE).map_err(|err| {
+                map_redb_table_err(err, "open reference table for batch validate")
+            })?;
+            let has_head = commands_owned
+                .iter()
+                .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
+            let scoped_head = if has_head {
+                match read_scoped_head_in_ref_table(&ref_table, wt_owned.as_deref(), hash_kind)? {
+                    Ok(head) => Some(head),
+                    Err(rej) => return Ok(Some((None, rej))),
+                }
+            } else {
+                None
+            };
+            if let Err(rej) =
+                update_ref_check_canonical_aliases(&commands_owned, scoped_head.as_ref())
+            {
+                return Ok(Some((None, rej)));
+            }
+
+            let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+            let mut deleted_local: HashSet<String> = HashSet::new();
+
+            for (idx, cmd) in commands_owned.iter().enumerate() {
+                let full_ref = cmd.target.full_ref_name();
+                let is_verify = matches!(cmd.op, UpdateRefBatchOp::Verify { .. });
+
+                match &cmd.target {
+                    UpdateRefBatchTarget::LocalBranch { name } if !is_verify => {
+                        if let Some(other) = find_checked_out_elsewhere_in_ref_table(
+                            &ref_table,
+                            name,
+                            wt_owned.as_deref(),
+                        )? {
+                            return Ok(Some((
+                                Some(idx),
+                                UpdateRefBatchRejection::CheckedOutElsewhere {
+                                    ref_name: full_ref,
+                                    branch: name.clone(),
+                                    worktree: other,
+                                },
+                            )));
+                        }
+                        if let Err(rej) = check_branch_policy_in_rtx(rtx, name) {
+                            return Ok(Some((Some(idx), rej)));
+                        }
+                    }
+                    UpdateRefBatchTarget::Head if !is_verify => {
+                        if matches!(cmd.op, UpdateRefBatchOp::Delete { .. }) {
+                            return Ok(Some((
+                                Some(idx),
+                                UpdateRefBatchRejection::Storage(
+                                    "cannot delete HEAD via update-ref".to_string(),
+                                ),
+                            )));
+                        }
+                        if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
+                            let current_branch =
+                                read_local_branch_oid_in_ref_table(&ref_table, branch_name)?;
+                            let current_branch = match current_branch {
+                                Ok(v) => v,
+                                Err(rej) => return Ok(Some((Some(idx), rej))),
+                            };
+                            if current_branch.is_none() {
+                                return Ok(Some((
+                                    Some(idx),
+                                    UpdateRefBatchRejection::UnbornHeadUnsupported {
+                                        branch: branch_name.clone(),
+                                    },
+                                )));
+                            }
+                            if let Some(other) = find_checked_out_elsewhere_in_ref_table(
+                                &ref_table,
+                                branch_name,
+                                wt_owned.as_deref(),
+                            )? {
+                                return Ok(Some((
+                                    Some(idx),
+                                    UpdateRefBatchRejection::CheckedOutElsewhere {
+                                        ref_name: format!("refs/heads/{branch_name}"),
+                                        branch: branch_name.clone(),
+                                        worktree: other,
+                                    },
+                                )));
+                            }
+                            if let Err(rej) = check_branch_policy_in_rtx(rtx, branch_name) {
+                                return Ok(Some((Some(idx), rej)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                let current = match read_target_current_in_ref_table(
+                    &ref_table,
+                    &cmd.target,
+                    scoped_head.as_ref(),
+                    hash_kind,
+                )? {
+                    Ok(v) => v,
+                    Err(rej) => return Ok(Some((Some(idx), rej))),
+                };
+
+                let check_res = match &cmd.op {
+                    UpdateRefBatchOp::Update { expected, .. } => {
+                        update_ref_check_cas(&full_ref, expected.as_ref(), &current, hash_kind)
+                    }
+                    UpdateRefBatchOp::Create { .. } => update_ref_check_cas(
+                        &full_ref,
+                        Some(&UpdateRefExpected::MustNotExist),
+                        &current,
+                        hash_kind,
+                    ),
+                    UpdateRefBatchOp::Delete { expected } => {
+                        update_ref_check_cas(&full_ref, expected.as_ref(), &current, hash_kind)
+                    }
+                    UpdateRefBatchOp::Verify { expected } => {
+                        update_ref_check_verify(&full_ref, expected.as_ref(), &current, hash_kind)
+                    }
+                };
+                if let Err(rej) = check_res {
+                    return Ok(Some((Some(idx), rej)));
+                }
+
+                match (&cmd.target, &cmd.op) {
+                    (
+                        UpdateRefBatchTarget::LocalBranch { name },
+                        UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                    ) => {
+                        created_or_updated_local.push((idx, name.clone()));
+                    }
+                    (
+                        UpdateRefBatchTarget::LocalBranch { name },
+                        UpdateRefBatchOp::Delete { .. },
+                    ) => {
+                        deleted_local.insert(name.clone());
+                    }
+                    (
+                        UpdateRefBatchTarget::Head,
+                        UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                    ) => {
+                        if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
+                            created_or_updated_local.push((idx, branch_name.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Enforce post-batch D/F namespace exclusivity for local branches.
+            if !created_or_updated_local.is_empty() {
+                let mut projected_names: Vec<String> = Vec::new();
+                let range = ref_table
+                    .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan local branches for validate D/F check")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read local branch key during validate D/F check")
+                    })?;
+                    let existing_name = k.value().2;
+                    if !deleted_local.contains(existing_name) {
+                        projected_names.push(existing_name.to_string());
+                    }
+                }
+                for (_, name) in &created_or_updated_local {
+                    if !projected_names.iter().any(|n| n == name) {
+                        projected_names.push(name.clone());
+                    }
+                }
+                for (idx, branch_name) in &created_or_updated_local {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        branch_name,
+                        projected_names.iter().map(String::as_str),
+                        Some(branch_name.as_str()),
+                    ) {
+                        return Ok(Some((
+                            Some(*idx),
+                            UpdateRefBatchRejection::NamespaceConflict {
+                                ref_name: format!("refs/heads/{branch_name}"),
+                                conflicting,
+                            },
+                        )));
+                    }
+                }
+            }
+
+            Ok(None)
+        })
+        .await
+    }
+
+    async fn apply_update_ref_batch_atomic(
+        &self,
+        req: &UpdateRefBatchRequest,
+    ) -> StorageResult<UpdateRefBatchOutcome> {
+        validate_update_ref_batch_commands(req.worktree_id.as_deref(), &req.commands)?;
+        if req.commands.is_empty() {
+            let _ = self.writable_db()?;
+            return Ok(UpdateRefBatchOutcome::Applied(Vec::new()));
+        }
+
+        let req_owned = req.clone();
+        self.run_write_conditional(move |wtx| {
+            let zero_oid = ObjectHash::zero_str(req_owned.hash_kind);
+            let committer_name = match &req_owned.reflog_meta.committer_name {
+                Some(name) => name.clone(),
+                None => read_config_value_in_wtx(wtx, "user.name")?
+                    .unwrap_or_else(|| "mega".to_string()),
+            };
+            let committer_email = match &req_owned.reflog_meta.committer_email {
+                Some(email) => email.clone(),
+                None => read_config_value_in_wtx(wtx, "user.email")?
+                    .unwrap_or_else(|| "admin@mega.org".to_string()),
+            };
+
+            let mut ref_table = wtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table for batch update"))?;
+
+            let has_head = req_owned
+                .commands
+                .iter()
+                .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
+            let scoped_head = if has_head {
+                match read_scoped_head_in_ref_table(
+                    &ref_table,
+                    req_owned.worktree_id.as_deref(),
+                    req_owned.hash_kind,
+                )? {
+                    Ok(head) => Some(head),
+                    Err(rejection) => {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: None,
+                                rejection,
+                            },
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Err(rejection) =
+                update_ref_check_canonical_aliases(&req_owned.commands, scoped_head.as_ref())
+            {
+                return Ok((
+                    false,
+                    UpdateRefBatchOutcome::Rejected {
+                        failed_index: None,
+                        rejection,
+                    },
+                ));
+            }
+
+            let mut ref_mutations: Vec<(RefKey, Option<RefTarget>, bool)> = Vec::new();
+            let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+            let mut branch_metadata_deletes: Vec<String> = Vec::new();
+            let mut reflog_writes: Vec<ReflogWrite> = Vec::new();
+            let mut outcomes: Vec<UpdateRefCommandOutcome> =
+                Vec::with_capacity(req_owned.commands.len());
+
+            let make_log = |ref_name: String,
+                            old_oid: String,
+                            new_oid: String,
+                            worktree_id: Option<String>| ReflogWrite {
+                ref_name,
+                old_oid,
+                new_oid,
+                timestamp: req_owned.reflog_meta.timestamp,
+                committer_name: committer_name.clone(),
+                committer_email: committer_email.clone(),
+                action: req_owned.reflog_meta.action.clone(),
+                message: req_owned.reflog_meta.message.clone(),
+                worktree_id,
+            };
+
+            for (idx, cmd) in req_owned.commands.iter().enumerate() {
+                let full_ref = cmd.target.full_ref_name();
+
+                if let UpdateRefBatchOp::Verify { expected } = &cmd.op {
+                    let current = match read_target_current_in_ref_table(
+                        &ref_table,
+                        &cmd.target,
+                        scoped_head.as_ref(),
+                        req_owned.hash_kind,
+                    )? {
+                        Ok(v) => v,
+                        Err(rejection) => {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                    };
+                    if let Err(rejection) = update_ref_check_verify(
+                        &full_ref,
+                        expected.as_ref(),
+                        &current,
+                        req_owned.hash_kind,
+                    ) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection,
+                            },
+                        ));
+                    }
+                    outcomes.push(UpdateRefCommandOutcome {
+                        old: current.clone(),
+                        new: current,
+                    });
+                    continue;
+                }
+
+                let (new_value, expected_owned): (Option<&str>, Option<UpdateRefExpected>) =
+                    match &cmd.op {
+                        UpdateRefBatchOp::Update { new_oid, expected } => {
+                            (Some(new_oid.as_str()), expected.clone())
+                        }
+                        UpdateRefBatchOp::Create { new_oid } => (
+                            Some(new_oid.as_str()),
+                            Some(UpdateRefExpected::MustNotExist),
+                        ),
+                        UpdateRefBatchOp::Delete { expected } => (None, expected.clone()),
+                        UpdateRefBatchOp::Verify { .. } => continue,
+                    };
+
+                match &cmd.target {
+                    UpdateRefBatchTarget::LocalBranch { name } => {
+                        if let Some(other) = find_checked_out_elsewhere_in_ref_table(
+                            &ref_table,
+                            name,
+                            req_owned.worktree_id.as_deref(),
+                        )? {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection: UpdateRefBatchRejection::CheckedOutElsewhere {
+                                        ref_name: full_ref,
+                                        branch: name.clone(),
+                                        worktree: other,
+                                    },
+                                },
+                            ));
+                        }
+                        if let Err(rejection) = check_branch_policy_in_wtx(wtx, name) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        let current = match read_local_branch_oid_in_ref_table(&ref_table, name)? {
+                            Ok(v) => v,
+                            Err(rejection) => {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                        };
+                        if let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req_owned.hash_kind,
+                        ) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+
+                        let key = RefKey::LocalBranch { name: name.clone() };
+                        if let Some(new_oid) = new_value {
+                            let changed = current.as_deref() != Some(new_oid);
+                            ref_mutations.push((
+                                key,
+                                Some(RefTarget::Direct(new_oid.to_string())),
+                                changed,
+                            ));
+                            created_or_updated_local.push((idx, name.clone()));
+                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_for_log,
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if let Some(old_oid) = current {
+                            ref_mutations.push((key, None, true));
+                            branch_metadata_deletes.push(name.clone());
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::RemoteHead { remote } => {
+                        let current = match read_target_current_in_ref_table(
+                            &ref_table,
+                            &cmd.target,
+                            scoped_head.as_ref(),
+                            req_owned.hash_kind,
+                        )? {
+                            Ok(v) => v,
+                            Err(rejection) => {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection,
+                                    },
+                                ));
+                            }
+                        };
+                        if let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req_owned.hash_kind,
+                        ) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        let key = RefKey::RemoteHead {
+                            remote: remote.clone(),
+                        };
+                        if let Some(new_oid) = new_value {
+                            let changed = current.as_deref() != Some(new_oid);
+                            ref_mutations.push((
+                                key,
+                                Some(RefTarget::Direct(new_oid.to_string())),
+                                changed,
+                            ));
+                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_for_log,
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if let Some(old_oid) = current {
+                            ref_mutations.push((key, None, true));
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+                        let (key, current) =
+                            match resolve_remote_branch_in_ref_table(&ref_table, remote, name)? {
+                                Ok(pair) => pair,
+                                Err(rejection) => {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                            };
+                        if let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req_owned.hash_kind,
+                        ) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        if let Some(new_oid) = new_value {
+                            let changed = current.as_deref() != Some(new_oid);
+                            ref_mutations.push((
+                                key,
+                                Some(RefTarget::Direct(new_oid.to_string())),
+                                changed,
+                            ));
+                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_for_log,
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if let Some(old_oid) = current {
+                            ref_mutations.push((key, None, true));
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::Tag { .. } => {
+                        let key = RefKey::Tag {
+                            name: full_ref.clone(),
+                        };
+                        let current = match ref_table
+                            .get(encode_ref_key(&key))
+                            .map_err(|err| map_redb_storage_err(err, "read tag ref in batch"))?
+                        {
+                            Some(guard) => match decode_ref_target(guard.value())? {
+                                RefTarget::Direct(oid) | RefTarget::Symbolic(oid) => Some(oid),
+                            },
+                            None => None,
+                        };
+                        if let Err(rejection) = update_ref_check_cas(
+                            &full_ref,
+                            expected_owned.as_ref(),
+                            &current,
+                            req_owned.hash_kind,
+                        ) {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                },
+                            ));
+                        }
+                        if let Some(new_oid) = new_value {
+                            let changed = current.as_deref() != Some(new_oid);
+                            ref_mutations.push((
+                                key,
+                                Some(RefTarget::Direct(new_oid.to_string())),
+                                changed,
+                            ));
+                            let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_for_log,
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: current,
+                                new: Some(new_oid.to_string()),
+                            });
+                        } else if let Some(old_oid) = current {
+                            ref_mutations.push((key, None, true));
+                            reflog_writes.push(make_log(
+                                full_ref,
+                                old_oid.clone(),
+                                zero_oid.clone(),
+                                None,
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: None,
+                            });
+                        } else {
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: None,
+                                new: None,
+                            });
+                        }
+                    }
+                    UpdateRefBatchTarget::Head => {
+                        let Some(new_oid) = new_value else {
+                            return Ok((
+                                false,
+                                UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection: UpdateRefBatchRejection::Storage(
+                                        "cannot delete HEAD via update-ref".to_string(),
+                                    ),
+                                },
+                            ));
+                        };
+                        match &scoped_head {
+                            Some(RefTarget::Symbolic(branch_name)) => {
+                                let branch_full_ref = format!("refs/heads/{branch_name}");
+                                let current = match read_local_branch_oid_in_ref_table(
+                                    &ref_table,
+                                    branch_name,
+                                )? {
+                                    Ok(v) => v,
+                                    Err(rejection) => {
+                                        return Ok((
+                                            false,
+                                            UpdateRefBatchOutcome::Rejected {
+                                                failed_index: Some(idx),
+                                                rejection,
+                                            },
+                                        ));
+                                    }
+                                };
+                                let Some(old_oid) = current.clone() else {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection:
+                                                UpdateRefBatchRejection::UnbornHeadUnsupported {
+                                                    branch: branch_name.clone(),
+                                                },
+                                        },
+                                    ));
+                                };
+                                if let Some(other) = find_checked_out_elsewhere_in_ref_table(
+                                    &ref_table,
+                                    branch_name,
+                                    req_owned.worktree_id.as_deref(),
+                                )? {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection:
+                                                UpdateRefBatchRejection::CheckedOutElsewhere {
+                                                    ref_name: branch_full_ref,
+                                                    branch: branch_name.clone(),
+                                                    worktree: other,
+                                                },
+                                        },
+                                    ));
+                                }
+                                if let Err(rejection) = check_branch_policy_in_wtx(wtx, branch_name)
+                                {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                                if let Err(rejection) = update_ref_check_cas(
+                                    REFLOG_HEAD_REF_NAME,
+                                    expected_owned.as_ref(),
+                                    &current,
+                                    req_owned.hash_kind,
+                                ) {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                                let key = RefKey::LocalBranch {
+                                    name: branch_name.clone(),
+                                };
+                                let changed = old_oid.as_str() != new_oid;
+                                ref_mutations.push((
+                                    key,
+                                    Some(RefTarget::Direct(new_oid.to_string())),
+                                    changed,
+                                ));
+                                created_or_updated_local.push((idx, branch_name.clone()));
+                                reflog_writes.push(make_log(
+                                    branch_full_ref,
+                                    old_oid.clone(),
+                                    new_oid.to_string(),
+                                    None,
+                                ));
+                                reflog_writes.push(make_log(
+                                    REFLOG_HEAD_REF_NAME.to_string(),
+                                    old_oid.clone(),
+                                    new_oid.to_string(),
+                                    req_owned.worktree_id.clone(),
+                                ));
+                                outcomes.push(UpdateRefCommandOutcome {
+                                    old: Some(old_oid),
+                                    new: Some(new_oid.to_string()),
+                                });
+                            }
+                            Some(RefTarget::Direct(cur_oid)) => {
+                                let current = Some(cur_oid.clone());
+                                if let Err(rejection) = update_ref_check_cas(
+                                    REFLOG_HEAD_REF_NAME,
+                                    expected_owned.as_ref(),
+                                    &current,
+                                    req_owned.hash_kind,
+                                ) {
+                                    return Ok((
+                                        false,
+                                        UpdateRefBatchOutcome::Rejected {
+                                            failed_index: Some(idx),
+                                            rejection,
+                                        },
+                                    ));
+                                }
+                                let key = RefKey::LocalHead {
+                                    worktree_id: req_owned.worktree_id.clone(),
+                                };
+                                let changed = cur_oid.as_str() != new_oid;
+                                ref_mutations.push((
+                                    key,
+                                    Some(RefTarget::Direct(new_oid.to_string())),
+                                    changed,
+                                ));
+                                reflog_writes.push(make_log(
+                                    REFLOG_HEAD_REF_NAME.to_string(),
+                                    cur_oid.clone(),
+                                    new_oid.to_string(),
+                                    req_owned.worktree_id.clone(),
+                                ));
+                                outcomes.push(UpdateRefCommandOutcome {
+                                    old: Some(cur_oid.clone()),
+                                    new: Some(new_oid.to_string()),
+                                });
+                            }
+                            None => {
+                                return Ok((
+                                    false,
+                                    UpdateRefBatchOutcome::Rejected {
+                                        failed_index: Some(idx),
+                                        rejection: UpdateRefBatchRejection::Storage(
+                                            missing_local_head_detail(
+                                                req_owned.worktree_id.as_deref(),
+                                            ),
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: Apply ALL reference mutations inside the SAME WriteTransaction.
+            for (key, new_target, changed) in &ref_mutations {
+                if !changed {
+                    continue;
+                }
+                let encoded_key = encode_ref_key(key);
+                match new_target {
+                    Some(target) => {
+                        let encoded_val = encode_versioned(
+                            GIT_REF_CODEC_VERSION,
+                            &RefTargetStored {
+                                target: target.clone(),
+                            },
+                        )?;
+                        ref_table
+                            .insert(encoded_key, encoded_val.as_slice())
+                            .map_err(|err| {
+                                map_redb_storage_err(err, "write reference in atomic batch")
+                            })?;
+                    }
+                    None => {
+                        let _ = ref_table.remove(encoded_key).map_err(|err| {
+                            map_redb_storage_err(err, "delete reference in atomic batch")
+                        })?;
+                    }
+                }
+            }
+
+            // Verify post-batch D/F namespace exclusivity against live post-mutation
+            // local branches before committing; any conflict aborts the entire batch.
+            if !created_or_updated_local.is_empty() {
+                let mut live_names = Vec::new();
+                let range = ref_table
+                    .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan local branches for atomic batch D/F check")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(
+                            err,
+                            "read local branch key during atomic batch D/F check",
+                        )
+                    })?;
+                    live_names.push(k.value().2.to_string());
+                }
+                for (idx, branch_name) in &created_or_updated_local {
+                    if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                        branch_name,
+                        live_names.iter().map(String::as_str),
+                        Some(branch_name.as_str()),
+                    ) {
+                        return Ok((
+                            false,
+                            UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(*idx),
+                                rejection: UpdateRefBatchRejection::NamespaceConflict {
+                                    ref_name: format!("refs/heads/{branch_name}"),
+                                    conflicting,
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
+            drop(ref_table);
+
+            // Bump per-ref generation counters for every changed ref key.
+            for (key, _, changed) in &ref_mutations {
+                if *changed {
+                    bump_ref_gen_in_wtx(wtx, key)?;
+                }
+            }
+
+            // Cascade-delete branch metadata inside the SAME WriteTransaction.
+            for branch_name in &branch_metadata_deletes {
+                let _ = delete_metadata_target_in_wtx(wtx, "branch", branch_name)?;
+            }
+
+            // Append ALL reflog entries inside the SAME WriteTransaction.
+            if !reflog_writes.is_empty() {
+                let marker = encode_versioned(GIT_REFLOG_INDEX_CODEC_VERSION, &ReflogIndexMarker)?;
+                let mut reflog_table = wtx.open_table(REFLOG_TABLE).map_err(|err| {
+                    map_redb_table_err(err, "open reflog table for atomic batch write")
+                })?;
+                let mut idx_table = wtx.open_table(REFLOG_BY_REF_INDEX).map_err(|err| {
+                    map_redb_table_err(err, "open reflog_by_ref index for atomic batch write")
+                })?;
+                for entry in reflog_writes {
+                    let id = next_reflog_id(wtx)?;
+                    let wt_scope = entry.worktree_id.clone().unwrap_or_default();
+                    let ref_name_idx = entry.ref_name.clone();
+                    let encoded = encode_versioned(
+                        GIT_REFLOG_CODEC_VERSION,
+                        &ReflogStoredRow {
+                            ref_name: entry.ref_name,
+                            old_oid: entry.old_oid,
+                            new_oid: entry.new_oid,
+                            timestamp: entry.timestamp,
+                            committer_name: entry.committer_name,
+                            committer_email: entry.committer_email,
+                            action: entry.action,
+                            message: entry.message,
+                            worktree_id: entry.worktree_id,
+                        },
+                    )?;
+                    reflog_table.insert(id, encoded.as_slice()).map_err(|err| {
+                        map_redb_storage_err(err, "insert reflog entry in atomic batch")
+                    })?;
+                    idx_table
+                        .insert(
+                            (ref_name_idx.as_str(), wt_scope.as_str(), id),
+                            marker.as_slice(),
+                        )
+                        .map_err(|err| {
+                            map_redb_storage_err(err, "insert reflog_by_ref index in atomic batch")
+                        })?;
+                }
+            }
+
+            Ok((true, UpdateRefBatchOutcome::Applied(outcomes)))
         })
         .await
     }

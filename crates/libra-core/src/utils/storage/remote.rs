@@ -474,6 +474,257 @@ impl Storage for RemoteStorage {
         Ok((payload, object_type))
     }
 
+    async fn object_type_streaming_probe(
+        &self,
+        hash: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        const HEADER_BUDGET: usize = 64;
+        const DECOMPRESS_CHUNK_BYTES: usize = 8192;
+
+        let path = self.hash_to_path(hash);
+        let result = self.inner.get(&path).await.map_err(|error| match error {
+            object_store::Error::NotFound { .. } => {
+                GitError::ObjectNotFound(format!("Remote object not found: {error}"))
+            }
+            _ => GitError::IOError(std::io::Error::other(error)),
+        })?;
+
+        if result.range != (0..result.meta.size) {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "remote object {hash} has invalid byte range metadata"
+            )));
+        }
+        let reported_size = result.meta.size;
+
+        let mut stream = result.into_stream();
+        let mut decompressor = flate2::Decompress::new(true);
+        let mut out_buf = [0u8; DECOMPRESS_CHUNK_BYTES];
+        let mut compressed_read = 0u64;
+        let mut header_buf = Vec::with_capacity(HEADER_BUDGET + 1);
+        let mut parsed_header: Option<(ObjectType, u64)> = None;
+        let mut payload_read = 0u64;
+        let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(hash.kind());
+        let mut stream_ended = false;
+
+        let mut process_decompressed = |produced: &[u8]| -> Result<(), GitError> {
+            if produced.is_empty() {
+                return Ok(());
+            }
+            let payload_slice = if parsed_header.is_none() {
+                if let Some(nul_pos) = produced.iter().position(|byte| *byte == 0) {
+                    let header_tail = &produced[..nul_pos];
+                    if header_buf.len() + header_tail.len() > HEADER_BUDGET {
+                        return Err(GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header is too long"
+                        )));
+                    }
+                    header_buf.extend_from_slice(header_tail);
+                    let header = std::str::from_utf8(&header_buf).map_err(|_| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header is not UTF-8"
+                        ))
+                    })?;
+                    let (kind, declared_length_str) = header.split_once(' ').ok_or_else(|| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header has no size"
+                        ))
+                    })?;
+                    let object_type = ObjectType::from_string(kind).map_err(|error| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} has invalid type header: {error}"
+                        ))
+                    })?;
+                    if declared_length_str.is_empty()
+                        || !declared_length_str
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit())
+                    {
+                        return Err(GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header has invalid size"
+                        )));
+                    }
+                    let declared_length = declared_length_str.parse::<u64>().map_err(|_| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header has invalid size"
+                        ))
+                    })?;
+                    if object_type == ObjectType::Tag && declared_length > max_tag_bytes {
+                        return Err(GitError::InvalidObjectInfo(format!(
+                            "tag object {hash} exceeds {max_tag_bytes} bytes"
+                        )));
+                    }
+                    hasher.update(&header_buf);
+                    hasher.update(&[0u8]);
+                    parsed_header = Some((object_type, declared_length));
+                    &produced[nul_pos + 1..]
+                } else {
+                    if header_buf.len() + produced.len() > HEADER_BUDGET {
+                        return Err(GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} header is too long"
+                        )));
+                    }
+                    header_buf.extend_from_slice(produced);
+                    return Ok(());
+                }
+            } else {
+                produced
+            };
+
+            if payload_slice.is_empty() {
+                return Ok(());
+            }
+            let Some((object_type, declared_length)) = parsed_header else {
+                return Ok(());
+            };
+            payload_read = payload_read
+                .checked_add(payload_slice.len() as u64)
+                .ok_or_else(|| {
+                    GitError::InvalidObjectInfo(format!("remote object {hash} size overflows u64"))
+                })?;
+            if object_type == ObjectType::Tag && payload_read > max_tag_bytes {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "tag object {hash} exceeds {max_tag_bytes} bytes"
+                )));
+            }
+            if payload_read > declared_length {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "object {hash} length differs from its header"
+                )));
+            }
+            hasher.update(payload_slice);
+            Ok(())
+        };
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| GitError::IOError(std::io::Error::other(error)))?;
+            if chunk.is_empty() {
+                continue;
+            }
+            compressed_read = compressed_read
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| {
+                    GitError::InvalidObjectInfo("compressed object size overflows u64".into())
+                })?;
+            if compressed_read > reported_size {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "compressed object {hash} length differs from storage metadata"
+                )));
+            }
+            if stream_ended {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "remote object {hash} has trailing bytes after zlib stream"
+                )));
+            }
+            let mut in_pos = 0usize;
+            while in_pos < chunk.len() || !stream_ended {
+                let before_in = decompressor.total_in();
+                let before_out = decompressor.total_out();
+                let status = decompressor
+                    .decompress(
+                        &chunk[in_pos..],
+                        &mut out_buf,
+                        flate2::FlushDecompress::None,
+                    )
+                    .map_err(|error| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} has invalid zlib data: {error}"
+                        ))
+                    })?;
+                let consumed = (decompressor.total_in() - before_in) as usize;
+                let produced_len = (decompressor.total_out() - before_out) as usize;
+                in_pos += consumed;
+                if produced_len > 0 {
+                    process_decompressed(&out_buf[..produced_len])?;
+                }
+                match status {
+                    flate2::Status::StreamEnd => {
+                        stream_ended = true;
+                        if in_pos < chunk.len() {
+                            return Err(GitError::InvalidObjectInfo(format!(
+                                "remote object {hash} has trailing bytes after zlib stream"
+                            )));
+                        }
+                        break;
+                    }
+                    flate2::Status::Ok => {
+                        if (in_pos >= chunk.len() && produced_len == 0)
+                            || (consumed == 0 && produced_len == 0)
+                        {
+                            break;
+                        }
+                    }
+                    flate2::Status::BufError => {
+                        if in_pos >= chunk.len() {
+                            break;
+                        }
+                        if consumed == 0 && produced_len == 0 {
+                            return Err(GitError::InvalidObjectInfo(format!(
+                                "remote object {hash} zlib stream stalled"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        drop(stream);
+
+        if compressed_read != reported_size {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "compressed object {hash} length differs from storage metadata"
+            )));
+        }
+
+        if !stream_ended {
+            loop {
+                let before_out = decompressor.total_out();
+                let status = decompressor
+                    .decompress(&[], &mut out_buf, flate2::FlushDecompress::Finish)
+                    .map_err(|error| {
+                        GitError::InvalidObjectInfo(format!(
+                            "remote object {hash} has invalid zlib data: {error}"
+                        ))
+                    })?;
+                let produced_len = (decompressor.total_out() - before_out) as usize;
+                if produced_len > 0 {
+                    process_decompressed(&out_buf[..produced_len])?;
+                }
+                match status {
+                    flate2::Status::StreamEnd => {
+                        stream_ended = true;
+                        break;
+                    }
+                    flate2::Status::Ok if produced_len > 0 => continue,
+                    flate2::Status::Ok | flate2::Status::BufError => break,
+                }
+            }
+        }
+        if !stream_ended {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "remote object {hash} has truncated zlib stream"
+            )));
+        }
+
+        let Some((object_type, declared_length)) = parsed_header else {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "remote object {hash} has no header terminator"
+            )));
+        };
+        if payload_read != declared_length {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "object {hash} length differs from its header"
+            )));
+        }
+
+        let computed = hasher.finalize_object_hash();
+        if computed != *hash {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "remote object {hash} has mismatched content ID {computed}"
+            )));
+        }
+        Ok(object_type)
+    }
+
     /// Put object to remote storage
     /// Constructs header, compresses, and uploads
     async fn put(
@@ -1543,6 +1794,248 @@ mod tests {
         assert!(
             down.search("ab").await.is_empty(),
             "the Vec search still skips a list failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn urt01_remote_streaming_type_probe_verifies_large_blob_and_rejects_corrupt() {
+        let _hash_kind = set_hash_kind_for_test(HashKind::Sha1);
+        let remote = RemoteStorage::new(Arc::new(InMemory::new()));
+        let max_tag_bytes = 1024 * 1024;
+
+        // 5 MiB (> 4 MiB bounded probe cap) patterned blob.
+        let mut payload = vec![0u8; 5 * 1024 * 1024 + 137];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+        }
+        let hash =
+            ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, &payload)
+                .expect("hash 5 MiB blob");
+        remote
+            .put(&hash, &payload, ObjectType::Blob)
+            .await
+            .expect("store 5 MiB blob");
+
+        // The legacy 4 MiB bounded probe rejects >4 MiB remote blobs, while the
+        // streaming probe verifies the full OID incrementally and succeeds.
+        assert!(
+            remote.object_type_bounded_probe(&hash).await.is_err(),
+            "bounded 4 MiB probe must still reject >4 MiB remote blobs"
+        );
+        let kind = remote
+            .object_type_streaming_probe(&hash, max_tag_bytes)
+            .await
+            .expect("streaming probe must accept valid >4 MiB remote blob");
+        assert_eq!(kind, ObjectType::Blob);
+
+        // Flip one byte near the tail and overwrite under the same hash:
+        // streaming verification must detect the content ID mismatch.
+        let last_idx = payload.len() - 1;
+        payload[last_idx] ^= 0x55;
+        remote
+            .put(&hash, &payload, ObjectType::Blob)
+            .await
+            .expect("store corrupted 5 MiB blob under original OID");
+        let err = remote
+            .object_type_streaming_probe(&hash, max_tag_bytes)
+            .await
+            .expect_err("streaming probe must reject corrupted remote blob");
+        assert!(
+            err.to_string().contains("mismatched content ID"),
+            "unexpected corruption error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn urt01_remote_streaming_probe_aborts_oversized_tag_before_body_drain() {
+        use std::{
+            io::Write as _,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let _hash_kind = set_hash_kind_for_test(HashKind::Sha1);
+        let max_tag_bytes = 1024 * 1024u64; // 1 MiB
+        let body_len = 2 * 1024 * 1024usize; // 2 MiB (> 1 MiB)
+        let mut body = b"object 1111111111111111111111111111111111111111\n\
+type commit\n\
+tag big\n\
+tagger Test <test@example.com> 0 +0000\n\n"
+            .to_vec();
+        body.resize(body_len, b'x');
+        let tag_hash =
+            ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Tag, &body)
+                .expect("hash oversized tag");
+
+        // Build a two-chunk zlib stream where chunk 1 flushes the complete
+        // `<type> <size>\0` header using Z_SYNC_FLUSH, and chunk 2 holds the body.
+        let header = format!("tag {}\0", body.len());
+        let mut encoder = flate2::Compress::new(flate2::Compression::fast(), true);
+        let mut chunk1 = vec![0u8; 4096];
+        let mut pos = 0usize;
+        while pos < header.len() {
+            let before_in = encoder.total_in();
+            let before_out = encoder.total_out();
+            encoder
+                .compress(
+                    &header.as_bytes()[pos..],
+                    &mut chunk1[before_out as usize..],
+                    flate2::FlushCompress::Sync,
+                )
+                .expect("compress header with sync flush");
+            pos += (encoder.total_in() - before_in) as usize;
+        }
+        let chunk1_len = encoder.total_out() as usize;
+        chunk1.truncate(chunk1_len);
+
+        let mut chunk2 = Vec::new();
+        let mut body_pos = 0usize;
+        let mut scratch = [0u8; 16384];
+        loop {
+            let before_in = encoder.total_in();
+            let before_out = encoder.total_out();
+            let flush = if body_pos >= body.len() {
+                flate2::FlushCompress::Finish
+            } else {
+                flate2::FlushCompress::None
+            };
+            let status = encoder
+                .compress(&body[body_pos..], &mut scratch, flush)
+                .expect("compress body");
+            body_pos += (encoder.total_in() - before_in) as usize;
+            let produced = (encoder.total_out() - before_out) as usize;
+            chunk2
+                .write_all(&scratch[..produced])
+                .expect("append chunk2");
+            if matches!(status, flate2::Status::StreamEnd) {
+                break;
+            }
+        }
+        let total_compressed = (chunk1.len() + chunk2.len()) as u64;
+        assert!(!chunk1.is_empty() && !chunk2.is_empty());
+
+        #[derive(Debug)]
+        struct GuardedChunkStore {
+            chunks: Vec<Bytes>,
+            total_size: u64,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl std::fmt::Display for GuardedChunkStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GuardedChunkStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for GuardedChunkStore {
+            async fn put_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _payload: object_store::PutPayload,
+                _opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                Err(injected("put"))
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                Err(injected("put_multipart"))
+            }
+
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                _options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                let polls = Arc::clone(&self.polls);
+                let chunks = self.chunks.clone();
+                let stream = futures::stream::unfold(0usize, move |idx| {
+                    let polls = Arc::clone(&polls);
+                    let chunks = chunks.clone();
+                    async move {
+                        if idx >= chunks.len() {
+                            return None;
+                        }
+                        let poll_num = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert!(
+                            poll_num <= 1,
+                            "streaming probe continued polling body chunk #{poll_num} after oversized tag header"
+                        );
+                        Some((Ok(chunks[idx].clone()), idx + 1))
+                    }
+                });
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
+                    meta: object_store::ObjectMeta {
+                        location: location.clone(),
+                        last_modified: chrono::Utc::now(),
+                        size: self.total_size,
+                        e_tag: None,
+                        version: None,
+                    },
+                    range: 0..self.total_size,
+                    attributes: object_store::Attributes::default(),
+                })
+            }
+
+            fn list(
+                &self,
+                _prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                Box::pin(futures::stream::empty())
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                _prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                Err(injected("list_with_delimiter"))
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &object_store::path::Path,
+                _to: &object_store::path::Path,
+                _options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                Err(injected("copy"))
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                locations
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(GuardedChunkStore {
+            chunks: vec![Bytes::from(chunk1), Bytes::from(chunk2)],
+            total_size: total_compressed,
+            polls: Arc::clone(&polls),
+        });
+        let remote = RemoteStorage::new(store);
+        let err = remote
+            .object_type_streaming_probe(&tag_hash, max_tag_bytes)
+            .await
+            .expect_err("oversized remote tag must be rejected immediately after header");
+        assert!(
+            err.to_string().contains("exceeds 1048576 bytes"),
+            "unexpected oversized tag error: {err}"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "stream must be aborted after chunk 1 without draining body"
         );
     }
 }

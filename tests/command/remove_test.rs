@@ -1581,3 +1581,97 @@ fn remove_routes_index_publish() {
         "remove must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+fn setup_lf08a_rm_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create lf08a rm tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo/SubDir/Nested")).expect("mkdir fOo/SubDir/Nested");
+    fs::create_dir_all(root.join("foo/SubDir")).expect("mkdir foo/SubDir");
+    fs::write(root.join("fOo/SubDir/a.txt"), "a\n").expect("write a.txt");
+    fs::write(root.join("fOo/SubDir/Nested/c.txt"), "c\n").expect("write c.txt");
+    fs::write(root.join("foo/SubDir/b.txt"), "b\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+    repo
+}
+
+#[test]
+fn lf08a_icase_directory() {
+    let repo = setup_lf08a_rm_repo();
+    let root = repo.path();
+    let sub = root.join("fOo");
+
+    // Without -r, :(icase)subdir must refuse recursive directory removal.
+    let no_r = run_libra_command(&["rm", ":(icase)subdir"], &sub);
+    assert!(
+        !no_r.status.success(),
+        "rm :(icase)subdir without -r must fail; stdout={}",
+        String::from_utf8_lossy(&no_r.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&no_r.stderr);
+    assert!(
+        stderr.contains("recursively without -r"),
+        "expected recursive refusal, got: {stderr}"
+    );
+    assert!(root.join("fOo/SubDir/a.txt").exists());
+    assert!(root.join("foo/SubDir/b.txt").exists());
+
+    // Exact file under mixed-case subdir succeeds without -r.
+    let single_file = run_libra_command(&["rm", ":(icase)subdir/a.txt"], &sub);
+    assert_cli_success(&single_file, "rm exact icase file without -r");
+    assert!(!root.join("fOo/SubDir/a.txt").exists());
+    assert!(root.join("fOo/SubDir/Nested/c.txt").exists());
+    assert!(root.join("foo/SubDir/b.txt").exists());
+
+    // With -r, :(icase)subdir removes only under literal fOo/, leaving foo/SubDir untouched.
+    let with_r = run_libra_command(&["rm", "-r", ":(icase)subdir"], &sub);
+    assert_cli_success(&with_r, "rm -r :(icase)subdir from fOo");
+    assert!(!root.join("fOo/SubDir/Nested/c.txt").exists());
+    assert!(
+        root.join("foo/SubDir/b.txt").exists(),
+        "foo/SubDir/b.txt outside literal cwd must remain on disk"
+    );
+
+    let tracked = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&tracked, "ls-files after rm -r");
+    let lines: Vec<&str> = std::str::from_utf8(&tracked.stdout)
+        .expect("utf8 ls-files")
+        .lines()
+        .collect();
+    assert_eq!(lines, vec!["foo/SubDir/b.txt"]);
+}
+
+#[test]
+fn lf08a_read_only_probe() {
+    let repo = setup_lf08a_rm_repo();
+    let root = repo.path();
+    let sub = root.join("fOo");
+
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+    let out = run_libra_command(&["rm", "-r", "--dry-run", ":(icase)subdir"], &sub);
+    assert_cli_success(&out, "rm -r --dry-run :(icase)subdir");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("fOo/SubDir/a.txt") && stdout.contains("fOo/SubDir/Nested/c.txt"),
+        "dry-run must report fOo/SubDir entries, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("foo/SubDir/b.txt"),
+        "dry-run must not report foo/SubDir/b.txt outside literal cwd, got:\n{stdout}"
+    );
+    assert!(root.join("fOo/SubDir/a.txt").exists());
+    assert!(root.join("fOo/SubDir/Nested/c.txt").exists());
+    assert!(root.join("foo/SubDir/b.txt").exists());
+    let index_after = fs::read(root.join(".libra/index")).expect("read index after");
+    assert_eq!(
+        index_before, index_after,
+        "rm --dry-run must not mutate index bytes"
+    );
+}

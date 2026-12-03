@@ -10600,3 +10600,155 @@ async fn urm05_corrupt_remote_head_error() {
         );
     }
 }
+
+// issues/541 URM-01: clone setup fails closed on remote HEAD SELECT error with zero writes.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn urm01_remote_head_select_failure() {
+    use libra::internal::config::RemoteConfig;
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let remote_cfg = RemoteConfig {
+        name: "origin".to_string(),
+        url: "https://example.com/repo.git".to_string(),
+    };
+    let sqlite_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(&["init", "--vault=false"], p, &sqlite_env),
+        "init sqlite seed",
+    );
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &sqlite_env),
+        "config name",
+    );
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["config", "user.email", "author@example.com"],
+            p,
+            &sqlite_env,
+        ),
+        "config email",
+    );
+    fs::write(p.join("f.txt"), "hello\n").expect("write f.txt");
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(&["add", "f.txt"], p, &sqlite_env),
+        "add f.txt",
+    );
+    super::assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["commit", "-m", "initial", "--no-verify"],
+            p,
+            &sqlite_env,
+        ),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &super::run_libra_command_with_env(&["rev-parse", "HEAD"], p, &sqlite_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let snapshot = || {
+        let u = url.clone();
+        async move {
+            let mut opts = sea_orm::ConnectOptions::new(u);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            let refs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, COALESCE(name,''), kind, COALESCE(\"commit\",''), COALESCE(remote,'') \
+                     FROM reference_backing ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query refs");
+            let logs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, ref_name, old_oid, new_oid, action FROM reflog ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query reflogs");
+            let refs_s: Vec<String> = refs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            let logs_s: Vec<String> = logs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            db.close().await.ok();
+            (refs_s, logs_s)
+        }
+    };
+
+    {
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        for sql in [
+            format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')".to_string(),
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ] {
+            db.execute_raw(Statement::from_string(sea_orm::DatabaseBackend::Sqlite, sql))
+                .await
+                .expect("exec fault setup sql");
+        }
+        db.close().await.ok();
+    }
+
+    let before = snapshot().await;
+    let _guard = test::ChangeDirGuard::new(p);
+    let err = command::clone::setup_repository_default_for_test(remote_cfg, false, false, true)
+        .await
+        .expect_err("clone setup must fail closed on remote HEAD SELECT error");
+    drop(_guard);
+
+    assert!(
+        err.to_string().contains("remote HEAD"),
+        "expected remote HEAD diagnostic, got: {err}"
+    );
+    assert_eq!(
+        snapshot().await,
+        before,
+        "clone setup SELECT failure must write zero refs/reflogs"
+    );
+}

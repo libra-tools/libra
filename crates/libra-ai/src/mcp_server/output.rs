@@ -24,7 +24,7 @@ pub fn finalize_tool_result(message: Value) -> Value {
         return message;
     }
     let id = message.get("id").cloned().unwrap_or(Value::Null);
-    let finished = match redact_tool_result(&result) {
+    let mut finished = match redact_tool_result(&result) {
         Ok(clean) => {
             let mut message = message;
             let Some(object) = message.as_object_mut() else {
@@ -47,7 +47,7 @@ pub fn finalize_tool_result(message: Value) -> Value {
             );
         }
     };
-    if response_exceeds_limit(&finished) {
+    if response_exceeds_limit(&finished) && !truncate_diff_patches_to_fit(&mut finished) {
         return protocol::jsonrpc_result(
             id,
             protocol::tool_error_result("LBR-AGENT-028", "MCP tool result exceeds 256 KiB", false),
@@ -90,6 +90,66 @@ fn response_exceeds_limit(message: &Value) -> bool {
         Ok(bytes) => bytes.len() > MAX_RESPONSE_BYTES,
         Err(_) => true,
     }
+}
+
+/// If `message` is a diff tool result (`structuredContent` carries a `truncated`
+/// boolean and a `files` array), omit file patches from the back until the full
+/// serialized JSON-RPC response fits within [`MAX_RESPONSE_BYTES`], marking
+/// `truncated = true` and rebuilding `content[0].text` (GC-MC-03 / MC-05).
+///
+/// Returns `true` when the truncated response fits within the cap, or `false`
+/// if the result is not truncatable or still exceeds the cap after omitting all
+/// patches (in which case the caller falls back to `LBR-AGENT-028`).
+fn truncate_diff_patches_to_fit(message: &mut Value) -> bool {
+    let is_truncatable_diff = message
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .and_then(Value::as_object)
+        .is_some_and(|sc| {
+            sc.get("truncated").is_some_and(Value::is_boolean)
+                && sc.get("files").is_some_and(Value::is_array)
+        });
+    if !is_truncatable_diff {
+        return false;
+    }
+
+    let file_count = message["result"]["structuredContent"]["files"]
+        .as_array()
+        .map_or(0, Vec::len);
+
+    for idx in (0..file_count).rev() {
+        let had_patch = message["result"]["structuredContent"]["files"][idx]
+            .get("patch")
+            .is_some_and(Value::is_string);
+        if !had_patch {
+            continue;
+        }
+        if let Some(entry) = message["result"]["structuredContent"]["files"][idx].as_object_mut() {
+            entry.insert("patch".to_string(), Value::Null);
+            entry.insert("patch_omitted".to_string(), Value::Bool(true));
+            entry.insert(
+                "omitted_reason".to_string(),
+                Value::String("budget".to_string()),
+            );
+        }
+        if let Some(sc) = message["result"]["structuredContent"].as_object_mut() {
+            sc.insert("truncated".to_string(), Value::Bool(true));
+        }
+        let Ok(text) = serde_json::to_string(&message["result"]["structuredContent"]) else {
+            return false;
+        };
+        if let Some(result_obj) = message["result"].as_object_mut() {
+            result_obj.insert(
+                "content".to_string(),
+                serde_json::json!([{ "type": "text", "text": text }]),
+            );
+        }
+        if !response_exceeds_limit(message) {
+            return true;
+        }
+    }
+
+    !response_exceeds_limit(message)
 }
 
 fn redact_tool_result(result: &Value) -> Result<Value, String> {
@@ -170,5 +230,58 @@ mod tests {
         let decoded_text = decoded["text"].as_str().expect("echo text");
         assert!(!decoded_text.contains('\u{001b}'));
         assert!(decoded_text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn diff_result_exceeding_cap_truncates_patches_instead_of_erroring() {
+        let structured = json!({
+            "mode": "worktree",
+            "old_ref": null,
+            "new_ref": null,
+            "files_changed": 2,
+            "insertions": 200,
+            "deletions": 0,
+            "limit": 1000,
+            "files_omitted": 0,
+            "truncated": false,
+            "warnings": [],
+            "files": [
+                {
+                    "path": "a.txt",
+                    "status": "modified",
+                    "insertions": 100,
+                    "deletions": 0,
+                    "rename_from": null,
+                    "binary": false,
+                    "patch": "+a\n".repeat(25_000),
+                    "patch_omitted": false
+                },
+                {
+                    "path": "b.txt",
+                    "status": "modified",
+                    "insertions": 100,
+                    "deletions": 0,
+                    "rename_from": null,
+                    "binary": false,
+                    "patch": "+b\n".repeat(25_000),
+                    "patch_omitted": false
+                }
+            ]
+        });
+        let message =
+            protocol::jsonrpc_result(json!(2), protocol::tool_success_result(&structured));
+        let clean = finalize_tool_result(message);
+        assert_eq!(clean["result"]["isError"], false);
+        assert_eq!(clean["result"]["structuredContent"]["truncated"], true);
+        assert_eq!(
+            clean["result"]["structuredContent"]["files"][1]["patch_omitted"],
+            true
+        );
+        assert_eq!(
+            clean["result"]["structuredContent"]["files"][1]["omitted_reason"],
+            "budget"
+        );
+        let serialized = serde_json::to_vec(&clean).expect("serialize");
+        assert!(serialized.len() <= MAX_RESPONSE_BYTES);
     }
 }

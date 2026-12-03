@@ -118,9 +118,10 @@ where
             }
         }
     });
-    let mut inflight: VecDeque<JoinHandle<Option<Value>>> = VecDeque::new();
+    const MAX_INFLIGHT: usize = 64;
+    let mut inflight: VecDeque<Inflight> = VecDeque::new();
     loop {
-        if inflight.len() >= 4 {
+        if inflight.len() >= MAX_INFLIGHT {
             write_finished(&mut writer, &mut inflight).await?;
             continue;
         }
@@ -138,11 +139,18 @@ where
                     break;
                 };
                 let line = next?;
-                if super::exec::line_starts_read_tool(&line) {
+                if session.initialized && super::exec::line_starts_read_tool(&line) {
+                    let admitted = super::rate::try_acquire_tool_call();
                     let mut local = session.duplicate();
-                    inflight.push_back(tokio::task::spawn_blocking(move || {
-                        protocol::handle_message(&mut local, &line)
-                    }));
+                    if admitted {
+                        inflight.push_back(Inflight::Pending(tokio::task::spawn_blocking(
+                            move || protocol::handle_message_with_rate(&mut local, &line, Some(true)),
+                        )));
+                    } else {
+                        let response =
+                            protocol::handle_message_with_rate(&mut local, &line, Some(false));
+                        inflight.push_back(Inflight::Immediate(response));
+                    }
                 } else {
                     while !inflight.is_empty() {
                         write_finished(&mut writer, &mut inflight).await?;
@@ -162,27 +170,34 @@ where
     Ok(())
 }
 
-async fn join_front(
-    handle: Option<&mut JoinHandle<Option<Value>>>,
-) -> std::io::Result<Option<Value>> {
+enum Inflight {
+    Pending(JoinHandle<Option<Value>>),
+    Immediate(Option<Value>),
+}
+
+async fn join_front(handle: Option<&mut Inflight>) -> std::io::Result<Option<Value>> {
     match handle {
-        Some(handle) => handle.await.map_err(|_| {
+        Some(Inflight::Pending(handle)) => handle.await.map_err(|_| {
             std::io::Error::other("MCP read tool task failed before it produced a response")
         }),
+        Some(Inflight::Immediate(response)) => Ok(response.take()),
         None => Ok(None),
     }
 }
 
 async fn write_finished<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    inflight: &mut VecDeque<JoinHandle<Option<Value>>>,
+    inflight: &mut VecDeque<Inflight>,
 ) -> std::io::Result<()> {
-    let Some(handle) = inflight.pop_front() else {
+    let Some(entry) = inflight.pop_front() else {
         return Ok(());
     };
-    let response = handle.await.map_err(|_| {
-        std::io::Error::other("MCP read tool task failed before it produced a response")
-    })?;
+    let response = match entry {
+        Inflight::Pending(handle) => handle.await.map_err(|_| {
+            std::io::Error::other("MCP read tool task failed before it produced a response")
+        })?,
+        Inflight::Immediate(response) => response,
+    };
     if let Some(response) = response {
         let response = super::output::finalize_tool_result(response);
         write_message(writer, &response).await?;

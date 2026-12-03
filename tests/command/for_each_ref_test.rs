@@ -4156,3 +4156,144 @@ fn ahead_behind_atom() {
         String::from_utf8_lossy(&ac4.stdout)
     );
 }
+
+// issues/541 URM-01: for-each-ref fails closed on remote HEAD SELECT error.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm01_remote_head_select_failure() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").expect("write");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c", "--no-verify"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let (refs_before, reflogs_before) = rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        for sql in [
+            format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')".to_string(),
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ] {
+            db.execute_raw(Statement::from_string(sea_orm::DatabaseBackend::Sqlite, sql))
+                .await
+                .expect("exec fault setup sql");
+        }
+        let refs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reference_backing".to_string(),
+            ))
+            .await
+            .expect("count refs")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        let logs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reflog".to_string(),
+            ))
+            .await
+            .expect("count reflog")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        db.close().await.ok();
+        (refs, logs)
+    });
+
+    let out = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert!(
+        !out.status.success(),
+        "for-each-ref must fail on remote HEAD SELECT error; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
+    assert!(
+        stderr.contains("remote HEAD"),
+        "expected remote HEAD diagnostic: {stderr}"
+    );
+
+    let (refs_after, reflogs_after) = rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        let refs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reference_backing".to_string(),
+            ))
+            .await
+            .expect("count refs")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        let logs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reflog".to_string(),
+            ))
+            .await
+            .expect("count reflog")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        db.close().await.ok();
+        (refs, logs)
+    });
+    assert_eq!(refs_after, refs_before, "refs unchanged");
+    assert_eq!(reflogs_after, reflogs_before, "reflog unchanged");
+}

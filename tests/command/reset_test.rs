@@ -9689,3 +9689,40 @@ fn reset_no_refresh_merge_still_refreshes_stat() {
         String::from_utf8_lossy(&diff.stdout)
     );
 }
+
+#[test]
+fn lf08_icase_reset_regression() {
+    let repo = tempdir().expect("create lf08 reset tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join("fOo/BAR.txt"), "base-mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "base-lower\n").expect("write foo/BAR.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    fs::write(root.join("fOo/BAR.txt"), "staged-mixed\n").expect("edit fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "staged-lower\n").expect("edit foo/BAR.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "stage edits");
+
+    let out = run_libra_command(&["reset", "--", ":(icase)bar.txt"], &root.join("fOo"));
+    assert_cli_success(&out, "reset :(icase)bar.txt from fOo");
+
+    let cached = run_libra_command(&["diff", "--cached", "--name-only"], root);
+    assert_cli_success(&cached, "diff --cached --name-only");
+    let staged_names: Vec<&str> = std::str::from_utf8(&cached.stdout)
+        .expect("utf8 diff output")
+        .lines()
+        .collect();
+    assert_eq!(
+        staged_names,
+        vec!["foo/BAR.txt"],
+        "only fOo/BAR.txt must be unstaged; foo/BAR.txt must remain staged"
+    );
+}

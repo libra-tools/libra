@@ -376,7 +376,7 @@ async fn worktree_layout_capability_upgrade_is_metadata_only_and_idempotent() {
             .unwrap(),
         SchemaCompatibility::UpgradeRequired {
             current_version: Some(2026101902),
-            latest_version: 2026120102,
+            latest_version: 2026120201,
         }
     ));
 }
@@ -432,7 +432,7 @@ async fn worktree_layout_capability_is_present_in_a_fresh_repository() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120102)
+        Some(2026120201)
     );
     conn.close().await.unwrap();
     let reopened =
@@ -454,8 +454,8 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
     assert_eq!(
         repository.last().map(|migration| migration.version),
-        Some(2026120102),
-        "I1048-05 namespace_reference is the repository tip after SY-01"
+        Some(2026120201),
+        "MC-03 agent_mcp_store is the repository tip after I1048-05"
     );
     for role in [
         DatabaseRole::GlobalConfig,
@@ -489,7 +489,7 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120102)
+        Some(2026120201)
     );
     // Verify 2026102201 itself refuses rollback on a DB migrated up to 2026102201
     // (newer forward-only migrations like 2026120102 would otherwise reject first).
@@ -6386,22 +6386,28 @@ async fn pre_hermes_repository() -> CheckRebuildRepo {
         String::from_utf8_lossy(&init.stderr)
     );
     let conn = connect(&repo.url()).await;
-    // Strip the forward-only I1048-05 (`2026120102_namespace_reference`) table
-    // and receipt from this synthetic pre-hermes test fixture so `rollback_to`
-    // can rewind the reversible migrations down to `PRE_HERMES_TIP`.
+    // Roll back MC-03 (`2026120201_agent_mcp_store`) above the forward-only
+    // I1048-05 barrier first, then strip `2026120102_namespace_reference`
+    // from this synthetic pre-hermes test fixture so `rollback_to` can rewind
+    // the remaining reversible migrations down to `PRE_HERMES_TIP`.
+    let runner = all_builtin_runner().expect("builtin registry");
+    let rolled_back_above_barrier = runner
+        .rollback_to(&conn, 2026120102)
+        .await
+        .expect("roll back reversible migrations above namespace_reference");
+    assert_eq!(rolled_back_above_barrier, vec![2026120201]);
     check_rebuild_exec(&conn, "DROP TABLE IF EXISTS namespace_reference").await;
     check_rebuild_exec(
         &conn,
         "DELETE FROM schema_versions WHERE version = 2026120102",
     )
     .await;
-    let rolled_back = all_builtin_runner()
-        .expect("builtin registry")
+    let rolled_back = runner
         .rollback_to(&conn, PRE_HERMES_TIP)
         .await
         .expect("take the repository below the hermes CHECK");
-    // SY-01 (`symbolic_reference`) and PM-01 (`symbolic_ref`) are newer than the
-    // hermes CHECK, so rolling back below hermes removes them first.
+    // SY-01 (`symbolic_reference`) and PM-01 (`symbolic_ref`) are newer than
+    // the hermes CHECK, so rolling back below hermes removes them first.
     assert_eq!(
         rolled_back,
         vec![
@@ -9187,7 +9193,10 @@ async fn namespace_reference_old_binary_refuses() {
         .await
         .unwrap();
     let old_max = pre_i1048_runner.max_registered_version();
-    assert_eq!(current_ver, Some(I1048_NS_VERSION));
+    assert!(
+        current_ver >= Some(I1048_NS_VERSION),
+        "expected repository version >= {I1048_NS_VERSION}, got {current_ver:?}"
+    );
     assert_eq!(old_max, Some(PRE_I1048_NS_VERSION));
     assert!(
         current_ver > old_max,

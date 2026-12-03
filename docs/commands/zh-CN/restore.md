@@ -28,7 +28,7 @@ delta 形式存储的 blob（重建 delta 链所需的保守内存开销不会�
 才会记录工作树 stat。LFS smudge 文件在内容验证通过后保留实际文件长度，即使时间戳需要清零；路径已变化或存在竞态时保留零
 stat，避免 status 信任不匹配的快照。符号链接元数据按 no-follow 方式读取。普通文件在原子发布后重新计算 hash；仅刷新 stat 不会将路径加入已恢复文件列表。非 Unix 平台的创建时间无法证明内容未被修改，因此保留实际工作树 size，但将可变 stat 字段清零，由 status 校验内容。
 
-`<pathspec>` 参数是必需的，并接受一个或多个文件路径或目录路径。特殊路径 `.` 会恢复所有文件。Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
+`<pathspec>` 参数是必需的，并接受一个或多个文件路径或目录路径。特殊路径 `.` 会恢复所有文件。Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。子目录中使用 `:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
 
 当来源提交包含当前工作树中不存在的文件时，这些文件会被创建。在默认（`--no-overlay`）模式下，当当前工作树包含来源中不存在的已跟踪文件时，这些文件会被删除以使目标与来源完全一致；使用 `--overlay` 时则保留这些来源中缺失的已跟踪路径。输出会分别报告 `restored_files` 和 `deleted_files`。
 

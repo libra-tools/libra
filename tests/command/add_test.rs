@@ -7007,3 +7007,55 @@ fn in01_loop2_index_blob() {
     assert_eq!(cat.stdout, b"loop1", "loop2 blob content must be 'loop1'");
     println!("IN01_BODY_REACHED=command::add_test::in01_loop2_index_blob");
 }
+
+#[test]
+fn lf08a_icase_conservative_regression() {
+    let repo = tempdir().expect("create lf08a add tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join(".libraignore"), "fOo/*.ign\n").expect("write .libraignore");
+    fs::write(root.join("fOo/BAR.txt"), "mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "lower\n").expect("write foo/BAR.txt");
+
+    let sub = root.join("fOo");
+    // Adding :(icase)bar.txt from fOo stages fOo/BAR.txt and does not stage foo/BAR.txt.
+    let add_out = run_libra_command(&["add", ":(icase)bar.txt"], &sub);
+    super::assert_cli_success(&add_out, "add :(icase)bar.txt from fOo");
+
+    let tracked = run_libra_command(&["ls-files"], root);
+    super::assert_cli_success(&tracked, "ls-files after add");
+    let lines: Vec<&str> = std::str::from_utf8(&tracked.stdout)
+        .expect("utf8 ls-files")
+        .lines()
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["fOo/BAR.txt"],
+        "add :(icase)bar.txt from fOo must stage only fOo/BAR.txt"
+    );
+
+    // Conservative ignore classification via positive_spec_match_path under literal cwd:
+    // fOo/missing.ign is ignored by fOo/*.ign and must be reported as ignored rather than missing.
+    let ignore_missing = run_libra_command(
+        &[
+            "add",
+            "--dry-run",
+            "--ignore-missing",
+            ":(icase)missing.ign",
+        ],
+        &sub,
+    );
+    assert!(
+        !ignore_missing.status.success(),
+        "ignored missing :(icase) spec under literal cwd must fail with ignored-path diagnostic"
+    );
+    let stderr = String::from_utf8_lossy(&ignore_missing.stderr);
+    assert!(
+        stderr.contains("ignored") && stderr.contains("missing.ign"),
+        "expected ignored diagnostic for :(icase)missing.ign, got:\n{stderr}"
+    );
+}

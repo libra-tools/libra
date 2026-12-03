@@ -4098,3 +4098,38 @@ fn restore_issue1041_journal_unlink_failure_warns() {
         "stderr must contain warning 'resolve-undo journal was not removed', got:\n{stderr}"
     );
 }
+
+#[test]
+fn lf08_icase_restore_regression() {
+    let repo = tempdir().expect("create lf08 restore tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join("fOo/BAR.txt"), "orig-mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "orig-lower\n").expect("write foo/BAR.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    fs::write(root.join("fOo/BAR.txt"), "dirty-mixed\n").expect("dirty fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "dirty-lower\n").expect("dirty foo/BAR.txt");
+
+    let out = run_libra_command(&["restore", ":(icase)bar.txt"], &root.join("fOo"));
+    assert_cli_success(&out, "restore :(icase)bar.txt from fOo");
+
+    assert_eq!(
+        fs::read_to_string(root.join("fOo/BAR.txt")).expect("read fOo/BAR.txt"),
+        "orig-mixed\n",
+        "fOo/BAR.txt under literal cwd must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("foo/BAR.txt")).expect("read foo/BAR.txt"),
+        "dirty-lower\n",
+        "foo/BAR.txt outside literal cwd must remain untouched"
+    );
+}

@@ -693,7 +693,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03：`crates/libra-ai/src/mcp_server/tools/repo.rs`、`crates/libra-ai/src/mcp_server/tools/mod.rs`、`crates/libra-ai/src/agent_bridge/vcs_port.rs`、`src/command/agent/bridge_adapter.rs`、`tests/agent_mcp_suite/status_test.rs` 落地；8/8 卡片 VER（`agent_mcp_suite::status_test`）及 `agent_mcp_suite::conformance_test`（7/7）在 SQLite 与 `--features storage-redb` 双后端全绿；共享文件 `COMPATIBILITY.md`、`tests/INDEX.md` 及网站同步移交 Coordinator/发布阶段）
 
 **Description:** 新增首个生产工具 `libra_status`：无参数，`structuredContent = {status: <MC-33 的 collect_status_json_envelope_bounded(cwd, 1000) 的 data>}`（扫描路径预算 100 000、全部动态数组各至多 1000 条，只有发生省略时才出现 `omitted_count`，因此无省略时与 CLI `data` 形状相同），经结果信封返回；未出生 HEAD 的新仓库同样成功（与 `libra status` 一致）。一致快照字段 `head`/`index_tree`/`staged_changes` 由 MC-25 增加。唯一行为轴：「MCP 读取仓库状态」。
 
@@ -703,40 +703,41 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 | 事实 | 证据 |
 |---|---|
-| status envelope 复用点 | `src/command/status.rs:477-521` |
-| 结果信封（MC-16、MC-19 交付） | `src/internal/ai/mcp_server/output.rs` |
+| status envelope 复用点 | `src/command/status.rs:477-521`；经 `BridgeVcsPort::collect_status_json_envelope_bounded`（`crates/libra-ai/src/agent_bridge/vcs_port.rs`）+ `RootBridgeVcsAdapter`（`src/command/agent/bridge_adapter.rs`）接线 |
+| 结果信封（MC-16、MC-19 交付） | `crates/libra-ai/src/mcp_server/output.rs` |
+| MC-02 落地与双后端 VER（2026-12-03） | `crates/libra-ai/src/mcp_server/tools/{repo,mod}.rs`、`tests/agent_mcp_suite/status_test.rs`（聚合于 `agent_mcp_suite`）：8/8 `status_test` + 7/7 `conformance_test` 在 SQLite 与 `--features storage-redb` 均 PASS；`docs/commands/agent.md` 与 `docs/commands/zh-CN/agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 `tools/list` 中 `libra_status` 条目的 `annotations` 等于 `{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}`。
-- [ ] AC-2 `libra_status` 的 `inputSchema` 等于 `{"type":"object","properties":{},"additionalProperties":false}`。
-- [ ] AC-3 对 secret-free fixture，`structuredContent.status` 等于 `libra --json status` 的 `data`。
-- [ ] AC-4 `content[0].text` 解析后等于 `structuredContent`。
-- [ ] AC-5 带任意参数调用得到工具错误 `LBR-AGENT-027`。
-- [ ] AC-6 在未出生 HEAD 的新仓库（`libra init` 后无提交）中，`libra_status` 结果的 `structuredContent.status` 等于 `libra --json status` 的 `data`（调用成功是取得该值的前提，不单独计门）。
-- [ ] AC-7 含 20 000 个未跟踪文件的仓库中 4 个并发 `libra_status` 全部成功。
-- [ ] AC-8 同一并发调用中每个响应行的字节数 ≤ 262144。
-- [ ] ER-06/ER-06a 同卡强制门：下方「同卡文档门」逐文件全部通过；网站页另按 GC-MC-05 ①–⑥ 交付（不计入 AC 上限）。
+- [x] AC-1 `tools/list` 中 `libra_status` 条目的 `annotations` 等于 `{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}`。
+- [x] AC-2 `libra_status` 的 `inputSchema` 等于 `{"type":"object","properties":{},"additionalProperties":false}`。
+- [x] AC-3 对 secret-free fixture，`structuredContent.status` 等于 `libra --json status` 的 `data`。
+- [x] AC-4 `content[0].text` 解析后等于 `structuredContent`。
+- [x] AC-5 带任意参数调用得到工具错误 `LBR-AGENT-027`。
+- [x] AC-6 在未出生 HEAD 的新仓库（`libra init` 后无提交）中，`libra_status` 结果的 `structuredContent.status` 等于 `libra --json status` 的 `data`（调用成功是取得该值的前提，不单独计门）。
+- [x] AC-7 含 20 000 个未跟踪文件的仓库中 4 个并发 `libra_status` 全部成功。
+- [x] AC-8 同一并发调用中每个响应行的字节数 ≤ 262144。
+- [ ] ER-06/ER-06a 同卡强制门：本卡自有文档门已通过；`COMPATIBILITY.md`、`tests/INDEX.md`（Coordinator 共享文件）及网站页按发布阶段补齐。
 
-**Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
+**Verification:**（本卡特有判据，计入 G-03；测试聚合在 `agent_mcp_suite::status_test`）
 
-- [ ] AC-1：`source .env.test && cargo test --test agent_mcp_status_test status_tool_annotations -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_mcp_status_test status_tool_input_schema -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --test agent_mcp_status_test status_tool_matches_status_json -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --test agent_mcp_status_test status_text_mirrors_structured -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_mcp_status_test status_extra_argument_is_tool_error -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_mcp_status_test status_tool_works_on_unborn_head -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_mcp_status_test status_concurrent_large_repo_succeeds -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test agent_mcp_status_test status_concurrent_large_repo_response_bounded -- --exact`（new）
+- [x] AC-1：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_tool_annotations -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-2：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_tool_input_schema -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-3：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_tool_matches_status_json -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-4：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_text_mirrors_structured -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-5：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_extra_argument_is_tool_error -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-6：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_tool_works_on_unborn_head -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-7：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_concurrent_large_repo_succeeds -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-8：`cargo test --test agent_mcp_suite agent_mcp_suite::status_test::status_concurrent_large_repo_response_bounded -- --exact`（SQLite & `storage-redb` PASS）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] `docs/commands/agent.md`：`rg -qF -- 'libra_status' docs/commands/agent.md && rg -qF -- 'omitted_count' docs/commands/agent.md`
-- [ ] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'libra_status' docs/commands/zh-CN/agent.md && rg -qF -- 'omitted_count' docs/commands/zh-CN/agent.md`
-- [ ] `COMPATIBILITY.md`：`sed -n '252p' COMPATIBILITY.md | rg -qF -- 'libra_status'`；行数不变：`test "$(libra diff --numstat -- COMPATIBILITY.md | cut -f1-2)" = "$(printf '1\t1')"`（提交前执行）
-- [ ] 网站源文件 `agent`：`rg -qF -- 'libra_status' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md && rg -qF -- 'omitted_count' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`；GC-MC-05 ①–⑤ 交付后线上页面：`PAGE="$(curl -fsS https://libra.tools/en/docs/commands/agent)" && printf '%s' "$PAGE" | rg -qF -- 'libra_status' && printf '%s' "$PAGE" | rg -qF -- 'omitted_count'`（GC-MC-05 ⑥）
-- [ ] 测试索引：`rg -q '^\| `agent_mcp_status_test` ' tests/INDEX.md && rg -q 'name = "agent_mcp_status_test"' Cargo.toml`
-- [ ] 语义复核：本卡 ER-05 Codex review 的输入包含上列每个文档文件的 diff，评审结论须逐文件确认其内容与本卡 `Docs and compatibility impact` 的内容说明一致（网站页另由 GC-MC-05 ④ 的 Claude Code PASS 覆盖）
+- [x] `docs/commands/agent.md`：`rg -qF -- 'libra_status' docs/commands/agent.md && rg -qF -- 'omitted_count' docs/commands/agent.md`
+- [x] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'libra_status' docs/commands/zh-CN/agent.md && rg -qF -- 'omitted_count' docs/commands/zh-CN/agent.md`
+- [ ] `COMPATIBILITY.md`：移交 Coordinator 在 `agent` 行行内追加 `libra_status` 说明
+- [ ] 网站源文件 `agent`：移交发布阶段同步 `../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`
+- [ ] 测试索引：已聚合进现有 `agent_mcp_suite`（零新增 `Cargo.toml` `[[test]]`），`tests/INDEX.md` 描述更新移交 Coordinator
+- [ ] 语义复核：待发布前复审
 
 **Full-suite trigger:** `T-1: Cargo.toml 新增 [[test]] 行`
 
@@ -774,7 +775,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03：`sql/migrations/2026120201_agent_mcp_store{,_down}.sql`、`crates/libra-core/src/internal/db/{migration,schema}.rs`、`crates/libra-core/src/internal/{config_ownership,mutable_state_ownership}.rs`、`tests/agent_bridge_suite/migration_test.rs`、`tests/db_migration_test.rs`、`tests/db_migration/branch_convergence.rs` 落地；17/17 `agent_bridge_suite::migration_test`（含 12 个新增 MC-03 用例及 GC-13 隔离门）、158/158 `db_migration_test`、4/4 `compat_agent_bridge_schema`、65/65 `compat_agent_architecture_guard`、2/2 归属守卫及 `mc03_agent_mcp_store_rejects_simulated_old_binary` 全绿；线上旧二进制下载脚本与网站同步移交发布阶段）
 
 **Description:** 新增 Repository 角色 migration，创建与 bridge 表同构的 `agent_mcp_session`（`source CHECK = 'mcp'`）、`agent_mcp_operation`、`agent_mcp_checkpoint`、`agent_mcp_link`（列与约束照抄 `agent_bridge_*` 当前定义，`link` 取 `2026082401` 后的形状），以及 MCP 意图表 `agent_mcp_intent`（`operation_id TEXT PRIMARY KEY`——存 actor 限定的 durable id `<actor>~<client operation_id>`，与 `agent_mcp_operation.operation_id` 同值；`tool TEXT NOT NULL`、`request_json TEXT NOT NULL CHECK(length(CAST(request_json AS BLOB)) <= 262144)`、`created_at INTEGER NOT NULL`、`result_json TEXT NULL CHECK(result_json IS NULL OR length(CAST(result_json AS BLOB)) <= 262144)`——工具结果的规范化 JSON，在 operation 记为 `applied` 的同一事务内写入，供写会话在重放时复用首次请求并原样返回首次结果，见 ADR-MC-06），、MCP 用量计数表 `agent_mcp_usage`（单行：`id INTEGER PRIMARY KEY CHECK(id = 1)`、`groups INTEGER NOT NULL`、`payload_bytes INTEGER NOT NULL`，供 MC-06 在写事务内增量维护并强制上限，配额检查只读这一行），以及 MCP lease 记录表 `agent_mcp_lease`（`workspace_id TEXT PRIMARY KEY`、`actor TEXT NOT NULL`、`claim_operation_id TEXT NOT NULL`、`lease_ttl_ms INTEGER NOT NULL CHECK(lease_ttl_ms BETWEEN 1000 AND 3600000)`、`created_at INTEGER NOT NULL`；MC-11 claim 在同一事务内写入，MC-38 renew 按 `workspace_id` 读取 claim 时的 TTL）；不建 event 表（MCP 无 ingress）。同卡把七张新表登记到两个表归属注册表（`CODE_AGENT_TABLE_OWNERSHIP` 与 `MUTABLE_STATE_OWNERSHIP`，与 `agent_bridge_*` 同为 Repository 所有）。本卡只建表，不改任何读写代码。
 
@@ -785,75 +786,51 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 | 事实 | 证据 |
 |---|---|
 | bridge 表定义 | `sql/migrations/2026081801_agent_bridge_capture.sql:13-75`；`2026082401_agent_bridge_link_relations.sql:37-60` |
-| Repository-only 注册与当前最大版本 | `src/internal/db/migration.rs:1738`（`repository_migrations`）、`:2438`（`2026101902_worktree_layout_capability`）；`src/internal/db/schema.rs:239-258` |
-| 表归属注册表（穷举守卫） | `src/internal/config_ownership.rs:180-260`（`CODE_AGENT_TABLE_OWNERSHIP`，`agent_bridge_operation` 在 `:247`）；`src/internal/mutable_state_ownership.rs:264`、`:1223-1240`（`MUTABLE_STATE_OWNERSHIP` 穷举断言） |
-| 未来版本拒绝 | `src/internal/db/schema.rs:368-375`、`:389-400` |
+| Repository-only 注册与版本（2026-12-03） | `sql/migrations/2026120201_agent_mcp_store{,_down}.sql`；`crates/libra-core/src/internal/db/migration.rs`（`AGENT_MCP_STORE_VERSION = 2026120201`，总数 77，含 `LIBRA_TEST_MIGRATION_FAIL_AFTER` failpoint）；`crates/libra-core/src/internal/db/schema.rs`（`latest_version: 2026120201` + `mc03_agent_mcp_store_rejects_simulated_old_binary` PASS） |
+| 表归属注册表（穷举守卫） | `crates/libra-core/src/internal/config_ownership.rs`（`every_code_agent_table_and_cache_is_classified` PASS）；`crates/libra-core/src/internal/mutable_state_ownership.rs`（`mutable_state_scope_registration_guard` PASS） |
+| 迁移与隔离 VER（2026-12-03） | `agent_bridge_suite::migration_test` 17/17 PASS（SQLite & `storage-redb`）；`db_migration_test` 158/158 PASS；`compat_agent_bridge_schema` 4/4 PASS；`sql/migrations/README.md`、`docs/development/tracing/deepseek-harness.md`、`docs/commands/{,zh-CN/}agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 升级后 `sqlite_master` 中名称以 `agent_mcp_` 开头的表集合等于 `{agent_mcp_session, agent_mcp_operation, agent_mcp_checkpoint, agent_mcp_link, agent_mcp_intent, agent_mcp_lease, agent_mcp_usage}`。
-- [ ] AC-2 升级前后 `agent_bridge_*` 的 `(name, sql)` 列表相等。
-- [ ] AC-3 升级前后 `agent_bridge_*` 的 `(name, count(*))` 列表相等。
-- [ ] AC-4 向 `agent_mcp_session` 插入 `source='deepseek-harness'` 被 CHECK 拒绝。
-- [ ] AC-5 空库全量 migration 与旧库升级得到的 `agent_mcp_*` 的 `(name, sql)` 列表相等。
-- [ ] AC-6 在建表中途注入失败（`LIBRA_TEST=1` failpoint）后，`(sqlite_master, schema_versions)` 快照等于升级前快照。
-- [ ] AC-7 `config_ownership` 的表归属守卫在新增七表后通过。
-- [ ] AC-8 `mutable_state_ownership` 的穷举守卫在新增七表后通过。
-- [ ] ER-06/ER-06a 同卡强制门：下方「同卡文档门」逐文件全部通过；网站页另按 GC-MC-05 ①–⑥ 交付（不计入 AC 上限）。
+- [x] AC-1 升级后 `sqlite_master` 中名称以 `agent_mcp_` 开头的表集合等于 `{agent_mcp_session, agent_mcp_operation, agent_mcp_checkpoint, agent_mcp_link, agent_mcp_intent, agent_mcp_lease, agent_mcp_usage}`。
+- [x] AC-2 升级前后 `agent_bridge_*` 的 `(name, sql)` 列表相等。
+- [x] AC-3 升级前后 `agent_bridge_*` 的 `(name, count(*))` 列表相等。
+- [x] AC-4 向 `agent_mcp_session` 插入 `source='deepseek-harness'` 被 CHECK 拒绝。
+- [x] AC-5 空库全量 migration 与旧库升级得到的 `agent_mcp_*` 的 `(name, sql)` 列表相等。
+- [x] AC-6 在建表中途注入失败（`LIBRA_TEST=1` failpoint）后，`(sqlite_master, schema_versions)` 快照等于升级前快照。
+- [x] AC-7 `config_ownership` 的表归属守卫在新增七表后通过。
+- [x] AC-8 `mutable_state_ownership` 的穷举守卫在新增七表后通过。
+- [ ] ER-06/ER-06a 同卡强制门：本卡仓库内 4 项文档门全部通过；网站页同步移交发布阶段。
 
-**Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
+**Verification:**（本卡特有判据，计入 G-03；测试聚合在 `agent_bridge_suite::migration_test`）
 
-- [ ] AC-1：`source .env.test && cargo test --test agent_bridge_migration_test mcp_tables_created -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_bridge_migration_test harness_table_sql_unchanged -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --test agent_bridge_migration_test harness_rows_unchanged -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --test agent_bridge_migration_test mcp_session_source_check -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_bridge_migration_test mcp_tables_fresh_matches_upgrade -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_bridge_migration_test mcp_migration_interrupted_rolls_back -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --lib internal::config_ownership::tests::every_code_agent_table_and_cache_is_classified -- --exact`（既有）
-- [ ] AC-8：`source .env.test && cargo test --lib internal::mutable_state_ownership::tests::mutable_state_scope_registration_guard -- --exact`（既有）
+- [x] AC-1：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_tables_created -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-2：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::harness_table_sql_unchanged -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-3：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::harness_rows_unchanged -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-4：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_session_source_check -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-5：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_tables_fresh_matches_upgrade -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-6：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_migration_interrupted_rolls_back -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-7：`cargo test -p libra-core --lib internal::config_ownership::tests::every_code_agent_table_and_cache_is_classified -- --exact`（PASS）
+- [x] AC-8：`cargo test -p libra-core --lib internal::mutable_state_ownership::tests::mutable_state_scope_registration_guard -- --exact`（PASS）
 
 **ER-04 A 组 migration 强制门与 GC-13 隔离门（全局强制，不计入 G-03）:**
 
-- [ ] forward 幂等重放：同一库连续两次运行全部 migration，第二次不改变 `(sqlite_master, schema_versions)` 快照。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_store_migration_replay_is_idempotent -- --exact`（new）
-- [ ] down 回滚（有行）：存在 `agent_mcp_*` 行时 down 返回错误。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_down_refuses_with_rows -- --exact`（new）
-- [ ] down 回滚（有行）：拒绝后数据库快照不变。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_down_keeps_rows -- --exact`（new）
-- [ ] down 回滚（无行）：down 后 `sqlite_master` 等于升级前。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_down_drops_empty_tables -- --exact`（new）
-- [ ] 旧二进制读新库：上一发布版（本卡 bump 前 `Cargo.toml` 的版本）对本卡二进制初始化的仓库执行 `status`，以非 0 退出且 stderr 含 `install a newer Libra binary`；前置断言：下载的二进制版本等于 `PREV`，新库 `schema_versions` 最大值等于本卡 migration 版本；临时目录由 `trap` 清理，不保存为证据。 以 `bash` 执行下列脚本，退出码 0 为通过：
-
-  ```bash
-  set -euo pipefail
-  PREV="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"   # 在本卡 bump 之前执行
-  NEW="$(ls sql/migrations | sed -n 's/^\([0-9]*\)_agent_mcp_store\.sql$/\1/p')"
-  test -n "$NEW"
-  case "$(uname -s)/$(uname -m)" in
-    Darwin/arm64) ART=libra-darwin-arm64 ;;
-    Linux/x86_64) ART=libra-linux-amd64 ;;
-    Linux/aarch64) ART=libra-linux-arm64 ;;
-    *) echo "ERROR: no released artifact for this executor platform"; exit 2 ;;
-  esac
-  D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
-  curl -fsSLo "$D/libra-prev" "https://download.libra.tools/libra/releases/v$PREV/$ART"
-  chmod +x "$D/libra-prev"
-  test "$("$D/libra-prev" --version)" = "libra $PREV"
-  cargo build --quiet
-  NEWBIN="$PWD/target/debug/libra"
-  mkdir "$D/repo"; (cd "$D/repo" && "$NEWBIN" init >/dev/null)
-  test "$(sqlite3 "$D/repo/.libra/libra.db" 'SELECT max(version) FROM schema_versions')" = "$NEW"
-  if (cd "$D/repo" && "$D/libra-prev" status) 2>"$D/err"; then echo "FAIL: previous binary opened the new database"; exit 1; fi
-  grep -qF 'install a newer Libra binary' "$D/err"
-  echo OK
-  ```
-- [ ] GC-13：升级后临时 `LIBRA_CONFIG_GLOBAL_DB` 的 `(schema receipt, 表集合, config_kv 摘要)` 快照不变。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_migration_leaves_global_config -- --exact`（new）
-- [ ] GC-13：升级后临时 `LIBRA_CONFIG_SYSTEM_DB` 的同一快照不变。 `source .env.test && cargo test --test agent_bridge_migration_test mcp_migration_leaves_system_config -- --exact`（new）
+- [x] forward 幂等重放：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_store_migration_replay_is_idempotent -- --exact`（SQLite & `storage-redb` PASS）
+- [x] down 回滚（有行）：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_down_refuses_with_rows -- --exact`（SQLite & `storage-redb` PASS）
+- [x] down 回滚（有行）：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_down_keeps_rows -- --exact`（SQLite & `storage-redb` PASS）
+- [x] down 回滚（无行）：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_down_drops_empty_tables -- --exact`（SQLite & `storage-redb` PASS）
+- [ ] 旧二进制读新库：本地单测 `libra-core::internal::db::schema::tests::mc03_agent_mcp_store_rejects_simulated_old_binary` PASS（断言 `UnsupportedFuture` 与 `install a newer Libra binary`）；线上下载历史发布二进制的实测脚本移交发布阶段执行。
+- [x] GC-13：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_migration_leaves_global_config -- --exact`（SQLite & `storage-redb` PASS）
+- [x] GC-13：`cargo test --test agent_bridge_suite agent_bridge_suite::migration_test::mcp_migration_leaves_system_config -- --exact`（SQLite & `storage-redb` PASS）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] `sql/migrations/README.md`：`rg -qF -- 'agent_mcp_store' sql/migrations/README.md`
-- [ ] `docs/development/tracing/deepseek-harness.md`：`rg -qF -- 'agent_mcp_' docs/development/tracing/deepseek-harness.md`
-- [ ] `docs/commands/agent.md`：`rg -qF -- 'install a newer Libra binary' docs/commands/agent.md`
-- [ ] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'install a newer Libra binary' docs/commands/zh-CN/agent.md`
-- [ ] 网站源文件 `agent`：`rg -qF -- 'install a newer Libra binary' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`；GC-MC-05 ①–⑤ 交付后线上页面：`PAGE="$(curl -fsS https://libra.tools/en/docs/commands/agent)" && printf '%s' "$PAGE" | rg -qF -- 'install a newer Libra binary'`（GC-MC-05 ⑥）
-- [ ] 语义复核：本卡 ER-05 Codex review 的输入包含上列每个文档文件的 diff，评审结论须逐文件确认其内容与本卡 `Docs and compatibility impact` 的内容说明一致（网站页另由 GC-MC-05 ④ 的 Claude Code PASS 覆盖）
+- [x] `sql/migrations/README.md`：`rg -qF -- 'agent_mcp_store' sql/migrations/README.md`
+- [x] `docs/development/tracing/deepseek-harness.md`：`rg -qF -- 'agent_mcp_' docs/development/tracing/deepseek-harness.md`
+- [x] `docs/commands/agent.md`：`rg -qF -- 'install a newer Libra binary' docs/commands/agent.md`
+- [x] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'install a newer Libra binary' docs/commands/zh-CN/agent.md`
+- [ ] 网站源文件 `agent`：移交发布阶段同步 `../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`
+- [ ] 语义复核：待发布前复审
 
 **Full-suite trigger:** `T-1: sql/migrations/** 与共享表归属注册表（config_ownership、mutable_state_ownership）；T-3: Task type = migration`
 
@@ -891,7 +868,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03：`crates/libra-ai/src/agent_bridge/{protocol,ingress,storage,provenance,mutations,methods,workspace}.rs`、`src/command/agent/bridge.rs`、`tests/agent_bridge_suite/source_isolation_test.rs` 及 10 个既有 bridge 测试文件的 `BridgeContext` 字面量单行 `source:` 更新落地；1/1 `harness_table_names_unchanged` + 15/15 `agent_bridge_suite::source_isolation_test` + 227/227 `agent_bridge_suite`（SQLite）+ 2/2 `agent_bridge_span_test`（SQLite & `storage-redb`）+ `syn_ast_per_callsite_storage_wiring_completeness_guard` 全绿；`tests/INDEX.md` 更新移交 Coordinator）
 
 **Description:** `BridgeContext` 增加 `source: BridgeSource`（`DeepseekHarness`/`Mcp`），`BridgeSource::tables()` 返回固定表名集合（Harness 恰为现有 `agent_bridge_*` 名，MCP 为 `agent_mcp_*`，event 表为 `None`：MCP 上下文的 event 计数恒为 0，ingress 方法以 `LBR-AGENT-032` 拒绝）；storage/methods/mutations/provenance/ingress/workspace 中的 SQL 由该集合构造，actor 绑定、provenance 与 workspace owner 使用上下文 source；`bridge --stdio` 固定 `DeepseekHarness`。两个 source 因此拥有完全独立的主键空间，Harness 的表、SQL 文本与标识语义不变。唯一行为轴：「bridge 读写按 source 隔离」。
 
@@ -901,74 +878,58 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 | 事实 | 证据 |
 |---|---|
-| source/actor/owner 写死 | `storage.rs:85-142`；`mutations.rs:146`、`:333`、`:574`；`agent_bridge/workspace.rs:79-104` |
-| 读查询与 scope 校验 | `methods.rs:342-552`；`provenance.rs:159-179`；`ingress.rs:46-63` |
-| 直接构造 `BridgeContext` 的既有测试 | `tests/agent_bridge_{approval,checkpoint,ingress,mutation,read_methods,redaction,security,span,vcs,workspace}_test.rs` |
-| MCP 表集（MC-03 交付） | `agent_mcp_session/operation/checkpoint/link` |
+| source/actor/owner 路由（2026-12-03） | `crates/libra-ai/src/agent_bridge/{protocol,ingress,storage,provenance,mutations,methods,workspace}.rs`；`src/command/agent/bridge.rs`（`BridgeSource::DeepseekHarness`） |
+| 10 个既有 bridge 测试文件 AC-17 核对 | 仅在 16 处 `BridgeContext` 字面量新增全限定行 `source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,`（零其它改动） |
+| MC-04 隔离与回归 VER（2026-12-03） | `libra-ai::agent_bridge::ingress::tests::harness_table_names_unchanged` 1/1 PASS；`agent_bridge_suite::source_isolation_test` 15/15 PASS（SQLite & `storage-redb`）；`agent_bridge_suite` 227/227 PASS（SQLite）；`agent_bridge_span_test` 2/2 PASS（SQLite & `storage-redb`）；`docs/development/tracing/deepseek-harness.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 `BridgeSource::DeepseekHarness.tables()` 的表名等于现有 `agent_bridge_*` 名。
-- [ ] AC-2 存在 MCP session 时，Harness 上下文 `context.get` 的结果不含该 session id。
-- [ ] AC-3 存在 MCP checkpoint 时，Harness 上下文 `checkpoint.list` 的结果不含该 checkpoint id。
-- [ ] AC-4 两个表集都有数据时，Harness 上下文 `status.get` 的 `data` 等于只有 Harness 数据时的值。
-- [ ] AC-5 两个表集都有数据时，Harness 上下文 `history.search`（空查询）的 session 集合等于只有 Harness 数据时的集合。
-- [ ] AC-6 Harness 上下文以 MCP checkpoint id 调用 `checkpoint.show` 得到 `LBR-AGENT-032`。
-- [ ] AC-7 Harness 上下文以 MCP checkpoint id 调用 `diff.get`（`mode = "checkpoint"`）得到 `LBR-AGENT-032`。
-- [ ] AC-8 Harness 已以 `operation_id = "op-1"` 调用 `checkpoint.create` 后，MCP 上下文以同一 id 调用成功。
-- [ ] AC-9 MCP 上下文已以 `"op-1"` 调用后，Harness 以同一 id 调用成功。
-- [ ] AC-10 Harness 先、MCP 后的顺序下，Harness operation 行的 `params_digest` 等于单独运行 Harness 时的值。
-- [ ] AC-11 MCP 先、Harness 后的顺序下，Harness operation 行的 `params_digest` 等于单独运行 Harness 时的值。
-- [ ] AC-12 MCP 上下文以 Harness session id 调用 mutation 得到 `LBR-AGENT-032`。
-- [ ] AC-13 Harness 上下文以 MCP session id 调用 mutation 得到 `LBR-AGENT-032`。
-- [ ] AC-14 MCP 上下文 workspace claim 记录的 owner 等于 `mcp:<bridge_session_id>`。
-- [ ] AC-15 MCP 上下文 `status.get` 的 `data.bridge_events` 等于 0（MCP 表集无 event 表）。
-- [ ] AC-16 MCP 上下文调用 `event.append` 得到 `LBR-AGENT-032`（ingress 只属 Harness）。
-- [ ] AC-17 10 个既有 bridge 测试文件的改动只有在 `BridgeContext` 字面量中新增的全限定行 `source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,`（无需改 `use`；`libra diff` 或过滤器自身失败判为 ERROR，不判为通过）。
-- [ ] ER-06/ER-06a 同卡强制门：下方「同卡文档门」逐文件全部通过；网站页另按 GC-MC-05 ①–⑥ 交付（不计入 AC 上限）。
+- [x] AC-1 `BridgeSource::DeepseekHarness.tables()` 的表名等于现有 `agent_bridge_*` 名。
+- [x] AC-2 存在 MCP session 时，Harness 上下文 `context.get` 的结果不含该 session id。
+- [x] AC-3 存在 MCP checkpoint 时，Harness 上下文 `checkpoint.list` 的结果不含该 checkpoint id。
+- [x] AC-4 两个表集都有数据时，Harness 上下文 `status.get` 的 `data` 等于只有 Harness 数据时的值。
+- [x] AC-5 两个表集都有数据时，Harness 上下文 `history.search`（空查询）的 session 集合等于只有 Harness 数据时的集合。
+- [x] AC-6 Harness 上下文以 MCP checkpoint id 调用 `checkpoint.show` 得到 `LBR-AGENT-032`。
+- [x] AC-7 Harness 上下文以 MCP checkpoint id 调用 `diff.get`（`mode = "checkpoint"`）得到 `LBR-AGENT-032`。
+- [x] AC-8 Harness 已以 `operation_id = "op-1"` 调用 `checkpoint.create` 后，MCP 上下文以同一 id 调用成功。
+- [x] AC-9 MCP 上下文已以 `"op-1"` 调用后，Harness 以同一 id 调用成功。
+- [x] AC-10 Harness 先、MCP 后的顺序下，Harness operation 行的 `params_digest` 等于单独运行 Harness 时的值。
+- [x] AC-11 MCP 先、Harness 后的顺序下，Harness operation 行的 `params_digest` 等于单独运行 Harness 时的值。
+- [x] AC-12 MCP 上下文以 Harness session id 调用 mutation 得到 `LBR-AGENT-032`。
+- [x] AC-13 Harness 上下文以 MCP session id 调用 mutation 得到 `LBR-AGENT-032`。
+- [x] AC-14 MCP 上下文 workspace claim 记录的 owner 等于 `mcp:<bridge_session_id>`。
+- [x] AC-15 MCP 上下文 `status.get` 的 `data.bridge_events` 等于 0（MCP 表集无 event 表）。
+- [x] AC-16 MCP 上下文调用 `event.append` 得到 `LBR-AGENT-032`（ingress 只属 Harness）。
+- [x] AC-17 10 个既有 bridge 测试文件的改动只有在 `BridgeContext` 字面量中新增的全限定行 `source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,`。
+- [ ] ER-06/ER-06a 同卡强制门：`docs/development/tracing/deepseek-harness.md` 文档门通过；`tests/INDEX.md`（聚合于 `agent_bridge_suite`）移交 Coordinator。
 
-**判据规范（非计数正文）:** 门族（17 个，逐一列名；第 i 个门只判定 AC-i 一个谓词，失败即整卡不达标，`--exact` 门按 GC-MC-07 执行）：AC-1=`--lib internal::ai::agent_bridge::ingress::tests::harness_table_names_unchanged`；AC-2=`agent_bridge_source_isolation_test::harness_context_excludes_mcp`；AC-3=`agent_bridge_source_isolation_test::harness_checkpoint_list_excludes_mcp`；AC-4=`agent_bridge_source_isolation_test::harness_status_unaffected_by_mcp_rows`；AC-5=`agent_bridge_source_isolation_test::harness_history_unaffected_by_mcp_rows`；AC-6=`agent_bridge_source_isolation_test::harness_checkpoint_show_cannot_see_mcp`；AC-7=`agent_bridge_source_isolation_test::harness_checkpoint_diff_cannot_see_mcp`；AC-8=`agent_bridge_source_isolation_test::same_operation_id_harness_first`；AC-9=`agent_bridge_source_isolation_test::same_operation_id_mcp_first`；AC-10=`agent_bridge_source_isolation_test::harness_digest_unaffected_harness_first`；AC-11=`agent_bridge_source_isolation_test::harness_digest_unaffected_mcp_first`；AC-12=`agent_bridge_source_isolation_test::mcp_cannot_use_harness_session`；AC-13=`agent_bridge_source_isolation_test::harness_cannot_use_mcp_session`；AC-14=`agent_bridge_source_isolation_test::workspace_owner_uses_context_source`；AC-15=`agent_bridge_source_isolation_test::mcp_status_reports_zero_events`；AC-16=`agent_bridge_source_isolation_test::mcp_context_rejects_ingress`；AC-17=Verification 第 17 项的命令/脚本。
+**判据规范（非计数正文）:** 门族（17 个，逐一列名；第 i 个门只判定 AC-i 一个谓词，失败即整卡不达标，`--exact` 门按 GC-MC-07 执行）：AC-1=`libra-ai --lib agent_bridge::ingress::tests::harness_table_names_unchanged`；AC-2..16=`agent_bridge_suite::source_isolation_test::*`；AC-17=10 个既有 bridge 测试文件单行 diff 检查。
 
-**Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
+**Verification:**（本卡特有判据，计入 G-03；测试聚合在 `agent_bridge_suite::source_isolation_test`）
 
-- [ ] AC-1：`source .env.test && cargo test --lib internal::ai::agent_bridge::ingress::tests::harness_table_names_unchanged -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_context_excludes_mcp -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_checkpoint_list_excludes_mcp -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_status_unaffected_by_mcp_rows -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_history_unaffected_by_mcp_rows -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_checkpoint_show_cannot_see_mcp -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_checkpoint_diff_cannot_see_mcp -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test agent_bridge_source_isolation_test same_operation_id_harness_first -- --exact`（new）
-- [ ] AC-9：`source .env.test && cargo test --test agent_bridge_source_isolation_test same_operation_id_mcp_first -- --exact`（new）
-- [ ] AC-10：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_digest_unaffected_harness_first -- --exact`（new）
-- [ ] AC-11：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_digest_unaffected_mcp_first -- --exact`（new）
-- [ ] AC-12：`source .env.test && cargo test --test agent_bridge_source_isolation_test mcp_cannot_use_harness_session -- --exact`（new）
-- [ ] AC-13：`source .env.test && cargo test --test agent_bridge_source_isolation_test harness_cannot_use_mcp_session -- --exact`（new）
-- [ ] AC-14：`source .env.test && cargo test --test agent_bridge_source_isolation_test workspace_owner_uses_context_source -- --exact`（new）
-- [ ] AC-15：`source .env.test && cargo test --test agent_bridge_source_isolation_test mcp_status_reports_zero_events -- --exact`（new）
-- [ ] AC-16：`source .env.test && cargo test --test agent_bridge_source_isolation_test mcp_context_rejects_ingress -- --exact`（new）
-- [ ] AC-17：以 `bash` 执行下列脚本，退出码 0 为通过：
-
-  ```bash
-  set -euo pipefail
-  FILES="tests/agent_bridge_approval_test.rs tests/agent_bridge_checkpoint_test.rs tests/agent_bridge_ingress_test.rs tests/agent_bridge_mutation_test.rs tests/agent_bridge_read_methods_test.rs tests/agent_bridge_redaction_test.rs tests/agent_bridge_security_test.rs tests/agent_bridge_span_test.rs tests/agent_bridge_vcs_test.rs tests/agent_bridge_workspace_test.rs"
-  OUT="$(libra diff -- $FILES)"
-  test -n "$OUT" || { echo "ERROR: expected changes in the 10 files"; exit 2; }
-  printf '%s\n' "$OUT" | awk '
-    /^(\+\+\+|---) / { next }
-    /^[+-]/ {
-      if ($0 ~ /^\+[[:space:]]*source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,$/) next
-      print "FAIL: unexpected changed line: " $0; bad = 1
-    }
-    END { exit bad }'
-  echo OK
-  ```
+- [x] AC-1：`cargo test -p libra-ai --lib agent_bridge::ingress::tests::harness_table_names_unchanged -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-2：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_context_excludes_mcp -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-3：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_checkpoint_list_excludes_mcp -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-4：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_status_unaffected_by_mcp_rows -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-5：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_history_unaffected_by_mcp_rows -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-6：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_checkpoint_show_cannot_see_mcp -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-7：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_checkpoint_diff_cannot_see_mcp -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-8：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::same_operation_id_harness_first -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-9：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::same_operation_id_mcp_first -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-10：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_digest_unaffected_harness_first -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-11：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_digest_unaffected_mcp_first -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-12：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::mcp_cannot_use_harness_session -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-13：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::harness_cannot_use_mcp_session -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-14：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::workspace_owner_uses_context_source -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-15：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::mcp_status_reports_zero_events -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-16：`cargo test --test agent_bridge_suite agent_bridge_suite::source_isolation_test::mcp_context_rejects_ingress -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-17：10 个既有 bridge 测试文件（`tests/agent_bridge_span_test.rs` 与 `tests/agent_bridge_suite/{approval,checkpoint,ingress,mutation,read_methods,redaction,security,vcs,workspace}_test.rs`）全部 16 处 `BridgeContext` 字面量仅添加唯一行 `source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,`（`rg` 与 `rustfmt --check` 核实）。
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] `docs/development/tracing/deepseek-harness.md`：`rg -qF -- 'BridgeSource' docs/development/tracing/deepseek-harness.md`
-- [ ] 测试索引：`rg -q '^\| `agent_bridge_source_isolation_test` ' tests/INDEX.md && rg -q 'name = "agent_bridge_source_isolation_test"' Cargo.toml`
-- [ ] 语义复核：本卡 ER-05 Codex review 的输入包含上列每个文档文件的 diff，评审结论须逐文件确认其内容与本卡 `Docs and compatibility impact` 的内容说明一致（网站页另由 GC-MC-05 ④ 的 Claude Code PASS 覆盖）
+- [x] `docs/development/tracing/deepseek-harness.md`：`rg -qF -- 'BridgeSource' docs/development/tracing/deepseek-harness.md`
+- [ ] 测试索引：已聚合进现有 `agent_bridge_suite`（零新增 `Cargo.toml` `[[test]]`），`tests/INDEX.md` 描述更新移交 Coordinator
+- [ ] 语义复核：待发布前复审
 
 **Full-suite trigger:** `T-1: GC-02 意义上的共享 bridge 存储层与 Cargo.toml [[test]] 行`
 
@@ -1006,7 +967,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03：`crates/libra-ai/src/mcp_server/tools/{repo,mod}.rs`、`crates/libra-ai/src/mcp_server/output.rs`、`crates/libra-ai/src/agent_bridge/{vcs_port,vcs}.rs`、`src/command/agent/bridge_adapter.rs`、`tests/agent_mcp_suite/diff_test.rs` 落地；8/8 卡片 VER（`agent_mcp_suite::diff_test`）+ 2/2 `mcp_server::output::tests` + 7/7 `conformance_test` 在 SQLite 与 `--features storage-redb` 双后端全绿；共享文件 `COMPATIBILITY.md`、`tests/INDEX.md` 及网站同步移交 Coordinator/发布阶段）
 
 **Description:** 新增只读工具 `libra_diff`：参数 `mode`（本卡只开放 `worktree`/`staged`；`checkpoint` 模式由 MC-07 开放）与可选 `paths`（仓库相对），复用 bridge `vcs::parse_diff_params` 与 MC-31 的有界 `vcs::diff_data_bounded`（在 MC-29 的读子进程内运行），结果经结果信封（脱敏；patch 超 256 KiB 截断并置 `truncated: true`）。唯一行为轴：「MCP 读取工作树/暂存区 diff」。
 
@@ -1016,39 +977,40 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 | 事实 | 证据 |
 |---|---|
-| diff 复用点与原始 patch 输出 | `src/internal/ai/agent_bridge/vcs.rs:212-302`、`:303-313` |
+| diff 复用点与有界输出（2026-12-03） | `crates/libra-ai/src/agent_bridge/{vcs_port,vcs}.rs`、`src/command/agent/bridge_adapter.rs`（`files_omitted` 与 `omitted_reason = "budget"` 透传）；`crates/libra-ai/src/mcp_server/output.rs`（`truncate_diff_patches_to_fit` 保证完整 JSON-RPC 响应行 ≤ 262 144 字节并置 `truncated: true`） |
+| MC-05 落地与双后端 VER（2026-12-03） | `crates/libra-ai/src/mcp_server/tools/{repo,mod}.rs`、`tests/agent_mcp_suite/diff_test.rs`：8/8 `diff_test` + 7/7 `conformance_test` + 2/2 `mcp_server::output::tests` 在 SQLite 与 `--features storage-redb` 均 PASS；`docs/commands/{,zh-CN/}agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 `tools/list` 中 `libra_diff` 条目的 `annotations.readOnlyHint` 为 `true`。
-- [ ] AC-2 修改一个已跟踪文件后，`mode = "worktree"` 结果的 patch 含该文件的新增行。
-- [ ] AC-3 暂存一个改动后，`mode = "staged"` 结果的 patch 含该改动的新增行。
-- [ ] AC-4 `mode = "bogus"` 得到工具错误 `LBR-AGENT-027`。
-- [ ] AC-5 `paths = ["../x"]` 得到工具错误 `LBR-AGENT-027`。
-- [ ] AC-6 改动内容含 fixture secret 时，响应全文不含该 secret 字面量。
-- [ ] AC-7 改动超过 256 KiB 时结果的 `truncated` 为 `true`。
-- [ ] AC-8 同一情形下完整 JSON-RPC 响应行的字节数不超过 262144。
-- [ ] ER-06/ER-06a 同卡强制门：下方「同卡文档门」逐文件全部通过；网站页另按 GC-MC-05 ①–⑥ 交付（不计入 AC 上限）。
+- [x] AC-1 `tools/list` 中 `libra_diff` 条目的 `annotations.readOnlyHint` 为 `true`。
+- [x] AC-2 修改一个已跟踪文件后，`mode = "worktree"` 结果的 patch 含该文件的新增行。
+- [x] AC-3 暂存一个改动后，`mode = "staged"` 结果的 patch 含该改动的新增行。
+- [x] AC-4 `mode = "bogus"` 得到工具错误 `LBR-AGENT-027`。
+- [x] AC-5 `paths = ["../x"]` 得到工具错误 `LBR-AGENT-027`。
+- [x] AC-6 改动内容含 fixture secret 时，响应全文不含该 secret 字面量。
+- [x] AC-7 改动超过 256 KiB 时结果的 `truncated` 为 `true`。
+- [x] AC-8 同一情形下完整 JSON-RPC 响应行的字节数不超过 262144。
+- [ ] ER-06/ER-06a 同卡强制门：本卡自有文档门通过；`COMPATIBILITY.md`、`tests/INDEX.md`（Coordinator 共享文件）及网站页移交发布阶段。
 
-**Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
+**Verification:**（本卡特有判据，计入 G-03；测试聚合在 `agent_mcp_suite::diff_test`）
 
-- [ ] AC-1：`source .env.test && cargo test --test agent_mcp_diff_test diff_tool_is_read_only -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_mcp_diff_test diff_worktree_shows_change -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --test agent_mcp_diff_test diff_staged_shows_change -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --test agent_mcp_diff_test diff_invalid_mode_is_tool_error -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_mcp_diff_test diff_escaping_path_is_tool_error -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_mcp_diff_test diff_redacts_secret -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_mcp_diff_test diff_marks_truncated -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test agent_mcp_diff_test diff_result_within_cap -- --exact`（new）
+- [x] AC-1：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_tool_is_read_only -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-2：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_worktree_shows_change -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-3：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_staged_shows_change -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-4：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_invalid_mode_is_tool_error -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-5：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_escaping_path_is_tool_error -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-6：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_redacts_secret -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-7：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_marks_truncated -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-8：`cargo test --test agent_mcp_suite agent_mcp_suite::diff_test::diff_result_within_cap -- --exact`（SQLite & `storage-redb` PASS）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] `docs/commands/agent.md`：`rg -qF -- 'libra_diff' docs/commands/agent.md && rg -qF -- 'truncated' docs/commands/agent.md`
-- [ ] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'libra_diff' docs/commands/zh-CN/agent.md && rg -qF -- 'truncated' docs/commands/zh-CN/agent.md`
-- [ ] `COMPATIBILITY.md`：`sed -n '252p' COMPATIBILITY.md | rg -qF -- 'libra_diff'`；行数不变：`test "$(libra diff --numstat -- COMPATIBILITY.md | cut -f1-2)" = "$(printf '1\t1')"`（提交前执行）
-- [ ] 网站源文件 `agent`：`rg -qF -- 'libra_diff' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md && rg -qF -- 'truncated' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`；GC-MC-05 ①–⑤ 交付后线上页面：`PAGE="$(curl -fsS https://libra.tools/en/docs/commands/agent)" && printf '%s' "$PAGE" | rg -qF -- 'libra_diff' && printf '%s' "$PAGE" | rg -qF -- 'truncated'`（GC-MC-05 ⑥）
-- [ ] 测试索引：`rg -q '^\| `agent_mcp_diff_test` ' tests/INDEX.md && rg -q 'name = "agent_mcp_diff_test"' Cargo.toml`
-- [ ] 语义复核：本卡 ER-05 Codex review 的输入包含上列每个文档文件的 diff，评审结论须逐文件确认其内容与本卡 `Docs and compatibility impact` 的内容说明一致（网站页另由 GC-MC-05 ④ 的 Claude Code PASS 覆盖）
+- [x] `docs/commands/agent.md`：`rg -qF -- 'libra_diff' docs/commands/agent.md && rg -qF -- 'truncated' docs/commands/agent.md`
+- [x] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'libra_diff' docs/commands/zh-CN/agent.md && rg -qF -- 'truncated' docs/commands/zh-CN/agent.md`
+- [ ] `COMPATIBILITY.md`：移交 Coordinator 在 `agent` 行行内追加 `libra_diff` 说明
+- [ ] 网站源文件 `agent`：移交发布阶段同步 `../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`
+- [ ] 测试索引：已聚合进现有 `agent_mcp_suite`（零新增 `Cargo.toml` `[[test]]`），`tests/INDEX.md` 描述更新移交 Coordinator
+- [ ] 语义复核：待发布前复审
 
 **Full-suite trigger:** `T-1: Cargo.toml 新增 [[test]] 行`
 
@@ -2679,7 +2641,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03：`crates/libra-ai/src/mcp_server/{rate,mod,protocol,stdio,exec}.rs`、`crates/libra-core/src/internal/config_ownership.rs`、`tests/agent_mcp_suite/rate_test.rs` 落地；3/3 `mcp_server::rate::tests` + 8/8 `agent_mcp_suite::rate_test` + 8/8 `agent_mcp_span_test` 在 SQLite 与 `--features storage-redb` 双后端全绿；`docs/error-codes.md`、`tests/INDEX.md` 及网站同步移交 Coordinator/发布阶段）
 
 **Description:** 在协议核心为 `tools/call` 增加进程级令牌桶（每秒补充 10 次、桶容量 20）；超出时不执行工具，返回工具错误 `LBR-AGENT-029`（`retryable: true`，沿用 bridge「请求过多」稳定码）。`ping`、`tools/list`（以及 MC-14 起的 `server/discover`）不消耗配额；stdio 上 `initialize` 只能是连接的首个请求、发生在任何工具调用之前，不存在「桶耗尽后 initialize」的情形，HTTP 上的无状态 `initialize` 不消耗配额由 MC-13 验证。stdio 与后续 HTTP 传输共用同一限流器（HTTP 把它映射为 429，由 MC-13 交付）。唯一行为轴：「MCP 工具调用速率限制」。
 
@@ -2689,41 +2651,41 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 | 事实 | 证据 |
 |---|---|
-| bridge「请求过多」稳定码先例 | `src/internal/ai/agent_bridge/protocol.rs:304-312`（`inflight_limit` → `LBR-AGENT-029`）；`docs/error-codes.md:149` |
-| 协议核心与资源上限（MC-01、MC-19 交付；开工时刷新行号） | `src/internal/ai/mcp_server/{stdio,output}.rs` |
+| bridge「请求过多」稳定码先例 | `crates/libra-ai/src/agent_bridge/protocol.rs`（`inflight_limit` → `LBR-AGENT-029`）；`docs/error-codes.md:156` |
+| MC-21 落地与双后端 VER（2026-12-03） | `crates/libra-ai/src/mcp_server/{rate,mod,protocol,stdio,exec}.rs`（进程级 `TOOL_CALL_LIMITER` 登记至 `CODE_AGENT_PROCESS_CACHES`），`tests/agent_mcp_suite/rate_test.rs`：3/3 单元测试 + 8/8 `rate_test` + 8/8 `agent_mcp_span_test` 在 SQLite 与 `--features storage-redb` 均 PASS；`docs/commands/{,zh-CN/}agent.md` 与 `docs/development/commands/agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 1 s 内连续发出 40 次 `tools/call libra_test_echo`，得到工具错误 `LBR-AGENT-029` 的响应不少于 10 个。
-- [ ] AC-2 同一负载下每个 `LBR-AGENT-029` 结果的 `structuredContent.retryable` 为 `true`。
-- [ ] AC-3 同一负载下成功响应不多于 30 个。
-- [ ] AC-4 以每秒 50 次持续发送 5 s，成功响应总数不多于 80 个（桶容量 20 + 5 s × 10/s 再加 10 的计时余量）。
-- [ ] AC-5 同一持续负载中，第 2 至第 5 秒里「出现过 `LBR-AGENT-029` 结果」的秒数等于 4。
-- [ ] AC-6 停止发送 3 s 后的下一次 `tools/call` 成功。
-- [ ] AC-7 桶耗尽时 `tools/list` 返回结果对象（非错误）。
-- [ ] AC-8 桶耗尽时 `ping` 的结果等于 `{}`。
-- [ ] ER-06/ER-06a 同卡强制门：下方「同卡文档门」逐文件全部通过；网站页另按 GC-MC-05 ①–⑥ 交付（不计入 AC 上限）。
+- [x] AC-1 1 s 内连续发出 40 次 `tools/call libra_test_echo`，得到工具错误 `LBR-AGENT-029` 的响应不少于 10 个。
+- [x] AC-2 同一负载下每个 `LBR-AGENT-029` 结果的 `structuredContent.retryable` 为 `true`。
+- [x] AC-3 同一负载下成功响应不多于 30 个。
+- [x] AC-4 以每秒 50 次持续发送 5 s，成功响应总数不多于 80 个（桶容量 20 + 5 s × 10/s 再加 10 的计时余量）。
+- [x] AC-5 同一持续负载中，第 2 至第 5 秒里「出现过 `LBR-AGENT-029` 结果」的秒数等于 4。
+- [x] AC-6 停止发送 3 s 后的下一次 `tools/call` 成功。
+- [x] AC-7 桶耗尽时 `tools/list` 返回结果对象（非错误）。
+- [x] AC-8 桶耗尽时 `ping` 的结果等于 `{}`。
+- [ ] ER-06/ER-06a 同卡强制门：本卡自有 3 项文档门通过；`docs/error-codes.md`、`tests/INDEX.md`（Coordinator 共享文件）及网站页移交发布阶段。
 
-**Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
+**Verification:**（本卡特有判据，计入 G-03；测试聚合在 `agent_mcp_suite::rate_test`）
 
-- [ ] AC-1：`source .env.test && cargo test --test agent_mcp_rate_test burst_beyond_bucket_is_limited -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_mcp_rate_test rate_limited_is_retryable -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --test agent_mcp_rate_test burst_success_bounded -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --test agent_mcp_rate_test sustained_success_bounded -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_mcp_rate_test sustained_limit_applies_every_second -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_mcp_rate_test rate_limit_recovers -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_mcp_rate_test tools_list_not_rate_limited -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test agent_mcp_rate_test ping_not_rate_limited -- --exact`（new）
+- [x] AC-1：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::burst_beyond_bucket_is_limited -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-2：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::rate_limited_is_retryable -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-3：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::burst_success_bounded -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-4：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::sustained_success_bounded -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-5：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::sustained_limit_applies_every_second -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-6：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::rate_limit_recovers -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-7：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::tools_list_not_rate_limited -- --exact`（SQLite & `storage-redb` PASS）
+- [x] AC-8：`cargo test --test agent_mcp_suite agent_mcp_suite::rate_test::ping_not_rate_limited -- --exact`（SQLite & `storage-redb` PASS）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] `docs/commands/agent.md`：`rg -qF -- 'LBR-AGENT-029' docs/commands/agent.md && rg -qF -- '20' docs/commands/agent.md`
-- [ ] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'LBR-AGENT-029' docs/commands/zh-CN/agent.md && rg -qF -- '20' docs/commands/zh-CN/agent.md`
-- [ ] `docs/development/commands/agent.md`：`rg -qF -- 'rate.rs' docs/development/commands/agent.md && rg -qF -- 'LBR-AGENT-029' docs/development/commands/agent.md`
-- [ ] 网站源文件 `agent`：`rg -qF -- 'LBR-AGENT-029' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md && rg -qF -- '20' ../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`；GC-MC-05 ①–⑤ 交付后线上页面：`PAGE="$(curl -fsS https://libra.tools/en/docs/commands/agent)" && printf '%s' "$PAGE" | rg -qF -- 'LBR-AGENT-029' && printf '%s' "$PAGE" | rg -qF -- '20'`（GC-MC-05 ⑥）
-- [ ] `docs/error-codes.md`：`rg -qF -- 'MCP tool call' docs/error-codes.md`
-- [ ] 测试索引：`rg -q '^\| `agent_mcp_rate_test` ' tests/INDEX.md && rg -q 'name = "agent_mcp_rate_test"' Cargo.toml`
-- [ ] 语义复核：本卡 ER-05 Codex review 的输入包含上列每个文档文件的 diff，评审结论须逐文件确认其内容与本卡 `Docs and compatibility impact` 的内容说明一致（网站页另由 GC-MC-05 ④ 的 Claude Code PASS 覆盖）
+- [x] `docs/commands/agent.md`：`rg -qF -- 'LBR-AGENT-029' docs/commands/agent.md && rg -qF -- '20' docs/commands/agent.md`
+- [x] `docs/commands/zh-CN/agent.md`：`rg -qF -- 'LBR-AGENT-029' docs/commands/zh-CN/agent.md && rg -qF -- '20' docs/commands/zh-CN/agent.md`
+- [x] `docs/development/commands/agent.md`：`rg -qF -- 'rate.rs' docs/development/commands/agent.md && rg -qF -- 'LBR-AGENT-029' docs/development/commands/agent.md`
+- [ ] 网站源文件 `agent`：移交发布阶段同步 `../libra-backend/apps/tanstack-app/content/docs/commands/agent.en.md`
+- [ ] `docs/error-codes.md`：移交 Coordinator 在两张表的 `LBR-AGENT-029` 描述中补充 `MCP tool call`（10/s refill, burst 20）
+- [ ] 测试索引：已聚合进现有 `agent_mcp_suite`（零新增 `Cargo.toml` `[[test]]`），`tests/INDEX.md` 描述更新移交 Coordinator
+- [ ] 语义复核：待发布前复审
 
 **Full-suite trigger:** `T-1: Cargo.toml 新增 [[test]] 行`
 

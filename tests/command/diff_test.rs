@@ -7820,3 +7820,67 @@ fn skip_to_omits_preceding_files() {
         "DIFF-21 must be read-only"
     );
 }
+
+#[test]
+fn lf08a_icase_conservative_regression() {
+    let repo = tempdir().expect("create lf08a diff tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join("fOo/BAR.txt"), "base-mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "base-lower\n").expect("write foo/BAR.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    fs::write(root.join("fOo/BAR.txt"), "changed-mixed\n").expect("modify fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "changed-lower\n").expect("modify foo/BAR.txt");
+
+    let sub = root.join("fOo");
+    // plain_positive_prefixes() returns None for :(icase), so diff conservatively
+    // filters through the full PathspecSet matcher with literal cwd boundary.
+    let sub_spec = libra::utils::pathspec::PathspecSet::from_workdir(
+        &[":(icase)bar.txt".to_string()],
+        &sub,
+        root,
+    )
+    .expect("compile icase pathspec");
+    assert_eq!(
+        sub_spec.plain_positive_prefixes(),
+        None,
+        "plain_positive_prefixes must remain None for :(icase) specs"
+    );
+
+    let diff_sub = run_libra_command(&["diff", "--name-only", "--", ":(icase)bar.txt"], &sub);
+    assert_cli_success(&diff_sub, "diff :(icase)bar.txt from fOo");
+    let lines: Vec<&str> = std::str::from_utf8(&diff_sub.stdout)
+        .expect("utf8 diff stdout")
+        .lines()
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["fOo/BAR.txt"],
+        "diff :(icase)bar.txt from fOo must report only fOo/BAR.txt"
+    );
+
+    let diff_top = run_libra_command(
+        &["diff", "--name-only", "--", ":(icase,top)foo/bar.txt"],
+        &sub,
+    );
+    assert_cli_success(&diff_top, "diff :(icase,top)foo/bar.txt from fOo");
+    let mut top_lines: Vec<&str> = std::str::from_utf8(&diff_top.stdout)
+        .expect("utf8 diff top stdout")
+        .lines()
+        .collect();
+    top_lines.sort();
+    assert_eq!(
+        top_lines,
+        vec!["fOo/BAR.txt", "foo/BAR.txt"],
+        "diff :(icase,top)foo/bar.txt must conservatively match both casings"
+    );
+}

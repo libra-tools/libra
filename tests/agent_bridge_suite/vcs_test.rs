@@ -58,6 +58,7 @@ async fn bridge_ctx() -> BridgeContext {
         conn,
         repository_id: REPO_ID.into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     }
 }
 

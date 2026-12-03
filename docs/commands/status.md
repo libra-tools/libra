@@ -30,7 +30,9 @@ In a shallow clone, ahead/behind treats commits listed in `.libra/shallow` as
 roots. A corrupt shallow list hides the counts and warns rather than guessing.
 Optional pathspecs limit the reported staged, unstaged, unmerged, ignored, and
 untracked paths. They use the shared pathspec engine, including `:(top)`,
-`:(exclude)`, `:(icase)`, `:(literal)`, and `:(glob)` magic.
+`:(exclude)`, `:(icase)`, `:(literal)`, and `:(glob)` magic. When `:(icase)` is
+used from a subdirectory without `:(top)`, the current working directory prefix
+remains literal and case-folding applies only to the pathspec body.
 An in-progress merge is still reported as a global repository state even when
 the selected pathspec hides every conflicted path; `--exit-code` remains dirty
 until the merge is continued or aborted.

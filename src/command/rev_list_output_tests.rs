@@ -37,6 +37,10 @@ fn test_format_rev_list_entry_matches_git_field_order() {
     );
     assert_eq!(
         format_rev_list_entry(&entry, false, false, false, true, true, false),
+        "<abc123"
+    );
+    assert_eq!(
+        format_rev_list_entry(&entry, false, false, false, false, true, false),
         "+abc123"
     );
     assert_eq!(

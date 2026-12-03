@@ -296,6 +296,44 @@ pub const MUTABLE_STATE_OWNERSHIP: &[MutableStateSurface] = &[
         owner: StateOwner::Repository,
         rationale: "bridge operation-to-index bindings record what a stage or unstage published; they are repository state, not capture-catalog rows",
     },
+    // MCP durable store (plan-20261019 MC-03). `agent_mcp_session` mirrors
+    // `agent_bridge_session` with a `worktree_id` scope column; the remaining
+    // six tables are repository-owned.
+    MutableStateSurface {
+        table: "agent_mcp_session",
+        owner: StateOwner::Composite,
+        rationale: "MCP sessions are repository-owned and carry a worktree_id scope column matching agent_bridge_session (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_operation",
+        owner: StateOwner::Repository,
+        rationale: "MCP operations are repository-owned and keyed by actor-scoped operation_id (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_checkpoint",
+        owner: StateOwner::Repository,
+        rationale: "MCP checkpoints are repository-owned and keyed by checkpoint_id (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_link",
+        owner: StateOwner::Repository,
+        rationale: "MCP association links are repository-owned and keyed by bridge_session_id (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_intent",
+        owner: StateOwner::Repository,
+        rationale: "MCP canonicalized write intents and cached results are repository-owned and keyed by operation_id (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_lease",
+        owner: StateOwner::Repository,
+        rationale: "MCP workspace lease TTL records are repository-owned and keyed by workspace_id (MC-03)",
+    },
+    MutableStateSurface {
+        table: "agent_mcp_usage",
+        owner: StateOwner::Repository,
+        rationale: "MCP single-row write quota ledger is repository-owned (MC-03)",
+    },
     MutableStateSurface {
         table: "agent_usage_stats",
         owner: StateOwner::Repository,
@@ -518,6 +556,11 @@ pub const MUTABLE_STATE_OWNERSHIP: &[MutableStateSurface] = &[
         owner: StateOwner::Composite,
         rationale: "SY-01 (issues/556): shared refs/* symbolic refs (worktree_id IS NULL) and per-worktree root symbolic refs (worktree_id scoped)",
     },
+    MutableStateSurface {
+        table: "namespace_reference",
+        owner: StateOwner::Repository,
+        rationale: "I1048-05 (issues/1048): repository-scoped namespaced references keyed uniquely by (namespace, refname)",
+    },
 ];
 
 /// Tables a SINGLE migration creates and drops within its own transaction —
@@ -540,6 +583,7 @@ pub const MIGRATION_ONLY_TABLES: &[&str] = &[
     "agent_capture_scope_down_guard",
     "agent_bridge_capture_down_guard",
     "agent_bridge_link_relations_down_guard",
+    "agent_mcp_store_down_guard",
     "agent_usage_stats__rebuild",
     "ai_index_task_run__rebuild",
     "approved_permission_provenance_down_guard",

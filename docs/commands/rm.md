@@ -26,8 +26,11 @@ directories on disk.
 Pathspecs use Libra's shared Git-style matcher: plain pathspecs match a file or
 directory prefix, wildcard pathspecs are supported, and the high-value magic
 forms `:(top)`, `:/`, `:(glob)`, `:(literal)`, `:(icase)`,
-`:(exclude)`, `:!`, and `:^` are honored. Exclude pathspecs subtract from the
-positive selection, and pathspec matching follows `core.ignorecase` when enabled.
+`:(exclude)`, `:!`, and `:^` are honored. When `:(icase)` is used from a
+subdirectory without `:(top)`, the current working directory prefix remains
+literal and case-folding applies only to the pathspec body. Exclude pathspecs
+subtract from the positive selection, and pathspec matching follows
+`core.ignorecase` when enabled.
 Wildcard-looking pathspecs also match an exact path or directory prefix with
 the same literal text, matching Git's bracket-file and bracket-directory
 behavior.

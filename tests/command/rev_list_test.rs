@@ -203,20 +203,17 @@ fn test_rev_list_invalid_target_returns_cli_error_code() {
 }
 
 #[test]
-fn test_rev_list_rejects_tag_object_that_points_to_tree() {
+fn test_rev_list_tag_to_tree_tip_lists_nothing() {
     let repo = create_committed_repo_via_cli();
     let tag_id = create_non_commit_tag_object(repo.path());
 
     let output = run_libra_command(&["rev-list", tag_id.as_str()], repo.path());
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(129));
-    assert!(stderr.contains("not a valid object name"));
+    assert_cli_success(&output, "rev-list <tag-pointing-to-tree>");
     assert!(
-        stderr.contains("tag points to tree"),
-        "expected typed tag-target detail, got: {stderr}"
+        output.stdout.is_empty(),
+        "expected empty stdout for non-commit tag tip without --objects, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(report.error_code, "LBR-CLI-003");
 }
 
 #[tokio::test]
@@ -2485,5 +2482,744 @@ fn test_rev_list_objects_order_matches_git() {
             &format!("{c2_c_blob} c.txt"),
         ],
         "HEAD~1..HEAD --objects must exclude parent objects and match Git order"
+    );
+}
+
+/// Regression (Wave-R Finding #4): corrupt root and child trees must fail closed
+/// across `rev-list --objects`, `--missing={allow-any,print}`, `--filter=tree:2`,
+/// and `--indexed-objects` rather than silently truncating descendants.
+#[test]
+fn test_rev_list_objects_fails_closed_on_corrupt_root_and_child_trees() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    std::fs::write(p.join("a.txt"), "alpha\n").expect("write a.txt");
+    std::fs::write(p.join("sub/deep.txt"), "deep\n").expect("write sub/deep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "sub/deep.txt"], p),
+        "add files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    let root_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], p).stdout)
+            .trim()
+            .to_string();
+    let sub_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sub"], p).stdout)
+            .trim()
+            .to_string();
+    assert!(!root_tree.is_empty() && !sub_tree.is_empty());
+
+    let loose_path = |oid: &str| p.join(".libra/objects").join(&oid[..2]).join(&oid[2..]);
+    let sub_path = loose_path(&sub_tree);
+    let root_path = loose_path(&root_tree);
+    let orig_sub = std::fs::read(&sub_path).expect("read original sub tree");
+
+    // 1. Corrupt child subtree with malformed zlib bytes: every mode must fail closed.
+    std::fs::write(&sub_path, b"not-valid-zlib-tree-bytes").expect("corrupt sub tree");
+    for args in [
+        vec!["rev-list", "--objects", "HEAD"],
+        vec!["rev-list", "--objects", "--missing=allow-any", "HEAD"],
+        vec!["rev-list", "--objects", "--missing=print", "HEAD"],
+        vec!["rev-list", "--objects", "--filter=tree:3", "HEAD"],
+        vec!["rev-list", "--objects", "--indexed-objects"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must fail closed on corrupt child tree, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} must not emit partial stdout on corrupt child tree: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"),
+            "{args:?} expected LBR-REPO-002, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Corrupt child subtree with valid zlib wrapping a wrong/corrupt tree body.
+    let corrupt_tree_zlib =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"tree 5\0bad!!")
+            .expect("compress corrupt tree");
+    std::fs::write(&sub_path, &corrupt_tree_zlib).expect("overwrite sub tree");
+    let out = run_libra_command(&["rev-list", "--objects", "--missing=allow-any", "HEAD"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "valid-zlib corrupt child tree must fail closed even under --missing=allow-any"
+    );
+    assert!(out.stdout.is_empty());
+
+    // 3. Restore child subtree, then corrupt root tree: --objects, --missing=allow-any,
+    //    and --indexed-objects must all fail closed.
+    std::fs::write(&sub_path, &orig_sub).expect("restore sub tree");
+    std::fs::write(&root_path, b"corrupt-root-tree").expect("corrupt root tree");
+    for args in [
+        vec!["rev-list", "--objects", "HEAD"],
+        vec!["rev-list", "--objects", "--missing=allow-any", "HEAD"],
+        vec!["rev-list", "--objects", "--indexed-objects"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must fail closed on corrupt root tree, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"),
+            "{args:?} expected LBR-REPO-002, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Regression (Wave-R Finding #5): a loose tree declaring a payload larger than
+/// the per-tree bounded read cap must be rejected before allocation/decoding.
+#[test]
+fn test_rev_list_objects_fails_closed_on_oversized_tree_header() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    std::fs::write(p.join("sub/deep.txt"), "deep\n").expect("write sub/deep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/deep.txt"], p),
+        "add sub/deep.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    let sub_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sub"], p).stdout)
+            .trim()
+            .to_string();
+    let sub_path = p
+        .join(".libra/objects")
+        .join(&sub_tree[..2])
+        .join(&sub_tree[2..]);
+    // Write only a 14-byte header declaring a 64 MiB tree (> 32 MiB cap); bounded
+    // reading must reject the declaration immediately without allocating 64 MiB.
+    let oversized_header =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"tree 67108864\0")
+            .expect("compress oversized header");
+    std::fs::write(&sub_path, &oversized_header).expect("overwrite sub tree");
+
+    for args in [
+        vec!["rev-list", "--objects", "HEAD"],
+        vec!["rev-list", "--objects", "--indexed-objects"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must fail closed on oversized tree header, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+            "{args:?} expected bounded read refusal, got:\n{stderr}"
+        );
+    }
+}
+
+/// Regression (Wave-R Finding #4): an unreadable loose tree file (EACCES) must
+/// fail closed with `LBR-IO-001` instead of being silently treated as missing.
+#[cfg(unix)]
+#[test]
+fn test_rev_list_objects_fails_closed_on_unreadable_tree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses chmod 000 permission checks on Unix.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    std::fs::write(p.join("sub/deep.txt"), "deep\n").expect("write sub/deep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/deep.txt"], p),
+        "add sub/deep.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    let sub_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sub"], p).stdout)
+            .trim()
+            .to_string();
+    let sub_path = p
+        .join(".libra/objects")
+        .join(&sub_tree[..2])
+        .join(&sub_tree[2..]);
+
+    std::fs::set_permissions(&sub_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 sub tree");
+
+    let results: Vec<_> = [
+        vec!["rev-list", "--objects", "HEAD"],
+        vec!["rev-list", "--objects", "--missing=allow-any", "HEAD"],
+        vec!["rev-list", "--objects", "--indexed-objects"],
+    ]
+    .into_iter()
+    .map(|args| {
+        let out = run_libra_command(&args, p);
+        (args, out)
+    })
+    .collect();
+
+    // Always restore permissions before asserting so tempdir cleanup succeeds.
+    let _ = std::fs::set_permissions(&sub_path, std::fs::Permissions::from_mode(0o644));
+
+    for (args, out) in results {
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must fail closed on unreadable tree, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("LBR-IO-001"),
+            "{args:?} expected LBR-IO-001, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Regression (Wave-R R2 Finding #1): endpoint type probing must use header-only
+/// streaming probes (never allocating oversized blob/tree payloads), while
+/// oversized tag endpoints fail closed before allocation.
+#[test]
+fn test_rev_list_endpoint_probe_bounds_oversized_blob_tree_and_tag_headers() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    let write_header_only_loose = |oid_hex: &str, header: &[u8]| {
+        let obj_path = p
+            .join(".libra/objects")
+            .join(&oid_hex[..2])
+            .join(&oid_hex[2..]);
+        std::fs::create_dir_all(obj_path.parent().expect("shard dir")).expect("mkdir shard");
+        let compressed = libra::utils::client_storage::ClientStorage::compress_zlib(header)
+            .expect("compress header");
+        std::fs::write(&obj_path, &compressed).expect("write loose header");
+    };
+
+    let big_blob = "1111111111111111111111111111111111111111";
+    let big_tree = "2222222222222222222222222222222222222222";
+    let big_tag = "3333333333333333333333333333333333333333";
+    write_header_only_loose(big_blob, b"blob 67108864\0");
+    write_header_only_loose(big_tree, b"tree 67108864\0");
+    write_header_only_loose(big_tag, b"tag 67108864\0");
+
+    // 1. Oversized blob/tree endpoints without --objects probe headers only and succeed with 0 commits.
+    let blob_plain = run_libra_command(&["rev-list", big_blob], p);
+    assert_cli_success(&blob_plain, "rev-list <64MiB-blob-header>");
+    assert!(blob_plain.stdout.is_empty());
+
+    let blob_objs = run_libra_command(&["rev-list", "--objects", big_blob], p);
+    assert_cli_success(&blob_objs, "rev-list --objects <64MiB-blob-header>");
+    assert_eq!(
+        String::from_utf8_lossy(&blob_objs.stdout),
+        format!("{big_blob} \n")
+    );
+
+    let tree_plain = run_libra_command(&["rev-list", big_tree], p);
+    assert_cli_success(&tree_plain, "rev-list <64MiB-tree-header>");
+    assert!(tree_plain.stdout.is_empty());
+
+    // 2. Oversized tree endpoint with --objects is rejected by the bounded tree loader before allocation.
+    let tree_objs = run_libra_command(&["rev-list", "--objects", big_tree], p);
+    assert_eq!(tree_objs.status.code(), Some(128));
+    assert!(tree_objs.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&tree_objs.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+        "expected bounded tree refusal, got:\n{stderr}"
+    );
+
+    // 3. Oversized tag endpoint is rejected by the bounded tag peeler before allocation.
+    let tag_out = run_libra_command(&["rev-list", big_tag], p);
+    assert_eq!(tag_out.status.code(), Some(128));
+    assert!(tag_out.stdout.is_empty());
+    let tag_stderr = String::from_utf8_lossy(&tag_out.stderr);
+    assert!(
+        tag_stderr.contains("LBR-REPO-002") && tag_stderr.contains("exceeds preview limit"),
+        "expected bounded tag refusal, got:\n{tag_stderr}"
+    );
+}
+
+/// Regression (Wave-R R2 Finding #2): all 4 commit history selection paths
+/// (date-priority, --no-walk, --first-parent, and reachable BFS) must enforce
+/// per-commit read bounds before allocation/decoding.
+#[test]
+fn test_rev_list_commit_history_walks_reject_oversized_commit_header() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a.txt"), "one\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("a.txt"), "two\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let loose_path = |oid: &str| p.join(".libra/objects").join(&oid[..2]).join(&oid[2..]);
+    let oversized_commit =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"commit 8388608\0")
+            .expect("compress 8 MiB commit header");
+
+    // 1. Overwrite parent commit c1 with an 8 MiB commit header (> 4 MiB cap):
+    //    date-priority, first-parent, and general BFS must all reject before allocation.
+    let c1_orig = std::fs::read(loose_path(&c1)).expect("read c1");
+    std::fs::write(loose_path(&c1), &oversized_commit).expect("overwrite c1");
+    for args in [
+        vec!["rev-list", "HEAD"],
+        vec!["rev-list", "--first-parent", "--reverse", "HEAD"],
+        vec!["rev-list", "--reverse", "HEAD"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must reject oversized parent commit, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+            "{args:?} expected bounded commit refusal, got:\n{stderr}"
+        );
+    }
+
+    // 2. Restore c1 and overwrite tip commit c2: --no-walk must also reject before allocation.
+    std::fs::write(loose_path(&c1), &c1_orig).expect("restore c1");
+    std::fs::write(loose_path(&c2), &oversized_commit).expect("overwrite c2");
+    let no_walk = run_libra_command(&["rev-list", "--no-walk", "HEAD"], p);
+    assert_eq!(no_walk.status.code(), Some(128));
+    assert!(no_walk.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&no_walk.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+        "--no-walk expected bounded commit refusal, got:\n{stderr}"
+    );
+}
+
+/// Regression (Wave-R R3 Findings #1 & #2): `rev-list` revision resolution must
+/// enforce bounded tag reads (1 MiB) and tag peel depth (<= 64) on `tag^{commit}`,
+/// `tag^{}`, and `tag...HEAD` before allocation, and `--tags`/`--all` ref loading
+/// must never materialize oversized non-commit objects.
+#[test]
+fn test_rev_list_spec_peel_bounds_oversized_tag_and_deep_tag_chain() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let write_header_only_loose = |oid_hex: &str, header: &[u8]| {
+        let obj_path = p
+            .join(".libra/objects")
+            .join(&oid_hex[..2])
+            .join(&oid_hex[2..]);
+        std::fs::create_dir_all(obj_path.parent().expect("shard dir")).expect("mkdir shard");
+        let compressed = libra::utils::client_storage::ClientStorage::compress_zlib(header)
+            .expect("compress header");
+        std::fs::write(&obj_path, &compressed).expect("write loose header");
+    };
+
+    // 1. Oversized loose tag headers (2 MiB and 64 MiB) fail closed on `^{commit}`, `^{}`, and `...HEAD`.
+    let tag_2m = "4444444444444444444444444444444444444444";
+    let tag_64m = "5555555555555555555555555555555555555555";
+    write_header_only_loose(tag_2m, b"tag 2097152\0");
+    write_header_only_loose(tag_64m, b"tag 67108864\0");
+
+    for spec in [
+        format!("{tag_2m}^{{commit}}"),
+        format!("{tag_64m}^{{commit}}"),
+        format!("{tag_64m}^{{}}"),
+        format!("{tag_64m}...HEAD"),
+    ] {
+        let out = run_libra_command(&["rev-list", &spec], p);
+        assert!(
+            !out.status.success(),
+            "rev-list {spec} must fail closed on oversized tag header"
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") || stderr.contains("LBR-IO-001"),
+            "rev-list {spec} expected fail-closed storage/corrupt error, got:\n{stderr}"
+        );
+    }
+
+    // 2. A 66-hop nested annotated tag chain exceeds the 64-hop peel limit and fails closed.
+    let mut current_oid = head_oid.clone();
+    let mut current_type = "commit";
+    for hop in 0..66 {
+        let body = format!(
+            "object {current_oid}\ntype {current_type}\ntag hop-{hop}\ntagger T <t@t> 100 +0000\n\nhop {hop}\n"
+        );
+        let full = format!("tag {}\0{body}", body.len());
+        let hash = git_internal::hash::ObjectHash::from_type_and_data(
+            git_internal::internal::object::types::ObjectType::Tag,
+            body.as_bytes(),
+        );
+        let oid_hex = hash.to_string();
+        let obj_path = p
+            .join(".libra/objects")
+            .join(&oid_hex[..2])
+            .join(&oid_hex[2..]);
+        std::fs::create_dir_all(obj_path.parent().expect("shard dir")).expect("mkdir shard");
+        let compressed =
+            libra::utils::client_storage::ClientStorage::compress_zlib(full.as_bytes())
+                .expect("compress tag");
+        std::fs::write(&obj_path, &compressed).expect("write loose tag");
+        current_oid = oid_hex;
+        current_type = "tag";
+    }
+    let deep_peel = run_libra_command(&["rev-list", &format!("{current_oid}^{{commit}}")], p);
+    assert!(
+        !deep_peel.status.success(),
+        "66-hop tag^{{commit}} must fail closed"
+    );
+    assert!(deep_peel.stdout.is_empty());
+    let deep_stderr = String::from_utf8_lossy(&deep_peel.stderr);
+    assert!(
+        deep_stderr.contains("LBR-REPO-002") && deep_stderr.contains("tag peel depth exceeded"),
+        "expected tag peel depth refusal, got:\n{deep_stderr}"
+    );
+}
+
+/// Regression (Wave-R R3 Findings #3, #4, #5): `--cherry*`, `--boundary`, and
+/// `--header` must enforce bounded reads and the shared walk budget before
+/// allocation.
+#[test]
+fn test_rev_list_boundary_header_and_cherry_reject_oversized_objects() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base_commit = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feature"], p),
+        "switch -c feature",
+    );
+    std::fs::write(p.join("a.txt"), "changed\n").expect("write feature change");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add feature");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "feat", "--no-verify"], p),
+        "commit feature",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("a.txt"), "changed\n").expect("write main change");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main-change", "--no-verify"], p),
+        "commit main",
+    );
+    let main_commit = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let changed_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    let loose_path = |oid: &str| p.join(".libra/objects").join(&oid[..2]).join(&oid[2..]);
+
+    // 1. `--cherry*` rejects a 64 MiB loose blob header before allocation.
+    let blob_orig = std::fs::read(loose_path(&changed_blob)).expect("read blob");
+    let oversized_blob =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"blob 67108864\0")
+            .expect("compress 64 MiB blob header");
+    std::fs::write(loose_path(&changed_blob), &oversized_blob).expect("overwrite blob");
+    for flag in ["--cherry", "--cherry-pick", "--cherry-mark"] {
+        let out = run_libra_command(&["rev-list", flag, "main...feature"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "rev-list {flag} must reject oversized blob header, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+            "rev-list {flag} expected bounded blob refusal, got:\n{stderr}"
+        );
+    }
+    std::fs::write(loose_path(&changed_blob), &blob_orig).expect("restore blob");
+
+    // 2. `--boundary` and `--header --boundary` reject an oversized 8 MiB boundary commit header.
+    let base_orig = std::fs::read(loose_path(&base_commit)).expect("read base commit");
+    let oversized_commit =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"commit 8388608\0")
+            .expect("compress 8 MiB commit header");
+    std::fs::write(loose_path(&base_commit), &oversized_commit).expect("overwrite base commit");
+    for args in [
+        vec!["rev-list", "--boundary", "-n", "1", "main"],
+        vec!["rev-list", "--header", "--boundary", "-n", "1", "main"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} must reject oversized boundary commit, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") && stderr.contains("exceeds preview limit"),
+            "{args:?} expected bounded commit refusal, got:\n{stderr}"
+        );
+    }
+    std::fs::write(loose_path(&base_commit), &base_orig).expect("restore base commit");
+
+    // 3. `--header` rejects an oversized tip commit header before allocation.
+    std::fs::write(loose_path(&main_commit), &oversized_commit).expect("overwrite main commit");
+    let hdr_out = run_libra_command(&["rev-list", "--header", "-n", "1", "main"], p);
+    assert_eq!(hdr_out.status.code(), Some(128));
+    assert!(hdr_out.stdout.is_empty());
+    let hdr_stderr = String::from_utf8_lossy(&hdr_out.stderr);
+    assert!(
+        hdr_stderr.contains("LBR-REPO-002") && hdr_stderr.contains("exceeds preview limit"),
+        "--header expected bounded commit refusal, got:\n{hdr_stderr}"
+    );
+}
+
+/// Regression (Wave-R R4 Items #1 & #2): global `:/<pattern>` message search
+/// must read tag ref OIDs directly without unbounded `tag::list()` object loads
+/// (skipping valid non-commit blob tags via header-only probes) and must
+/// propagate oversized/corrupt tag peel errors fail-closed instead of swallowing
+/// them.
+#[test]
+fn test_rev_list_message_search_bounds_tags_and_propagates_peel_errors() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "needle message", "--no-verify"], p),
+        "commit init",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let blob_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    let loose_path = |oid: &str| p.join(".libra/objects").join(&oid[..2]).join(&oid[2..]);
+
+    // 1. A tag pointing to a non-commit blob (even with a 64 MiB header) is skipped via
+    //    header-only probing without materializing the blob body.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/tags/big-blob", &blob_oid], p),
+        "create blob tag ref",
+    );
+    let blob_orig = std::fs::read(loose_path(&blob_oid)).expect("read blob");
+    let oversized_blob =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"blob 67108864\0")
+            .expect("compress 64 MiB blob header");
+    std::fs::write(loose_path(&blob_oid), &oversized_blob).expect("overwrite blob header");
+
+    let ok_search = run_libra_command(&["rev-list", ":/needle"], p);
+    assert_cli_success(&ok_search, "rev-list :/needle with 64 MiB blob tag");
+    assert_eq!(String::from_utf8_lossy(&ok_search.stdout).trim(), head_oid);
+    std::fs::write(loose_path(&blob_oid), &blob_orig).expect("restore blob");
+
+    // 2. An annotated tag whose object is replaced with an oversized tag header (2 MiB / 64 MiB)
+    //    must fail closed during `:/needle` instead of being silently skipped or OOMing.
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v-test", "-m", "annotated", "HEAD"], p),
+        "create annotated tag",
+    );
+    let tag_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/v-test"], p).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(tag_oid, head_oid, "annotated tag must have its own oid");
+
+    for header in [b"tag 2097152\0".as_slice(), b"tag 67108864\0".as_slice()] {
+        let compressed = libra::utils::client_storage::ClientStorage::compress_zlib(header)
+            .expect("compress oversized tag header");
+        std::fs::write(loose_path(&tag_oid), &compressed).expect("overwrite tag header");
+
+        for args in [
+            ["rev-list", ":/needle"].as_slice(),
+            ["rev-parse", ":/needle"].as_slice(),
+        ] {
+            let out = run_libra_command(args, p);
+            assert!(
+                !out.status.success(),
+                "{args:?} must fail closed on oversized tag header {:?}",
+                String::from_utf8_lossy(header)
+            );
+            assert!(out.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-REPO-002") || stderr.contains("LBR-IO-001"),
+                "expected fail-closed storage/corrupt error for {args:?}, got:\n{stderr}"
+            );
+        }
+    }
+
+    // 3. Remove the corrupted tag and replace the commit loose header with an
+    //    8 MiB commit header (> 4 MiB MAX_SPEC_COMMIT_BYTES); both `rev-list`
+    //    and `rev-parse` must fail closed before allocating.
+    assert_cli_success(
+        &run_libra_command(&["tag", "-d", "v-test"], p),
+        "delete v-test",
+    );
+    let oversized_commit =
+        libra::utils::client_storage::ClientStorage::compress_zlib(b"commit 8388608\0")
+            .expect("compress 8 MiB commit header");
+    std::fs::write(loose_path(&head_oid), &oversized_commit).expect("overwrite commit header");
+    for args in [
+        ["rev-list", ":/needle"].as_slice(),
+        ["rev-parse", ":/needle"].as_slice(),
+    ] {
+        let out = run_libra_command(args, p);
+        assert!(
+            !out.status.success(),
+            "{args:?} must fail closed on oversized 8 MiB commit header"
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-002") || stderr.contains("LBR-IO-001"),
+            "expected fail-closed storage/corrupt error for {args:?}, got:\n{stderr}"
+        );
+    }
+}
+
+/// Regression (Wave-R R4 Item #4): `rev-list -- <path>` must include commits
+/// that perform mode-only changes (`chmod +x`: 100644 -> 100755) without
+/// modifying blob contents.
+#[cfg(unix)]
+#[test]
+fn test_rev_list_pathspec_detects_mode_only_chmod_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    let script = p.join("script.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("write script.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644 script.sh");
+    assert_cli_success(&run_libra_command(&["add", "script.sh"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add script", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Mode-only change (`chmod +x`), keeping identical file content.
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755 script.sh");
+    assert_cli_success(&run_libra_command(&["add", "script.sh"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "chmod +x script", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c1, c2, "mode-only chmod commit must create a new commit");
+
+    let out = run_libra_command(&["rev-list", "HEAD", "--", "script.sh"], p);
+    assert_cli_success(&out, "rev-list HEAD -- script.sh");
+    let commits: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        commits,
+        vec![c2, c1],
+        "mode-only chmod +x commit must be included by `rev-list -- script.sh`"
     );
 }

@@ -38,6 +38,16 @@ const DEFAULT_USER: &str = "user";
 const DEFAULT_EMAIL: &str = "user@example.com";
 const UNKNOWN_TAG: &str = "<unknown>";
 
+/// Maximum allowed raw payload size for a single annotated tag object during
+/// bounded validation (1 MiB, issues/541 URT-01).
+pub const MAX_TAG_OBJECT_BYTES: u64 = 1024 * 1024;
+/// Maximum allowed cumulative payload bytes across an annotated tag chain
+/// (4 MiB, issues/541 URT-01).
+pub const MAX_TAG_CHAIN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum peel depth when recursively validating nested annotated tags
+/// (issues/541 URT-01).
+pub const MAX_TAG_PEEL_DEPTH: usize = 64;
+
 /// Enum representing the possible object types a tag can point to.
 #[derive(Debug)]
 pub enum TagObject {
@@ -921,6 +931,412 @@ pub async fn delete(name: &str) -> Result<(), anyhow::Error> {
     delete_many(&[name.to_string()]).await
 }
 
+/// Find a tag reference row on an existing SQLite connection/transaction
+/// without dereferencing the target object. Fails closed on duplicate rows.
+pub async fn find_tag_ref_with_conn<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<Option<TagReference>, DbErr> {
+    let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
+    let mut rows = reference::Entity::find()
+        .filter(reference::Column::Name.eq(&full_ref_name))
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .all(db)
+        .await?;
+    if rows.len() > 1 {
+        return Err(DbErr::Custom(format!(
+            "duplicate tag reference rows found for '{full_ref_name}'"
+        )));
+    }
+    Ok(rows.pop().map(|model| TagReference {
+        target: model.commit,
+    }))
+}
+
+/// Insert or update a tag reference row on an existing SQLite
+/// connection/transaction, preserving `target_oid` verbatim (no implicit peel).
+/// Fails closed on duplicate rows.
+pub async fn upsert_tag_ref_with_conn<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+    target_oid: &str,
+) -> Result<(), DbErr> {
+    let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
+    let mut rows = reference::Entity::find()
+        .filter(reference::Column::Name.eq(&full_ref_name))
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .all(db)
+        .await?;
+    if rows.len() > 1 {
+        return Err(DbErr::Custom(format!(
+            "duplicate tag reference rows found for '{full_ref_name}'"
+        )));
+    }
+    match rows.pop() {
+        Some(existing) => {
+            let mut active: reference::ActiveModel = existing.into();
+            active.commit = Set(Some(target_oid.to_string()));
+            active.update(db).await?;
+        }
+        None => {
+            let new_row = reference::ActiveModel {
+                name: Set(Some(full_ref_name)),
+                kind: Set(reference::ConfigKind::Tag),
+                commit: Set(Some(target_oid.to_string())),
+                ..Default::default()
+            };
+            new_row.insert(db).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete a tag reference row on an existing SQLite connection/transaction.
+/// Returns `Ok(true)` if a row was deleted, `Ok(false)` if absent, and fails
+/// closed on duplicate rows.
+pub async fn delete_tag_ref_with_conn<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<bool, DbErr> {
+    let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
+    let mut rows = reference::Entity::find()
+        .filter(reference::Column::Name.eq(&full_ref_name))
+        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+        .all(db)
+        .await?;
+    if rows.len() > 1 {
+        return Err(DbErr::Custom(format!(
+            "duplicate tag reference rows found for '{full_ref_name}'"
+        )));
+    }
+    let Some(existing) = rows.pop() else {
+        return Ok(false);
+    };
+    let active: reference::ActiveModel = existing.into();
+    active.delete(db).await?;
+    Ok(true)
+}
+
+/// Structured failure returned by [`validate_target_object_for_tag`].
+#[derive(Debug, thiserror::Error)]
+pub enum TagObjectValidationError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    InvalidTag(String),
+    #[error("{0}")]
+    Storage(String),
+}
+
+fn parse_strict_tagger_line(tagger_rest: &str) -> Result<(), String> {
+    if tagger_rest.contains('\r') || tagger_rest.contains('\0') {
+        return Err("tagger line contains invalid control character".to_string());
+    }
+    let Some(lt) = tagger_rest.find('<') else {
+        return Err("tagger line is missing '<email>'".to_string());
+    };
+    if lt < 2 || tagger_rest.as_bytes()[lt - 1] != b' ' {
+        return Err("tagger line must have a non-empty name followed by ' <email>'".to_string());
+    }
+    let name = &tagger_rest[..lt - 1];
+    if name.trim().is_empty() || name.contains('<') || name.contains('>') {
+        return Err("tagger name is empty or contains angle brackets".to_string());
+    }
+    let Some(gt_rel) = tagger_rest[lt + 1..].find('>') else {
+        return Err("tagger email is missing closing '>'".to_string());
+    };
+    let gt = lt + 1 + gt_rel;
+    let email = &tagger_rest[lt + 1..gt];
+    if email.is_empty()
+        || email
+            .bytes()
+            .any(|byte| matches!(byte, b'<' | b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'\0'))
+    {
+        return Err("tagger email is empty or contains invalid characters".to_string());
+    }
+    let Some(ts_and_tz) = tagger_rest[gt + 1..].strip_prefix(' ') else {
+        return Err(
+            "tagger line must separate email and timestamp with a single space".to_string(),
+        );
+    };
+    let Some((ts_str, tz_str)) = ts_and_tz.split_once(' ') else {
+        return Err("tagger line is missing timestamp or timezone".to_string());
+    };
+    if ts_str.is_empty()
+        || !ts_str.bytes().all(|byte| byte.is_ascii_digit())
+        || (ts_str.len() > 1 && ts_str.starts_with('0'))
+        || ts_str.parse::<u64>().is_err()
+    {
+        return Err(format!("invalid tagger timestamp '{ts_str}'"));
+    }
+    let tz_bytes = tz_str.as_bytes();
+    if tz_bytes.len() != 5
+        || !matches!(tz_bytes[0], b'+' | b'-')
+        || !tz_bytes[1..].iter().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(format!("invalid tagger timezone '{tz_str}'"));
+    }
+    let hours = tz_str[1..3].parse::<u8>().unwrap_or(99);
+    let minutes = tz_str[3..5].parse::<u8>().unwrap_or(99);
+    if hours > 23 || minutes > 59 {
+        return Err(format!("out-of-range tagger timezone '{tz_str}'"));
+    }
+    Ok(())
+}
+
+fn parse_strict_tag_headers(
+    data: &[u8],
+    tag_oid: ObjectHash,
+) -> Result<(ObjectHash, ObjectType), TagObjectValidationError> {
+    let header_bytes = if let Some(pos) = data.windows(2).position(|window| window == b"\n\n") {
+        if pos == 0 {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object {tag_oid} has an empty header"
+            )));
+        }
+        &data[..pos]
+    } else {
+        data.strip_suffix(b"\n").unwrap_or(data)
+    };
+
+    if header_bytes.contains(&0u8) {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} header contains a NUL byte"
+        )));
+    }
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
+        TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} header is not valid UTF-8"
+        ))
+    })?;
+    let lines: Vec<&str> = header_str.split('\n').collect();
+    if lines.len() != 4 {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} must contain exactly 'object', 'type', 'tag', and 'tagger' \
+             headers in order (found {} header lines)",
+            lines.len()
+        )));
+    }
+
+    let Some(oid_hex) = lines[0].strip_prefix("object ") else {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} is missing or misordered 'object' header"
+        )));
+    };
+    let expected_hex_len = tag_oid.kind().hex_len();
+    if oid_hex.len() != expected_hex_len
+        || !oid_hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} has invalid 'object' hash '{oid_hex}'"
+        )));
+    }
+    let target_oid = crate::internal::object_format::parse_hex_for_kind(tag_oid.kind(), oid_hex)
+        .map_err(|err| {
+            TagObjectValidationError::InvalidTag(format!(
+                "tag object {tag_oid} has invalid 'object' hash: {err}"
+            ))
+        })?;
+
+    let Some(type_str) = lines[1].strip_prefix("type ") else {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} is missing or misordered 'type' header"
+        )));
+    };
+    let declared_type = match type_str {
+        "commit" => ObjectType::Commit,
+        "tree" => ObjectType::Tree,
+        "blob" => ObjectType::Blob,
+        "tag" => ObjectType::Tag,
+        other => {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object {tag_oid} has invalid 'type' header '{other}'"
+            )));
+        }
+    };
+
+    let Some(tag_name) = lines[2].strip_prefix("tag ") else {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} is missing or misordered 'tag' header"
+        )));
+    };
+    if tag_name.is_empty()
+        || tag_name.contains('\r')
+        || !util::is_valid_refname(&format!("{TAG_REF_PREFIX}{tag_name}"))
+    {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} has invalid 'tag' name '{tag_name}'"
+        )));
+    }
+
+    let Some(tagger_rest) = lines[3].strip_prefix("tagger ") else {
+        return Err(TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} is missing or misordered 'tagger' header"
+        )));
+    };
+    parse_strict_tagger_line(tagger_rest).map_err(|detail| {
+        TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} has invalid 'tagger' header: {detail}"
+        ))
+    })?;
+
+    git_internalTag::from_bytes(data, tag_oid).map_err(|err| {
+        TagObjectValidationError::InvalidTag(format!(
+            "tag object {tag_oid} failed tag parsing: {err}"
+        ))
+    })?;
+
+    Ok((target_oid, declared_type))
+}
+
+/// Validate that `root_oid` names an existing, valid Git object suitable as a
+/// `refs/tags/*` target (issues/541 URT-01 / URT-02).
+///
+/// - Uses the tag-aware streaming probe so arbitrarily large valid remote-only
+///   blobs/trees (`> 4 MiB`) are accepted without full-body materialization,
+///   while oversized remote tags (`> 1 MiB`) abort immediately after the header.
+/// - For annotated tags (`ObjectType::Tag`), enforces single-tag (`1 MiB`),
+///   cumulative-chain (`4 MiB`), strict ordered header syntax, cycle detection
+///   (`visited`), max peel depth (`64`), and target existence/type agreement
+///   through the non-tag leaf. Returns the top-level object's [`ObjectType`].
+pub fn validate_target_object_for_tag(
+    storage: &ClientStorage,
+    root_oid: &ObjectHash,
+) -> Result<ObjectType, TagObjectValidationError> {
+    let root_type = storage
+        .get_object_type_streaming(root_oid, MAX_TAG_OBJECT_BYTES)
+        .map_err(|error| match error {
+            GitError::ObjectNotFound(detail) => TagObjectValidationError::NotFound(detail),
+            GitError::InvalidObjectInfo(detail) => TagObjectValidationError::InvalidTag(detail),
+            other => TagObjectValidationError::Storage(other.to_string()),
+        })?;
+    if root_type != ObjectType::Tag {
+        return Ok(root_type);
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut current_oid = *root_oid;
+    let mut depth = 0usize;
+    let mut total_chain_bytes = 0u64;
+
+    loop {
+        if !visited.insert(current_oid) {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object cycle detected at {current_oid}"
+            )));
+        }
+        if depth >= MAX_TAG_PEEL_DEPTH {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object chain exceeds maximum peel depth of {MAX_TAG_PEEL_DEPTH}"
+            )));
+        }
+        let remaining_budget = MAX_TAG_CHAIN_BYTES.saturating_sub(total_chain_bytes);
+        if remaining_budget == 0 {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object chain exceeds cumulative {MAX_TAG_CHAIN_BYTES}-byte limit"
+            )));
+        }
+        let single_limit = MAX_TAG_OBJECT_BYTES.min(remaining_budget);
+        let (data, actual_type) = storage
+            .get_typed_with_limit(&current_oid, single_limit)
+            .map_err(|error| match error {
+                GitError::ObjectNotFound(detail) if depth == 0 => {
+                    TagObjectValidationError::NotFound(detail)
+                }
+                GitError::ObjectNotFound(detail) => TagObjectValidationError::InvalidTag(format!(
+                    "dangling tag object target {current_oid}: {detail}"
+                )),
+                GitError::InvalidObjectInfo(detail) => TagObjectValidationError::InvalidTag(detail),
+                other => TagObjectValidationError::Storage(other.to_string()),
+            })?;
+        if actual_type != ObjectType::Tag {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "expected tag object at {current_oid}, found {actual_type}"
+            )));
+        }
+        let obj_bytes = u64::try_from(data.len()).map_err(|_| {
+            TagObjectValidationError::InvalidTag(format!(
+                "tag object {current_oid} size overflows u64"
+            ))
+        })?;
+        if obj_bytes > MAX_TAG_OBJECT_BYTES {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object {current_oid} exceeds {MAX_TAG_OBJECT_BYTES} bytes"
+            )));
+        }
+        total_chain_bytes = total_chain_bytes.checked_add(obj_bytes).ok_or_else(|| {
+            TagObjectValidationError::InvalidTag("tag chain byte total overflows u64".to_string())
+        })?;
+        if total_chain_bytes > MAX_TAG_CHAIN_BYTES {
+            return Err(TagObjectValidationError::InvalidTag(format!(
+                "tag object chain exceeds cumulative {MAX_TAG_CHAIN_BYTES}-byte limit"
+            )));
+        }
+
+        let (target_oid, declared_type) = parse_strict_tag_headers(&data, current_oid)?;
+        if declared_type == ObjectType::Tag {
+            if visited.contains(&target_oid) {
+                return Err(TagObjectValidationError::InvalidTag(format!(
+                    "tag object cycle detected at {target_oid}"
+                )));
+            }
+            if depth + 1 >= MAX_TAG_PEEL_DEPTH {
+                return Err(TagObjectValidationError::InvalidTag(format!(
+                    "tag object chain exceeds maximum peel depth of {MAX_TAG_PEEL_DEPTH}"
+                )));
+            }
+            let next_remaining = MAX_TAG_CHAIN_BYTES.saturating_sub(total_chain_bytes);
+            if next_remaining == 0 {
+                return Err(TagObjectValidationError::InvalidTag(format!(
+                    "tag object chain exceeds cumulative {MAX_TAG_CHAIN_BYTES}-byte limit"
+                )));
+            }
+            let next_limit = MAX_TAG_OBJECT_BYTES.min(next_remaining);
+            let target_type = storage
+                .get_object_type_streaming(&target_oid, next_limit)
+                .map_err(|error| match error {
+                    GitError::ObjectNotFound(_) => TagObjectValidationError::InvalidTag(format!(
+                        "tag object {current_oid} points to missing tag object {target_oid}"
+                    )),
+                    GitError::InvalidObjectInfo(detail) => {
+                        TagObjectValidationError::InvalidTag(detail)
+                    }
+                    other => TagObjectValidationError::Storage(other.to_string()),
+                })?;
+            if target_type != ObjectType::Tag {
+                return Err(TagObjectValidationError::InvalidTag(format!(
+                    "tag object {current_oid} declares type tag, but target {target_oid} is \
+                     {target_type}"
+                )));
+            }
+            current_oid = target_oid;
+            depth += 1;
+        } else {
+            let leaf_type = storage
+                .get_object_type_streaming(&target_oid, MAX_TAG_OBJECT_BYTES)
+                .map_err(|error| match error {
+                    GitError::ObjectNotFound(_) => TagObjectValidationError::InvalidTag(format!(
+                        "tag object {current_oid} points to missing {declared_type} object \
+                         {target_oid}"
+                    )),
+                    GitError::InvalidObjectInfo(detail) => {
+                        TagObjectValidationError::InvalidTag(detail)
+                    }
+                    other => TagObjectValidationError::Storage(other.to_string()),
+                })?;
+            if leaf_type != declared_type {
+                return Err(TagObjectValidationError::InvalidTag(format!(
+                    "tag object {current_oid} declares type {declared_type}, but target \
+                     {target_oid} is {leaf_type}"
+                )));
+            }
+            return Ok(ObjectType::Tag);
+        }
+    }
+}
+
 /// Finds the raw tag reference row without dereferencing the target object.
 pub async fn find_tag_ref(name: &str) -> Result<Option<TagReference>, DbErr> {
     match crate::storage::runtime::detect_current_repo_backend()
@@ -934,15 +1350,7 @@ pub async fn find_tag_ref(name: &str) -> Result<Option<TagReference>, DbErr> {
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db_conn = get_db_conn_instance().await;
-            let full_ref_name = format!("{}{}", TAG_REF_PREFIX, name);
-
-            let model = reference::Entity::find()
-                .filter(reference::Column::Name.eq(full_ref_name))
-                .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
-                .one(&db_conn)
-                .await?;
-
-            Ok(model.map(|m| TagReference { target: m.commit }))
+            find_tag_ref_with_conn(&db_conn, name).await
         }
     }
 }

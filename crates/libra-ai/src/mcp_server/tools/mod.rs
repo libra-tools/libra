@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+mod repo;
+
 use super::protocol::{
     output_schema_with_error, tool_error_result, tool_success_result, value_matches_schema,
 };
@@ -53,6 +55,7 @@ pub struct Tool {
     pub description: &'static str,
     pub input_schema: Value,
     pub output_schema: Value,
+    pub annotations: Value,
     pub read_only: bool,
     fixture: fn(&Path) -> ToolFixture,
     invoke: fn(&Value) -> Result<Value, String>,
@@ -74,6 +77,11 @@ impl Tool {
             description,
             input_schema,
             output_schema: output_schema_with_error(success_schema),
+            annotations: serde_json::json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }),
             read_only: true,
             fixture,
             invoke,
@@ -90,9 +98,7 @@ impl Tool {
 }
 
 pub fn registered_tools() -> Vec<Tool> {
-    // The only push is `cfg(debug_assertions)`. A release build leaves this
-    // empty, and `sort_by` then cannot infer the element type (E0282).
-    let mut tools: Vec<Tool> = Vec::new();
+    let mut tools: Vec<Tool> = vec![repo::diff_tool(), repo::status_tool()];
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {
         tools.push(echo_tool());
@@ -116,7 +122,8 @@ pub fn tools_list_wire() -> Vec<Value> {
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": tool.input_schema,
-                "outputSchema": tool.output_schema
+                "outputSchema": tool.output_schema,
+                "annotations": tool.annotations
             })
         })
         .collect()
@@ -588,6 +595,7 @@ fn bounded_diff_tool() -> Tool {
                 "insertions": {"type": "integer"},
                 "deletions": {"type": "integer"},
                 "limit": {"type": "integer"},
+                "files_omitted": {"type": "integer"},
                 "files": {"type": "array"}
             }
         }),

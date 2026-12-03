@@ -1,35 +1,85 @@
 # `libra update-ref`
 
-Safely update, create, or delete a branch ref with an optional
-compare-and-swap — a focused subset of `git update-ref`. The ref read, the ref
-write/delete, and the reflog entry all happen inside a single SQLite
-transaction, so a failed compare-and-swap rolls everything back atomically.
+Safely update, create, or delete `HEAD`, `refs/heads/*`, `refs/tags/*`, or
+`refs/remotes/*` with an optional compare-and-swap — a focused subset of
+`git update-ref`. The ref read, compare-and-swap check, write/delete, and
+reflog entry all execute inside a single authoritative transaction (or atomic
+Redb CAS write), so a failed compare-and-swap rolls everything back atomically.
 
 ## Synopsis
 
 ```
-libra update-ref [-m <reason>] refs/heads/<branch> <newvalue> [<oldvalue>]
-libra update-ref -d [-m <reason>] refs/heads/<branch> [<oldvalue>]
+libra update-ref [-m <reason>] [--no-deref] <ref> <newvalue> [<oldvalue>]
+libra update-ref -d [-m <reason>] [--no-deref] <ref> [<oldvalue>]
 libra update-ref --stdin [-z] [--no-deref] [-m <reason>]
 ```
 
 ## Description
 
-`update-ref` points `refs/heads/<branch>` at `<newvalue>` (creating the ref if
-it does not exist), or deletes it with `-d`. The optional `<oldvalue>` is a
+`update-ref` points `<ref>` at `<newvalue>` (creating the ref if it does not
+exist), or deletes it with `-d`. The optional `<oldvalue>` is a
 **compare-and-swap** guard:
 
-- a full object id — the ref must currently point there, or the command fails;
+- an object id or revision — the ref must currently point there, or the command
+  fails;
 - `0000…0000` (the all-zero id) — the ref must **not** already exist
   (create-only).
 
 When `<oldvalue>` is omitted, the ref is created or overwritten unconditionally.
 
-**Scope (v1):** only `refs/heads/<branch>` is supported — the branch-tip case
-Libra's SQLite `reference` table models directly. `HEAD`, `refs/tags/*`,
-`refs/remotes/*`, and arbitrary ref namespaces are rejected; use
-[`symbolic-ref`](symbolic-ref.md) / [`switch`](switch.md) for `HEAD` and
-[`tag`](tag.md) for tags.
+### Supported reference namespaces
+
+- **`HEAD`**:
+  - Attached `HEAD` dereferences to the current branch (`refs/heads/<branch>`),
+    moves that branch tip while keeping `HEAD` symbolic, enforces branch
+    `protect`/`archive` and cross-worktree checkout guards atomically, and
+    writes both the current branch reflog and the worktree-scoped `HEAD`
+    reflog with the same `-m` reason.
+  - Detached `HEAD` updates only the current worktree's `HEAD` commit and
+    writes its worktree-scoped `HEAD` reflog without affecting other worktrees.
+  - `--no-deref HEAD`, stdin `option no-deref` on `HEAD`, `-d HEAD` / stdin
+    `delete HEAD`, and creating an `unborn` HEAD are explicitly rejected with
+    zero writes (`DEFER-UR-03`); use [`symbolic-ref`](symbolic-ref.md) or
+    [`switch`](switch.md).
+- **`refs/heads/<branch>`**: local branch commit CRUD/CAS with `protect`/
+  `archive` and cross-worktree checkout guards.
+- **`refs/remotes/<remote>/<branch>`**: remote-tracking branch commit CRUD/CAS
+  (argv and `--stdin`). Slash-containing branch names (for example
+  `refs/remotes/slip-remote/slip/feature`) and unconfigured remotes are
+  accepted; local branch `protect`/`archive`/checked-out guards do not apply.
+- **`refs/remotes/<remote>/HEAD`**: direct remote HEAD detached commit OID
+  CRUD/CAS (argv and `--stdin`). If a seeded symbolic `Head::Branch` row exists
+  for that remote, all `update`/`create`/`delete`/`verify` commands (default,
+  `--no-deref`, and `option no-deref`) are rejected with zero writes — manage
+  symbolic remote HEADs with [`symbolic-ref`](symbolic-ref.md) (`DEFER-UR-04`).
+  Database query or write errors fail closed with zero writes.
+  - **List-reader boundary (`DEFER-UR-06`)**: `rev-parse` reads direct Detached
+    remote HEAD rows, whereas `branch -r`/`-a`, `show-ref`, and `for-each-ref`
+    list readers currently render only symbolic `Head::Branch` arrow (`->`)
+    entries and do not list Detached remote HEAD rows.
+- **`refs/tags/<tag>`** (including `refs/tags/HEAD`): CRUD/CAS (argv and
+  `--stdin`) pointing at any existing valid commit, annotated tag, tree, or
+  blob object while preserving the original object id verbatim (`cat-file -t`
+  retains the object's type). Annotated tag targets are strictly validated
+  (header order/syntax, target existence and type agreement, cycle/depth/size
+  limits: single tag `<= 1 MiB`, chain total `<= 4 MiB`, depth `<= 64`);
+  dangling or malformed tag objects are rejected with zero writes
+  (`DEFER-UR-07`).
+
+### Unsupported surfaces (explicitly deferred)
+
+- **Pseudo-refs (`DEFER-UR-01`)**: `CHERRY_PICK_HEAD`, `ORIG_HEAD`,
+  `MERGE_HEAD`, `REVERT_HEAD`, `FETCH_HEAD`, `AUTO_MERGE`, etc. remain a
+  `WorktreePseudoRefs` scoped projection (not a second writable ref store) and
+  are rejected by `update-ref`.
+- **Arbitrary namespaces (`DEFER-UR-02`)**: `refs/notes/*` (remains a readable
+  / specialized subsystem gap rather than a generic `update-ref` target),
+  `refs/prefetch/*`, `refs/rebase-merge/*`, `refs/bundle/*`, `refs/odd/*`, and
+  other custom namespaces are rejected with zero writes (`128` on argv,
+  `129` / `LBR-CLI-003` on `--stdin`).
+- **Stdin `symref-*` commands (`DEFER-UR-05`)**: `symref-update`,
+  `symref-create`, `symref-delete`, and `symref-verify` are not supported and
+  exit `129` (`LBR-CLI-003`) with zero writes.
 
 Every successful update writes an `update-ref` reflog entry for the ref. The
 `<oldvalue>` you pass for the compare-and-swap is **never** recorded in the
@@ -37,7 +87,7 @@ reflog message; only the actual before/after object ids are.
 
 ### Batch transactions (`--stdin`)
 
-`--stdin` reads git's batch protocol, one command per line. With `-z` the
+`--stdin` reads Git's batch protocol, one command per line. With `-z` the
 command's **arguments** are separated by NUL instead of whitespace — the
 command word and the ref stay in one space-separated field, so a value may
 contain spaces without quoting:
@@ -55,96 +105,118 @@ terminates whole records.)
 - `update <ref> <newvalue> [<oldvalue>]` — update with optional CAS;
   under `-z` the `<oldvalue>` field is required;
 - `create <ref> <newvalue>` — create-only (the ref must not exist);
-- `delete <ref> [<oldvalue>]` — delete with optional CAS;
+- `delete <ref> [<oldvalue>]` — delete with optional CAS (`delete HEAD` is
+  rejected with zero writes);
 - `verify <ref> [<oldvalue>]` — assert the current value without writing;
-- `option no-deref` — accepted no-op (no symbolic refs exist in scope);
-- `start` / `prepare` / `commit` / `abort` — git's transaction protocol.
+- `option no-deref` — accepted on non-symbolic refs; rejected on `HEAD` and
+  symbolic remote HEADs (`option deref` remains an unknown option, exit `128`);
+- `start` / `prepare` / `commit` / `abort` — Git's transaction protocol.
 
-Every update in the batch applies atomically inside ONE SQLite transaction:
-a CAS mismatch, an invalid command, two updates of the same ref (git's rule),
-or an out-of-scope ref leaves every ref and reflog byte-identical. The
-`start`/`prepare`/`commit`/`abort` commands print `<cmd>: ok` on stdout as
-they are processed (like git); `abort` applies nothing. On Unix, a `commit`
-whose stdout is a pipe with no reader left fails with exit code `128` before
-the transaction commits, so no ref or reflog moves. An `-m <reason>`
-applies to every ref the batch updates. `--no-deref` and `option no-deref`
-are accepted and never change the outcome — Libra stores no symbolic refs
-inside `refs/heads/*`.
+Every update in the batch applies atomically: a CAS mismatch, an invalid
+command, two updates of the same ref (including `HEAD` aliasing the current
+branch `refs/heads/<current>`, reported as
+`multiple updates for 'refs/heads/<branch>' (including one via symref 'HEAD') are not allowed`),
+a malformed/dangling tag target, or an out-of-scope ref leaves every ref and
+reflog byte-identical. Both `prepare` (read-only preflight, never printing
+`prepare: ok` on failure) and `commit` (inside the authoritative write
+transaction before any write) enforce canonical alias deduplication and
+preconditions. The `start`/`prepare`/`commit`/`abort` commands print
+`<cmd>: ok` on stdout as they are processed (like Git); `abort` applies
+nothing. On Unix, a `commit` whose stdout is a pipe with no reader left fails
+with exit code `128` before the transaction commits. An `-m <reason>` applies
+to every ref the batch updates.
 
 ## Options
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `-d`, `--delete` | Delete the ref instead of updating it. | `libra update-ref -d refs/heads/old` |
+| `-d`, `--delete` | Delete the ref instead of updating it (rejected for `HEAD`). | `libra update-ref -d refs/heads/old` |
 | `-m <reason>` | Reflog reason recorded with the update. | `libra update-ref -m "reset tip" refs/heads/main <oid>` |
-| `<newvalue>` | The new commit, as an object id or any revision expression (omit with `-d`). | `libra update-ref refs/heads/main HEAD~1` |
-| `<oldvalue>` | Expected current value for a compare-and-swap, as an id or revision (`0{40}` = must not exist). | `libra update-ref -d refs/heads/topic HEAD` |
-| `--stdin` | Read a batch of `update`/`create`/`delete`/`verify`/`option`/`start`/`prepare`/`commit`/`abort` commands from stdin; all updates commit atomically in one transaction. | `printf 'create refs/heads/x <oid>\n' \| libra update-ref --stdin` |
+| `--create-reflog` | Accepted as a Git compatibility no-op: Libra always writes reflog entries on successful ref updates and does not expose a separate reflog toggle engine. | `libra update-ref --create-reflog -m "reason" HEAD <oid>` |
+| `<newvalue>` | The new object, as an object id or revision expression (omit with `-d`). | `libra update-ref refs/heads/main HEAD~1` |
+| `<oldvalue>` | Expected current value for a compare-and-swap, as an id or revision (`0{40}`/`0{64}` = must not exist). | `libra update-ref -d refs/heads/topic HEAD` |
+| `--stdin` | Read a batch of `update`/`create`/`delete`/`verify`/`option`/`start`/`prepare`/`commit`/`abort` commands from stdin; all updates commit atomically. | `printf 'create refs/heads/x <oid>\n' \| libra update-ref --stdin` |
 | `-z`, `--null` | With `--stdin`, separate the command's arguments with NUL (so values may contain spaces, e.g. `:/fix bug`). | `libra update-ref -z --stdin` |
-| `--no-deref` | Accepted for git parity; never changes the outcome (no symbolic refs in scope). | `libra update-ref --no-deref refs/heads/x <oid>` |
+| `--no-deref` | Accepted on non-symbolic refs; rejected on `HEAD` and symbolic remote HEADs. | `libra update-ref --no-deref refs/heads/x <oid>` |
 | `--json` / `--machine` | Structured output: `{ ref, old, new, deleted }` (stdin: `{ refs, committed }`). | `libra --json update-ref refs/heads/main <oid>` |
 
 A symbolic value (`ref:refs/heads/…`) and the null object id as `<newvalue>` are
 rejected — use `symbolic-ref`, or `-d` to delete.
 
-### Revision expressions in `<newvalue>`
+### Revision expressions in `<newvalue>` and `<oldvalue>`
 
-`<newvalue>` goes through the same revision resolver as the rest of Libra, so
-branch names, tags, `HEAD`, parent/ancestor navigation (`HEAD^`, `HEAD~2`) and
+`<newvalue>` goes through Libra's unified bounded revision resolver, so branch
+names, tags, `HEAD`, parent/ancestor navigation (`HEAD^`, `HEAD~2`), and
 abbreviated object ids all work.
 
-There is **no implicit peel**: whatever the expression names must itself be a
-commit. A lightweight tag is the commit id, so it is accepted; a bare annotated
-tag names a tag object and is refused with `LBR-CLI-003`, naming the type that
-was resolved. Peel it explicitly to use it:
-
-```bash
-libra update-ref refs/heads/release v1.0^{commit}
-```
-
-This matches Git, which likewise refuses to write an annotated tag object into
-`refs/heads/*`. A revision that does not resolve is `LBR-CLI-003`; the two
-syntax-layer refusals above stay `LBR-CLI-002`. Both exit `128`. A failure
-inside the object store (an unreadable or corrupt object) keeps its own
-repository/IO code and is never reported as bad input.
-
-`<oldvalue>` accepts the same expressions, with one deliberate difference: it
-is **not** type-checked. It states what the ref points at *right now*, so the
-resolved id is compared verbatim — naming an annotated tag there is an ordinary
-compare-and-swap mismatch, not a "not a commit" refusal, which is also how Git
-reports it. The all-zero id keeps its "must not exist" meaning.
+- For `HEAD`, `refs/heads/*`, and `refs/remotes/*`, there is **no implicit
+  peel**: the resolved object must itself be a commit. A lightweight tag points
+  to a commit and is accepted; a bare annotated tag is refused with
+  `LBR-CLI-003` — peel it explicitly (`v1.0^{commit}`).
+- For `refs/tags/*`, any existing valid commit, annotated tag, tree, or blob
+  object is accepted and stored verbatim without peeling. Large valid
+  remote-only blobs/trees (`> 4 MiB`) are verified via streaming hash probing
+  without buffering, while oversized (`> 1 MiB` single tag / `> 4 MiB` chain),
+  cyclic, over-deep, malformed, or dangling tag objects are rejected.
+- `<oldvalue>` uses the same bounded resolver with **no object-type check**: it
+  states what the ref currently points at and is compared verbatim. The
+  all-zero id means "must not exist".
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| `0` | The ref was updated, created, or deleted. |
-| `128` | Not inside a repository, an unsupported/invalid ref, an unresolvable `<newvalue>` revision or one that does not name a commit, an invalid object id, a compare-and-swap mismatch, or deleting a ref that does not exist. |
+| `0` | The ref(s) were updated, created, verified, or deleted. |
+| `128` | Not inside a repository, invalid/unsupported argv ref, rejected `HEAD` form (`--no-deref`, `-d`/`delete`, `unborn`), symbolic remote HEAD, unresolvable/invalid `<newvalue>`, compare-and-swap mismatch, duplicate ref / `HEAD` alias, policy or cross-worktree refusal, or storage error. |
+| `129` | Unsupported `--stdin` target namespace (for example `refs/notes/v1`) or `symref-*` command (`LBR-CLI-003`); entire batch left untouched. |
 
 ## Examples
 
 ```bash
-# Point a branch at a specific commit
-libra update-ref refs/heads/main <oid>
+# Move HEAD (updates attached branch and writes both HEAD and branch reflogs)
+libra update-ref HEAD <oid>
 
-# Compare-and-swap: only move main if it is still at <oldoid>
+# Point a branch at a specific commit with compare-and-swap
 libra update-ref refs/heads/main <newoid> <oldoid>
 
 # Create a branch only if it does not already exist
 libra update-ref refs/heads/topic <oid> 0000000000000000000000000000000000000000
 
+# Create or update a tag preserving its original object id (commit, tag, tree, or blob)
+libra update-ref refs/tags/v1.0 <oid>
+
+# Update a remote-tracking branch (including slash-containing branch names)
+libra update-ref refs/remotes/origin/main <oid>
+libra update-ref refs/remotes/slip-remote/slip/feature <oid>
+
+# Create or update a direct Detached remote HEAD
+libra update-ref refs/remotes/origin/HEAD <oid>
+
 # Delete a branch ref, optionally guarded by its current value
 libra update-ref -d refs/heads/old
 libra update-ref -d refs/heads/old <oldoid>
+
+# Compatibility no-op --create-reflog with reflog reason
+libra update-ref --create-reflog -m "automated update" HEAD <oid>
 ```
 
 ## Comparison with Git
 
 | Task | Libra | Git |
 |------|-------|-----|
-| Update a branch ref | `libra update-ref refs/heads/b <oid>` | `git update-ref refs/heads/b <oid>` |
-| Compare-and-swap | `libra update-ref refs/heads/b <new> <old>` | `git update-ref refs/heads/b <new> <old>` |
-| Delete a ref | `libra update-ref -d refs/heads/b` | `git update-ref -d refs/heads/b` |
+| Update `HEAD` (attached/detached) | `libra update-ref HEAD <oid>` | `git update-ref HEAD <oid>` |
+| Update branch / tag / remote ref | `libra update-ref <ref> <oid>` | `git update-ref <ref> <oid>` |
+| Compare-and-swap | `libra update-ref <ref> <new> <old>` | `git update-ref <ref> <new> <old>` |
+| Delete a ref (non-`HEAD`) | `libra update-ref -d <ref>` | `git update-ref -d <ref>` |
+| Atomic batch transactions | `start`/`prepare`/`commit`/`abort` protocol | `start`/`prepare`/`commit`/`abort` protocol |
+| `--create-reflog` | Accepted compatibility no-op (always writes reflogs) | Forces reflog creation |
 
-Deferred (not exposed): non-`refs/heads/*` namespaces, `HEAD`, and
-`--create-reflog`.
+#479 `DEFER-04` delivered items: `HEAD` (attached deref & detached CAS),
+`refs/tags/*`, `refs/remotes/*` (branches & direct Detached remote HEAD), and
+`--create-reflog`. Remaining deferred items: pseudo-refs (`CHERRY_PICK_HEAD`,
+`ORIG_HEAD` scoped projection — `DEFER-UR-01`), arbitrary namespaces
+(`refs/notes/*` — `DEFER-UR-02`), `no-deref` / `delete HEAD` / `unborn` HEAD
+(`DEFER-UR-03`), dereferencing symbolic remote HEAD (`DEFER-UR-04`),
+stdin `symref-*` commands (`129`, `DEFER-UR-05`), list rendering of direct
+Detached remote HEAD (`DEFER-UR-06`), and writing dangling/malformed tag
+objects (`DEFER-UR-07`).

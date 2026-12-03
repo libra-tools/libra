@@ -6,13 +6,14 @@
 //! inside single `BEGIN IMMEDIATE` write transactions (`begin_write_transaction`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
+use git_internal::hash::{HashKind, ObjectHash};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database,
     DatabaseConnection, EntityTrait, ModelTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -21,11 +22,13 @@ use sea_orm::{
 
 use crate::{
     internal::{
+        config::ConfigKv,
         db::{
             DatabaseRole, begin_write_transaction,
             schema::{create_database_for_role, establish_connection_for_role},
             sqlite_pool_options, sqlite_schema_contains,
         },
+        metadata::{MetadataKv, MetadataScope},
         model::{
             reference::{self, ConfigKind},
             reflog,
@@ -40,13 +43,18 @@ use crate::{
             ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
             RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
             RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
-            RevisionOrdinalMeta, is_valid_bridge_operation_id, obliteration_fenced_read_error,
-            obliteration_fenced_write_error, validate_bridge_publication_binding, validate_hex_oid,
-            validate_non_empty_identifier, validate_note_cas_op, validate_notes_ref,
-            validate_object_index_record, validate_obliteration_request,
+            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
+            UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
+            missing_local_head_detail, obliteration_fenced_read_error,
+            obliteration_fenced_write_error, update_ref_check_canonical_aliases,
+            update_ref_check_cas, update_ref_check_verify, validate_bridge_publication_binding,
+            validate_hex_oid, validate_non_empty_identifier, validate_note_cas_op,
+            validate_notes_ref, validate_object_index_record, validate_obliteration_request,
             validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
             validate_reflog_writes_for_key, validate_revision_ordinal_append,
-            validate_revision_ordinal_entries, validate_worktree_filter,
+            validate_revision_ordinal_entries, validate_stored_head_oid,
+            validate_update_ref_batch_commands, validate_worktree_filter,
         },
         sqlite::map_sqlite_db_err,
     },
@@ -776,6 +784,212 @@ fn is_unborn_reserved_branch_model(model: &reference::Model) -> bool {
         )
 }
 
+async fn sqlite_read_scoped_head<C: ConnectionTrait>(
+    conn: &C,
+    worktree_id: Option<&str>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<RefTarget, UpdateRefBatchRejection>> {
+    let head_key = RefKey::LocalHead {
+        worktree_id: worktree_id.map(str::to_string),
+    };
+    let Some(model) = find_ref_model_in_conn(conn, &head_key).await? else {
+        return Ok(Err(UpdateRefBatchRejection::Storage(
+            missing_local_head_detail(worktree_id),
+        )));
+    };
+    let target = decode_target_from_model(&head_key, &model)?;
+    match target {
+        RefTarget::Symbolic(name) => {
+            if name.trim().is_empty() {
+                return Ok(Err(UpdateRefBatchRejection::Storage(
+                    "corrupt reference 'HEAD': symbolic HEAD branch name is empty".to_string(),
+                )));
+            }
+            Ok(Ok(RefTarget::Symbolic(name)))
+        }
+        RefTarget::Direct(oid) => {
+            if let Err(rej) = validate_stored_head_oid(
+                &oid,
+                hash_kind,
+                REFLOG_HEAD_REF_NAME,
+                "detached HEAD commit hash",
+            ) {
+                return Ok(Err(rej));
+            }
+            Ok(Ok(RefTarget::Direct(oid)))
+        }
+    }
+}
+
+async fn sqlite_check_local_branch_guards<C: ConnectionTrait>(
+    conn: &C,
+    branch_name: &str,
+    full_ref: &str,
+    own_worktree_id: Option<&str>,
+) -> StorageResult<Result<(), UpdateRefBatchRejection>> {
+    let head_rows = reference::Entity::find()
+        .filter(reference::Column::Kind.eq(ConfigKind::Head))
+        .filter(reference::Column::Remote.is_null())
+        .filter(reference::Column::Name.eq(branch_name))
+        .all(conn)
+        .await
+        .map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "query local HEAD worktree guard",
+                err,
+            )
+        })?;
+    if let Some(other) = head_rows
+        .into_iter()
+        .find(|row| row.worktree_id.as_deref() != own_worktree_id)
+    {
+        return Ok(Err(UpdateRefBatchRejection::CheckedOutElsewhere {
+            ref_name: full_ref.to_string(),
+            branch: branch_name.to_string(),
+            worktree: other.worktree_id.unwrap_or_else(|| "(main)".to_string()),
+        }));
+    }
+    let protected = match MetadataKv::is_protected_with_conn(conn, branch_name).await {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(UpdateRefBatchRejection::Storage(err.to_string()))),
+    };
+    if protected {
+        return Ok(Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "protected".to_string(),
+        }));
+    }
+    let archived = match MetadataKv::is_archived_with_conn(conn, branch_name).await {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(UpdateRefBatchRejection::Storage(err.to_string()))),
+    };
+    if archived {
+        return Ok(Err(UpdateRefBatchRejection::PolicyBlocked {
+            branch: branch_name.to_string(),
+            policy: "archived".to_string(),
+        }));
+    }
+    Ok(Ok(()))
+}
+
+async fn sqlite_resolve_remote_branch<C: ConnectionTrait>(
+    conn: &C,
+    remote: &str,
+    short_name: &str,
+) -> StorageResult<
+    Result<(RefKey, Option<reference::Model>, Option<String>), UpdateRefBatchRejection>,
+> {
+    let full_ref = format!("refs/remotes/{remote}/{short_name}");
+    let full_key = RefKey::RemoteBranch {
+        remote: remote.to_string(),
+        name: full_ref.clone(),
+    };
+    let short_key = RefKey::RemoteBranch {
+        remote: remote.to_string(),
+        name: short_name.to_string(),
+    };
+    let full_model = find_ref_model_in_conn(conn, &full_key).await?;
+    let short_model = find_ref_model_in_conn(conn, &short_key).await?;
+    if full_model.is_some() && short_model.is_some() {
+        return Ok(Err(UpdateRefBatchRejection::Storage(format!(
+            "corrupt reference table: duplicate remote branch rows for '{full_ref}'"
+        ))));
+    }
+    match (full_model, short_model) {
+        (Some(row), None) => {
+            let oid = row.commit.clone();
+            Ok(Ok((full_key, Some(row), oid)))
+        }
+        (None, Some(row)) => {
+            let oid = row.commit.clone();
+            Ok(Ok((short_key, Some(row), oid)))
+        }
+        (None, None) => Ok(Ok((full_key, None, None))),
+        (Some(_), Some(_)) => Ok(Err(UpdateRefBatchRejection::Storage(format!(
+            "corrupt reference table: duplicate remote branch rows for '{full_ref}'"
+        )))),
+    }
+}
+
+async fn sqlite_read_target_current<C: ConnectionTrait>(
+    conn: &C,
+    target: &UpdateRefBatchTarget,
+    scoped_head: Option<&RefTarget>,
+    hash_kind: HashKind,
+) -> StorageResult<Result<Option<String>, UpdateRefBatchRejection>> {
+    match target {
+        UpdateRefBatchTarget::LocalBranch { name } => {
+            let key = RefKey::LocalBranch { name: name.clone() };
+            let model = find_ref_model_in_conn(conn, &key).await?;
+            Ok(Ok(model
+                .filter(|m| !is_unborn_reserved_branch_model(m))
+                .and_then(|m| m.commit)))
+        }
+        UpdateRefBatchTarget::RemoteHead { remote } => {
+            let full_ref = target.full_ref_name();
+            let key = RefKey::RemoteHead {
+                remote: remote.clone(),
+            };
+            let Some(model) = find_ref_model_in_conn(conn, &key).await? else {
+                return Ok(Ok(None));
+            };
+            match decode_target_from_model(&key, &model)? {
+                RefTarget::Symbolic(sym) if sym.trim().is_empty() => {
+                    Ok(Err(UpdateRefBatchRejection::Storage(format!(
+                        "corrupt reference '{full_ref}': symbolic remote HEAD branch name is empty"
+                    ))))
+                }
+                RefTarget::Symbolic(sym) => Ok(Err(
+                    UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
+                        ref_name: full_ref,
+                        target: sym,
+                    },
+                )),
+                RefTarget::Direct(oid) => {
+                    if let Err(rej) = validate_stored_head_oid(
+                        &oid,
+                        hash_kind,
+                        &full_ref,
+                        "detached remote HEAD commit hash",
+                    ) {
+                        return Ok(Err(rej));
+                    }
+                    Ok(Ok(Some(oid)))
+                }
+            }
+        }
+        UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+            match sqlite_resolve_remote_branch(conn, remote, name).await? {
+                Ok((_, _, oid)) => Ok(Ok(oid)),
+                Err(rej) => Ok(Err(rej)),
+            }
+        }
+        UpdateRefBatchTarget::Tag { .. } => {
+            let key = RefKey::Tag {
+                name: target.full_ref_name(),
+            };
+            let model = find_ref_model_in_conn(conn, &key).await?;
+            Ok(Ok(model.and_then(|m| m.commit)))
+        }
+        UpdateRefBatchTarget::Head => match scoped_head {
+            Some(RefTarget::Symbolic(branch_name)) => {
+                let key = RefKey::LocalBranch {
+                    name: branch_name.clone(),
+                };
+                let model = find_ref_model_in_conn(conn, &key).await?;
+                Ok(Ok(model
+                    .filter(|m| !is_unborn_reserved_branch_model(m))
+                    .and_then(|m| m.commit)))
+            }
+            Some(RefTarget::Direct(oid)) => Ok(Ok(Some(oid.clone()))),
+            None => Ok(Err(UpdateRefBatchRejection::Storage(
+                "missing HEAD snapshot".to_string(),
+            ))),
+        },
+    }
+}
+
 #[async_trait]
 impl GitStore for SqliteGitStore {
     fn backend(&self) -> StorageBackendKind {
@@ -1230,6 +1444,900 @@ impl GitStore for SqliteGitStore {
             commit_oid: old_commit,
             destination_existed,
         })
+    }
+
+    async fn validate_update_ref_batch(
+        &self,
+        worktree_id: Option<&str>,
+        hash_kind: HashKind,
+        commands: &[UpdateRefBatchCommand],
+    ) -> StorageResult<Option<(Option<usize>, UpdateRefBatchRejection)>> {
+        validate_update_ref_batch_commands(worktree_id, commands)?;
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        let has_head = commands
+            .iter()
+            .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
+        let scoped_head = if has_head {
+            match sqlite_read_scoped_head(&self.conn, worktree_id, hash_kind).await? {
+                Ok(head) => Some(head),
+                Err(rej) => return Ok(Some((None, rej))),
+            }
+        } else {
+            None
+        };
+        if let Err(rej) = update_ref_check_canonical_aliases(commands, scoped_head.as_ref()) {
+            return Ok(Some((None, rej)));
+        }
+
+        let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+        let mut deleted_local: HashSet<String> = HashSet::new();
+
+        for (idx, cmd) in commands.iter().enumerate() {
+            let full_ref = cmd.target.full_ref_name();
+            let is_verify = matches!(cmd.op, UpdateRefBatchOp::Verify { .. });
+
+            match &cmd.target {
+                UpdateRefBatchTarget::LocalBranch { name } if !is_verify => {
+                    if let Err(rej) =
+                        sqlite_check_local_branch_guards(&self.conn, name, &full_ref, worktree_id)
+                            .await?
+                    {
+                        return Ok(Some((Some(idx), rej)));
+                    }
+                }
+                UpdateRefBatchTarget::Head if !is_verify => {
+                    if matches!(cmd.op, UpdateRefBatchOp::Delete { .. }) {
+                        return Ok(Some((
+                            Some(idx),
+                            UpdateRefBatchRejection::Storage(
+                                "cannot delete HEAD via update-ref".to_string(),
+                            ),
+                        )));
+                    }
+                    if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
+                        let key = RefKey::LocalBranch {
+                            name: branch_name.clone(),
+                        };
+                        let existing = find_ref_model_in_conn(&self.conn, &key).await?;
+                        if existing
+                            .filter(|m| !is_unborn_reserved_branch_model(m))
+                            .and_then(|m| m.commit)
+                            .is_none()
+                        {
+                            return Ok(Some((
+                                Some(idx),
+                                UpdateRefBatchRejection::UnbornHeadUnsupported {
+                                    branch: branch_name.clone(),
+                                },
+                            )));
+                        }
+                        if let Err(rej) = sqlite_check_local_branch_guards(
+                            &self.conn,
+                            branch_name,
+                            &format!("refs/heads/{branch_name}"),
+                            worktree_id,
+                        )
+                        .await?
+                        {
+                            return Ok(Some((Some(idx), rej)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let current = match sqlite_read_target_current(
+                &self.conn,
+                &cmd.target,
+                scoped_head.as_ref(),
+                hash_kind,
+            )
+            .await?
+            {
+                Ok(v) => v,
+                Err(rej) => return Ok(Some((Some(idx), rej))),
+            };
+
+            let check_res = match &cmd.op {
+                UpdateRefBatchOp::Update { expected, .. } => {
+                    update_ref_check_cas(&full_ref, expected.as_ref(), &current, hash_kind)
+                }
+                UpdateRefBatchOp::Create { .. } => update_ref_check_cas(
+                    &full_ref,
+                    Some(&UpdateRefExpected::MustNotExist),
+                    &current,
+                    hash_kind,
+                ),
+                UpdateRefBatchOp::Delete { expected } => {
+                    update_ref_check_cas(&full_ref, expected.as_ref(), &current, hash_kind)
+                }
+                UpdateRefBatchOp::Verify { expected } => {
+                    update_ref_check_verify(&full_ref, expected.as_ref(), &current, hash_kind)
+                }
+            };
+            if let Err(rej) = check_res {
+                return Ok(Some((Some(idx), rej)));
+            }
+
+            match (&cmd.target, &cmd.op) {
+                (
+                    UpdateRefBatchTarget::LocalBranch { name },
+                    UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                ) => created_or_updated_local.push((idx, name.clone())),
+                (UpdateRefBatchTarget::LocalBranch { name }, UpdateRefBatchOp::Delete { .. }) => {
+                    deleted_local.insert(name.clone());
+                }
+                (
+                    UpdateRefBatchTarget::Head,
+                    UpdateRefBatchOp::Update { .. } | UpdateRefBatchOp::Create { .. },
+                ) => {
+                    if let Some(RefTarget::Symbolic(branch_name)) = &scoped_head {
+                        created_or_updated_local.push((idx, branch_name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !created_or_updated_local.is_empty() {
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(ConfigKind::Branch))
+                .filter(reference::Column::Remote.is_null())
+                .all(&self.conn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "list local branches for D/F", err)
+                })?;
+            let mut projected: Vec<String> = rows
+                .into_iter()
+                .filter(|r| !is_unborn_reserved_branch_model(r))
+                .filter_map(|r| r.name)
+                .filter(|n| !deleted_local.contains(n))
+                .collect();
+            for (_, name) in &created_or_updated_local {
+                if !projected.iter().any(|n| n == name) {
+                    projected.push(name.clone());
+                }
+            }
+            for (idx, branch_name) in &created_or_updated_local {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    branch_name,
+                    projected.iter().map(String::as_str),
+                    Some(branch_name.as_str()),
+                ) {
+                    return Ok(Some((
+                        Some(*idx),
+                        UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: format!("refs/heads/{branch_name}"),
+                            conflicting,
+                        },
+                    )));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn apply_update_ref_batch_atomic(
+        &self,
+        req: &UpdateRefBatchRequest,
+    ) -> StorageResult<UpdateRefBatchOutcome> {
+        self.ensure_writable()?;
+        validate_update_ref_batch_commands(req.worktree_id.as_deref(), &req.commands)?;
+        if req.commands.is_empty() {
+            return Ok(UpdateRefBatchOutcome::Applied(Vec::new()));
+        }
+
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin atomic update-ref batch transaction",
+                err,
+            )
+        })?;
+        let zero_oid = ObjectHash::zero_str(req.hash_kind);
+
+        let committer_name = match &req.reflog_meta.committer_name {
+            Some(name) => name.clone(),
+            None => ConfigKv::get_with_conn(&txn, "user.name")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value)
+                .unwrap_or_else(|| "mega".to_string()),
+        };
+        let committer_email = match &req.reflog_meta.committer_email {
+            Some(email) => email.clone(),
+            None => ConfigKv::get_with_conn(&txn, "user.email")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value)
+                .unwrap_or_else(|| "admin@mega.org".to_string()),
+        };
+
+        let has_head = req
+            .commands
+            .iter()
+            .any(|cmd| cmd.target == UpdateRefBatchTarget::Head);
+        let scoped_head = if has_head {
+            match sqlite_read_scoped_head(&txn, req.worktree_id.as_deref(), req.hash_kind).await? {
+                Ok(head) => Some(head),
+                Err(rejection) => {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: None,
+                        rejection,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(rejection) =
+            update_ref_check_canonical_aliases(&req.commands, scoped_head.as_ref())
+        {
+            drop(txn);
+            return Ok(UpdateRefBatchOutcome::Rejected {
+                failed_index: None,
+                rejection,
+            });
+        }
+
+        let mut created_or_updated_local: Vec<(usize, String)> = Vec::new();
+        let mut outcomes: Vec<UpdateRefCommandOutcome> = Vec::with_capacity(req.commands.len());
+
+        let make_log = |ref_name: String,
+                        old_oid: String,
+                        new_oid: String,
+                        worktree_id: Option<String>| ReflogWrite {
+            ref_name,
+            old_oid,
+            new_oid,
+            timestamp: req.reflog_meta.timestamp,
+            committer_name: committer_name.clone(),
+            committer_email: committer_email.clone(),
+            action: req.reflog_meta.action.clone(),
+            message: req.reflog_meta.message.clone(),
+            worktree_id,
+        };
+        let mut reflog_writes: Vec<ReflogWrite> = Vec::new();
+
+        for (idx, cmd) in req.commands.iter().enumerate() {
+            let full_ref = cmd.target.full_ref_name();
+
+            if let UpdateRefBatchOp::Verify { expected } = &cmd.op {
+                let current = match sqlite_read_target_current(
+                    &txn,
+                    &cmd.target,
+                    scoped_head.as_ref(),
+                    req.hash_kind,
+                )
+                .await?
+                {
+                    Ok(v) => v,
+                    Err(rejection) => {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                };
+                if let Err(rejection) =
+                    update_ref_check_verify(&full_ref, expected.as_ref(), &current, req.hash_kind)
+                {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(idx),
+                        rejection,
+                    });
+                }
+                outcomes.push(UpdateRefCommandOutcome {
+                    old: current.clone(),
+                    new: current,
+                });
+                continue;
+            }
+
+            let (new_value, expected_owned): (Option<&str>, Option<UpdateRefExpected>) =
+                match &cmd.op {
+                    UpdateRefBatchOp::Update { new_oid, expected } => {
+                        (Some(new_oid.as_str()), expected.clone())
+                    }
+                    UpdateRefBatchOp::Create { new_oid } => (
+                        Some(new_oid.as_str()),
+                        Some(UpdateRefExpected::MustNotExist),
+                    ),
+                    UpdateRefBatchOp::Delete { expected } => (None, expected.clone()),
+                    UpdateRefBatchOp::Verify { .. } => continue,
+                };
+
+            match &cmd.target {
+                UpdateRefBatchTarget::LocalBranch { name } => {
+                    if let Err(rejection) = sqlite_check_local_branch_guards(
+                        &txn,
+                        name,
+                        &full_ref,
+                        req.worktree_id.as_deref(),
+                    )
+                    .await?
+                    {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    let key = RefKey::LocalBranch { name: name.clone() };
+                    let existing = find_ref_model_in_conn(&txn, &key).await?;
+                    let current = existing
+                        .as_ref()
+                        .filter(|m| !is_unborn_reserved_branch_model(m))
+                        .and_then(|m| m.commit.clone());
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current,
+                        req.hash_kind,
+                    ) {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        match existing {
+                            Some(row) => {
+                                let mut active: reference::ActiveModel = row.into();
+                                active.commit = Set(Some(new_oid.to_string()));
+                                active.update(&txn).await.map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update local branch in batch",
+                                        err,
+                                    )
+                                })?;
+                            }
+                            None => {
+                                build_insert_model(&key, &RefTarget::Direct(new_oid.to_string()))
+                                    .insert(&txn)
+                                    .await
+                                    .map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "insert local branch in batch",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                        }
+                        created_or_updated_local.push((idx, name.clone()));
+                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_for_log,
+                            new_oid.to_string(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(row) = existing {
+                        let old_oid = row.commit.clone().unwrap_or_else(|| zero_oid.clone());
+                        row.delete(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "delete local branch in batch",
+                                err,
+                            )
+                        })?;
+                        if let Err(err) = MetadataKv::delete_all_for_target_with_conn(
+                            &txn,
+                            MetadataScope::Branch,
+                            name,
+                        )
+                        .await
+                        {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(err.to_string()),
+                            });
+                        }
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::RemoteHead { remote } => {
+                    let key = RefKey::RemoteHead {
+                        remote: remote.clone(),
+                    };
+                    let existing = find_ref_model_in_conn(&txn, &key).await?;
+                    let current = match &existing {
+                        None => None,
+                        Some(model) => match decode_target_from_model(&key, model)? {
+                            RefTarget::Symbolic(sym) => {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection:
+                                        UpdateRefBatchRejection::SymbolicRemoteHeadUnsupported {
+                                            ref_name: full_ref,
+                                            target: sym,
+                                        },
+                                });
+                            }
+                            RefTarget::Direct(oid) => Some(oid),
+                        },
+                    };
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current,
+                        req.hash_kind,
+                    ) {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        let target = RefTarget::Direct(new_oid.to_string());
+                        match existing {
+                            Some(row) => {
+                                let (name_col, commit_col) =
+                                    encode_columns_for_update(&key, &target);
+                                let mut active: reference::ActiveModel = row.into();
+                                active.name = Set(name_col);
+                                active.commit = Set(commit_col);
+                                active.update(&txn).await.map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update remote HEAD in batch",
+                                        err,
+                                    )
+                                })?;
+                            }
+                            None => {
+                                build_insert_model(&key, &target)
+                                    .insert(&txn)
+                                    .await
+                                    .map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "insert remote HEAD in batch",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                        }
+                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_for_log,
+                            new_oid.to_string(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(row) = existing {
+                        let old_oid = current.unwrap_or_else(|| zero_oid.clone());
+                        row.delete(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "delete remote HEAD in batch",
+                                err,
+                            )
+                        })?;
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+                    let (key, existing, current) =
+                        match sqlite_resolve_remote_branch(&txn, remote, name).await? {
+                            Ok(v) => v,
+                            Err(rejection) => {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                        };
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current,
+                        req.hash_kind,
+                    ) {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        match existing {
+                            Some(row) => {
+                                let mut active: reference::ActiveModel = row.into();
+                                active.commit = Set(Some(new_oid.to_string()));
+                                active.update(&txn).await.map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update remote branch in batch",
+                                        err,
+                                    )
+                                })?;
+                            }
+                            None => {
+                                build_insert_model(&key, &RefTarget::Direct(new_oid.to_string()))
+                                    .insert(&txn)
+                                    .await
+                                    .map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "insert remote branch in batch",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                        }
+                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_for_log,
+                            new_oid.to_string(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(row) = existing {
+                        let old_oid = row.commit.clone().unwrap_or_else(|| zero_oid.clone());
+                        row.delete(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(
+                                DatabaseRole::Repository,
+                                "delete remote branch in batch",
+                                err,
+                            )
+                        })?;
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::Tag { .. } => {
+                    let key = RefKey::Tag {
+                        name: full_ref.clone(),
+                    };
+                    let existing = find_ref_model_in_conn(&txn, &key).await?;
+                    let current = existing.as_ref().and_then(|m| m.commit.clone());
+                    if let Err(rejection) = update_ref_check_cas(
+                        &full_ref,
+                        expected_owned.as_ref(),
+                        &current,
+                        req.hash_kind,
+                    ) {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection,
+                        });
+                    }
+                    if let Some(new_oid) = new_value {
+                        match existing {
+                            Some(row) => {
+                                let mut active: reference::ActiveModel = row.into();
+                                active.commit = Set(Some(new_oid.to_string()));
+                                active.update(&txn).await.map_err(|err| {
+                                    map_sqlite_db_err(
+                                        DatabaseRole::Repository,
+                                        "update tag in batch",
+                                        err,
+                                    )
+                                })?;
+                            }
+                            None => {
+                                build_insert_model(&key, &RefTarget::Direct(new_oid.to_string()))
+                                    .insert(&txn)
+                                    .await
+                                    .map_err(|err| {
+                                        map_sqlite_db_err(
+                                            DatabaseRole::Repository,
+                                            "insert tag in batch",
+                                            err,
+                                        )
+                                    })?;
+                            }
+                        }
+                        let old_for_log = current.clone().unwrap_or_else(|| zero_oid.clone());
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_for_log,
+                            new_oid.to_string(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: current,
+                            new: Some(new_oid.to_string()),
+                        });
+                    } else if let Some(row) = existing {
+                        let old_oid = row.commit.clone().unwrap_or_else(|| zero_oid.clone());
+                        row.delete(&txn).await.map_err(|err| {
+                            map_sqlite_db_err(DatabaseRole::Repository, "delete tag in batch", err)
+                        })?;
+                        reflog_writes.push(make_log(
+                            full_ref,
+                            old_oid.clone(),
+                            zero_oid.clone(),
+                            None,
+                        ));
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: Some(old_oid),
+                            new: None,
+                        });
+                    } else {
+                        outcomes.push(UpdateRefCommandOutcome {
+                            old: None,
+                            new: None,
+                        });
+                    }
+                }
+                UpdateRefBatchTarget::Head => {
+                    let Some(new_oid) = new_value else {
+                        drop(txn);
+                        return Ok(UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(idx),
+                            rejection: UpdateRefBatchRejection::Storage(
+                                "cannot delete HEAD via update-ref".to_string(),
+                            ),
+                        });
+                    };
+                    match &scoped_head {
+                        Some(RefTarget::Symbolic(branch_name)) => {
+                            let branch_full_ref = format!("refs/heads/{branch_name}");
+                            let key = RefKey::LocalBranch {
+                                name: branch_name.clone(),
+                            };
+                            let existing = find_ref_model_in_conn(&txn, &key).await?;
+                            let current = existing
+                                .as_ref()
+                                .filter(|m| !is_unborn_reserved_branch_model(m))
+                                .and_then(|m| m.commit.clone());
+                            let (Some(row), Some(old_oid)) = (existing, current.clone()) else {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection: UpdateRefBatchRejection::UnbornHeadUnsupported {
+                                        branch: branch_name.clone(),
+                                    },
+                                });
+                            };
+                            if let Err(rejection) = sqlite_check_local_branch_guards(
+                                &txn,
+                                branch_name,
+                                &branch_full_ref,
+                                req.worktree_id.as_deref(),
+                            )
+                            .await?
+                            {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                            if let Err(rejection) = update_ref_check_cas(
+                                REFLOG_HEAD_REF_NAME,
+                                expected_owned.as_ref(),
+                                &current,
+                                req.hash_kind,
+                            ) {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                            let mut active: reference::ActiveModel = row.into();
+                            active.commit = Set(Some(new_oid.to_string()));
+                            active.update(&txn).await.map_err(|err| {
+                                map_sqlite_db_err(
+                                    DatabaseRole::Repository,
+                                    "update attached HEAD branch in batch",
+                                    err,
+                                )
+                            })?;
+                            created_or_updated_local.push((idx, branch_name.clone()));
+                            reflog_writes.push(make_log(
+                                branch_full_ref,
+                                old_oid.clone(),
+                                new_oid.to_string(),
+                                None,
+                            ));
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                old_oid.clone(),
+                                new_oid.to_string(),
+                                req.worktree_id.clone(),
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(old_oid),
+                                new: Some(new_oid.to_string()),
+                            });
+                        }
+                        Some(RefTarget::Direct(cur_oid)) => {
+                            let current = Some(cur_oid.clone());
+                            if let Err(rejection) = update_ref_check_cas(
+                                REFLOG_HEAD_REF_NAME,
+                                expected_owned.as_ref(),
+                                &current,
+                                req.hash_kind,
+                            ) {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection,
+                                });
+                            }
+                            let key = RefKey::LocalHead {
+                                worktree_id: req.worktree_id.clone(),
+                            };
+                            let Some(row) = find_ref_model_in_conn(&txn, &key).await? else {
+                                drop(txn);
+                                return Ok(UpdateRefBatchOutcome::Rejected {
+                                    failed_index: Some(idx),
+                                    rejection: UpdateRefBatchRejection::Storage(
+                                        missing_local_head_detail(req.worktree_id.as_deref()),
+                                    ),
+                                });
+                            };
+                            let target = RefTarget::Direct(new_oid.to_string());
+                            let (name_col, commit_col) = encode_columns_for_update(&key, &target);
+                            let mut active: reference::ActiveModel = row.into();
+                            active.name = Set(name_col);
+                            active.commit = Set(commit_col);
+                            active.update(&txn).await.map_err(|err| {
+                                map_sqlite_db_err(
+                                    DatabaseRole::Repository,
+                                    "update detached HEAD in batch",
+                                    err,
+                                )
+                            })?;
+                            reflog_writes.push(make_log(
+                                REFLOG_HEAD_REF_NAME.to_string(),
+                                cur_oid.clone(),
+                                new_oid.to_string(),
+                                req.worktree_id.clone(),
+                            ));
+                            outcomes.push(UpdateRefCommandOutcome {
+                                old: Some(cur_oid.clone()),
+                                new: Some(new_oid.to_string()),
+                            });
+                        }
+                        None => {
+                            drop(txn);
+                            return Ok(UpdateRefBatchOutcome::Rejected {
+                                failed_index: Some(idx),
+                                rejection: UpdateRefBatchRejection::Storage(
+                                    missing_local_head_detail(req.worktree_id.as_deref()),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !created_or_updated_local.is_empty() {
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(ConfigKind::Branch))
+                .filter(reference::Column::Remote.is_null())
+                .all(&txn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "list local branches for D/F", err)
+                })?;
+            let live_names: Vec<String> = rows
+                .into_iter()
+                .filter(|r| !is_unborn_reserved_branch_model(r))
+                .filter_map(|r| r.name)
+                .collect();
+            for (idx, branch_name) in &created_or_updated_local {
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    branch_name,
+                    live_names.iter().map(String::as_str),
+                    Some(branch_name.as_str()),
+                ) {
+                    drop(txn);
+                    return Ok(UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(*idx),
+                        rejection: UpdateRefBatchRejection::NamespaceConflict {
+                            ref_name: format!("refs/heads/{branch_name}"),
+                            conflicting,
+                        },
+                    });
+                }
+            }
+        }
+
+        for entry in reflog_writes {
+            let active = reflog::ActiveModel {
+                ref_name: Set(entry.ref_name),
+                old_oid: Set(entry.old_oid),
+                new_oid: Set(entry.new_oid),
+                timestamp: Set(entry.timestamp),
+                committer_name: Set(entry.committer_name),
+                committer_email: Set(entry.committer_email),
+                action: Set(entry.action),
+                message: Set(entry.message),
+                worktree_id: Set(entry.worktree_id),
+                ..Default::default()
+            };
+            active.insert(&txn).await.map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "insert reflog in batch", err)
+            })?;
+        }
+
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit atomic update-ref batch transaction",
+                err,
+            )
+        })?;
+
+        Ok(UpdateRefBatchOutcome::Applied(outcomes))
     }
 
     async fn list_reflog(

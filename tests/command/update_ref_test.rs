@@ -182,23 +182,35 @@ fn deleting_a_missing_ref_is_a_noop() {
 #[test]
 fn rejects_head() {
     let (repo, c1, _c2) = repo_with_two_commits();
-    let out = run_libra_command(&["update-ref", "HEAD", &c1], repo.path());
-    assert_eq!(out.status.code(), Some(128), "HEAD must be rejected");
+    // DEFER-UR-03: `-d HEAD` and `--no-deref HEAD` remain rejected with zero writes.
+    let del = run_libra_command(&["update-ref", "-d", "HEAD"], repo.path());
+    assert_eq!(del.status.code(), Some(128), "-d HEAD must be rejected");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("HEAD"),
+        String::from_utf8_lossy(&del.stderr).contains("HEAD"),
         "error should mention HEAD: {}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&del.stderr)
+    );
+    let no_deref = run_libra_command(&["update-ref", "--no-deref", "HEAD", &c1], repo.path());
+    assert_eq!(
+        no_deref.status.code(),
+        Some(128),
+        "--no-deref HEAD must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_deref.stderr).contains("HEAD"),
+        "error should mention HEAD: {}",
+        String::from_utf8_lossy(&no_deref.stderr)
     );
 }
 
 #[test]
 fn rejects_non_heads_namespace() {
     let (repo, c1, _c2) = repo_with_two_commits();
-    let out = run_libra_command(&["update-ref", "refs/tags/v1", &c1], repo.path());
+    let out = run_libra_command(&["update-ref", "refs/notes/v1", &c1], repo.path());
     assert_eq!(
         out.status.code(),
         Some(128),
-        "refs/tags/* must be rejected in v1"
+        "arbitrary refs/notes/* namespace must remain rejected"
     );
 }
 
@@ -462,9 +474,9 @@ fn update_ref_revision_resolver_storage_failure_keeps_repo_code() {
 #[test]
 fn update_ref_revision_ref_operand_still_narrow() {
     let (repo, _c1, c2) = repo_with_two_commits();
-    // Widening the VALUE operand must not widen the REF operand: the
-    // refs/heads/* narrowing is a registered intentional difference.
-    for target in ["refs/tags/v1", "refs/remotes/origin/main", "HEAD"] {
+    // Widening the VALUE operand must not widen unsupported REF namespaces:
+    // pseudo-refs and arbitrary namespaces remain rejected (DEFER-UR-01/02).
+    for target in ["refs/notes/v1", "ORIG_HEAD", "refs/odd/x"] {
         let out = run_libra_command(&["update-ref", target, &c2], repo.path());
         assert_eq!(
             out.status.code(),
@@ -1030,9 +1042,9 @@ fn update_ref_policy_delete_archived() {
 /// treated as "no policy set".
 #[cfg(feature = "storage-sqlite")]
 fn repo_with_unreadable_policy_metadata() -> (TempDir, String) {
-    let (repo, _c1, c2) = repo_with_two_commits();
+    let (repo, _c1, c2) = repo_with_two_commits_sqlite();
     assert_eq!(
-        run_libra_command(&["update-ref", "refs/heads/policy", &c2], repo.path())
+        run_sqlite(&repo, &["update-ref", "refs/heads/policy", &c2])
             .status
             .code(),
         Some(0)
@@ -1046,7 +1058,7 @@ fn repo_with_unreadable_policy_metadata() -> (TempDir, String) {
 fn update_ref_policy_update_storage_error() {
     let (repo, c2) = repo_with_unreadable_policy_metadata();
     let before = ref_state(&repo, "policy");
-    let out = run_libra_command(&["update-ref", "refs/heads/policy", &c2], repo.path());
+    let out = run_sqlite(&repo, &["update-ref", "refs/heads/policy", &c2]);
     assert_refused_and_unchanged(&repo, "policy", before, &out, "LBR-REPO-003");
 }
 
@@ -1055,9 +1067,9 @@ fn update_ref_policy_update_storage_error() {
 fn update_ref_policy_create_storage_error() {
     let (repo, c2) = repo_with_unreadable_policy_metadata();
     let before = ref_state(&repo, "fresh");
-    let out = run_libra_command(&["update-ref", "refs/heads/fresh", &c2], repo.path());
+    let out = run_sqlite(&repo, &["update-ref", "refs/heads/fresh", &c2]);
     assert_refused_and_unchanged(&repo, "fresh", before, &out, "LBR-REPO-003");
-    let after = run_libra_command(&["rev-parse", "refs/heads/fresh"], repo.path());
+    let after = run_sqlite(&repo, &["rev-parse", "refs/heads/fresh"]);
     assert!(!after.status.success(), "the ref was not created");
 }
 
@@ -1066,9 +1078,9 @@ fn update_ref_policy_create_storage_error() {
 fn update_ref_policy_delete_storage_error() {
     let (repo, _c2) = repo_with_unreadable_policy_metadata();
     let before = ref_state(&repo, "policy");
-    let out = run_libra_command(&["update-ref", "-d", "refs/heads/policy"], repo.path());
+    let out = run_sqlite(&repo, &["update-ref", "-d", "refs/heads/policy"]);
     assert_refused_and_unchanged(&repo, "policy", before, &out, "LBR-REPO-003");
-    let after = run_libra_command(&["rev-parse", "refs/heads/policy"], repo.path());
+    let after = run_sqlite(&repo, &["rev-parse", "refs/heads/policy"]);
     assert!(after.status.success(), "the ref survived");
 }
 
@@ -1824,7 +1836,7 @@ fn update_ref_stdin_transaction_matrix() {
 #[test]
 fn update_ref_stdin_out_of_scope_ref_aborts_batch() {
     let (repo, c1, _c2) = repo_with_two_commits();
-    let body = format!("create refs/heads/ok {c1}\ncreate refs/tags/v1 {c1}\n");
+    let body = format!("create refs/heads/ok {c1}\ncreate refs/notes/v1 {c1}\n");
     let out = stdin_batch(&repo, &[], &body);
     assert_eq!(
         out.status.code(),
@@ -1879,4 +1891,3550 @@ fn update_ref_no_deref_accepted() {
         String::from_utf8_lossy(&argv.stderr)
     );
     assert!(ref_exists(&repo, "refs/heads/nd2"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URC-01: public `--create-reflog` compatibility no-op
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn snapshot_all_refs(repo: &TempDir) -> String {
+    let out = run_libra_command(
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+        repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "for-each-ref snapshot failed: {}",
+        stderr_of(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn reflog_of_ref(repo: &TempDir, ref_name: &str) -> String {
+    let out = run_libra_command(&["reflog", "show", ref_name], repo.path());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn urc01_create_reflog_heads() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let create = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "urc01 create reason",
+            "refs/heads/urc01-branch",
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(
+        create.status.code(),
+        Some(0),
+        "--create-reflog create failed: {}",
+        stderr_of(&create)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/heads/urc01-branch")),
+        c1
+    );
+    let log_create = reflog_of_ref(&repo, "refs/heads/urc01-branch");
+    assert!(
+        log_create.contains("urc01 create reason"),
+        "expected -m reason in reflog after create, got:\n{log_create}"
+    );
+
+    let update = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "urc01 update reason",
+            "refs/heads/urc01-branch",
+            &c2,
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(
+        update.status.code(),
+        Some(0),
+        "--create-reflog update failed: {}",
+        stderr_of(&update)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/heads/urc01-branch")),
+        c2
+    );
+    let log_update = reflog_of_ref(&repo, "refs/heads/urc01-branch");
+    assert!(
+        log_update.contains("urc01 update reason"),
+        "expected -m reason in reflog after update, got:\n{log_update}"
+    );
+}
+
+#[test]
+fn urc01_create_reflog_stdin_failure_refs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let seed = run_libra_command(&["update-ref", "refs/heads/existing", &c1], repo.path());
+    assert_eq!(seed.status.code(), Some(0));
+
+    let refs_before = snapshot_all_refs(&repo);
+    // First command would succeed; second fails CAS against existing.
+    let body = format!("create refs/heads/new-branch {c2}\nupdate refs/heads/existing {c2} {c2}\n");
+    let out = stdin_batch(&repo, &["--create-reflog", "-m", "should-rollback"], &body);
+    assert!(
+        !out.status.success(),
+        "failing --create-reflog stdin batch must fail"
+    );
+    assert_eq!(
+        snapshot_all_refs(&repo),
+        refs_before,
+        "failing --create-reflog stdin batch must preserve all refs"
+    );
+    assert!(!ref_exists(&repo, "refs/heads/new-branch"));
+}
+
+#[test]
+fn urc01_create_reflog_stdin_failure_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let seed = run_libra_command(
+        &["update-ref", "-m", "seed", "refs/heads/existing", &c1],
+        repo.path(),
+    );
+    assert_eq!(seed.status.code(), Some(0));
+
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let existing_log_before = reflog_of_ref(&repo, "refs/heads/existing");
+    let new_log_before = reflog_of_ref(&repo, "refs/heads/new-branch");
+
+    let body = format!("create refs/heads/new-branch {c2}\nupdate refs/heads/existing {c2} {c2}\n");
+    let out = stdin_batch(&repo, &["--create-reflog", "-m", "should-rollback"], &body);
+    assert!(
+        !out.status.success(),
+        "failing --create-reflog stdin batch must fail"
+    );
+    assert_eq!(
+        reflog_of_ref(&repo, "HEAD"),
+        head_log_before,
+        "HEAD reflog must remain unchanged"
+    );
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/heads/existing"),
+        existing_log_before,
+        "existing branch reflog must remain unchanged"
+    );
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/heads/new-branch"),
+        new_log_before,
+        "uncreated branch must have no reflog entries"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URM-10: direct `refs/remotes/<remote>/HEAD` CRUD/CAS & symbolic rejection
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "storage-sqlite")]
+fn run_sqlite(repo: &TempDir, args: &[&str]) -> Output {
+    super::run_libra_command_with_env(args, repo.path(), &[("LIBRA_STORAGE_BACKEND", "sqlite")])
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn stdin_batch_sqlite(repo: &TempDir, extra_args: &[&str], body: &str) -> Output {
+    let mut args: Vec<&str> = vec!["update-ref"];
+    args.extend_from_slice(extra_args);
+    args.push("--stdin");
+    super::run_libra_command_with_stdin_and_env(
+        &args,
+        repo.path(),
+        body,
+        &[("LIBRA_STORAGE_BACKEND", "sqlite")],
+    )
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn repo_with_two_commits_sqlite() -> (TempDir, String, String) {
+    let repo = TempDir::new().expect("tempdir");
+    let init = run_sqlite(&repo, &["init"]);
+    assert!(
+        init.status.success(),
+        "sqlite init failed: {}",
+        stderr_of(&init)
+    );
+    assert!(
+        run_sqlite(&repo, &["config", "user.name", "Tester"])
+            .status
+            .success()
+    );
+    assert!(
+        run_sqlite(&repo, &["config", "user.email", "tester@example.com"])
+            .status
+            .success()
+    );
+
+    fs::write(repo.path().join("f.txt"), "one\n").unwrap();
+    assert!(run_sqlite(&repo, &["add", "f.txt"]).status.success());
+    let first = run_sqlite(&repo, &["commit", "-m", "first", "--no-verify"]);
+    assert!(
+        first.status.success(),
+        "first commit: {}",
+        stderr_of(&first)
+    );
+    let c1 = stdout_trimmed(&run_sqlite(&repo, &["rev-parse", "HEAD"]));
+
+    fs::write(repo.path().join("f.txt"), "two\n").unwrap();
+    assert!(run_sqlite(&repo, &["add", "f.txt"]).status.success());
+    let second = run_sqlite(&repo, &["commit", "-m", "second", "--no-verify"]);
+    assert!(
+        second.status.success(),
+        "second commit: {}",
+        stderr_of(&second)
+    );
+    let c2 = stdout_trimmed(&run_sqlite(&repo, &["rev-parse", "HEAD"]));
+    assert_ne!(c1, c2);
+    (repo, c1, c2)
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn sqlite_scalar(repo: &TempDir, query: &str) -> String {
+    let db = repo.path().join(".libra/libra.db");
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import sqlite3\nc = sqlite3.connect({db:?})\nrow = c.execute({query:?}).fetchone()\nprint('' if row is None else row[0])\n"
+        ))
+        .output()
+        .expect("run python3 sqlite3");
+    assert!(
+        out.status.success(),
+        "sqlite query {query}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn urm10_remote_head_direct_create_read() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // Create via argv update on missing remote HEAD.
+    let create_argv = run_libra_command(
+        &["update-ref", "refs/remotes/origin/HEAD", &c1],
+        repo.path(),
+    );
+    assert_eq!(
+        create_argv.status.code(),
+        Some(0),
+        "argv direct remote HEAD create failed: {}",
+        stderr_of(&create_argv)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c1
+    );
+
+    // Create via stdin `create` on another missing remote HEAD.
+    let create_stdin = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/remotes/upstream/HEAD {c2}\n"),
+    );
+    assert_eq!(
+        create_stdin.status.code(),
+        Some(0),
+        "stdin direct remote HEAD create failed: {}",
+        stderr_of(&create_stdin)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/upstream/HEAD")),
+        c2
+    );
+}
+
+#[test]
+fn urm10_remote_head_update_cas() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let create = run_libra_command(
+        &["update-ref", "refs/remotes/origin/HEAD", &c1, ZERO_SHA1],
+        repo.path(),
+    );
+    assert_eq!(create.status.code(), Some(0), "{}", stderr_of(&create));
+
+    let upd = run_libra_command(
+        &["update-ref", "refs/remotes/origin/HEAD", &c2, &c1],
+        repo.path(),
+    );
+    assert_eq!(upd.status.code(), Some(0), "{}", stderr_of(&upd));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c2
+    );
+
+    // Stdin CAS update back to c1.
+    let stdin_upd = stdin_batch(
+        &repo,
+        &[],
+        &format!("update refs/remotes/origin/HEAD {c1} {c2}\n"),
+    );
+    assert_eq!(
+        stdin_upd.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&stdin_upd)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c1
+    );
+}
+
+#[test]
+fn urm10_remote_head_delete_and_verify() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/HEAD", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Verify matching live snapshot succeeds; wrong OID fails.
+    let verify_ok = stdin_batch(
+        &repo,
+        &[],
+        &format!("verify refs/remotes/origin/HEAD {c1}\n"),
+    );
+    assert_eq!(
+        verify_ok.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&verify_ok)
+    );
+    let verify_bad = stdin_batch(
+        &repo,
+        &[],
+        &format!("verify refs/remotes/origin/HEAD {c2}\n"),
+    );
+    assert_eq!(verify_bad.status.code(), Some(128));
+
+    // Delete with exact oldvalue via argv succeeds.
+    let del = run_libra_command(
+        &["update-ref", "-d", "refs/remotes/origin/HEAD", &c1],
+        repo.path(),
+    );
+    assert_eq!(del.status.code(), Some(0), "{}", stderr_of(&del));
+    assert!(!ref_exists(&repo, "refs/remotes/origin/HEAD"));
+
+    // Verify absence with zero OID succeeds.
+    let verify_absent = stdin_batch(&repo, &[], "verify refs/remotes/origin/HEAD\n");
+    assert_eq!(
+        verify_absent.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&verify_absent)
+    );
+
+    // Re-create and delete via stdin.
+    let recreate = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/remotes/origin/HEAD {c2}\n"),
+    );
+    assert_eq!(recreate.status.code(), Some(0));
+    let stdin_del = stdin_batch(
+        &repo,
+        &[],
+        &format!("delete refs/remotes/origin/HEAD {c2}\n"),
+    );
+    assert_eq!(
+        stdin_del.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&stdin_del)
+    );
+    assert!(!ref_exists(&repo, "refs/remotes/origin/HEAD"));
+}
+
+#[test]
+fn urm10_remote_head_cas_failure_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "-m", "seed", "refs/remotes/origin/HEAD", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let log_before = reflog_of_ref(&repo, "refs/remotes/origin/HEAD");
+
+    // Argv CAS mismatch on update & delete.
+    let bad_upd = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "fail-upd",
+            "refs/remotes/origin/HEAD",
+            &c2,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(bad_upd.status.code(), Some(128));
+    let bad_del = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "fail-del",
+            "-d",
+            "refs/remotes/origin/HEAD",
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(bad_del.status.code(), Some(128));
+    // Stdin CAS mismatch in a mixed batch leaves everything unchanged.
+    let bad_stdin = stdin_batch(
+        &repo,
+        &["-m", "fail-stdin"],
+        &format!(
+            "create refs/heads/should-not-exist {c2}\nupdate refs/remotes/origin/HEAD {c2} {c2}\n"
+        ),
+    );
+    assert_eq!(bad_stdin.status.code(), Some(128));
+
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c1
+    );
+    assert!(!ref_exists(&repo, "refs/heads/should-not-exist"));
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/remotes/origin/HEAD"),
+        log_before,
+        "remote HEAD reflog must be untouched on CAS failure"
+    );
+}
+
+#[test]
+#[cfg(feature = "storage-sqlite")]
+fn urm10_remote_head_read_fault_never_means_missing() {
+    let (repo, c1, c2) = repo_with_two_commits_sqlite();
+    assert_eq!(
+        run_sqlite(&repo, &["update-ref", "refs/remotes/origin/HEAD", &c1])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let refs_before = sqlite_scalar(&repo, "SELECT count(*) FROM reference");
+    let logs_before = sqlite_scalar(&repo, "SELECT count(*) FROM reflog");
+
+    // Replace `reference` with a view that faults ONLY on remote HEAD SELECTs.
+    repo_sqlite(
+        &repo,
+        "ALTER TABLE reference RENAME TO reference_backing;
+         CREATE VIEW reference AS
+         SELECT id,
+                CASE WHEN kind = 'Head' AND remote IS NOT NULL
+                     THEN abs(-9223372036854775808)
+                     ELSE name END AS name,
+                kind, \"commit\", remote, worktree_id
+         FROM reference_backing;",
+    );
+
+    for (label, out) in [
+        (
+            "argv update",
+            run_sqlite(&repo, &["update-ref", "refs/remotes/origin/HEAD", &c2]),
+        ),
+        (
+            "argv create (zero old)",
+            run_sqlite(
+                &repo,
+                &["update-ref", "refs/remotes/origin/HEAD", &c2, ZERO_SHA1],
+            ),
+        ),
+        (
+            "argv delete",
+            run_sqlite(&repo, &["update-ref", "-d", "refs/remotes/origin/HEAD"]),
+        ),
+        (
+            "stdin create",
+            stdin_batch_sqlite(
+                &repo,
+                &[],
+                &format!("create refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin update",
+            stdin_batch_sqlite(
+                &repo,
+                &[],
+                &format!("update refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin delete",
+            stdin_batch_sqlite(&repo, &[], "delete refs/remotes/origin/HEAD\n"),
+        ),
+        (
+            "stdin verify",
+            stdin_batch_sqlite(
+                &repo,
+                &[],
+                &format!("verify refs/remotes/origin/HEAD {c1}\n"),
+            ),
+        ),
+    ] {
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "{label} must fail closed on remote HEAD SELECT fault"
+        );
+    }
+
+    assert_eq!(
+        sqlite_scalar(&repo, "SELECT count(*) FROM reference_backing"),
+        refs_before,
+        "no reference rows may be written on SELECT fault"
+    );
+    assert_eq!(
+        sqlite_scalar(&repo, "SELECT count(*) FROM reflog"),
+        logs_before,
+        "no reflog rows may be written on SELECT fault"
+    );
+}
+
+#[test]
+fn urm10_create_reflog_direct_head() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "urm10 create-reflog reason",
+            "refs/remotes/origin/HEAD",
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c1
+    );
+    let log = reflog_of_ref(&repo, "refs/remotes/origin/HEAD");
+    assert!(
+        log.contains("urm10 create-reflog reason"),
+        "expected reason in reflog, got:\n{log}"
+    );
+
+    let upd = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urm10 stdin reason"],
+        &format!("update refs/remotes/origin/HEAD {c2} {c1}\n"),
+    );
+    assert_eq!(upd.status.code(), Some(0), "{}", stderr_of(&upd));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/HEAD")),
+        c2
+    );
+    let log2 = reflog_of_ref(&repo, "refs/remotes/origin/HEAD");
+    assert!(
+        log2.contains("urm10 stdin reason"),
+        "expected stdin reason in reflog, got:\n{log2}"
+    );
+}
+
+#[test]
+#[cfg(feature = "storage-sqlite")]
+fn urm10_remote_head_write_fault_rolls_back() {
+    let (repo, c1, c2) = repo_with_two_commits_sqlite();
+    assert_eq!(
+        run_sqlite(
+            &repo,
+            &["update-ref", "-m", "seed", "refs/remotes/origin/HEAD", &c1]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    repo_sqlite(
+        &repo,
+        "CREATE TRIGGER fail_remote_head_ins BEFORE INSERT ON reference
+         WHEN NEW.kind = 'Head' AND NEW.remote IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected remote head insert fault'); END;
+         CREATE TRIGGER fail_remote_head_upd BEFORE UPDATE ON reference
+         WHEN NEW.kind = 'Head' AND NEW.remote IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected remote head update fault'); END;
+         CREATE TRIGGER fail_remote_head_del BEFORE DELETE ON reference
+         WHEN OLD.kind = 'Head' AND OLD.remote IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'injected remote head delete fault'); END;",
+    );
+
+    let refs_before = sqlite_scalar(
+        &repo,
+        "SELECT group_concat(coalesce(name,'')||':'||coalesce(\"commit\",'')||':'||coalesce(remote,''), '|') FROM reference ORDER BY id",
+    );
+    let logs_before = sqlite_scalar(&repo, "SELECT count(*) FROM reflog");
+
+    for (label, out) in [
+        (
+            "argv insert",
+            run_sqlite(&repo, &["update-ref", "refs/remotes/newrem/HEAD", &c2]),
+        ),
+        (
+            "argv update",
+            run_sqlite(&repo, &["update-ref", "refs/remotes/origin/HEAD", &c2, &c1]),
+        ),
+        (
+            "argv delete",
+            run_sqlite(
+                &repo,
+                &["update-ref", "-d", "refs/remotes/origin/HEAD", &c1],
+            ),
+        ),
+        (
+            "stdin mixed batch",
+            stdin_batch_sqlite(
+                &repo,
+                &[],
+                &format!(
+                    "create refs/heads/rollback-branch {c2}\nupdate refs/remotes/origin/HEAD {c2} {c1}\n"
+                ),
+            ),
+        ),
+    ] {
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "{label} must fail when remote HEAD write faults"
+        );
+    }
+
+    let refs_after = sqlite_scalar(
+        &repo,
+        "SELECT group_concat(coalesce(name,'')||':'||coalesce(\"commit\",'')||':'||coalesce(remote,''), '|') FROM reference ORDER BY id",
+    );
+    assert_eq!(refs_after, refs_before, "refs must roll back completely");
+    assert_eq!(
+        sqlite_scalar(&repo, "SELECT count(*) FROM reflog"),
+        logs_before,
+        "reflogs must roll back completely"
+    );
+}
+
+#[test]
+fn urm10_remote_head_symbolic_form_rejected() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/main", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let sym = run_libra_command(
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        repo.path(),
+    );
+    assert_eq!(
+        sym.status.code(),
+        Some(0),
+        "seed symbolic remote HEAD: {}",
+        stderr_of(&sym)
+    );
+
+    let log_before = reflog_of_ref(&repo, "refs/remotes/origin/HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/remotes/origin/main");
+
+    let cases: Vec<(&str, Output)> = vec![
+        (
+            "argv default update",
+            run_libra_command(
+                &["update-ref", "refs/remotes/origin/HEAD", &c2],
+                repo.path(),
+            ),
+        ),
+        (
+            "argv default delete",
+            run_libra_command(
+                &["update-ref", "-d", "refs/remotes/origin/HEAD"],
+                repo.path(),
+            ),
+        ),
+        (
+            "argv --no-deref update",
+            run_libra_command(
+                &["update-ref", "--no-deref", "refs/remotes/origin/HEAD", &c2],
+                repo.path(),
+            ),
+        ),
+        (
+            "argv --no-deref delete",
+            run_libra_command(
+                &["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"],
+                repo.path(),
+            ),
+        ),
+        (
+            "stdin default update",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("update refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin default create",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("create refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin default delete",
+            stdin_batch(&repo, &[], "delete refs/remotes/origin/HEAD\n"),
+        ),
+        (
+            "stdin default verify",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("verify refs/remotes/origin/HEAD {c1}\n"),
+            ),
+        ),
+        (
+            "stdin option no-deref update",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("option no-deref\nupdate refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin option no-deref create",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("option no-deref\ncreate refs/remotes/origin/HEAD {c2}\n"),
+            ),
+        ),
+        (
+            "stdin option no-deref delete",
+            stdin_batch(
+                &repo,
+                &[],
+                "option no-deref\ndelete refs/remotes/origin/HEAD\n",
+            ),
+        ),
+        (
+            "stdin option no-deref verify",
+            stdin_batch(
+                &repo,
+                &[],
+                &format!("option no-deref\nverify refs/remotes/origin/HEAD {c1}\n"),
+            ),
+        ),
+    ];
+
+    for (label, out) in cases {
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label} on seeded symbolic remote HEAD must be rejected: {}",
+            stderr_of(&out)
+        );
+    }
+
+    // Symbolic target, underlying remote branch, and reflogs all untouched.
+    let sym_read = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], repo.path());
+    assert_eq!(sym_read.status.code(), Some(0));
+    assert_eq!(stdout_trimmed(&sym_read), "refs/remotes/origin/main");
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/main")),
+        c1
+    );
+    assert_eq!(reflog_of_ref(&repo, "refs/remotes/origin/HEAD"), log_before);
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/remotes/origin/main"),
+        main_log_before
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URM-02: `refs/remotes/<remote>/<branch>` argv CRUD/CAS
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn urm02_remote_branch_create_read() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert!(
+        run_libra_command(
+            &["remote", "add", "origin", "https://example.com/repo.git"],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+    let out = run_libra_command(
+        &["update-ref", "refs/remotes/origin/main", &c1],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/main")),
+        c1
+    );
+    let br = run_libra_command(&["branch", "-r"], repo.path());
+    assert!(br.status.success());
+    assert!(
+        String::from_utf8_lossy(&br.stdout).contains("origin/main"),
+        "branch -r should list origin/main:\n{}",
+        String::from_utf8_lossy(&br.stdout)
+    );
+}
+
+#[test]
+fn urm02_remote_branch_preserves_slashes() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert!(
+        run_libra_command(
+            &[
+                "remote",
+                "add",
+                "slip-remote",
+                "https://example.com/slip.git"
+            ],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+    let out = run_libra_command(
+        &["update-ref", "refs/remotes/slip-remote/slip/feature", &c1],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/slip-remote/slip/feature")),
+        c1
+    );
+    let br = run_libra_command(&["branch", "-r"], repo.path());
+    assert!(br.status.success());
+    assert!(
+        String::from_utf8_lossy(&br.stdout).contains("slip-remote/slip/feature"),
+        "branch -r should preserve slashes:\n{}",
+        String::from_utf8_lossy(&br.stdout)
+    );
+}
+
+#[test]
+fn urm02_remote_branch_update_cas() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/topic", &c1, ZERO_SHA1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let upd = run_libra_command(
+        &["update-ref", "refs/remotes/origin/topic", &c2, &c1],
+        repo.path(),
+    );
+    assert_eq!(upd.status.code(), Some(0), "{}", stderr_of(&upd));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/topic")),
+        c2
+    );
+}
+
+#[test]
+fn urm02_remote_branch_cas_failure_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "-m", "seed", "refs/remotes/origin/topic", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let log_before = reflog_of_ref(&repo, "refs/remotes/origin/topic");
+    let fail = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "should-not-log",
+            "refs/remotes/origin/topic",
+            &c2,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/topic")),
+        c1
+    );
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/remotes/origin/topic"),
+        log_before
+    );
+}
+
+#[test]
+fn urm02_remote_branch_argv_delete() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/remote-del", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let bad_del = run_libra_command(
+        &["update-ref", "-d", "refs/remotes/origin/remote-del", &c2],
+        repo.path(),
+    );
+    assert_eq!(bad_del.status.code(), Some(128));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/remote-del")),
+        c1
+    );
+
+    let ok_del = run_libra_command(
+        &["update-ref", "-d", "refs/remotes/origin/remote-del", &c1],
+        repo.path(),
+    );
+    assert_eq!(ok_del.status.code(), Some(0), "{}", stderr_of(&ok_del));
+    assert!(!ref_exists(&repo, "refs/remotes/origin/remote-del"));
+}
+
+#[test]
+fn urm02_remote_branch_unconfigured() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // Do NOT configure `ghost-remote` in config_kv.
+    let create = run_libra_command(
+        &["update-ref", "refs/remotes/ghost-remote/dev/sub", &c1],
+        repo.path(),
+    );
+    assert_eq!(create.status.code(), Some(0), "{}", stderr_of(&create));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/ghost-remote/dev/sub")),
+        c1
+    );
+    let upd = run_libra_command(
+        &["update-ref", "refs/remotes/ghost-remote/dev/sub", &c2, &c1],
+        repo.path(),
+    );
+    assert_eq!(upd.status.code(), Some(0), "{}", stderr_of(&upd));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/ghost-remote/dev/sub")),
+        c2
+    );
+}
+
+#[test]
+fn urm02_create_reflog_remote_branch() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let out = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "urm02 reflog reason",
+            "refs/remotes/origin/logged",
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/logged")),
+        c1
+    );
+    let log = reflog_of_ref(&repo, "refs/remotes/origin/logged");
+    assert!(
+        log.contains("urm02 reflog reason"),
+        "expected reason in remote branch reflog:\n{log}"
+    );
+}
+
+#[test]
+fn urm02_remote_branch_invalid_names() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    for bad in [
+        "refs/remotes/",
+        "refs/remotes/origin",
+        "refs/remotes/origin/",
+        "refs/remotes//main",
+        "refs/remotes/origin/a..b",
+        "refs/remotes/origin/bad.lock",
+        "refs/remotes/origin/bad~1",
+    ] {
+        let out = run_libra_command(&["update-ref", bad, &c1], repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "invalid remote ref '{bad}' must be rejected"
+        );
+    }
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+}
+
+#[test]
+fn urm02_local_branch_policy_guards_unchanged() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // Protect local `main`.
+    let protect = run_libra_command(
+        &["metadata", "set", "--branch", "main", "protect", "true"],
+        repo.path(),
+    );
+    assert!(
+        protect.status.success(),
+        "protect failed: {}",
+        stderr_of(&protect)
+    );
+
+    // Local branch `refs/heads/main` stays blocked by protect guard.
+    let local_blocked = run_libra_command(&["update-ref", "refs/heads/main", &c1], repo.path());
+    assert_eq!(local_blocked.status.code(), Some(128));
+    assert!(
+        stderr_of(&local_blocked).contains("LBR-POLICY-001"),
+        "local protect guard must remain active: {}",
+        stderr_of(&local_blocked)
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+
+    // Remote-tracking `refs/remotes/origin/main` is NOT blocked by local branch policy.
+    let remote_ok = run_libra_command(
+        &["update-ref", "refs/remotes/origin/main", &c1],
+        repo.path(),
+    );
+    assert_eq!(
+        remote_ok.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&remote_ok)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/main")),
+        c1
+    );
+}
+
+#[test]
+fn urm02_comment_fixture_map() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // Sanitized setup map covering #541 comments 3-11, TC-0199, TC-2094/2095.
+    let fixtures = [
+        ("refs/remotes/origin/main", c1.as_str()),
+        ("refs/remotes/slip-remote/slip-feature", c1.as_str()),
+        ("refs/remotes/slip-remote/slip/feature", c2.as_str()),
+        ("refs/remotes/origin/remote-del", c1.as_str()),
+        ("refs/remotes/origin/checkout", c2.as_str()),
+        ("refs/remotes/origin/tc0199-a", c1.as_str()),
+        ("refs/remotes/origin/tc0199-b", c2.as_str()),
+        ("refs/remotes/me/copy", c2.as_str()),
+    ];
+    for (ref_name, oid) in fixtures {
+        let out = run_libra_command(&["update-ref", ref_name, oid], repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "fixture setup {ref_name} failed: {}",
+            stderr_of(&out)
+        );
+        assert_eq!(stdout_trimmed(&rev_parse(&repo, ref_name)), oid);
+    }
+    // Exercise delete of `origin/remote-del`.
+    let del = run_libra_command(
+        &["update-ref", "-d", "refs/remotes/origin/remote-del", &c1],
+        repo.path(),
+    );
+    assert_eq!(del.status.code(), Some(0));
+    assert!(!ref_exists(&repo, "refs/remotes/origin/remote-del"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URM-06: `refs/remotes/<remote>/<branch>` stdin protocol
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn urm06_stdin_remote_branch_create() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "create refs/remotes/origin/stdin-feat {c1}\ncreate refs/remotes/slip-remote/a/b {c1}\n"
+        ),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/stdin-feat")),
+        c1
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/slip-remote/a/b")),
+        c1
+    );
+}
+
+#[test]
+fn urm06_stdin_remote_branch_update() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/stdin-upd", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!("update refs/remotes/origin/stdin-upd {c2} {c1}\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/stdin-upd")),
+        c2
+    );
+}
+
+#[test]
+fn urm06_stdin_remote_branch_delete() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/stdin-del", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!("delete refs/remotes/origin/stdin-del {c1}\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(!ref_exists(&repo, "refs/remotes/origin/stdin-del"));
+}
+
+#[test]
+fn urm06_stdin_remote_branch_verify() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "refs/remotes/origin/stdin-ver", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let ok = stdin_batch(
+        &repo,
+        &[],
+        &format!("verify refs/remotes/origin/stdin-ver {c1}\nverify refs/remotes/origin/absent\n"),
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+
+    let bad = stdin_batch(
+        &repo,
+        &[],
+        &format!("verify refs/remotes/origin/stdin-ver {c2}\n"),
+    );
+    assert_eq!(bad.status.code(), Some(128));
+}
+
+#[test]
+fn urm06_stdin_remote_branch_cas_failure_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "-m", "seed", "refs/remotes/origin/keep", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let refs_before = snapshot_all_refs(&repo);
+    let keep_log_before = reflog_of_ref(&repo, "refs/remotes/origin/keep");
+
+    let fail = stdin_batch(
+        &repo,
+        &["-m", "should-rollback"],
+        &format!(
+            "create refs/remotes/origin/new-one {c2}\n\
+             create refs/heads/local-new {c2}\n\
+             update refs/remotes/origin/keep {c2} {c2}\n"
+        ),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/remotes/origin/new-one"));
+    assert!(!ref_exists(&repo, "refs/heads/local-new"));
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/remotes/origin/keep"),
+        keep_log_before
+    );
+    assert!(reflog_of_ref(&repo, "refs/remotes/origin/new-one").is_empty());
+}
+
+#[test]
+fn urm06_stdin_remote_branch_invalid_names() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    for bad in [
+        "refs/remotes/",
+        "refs/remotes/origin",
+        "refs/remotes/origin/",
+        "refs/remotes/origin/a..b",
+    ] {
+        let out = stdin_batch(
+            &repo,
+            &[],
+            &format!("create refs/remotes/origin/good {c1}\ncreate {bad} {c1}\n"),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "invalid remote ref '{bad}' on stdin must abort with 129"
+        );
+        assert!(!ref_exists(&repo, "refs/remotes/origin/good"));
+        assert!(reflog_of_ref(&repo, "refs/remotes/origin/good").is_empty());
+    }
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+}
+
+#[test]
+fn urm06_create_reflog_stdin_remote_branch_atomic() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let ok = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urm06 atomic ok"],
+        &format!("create refs/remotes/origin/r1 {c1}\n"),
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/r1")),
+        c1
+    );
+    assert!(reflog_of_ref(&repo, "refs/remotes/origin/r1").contains("urm06 atomic ok"));
+
+    let refs_before = snapshot_all_refs(&repo);
+    let r1_log_before = reflog_of_ref(&repo, "refs/remotes/origin/r1");
+    let fail = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urm06 atomic fail"],
+        &format!("create refs/remotes/origin/r2 {c2}\nupdate refs/remotes/origin/r1 {c2} {c2}\n"),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/remotes/origin/r2"));
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/remotes/origin/r1"),
+        r1_log_before
+    );
+    assert!(reflog_of_ref(&repo, "refs/remotes/origin/r2").is_empty());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URT-01 & URT-02: `refs/tags/*` argv & stdin CRUD/CAS + validation
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn encode_loose_git_object(kind: &str, payload: &[u8]) -> (String, Vec<u8>) {
+    use std::io::Write;
+
+    let obj_type = match kind {
+        "commit" => git_internal::internal::object::types::ObjectType::Commit,
+        "tree" => git_internal::internal::object::types::ObjectType::Tree,
+        "blob" => git_internal::internal::object::types::ObjectType::Blob,
+        "tag" => git_internal::internal::object::types::ObjectType::Tag,
+        other => panic!("unsupported test git object kind: {other}"),
+    };
+    let oid = git_internal::hash::ObjectHash::from_type_and_data(obj_type, payload).to_string();
+    let header = format!("{kind} {}\0", payload.len());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(header.as_bytes()).unwrap();
+    encoder.write_all(payload).unwrap();
+    let compressed = encoder.finish().unwrap();
+    (oid, compressed)
+}
+
+fn write_loose_git_object(repo: &TempDir, kind: &str, payload: &[u8]) -> String {
+    let (oid, compressed) = encode_loose_git_object(kind, payload);
+    let dir = repo.path().join(".libra/objects").join(&oid[..2]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(&oid[2..]), compressed).unwrap();
+    oid
+}
+
+fn build_valid_tag_payload(
+    target_oid: &str,
+    target_type: &str,
+    tag_name: &str,
+    body: &str,
+) -> Vec<u8> {
+    format!(
+        "object {target_oid}\ntype {target_type}\ntag {tag_name}\ntagger Tester <tester@example.com> 1700000000 +0000\n\n{body}"
+    )
+    .into_bytes()
+}
+
+fn cat_file_type(repo: &TempDir, rev: &str) -> String {
+    let out = run_libra_command(&["cat-file", "-t", rev], repo.path());
+    assert!(
+        out.status.success(),
+        "cat-file -t {rev} failed: {}",
+        stderr_of(&out)
+    );
+    stdout_trimmed(&out)
+}
+
+/// Seed a raw tag ref directly into the active backend (bypassing `update-ref`
+/// validation) so tests can exercise named operands resolving to oversized/bad
+/// tag objects on both SQLite and Redb.
+fn seed_raw_tag_ref_unvalidated(repo: &TempDir, tag_name: &str, oid: &str) {
+    let full_ref = format!("refs/tags/{tag_name}");
+    let storage_dir = repo.path().join(".libra");
+    if storage_dir.join("storage-format.json").exists() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let store = libra::storage::runtime::open_git_store_read_write(&storage_dir)
+                .await
+                .expect("open redb git store");
+            let key = libra::storage::git_store::RefKey::Tag { name: full_ref };
+            let target = libra::storage::git_store::RefTarget::Direct(oid.to_string());
+            let cur = store.get_ref(&key).await.expect("get ref");
+            store
+                .update_ref_cas(&key, cur.as_ref(), Some(&target), &[])
+                .await
+                .expect("seed redb tag ref");
+        });
+    } else {
+        #[cfg(feature = "storage-sqlite")]
+        {
+            let sql = format!(
+                "DELETE FROM reference WHERE kind = 'Tag' AND name = '{full_ref}';\n\
+                 INSERT INTO reference (name, kind, \"commit\", remote, worktree_id) \
+                 VALUES ('{full_ref}', 'Tag', '{oid}', NULL, NULL);"
+            );
+            repo_sqlite(repo, &sql);
+        }
+    }
+}
+
+/// Tiny localhost HTTP/1.1 mock S3 server for remote-only TieredStorage tests.
+struct MockS3Server {
+    endpoint: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockS3Server {
+    fn start(objects: std::collections::HashMap<String, Vec<u8>>) -> Self {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock s3");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let objects = Arc::new(objects);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let raw_target = parts.next().unwrap_or("/");
+                let path_no_query = raw_target.split('?').next().unwrap_or(raw_target);
+                let segments: Vec<&str> = path_no_query
+                    .trim_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let key = if segments.len() >= 2 {
+                    format!(
+                        "{}/{}",
+                        segments[segments.len() - 2],
+                        segments[segments.len() - 1]
+                    )
+                } else {
+                    path_no_query.trim_start_matches('/').to_string()
+                };
+
+                if let Some(body) = objects.get(&key) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"mock\"\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    if method == "GET" {
+                        let _ = stream.write_all(body);
+                    }
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            endpoint,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("LIBRA_STORAGE_TYPE", "s3".to_string()),
+            ("LIBRA_STORAGE_BUCKET", "test-bucket".to_string()),
+            ("LIBRA_STORAGE_ENDPOINT", self.endpoint.clone()),
+            ("LIBRA_STORAGE_REGION", "us-east-1".to_string()),
+            ("LIBRA_STORAGE_ACCESS_KEY", "test".to_string()),
+            ("LIBRA_STORAGE_SECRET_KEY", "test".to_string()),
+            ("LIBRA_STORAGE_ALLOW_HTTP", "true".to_string()),
+        ]
+    }
+}
+
+impl Drop for MockS3Server {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(addr) = self.endpoint.strip_prefix("http://") {
+            let _ = std::net::TcpStream::connect(addr);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn urt01_tag_commit_create_and_read() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let out = run_libra_command(&["update-ref", "refs/tags/v1.0", &c1], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/v1.0")), c1);
+    assert_eq!(cat_file_type(&repo, "refs/tags/v1.0"), "commit");
+}
+
+#[test]
+fn urt01_tag_named_head() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let out = run_libra_command(&["update-ref", "refs/tags/HEAD", &c1], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/HEAD")), c1);
+    assert_eq!(cat_file_type(&repo, "refs/tags/HEAD"), "commit");
+}
+
+#[test]
+fn urt01_tag_object_id_preserved() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let tag_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "v-ann", "annotated tag\n"),
+    );
+    let out = run_libra_command(&["update-ref", "refs/tags/v-ann", &tag_oid], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-ann")),
+        tag_oid,
+        "tag ref must preserve annotated tag OID verbatim (no peel)"
+    );
+    assert_eq!(cat_file_type(&repo, "refs/tags/v-ann"), "tag");
+}
+
+#[test]
+fn urt01_tag_blob_id_preserved() {
+    let (repo, _c1, _c2) = repo_with_two_commits();
+    let blob_oid = write_loose_git_object(&repo, "blob", b"blob payload for tag\n");
+    let out = run_libra_command(&["update-ref", "refs/tags/v-blob", &blob_oid], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-blob")),
+        blob_oid
+    );
+    assert_eq!(cat_file_type(&repo, "refs/tags/v-blob"), "blob");
+}
+
+#[test]
+fn urt01_tag_tree_id_preserved() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let tree_oid = stdout_trimmed(&rev_parse(&repo, &format!("{c2}^{{tree}}")));
+    let out = run_libra_command(&["update-ref", "refs/tags/v-tree", &tree_oid], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-tree")),
+        tree_oid
+    );
+    assert_eq!(cat_file_type(&repo, "refs/tags/v-tree"), "tree");
+}
+
+#[test]
+fn urt01_tag_update_cas_success() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let create = run_libra_command(
+        &["update-ref", "refs/tags/v-cas", &c1, ZERO_SHA1],
+        repo.path(),
+    );
+    assert_eq!(create.status.code(), Some(0), "{}", stderr_of(&create));
+    let upd = run_libra_command(&["update-ref", "refs/tags/v-cas", &c2, &c1], repo.path());
+    assert_eq!(upd.status.code(), Some(0), "{}", stderr_of(&upd));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/v-cas")), c2);
+}
+
+#[test]
+fn urt01_tag_update_cas_failure_is_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "-m", "seed-tag", "refs/tags/v-cas-fail", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let log_before = reflog_of_ref(&repo, "refs/tags/v-cas-fail");
+    let fail = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "should-not-log",
+            "refs/tags/v-cas-fail",
+            &c2,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-cas-fail")),
+        c1
+    );
+    assert_eq!(reflog_of_ref(&repo, "refs/tags/v-cas-fail"), log_before);
+}
+
+#[test]
+fn urt01_tag_delete_cas() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/v-del", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    let bad = run_libra_command(&["update-ref", "-d", "refs/tags/v-del", &c2], repo.path());
+    assert_eq!(bad.status.code(), Some(128));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/v-del")), c1);
+
+    let ok = run_libra_command(&["update-ref", "-d", "refs/tags/v-del", &c1], repo.path());
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+    assert!(!ref_exists(&repo, "refs/tags/v-del"));
+}
+
+#[test]
+fn urt01_tag_missing_delete_is_noop() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let noop = run_libra_command(
+        &["update-ref", "-d", "refs/tags/never-existed"],
+        repo.path(),
+    );
+    assert_eq!(noop.status.code(), Some(0), "{}", stderr_of(&noop));
+    assert!(reflog_of_ref(&repo, "refs/tags/never-existed").is_empty());
+
+    // Explicit non-zero CAS on missing tag still fails.
+    let bad = run_libra_command(
+        &["update-ref", "-d", "refs/tags/never-existed", &c1],
+        repo.path(),
+    );
+    assert_eq!(bad.status.code(), Some(128));
+}
+
+fn seed_bad_tag_cases(repo: &TempDir, c1: &str) -> Vec<(&'static str, String)> {
+    let missing_oid = "b".repeat(40);
+    // 1. TC-3062: dangling target (points to non-existent commit)
+    let dangling = write_loose_git_object(
+        repo,
+        "tag",
+        &build_valid_tag_payload(&missing_oid, "commit", "dangling", "msg\n"),
+    );
+    // 2. TC-3063: declared type mismatch (claims blob, actually commit)
+    let type_mismatch = write_loose_git_object(
+        repo,
+        "tag",
+        &build_valid_tag_payload(c1, "blob", "mismatch", "msg\n"),
+    );
+    // 3a. TC-3064: bad tag name
+    let bad_tag_name = write_loose_git_object(
+        repo,
+        "tag",
+        &build_valid_tag_payload(c1, "commit", "../bad..name", "msg\n"),
+    );
+    // 3b. TC-3064: missing tagger
+    let missing_tagger = write_loose_git_object(
+        repo,
+        "tag",
+        format!("object {c1}\ntype commit\ntag no-tagger\n\nbody\n").as_bytes(),
+    );
+    // 4. TC-3065: bad tagger syntax
+    let bad_tagger = write_loose_git_object(
+        repo,
+        "tag",
+        format!("object {c1}\ntype commit\ntag bad-tagger\ntagger broken-line\n\nbody\n")
+            .as_bytes(),
+    );
+    // 5. TC-3066: NUL byte in header
+    let mut nul_header =
+        format!("object {c1}\ntype commit\ntag nul-hdr\ntagger Tester <t@e.com> 1700000000 +0000")
+            .into_bytes();
+    nul_header.push(0);
+    nul_header.extend_from_slice(b"\n\nbody\n");
+    let header_nul = write_loose_git_object(repo, "tag", &nul_header);
+    // 6. Duplicate header
+    let dup_header = write_loose_git_object(
+        repo,
+        "tag",
+        format!(
+            "object {c1}\ntype commit\ntag dup\ntag dup2\ntagger Tester <t@e.com> 1700000000 +0000\n\nbody\n"
+        )
+        .as_bytes(),
+    );
+    // 7. Unknown header
+    let unknown_header = write_loose_git_object(
+        repo,
+        "tag",
+        format!(
+            "object {c1}\ntype commit\ntag unk\ntagger Tester <t@e.com> 1700000000 +0000\nextra bogus\n\nbody\n"
+        )
+        .as_bytes(),
+    );
+    // 8. Valid outer tag pointing to inner dangling/malformed tag
+    let nested_dangling = write_loose_git_object(
+        repo,
+        "tag",
+        &build_valid_tag_payload(&dangling, "tag", "outer-dangling", "outer\n"),
+    );
+    let nested_malformed = write_loose_git_object(
+        repo,
+        "tag",
+        &build_valid_tag_payload(&bad_tagger, "tag", "outer-malformed", "outer\n"),
+    );
+    // 9. Over-deep tag chain (> 64)
+    let mut chain_oid = c1.to_string();
+    let mut target_type = "commit";
+    for depth in 0..66 {
+        chain_oid = write_loose_git_object(
+            repo,
+            "tag",
+            &build_valid_tag_payload(&chain_oid, target_type, &format!("deep-{depth}"), "ok\n"),
+        );
+        target_type = "tag";
+    }
+
+    vec![
+        ("nonexistent oid", missing_oid),
+        ("TC-3062 dangling target", dangling),
+        ("TC-3063 type mismatch", type_mismatch),
+        ("TC-3064 bad tag name", bad_tag_name),
+        ("TC-3064 missing tagger", missing_tagger),
+        ("TC-3065 bad tagger", bad_tagger),
+        ("TC-3066 header NUL", header_nul),
+        ("duplicate header", dup_header),
+        ("unknown header", unknown_header),
+        ("nested outer->dangling inner", nested_dangling),
+        ("nested outer->malformed inner", nested_malformed),
+        ("over-deep tag chain (>64)", chain_oid),
+    ]
+}
+
+#[test]
+fn urt01_rejects_malformed_or_dangling_tag_objects() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let cases = seed_bad_tag_cases(&repo, &c1);
+    let refs_before = snapshot_all_refs(&repo);
+
+    for (label, bad_oid) in cases {
+        let out = run_libra_command(&["update-ref", "refs/tags/bad-tag", &bad_oid], repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label} must be rejected: {}",
+            stderr_of(&out)
+        );
+        assert!(
+            !ref_exists(&repo, "refs/tags/bad-tag"),
+            "{label}: zero write"
+        );
+    }
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/tags/bad-tag").is_empty());
+}
+
+#[test]
+fn urt01_rejects_oversized_or_budget_exceeding_tag_chain() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+
+    // Single tag > 1 MiB.
+    let over_1mib_body = "a".repeat(1024 * 1024 + 1024);
+    let single_oversized = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "huge-single", &over_1mib_body),
+    );
+    let out1 = run_libra_command(
+        &["update-ref", "refs/tags/huge-single", &single_oversized],
+        repo.path(),
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(128),
+        "single >1 MiB tag must be rejected: {}",
+        stderr_of(&out1)
+    );
+
+    // Chain of 5 tags each ~900 KiB (each <1 MiB, total ~4.5 MiB > 4 MiB budget).
+    let chunk_body = "b".repeat(900 * 1024);
+    let mut chain_oid = c1.clone();
+    let mut target_type = "commit";
+    for idx in 0..5 {
+        chain_oid = write_loose_git_object(
+            &repo,
+            "tag",
+            &build_valid_tag_payload(
+                &chain_oid,
+                target_type,
+                &format!("chain-{idx}"),
+                &chunk_body,
+            ),
+        );
+        target_type = "tag";
+    }
+    let out2 = run_libra_command(
+        &["update-ref", "refs/tags/huge-chain", &chain_oid],
+        repo.path(),
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(128),
+        "tag chain >4 MiB total must be rejected: {}",
+        stderr_of(&out2)
+    );
+
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/tags/huge-single").is_empty());
+    assert!(reflog_of_ref(&repo, "refs/tags/huge-chain").is_empty());
+}
+
+#[test]
+fn urt01_remote_only_large_blob_and_named_operands() {
+    let (repo, c1, c2) = repo_with_two_commits();
+
+    // 5 MiB (>4 MiB) valid blob stored ONLY on remote S3 mock, never locally.
+    let large_blob_bytes = vec![0x5au8; 5 * 1024 * 1024 + 32];
+    let (large_blob_oid, large_blob_compressed) =
+        encode_loose_git_object("blob", &large_blob_bytes);
+
+    // 1.5 MiB (>1 MiB, <4 MiB) annotated tag stored ONLY on remote S3 mock.
+    let big_tag_body = "x".repeat(1536 * 1024);
+    let (big_tag_oid, big_tag_compressed) = encode_loose_git_object(
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "remote-big", &big_tag_body),
+    );
+
+    let mut objects = std::collections::HashMap::new();
+    objects.insert(
+        format!("{}/{}", &large_blob_oid[..2], &large_blob_oid[2..]),
+        large_blob_compressed,
+    );
+    objects.insert(
+        format!("{}/{}", &big_tag_oid[..2], &big_tag_oid[2..]),
+        big_tag_compressed,
+    );
+    let server = MockS3Server::start(objects);
+    let env_owned = server.env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // 1. Remote-only >4 MiB blob is accepted by raw OID without local copy.
+    let blob_ok = super::run_libra_command_with_env(
+        &["update-ref", "refs/tags/remote-big-blob", &large_blob_oid],
+        repo.path(),
+        &env_refs,
+    );
+    assert_eq!(
+        blob_ok.status.code(),
+        Some(0),
+        "remote-only >4 MiB blob must succeed: {}",
+        stderr_of(&blob_ok)
+    );
+    assert_eq!(
+        stdout_trimmed(&super::run_libra_command_with_env(
+            &["rev-parse", "refs/tags/remote-big-blob"],
+            repo.path(),
+            &env_refs
+        )),
+        large_blob_oid
+    );
+
+    // 2. Named operands (`refs/tags/remote-big-blob` and `HEAD`) succeed.
+    let named_blob = super::run_libra_command_with_env(
+        &[
+            "update-ref",
+            "refs/tags/copy-big-blob",
+            "refs/tags/remote-big-blob",
+        ],
+        repo.path(),
+        &env_refs,
+    );
+    assert_eq!(
+        named_blob.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&named_blob)
+    );
+    let named_head = super::run_libra_command_with_env(
+        &["update-ref", "refs/tags/from-head", "HEAD"],
+        repo.path(),
+        &env_refs,
+    );
+    assert_eq!(
+        named_head.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&named_head)
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/from-head")), c2);
+
+    // 3. Remote-only 1.5 MiB tag rejected both by raw OID and via named operand.
+    let raw_tag_fail = super::run_libra_command_with_env(
+        &["update-ref", "refs/tags/remote-big-tag", &big_tag_oid],
+        repo.path(),
+        &env_refs,
+    );
+    assert_eq!(raw_tag_fail.status.code(), Some(128));
+    assert!(!ref_exists(&repo, "refs/tags/remote-big-tag"));
+
+    seed_raw_tag_ref_unvalidated(&repo, "seeded-oversized", &big_tag_oid);
+    let named_tag_fail = super::run_libra_command_with_env(
+        &[
+            "update-ref",
+            "refs/tags/copy-oversized",
+            "refs/tags/seeded-oversized",
+        ],
+        repo.path(),
+        &env_refs,
+    );
+    assert_eq!(named_tag_fail.status.code(), Some(128));
+    assert!(!ref_exists(&repo, "refs/tags/copy-oversized"));
+}
+
+#[test]
+fn urt01_create_reflog_tag() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let tag_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "v-log", "msg\n"),
+    );
+    let out = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "urt01 tag reflog reason",
+            "refs/tags/v-log",
+            &tag_oid,
+        ],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-log")),
+        tag_oid
+    );
+    assert!(reflog_of_ref(&repo, "refs/tags/v-log").contains("urt01 tag reflog reason"));
+}
+
+#[test]
+fn urt01_upstream_fixture_map() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // TC-1044: refs/tags/Q and refs/tags/A
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/Q", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/A", &c2], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/Q")), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/A")), c2);
+
+    // TC-2908: refs/tags/HEAD
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/HEAD", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/HEAD")), c1);
+
+    // Valid annotated tag-object setup
+    let ann_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c2, "commit", "v-valid", "valid annotated\n"),
+    );
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/v-valid", &ann_oid], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/v-valid")),
+        ann_oid
+    );
+    assert_eq!(cat_file_type(&repo, "refs/tags/v-valid"), "tag");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URT-02: `refs/tags/*` stdin protocol
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn urt02_stdin_tag_command_matrix() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let blob_oid = write_loose_git_object(&repo, "blob", b"stdin tag blob\n");
+    let tag_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "stdin-ann", "msg\n"),
+    );
+
+    let batch1 = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "create refs/tags/t-commit {c1}\n\
+             create refs/tags/t-blob {blob_oid}\n\
+             create refs/tags/t-ann {tag_oid}\n\
+             create refs/tags/HEAD {c2}\n"
+        ),
+    );
+    assert_eq!(batch1.status.code(), Some(0), "{}", stderr_of(&batch1));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/t-commit")), c1);
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/t-blob")),
+        blob_oid
+    );
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/t-ann")),
+        tag_oid
+    );
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/HEAD")), c2);
+
+    let batch2 = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "update refs/tags/t-commit {c2} {c1}\n\
+             verify refs/tags/t-blob {blob_oid}\n\
+             delete refs/tags/t-ann {tag_oid}\n"
+        ),
+    );
+    assert_eq!(batch2.status.code(), Some(0), "{}", stderr_of(&batch2));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/t-commit")), c2);
+    assert!(!ref_exists(&repo, "refs/tags/t-ann"));
+}
+
+#[test]
+fn urt02_stdin_mixed_commit() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let batch = stdin_batch(
+        &repo,
+        &["-m", "mixed batch"],
+        &format!(
+            "create refs/heads/mixed-br {c1}\n\
+             create refs/tags/mixed-tag {c2}\n\
+             create refs/remotes/origin/mixed-rem {c1}\n"
+        ),
+    );
+    assert_eq!(batch.status.code(), Some(0), "{}", stderr_of(&batch));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/mixed-br")), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/mixed-tag")), c2);
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/remotes/origin/mixed-rem")),
+        c1
+    );
+}
+
+#[test]
+fn urt02_stdin_failure_rolls_back_refs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/existing", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    let refs_before = snapshot_all_refs(&repo);
+    let fail = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "create refs/heads/new-br {c2}\n\
+             create refs/tags/new-tag {c2}\n\
+             update refs/tags/existing {c2} {c2}\n"
+        ),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+}
+
+#[test]
+fn urt02_stdin_failure_rolls_back_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(
+        run_libra_command(
+            &["update-ref", "-m", "seed", "refs/tags/existing", &c1],
+            repo.path()
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let existing_log_before = reflog_of_ref(&repo, "refs/tags/existing");
+    let fail = stdin_batch(
+        &repo,
+        &["-m", "should-rollback"],
+        &format!(
+            "create refs/heads/new-br {c2}\n\
+             create refs/tags/new-tag {c2}\n\
+             update refs/tags/existing {c2} {c2}\n"
+        ),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(
+        reflog_of_ref(&repo, "refs/tags/existing"),
+        existing_log_before
+    );
+    assert!(reflog_of_ref(&repo, "refs/tags/new-tag").is_empty());
+    assert!(reflog_of_ref(&repo, "refs/heads/new-br").is_empty());
+}
+
+#[test]
+fn urt02_stdin_invalid_tag_inputs() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    for bad in ["refs/tags/", "refs/tags/a..b", "refs/tags/bad.lock"] {
+        let out = stdin_batch(
+            &repo,
+            &[],
+            &format!("create refs/tags/good {c1}\ncreate {bad} {c1}\n"),
+        );
+        assert_eq!(out.status.code(), Some(129), "invalid tag ref '{bad}'");
+    }
+    let missing = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "create refs/tags/good {c1}\ncreate refs/tags/ghost {}\n",
+            "c".repeat(40)
+        ),
+    );
+    assert_eq!(missing.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/tags/good").is_empty());
+}
+
+#[test]
+fn urt02_stdin_rejects_malformed_or_dangling_tag_objects() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let cases = seed_bad_tag_cases(&repo, &c1);
+    let refs_before = snapshot_all_refs(&repo);
+    for (label, bad_oid) in cases {
+        let out = stdin_batch(
+            &repo,
+            &[],
+            &format!("create refs/heads/rollback-br {c1}\ncreate refs/tags/bad-stdin {bad_oid}\n"),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "stdin {label} must fail: {}",
+            stderr_of(&out)
+        );
+        assert!(!ref_exists(&repo, "refs/heads/rollback-br"));
+        assert!(!ref_exists(&repo, "refs/tags/bad-stdin"));
+    }
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/heads/rollback-br").is_empty());
+}
+
+#[test]
+fn urt02_stdin_rejects_oversized_or_budget_exceeding_tag_chain() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+
+    let single_oversized = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "huge", &"a".repeat(1024 * 1024 + 512)),
+    );
+    let out1 = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/heads/rollback {c1}\ncreate refs/tags/huge {single_oversized}\n"),
+    );
+    assert_eq!(out1.status.code(), Some(128));
+
+    let chunk_body = "b".repeat(900 * 1024);
+    let mut chain_oid = c1.clone();
+    let mut target_type = "commit";
+    for idx in 0..5 {
+        chain_oid = write_loose_git_object(
+            &repo,
+            "tag",
+            &build_valid_tag_payload(
+                &chain_oid,
+                target_type,
+                &format!("s-chain-{idx}"),
+                &chunk_body,
+            ),
+        );
+        target_type = "tag";
+    }
+    let out2 = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/heads/rollback {c1}\ncreate refs/tags/huge-chain {chain_oid}\n"),
+    );
+    assert_eq!(out2.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/heads/rollback").is_empty());
+}
+
+#[test]
+fn urt02_stdin_remote_only_large_blob_and_named_operands() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let large_blob_bytes = vec![0x3cu8; 5 * 1024 * 1024 + 16];
+    let (large_blob_oid, large_blob_compressed) =
+        encode_loose_git_object("blob", &large_blob_bytes);
+    let (big_tag_oid, big_tag_compressed) = encode_loose_git_object(
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "rem-big", &"y".repeat(1536 * 1024)),
+    );
+
+    let mut objects = std::collections::HashMap::new();
+    objects.insert(
+        format!("{}/{}", &large_blob_oid[..2], &large_blob_oid[2..]),
+        large_blob_compressed,
+    );
+    objects.insert(
+        format!("{}/{}", &big_tag_oid[..2], &big_tag_oid[2..]),
+        big_tag_compressed,
+    );
+    let server = MockS3Server::start(objects);
+    let env_owned = server.env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let ok = super::run_libra_command_with_stdin_and_env(
+        &["update-ref", "--stdin"],
+        repo.path(),
+        &format!("create refs/tags/rem-blob {large_blob_oid}\ncreate refs/tags/rem-head HEAD\n"),
+        &env_refs,
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/rem-head")), c2);
+
+    let named_ok = super::run_libra_command_with_stdin_and_env(
+        &["update-ref", "--stdin"],
+        repo.path(),
+        "create refs/tags/rem-blob-copy refs/tags/rem-blob\n",
+        &env_refs,
+    );
+    assert_eq!(named_ok.status.code(), Some(0), "{}", stderr_of(&named_ok));
+
+    let fail = super::run_libra_command_with_stdin_and_env(
+        &["update-ref", "--stdin"],
+        repo.path(),
+        &format!(
+            "create refs/heads/should-rollback {c1}\ncreate refs/tags/rem-big {big_tag_oid}\n"
+        ),
+        &env_refs,
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert!(!ref_exists(&repo, "refs/heads/should-rollback"));
+}
+
+#[test]
+fn urt02_stdin_unsupported_namespace_remains_atomic() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/tags/good-tag {c1}\ncreate refs/notes/v1 {c1}\n"),
+    );
+    assert_eq!(out.status.code(), Some(129), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("Error-Code: LBR-CLI-003"),
+        "expected LBR-CLI-003, got: {}",
+        stderr_of(&out)
+    );
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(reflog_of_ref(&repo, "refs/tags/good-tag").is_empty());
+}
+
+#[test]
+fn urt02_create_reflog_stdin_tag_atomic() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let tag_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "t-flag", "msg\n"),
+    );
+    let ok = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urt02 flag ok"],
+        &format!("create refs/tags/t-flag {tag_oid}\n"),
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+    assert_eq!(
+        stdout_trimmed(&rev_parse(&repo, "refs/tags/t-flag")),
+        tag_oid
+    );
+    assert!(reflog_of_ref(&repo, "refs/tags/t-flag").contains("urt02 flag ok"));
+
+    let refs_before = snapshot_all_refs(&repo);
+    let log_before = reflog_of_ref(&repo, "refs/tags/t-flag");
+    let fail = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urt02 flag fail"],
+        &format!("create refs/tags/t-new {c2}\nupdate refs/tags/t-flag {c2} {c2}\n"),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/tags/t-flag"), log_before);
+    assert!(reflog_of_ref(&repo, "refs/tags/t-new").is_empty());
+}
+
+#[test]
+fn urt02_tag_stdin_fixture_map() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let ann_oid = write_loose_git_object(
+        &repo,
+        "tag",
+        &build_valid_tag_payload(&c1, "commit", "ann-stdin", "annotated\n"),
+    );
+    let blob_oid = write_loose_git_object(&repo, "blob", b"stdin blob fixture\n");
+    let tree_oid = stdout_trimmed(&rev_parse(&repo, &format!("{c2}^{{tree}}")));
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!(
+            "start\n\
+             create refs/tags/Q {c1}\n\
+             create refs/tags/A {c2}\n\
+             create refs/tags/HEAD {c1}\n\
+             create refs/tags/ann {ann_oid}\n\
+             create refs/tags/blob {blob_oid}\n\
+             create refs/tags/tree {tree_oid}\n\
+             prepare\n\
+             commit\n"
+        ),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/tags/ann")), ann_oid);
+    assert_eq!(cat_file_type(&repo, "refs/tags/ann"), "tag");
+    assert_eq!(cat_file_type(&repo, "refs/tags/blob"), "blob");
+    assert_eq!(cat_file_type(&repo, "refs/tags/tree"), "tree");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URH-01: `HEAD` argv attached/detached updates & scoped reflogs
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn head_symref(repo_dir: &std::path::Path) -> Option<String> {
+    let out = run_libra_command(&["symbolic-ref", "HEAD"], repo_dir);
+    if out.status.success() {
+        Some(stdout_trimmed(&out))
+    } else {
+        None
+    }
+}
+
+fn head_oid_at(repo_dir: &std::path::Path) -> String {
+    let out = run_libra_command(&["rev-parse", "HEAD"], repo_dir);
+    assert!(
+        out.status.success(),
+        "rev-parse HEAD failed: {}",
+        stderr_of(&out)
+    );
+    stdout_trimmed(&out)
+}
+
+fn reflog_at(repo_dir: &std::path::Path, ref_name: &str) -> String {
+    let out = run_libra_command(&["reflog", "show", ref_name], repo_dir);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn add_linked_worktree(repo: &TempDir, branch_name: &str) -> TempDir {
+    let wt_parent = TempDir::new().expect("wt parent");
+    let wt_path = wt_parent.path().join(branch_name);
+    let out = run_libra_command(
+        &[
+            "worktree",
+            "add",
+            branch_name,
+            "-b",
+            branch_name,
+            "--path",
+            wt_path.to_str().unwrap(),
+        ],
+        repo.path(),
+    );
+    assert!(
+        out.status.success(),
+        "worktree add {branch_name} failed: {}",
+        stderr_of(&out)
+    );
+    wt_parent
+}
+
+#[test]
+fn urh01_attached_head_updates_current_branch() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert_eq!(head_symref(repo.path()).as_deref(), Some("refs/heads/main"));
+    assert_eq!(head_oid_at(repo.path()), c2);
+
+    let out = run_libra_command(&["update-ref", "HEAD", &c1, &c2], repo.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    // HEAD stays symbolic to refs/heads/main; refs/heads/main moved to c1.
+    assert_eq!(head_symref(repo.path()).as_deref(), Some("refs/heads/main"));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c1);
+    assert_eq!(head_oid_at(repo.path()), c1);
+}
+
+#[test]
+fn urh01_attached_head_writes_two_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "urh01 dual log reason",
+            "HEAD",
+            &c1,
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    let head_log = reflog_of_ref(&repo, "HEAD");
+    let branch_log = reflog_of_ref(&repo, "refs/heads/main");
+    assert!(
+        head_log.contains("urh01 dual log reason"),
+        "HEAD reflog missing reason:\n{head_log}"
+    );
+    assert!(
+        branch_log.contains("urh01 dual log reason"),
+        "refs/heads/main reflog missing reason:\n{branch_log}"
+    );
+}
+
+#[test]
+fn urh01_attached_head_cas_failure_preserves_refs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    // Current HEAD is c2, pass wrong expected c1.
+    let fail = run_libra_command(&["update-ref", "HEAD", &c1, &c1], repo.path());
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(head_symref(repo.path()).as_deref(), Some("refs/heads/main"));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+}
+
+#[test]
+fn urh01_attached_head_cas_failure_preserves_reflogs() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let branch_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    let fail = run_libra_command(
+        &["update-ref", "-m", "must-not-appear", "HEAD", &c1, &c1],
+        repo.path(),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), branch_log_before);
+}
+
+#[test]
+fn urh01_detached_head_updates_only_head() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let detach = run_libra_command(&["switch", "--detach", &c2], repo.path());
+    assert!(
+        detach.status.success(),
+        "detach failed: {}",
+        stderr_of(&detach)
+    );
+    assert!(head_symref(repo.path()).is_none());
+
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+    let out = run_libra_command(
+        &["update-ref", "-m", "urh01 detached move", "HEAD", &c1, &c2],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    // HEAD moved to c1 (still detached), main stayed at c2, only HEAD reflog updated.
+    assert!(head_symref(repo.path()).is_none());
+    assert_eq!(head_oid_at(repo.path()), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("urh01 detached move"));
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+}
+
+#[test]
+fn urh01_detached_head_cas_failure_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert!(
+        run_libra_command(&["switch", "--detach", &c2], repo.path())
+            .status
+            .success()
+    );
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    let fail = run_libra_command(
+        &["update-ref", "-m", "should-not-write", "HEAD", &c1, &c1],
+        repo.path(),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert!(head_symref(repo.path()).is_none());
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+}
+
+#[test]
+fn urh01_create_reflog_head_forms() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // TC-3173 on attached HEAD
+    let attached = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "tc3173 attached",
+            "HEAD",
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(attached.status.code(), Some(0), "{}", stderr_of(&attached));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c1);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("tc3173 attached"));
+    assert!(reflog_of_ref(&repo, "refs/heads/main").contains("tc3173 attached"));
+
+    // TC-3173 on detached HEAD (sync working tree after plumbing ref move before detaching)
+    assert!(
+        run_libra_command(&["reset", "--hard", "HEAD"], repo.path())
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["switch", "--detach", &c1], repo.path())
+            .status
+            .success()
+    );
+    let detached = run_libra_command(
+        &[
+            "update-ref",
+            "--create-reflog",
+            "-m",
+            "tc3173 detached",
+            "HEAD",
+            &c2,
+        ],
+        repo.path(),
+    );
+    assert_eq!(detached.status.code(), Some(0), "{}", stderr_of(&detached));
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("tc3173 detached"));
+}
+
+#[test]
+fn urh01_branch_policy_and_worktree_guards() {
+    let (repo, c1, c2) = repo_with_two_commits();
+
+    // 1. Protect guard on attached HEAD
+    assert!(
+        run_libra_command(
+            &["metadata", "set", "--branch", "main", "protect", "true"],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+    let prot_fail = run_libra_command(
+        &["update-ref", "-m", "blocked-protect", "HEAD", &c1],
+        repo.path(),
+    );
+    assert_eq!(prot_fail.status.code(), Some(128));
+    assert!(stderr_of(&prot_fail).contains("LBR-POLICY-001"));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+    assert!(
+        run_libra_command(
+            &["metadata", "unset", "--branch", "main", "protect"],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+
+    // 2. Archive guard on attached HEAD
+    assert!(
+        run_libra_command(
+            &["metadata", "set", "--branch", "main", "archive", "true"],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+    let arch_fail = run_libra_command(
+        &["update-ref", "-m", "blocked-archive", "HEAD", &c1],
+        repo.path(),
+    );
+    assert_eq!(arch_fail.status.code(), Some(128));
+    assert!(stderr_of(&arch_fail).contains("LBR-POLICY-001"));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+    assert!(
+        run_libra_command(
+            &["metadata", "unset", "--branch", "main", "archive"],
+            repo.path()
+        )
+        .status
+        .success()
+    );
+
+    // 3. Checked-out-elsewhere guard (branch checked out in linked worktree
+    //    cannot be moved from main worktree).
+    let wt_parent = add_linked_worktree(&repo, "wt-guard");
+    let wt_dir = wt_parent.path().join("wt-guard");
+    let wt_log_before = reflog_at(&wt_dir, "refs/heads/wt-guard");
+    let cross_fail = run_libra_command(
+        &[
+            "update-ref",
+            "-m",
+            "cross-blocked",
+            "refs/heads/wt-guard",
+            &c1,
+        ],
+        repo.path(),
+    );
+    assert_eq!(cross_fail.status.code(), Some(128));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/wt-guard")), c2);
+    assert_eq!(reflog_at(&wt_dir, "refs/heads/wt-guard"), wt_log_before);
+}
+
+#[test]
+fn urh01_linked_worktree_head_reflog_is_scoped() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let wt_parent = add_linked_worktree(&repo, "wt-scoped");
+    let wt_dir = wt_parent.path().join("wt-scoped");
+
+    let main_head_before = head_oid_at(repo.path());
+    let main_head_log_before = reflog_at(repo.path(), "HEAD");
+
+    // Attached HEAD update in linked worktree must leave main's HEAD and HEAD reflog untouched.
+    let wt_upd = run_libra_command(
+        &["update-ref", "-m", "linked attached move", "HEAD", &c1, &c2],
+        &wt_dir,
+    );
+    assert_eq!(wt_upd.status.code(), Some(0), "{}", stderr_of(&wt_upd));
+    assert_eq!(head_oid_at(&wt_dir), c1);
+    assert!(reflog_at(&wt_dir, "HEAD").contains("linked attached move"));
+    assert!(reflog_at(&wt_dir, "refs/heads/wt-scoped").contains("linked attached move"));
+
+    // Main worktree is completely untouched.
+    assert_eq!(head_oid_at(repo.path()), main_head_before);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_head_log_before);
+
+    // Detached HEAD update in linked worktree also stays isolated.
+    assert!(
+        run_libra_command(&["reset", "--hard", "HEAD"], &wt_dir)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["switch", "--detach", &c1], &wt_dir)
+            .status
+            .success()
+    );
+    let wt_det = run_libra_command(
+        &["update-ref", "-m", "linked detached move", "HEAD", &c2, &c1],
+        &wt_dir,
+    );
+    assert_eq!(wt_det.status.code(), Some(0), "{}", stderr_of(&wt_det));
+    assert_eq!(head_oid_at(&wt_dir), c2);
+    assert!(reflog_at(&wt_dir, "HEAD").contains("linked detached move"));
+    assert_eq!(head_oid_at(repo.path()), main_head_before);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_head_log_before);
+}
+
+#[test]
+fn urh01_unsupported_positional_forms_zero_write() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    // 1. argv `--no-deref HEAD`
+    let nd = run_libra_command(&["update-ref", "--no-deref", "HEAD", &c1], repo.path());
+    assert_eq!(nd.status.code(), Some(128));
+
+    // 2. argv `-d HEAD`
+    let del = run_libra_command(&["update-ref", "-d", "HEAD"], repo.path());
+    assert_eq!(del.status.code(), Some(128));
+
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+    assert_eq!(head_oid_at(repo.path()), c2);
+
+    // 3. unborn HEAD creation (switch --orphan / symbolic-ref HEAD to missing branch)
+    let sym = run_libra_command(
+        &["symbolic-ref", "HEAD", "refs/heads/unborn-branch"],
+        repo.path(),
+    );
+    assert_eq!(sym.status.code(), Some(0), "{}", stderr_of(&sym));
+    let unborn_head_log_before = reflog_of_ref(&repo, "HEAD");
+    let unborn_upd = run_libra_command(&["update-ref", "HEAD", &c1], repo.path());
+    assert_eq!(
+        unborn_upd.status.code(),
+        Some(128),
+        "unborn HEAD update must be rejected: {}",
+        stderr_of(&unborn_upd)
+    );
+    assert!(!ref_exists(&repo, "refs/heads/unborn-branch"));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), unborn_head_log_before);
+    assert!(reflog_of_ref(&repo, "refs/heads/unborn-branch").is_empty());
+}
+
+#[test]
+fn urh01_upstream_fixture_map() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    // TC-0760/0761/0762: `update-ref HEAD $C` + `tag C0`
+    assert_eq!(
+        run_libra_command(&["update-ref", "refs/tags/C0", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_libra_command(&["update-ref", "HEAD", &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(head_oid_at(repo.path()), c1);
+
+    // TC-3174/3175/3176: new/old CAS forms on HEAD
+    assert_eq!(
+        run_libra_command(&["update-ref", "HEAD", &c2, &c1], repo.path())
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(
+        run_libra_command(&["update-ref", "HEAD", &c1, &c1], repo.path())
+            .status
+            .code(),
+        Some(128)
+    );
+
+    // Linked-worktree snapshot isolation
+    let wt_parent = add_linked_worktree(&repo, "wt-fixture");
+    let wt_dir = wt_parent.path().join("wt-fixture");
+    let main_log_before = reflog_at(repo.path(), "HEAD");
+    assert_eq!(
+        run_libra_command(&["update-ref", "-m", "wt-move", "HEAD", &c1], &wt_dir)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(head_oid_at(&wt_dir), c1);
+    assert_eq!(head_oid_at(repo.path()), c2);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_log_before);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #541 URH-02: `HEAD` stdin protocol, alias dedup, no-deref rejection
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn urh02_stdin_attached_head_update() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let out = stdin_batch(
+        &repo,
+        &["-m", "urh02 attached stdin"],
+        &format!("update HEAD {c1} {c2}\ncreate refs/heads/side {c2}\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(head_symref(repo.path()).as_deref(), Some("refs/heads/main"));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/side")), c2);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("urh02 attached stdin"));
+    assert!(reflog_of_ref(&repo, "refs/heads/main").contains("urh02 attached stdin"));
+}
+
+#[test]
+fn urh02_stdin_detached_head_update() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    assert!(
+        run_libra_command(&["switch", "--detach", &c2], repo.path())
+            .status
+            .success()
+    );
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+    let out = stdin_batch(
+        &repo,
+        &["-m", "urh02 detached stdin"],
+        &format!("update HEAD {c1} {c2}\ncreate refs/heads/side {c1}\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(head_symref(repo.path()).is_none());
+    assert_eq!(head_oid_at(repo.path()), c1);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c2);
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/side")), c1);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("urh02 detached stdin"));
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+}
+
+#[test]
+fn urh02_stdin_failure_rolls_back_refs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    // Attached HEAD succeeds first, second command fails CAS.
+    let fail = stdin_batch(
+        &repo,
+        &[],
+        &format!("update HEAD {c1} {c2}\nupdate refs/heads/missing {c1} {c2}\n"),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert_eq!(head_oid_at(repo.path()), c2);
+}
+
+#[test]
+fn urh02_stdin_failure_rolls_back_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    let fail = stdin_batch(
+        &repo,
+        &["-m", "must-rollback-both-logs"],
+        &format!("update HEAD {c1} {c2}\nverify refs/heads/side {c2}\n"),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+}
+
+#[test]
+fn urh02_alias_update_create_duplicate_rejected() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    for (label, body) in [
+        (
+            "update HEAD + update refs/heads/main",
+            format!("update HEAD {c1} {c2}\nupdate refs/heads/main {c1} {c2}\n"),
+        ),
+        (
+            "update refs/heads/main + update HEAD",
+            format!("update refs/heads/main {c1} {c2}\nupdate HEAD {c1} {c2}\n"),
+        ),
+        (
+            "create HEAD + create refs/heads/main",
+            format!("create HEAD {c1}\ncreate refs/heads/main {c1}\n"),
+        ),
+        (
+            "create refs/heads/main + update HEAD",
+            format!("create refs/heads/main {c1}\nupdate HEAD {c1}\n"),
+        ),
+    ] {
+        let out = stdin_batch(&repo, &[], &body);
+        assert_eq!(out.status.code(), Some(128), "{label} must fail");
+        let err = stderr_of(&out);
+        assert!(
+            err.contains("including one via symref 'HEAD'"),
+            "{label} stderr must explain symref HEAD alias: {err}"
+        );
+    }
+}
+
+#[test]
+fn urh02_alias_delete_verify_duplicate_rejected() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    for (label, body) in [
+        (
+            "update HEAD + delete refs/heads/main",
+            format!("update HEAD {c1} {c2}\ndelete refs/heads/main {c2}\n"),
+        ),
+        (
+            "delete refs/heads/main + verify HEAD",
+            format!("delete refs/heads/main {c2}\nverify HEAD {c2}\n"),
+        ),
+        (
+            "verify HEAD + update refs/heads/main",
+            format!("verify HEAD {c2}\nupdate refs/heads/main {c1} {c2}\n"),
+        ),
+        (
+            "verify refs/heads/main + update HEAD",
+            format!("verify refs/heads/main {c2}\nupdate HEAD {c1} {c2}\n"),
+        ),
+    ] {
+        let out = stdin_batch(&repo, &[], &body);
+        assert_eq!(out.status.code(), Some(128), "{label} must fail");
+        let err = stderr_of(&out);
+        assert!(
+            err.contains("including one via symref 'HEAD'"),
+            "{label} stderr must explain symref HEAD alias: {err}"
+        );
+    }
+}
+
+#[test]
+fn urh02_alias_duplicate_has_zero_writes() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+
+    let out = stdin_batch(
+        &repo,
+        &["-m", "alias-zero-write"],
+        &format!(
+            "create refs/heads/bystander {c1}\n\
+             update HEAD {c1} {c2}\n\
+             verify refs/heads/main {c2}\n"
+        ),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(stderr_of(&out).contains("including one via symref 'HEAD'"));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/heads/bystander"));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+    assert!(reflog_of_ref(&repo, "refs/heads/bystander").is_empty());
+}
+
+#[test]
+fn urh02_create_reflog_stdin_head_atomic() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let ok = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urh02 flag ok"],
+        &format!("update HEAD {c1} {c2}\n"),
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr_of(&ok));
+    assert_eq!(stdout_trimmed(&rev_parse(&repo, "refs/heads/main")), c1);
+    assert!(reflog_of_ref(&repo, "HEAD").contains("urh02 flag ok"));
+    assert!(reflog_of_ref(&repo, "refs/heads/main").contains("urh02 flag ok"));
+
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+    let main_log_before = reflog_of_ref(&repo, "refs/heads/main");
+    let fail = stdin_batch(
+        &repo,
+        &["--create-reflog", "-m", "urh02 flag rollback"],
+        &format!("update HEAD {c2} {c1}\ncreate refs/heads/main {c2}\n"),
+    );
+    assert_eq!(fail.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+    assert_eq!(reflog_of_ref(&repo, "refs/heads/main"), main_log_before);
+}
+
+#[test]
+fn urh02_stdin_option_no_deref_head_rejected() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+
+    for (label, body) in [
+        (
+            "option no-deref before HEAD",
+            format!(
+                "create refs/heads/nd-bystander {c1}\noption no-deref\nupdate HEAD {c1} {c2}\n"
+            ),
+        ),
+        (
+            "option no-deref after HEAD",
+            format!(
+                "create refs/heads/nd-bystander {c1}\nupdate HEAD {c1} {c2}\noption no-deref\n"
+            ),
+        ),
+    ] {
+        let out = stdin_batch(&repo, &[], &body);
+        assert_eq!(out.status.code(), Some(128), "{label} must fail");
+    }
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/heads/nd-bystander"));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+}
+
+#[test]
+fn urh02_stdin_argv_no_deref_head_rejected() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+
+    let out = stdin_batch(
+        &repo,
+        &["--no-deref"],
+        &format!("create refs/heads/argv-nd-bystander {c1}\nupdate HEAD {c1} {c2}\n"),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/heads/argv-nd-bystander"));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+}
+
+#[test]
+fn urh02_stdin_delete_head_rejected() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let refs_before = snapshot_all_refs(&repo);
+    let head_log_before = reflog_of_ref(&repo, "HEAD");
+
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!("create refs/heads/del-bystander {c1}\ndelete HEAD\n"),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(snapshot_all_refs(&repo), refs_before);
+    assert!(!ref_exists(&repo, "refs/heads/del-bystander"));
+    assert_eq!(reflog_of_ref(&repo, "HEAD"), head_log_before);
+}
+
+#[test]
+fn urh02_stdin_option_deref_remains_unknown() {
+    let (repo, c1, _c2) = repo_with_two_commits();
+    let out = stdin_batch(
+        &repo,
+        &[],
+        &format!("option deref\ncreate refs/heads/x {c1}\n"),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        stderr_of(&out).contains("unknown option 'deref'"),
+        "expected unknown option error, got: {}",
+        stderr_of(&out)
+    );
+    assert!(!ref_exists(&repo, "refs/heads/x"));
+}
+
+#[test]
+fn urh02_prepare_and_commit_phase_matrix() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let wt_parent = add_linked_worktree(&repo, "wt-matrix");
+    let wt_dir = wt_parent.path().join("wt-matrix");
+
+    let main_head_before = head_oid_at(repo.path());
+    let main_log_before = reflog_at(repo.path(), "HEAD");
+    let wt_head_before = head_oid_at(&wt_dir);
+    let wt_log_before = reflog_at(&wt_dir, "HEAD");
+
+    let alias_pairs = [
+        (
+            "update",
+            format!("update HEAD {c1} {c2}\nupdate refs/heads/main {c1} {c2}\n"),
+        ),
+        (
+            "create",
+            format!("create HEAD {c1}\ncreate refs/heads/main {c1}\n"),
+        ),
+        (
+            "delete",
+            format!("update HEAD {c1} {c2}\ndelete refs/heads/main {c2}\n"),
+        ),
+        (
+            "verify",
+            format!("verify HEAD {c2}\nupdate refs/heads/main {c1} {c2}\n"),
+        ),
+    ];
+
+    for (kind, pair) in &alias_pairs {
+        // 1. Explicit `prepare` phase: must fail BEFORE printing `prepare: ok` and write nothing.
+        let prep = stdin_batch(
+            &repo,
+            &[],
+            &format!("start\ncreate refs/heads/prep-bystander {c1}\n{pair}prepare\ncommit\n"),
+        );
+        assert_eq!(
+            prep.status.code(),
+            Some(128),
+            "prepare alias ({kind}) must fail"
+        );
+        assert!(
+            !stdout_trimmed(&prep).contains("prepare: ok"),
+            "prepare alias ({kind}) must NOT print prepare: ok: {}",
+            stdout_trimmed(&prep)
+        );
+        assert!(
+            stderr_of(&prep).contains("including one via symref 'HEAD'"),
+            "prepare alias ({kind}) stderr: {}",
+            stderr_of(&prep)
+        );
+        assert!(!ref_exists(&repo, "refs/heads/prep-bystander"));
+
+        // 2. Implicit commit phase: must fail before any DB write.
+        let implicit = stdin_batch(
+            &repo,
+            &[],
+            &format!("create refs/heads/imp-bystander {c1}\n{pair}"),
+        );
+        assert_eq!(
+            implicit.status.code(),
+            Some(128),
+            "implicit commit alias ({kind}) must fail"
+        );
+        assert!(
+            stderr_of(&implicit).contains("including one via symref 'HEAD'"),
+            "implicit alias ({kind}) stderr: {}",
+            stderr_of(&implicit)
+        );
+        assert!(!ref_exists(&repo, "refs/heads/imp-bystander"));
+    }
+
+    // Main and linked worktrees remain completely untouched.
+    assert_eq!(head_oid_at(repo.path()), main_head_before);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_log_before);
+    assert_eq!(head_oid_at(&wt_dir), wt_head_before);
+    assert_eq!(reflog_at(&wt_dir, "HEAD"), wt_log_before);
+
+    // Linked worktree attached HEAD update via stdin prepare+commit succeeds
+    // and leaves main worktree untouched.
+    let wt_ok = super::run_libra_command_with_stdin(
+        &["update-ref", "-m", "wt-stdin-ok", "--stdin"],
+        &wt_dir,
+        &format!("start\nupdate HEAD {c1} {c2}\nprepare\ncommit\n"),
+    );
+    assert_eq!(wt_ok.status.code(), Some(0), "{}", stderr_of(&wt_ok));
+    assert_eq!(head_oid_at(&wt_dir), c1);
+    assert!(reflog_at(&wt_dir, "HEAD").contains("wt-stdin-ok"));
+    assert_eq!(head_oid_at(repo.path()), main_head_before);
+    assert_eq!(reflog_at(repo.path(), "HEAD"), main_log_before);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Wave-R Redb single-WriteTransaction atomicity & zero-TOCTOU guard regressions
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "storage-redb")]
+fn run_redb(repo: &TempDir, args: &[&str]) -> Output {
+    super::run_libra_command_with_env(args, repo.path(), &[("LIBRA_STORAGE_BACKEND", "redb")])
+}
+
+#[cfg(feature = "storage-redb")]
+fn stdin_batch_redb(repo: &TempDir, extra_args: &[&str], body: &str) -> Output {
+    let mut args: Vec<&str> = vec!["update-ref"];
+    args.extend_from_slice(extra_args);
+    args.push("--stdin");
+    super::run_libra_command_with_stdin_and_env(
+        &args,
+        repo.path(),
+        body,
+        &[("LIBRA_STORAGE_BACKEND", "redb")],
+    )
+}
+
+#[cfg(feature = "storage-redb")]
+fn repo_with_two_commits_redb() -> (TempDir, String, String) {
+    let repo = TempDir::new().expect("tempdir");
+    let init = run_redb(&repo, &["init"]);
+    assert!(
+        init.status.success(),
+        "redb init failed: {}",
+        stderr_of(&init)
+    );
+    assert!(
+        repo.path().join(".libra/storage-format.json").is_file(),
+        "redb repo must have finalized storage-format.json"
+    );
+    assert!(
+        !repo.path().join(".libra/libra.db").exists(),
+        "redb repo must not create SQLite libra.db"
+    );
+    assert!(
+        run_redb(&repo, &["config", "user.name", "Tester"])
+            .status
+            .success()
+    );
+    assert!(
+        run_redb(&repo, &["config", "user.email", "tester@example.com"])
+            .status
+            .success()
+    );
+
+    fs::write(repo.path().join("f.txt"), "one\n").unwrap();
+    assert!(run_redb(&repo, &["add", "f.txt"]).status.success());
+    let first = run_redb(&repo, &["commit", "-m", "first", "--no-verify"]);
+    assert!(
+        first.status.success(),
+        "first commit: {}",
+        stderr_of(&first)
+    );
+    let c1 = stdout_trimmed(&run_redb(&repo, &["rev-parse", "HEAD"]));
+
+    fs::write(repo.path().join("f.txt"), "two\n").unwrap();
+    assert!(run_redb(&repo, &["add", "f.txt"]).status.success());
+    let second = run_redb(&repo, &["commit", "-m", "second", "--no-verify"]);
+    assert!(
+        second.status.success(),
+        "second commit: {}",
+        stderr_of(&second)
+    );
+    let c2 = stdout_trimmed(&run_redb(&repo, &["rev-parse", "HEAD"]));
+    assert_ne!(c1, c2);
+    (repo, c1, c2)
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_stdin_batch_failure_leaves_zero_writes_and_preserves_preexisting_reflogs() {
+    let (repo, c1, c2) = repo_with_two_commits_redb();
+
+    // Seed an existing branch with pre-existing reflog entries and branch metadata.
+    assert_eq!(
+        run_redb(
+            &repo,
+            &[
+                "update-ref",
+                "-m",
+                "seed-existing-1",
+                "refs/heads/existing",
+                &c1,
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_redb(
+            &repo,
+            &[
+                "update-ref",
+                "-m",
+                "seed-existing-2",
+                "refs/heads/existing",
+                &c2,
+                &c1,
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_redb(
+            &repo,
+            &[
+                "metadata", "set", "--branch", "existing", "owner", "keep-me",
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let head_log_before = stdout_trimmed(&run_redb(&repo, &["reflog", "show", "HEAD"]));
+    let main_log_before = stdout_trimmed(&run_redb(&repo, &["reflog", "show", "refs/heads/main"]));
+    let existing_log_before =
+        stdout_trimmed(&run_redb(&repo, &["reflog", "show", "refs/heads/existing"]));
+    assert!(existing_log_before.contains("seed-existing-1"));
+    assert!(existing_log_before.contains("seed-existing-2"));
+
+    // Multi-command batch that mutates HEAD, creates a branch + tag, deletes
+    // `existing`, and then fails CAS on the final command.
+    let body = format!(
+        "update HEAD {c1} {c2}\n\
+         create refs/heads/bystander {c1}\n\
+         create refs/tags/v-aborted {c1}\n\
+         delete refs/heads/existing {c2}\n\
+         update refs/heads/missing {c1} {c2}\n"
+    );
+    let fail = stdin_batch_redb(&repo, &["-m", "must-abort-atomically"], &body);
+    assert_eq!(
+        fail.status.code(),
+        Some(128),
+        "batch with failing final CAS must fail: {}",
+        stderr_of(&fail)
+    );
+
+    // Zero ref mutations persisted.
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["rev-parse", "HEAD"])),
+        c2,
+        "HEAD must remain at c2"
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["rev-parse", "refs/heads/main"])),
+        c2,
+        "refs/heads/main must remain at c2"
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["rev-parse", "refs/heads/existing"])),
+        c2,
+        "refs/heads/existing must not have been deleted"
+    );
+    assert!(
+        !run_redb(&repo, &["rev-parse", "refs/heads/bystander"])
+            .status
+            .success(),
+        "refs/heads/bystander must not exist"
+    );
+    assert!(
+        !run_redb(&repo, &["rev-parse", "refs/tags/v-aborted"])
+            .status
+            .success(),
+        "refs/tags/v-aborted must not exist"
+    );
+
+    // Branch metadata for `existing` survived untouched.
+    let meta_after = run_redb(&repo, &["metadata", "get", "--branch", "existing", "owner"]);
+    assert_eq!(meta_after.status.code(), Some(0));
+    assert_eq!(stdout_trimmed(&meta_after), "keep-me");
+
+    // Every pre-existing reflog entry is preserved intact, and zero aborted
+    // reflog entries were written.
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["reflog", "show", "HEAD"])),
+        head_log_before
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["reflog", "show", "refs/heads/main"])),
+        main_log_before
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["reflog", "show", "refs/heads/existing"])),
+        existing_log_before
+    );
+    let bystander_log = stdout_trimmed(&run_redb(
+        &repo,
+        &["reflog", "show", "refs/heads/bystander"],
+    ));
+    assert!(
+        bystander_log.is_empty(),
+        "aborted branch must have empty reflog, got: {bystander_log}"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_single_txn_branch_policy_and_worktree_guards_reject_atomically() {
+    let (repo, c1, c2) = repo_with_two_commits_redb();
+
+    // Seed protected, archived, and deletable branches.
+    for name in ["prot", "arch", "clean-del"] {
+        assert_eq!(
+            run_redb(&repo, &["update-ref", &format!("refs/heads/{name}"), &c2])
+                .status
+                .code(),
+            Some(0)
+        );
+    }
+    assert_eq!(
+        run_redb(
+            &repo,
+            &["metadata", "set", "--branch", "prot", "protect", "true"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_redb(
+            &repo,
+            &["metadata", "set", "--branch", "arch", "archive", "true"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_redb(
+            &repo,
+            &[
+                "metadata",
+                "set",
+                "--branch",
+                "clean-del",
+                "note",
+                "drop-me"
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // 1. Protected & archived branches reject both single argv and multi-command
+    //    stdin batches with LBR-POLICY-001 and zero writes.
+    for guarded in ["prot", "arch"] {
+        let log_before = stdout_trimmed(&run_redb(
+            &repo,
+            &["reflog", "show", &format!("refs/heads/{guarded}")],
+        ));
+        let single = run_redb(
+            &repo,
+            &[
+                "update-ref",
+                "-m",
+                "blocked-single",
+                &format!("refs/heads/{guarded}"),
+                &c1,
+                &c2,
+            ],
+        );
+        assert_eq!(single.status.code(), Some(128));
+        assert!(
+            stderr_of(&single).contains("LBR-POLICY-001"),
+            "{guarded} single stderr: {}",
+            stderr_of(&single)
+        );
+        assert_eq!(
+            stdout_trimmed(&run_redb(
+                &repo,
+                &["rev-parse", &format!("refs/heads/{guarded}")]
+            )),
+            c2
+        );
+        assert_eq!(
+            stdout_trimmed(&run_redb(
+                &repo,
+                &["reflog", "show", &format!("refs/heads/{guarded}")],
+            )),
+            log_before
+        );
+
+        let batch = stdin_batch_redb(
+            &repo,
+            &["-m", "blocked-batch"],
+            &format!(
+                "create refs/heads/batch-bystander-{guarded} {c1}\n\
+                 update refs/heads/{guarded} {c1} {c2}\n"
+            ),
+        );
+        assert_eq!(batch.status.code(), Some(128));
+        assert!(
+            stderr_of(&batch).contains("LBR-POLICY-001"),
+            "{guarded} batch stderr: {}",
+            stderr_of(&batch)
+        );
+        assert!(
+            !run_redb(
+                &repo,
+                &[
+                    "rev-parse",
+                    &format!("refs/heads/batch-bystander-{guarded}")
+                ],
+            )
+            .status
+            .success(),
+            "earlier create in batch must abort atomically on policy block"
+        );
+        assert_eq!(
+            stdout_trimmed(&run_redb(
+                &repo,
+                &["rev-parse", &format!("refs/heads/{guarded}")]
+            )),
+            c2
+        );
+        assert_eq!(
+            stdout_trimmed(&run_redb(
+                &repo,
+                &["reflog", "show", &format!("refs/heads/{guarded}")],
+            )),
+            log_before
+        );
+    }
+
+    // 2. Checked-out-elsewhere linked worktree branch rejects single argv and
+    //    multi-command stdin batch with LBR-CONFLICT-001 and zero writes.
+    let wt_parent = TempDir::new().expect("wt parent tempdir");
+    let wt_path = wt_parent.path().join("wt-redb-guard");
+    let wt_add = run_redb(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "wt-redb-guard",
+            "-b",
+            "wt-redb-guard",
+            "--path",
+            wt_path.to_str().expect("utf8 wt path"),
+        ],
+    );
+    assert!(
+        wt_add.status.success(),
+        "redb worktree add failed: {}",
+        stderr_of(&wt_add)
+    );
+    let wt_log_before = stdout_trimmed(&run_redb(
+        &repo,
+        &["reflog", "show", "refs/heads/wt-redb-guard"],
+    ));
+
+    let wt_single = run_redb(
+        &repo,
+        &[
+            "update-ref",
+            "-m",
+            "wt-single-blocked",
+            "refs/heads/wt-redb-guard",
+            &c1,
+            &c2,
+        ],
+    );
+    assert_eq!(wt_single.status.code(), Some(128));
+    assert!(
+        stderr_of(&wt_single).contains("LBR-CONFLICT-002"),
+        "wt single stderr: {}",
+        stderr_of(&wt_single)
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["rev-parse", "refs/heads/wt-redb-guard"])),
+        c2
+    );
+
+    let wt_batch = stdin_batch_redb(
+        &repo,
+        &["-m", "wt-batch-blocked"],
+        &format!(
+            "create refs/heads/wt-bystander {c1}\n\
+             update refs/heads/wt-redb-guard {c1} {c2}\n"
+        ),
+    );
+    assert_eq!(wt_batch.status.code(), Some(128));
+    assert!(
+        stderr_of(&wt_batch).contains("LBR-CONFLICT-002"),
+        "wt batch stderr: {}",
+        stderr_of(&wt_batch)
+    );
+    assert!(
+        !run_redb(&repo, &["rev-parse", "refs/heads/wt-bystander"])
+            .status
+            .success(),
+        "earlier create in batch must abort atomically on checked-out-elsewhere guard"
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(&repo, &["rev-parse", "refs/heads/wt-redb-guard"])),
+        c2
+    );
+    assert_eq!(
+        stdout_trimmed(&run_redb(
+            &repo,
+            &["reflog", "show", "refs/heads/wt-redb-guard"]
+        )),
+        wt_log_before
+    );
+
+    // 3. Deleting an unguarded local branch on Redb atomically cascades its metadata deletion.
+    let del_ok = run_redb(&repo, &["update-ref", "-d", "refs/heads/clean-del", &c2]);
+    assert_eq!(del_ok.status.code(), Some(0), "{}", stderr_of(&del_ok));
+    assert!(
+        !run_redb(&repo, &["rev-parse", "refs/heads/clean-del"])
+            .status
+            .success()
+    );
+    let meta_gone = run_redb(&repo, &["metadata", "get", "--branch", "clean-del", "note"]);
+    assert_ne!(
+        meta_gone.status.code(),
+        Some(0),
+        "branch metadata must be deleted atomically when deleting local branch on Redb"
+    );
 }

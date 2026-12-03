@@ -60,13 +60,13 @@ libra config --rename-section <old-name> <new-name>
 
 ### 以连字符开头的值
 
-一旦给出 `<key>`，紧随其后的以 `-` 开头的值（例如 `-trailing-space`、`--no-ff`、`-n`、`--stat`、`-refname`、`--log=3`、`---weird` 等）会按字面值直接接受，包括与顶层选项同名的 token（如 `--get`）；选项仅在 `<key>` 之前被识别（顶层位置参数模式与 `libra config set <key> <value>` 均适用）。传统的 `--` 分隔写法（`libra config <key> -- <value>`）继续保留兼容，但不再必需。
+`<key>` 之后接受以 `-` 开头的值。一旦给出 `<key>`，紧随其后的以 `-` 开头的值（例如 `-trailing-space`、`--no-ff`、`-n`、`--stat`、`-refname`、`--log=3`、`---weird` 等）会按字面值直接接受，包括与顶层选项同名的 token（如 `--get`、`--json=compact`、`--global`）；选项仅在 `<key>` 之前被识别（顶层位置参数模式与 `libra config set <key> <value>` 均适用），唯独在裸 key 之后传入 `-d` / `--default`（含 `--default=<val>` 与 `-d<val>`）时仍保留为默认值选项。传统的 `--` 分隔写法（`libra config <key> -- <value>`）继续保留兼容，但不再必需。
 
 ### 裸读 `libra config <key>`
 
-只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（worktree → local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
+只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致，且普通裸 key 读取支持 `--default` 默认值回退：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（worktree → local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。提供 `--default <val>` / `-d <val>`（放在 `<key>` 前后均可）时，缺失 key 回退到 `<val>`（包含空串 `--default ""`），遵循 `--type` / `-z` / `--json` / `--machine` / `--file`，并在回退时以 `command line:`（`--show-origin`）与 `command`（`--show-scope`）标记来源；仓库外执行裸 key 默认值读取会自动跳过 local scope、无需本地仓库，且归类为只读操作（`MutationClass::ReadOnly`）。未提供 `--default` 且 key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
 
-**与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
+**与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值（与 `--default` 组合时同样拒绝提示或写入）。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
 
 ## 配置 schema 兼容性
 
@@ -798,8 +798,8 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 | Env var 解析 | 无 fallback | 无 fallback | **CLI -> env -> repo -> global** |
 | Config 文件路径 | N/A | `jj config path` | **`libra config path`** |
 | 条件配置 | `includeIf` | `[[when]]` blocks | 不支持 |
-| Worktree scope | `--worktree` | `--workspace` | 不支持 |
-| 任意文件 | `--file <path>` | 无 | 不支持 |
+| Worktree scope | `--worktree` | `--workspace` | **`--worktree`** |
+| 任意文件 | `--file <path>` | 无 | **`--file <path>` / `-f <path>`**（读写 Git 格式文件；`--file -` 读 stdin） |
 | 存储格式 | INI 文本文件 | TOML 文本文件 | **SQLite + vault** |
 | Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree**（system：仅纯配置，无 vault） |
 | 只列 key 名 | `--name-only` | 无 | **`--name-only`** |

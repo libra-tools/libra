@@ -5963,3 +5963,72 @@ async fn bounded_scan_caps_clean_tracked_tree() {
     assert_eq!(data["complete"].as_bool(), Some(false), "{data}");
     assert_eq!(data["is_clean"].as_bool(), Some(false), "{data}");
 }
+
+#[test]
+fn lf08b_icase_rename_probe() {
+    let repo = tempdir().expect("create lf08b status tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    let mixed_body = "mixed-line-1\nmixed-line-2\nmixed-line-3\nmixed-line-4\n";
+    let lower_body = "lower-line-1\nlower-line-2\nlower-line-3\nlower-line-4\n";
+    fs::write(root.join("fOo/OLD.txt"), mixed_body).expect("write fOo/OLD.txt");
+    fs::write(root.join("foo/OLD.txt"), lower_body).expect("write foo/OLD.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    // 1. Unstaged rename (deleted tracked + untracked destination) exercises status_probe.
+    fs::remove_file(root.join("fOo/OLD.txt")).expect("remove fOo/OLD.txt");
+    fs::write(root.join("fOo/NEW.txt"), mixed_body).expect("write fOo/NEW.txt");
+    fs::remove_file(root.join("foo/OLD.txt")).expect("remove foo/OLD.txt");
+    fs::write(root.join("foo/NEW.txt"), lower_body).expect("write foo/NEW.txt");
+
+    let sub = root.join("fOo");
+    let sub_out = run_libra_command(&["--json", "status", "--", ":(icase)*.txt"], &sub);
+    assert_cli_success(&sub_out, "json status :(icase)*.txt from fOo");
+    let sub_json = parse_json_stdout(&sub_out);
+    let sub_text = serde_json::to_string(&sub_json).expect("serialize sub_json");
+    assert!(
+        sub_text.contains("OLD.txt") && sub_text.contains("NEW.txt"),
+        "status under fOo must cover fOo/OLD.txt and fOo/NEW.txt: {sub_text}"
+    );
+    assert!(
+        !sub_text.contains("foo/OLD.txt") && !sub_text.contains("foo/NEW.txt"),
+        "status :(icase)*.txt from fOo must not leak foo/* paths: {sub_text}"
+    );
+
+    // 2. :(icase,top) conservatively falls back to repository root and covers both casings.
+    let top_out = run_libra_command(
+        &["status", "--porcelain", "--", ":(icase,top)foo/*.txt"],
+        &sub,
+    );
+    assert_cli_success(&top_out, "porcelain status :(icase,top)foo/*.txt");
+    let top_stdout = String::from_utf8_lossy(&top_out.stdout);
+    assert!(
+        top_stdout.contains("fOo/OLD.txt")
+            && top_stdout.contains("fOo/NEW.txt")
+            && top_stdout.contains("foo/OLD.txt")
+            && top_stdout.contains("foo/NEW.txt"),
+        "status :(icase,top)foo/*.txt must cover both fOo/* and foo/*:\n{top_stdout}"
+    );
+
+    // 3. Staged rename under literal cwd matches Git's R output and excludes sibling casing.
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "stage renames");
+    let staged_out = run_libra_command(&["status", "--porcelain", "--", ":(icase)*.txt"], &sub);
+    assert_cli_success(&staged_out, "porcelain staged status :(icase)*.txt");
+    let staged_lines: Vec<&str> = std::str::from_utf8(&staged_out.stdout)
+        .expect("utf8 staged porcelain")
+        .lines()
+        .collect();
+    assert_eq!(
+        staged_lines,
+        vec!["R  fOo/OLD.txt -> fOo/NEW.txt"],
+        "staged status :(icase)*.txt from fOo must report only fOo rename"
+    );
+}

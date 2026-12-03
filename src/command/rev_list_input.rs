@@ -41,6 +41,14 @@ pub(crate) enum RevListInputItem {
     Glob { pattern: String, raw: String },
     /// `--exclude=<pattern>` or `--exclude <pattern>`
     Exclude { pattern: String, raw: String },
+    /// `--exclude-hidden=<section>`
+    ExcludeHidden { section: String, raw: String },
+    /// `--indexed-objects`
+    IndexedObjects,
+    /// `--filter=<spec>` or `--filter <spec>`
+    Filter { spec: String, raw: String },
+    /// `--no-filter`
+    NoFilter,
     /// Any other recognized option token (separated value already consumed).
     Opt { raw: String, is_global: bool },
     /// Explicit `--` separator; scanning stops immediately after this item.
@@ -53,11 +61,15 @@ impl RevListInputItem {
         match self {
             Self::Not => Some(("--not", false)),
             Self::All => Some(("--all", false)),
+            Self::IndexedObjects => Some(("--indexed-objects", false)),
+            Self::NoFilter => Some(("--no-filter", false)),
             Self::Branches { raw, .. }
             | Self::Tags { raw, .. }
             | Self::Remotes { raw, .. }
             | Self::Glob { raw, .. }
-            | Self::Exclude { raw, .. } => Some((raw.as_str(), false)),
+            | Self::Exclude { raw, .. }
+            | Self::ExcludeHidden { raw, .. }
+            | Self::Filter { raw, .. } => Some((raw.as_str(), false)),
             Self::Opt { raw, is_global } => Some((raw.as_str(), *is_global)),
             Self::Spec(_) | Self::DashDash => None,
         }
@@ -192,6 +204,29 @@ pub(crate) fn scan_rev_list_inputs(
             } else if let Some(pat) = raw.strip_prefix("--exclude=") {
                 items.push(RevListInputItem::Exclude {
                     pattern: pat.to_string(),
+                    raw,
+                });
+            } else if let Some(section) = raw.strip_prefix("--exclude-hidden=") {
+                items.push(RevListInputItem::ExcludeHidden {
+                    section: section.to_string(),
+                    raw,
+                });
+            } else if raw == "--indexed-objects" {
+                items.push(RevListInputItem::IndexedObjects);
+            } else if raw == "--no-filter" {
+                items.push(RevListInputItem::NoFilter);
+            } else if raw == "--filter" {
+                let spec = if span >= 2 {
+                    args.get(idx + 1)
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                items.push(RevListInputItem::Filter { spec, raw });
+            } else if let Some(spec) = raw.strip_prefix("--filter=") {
+                items.push(RevListInputItem::Filter {
+                    spec: spec.to_string(),
                     raw,
                 });
             } else {
@@ -408,6 +443,41 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
     }
 
     None
+}
+
+/// Evaluate Git's `transfer.hideRefs` / `<section>.hideRefs` rules against a
+/// full ref name (ADR-RL-06 / RL-08 / Git `refs.c:1719-1771`).
+///
+/// Rules are evaluated from back to front (last matching rule wins):
+/// - A leading `!` negates the match (unhides the ref).
+/// - A leading `^` (after optional `!`) is stripped (Libra has no ref
+///   namespaces, so `^` matches the same full ref name).
+/// - Trailing `/` characters are stripped from the pattern.
+/// - A rule matches iff `refname == pattern` or `refname` starts with
+///   `pattern + "/"`.
+pub(crate) fn ref_is_hidden(refname: &str, rules: &[String]) -> bool {
+    for rule in rules.iter().rev() {
+        let mut pattern = rule.as_str();
+        let neg = if let Some(rest) = pattern.strip_prefix('!') {
+            pattern = rest;
+            true
+        } else {
+            false
+        };
+        if let Some(rest) = pattern.strip_prefix('^') {
+            pattern = rest;
+        }
+        let trimmed = pattern.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = refname.strip_prefix(trimmed)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return !neg;
+        }
+    }
+    false
 }
 
 fn is_global_option_token(token: &str, rev_list_cmd: &clap::Command) -> bool {

@@ -6,9 +6,13 @@
 //! plus same-transaction `agent_bridge_publication` bindings with identical
 //! semantics across [`SqliteGitStore`] and [`RedbGitStore`].
 
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use async_trait::async_trait;
+use git_internal::hash::{HashKind, ObjectHash};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{
@@ -490,6 +494,174 @@ pub enum RenameBranchOutcome {
     DestinationCheckedOutInCurrentWorktree,
 }
 
+/// Target reference for one command inside [`GitStore::apply_update_ref_batch_atomic`]
+/// or [`GitStore::validate_update_ref_batch`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UpdateRefBatchTarget {
+    /// Local branch (`refs/heads/<name>`).
+    LocalBranch { name: String },
+    /// Remote HEAD (`refs/remotes/<remote>/HEAD`).
+    RemoteHead { remote: String },
+    /// Remote-tracking branch (`refs/remotes/<remote>/<name>`).
+    RemoteBranch { remote: String, name: String },
+    /// Tag (`refs/tags/<name>`).
+    Tag { name: String },
+    /// Worktree-scoped `HEAD` (dereferences attached branch or updates detached HEAD).
+    Head,
+}
+
+impl UpdateRefBatchTarget {
+    /// Canonical full ref name (`HEAD`, `refs/heads/*`, `refs/remotes/*`, or `refs/tags/*`).
+    #[must_use]
+    pub fn full_ref_name(&self) -> String {
+        match self {
+            Self::LocalBranch { name } => format!("refs/heads/{name}"),
+            Self::RemoteHead { remote } => format!("refs/remotes/{remote}/HEAD"),
+            Self::RemoteBranch { remote, name } => format!("refs/remotes/{remote}/{name}"),
+            Self::Tag { name } => format!("refs/tags/{name}"),
+            Self::Head => REFLOG_HEAD_REF_NAME.to_string(),
+        }
+    }
+}
+
+/// Expected prior value for an atomic `update-ref` compare-and-swap check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefExpected {
+    /// The ref must not currently exist (`0{40}` / `0{64}`).
+    MustNotExist,
+    /// The ref must currently point to this exact OID.
+    Exact(String),
+}
+
+/// Operation executed for one target inside an atomic `update-ref` batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefBatchOp {
+    /// Create or update the target ref to `new_oid`, optionally verifying `expected`.
+    Update {
+        new_oid: String,
+        expected: Option<UpdateRefExpected>,
+    },
+    /// Create the target ref at `new_oid` only if it does not already exist.
+    Create { new_oid: String },
+    /// Delete the target ref, optionally verifying `expected`.
+    Delete { expected: Option<UpdateRefExpected> },
+    /// Read-only verification (`None` => must exist; `Some(exp)` => must match `exp`).
+    Verify { expected: Option<UpdateRefExpected> },
+}
+
+/// One command inside [`UpdateRefBatchRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRefBatchCommand {
+    /// Target ref to validate/mutate.
+    pub target: UpdateRefBatchTarget,
+    /// Operation to execute.
+    pub op: UpdateRefBatchOp,
+}
+
+/// Reflog identity and message metadata applied to mutating commands in
+/// [`GitStore::apply_update_ref_batch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRefLogMeta {
+    /// Optional explicit committer name; when `None`, resolved from `config_kv`
+    /// (`user.name`) inside the write transaction, defaulting to `"mega"`.
+    pub committer_name: Option<String>,
+    /// Optional explicit committer email; when `None`, resolved from `config_kv`
+    /// (`user.email`) inside the write transaction, defaulting to `"admin@mega.org"`.
+    pub committer_email: Option<String>,
+    /// Unix timestamp in seconds recorded on emitted reflog entries.
+    pub timestamp: i64,
+    /// Short reflog action tag (e.g. `"update-ref"`).
+    pub action: String,
+    /// Human-readable reflog message body (e.g. `-m <REASON>`).
+    pub message: String,
+}
+
+/// Request payload for an atomic single-transaction `update-ref` execution
+/// (both single argv updates and multi-command `--stdin` batches).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRefBatchRequest {
+    /// Pinned worktree scope (`None` = main worktree, `Some(id)` = linked worktree).
+    pub worktree_id: Option<String>,
+    /// Repository object hash kind captured on the caller thread.
+    pub hash_kind: HashKind,
+    /// Reflog metadata applied to every mutating command in the batch.
+    pub reflog_meta: UpdateRefLogMeta,
+    /// Ordered list of commands to validate and apply atomically.
+    pub commands: Vec<UpdateRefBatchCommand>,
+}
+
+/// Per-command outcome returned in command order on successful commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRefCommandOutcome {
+    /// Prior OID before this command (`None` when created or deleting an absent ref).
+    pub old: Option<String>,
+    /// Resulting OID after this command (`None` when deleted or verifying an absent ref).
+    pub new: Option<String>,
+}
+
+/// Domain rejection returned by [`GitStore::apply_update_ref_batch_atomic`] or
+/// [`GitStore::validate_update_ref_batch`] when a batch fails preconditions.
+///
+/// On ANY rejection, the entire write transaction is aborted with ZERO ref,
+/// reflog, or metadata writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefBatchRejection {
+    CasMismatch {
+        ref_name: String,
+        expected: String,
+        actual: String,
+    },
+    MustNotExist {
+        ref_name: String,
+        actual: String,
+    },
+    DoesNotExist {
+        ref_name: String,
+    },
+    PolicyBlocked {
+        branch: String,
+        policy: String,
+    },
+    CheckedOutElsewhere {
+        ref_name: String,
+        branch: String,
+        worktree: String,
+    },
+    SymbolicRemoteHeadUnsupported {
+        ref_name: String,
+        target: String,
+    },
+    UnbornHeadUnsupported {
+        branch: String,
+    },
+    DuplicateViaSymrefHead {
+        canonical_ref: String,
+    },
+    DuplicateCanonicalRef {
+        canonical_ref: String,
+    },
+    NamespaceConflict {
+        ref_name: String,
+        conflicting: String,
+    },
+    Storage(String),
+}
+
+/// Atomic outcome of [`GitStore::apply_update_ref_batch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateRefBatchOutcome {
+    /// Every command passed alias, guard, D/F, and CAS checks, and all ref
+    /// mutations, branch-metadata cascade deletes, and reflog inserts committed
+    /// atomically inside a single database write transaction.
+    Applied(Vec<UpdateRefCommandOutcome>),
+    /// A batch-level (`failed_index: None`) or command-level (`Some(idx)`)
+    /// precondition failed; the entire write transaction aborted with zero writes.
+    Rejected {
+        failed_index: Option<usize>,
+        rejection: UpdateRefBatchRejection,
+    },
+}
+
 /// Result of an atomic compare-and-swap reference update (`RB-04` AC1–AC3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefCasOutcome {
@@ -919,6 +1091,208 @@ pub(crate) fn validate_worktree_filter(worktree_id: Option<&str>) -> StorageResu
     Ok(())
 }
 
+/// Validate all inputs of an atomic `update-ref` batch before entering a transaction.
+pub(crate) fn validate_update_ref_batch_commands(
+    worktree_id: Option<&str>,
+    commands: &[UpdateRefBatchCommand],
+) -> StorageResult<()> {
+    validate_worktree_filter(worktree_id)?;
+    for cmd in commands {
+        match &cmd.target {
+            UpdateRefBatchTarget::LocalBranch { name } => {
+                validate_non_empty_identifier(name, "branch name")?;
+            }
+            UpdateRefBatchTarget::RemoteHead { remote } => {
+                validate_non_empty_identifier(remote, "remote")?;
+            }
+            UpdateRefBatchTarget::RemoteBranch { remote, name } => {
+                validate_non_empty_identifier(remote, "remote")?;
+                validate_non_empty_identifier(name, "branch name")?;
+            }
+            UpdateRefBatchTarget::Tag { name } => {
+                validate_non_empty_identifier(name, "tag name")?;
+            }
+            UpdateRefBatchTarget::Head => {}
+        }
+        match &cmd.op {
+            UpdateRefBatchOp::Update { new_oid, expected } => {
+                validate_non_empty_identifier(new_oid, "ref commit OID")?;
+                if let Some(UpdateRefExpected::Exact(old_oid)) = expected {
+                    validate_non_empty_identifier(old_oid, "expected ref commit OID")?;
+                }
+            }
+            UpdateRefBatchOp::Create { new_oid } => {
+                validate_non_empty_identifier(new_oid, "ref commit OID")?;
+            }
+            UpdateRefBatchOp::Delete { expected } | UpdateRefBatchOp::Verify { expected } => {
+                if let Some(UpdateRefExpected::Exact(old_oid)) = expected {
+                    validate_non_empty_identifier(old_oid, "expected ref commit OID")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed boolean parse for `protect` / `archive` branch metadata flags,
+/// matching `crate::internal::metadata::MetadataKv`.
+#[cfg(feature = "storage-redb")]
+pub(crate) fn metadata_flag_truthy_fail_closed(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
+    )
+}
+
+/// Build the exact missing-`HEAD` diagnostic used by `Head::current_for_scope_result_with_store`.
+pub(crate) fn missing_local_head_detail(worktree_id: Option<&str>) -> String {
+    match worktree_id {
+        Some(id)
+            if crate::internal::worktree_registry::registry_knows_linked_worktree(id)
+                == Some(false) =>
+        {
+            format!(
+                "corrupt reference 'HEAD': this linked worktree's identity '{id}' is not in the worktree registry, so \
+                 it has no HEAD of its own — run `libra worktree repair --confirm` from \
+                 the main worktree to restore it"
+            )
+        }
+        _ => format!(
+            "corrupt reference 'HEAD': HEAD reference is missing from storage for worktree '{}'; restore this worktree's HEAD reference before retrying",
+            worktree_id.unwrap_or("main")
+        ),
+    }
+}
+
+/// Validate a stored direct HEAD OID against the repository's explicit `hash_kind`.
+pub(crate) fn validate_stored_head_oid(
+    raw: &str,
+    hash_kind: HashKind,
+    ref_name: &str,
+    what: &str,
+) -> Result<(), UpdateRefBatchRejection> {
+    crate::internal::object_format::parse_hex_for_kind(hash_kind, raw)
+        .map(|_| ())
+        .map_err(|err| {
+            UpdateRefBatchRejection::Storage(format!(
+                "corrupt reference '{ref_name}': invalid {what}: {err}"
+            ))
+        })
+}
+
+/// Compare `current` against an optional CAS expectation inside an atomic `update-ref` batch.
+pub(crate) fn update_ref_check_cas(
+    full_ref: &str,
+    expected: Option<&UpdateRefExpected>,
+    current: &Option<String>,
+    hash_kind: HashKind,
+) -> Result<(), UpdateRefBatchRejection> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    match (expected, current) {
+        (UpdateRefExpected::MustNotExist, Some(actual)) => {
+            Err(UpdateRefBatchRejection::MustNotExist {
+                ref_name: full_ref.to_string(),
+                actual: actual.clone(),
+            })
+        }
+        (UpdateRefExpected::MustNotExist, None) => Ok(()),
+        (UpdateRefExpected::Exact(want), actual) if actual.as_deref() != Some(want.as_str()) => {
+            Err(UpdateRefBatchRejection::CasMismatch {
+                ref_name: full_ref.to_string(),
+                expected: want.clone(),
+                actual: actual
+                    .clone()
+                    .unwrap_or_else(|| ObjectHash::zero_str(hash_kind)),
+            })
+        }
+        (UpdateRefExpected::Exact(_), _) => Ok(()),
+    }
+}
+
+/// Check `verify` expectation (`None` => must exist; `Some(exp)` => CAS check).
+pub(crate) fn update_ref_check_verify(
+    full_ref: &str,
+    expected: Option<&UpdateRefExpected>,
+    current: &Option<String>,
+    hash_kind: HashKind,
+) -> Result<(), UpdateRefBatchRejection> {
+    let Some(expected) = expected else {
+        if current.is_none() {
+            return Err(UpdateRefBatchRejection::DoesNotExist {
+                ref_name: full_ref.to_string(),
+            });
+        }
+        return Ok(());
+    };
+    update_ref_check_cas(full_ref, Some(expected), current, hash_kind)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BatchCanonicalRef {
+    LocalBranch(String),
+    DetachedHead,
+    RemoteHead(String),
+    RemoteBranch(String, String),
+    Tag(String),
+}
+
+impl BatchCanonicalRef {
+    fn display_name(&self) -> String {
+        match self {
+            Self::LocalBranch(name) => format!("refs/heads/{name}"),
+            Self::DetachedHead => REFLOG_HEAD_REF_NAME.to_string(),
+            Self::RemoteHead(remote) => format!("refs/remotes/{remote}/HEAD"),
+            Self::RemoteBranch(remote, name) => format!("refs/remotes/{remote}/{name}"),
+            Self::Tag(name) => format!("refs/tags/{name}"),
+        }
+    }
+}
+
+/// Check that no two commands in `commands` alias the same underlying canonical
+/// ref (including `HEAD` aliasing `refs/heads/<current>` under attached HEAD).
+pub(crate) fn update_ref_check_canonical_aliases(
+    commands: &[UpdateRefBatchCommand],
+    scoped_head: Option<&RefTarget>,
+) -> Result<(), UpdateRefBatchRejection> {
+    let mut seen: HashMap<BatchCanonicalRef, bool> = HashMap::new();
+    for cmd in commands {
+        let (canonical, via_head) = match &cmd.target {
+            UpdateRefBatchTarget::LocalBranch { name } => {
+                (BatchCanonicalRef::LocalBranch(name.clone()), false)
+            }
+            UpdateRefBatchTarget::RemoteHead { remote } => {
+                (BatchCanonicalRef::RemoteHead(remote.clone()), false)
+            }
+            UpdateRefBatchTarget::RemoteBranch { remote, name } => (
+                BatchCanonicalRef::RemoteBranch(remote.clone(), name.clone()),
+                false,
+            ),
+            UpdateRefBatchTarget::Tag { name } => (BatchCanonicalRef::Tag(name.clone()), false),
+            UpdateRefBatchTarget::Head => match scoped_head {
+                Some(RefTarget::Symbolic(branch_name)) => {
+                    (BatchCanonicalRef::LocalBranch(branch_name.clone()), true)
+                }
+                Some(RefTarget::Direct(_)) => (BatchCanonicalRef::DetachedHead, false),
+                None => {
+                    return Err(UpdateRefBatchRejection::Storage(
+                        "missing HEAD snapshot for canonical alias check".to_string(),
+                    ));
+                }
+            },
+        };
+        if let Some(prev_via_head) = seen.insert(canonical.clone(), via_head) {
+            let canonical_ref = canonical.display_name();
+            if prev_via_head || via_head {
+                return Err(UpdateRefBatchRejection::DuplicateViaSymrefHead { canonical_ref });
+            }
+            return Err(UpdateRefBatchRejection::DuplicateCanonicalRef { canonical_ref });
+        }
+    }
+    Ok(())
+}
+
 /// Object-safe core Git reference, reflog, and bridge publication store
 /// abstraction backed by SQLite or `redb 5.0` (`ADR-RB-04` #1, `RB-04`).
 #[async_trait]
@@ -1039,6 +1413,43 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         &self,
         req: &RenameBranchRequest,
     ) -> StorageResult<RenameBranchOutcome>;
+
+    /// Validate an `update-ref` batch against a single read snapshot without
+    /// acquiring a write lock (`update-ref --stdin` `prepare` phase).
+    ///
+    /// Checks live scoped `HEAD`, canonical alias dedup, checked-out-elsewhere
+    /// worktree guards, fail-closed branch `protect`/`archive` metadata,
+    /// symbolic remote HEAD rejection, unborn attached `HEAD` rejection,
+    /// compare-and-swap / `verify` expectations, and post-batch local branch
+    /// D/F namespace exclusivity. Returns `Ok(None)` when valid, or
+    /// `Ok(Some((failed_index, rejection)))` on the first failing precondition.
+    async fn validate_update_ref_batch(
+        &self,
+        worktree_id: Option<&str>,
+        hash_kind: HashKind,
+        commands: &[UpdateRefBatchCommand],
+    ) -> StorageResult<Option<(Option<usize>, UpdateRefBatchRejection)>>;
+
+    /// Atomically validate and apply an `update-ref` batch (single argv update
+    /// or multi-command `--stdin` batch) inside ONE single database write
+    /// transaction.
+    ///
+    /// Inside the exclusive write transaction:
+    /// 1. Resolves live scoped `HEAD` and checks canonical alias exclusivity.
+    /// 2. Enforces checked-out-elsewhere worktree guards and fail-closed
+    ///    `metadata_kv` `protect`/`archive` guards against the SAME live
+    ///    transaction (zero TOCTOU window).
+    /// 3. Validates every ref's CAS / `verify` expectation, unborn attached
+    ///    `HEAD` rules, symbolic remote HEAD rejection, and post-batch D/F
+    ///    namespace exclusivity.
+    /// 4. Applies ALL ref writes/deletes, local-branch metadata cascade
+    ///    deletes, per-ref generation bumps, and reflog inserts, committing
+    ///    ONLY if every command succeeds; any rejection or error aborts the
+    ///    write transaction with zero persisted mutations and zero compensation.
+    async fn apply_update_ref_batch_atomic(
+        &self,
+        req: &UpdateRefBatchRequest,
+    ) -> StorageResult<UpdateRefBatchOutcome>;
 
     /// List reflog entries for `(ref_name, worktree_id)` ordered newest-first
     /// (`id DESC`, matching `HEAD@{0}` at index 0).
@@ -2620,7 +3031,9 @@ mod tests {
             (WRITERS as u64) * MIN_INCREMENTS_PER_WRITER
         );
 
-        fs::write(&done_flag, total_applied.to_string()).expect("write done flag with total");
+        let done_tmp = sync_dir.join("done.flag.tmp");
+        fs::write(&done_tmp, total_applied.to_string()).expect("write temp done flag");
+        fs::rename(&done_tmp, &done_flag).expect("publish done flag atomically");
 
         for (id, child) in readers.into_iter().enumerate() {
             let output = child.wait_with_output().expect("wait for reader child");
@@ -4767,5 +5180,1003 @@ mod tests {
                 "{label}: all 3 reflog rows must remain intact"
             );
         }
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn dual_backend_update_ref_batch_atomic_parity() {
+        use std::sync::Arc;
+
+        use tempfile::tempdir;
+
+        use crate::{
+            internal::db::schema::DatabaseRole,
+            storage::{MetadataStore, RedbConfigStore, SqliteConfigStore},
+        };
+
+        let dir = tempdir().expect("create batch parity tempdir");
+        let sqlite_path = dir.path().join("libra.db");
+        let redb_storage = dir.path().join("redb-repo");
+        std::fs::create_dir_all(&redb_storage).expect("mkdir redb-repo");
+        let redb_paths = crate::storage::runtime::init_redb_repository_storage(&redb_storage)
+            .await
+            .expect("init unified redb repo");
+
+        let sqlite_git = SqliteGitStore::create(&sqlite_path)
+            .await
+            .expect("create sqlite git store");
+        let sqlite_meta = SqliteConfigStore::open(&sqlite_path, DatabaseRole::Repository)
+            .await
+            .expect("open sqlite metadata store");
+
+        let redb_git =
+            RedbGitStore::open_read_write(&redb_paths.git_db_path).expect("open redb git store");
+        let redb_meta =
+            RedbConfigStore::open_read_write(&redb_paths.git_db_path, DatabaseRole::Repository)
+                .expect("open redb metadata store");
+
+        type BackendPair = (&'static str, Arc<dyn GitStore>, Arc<dyn MetadataStore>);
+        let backends: [BackendPair; 2] = [
+            ("sqlite", Arc::new(sqlite_git), Arc::new(sqlite_meta)),
+            ("redb", Arc::new(redb_git), Arc::new(redb_meta)),
+        ];
+
+        let c1 = oid(1);
+        let c2 = oid(2);
+        let c3 = oid(3);
+        let log_meta = |msg: &str| UpdateRefLogMeta {
+            committer_name: Some("Tester".to_string()),
+            committer_email: Some("tester@example.com".to_string()),
+            timestamp: 1_795_360_100,
+            action: "update-ref".to_string(),
+            message: msg.to_string(),
+        };
+
+        for (label, git, meta) in &backends {
+            // Seed main, side, guarded, wt-branch, and main/linked HEADs + pre-existing reflogs.
+            let seed_log = make_reflog("refs/heads/main", 0, 1, "commit", "preexisting main", None);
+            let head_seed_log = make_reflog("HEAD", 0, 1, "commit", "preexisting HEAD", None);
+            git.update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(c1.clone())),
+                std::slice::from_ref(&seed_log),
+            )
+            .await
+            .expect("seed main");
+            git.update_ref_cas(
+                &RefKey::LocalHead { worktree_id: None },
+                None,
+                Some(&RefTarget::Symbolic("main".to_string())),
+                std::slice::from_ref(&head_seed_log),
+            )
+            .await
+            .expect("seed main HEAD");
+            git.update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "protected".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(c1.clone())),
+                &[],
+            )
+            .await
+            .expect("seed protected");
+            meta.set_metadata("branch", "protected", "protect", "true", "text")
+                .await
+                .expect("protect branch");
+            git.update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "archived".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(c1.clone())),
+                &[],
+            )
+            .await
+            .expect("seed archived");
+            meta.set_metadata("branch", "archived", "archive", "true", "text")
+                .await
+                .expect("archive branch");
+            git.update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "wt-busy".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(c1.clone())),
+                &[],
+            )
+            .await
+            .expect("seed wt-busy");
+            git.update_ref_cas(
+                &RefKey::LocalHead {
+                    worktree_id: Some("wt-1".to_string()),
+                },
+                None,
+                Some(&RefTarget::Symbolic("wt-busy".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed wt-1 HEAD");
+            git.update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "doomed".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(c1.clone())),
+                &[],
+            )
+            .await
+            .expect("seed doomed");
+            meta.set_metadata("branch", "doomed", "note", "cleanup-me", "text")
+                .await
+                .expect("seed doomed metadata");
+
+            let pre_main_logs = git
+                .list_reflog("refs/heads/main", None, None)
+                .await
+                .expect("pre main logs");
+            let pre_head_logs = git
+                .list_reflog("HEAD", None, None)
+                .await
+                .expect("pre HEAD logs");
+
+            // 1. Failing later CAS command MUST abort the whole batch atomically,
+            //    leaving zero ref changes, zero new reflogs, and pre-existing
+            //    reflogs & branch metadata 100% untouched.
+            let failing_cas = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: log_meta("must-abort-cas"),
+                commands: vec![
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::Head,
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: c2.clone(),
+                            expected: Some(UpdateRefExpected::Exact(c1.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "created-aborted".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Create {
+                            new_oid: c2.clone(),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "doomed".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Delete {
+                            expected: Some(UpdateRefExpected::Exact(c1.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "missing".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Verify {
+                            expected: Some(UpdateRefExpected::Exact(c2.clone())),
+                        },
+                    },
+                ],
+            };
+            let outcome = git
+                .apply_update_ref_batch_atomic(&failing_cas)
+                .await
+                .expect("apply failing cas batch");
+            assert!(
+                matches!(
+                    outcome,
+                    UpdateRefBatchOutcome::Rejected {
+                        failed_index: Some(3),
+                        rejection: UpdateRefBatchRejection::CasMismatch { .. }
+                    }
+                ),
+                "{label}: expected CasMismatch at idx 3, got {outcome:?}"
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("main unchanged"),
+                Some(RefTarget::Direct(c1.clone())),
+                "{label}: main must remain at c1"
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::LocalBranch {
+                    name: "created-aborted".to_string(),
+                })
+                .await
+                .expect("created-aborted absent"),
+                None,
+                "{label}: created-aborted must not exist"
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::LocalBranch {
+                    name: "doomed".to_string(),
+                })
+                .await
+                .expect("doomed preserved"),
+                Some(RefTarget::Direct(c1.clone())),
+                "{label}: doomed must survive failed batch"
+            );
+            assert!(
+                meta.get_metadata("branch", "doomed", "note")
+                    .await
+                    .expect("doomed metadata")
+                    .is_some(),
+                "{label}: doomed metadata must survive failed batch"
+            );
+            assert_eq!(
+                git.list_reflog("refs/heads/main", None, None)
+                    .await
+                    .expect("post main logs"),
+                pre_main_logs,
+                "{label}: pre-existing main reflog entries must be byte-identical"
+            );
+            assert_eq!(
+                git.list_reflog("HEAD", None, None)
+                    .await
+                    .expect("post HEAD logs"),
+                pre_head_logs,
+                "{label}: pre-existing HEAD reflog entries must be byte-identical"
+            );
+            assert!(
+                git.list_reflog("refs/heads/created-aborted", None, None)
+                    .await
+                    .expect("created-aborted logs")
+                    .is_empty(),
+                "{label}: aborted ref must have zero reflogs"
+            );
+
+            // 2. Protected, archived, and checked-out-elsewhere guards reject atomically.
+            for (guard_branch, expected_rej) in [
+                ("protected", "protected"),
+                ("archived", "archived"),
+                ("wt-busy", "wt-1"),
+            ] {
+                let req = UpdateRefBatchRequest {
+                    worktree_id: None,
+                    hash_kind: HashKind::Sha1,
+                    reflog_meta: log_meta("must-abort-guard"),
+                    commands: vec![
+                        UpdateRefBatchCommand {
+                            target: UpdateRefBatchTarget::LocalBranch {
+                                name: "bystander".to_string(),
+                            },
+                            op: UpdateRefBatchOp::Create {
+                                new_oid: c2.clone(),
+                            },
+                        },
+                        UpdateRefBatchCommand {
+                            target: UpdateRefBatchTarget::LocalBranch {
+                                name: guard_branch.to_string(),
+                            },
+                            op: UpdateRefBatchOp::Update {
+                                new_oid: c2.clone(),
+                                expected: Some(UpdateRefExpected::Exact(c1.clone())),
+                            },
+                        },
+                    ],
+                };
+                let val_rej = git
+                    .validate_update_ref_batch(None, HashKind::Sha1, &req.commands)
+                    .await
+                    .expect("validate guard batch");
+                assert!(
+                    val_rej.is_some(),
+                    "{label}/{guard_branch}: validate must reject"
+                );
+                let app = git
+                    .apply_update_ref_batch_atomic(&req)
+                    .await
+                    .expect("apply guard batch");
+                match (expected_rej, &app) {
+                    (
+                        "protected" | "archived",
+                        UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(1),
+                            rejection: UpdateRefBatchRejection::PolicyBlocked { policy, .. },
+                        },
+                    ) => assert_eq!(policy, expected_rej, "{label}"),
+                    (
+                        "wt-1",
+                        UpdateRefBatchOutcome::Rejected {
+                            failed_index: Some(1),
+                            rejection: UpdateRefBatchRejection::CheckedOutElsewhere { worktree, .. },
+                        },
+                    ) => assert_eq!(worktree, "wt-1", "{label}"),
+                    other => panic!("{label}/{guard_branch}: unexpected guard outcome {other:?}"),
+                }
+                assert_eq!(
+                    git.get_ref(&RefKey::LocalBranch {
+                        name: "bystander".to_string(),
+                    })
+                    .await
+                    .expect("bystander absent"),
+                    None,
+                    "{label}/{guard_branch}: bystander must not be created"
+                );
+                assert_eq!(
+                    git.get_ref(&RefKey::LocalBranch {
+                        name: guard_branch.to_string(),
+                    })
+                    .await
+                    .expect("guarded ref unchanged"),
+                    Some(RefTarget::Direct(c1.clone())),
+                    "{label}/{guard_branch}: guarded ref must stay at c1"
+                );
+            }
+
+            // 3. Successful multi-command batch commits refs, reflogs, and branch-delete
+            //    metadata cascade atomically.
+            let ok_req = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: log_meta("atomic-ok"),
+                commands: vec![
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::Head,
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: c2.clone(),
+                            expected: Some(UpdateRefExpected::Exact(c1.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "doomed".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Delete {
+                            expected: Some(UpdateRefExpected::Exact(c1.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::Tag {
+                            name: "v1".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Create {
+                            new_oid: c3.clone(),
+                        },
+                    },
+                ],
+            };
+            assert_eq!(
+                git.validate_update_ref_batch(None, HashKind::Sha1, &ok_req.commands)
+                    .await
+                    .expect("validate ok batch"),
+                None,
+                "{label}: validate ok batch must pass"
+            );
+            let applied = git
+                .apply_update_ref_batch_atomic(&ok_req)
+                .await
+                .expect("apply ok batch");
+            assert_eq!(
+                applied,
+                UpdateRefBatchOutcome::Applied(vec![
+                    UpdateRefCommandOutcome {
+                        old: Some(c1.clone()),
+                        new: Some(c2.clone()),
+                    },
+                    UpdateRefCommandOutcome {
+                        old: Some(c1.clone()),
+                        new: None,
+                    },
+                    UpdateRefCommandOutcome {
+                        old: None,
+                        new: Some(c3.clone()),
+                    },
+                ]),
+                "{label}: applied outcomes must match"
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("main moved"),
+                Some(RefTarget::Direct(c2.clone()))
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::LocalBranch {
+                    name: "doomed".to_string(),
+                })
+                .await
+                .expect("doomed deleted"),
+                None
+            );
+            assert_eq!(
+                meta.get_metadata("branch", "doomed", "note")
+                    .await
+                    .expect("doomed metadata deleted"),
+                None,
+                "{label}: deleting local branch must cascade-delete its metadata_kv rows"
+            );
+            assert_eq!(
+                git.get_ref(&RefKey::Tag {
+                    name: "refs/tags/v1".to_string(),
+                })
+                .await
+                .expect("tag created"),
+                Some(RefTarget::Direct(c3.clone()))
+            );
+            assert_eq!(
+                git.list_reflog("HEAD", None, None)
+                    .await
+                    .expect("HEAD logs")
+                    .len(),
+                2
+            );
+            assert_eq!(
+                git.list_reflog("refs/heads/main", None, None)
+                    .await
+                    .expect("main logs")
+                    .len(),
+                2
+            );
+        }
+    }
+
+    /// Finding #1 & #2 regression: concurrent Redb readers MUST NEVER observe
+    /// a torn/partial multi-ref batch or an ephemeral ref from an aborted batch,
+    /// and pre-existing reflog entries from other writers are NEVER swept up.
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_update_ref_batch_concurrent_readers_never_see_partial_batch() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create redb atomicity tempdir");
+        let redb_paths = crate::storage::runtime::init_redb_repository_storage(dir.path())
+            .await
+            .expect("init unified redb repo");
+        let writer = Arc::new(
+            RedbGitStore::open_read_write(&redb_paths.git_db_path).expect("open redb writer"),
+        );
+        let reader = Arc::new(
+            RedbGitStore::open_read_only(&redb_paths.git_db_path).expect("open redb reader"),
+        );
+
+        let key_a = RefKey::LocalBranch {
+            name: "pair-a".to_string(),
+        };
+        let key_b = RefKey::LocalBranch {
+            name: "pair-b".to_string(),
+        };
+        let key_ephemeral = RefKey::LocalBranch {
+            name: "ephemeral-aborted".to_string(),
+        };
+
+        let init_oid = oid(1);
+        let other_writer_log = make_reflog(
+            "refs/heads/pair-a",
+            0,
+            1,
+            "commit",
+            "unrelated-writer-entry",
+            None,
+        );
+        writer
+            .update_ref_cas(
+                &key_a,
+                None,
+                Some(&RefTarget::Direct(init_oid.clone())),
+                std::slice::from_ref(&other_writer_log),
+            )
+            .await
+            .expect("seed pair-a");
+        writer
+            .update_ref_cas(
+                &key_b,
+                None,
+                Some(&RefTarget::Direct(init_oid.clone())),
+                &[],
+            )
+            .await
+            .expect("seed pair-b");
+
+        let seed_log_id = writer
+            .list_reflog("refs/heads/pair-a", None, None)
+            .await
+            .expect("list pair-a reflog")[0]
+            .id;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&reader);
+            let done_flag = Arc::clone(&done);
+            let ka = key_a.clone();
+            let kb = key_b.clone();
+            let ke = key_ephemeral.clone();
+            reader_handles.push(std::thread::spawn(move || {
+                let mut snapshots = 0usize;
+                while !done_flag.load(Ordering::Relaxed) || snapshots < 16 {
+                    let rtx = r.begin_checked_read_tx().expect("begin read tx");
+                    let a = RedbGitStore::read_ref_in_rtx(&rtx, &ka).expect("read a");
+                    let b = RedbGitStore::read_ref_in_rtx(&rtx, &kb).expect("read b");
+                    let e = RedbGitStore::read_ref_in_rtx(&rtx, &ke).expect("read ephemeral");
+                    drop(rtx);
+                    assert_eq!(
+                        a, b,
+                        "concurrent reader observed torn/partial batch: pair-a={a:?}, pair-b={b:?}"
+                    );
+                    assert_eq!(
+                        e, None,
+                        "concurrent reader observed uncommitted/aborted ref: {e:?}"
+                    );
+                    snapshots += 1;
+                }
+            }));
+        }
+
+        let mut cur_oid = init_oid;
+        for step in 2u64..=30 {
+            let next_oid = oid(step);
+            // Interleave an aborting batch that would mutate pair-a and create ephemeral
+            // before failing CAS on pair-b.
+            let abort_req = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name: Some("Tester".to_string()),
+                    committer_email: Some("t@example.com".to_string()),
+                    timestamp: 1_795_360_000 + step as i64,
+                    action: "update-ref".to_string(),
+                    message: format!("aborted-{step}"),
+                },
+                commands: vec![
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "pair-a".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: next_oid.clone(),
+                            expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "ephemeral-aborted".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Create {
+                            new_oid: next_oid.clone(),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "pair-b".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: next_oid.clone(),
+                            expected: Some(UpdateRefExpected::Exact(oid(9999))),
+                        },
+                    },
+                ],
+            };
+            assert!(matches!(
+                writer
+                    .apply_update_ref_batch_atomic(&abort_req)
+                    .await
+                    .expect("aborted batch"),
+                UpdateRefBatchOutcome::Rejected {
+                    failed_index: Some(2),
+                    rejection: UpdateRefBatchRejection::CasMismatch { .. }
+                }
+            ));
+
+            // Commit a valid paired move of pair-a and pair-b in ONE transaction.
+            let commit_req = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name: Some("Tester".to_string()),
+                    committer_email: Some("t@example.com".to_string()),
+                    timestamp: 1_795_360_000 + step as i64,
+                    action: "update-ref".to_string(),
+                    message: format!("committed-{step}"),
+                },
+                commands: vec![
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "pair-a".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: next_oid.clone(),
+                            expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
+                        },
+                    },
+                    UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch {
+                            name: "pair-b".to_string(),
+                        },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: next_oid.clone(),
+                            expected: Some(UpdateRefExpected::Exact(cur_oid.clone())),
+                        },
+                    },
+                ],
+            };
+            assert!(matches!(
+                writer
+                    .apply_update_ref_batch_atomic(&commit_req)
+                    .await
+                    .expect("commit batch"),
+                UpdateRefBatchOutcome::Applied(_)
+            ));
+            cur_oid = next_oid;
+        }
+
+        done.store(true, Ordering::Relaxed);
+        for handle in reader_handles {
+            handle.join().expect("reader thread panicked");
+        }
+
+        let pair_a_logs = writer
+            .list_reflog("refs/heads/pair-a", None, None)
+            .await
+            .expect("final pair-a logs");
+        assert_eq!(
+            pair_a_logs.len(),
+            30,
+            "must have 1 seed + 29 committed entries and ZERO aborted entries"
+        );
+        assert!(
+            pair_a_logs
+                .iter()
+                .any(|e| e.id == seed_log_id && e.message == "unrelated-writer-entry"),
+            "unrelated pre-existing reflog entry must remain intact"
+        );
+        assert!(
+            !pair_a_logs
+                .iter()
+                .any(|e| e.message.starts_with("aborted-")),
+            "no aborted reflog entry may ever persist"
+        );
+    }
+
+    /// Finding #3 regression: Redb branch protection and cross-worktree checkout
+    /// checks execute inside the SAME WriteTransaction as the ref update, so
+    /// concurrent protect/checkout writes serialize with update-ref (zero TOCTOU).
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_update_ref_guard_and_update_serialized_no_toctou() {
+        use std::sync::Arc;
+
+        use tempfile::tempdir;
+
+        use crate::{
+            internal::db::schema::DatabaseRole,
+            storage::{MetadataStore, RedbConfigStore},
+        };
+
+        let dir = tempdir().expect("create redb TOCTOU tempdir");
+        let redb_paths = crate::storage::runtime::init_redb_repository_storage(dir.path())
+            .await
+            .expect("init unified redb repo");
+        let git = Arc::new(
+            RedbGitStore::open_read_write(&redb_paths.git_db_path).expect("open redb git store"),
+        );
+        let meta = Arc::new(
+            RedbConfigStore::open_read_write(&redb_paths.git_db_path, DatabaseRole::Repository)
+                .expect("open redb config/meta store"),
+        );
+
+        let c1 = oid(1);
+        let c2 = oid(2);
+        let c3 = oid(3);
+
+        // 1. Concurrent `protect=true` vs `update-ref`: after racing, either
+        //    update won first (and a subsequent update MUST be blocked) or
+        //    protect won first (and update MUST be blocked with PolicyBlocked
+        //    and zero reflog writes).
+        for round in 0..10u32 {
+            let branch = format!("race-protect-{round}");
+            let key = RefKey::LocalBranch {
+                name: branch.clone(),
+            };
+            git.update_ref_cas(&key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+                .await
+                .expect("seed race branch");
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let m = Arc::clone(&meta);
+            let br1 = branch.clone();
+            let protect_task = tokio::spawn(async move {
+                b1.wait().await;
+                m.set_metadata("branch", &br1, "protect", "true", "text")
+                    .await
+                    .expect("set protect");
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let g = Arc::clone(&git);
+            let br2 = branch.clone();
+            let c1_cl = c1.clone();
+            let c2_cl = c2.clone();
+            let update_task = tokio::spawn(async move {
+                b2.wait().await;
+                let req = UpdateRefBatchRequest {
+                    worktree_id: None,
+                    hash_kind: HashKind::Sha1,
+                    reflog_meta: UpdateRefLogMeta {
+                        committer_name: Some("Tester".to_string()),
+                        committer_email: Some("t@example.com".to_string()),
+                        timestamp: 1_795_360_200,
+                        action: "update-ref".to_string(),
+                        message: "race".to_string(),
+                    },
+                    commands: vec![UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch { name: br2 },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: c2_cl,
+                            expected: Some(UpdateRefExpected::Exact(c1_cl)),
+                        },
+                    }],
+                };
+                g.apply_update_ref_batch_atomic(&req)
+                    .await
+                    .expect("apply race update")
+            });
+
+            protect_task.await.expect("protect task");
+            let first_outcome = update_task.await.expect("update task");
+            match first_outcome {
+                UpdateRefBatchOutcome::Rejected {
+                    rejection: UpdateRefBatchRejection::PolicyBlocked { policy, .. },
+                    ..
+                } => {
+                    assert_eq!(policy, "protected");
+                    assert_eq!(
+                        git.get_ref(&key).await.expect("ref"),
+                        Some(RefTarget::Direct(c1.clone()))
+                    );
+                    assert!(
+                        git.list_reflog(&format!("refs/heads/{branch}"), None, None)
+                            .await
+                            .expect("reflog")
+                            .is_empty()
+                    );
+                }
+                UpdateRefBatchOutcome::Applied(_) => {
+                    assert_eq!(
+                        git.get_ref(&key).await.expect("ref"),
+                        Some(RefTarget::Direct(c2.clone()))
+                    );
+                }
+                other => panic!("unexpected race outcome: {other:?}"),
+            }
+
+            // Once protect=true has committed, a follow-up update MUST fail with PolicyBlocked.
+            let followup = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name: Some("Tester".to_string()),
+                    committer_email: Some("t@example.com".to_string()),
+                    timestamp: 1_795_360_201,
+                    action: "update-ref".to_string(),
+                    message: "followup".to_string(),
+                },
+                commands: vec![UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::LocalBranch {
+                        name: branch.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: c3.clone(),
+                        expected: None,
+                    },
+                }],
+            };
+            assert!(matches!(
+                git.apply_update_ref_batch_atomic(&followup)
+                    .await
+                    .expect("followup"),
+                UpdateRefBatchOutcome::Rejected {
+                    rejection: UpdateRefBatchRejection::PolicyBlocked { ref policy, .. },
+                    ..
+                } if policy == "protected"
+            ));
+        }
+
+        // 2. Concurrent linked-worktree checkout vs main-worktree update-ref.
+        for round in 0..10u32 {
+            let branch = format!("race-wt-{round}");
+            let key = RefKey::LocalBranch {
+                name: branch.clone(),
+            };
+            let wt_id = format!("wt-race-{round}");
+            let wt_head = RefKey::LocalHead {
+                worktree_id: Some(wt_id.clone()),
+            };
+            git.update_ref_cas(&key, None, Some(&RefTarget::Direct(c1.clone())), &[])
+                .await
+                .expect("seed wt race branch");
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let g1 = Arc::clone(&git);
+            let br1 = branch.clone();
+            let checkout_task = tokio::spawn(async move {
+                b1.wait().await;
+                g1.update_ref_cas(&wt_head, None, Some(&RefTarget::Symbolic(br1)), &[])
+                    .await
+                    .expect("checkout in linked wt");
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let g2 = Arc::clone(&git);
+            let br2 = branch.clone();
+            let c1_cl = c1.clone();
+            let c2_cl = c2.clone();
+            let update_task = tokio::spawn(async move {
+                b2.wait().await;
+                let req = UpdateRefBatchRequest {
+                    worktree_id: None,
+                    hash_kind: HashKind::Sha1,
+                    reflog_meta: UpdateRefLogMeta {
+                        committer_name: Some("Tester".to_string()),
+                        committer_email: Some("t@example.com".to_string()),
+                        timestamp: 1_795_360_300,
+                        action: "update-ref".to_string(),
+                        message: "wt-race".to_string(),
+                    },
+                    commands: vec![UpdateRefBatchCommand {
+                        target: UpdateRefBatchTarget::LocalBranch { name: br2 },
+                        op: UpdateRefBatchOp::Update {
+                            new_oid: c2_cl,
+                            expected: Some(UpdateRefExpected::Exact(c1_cl)),
+                        },
+                    }],
+                };
+                g2.apply_update_ref_batch_atomic(&req)
+                    .await
+                    .expect("apply wt race update")
+            });
+
+            checkout_task.await.expect("checkout task");
+            let first_outcome = update_task.await.expect("update task");
+            match first_outcome {
+                UpdateRefBatchOutcome::Rejected {
+                    rejection: UpdateRefBatchRejection::CheckedOutElsewhere { worktree, .. },
+                    ..
+                } => {
+                    assert_eq!(worktree, wt_id);
+                    assert_eq!(
+                        git.get_ref(&key).await.expect("ref"),
+                        Some(RefTarget::Direct(c1.clone()))
+                    );
+                }
+                UpdateRefBatchOutcome::Applied(_) => {
+                    assert_eq!(
+                        git.get_ref(&key).await.expect("ref"),
+                        Some(RefTarget::Direct(c2.clone()))
+                    );
+                }
+                other => panic!("unexpected wt race outcome: {other:?}"),
+            }
+
+            // Follow-up from main worktree MUST fail with CheckedOutElsewhere.
+            let followup = UpdateRefBatchRequest {
+                worktree_id: None,
+                hash_kind: HashKind::Sha1,
+                reflog_meta: UpdateRefLogMeta {
+                    committer_name: Some("Tester".to_string()),
+                    committer_email: Some("t@example.com".to_string()),
+                    timestamp: 1_795_360_301,
+                    action: "update-ref".to_string(),
+                    message: "wt-followup".to_string(),
+                },
+                commands: vec![UpdateRefBatchCommand {
+                    target: UpdateRefBatchTarget::LocalBranch {
+                        name: branch.clone(),
+                    },
+                    op: UpdateRefBatchOp::Update {
+                        new_oid: c3.clone(),
+                        expected: None,
+                    },
+                }],
+            };
+            assert!(matches!(
+                git.apply_update_ref_batch_atomic(&followup)
+                    .await
+                    .expect("wt followup"),
+                UpdateRefBatchOutcome::Rejected {
+                    rejection: UpdateRefBatchRejection::CheckedOutElsewhere { ref worktree, .. },
+                    ..
+                } if worktree == &wt_id
+            ));
+        }
+    }
+
+    /// Fail-closed check: a damaged Redb repository missing `metadata_kv` MUST
+    /// reject local-branch updates without silently creating an empty
+    /// `metadata_kv` table or writing any ref/reflog.
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn redb_update_ref_missing_metadata_kv_table_fails_closed() {
+        use ::redb::TableHandle;
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("create missing metadata_kv tempdir");
+        let path = dir.path().join("git.redb");
+        let store = RedbGitStore::create(&path).expect("create standalone redb git store");
+        let c1 = oid(1);
+
+        let cmd = UpdateRefBatchCommand {
+            target: UpdateRefBatchTarget::LocalBranch {
+                name: "main".to_string(),
+            },
+            op: UpdateRefBatchOp::Create { new_oid: c1 },
+        };
+        let val = store
+            .validate_update_ref_batch(None, HashKind::Sha1, std::slice::from_ref(&cmd))
+            .await
+            .expect("validate returns Ok(Some(Storage))");
+        assert!(
+            matches!(
+                val,
+                Some((Some(0), UpdateRefBatchRejection::Storage(ref msg)))
+                    if msg.contains("metadata_kv")
+            ),
+            "validate must fail closed when metadata_kv is absent, got {val:?}"
+        );
+
+        let req = UpdateRefBatchRequest {
+            worktree_id: None,
+            hash_kind: HashKind::Sha1,
+            reflog_meta: UpdateRefLogMeta {
+                committer_name: Some("Tester".to_string()),
+                committer_email: Some("t@example.com".to_string()),
+                timestamp: 1_795_360_400,
+                action: "update-ref".to_string(),
+                message: "must-fail".to_string(),
+            },
+            commands: vec![cmd],
+        };
+        let app = store
+            .apply_update_ref_batch_atomic(&req)
+            .await
+            .expect("apply returns Ok(Rejected)");
+        assert!(
+            matches!(
+                app,
+                UpdateRefBatchOutcome::Rejected {
+                    failed_index: Some(0),
+                    rejection: UpdateRefBatchRejection::Storage(ref msg),
+                } if msg.contains("metadata_kv")
+            ),
+            "apply must fail closed when metadata_kv is absent, got {app:?}"
+        );
+        assert_eq!(
+            store
+                .get_ref(&RefKey::LocalBranch {
+                    name: "main".to_string(),
+                })
+                .await
+                .expect("get main"),
+            None
+        );
+
+        // Confirm `metadata_kv` was NOT silently created on disk!
+        let rtx = store.begin_checked_read_tx().expect("begin read tx");
+        let has_metadata = rtx
+            .list_tables()
+            .expect("list tables")
+            .any(|h| h.name() == "metadata_kv");
+        assert!(
+            !has_metadata,
+            "missing metadata_kv must NEVER be recreated on a damaged database"
+        );
     }
 }

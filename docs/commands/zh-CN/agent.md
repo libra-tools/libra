@@ -415,6 +415,19 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 
 工具结果在写出前会 redact：服务端对 `structuredContent` 脱敏，清洗除换行和制表符以外的控制字符，再据此重建文本副本。已知密钥模式被去掉。若 redact 后的结果无法再次解析，服务端返回工具错误 `LBR-AGENT-034`，不会回退到原始结果。完整 JSON-RPC 响应超过 256 KiB 时返回工具错误 `LBR-AGENT-028`。读工具超过 30 秒返回工具错误 `LBR-AGENT-036`，且 `retryable` 为 true。读工具最多在 4 个并发读子进程中执行，每个有 512 MiB 常驻内存预算；检测到超限时会终止子进程，并返回 `LBR-AGENT-028`，原因是 `worker_memory_limit`。在 Windows 上，由操作系统内存限制终止的子进程也可能返回 `LBR-AGENT-037`。超时后服务端先回复再强制终止该子进程，回收完成后才把名额交给下一次读取。
 
+工具调用（`tools/call`）共用传输无关的进程级令牌桶限流：每秒补充 10 次、突发容量 20；超出时不执行工具，直接返回可重试的工具错误 `LBR-AGENT-029`（`retryable: true`）。`ping`、`tools/list`、`server/discover` 与 HTTP `initialize` 不消耗速率配额。
+
+### MCP 工具
+
+| 工具 | 权限 | 说明 |
+|------|------|------|
+| `libra_status` | 只读 | 返回有界的仓库状态，与 `libra --json status` 的 `data` 同源（扫描路径预算 100 000、全部动态数组各至多 1 000 条；仅在发生省略时才出现 `omitted_count`，无省略时与 CLI `data` 形状一致，支持未出生 HEAD 的新仓库）。无参数（`additionalProperties: false`）。 |
+| `libra_diff` | 只读 | 返回脱敏、有界的仓库 diff：参数 `mode`（`worktree` 或 `staged`）与可选仓库相对 `paths`（非法模式或路径逃逸返回 `LBR-AGENT-027`）。单文件新旧字节数之和超过 1 MiB 或行数之和超过 10 000 时省略 patch（`patch_omitted: true`、`omitted_reason: "too_large"`）；MCP diff 不做 rename 检测，改名显示为一删一增。命中全局 patch/文件预算（`omitted_reason = "budget"`、`files_omitted`）或为将完整 JSON-RPC 响应控制在 ≤ 256 KiB 而截断 patch 时，`truncated` 置为 `true`。 |
+
+### 升级说明
+
+自 `2026120201_agent_mcp_store` 仓库 migration 起，新版 `libra` 打开仓库后会推进仓库数据库 schema 版本；旧版 `libra` 打开该仓库会被拒绝并提示 `install a newer Libra binary`。升级前请先停止正在运行的 `libra agent bridge` 进程，升级后不要回退二进制版本。
+
 ## 常用选项
 
 | 标志 | 子命令 | 说明 |

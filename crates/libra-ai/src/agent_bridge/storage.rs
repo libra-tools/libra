@@ -14,7 +14,7 @@
 use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement, Value};
 use sha2::{Digest, Sha256};
 
-use super::protocol::SOURCE_DEEPSEEK_HARNESS;
+use super::ingress::BridgeSource;
 use crate::storage::{
     AgentBridgeCheckpointRecord, AgentBridgeOperationRecord, AgentBridgeSessionRecord,
     AgentBridgeStore, BridgeEventAppendInput, BridgeEventStatus, BridgeLinkSourceType,
@@ -98,24 +98,55 @@ pub async fn open_session<C: ConnectionTrait>(
     agent_id: Option<&str>,
     now_ms: i64,
 ) -> Result<(BridgeSessionRow, bool), DbErr> {
-    let existing = get_session(conn, bridge_session_id).await?;
+    open_session_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        bridge_session_id,
+        repository_id,
+        worktree_id,
+        workspace_id,
+        parent_session_id,
+        agent_id,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn open_session_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+    repository_id: &str,
+    worktree_id: Option<&str>,
+    workspace_id: Option<&str>,
+    parent_session_id: Option<&str>,
+    agent_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(BridgeSessionRow, bool), DbErr> {
+    let existing = get_session_for_source(conn, source, bridge_session_id).await?;
     if let Some(row) = existing {
         // Idempotent open: return the existing row. A scope mismatch is the
         // caller's job to detect before calling (LB-03 checks it fail-closed).
         return Ok((row, false));
     }
 
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT INTO agent_bridge_session \
+    let tables = source.tables();
+    let sql = format!(
+        "INSERT INTO {} \
          (bridge_session_id, source, repository_id, worktree_id, workspace_id, \
           parent_session_id, agent_id, session_state, schema_version, \
           last_event_seq, last_acked_seq, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 1, 0, 0, ?, ?) \
          ON CONFLICT(bridge_session_id) DO NOTHING",
+        tables.session
+    );
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [
             bridge_session_id.into(),
-            SOURCE_DEEPSEEK_HARNESS.into(),
+            source.as_str().into(),
             repository_id.into(),
             worktree_id.map(Value::from).unwrap_or(Value::String(None)),
             workspace_id.map(Value::from).unwrap_or(Value::String(None)),
@@ -127,23 +158,16 @@ pub async fn open_session<C: ConnectionTrait>(
             now_ms.into(),
         ],
     );
-    // ON CONFLICT(bridge_session_id) DO NOTHING makes the open idempotent even
-    // under a concurrent duplicate open: a loser's INSERT matches zero rows
-    // instead of surfacing a raw unique-constraint DbErr, so a client retry
-    // racing the original request gets the existing session back (matching
-    // the documented idempotent contract). `rows_affected()` distinguishes the
-    // winner (1 row inserted -> created) from a loser (0 rows -> not created);
-    // this matters because the caller gates the fail-closed scope check on
-    // `created` — a loser that reported `created: true` would silently attach
-    // to the winner's scope instead of surfacing a scope mismatch.
     let affected = conn.execute_raw(stmt).await?;
     let created = affected.rows_affected() > 0;
 
-    let row = get_session(conn, bridge_session_id).await?.ok_or_else(|| {
-        DbErr::Custom(
-            "bridge session insert was not durable: read-after-write returned no row".into(),
-        )
-    })?;
+    let row = get_session_for_source(conn, source, bridge_session_id)
+        .await?
+        .ok_or_else(|| {
+            DbErr::Custom(
+                "bridge session insert was not durable: read-after-write returned no row".into(),
+            )
+        })?;
     Ok((row, created))
 }
 
@@ -151,13 +175,22 @@ pub async fn get_session<C: ConnectionTrait>(
     conn: &C,
     bridge_session_id: &str,
 ) -> Result<Option<BridgeSessionRow>, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
+    get_session_for_source(conn, BridgeSource::DeepseekHarness, bridge_session_id).await
+}
+
+pub async fn get_session_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+) -> Result<Option<BridgeSessionRow>, DbErr> {
+    let sql = format!(
         "SELECT bridge_session_id, repository_id, worktree_id, workspace_id, \
                 parent_session_id, agent_id, session_state, last_event_seq, last_acked_seq \
-         FROM agent_bridge_session WHERE bridge_session_id = ?",
-        [bridge_session_id.into()],
+         FROM {} WHERE bridge_session_id = ?",
+        source.tables().session
     );
+    let stmt =
+        Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [bridge_session_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     Ok(rows.into_iter().next().map(|row| BridgeSessionRow {
         bridge_session_id: row
@@ -195,10 +228,30 @@ pub async fn set_session_state<C: ConnectionTrait>(
     state: &str,
     now_ms: i64,
 ) -> Result<(), DbErr> {
+    set_session_state_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        bridge_session_id,
+        state,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn set_session_state_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+    state: &str,
+    now_ms: i64,
+) -> Result<(), DbErr> {
+    let sql = format!(
+        "UPDATE {} SET session_state = ?, updated_at = ? WHERE bridge_session_id = ?",
+        source.tables().session
+    );
     let stmt = Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_session SET session_state = ?, updated_at = ? \
-         WHERE bridge_session_id = ?",
+        &sql,
         [state.into(), now_ms.into(), bridge_session_id.into()],
     );
     conn.execute_raw(stmt).await?;
@@ -212,11 +265,32 @@ pub async fn mark_acked<C: ConnectionTrait>(
     seq: i64,
     now_ms: i64,
 ) -> Result<(), DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_session \
+    mark_acked_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        bridge_session_id,
+        seq,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn mark_acked_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+    seq: i64,
+    now_ms: i64,
+) -> Result<(), DbErr> {
+    let sql = format!(
+        "UPDATE {} \
          SET last_acked_seq = MAX(last_acked_seq, ?), updated_at = ? \
          WHERE bridge_session_id = ?",
+        source.tables().session
+    );
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [seq.into(), now_ms.into(), bridge_session_id.into()],
     );
     conn.execute_raw(stmt).await?;
@@ -240,6 +314,36 @@ pub async fn append_events<C: ConnectionTrait>(
     events: &[AppendEvent],
     now_ms: i64,
 ) -> Result<AppendOutcome, DbErr> {
+    append_events_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        bridge_session_id,
+        events,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn append_events_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+    events: &[AppendEvent],
+    now_ms: i64,
+) -> Result<AppendOutcome, DbErr> {
+    let tables = source.tables();
+    let event_table = tables.event.ok_or_else(|| {
+        DbErr::Custom(format!(
+            "bridge source '{}' does not have an event table",
+            source.as_str()
+        ))
+    })?;
+    let insert_sql = format!(
+        "INSERT INTO {event_table} \
+         (bridge_session_id, event_seq, event_type, payload_sha256, payload, operation_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(bridge_session_id, event_seq) DO NOTHING"
+    );
     let mut statuses = Vec::with_capacity(events.len());
     for ev in events {
         // Validate bounded payload before any write (GC-LB-11 / ADR-LB-03).
@@ -253,10 +357,7 @@ pub async fn append_events<C: ConnectionTrait>(
         // and reports 0 affected rows.
         let insert = Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "INSERT INTO agent_bridge_event \
-             (bridge_session_id, event_seq, event_type, payload_sha256, payload, operation_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(bridge_session_id, event_seq) DO NOTHING",
+            &insert_sql,
             [
                 bridge_session_id.into(),
                 ev.event_seq.into(),
@@ -278,7 +379,8 @@ pub async fn append_events<C: ConnectionTrait>(
         }
 
         // Existing row: compare digest to distinguish replay from conflict.
-        let existing = get_event_digest(conn, bridge_session_id, ev.event_seq).await?;
+        let existing =
+            get_event_digest_for_table(conn, event_table, bridge_session_id, ev.event_seq).await?;
         match existing {
             Some(existing_digest) if existing_digest == digest => {
                 statuses.push(EventStatus::Duplicate);
@@ -302,17 +404,21 @@ pub async fn append_events<C: ConnectionTrait>(
         .map(|(e, _)| e.event_seq)
         .max();
     if let Some(seq) = max_present {
-        let stmt = Statement::from_sql_and_values(
-            DatabaseBackend::Sqlite,
-            "UPDATE agent_bridge_session \
+        let update_sql = format!(
+            "UPDATE {} \
              SET last_event_seq = MAX(last_event_seq, ?), updated_at = ? \
              WHERE bridge_session_id = ?",
+            tables.session
+        );
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            &update_sql,
             [seq.into(), now_ms.into(), bridge_session_id.into()],
         );
         conn.execute_raw(stmt).await?;
     }
 
-    let last_acked = get_session(conn, bridge_session_id)
+    let last_acked = get_session_for_source(conn, source, bridge_session_id)
         .await?
         .map(|s| s.last_acked_seq)
         .unwrap_or(0);
@@ -331,15 +437,18 @@ pub struct AppendEvent {
     pub operation_id: Option<String>,
 }
 
-async fn get_event_digest<C: ConnectionTrait>(
+async fn get_event_digest_for_table<C: ConnectionTrait>(
     conn: &C,
+    event_table: &str,
     bridge_session_id: &str,
     event_seq: i64,
 ) -> Result<Option<String>, DbErr> {
+    let sql = format!(
+        "SELECT payload_sha256 FROM {event_table} WHERE bridge_session_id = ? AND event_seq = ?"
+    );
     let stmt = Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
-        "SELECT payload_sha256 FROM agent_bridge_event \
-         WHERE bridge_session_id = ? AND event_seq = ?",
+        &sql,
         [bridge_session_id.into(), event_seq.into()],
     );
     let rows = conn.query_all_raw(stmt).await?;
@@ -355,12 +464,25 @@ pub async fn last_accepted_seq<C: ConnectionTrait>(
     conn: &C,
     bridge_session_id: &str,
 ) -> Result<i64, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT COALESCE(MAX(event_seq), 0) AS last_seq FROM agent_bridge_event \
-         WHERE bridge_session_id = ?",
-        [bridge_session_id.into()],
+    last_accepted_seq_for_source(conn, BridgeSource::DeepseekHarness, bridge_session_id).await
+}
+
+pub async fn last_accepted_seq_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+) -> Result<i64, DbErr> {
+    let event_table = source.tables().event.ok_or_else(|| {
+        DbErr::Custom(format!(
+            "bridge source '{}' does not have an event table",
+            source.as_str()
+        ))
+    })?;
+    let sql = format!(
+        "SELECT COALESCE(MAX(event_seq), 0) AS last_seq FROM {event_table} WHERE bridge_session_id = ?"
     );
+    let stmt =
+        Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [bridge_session_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     Ok(rows
         .into_iter()
@@ -377,12 +499,25 @@ pub async fn contiguous_acked_seq<C: ConnectionTrait>(
     conn: &C,
     bridge_session_id: &str,
 ) -> Result<i64, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT event_seq FROM agent_bridge_event \
-         WHERE bridge_session_id = ? ORDER BY event_seq ASC",
-        [bridge_session_id.into()],
+    contiguous_acked_seq_for_source(conn, BridgeSource::DeepseekHarness, bridge_session_id).await
+}
+
+pub async fn contiguous_acked_seq_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+) -> Result<i64, DbErr> {
+    let event_table = source.tables().event.ok_or_else(|| {
+        DbErr::Custom(format!(
+            "bridge source '{}' does not have an event table",
+            source.as_str()
+        ))
+    })?;
+    let sql = format!(
+        "SELECT event_seq FROM {event_table} WHERE bridge_session_id = ? ORDER BY event_seq ASC"
     );
+    let stmt =
+        Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [bridge_session_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     let mut expect = 1i64;
     for row in rows {
@@ -443,13 +578,43 @@ pub async fn upsert_operation<C: ConnectionTrait>(
     workspace_id: Option<&str>,
     now_ms: i64,
 ) -> Result<(bool, Option<ExistingOperation>), DbErr> {
-    let insert = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT INTO agent_bridge_operation \
+    upsert_operation_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        operation_id,
+        bridge_session_id,
+        method,
+        params_digest,
+        repository_id,
+        workspace_id,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_operation_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+    bridge_session_id: &str,
+    method: &str,
+    params_digest: &str,
+    repository_id: &str,
+    workspace_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(bool, Option<ExistingOperation>), DbErr> {
+    let table = source.tables().operation;
+    let insert_sql = format!(
+        "INSERT INTO {table} \
          (operation_id, bridge_session_id, method, params_digest, repository_id, workspace_id, \
           status, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?) \
-         ON CONFLICT(operation_id) DO NOTHING",
+         ON CONFLICT(operation_id) DO NOTHING"
+    );
+    let insert = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &insert_sql,
         [
             operation_id.into(),
             bridge_session_id.into(),
@@ -464,12 +629,12 @@ pub async fn upsert_operation<C: ConnectionTrait>(
     if affected.rows_affected() > 0 {
         return Ok((true, None));
     }
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
+    let select_sql = format!(
         "SELECT method, params_digest, bridge_session_id, repository_id \
-         FROM agent_bridge_operation WHERE operation_id = ?",
-        [operation_id.into()],
+         FROM {table} WHERE operation_id = ?"
     );
+    let stmt =
+        Statement::from_sql_and_values(DatabaseBackend::Sqlite, &select_sql, [operation_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     let existing = rows.into_iter().next().and_then(|row| {
         Some(ExistingOperation {
@@ -494,10 +659,33 @@ pub async fn finish_operation_if_not_started<C: ConnectionTrait>(
     result_digest: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, DbErr> {
+    finish_operation_if_not_started_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        operation_id,
+        status,
+        result_digest,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn finish_operation_if_not_started_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+    status: &str,
+    result_digest: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "UPDATE {} SET status = ?, result_digest = ?, completed_at = ? \
+         WHERE operation_id = ? AND status = 'pending' AND result_digest IS NULL",
+        source.tables().operation
+    );
     let stmt = Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_operation SET status = ?, result_digest = ?, completed_at = ? \
-         WHERE operation_id = ? AND status = 'pending' AND result_digest IS NULL",
+        &sql,
         [
             status.into(),
             result_digest
@@ -523,15 +711,38 @@ pub async fn finish_operation_unless_terminal<C: ConnectionTrait>(
     result_digest: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_operation SET status = ?, result_digest = ?, completed_at = ? \
+    finish_operation_unless_terminal_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        operation_id,
+        status,
+        result_digest,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn finish_operation_unless_terminal_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+    status: &str,
+    result_digest: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "UPDATE {} SET status = ?, result_digest = ?, completed_at = ? \
          WHERE operation_id = ? AND NOT (
              method IN ('commit.create', 'checkpoint.restore', 'review.run', \
                         'vcs.stage', 'vcs.unstage', 'vcs.commit') \
              AND CASE WHEN json_valid(result_digest) THEN \
                  json_type(result_digest, '$.vcsWriteOutcome') IS NOT NULL \
                  ELSE 0 END)",
+        source.tables().operation
+    );
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [
             status.into(),
             result_digest
@@ -556,15 +767,29 @@ pub async fn fail_operation_keep_result<C: ConnectionTrait>(
     operation_id: &str,
     now_ms: i64,
 ) -> Result<bool, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_operation SET status = 'failed', completed_at = ? \
+    fail_operation_keep_result_for_source(conn, BridgeSource::DeepseekHarness, operation_id, now_ms)
+        .await
+}
+
+pub async fn fail_operation_keep_result_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+    now_ms: i64,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "UPDATE {} SET status = 'failed', completed_at = ? \
          WHERE operation_id = ? AND status <> 'applied' AND NOT (
              method IN ('commit.create', 'checkpoint.restore', 'review.run', \
                         'vcs.stage', 'vcs.unstage', 'vcs.commit') \
              AND CASE WHEN json_valid(result_digest) THEN \
                  json_type(result_digest, '$.vcsWriteOutcome') IS NOT NULL \
                  ELSE 0 END)",
+        source.tables().operation
+    );
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [now_ms.into(), operation_id.into()],
     );
     let result = conn.execute_raw(stmt).await?;
@@ -579,9 +804,25 @@ pub async fn finish_operation_terminal<C: ConnectionTrait>(
     result_digest: &str,
     now_ms: i64,
 ) -> Result<bool, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "UPDATE agent_bridge_operation \
+    finish_operation_terminal_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        operation_id,
+        result_digest,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn finish_operation_terminal_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+    result_digest: &str,
+    now_ms: i64,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "UPDATE {} \
          SET status = 'failed', result_digest = ?, completed_at = ? \
          WHERE operation_id = ? AND NOT (
              method IN ('commit.create', 'checkpoint.restore', 'review.run', \
@@ -589,6 +830,11 @@ pub async fn finish_operation_terminal<C: ConnectionTrait>(
              AND CASE WHEN json_valid(result_digest) THEN \
                  json_type(result_digest, '$.vcsWriteOutcome') IS NOT NULL \
                  ELSE 0 END)",
+        source.tables().operation
+    );
+    let stmt = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [result_digest.into(), now_ms.into(), operation_id.into()],
     );
     let result = conn.execute_raw(stmt).await?;
@@ -599,11 +845,19 @@ pub async fn get_operation_status<C: ConnectionTrait>(
     conn: &C,
     operation_id: &str,
 ) -> Result<Option<String>, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT status FROM agent_bridge_operation WHERE operation_id = ?",
-        [operation_id.into()],
+    get_operation_status_for_source(conn, BridgeSource::DeepseekHarness, operation_id).await
+}
+
+pub async fn get_operation_status_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+) -> Result<Option<String>, DbErr> {
+    let sql = format!(
+        "SELECT status FROM {} WHERE operation_id = ?",
+        source.tables().operation
     );
+    let stmt = Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [operation_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     Ok(rows
         .into_iter()
@@ -616,11 +870,19 @@ pub async fn get_operation_created_at<C: ConnectionTrait>(
     conn: &C,
     operation_id: &str,
 ) -> Result<Option<i64>, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT created_at FROM agent_bridge_operation WHERE operation_id = ?",
-        [operation_id.into()],
+    get_operation_created_at_for_source(conn, BridgeSource::DeepseekHarness, operation_id).await
+}
+
+pub async fn get_operation_created_at_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+) -> Result<Option<i64>, DbErr> {
+    let sql = format!(
+        "SELECT created_at FROM {} WHERE operation_id = ?",
+        source.tables().operation
     );
+    let stmt = Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [operation_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     Ok(rows
         .into_iter()
@@ -655,12 +917,19 @@ pub async fn get_operation_result<C: ConnectionTrait>(
     conn: &C,
     operation_id: &str,
 ) -> Result<Option<OperationResult>, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "SELECT status, result_digest, method \
-         FROM agent_bridge_operation WHERE operation_id = ?",
-        [operation_id.into()],
+    get_operation_result_for_source(conn, BridgeSource::DeepseekHarness, operation_id).await
+}
+
+pub async fn get_operation_result_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    operation_id: &str,
+) -> Result<Option<OperationResult>, DbErr> {
+    let sql = format!(
+        "SELECT status, result_digest, method FROM {} WHERE operation_id = ?",
+        source.tables().operation
     );
+    let stmt = Statement::from_sql_and_values(DatabaseBackend::Sqlite, &sql, [operation_id.into()]);
     let rows = conn.query_all_raw(stmt).await?;
     Ok(rows.into_iter().next().map(|row| {
         let status = row.try_get::<String>("", "status").unwrap_or_default();
@@ -743,24 +1012,53 @@ pub async fn insert_link<C: ConnectionTrait>(
     singularity: LinkSingularity,
     now_ms: i64,
 ) -> Result<LinkOutcome, DbErr> {
+    insert_link_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        bridge_session_id,
+        source_type,
+        source_id,
+        target_type,
+        target_id,
+        singularity,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_link_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    bridge_session_id: &str,
+    source_type: &str,
+    source_id: &str,
+    target_type: &str,
+    target_id: &str,
+    singularity: LinkSingularity,
+    now_ms: i64,
+) -> Result<LinkOutcome, DbErr> {
+    let table = source.tables().link;
     if singularity != LinkSingularity::Multi {
         // Singular relation: an already-recorded target decides the outcome
         // before anything is written.
-        let (sql, values): (&str, Vec<Value>) = match singularity {
+        let (sql, values): (String, Vec<Value>) = match singularity {
             LinkSingularity::BySource => (
-                "SELECT target_id FROM agent_bridge_link WHERE source_type = ? AND source_id = ?",
+                format!("SELECT target_id FROM {table} WHERE source_type = ? AND source_id = ?"),
                 vec![source_type.into(), source_id.into()],
             ),
             _ => (
-                "SELECT target_id FROM agent_bridge_link \
-                 WHERE source_type = ? AND source_id = ? AND target_type = ?",
+                format!(
+                    "SELECT target_id FROM {table} \
+                     WHERE source_type = ? AND source_id = ? AND target_type = ?"
+                ),
                 vec![source_type.into(), source_id.into(), target_type.into()],
             ),
         };
         let rows = conn
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
-                sql,
+                &sql,
                 values,
             ))
             .await?;
@@ -778,12 +1076,15 @@ pub async fn insert_link<C: ConnectionTrait>(
             });
         }
     }
-    let insert = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT INTO agent_bridge_link \
+    let insert_sql = format!(
+        "INSERT INTO {table} \
          (bridge_session_id, source_type, source_id, target_type, target_id, created_at) \
          VALUES (?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(source_type, source_id, target_type, target_id) DO NOTHING",
+         ON CONFLICT(source_type, source_id, target_type, target_id) DO NOTHING"
+    );
+    let insert = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &insert_sql,
         [
             bridge_session_id.into(),
             source_type.into(),
@@ -811,12 +1112,37 @@ pub async fn insert_checkpoint<C: ConnectionTrait>(
     target_oid: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, DbErr> {
-    let insert = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "INSERT INTO agent_bridge_checkpoint \
+    insert_checkpoint_for_source(
+        conn,
+        BridgeSource::DeepseekHarness,
+        checkpoint_id,
+        bridge_session_id,
+        agent_checkpoint_id,
+        target_oid,
+        now_ms,
+    )
+    .await
+}
+
+pub async fn insert_checkpoint_for_source<C: ConnectionTrait>(
+    conn: &C,
+    source: BridgeSource,
+    checkpoint_id: &str,
+    bridge_session_id: &str,
+    agent_checkpoint_id: Option<&str>,
+    target_oid: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, DbErr> {
+    let sql = format!(
+        "INSERT INTO {} \
          (checkpoint_id, bridge_session_id, agent_checkpoint_id, target_oid, created_at) \
          VALUES (?, ?, ?, ?, ?) \
          ON CONFLICT(checkpoint_id) DO NOTHING",
+        source.tables().checkpoint
+    );
+    let insert = Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        &sql,
         [
             checkpoint_id.into(),
             bridge_session_id.into(),

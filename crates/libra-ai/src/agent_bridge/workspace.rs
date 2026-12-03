@@ -18,10 +18,8 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::{
-    ingress::BridgeContext,
-    protocol::{
-        BridgeError, BridgeRequest, BridgeResponse, JSONRPC_VERSION, SOURCE_DEEPSEEK_HARNESS,
-    },
+    ingress::{BridgeContext, BridgeSource},
+    protocol::{BridgeError, BridgeRequest, BridgeResponse, JSONRPC_VERSION},
     provenance::{require_param_str, trusted_session_scope},
     storage,
 };
@@ -91,8 +89,8 @@ fn map_workspace_error(err: WorkspaceError, action: &str) -> BridgeError {
 /// (cross-session ownership forgery). Basing the owner on `bridge_session_id`
 /// alone keeps the owner equal to the session identity, which cannot be
 /// aliased by another session (the primary key is unique).
-fn lease_owner_for(session: &storage::BridgeSessionRow) -> String {
-    format!("{SOURCE_DEEPSEEK_HARNESS}:{}", session.bridge_session_id)
+fn lease_owner_for(source: BridgeSource, session: &storage::BridgeSessionRow) -> String {
+    format!("{}:{}", source.as_str(), session.bridge_session_id)
 }
 
 /// Dispatch the workspace lease methods. Returns `None` for a method this
@@ -156,7 +154,7 @@ async fn workspace_claim(
         .unwrap_or(crate::internal::ai::agent_bridge::REQUEST_DEADLINE_SECS as i64 * 1000);
 
     // 3. Derive the lease owner from the session lineage (never self-reported).
-    let lease_owner = lease_owner_for(&session);
+    let lease_owner = lease_owner_for(ctx.source, &session);
 
     // 4. Build the store request. Linked workspaces need a worktree id; a
     //    task workspace owns its own directory. The owner is the bridge actor.
@@ -197,7 +195,7 @@ async fn workspace_renew(
         .unwrap_or(crate::internal::ai::agent_bridge::REQUEST_DEADLINE_SECS as i64 * 1000);
 
     // The lease owner must be derived from this session's lineage.
-    if lease.owner != lease_owner_for(&session) {
+    if lease.owner != lease_owner_for(ctx.source, &session) {
         return Err(BridgeError::scope_mismatch(format!(
             "workspace.renew refused: lease owner '{0}' does not belong to this bridge session",
             lease.owner
@@ -220,7 +218,7 @@ async fn workspace_release(
     let (session, session_id) = trusted_session_scope(ctx, request).await?;
     let lease = lease_from_params(&request.params)?;
 
-    if lease.owner != lease_owner_for(&session) {
+    if lease.owner != lease_owner_for(ctx.source, &session) {
         return Err(BridgeError::scope_mismatch(format!(
             "workspace.release refused: lease owner '{0}' does not belong to this bridge session",
             lease.owner

@@ -112,8 +112,9 @@ pub async fn record_links(
     now_ms: i64,
 ) -> Result<(), BridgeError> {
     for link in links {
-        let outcome = storage::insert_link(
+        let outcome = storage::insert_link_for_source(
             &ctx.conn,
+            ctx.source,
             session_id,
             link.source_type,
             link.source_id,
@@ -166,7 +167,7 @@ pub async fn trusted_session_scope(
     request: &BridgeRequest,
 ) -> Result<(storage::BridgeSessionRow, String), BridgeError> {
     let session_id = require_param_str(&request.params, "session_id")?;
-    let row = storage::get_session(&ctx.conn, &session_id)
+    let row = storage::get_session_for_source(&ctx.conn, ctx.source, &session_id)
         .await
         .map_err(|error| {
             crate::internal::ai::agent_bridge::vcs::internal_hiding_host_paths(

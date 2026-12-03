@@ -165,9 +165,9 @@ pub(crate) struct ProbeOutcome {
 }
 
 /// Derive the probe roots from the positive pathspecs (§B.3.1.1) —
-/// workdir-relative, `""` meaning the repository root. Case-folded or
-/// otherwise unnarrowable specs conservatively fall back to the root;
-/// redundant nested roots are removed.
+/// workdir-relative, `""` meaning the repository root. Case-folded specs
+/// narrow to their literal cwd prefix when present and conservatively fall
+/// back to the root otherwise; redundant nested roots are removed.
 pub(crate) fn pathspec_probe_roots(pathspecs: Option<&PathspecSet>) -> Vec<PathBuf> {
     let Some(set) = pathspecs else {
         return vec![PathBuf::new()];
@@ -178,11 +178,12 @@ pub(crate) fn pathspec_probe_roots(pathspecs: Option<&PathspecSet>) -> Vec<PathB
     }
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in set.positive_depth_roots() {
-        if root.icase() {
+        let safe_root = root.safe_case_sensitive_root();
+        if safe_root.as_os_str().is_empty() {
             // Cannot narrow safely on a case-sensitive FS: probe everything.
             return vec![PathBuf::new()];
         }
-        roots.push(root.path().to_path_buf());
+        roots.push(safe_root);
     }
     roots.sort();
     roots.dedup();
@@ -753,9 +754,11 @@ pub(crate) fn collapse_untracked_markers(
     // A path is collapsible only when the root that governs it was walked
     // to completion (§B.3.2 per-root Complete/Truncated/IoBlocked).
     let under_complete_root = |path: &Path| -> bool {
-        complete_roots
-            .iter()
-            .any(|root| root.as_os_str().is_empty() || path.starts_with(root))
+        complete_roots.iter().any(|root| {
+            root.as_os_str().is_empty()
+                || (root == Path::new(".") && !path.starts_with(".."))
+                || path.starts_with(root)
+        })
     };
     unstaged_new.retain(|entry| {
         if !under_complete_root(Path::new(entry.to_string_lossy().trim_end_matches('/'))) {

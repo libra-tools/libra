@@ -97,7 +97,7 @@ structured report is always present.
 | --- | --- | --- | --- | --- |
 | `129` | `LBR-CLI-001` | `cli` | Unknown command | `libra wat` |
 | `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) exit `128` — see the notes below the table |
-| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision or an object that is not a commit ; `update-ref` fatals exit `128` instead — see the note below the table |
+| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision, a non-commit object for `HEAD`/`refs/heads/*`/`refs/remotes/*`, or a missing/malformed/dangling tag target for `refs/tags/*` ; `update-ref` fatals exit `128` instead (except out-of-scope `--stdin` refs/`symref-*` which exit `129`) — see the note below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
 | `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`), `init` re-initialization on a repository with an unknown stored `core.objectformat` (read-only no-migration check before layout top-up; never falls back to `sha1`, `IN-13`) |
 | `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote, re-initializing an existing repository with a different `--object-format` (`attempt to reinitialize repository with different hash`, `IN-02`) |
@@ -153,7 +153,7 @@ structured report is always present.
 | `frame` | `LBR-AGENT-026` | `internal` | Bridge method is not in this build's method allowlist (JSON-RPC `-32601`) | invoking `create_intent` or another low-level method over the bridge |
 | `frame` | `LBR-AGENT-027` | `internal` | Bridge method params failed schema/limit validation (JSON-RPC `-32602`) | `event.append` with a batch over 64 events or 256 KiB |
 | `frame` | `LBR-AGENT-028` | `internal` | Bridge request exceeded the v1 frame byte cap (256 KiB) and was refused; an MCP tool result over 256 KiB uses this code; an MCP read worker memory limit uses `worker_memory_limit` | a peer writes an NDJSON line larger than 256 KiB, an MCP tool result exceeds 256 KiB, or read worker memory is exhausted |
-| `frame` | `LBR-AGENT-029` | `internal` | Bridge connection already has the maximum in-flight requests (64) | a peer floods requests without waiting for responses |
+| `frame` | `LBR-AGENT-029` | `internal` | Bridge connection already has the maximum in-flight requests (64), or an MCP tool call exceeded the process rate limit (10 calls/s refill, burst 20) | a peer floods requests without waiting for responses, or MCP `tools/call` requests exceed the rate limit |
 | `frame` | `LBR-AGENT-030` | `internal` | Bridge method is allowlisted but not implemented by this build | invoking a session/workspace method before its card (LB-03..LB-06) ships |
 | `frame` | `LBR-AGENT-031` | `internal` | Bridge protocol major mismatch — the peer's declared major differs from this build's, so every request is refused | a peer speaks protocol `2.x` against this `1.x` bridge |
 | `frame` | `LBR-AGENT-032` | `internal` | Bridge scope conflict — a self-reported/stale repository, worktree, workspace or actor disagrees with the trusted handshake/context (fail-closed) | a peer self-reports a repository id that differs from the bridge's trusted repo |
@@ -339,7 +339,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | `LBR-AGENT-026` | Bridge method is not in this build's method allowlist |
 | `LBR-AGENT-027` | Bridge method params failed schema/limit validation |
 | `LBR-AGENT-028` | Bridge request exceeded the v1 frame byte cap (256 KiB) and was refused; an MCP tool result over 256 KiB uses this code; an MCP read worker memory limit uses `worker_memory_limit` |
-| `LBR-AGENT-029` | Bridge connection already has the maximum in-flight requests (64) |
+| `LBR-AGENT-029` | Bridge connection already has the maximum in-flight requests (64), or an MCP tool call exceeded the process rate limit (10 calls/s refill, burst 20) |
 | `LBR-AGENT-030` | Bridge method is allowlisted but not implemented by this build |
 | `LBR-AGENT-031` | Bridge protocol major mismatch; every request is refused |
 | `LBR-AGENT-032` | Bridge scope conflict; a self-reported/stale scope disagrees with the trusted context |

@@ -533,6 +533,19 @@ The server speaks legacy MCP `2025-11-25` and `2025-06-18`. An unrecognized `pro
 
 Tool results are redacted before they are written. The server redacts `structuredContent`, scrubs control characters other than newline and tab, and rebuilds the text copy from that scrubbed value. Known secret patterns are removed. If that redaction cannot be parsed again, the server returns tool error `LBR-AGENT-034` and does not fall back to the original result. A full JSON-RPC response larger than 256 KiB returns tool error `LBR-AGENT-028`. A read tool that runs longer than 30 s returns tool error `LBR-AGENT-036` with `retryable` set to true. Read tools run in at most 4 concurrent worker processes, each with a 512 MiB resident-memory budget. A detected budget violation ends the worker and returns `LBR-AGENT-028` with reason `worker_memory_limit`; a worker stopped by the Windows OS memory limit may instead return `LBR-AGENT-037`. On a deadline the server replies and kills the worker before another read can take its slot.
 
+Tool calls (`tools/call`) share a transport-agnostic process-level token bucket refilling at 10 calls/s with a burst capacity of 20. Calls beyond the bucket do not execute the tool and return retryable tool error `LBR-AGENT-029` (`retryable: true`). `ping`, `tools/list`, `server/discover`, and stateless HTTP `initialize` do not consume rate-limit tokens.
+
+### MCP tools
+
+| Tool | Access | Description |
+|------|--------|-------------|
+| `libra_status` | Read-only | Return bounded repository status matching `libra --json status` `data` (scan budget 100 000 paths, up to 1 000 entries per dynamic array; `omitted_count` appears only when entries are omitted, so unabridged output has the exact CLI `data` shape, including on an unborn HEAD). Takes no parameters (`additionalProperties: false`). |
+| `libra_diff` | Read-only | Return a bounded, redacted diff for `mode` (`worktree` or `staged`) with optional repository-relative `paths` (invalid mode or escaping path returns `LBR-AGENT-027`). Per-file patches are omitted (`patch_omitted: true`, `omitted_reason: "too_large"`) when old+new bytes exceed 1 MiB or old+new lines exceed 10 000; MCP diff disables rename detection (renames appear as a delete and an add). Under global patch/file budgets (`omitted_reason: "budget"`, `files_omitted`) or when patches are trimmed to keep the full JSON-RPC response ≤ 256 KiB, `truncated` is set to `true`. |
+
+### Upgrade notes
+
+Starting with the `2026120201_agent_mcp_store` repository migration, opening a repository advances its SQLite schema version. Older `libra` binaries will refuse to open the upgraded repository with an `UnsupportedFuture` error (`install a newer Libra binary`). Stop any running `libra agent bridge` processes before upgrading, and do not downgrade the `libra` binary after upgrading a repository.
+
 ## Common Options
 
 | Flag | Subcommand | Description |

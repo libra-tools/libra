@@ -2684,6 +2684,150 @@ async fn read_cascaded_config_entries_strict_from_sources(
     Ok(result)
 }
 
+/// Configuration scope reported by [`read_cascaded_config_values_fail_closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailClosedConfigScope {
+    System,
+    Global,
+    Local,
+}
+
+impl FailClosedConfigScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Global => "global",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Error from a fail-closed cascaded configuration read, carrying the failing
+/// scope (`system`, `global`, or `local`) and underlying detail.
+#[derive(Debug, thiserror::Error)]
+#[error("failed to read {scope} config: {source}", scope = scope.as_str())]
+pub struct FailClosedConfigReadError {
+    pub scope: FailClosedConfigScope,
+    #[source]
+    pub source: anyhow::Error,
+}
+
+/// Read all Git-compatible values for `keys` across `system -> global -> local`
+/// in strict fail-closed mode (ADR-RL-06 / RL-08).
+///
+/// Unlike [`read_cascaded_config_values_strict`] and
+/// [`read_cascaded_config_entries_strict`], this helper NEVER skips unreadable
+/// system/global config databases or global/system databases with a newer
+/// schema. Missing config database files are treated as empty; any existing
+/// database that cannot be inspected, opened, schema-validated, queried, or
+/// decrypted fails closed with the owning [`FailClosedConfigScope`].
+///
+/// Ordering: scopes are evaluated `system -> global -> local`. Within each
+/// scope, keys are emitted in `keys` slice order (e.g. `transfer.hideRefs`
+/// before `<section>.hideRefs`), preserving stored write order within each key
+/// and matching Git section/variable names case-insensitively (while keeping
+/// subsection matching case-sensitive).
+pub async fn read_cascaded_config_values_fail_closed(
+    local_target: LocalIdentityTarget<'_>,
+    keys: &[&str],
+) -> std::result::Result<Vec<(String, FailClosedConfigScope)>, FailClosedConfigReadError> {
+    let system_path = system_config_path();
+    let global_path =
+        global_config_path_without_creation().map_err(|source| FailClosedConfigReadError {
+            scope: FailClosedConfigScope::Global,
+            source,
+        })?;
+    read_cascaded_config_values_fail_closed_from_sources(
+        ProtocolPolicyConfigSources {
+            local: local_target,
+            global: global_path.as_deref(),
+            system: system_path.as_deref(),
+        },
+        keys,
+    )
+    .await
+}
+
+/// Path-parameterized core of [`read_cascaded_config_values_fail_closed`] so
+/// tests can exercise every scope/failure mode without mutating process env.
+pub async fn read_cascaded_config_values_fail_closed_from_sources(
+    sources: ProtocolPolicyConfigSources<'_>,
+    keys: &[&str],
+) -> std::result::Result<Vec<(String, FailClosedConfigScope)>, FailClosedConfigReadError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::new();
+
+    if let Some(path) = sources.system {
+        for &key in keys {
+            let entries = read_config_entries_from_db_path_case_insensitive(
+                path,
+                key,
+                DatabaseRole::SystemConfig,
+            )
+            .await
+            .map_err(|source| FailClosedConfigReadError {
+                scope: FailClosedConfigScope::System,
+                source,
+            })?;
+            for entry in entries {
+                let value = decrypt_strict_config_entry(entry, StrictConfigScope::System)
+                    .await
+                    .map_err(|source| FailClosedConfigReadError {
+                        scope: FailClosedConfigScope::System,
+                        source,
+                    })?;
+                values.push((value, FailClosedConfigScope::System));
+            }
+        }
+    }
+
+    if let Some(path) = sources.global {
+        for &key in keys {
+            let entries = read_config_entries_from_db_path_case_insensitive(
+                path,
+                key,
+                DatabaseRole::GlobalConfig,
+            )
+            .await
+            .map_err(|source| FailClosedConfigReadError {
+                scope: FailClosedConfigScope::Global,
+                source,
+            })?;
+            for entry in entries {
+                let value = decrypt_strict_config_entry(entry, StrictConfigScope::Global)
+                    .await
+                    .map_err(|source| FailClosedConfigReadError {
+                        scope: FailClosedConfigScope::Global,
+                        source,
+                    })?;
+                values.push((value, FailClosedConfigScope::Global));
+            }
+        }
+    }
+
+    for &key in keys {
+        let local_entries = local_config_entries_for_target_case_insensitive(sources.local, key)
+            .await
+            .map_err(|source| FailClosedConfigReadError {
+                scope: FailClosedConfigScope::Local,
+                source,
+            })?;
+        for entry in local_entries {
+            let value = decrypt_strict_config_entry(entry, StrictConfigScope::Local(sources.local))
+                .await
+                .map_err(|source| FailClosedConfigReadError {
+                    scope: FailClosedConfigScope::Local,
+                    source,
+                })?;
+            values.push((value, FailClosedConfigScope::Local));
+        }
+    }
+
+    Ok(values)
+}
+
 /// Read the names of all configuration keys under `prefix` through the strict
 /// local → global → system cascade, without exposing their values.
 ///
@@ -6568,6 +6712,168 @@ mod tests {
             rendered.contains("format.to"),
             "error must name the unreadable config keys: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn cascaded_values_fail_closed_orders_scopes_keys_and_matches_case_insensitively() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let sys_path = tmp.path().join("system.db");
+        let glb_path = tmp.path().join("global.db");
+        let loc_path = tmp.path().join("local.db");
+
+        let sys_db = crate::internal::db::schema::create_configuration_database(
+            &sys_path,
+            DatabaseRole::SystemConfig,
+        )
+        .await
+        .expect("create sys config db");
+        ConfigKv::add_with_conn(&sys_db, "TRANSFER.HIDEREFS", "refs/heads/sys1", false)
+            .await
+            .expect("add sys transfer");
+        ConfigKv::add_with_conn(&sys_db, "Fetch.HideRefs", "!refs/heads/sys1", false)
+            .await
+            .expect("add sys fetch");
+        sys_db.close().await.expect("close sys db");
+
+        let glb_db = crate::internal::db::schema::create_configuration_database(
+            &glb_path,
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        .expect("create glb config db");
+        ConfigKv::add_with_conn(&glb_db, "transfer.hiderefs", "refs/heads/glb1", false)
+            .await
+            .expect("add glb transfer 1");
+        ConfigKv::add_with_conn(&glb_db, "transfer.hideRefs", "refs/heads/glb2", false)
+            .await
+            .expect("add glb transfer 2");
+        glb_db.close().await.expect("close glb db");
+
+        let loc_db = create_database(loc_path.to_str().expect("loc utf8"))
+            .await
+            .expect("create loc db");
+        ConfigKv::add_with_conn(&loc_db, "fetch.hideRefs", "!refs/heads/glb2", false)
+            .await
+            .expect("add loc fetch");
+        ConfigKv::add_with_conn(&loc_db, "transfer.hideRefs", "refs/heads/loc1", false)
+            .await
+            .expect("add loc transfer");
+        loc_db.close().await.expect("close loc db");
+
+        let values = read_cascaded_config_values_fail_closed_from_sources(
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&loc_path),
+                global: Some(&glb_path),
+                system: Some(&sys_path),
+            },
+            &["transfer.hideRefs", "fetch.hideRefs"],
+        )
+        .await
+        .expect("fail-closed cascade should succeed");
+
+        assert_eq!(
+            values,
+            vec![
+                ("refs/heads/sys1".to_string(), FailClosedConfigScope::System),
+                (
+                    "!refs/heads/sys1".to_string(),
+                    FailClosedConfigScope::System
+                ),
+                ("refs/heads/glb1".to_string(), FailClosedConfigScope::Global),
+                ("refs/heads/glb2".to_string(), FailClosedConfigScope::Global),
+                ("refs/heads/loc1".to_string(), FailClosedConfigScope::Local),
+                ("!refs/heads/glb2".to_string(), FailClosedConfigScope::Local),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cascaded_values_fail_closed_rejects_unreadable_system_and_global_and_future_schema() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let missing = tmp.path().join("missing.db");
+        let garbage_sys = tmp.path().join("garbage-sys.db");
+        let garbage_glb = tmp.path().join("garbage-glb.db");
+        let future_glb = tmp.path().join("future-glb.db");
+        std::fs::write(&garbage_sys, "garbage").expect("write garbage sys");
+        std::fs::write(&garbage_glb, "garbage").expect("write garbage glb");
+
+        // Missing files produce empty list (no error).
+        let empty = read_cascaded_config_values_fail_closed_from_sources(
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing),
+                system: Some(&missing),
+            },
+            &["transfer.hideRefs", "fetch.hideRefs"],
+        )
+        .await
+        .expect("missing DBs should be empty");
+        assert!(empty.is_empty());
+
+        // Unreadable system DB fails closed with System scope.
+        let sys_err = read_cascaded_config_values_fail_closed_from_sources(
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing),
+                system: Some(&garbage_sys),
+            },
+            &["transfer.hideRefs", "fetch.hideRefs"],
+        )
+        .await
+        .expect_err("unreadable system DB must fail closed");
+        assert_eq!(sys_err.scope, FailClosedConfigScope::System);
+
+        // Unreadable global DB fails closed with Global scope.
+        let glb_err = read_cascaded_config_values_fail_closed_from_sources(
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&garbage_glb),
+                system: Some(&missing),
+            },
+            &["transfer.hideRefs", "fetch.hideRefs"],
+        )
+        .await
+        .expect_err("unreadable global DB must fail closed");
+        assert_eq!(glb_err.scope, FailClosedConfigScope::Global);
+
+        // Newer-schema global DB fails closed with Global scope.
+        let glb_db = crate::internal::db::schema::create_configuration_database(
+            &future_glb,
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        .expect("create future glb config db");
+        glb_db
+            .execute_raw(Statement::from_string(
+                glb_db.get_database_backend(),
+                "CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)".to_string(),
+            ))
+            .await
+            .expect("ensure schema_versions table");
+        glb_db
+            .execute_raw(Statement::from_string(
+                glb_db.get_database_backend(),
+                "INSERT INTO schema_versions (version, name, applied_at) VALUES (2099010101, 'future-reader', '2000-01-01T00:00:00Z')".to_string(),
+            ))
+            .await
+            .expect("insert future schema row");
+        glb_db.close().await.expect("close future glb db");
+
+        let future_err = read_cascaded_config_values_fail_closed_from_sources(
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&future_glb),
+                system: Some(&missing),
+            },
+            &["transfer.hideRefs", "fetch.hideRefs"],
+        )
+        .await
+        .expect_err("newer-schema global DB must fail closed");
+        assert_eq!(future_err.scope, FailClosedConfigScope::Global);
     }
 }
 

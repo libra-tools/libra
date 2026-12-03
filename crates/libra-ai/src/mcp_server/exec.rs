@@ -591,16 +591,33 @@ pub fn line_starts_read_tool(line: &protocol::InboundLine) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return false;
-    }
-    let Some(name) = parsed
-        .get("params")
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str)
-    else {
+    let Some(message) = parsed.as_object() else {
         return false;
     };
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return false;
+    }
+    if !matches!(
+        message.get("id"),
+        Some(Value::Null | Value::String(_) | Value::Number(_))
+    ) {
+        return false;
+    }
+    if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    let Some(params) = message.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    if params
+        .get("arguments")
+        .is_some_and(|arguments| !arguments.is_object())
+    {
+        return false;
+    }
     tools::registered_tools()
         .iter()
         .any(|tool| tool.name == name && tool.read_only)

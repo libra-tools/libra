@@ -1837,6 +1837,23 @@ impl Storage for LocalStorage {
         LocalStorage::object_type_bounded_probe(self, hash).await
     }
 
+    async fn object_type_streaming_probe(
+        &self,
+        hash: &ObjectHash,
+        max_tag_bytes: u64,
+    ) -> Result<ObjectType, GitError> {
+        let obj_type = LocalStorage::object_type_bounded_probe(self, hash).await?;
+        if obj_type == ObjectType::Tag
+            && let Some(size) = self.decoded_object_size(hash).await?
+            && size > max_tag_bytes
+        {
+            return Err(GitError::InvalidObjectInfo(format!(
+                "tag object {hash} exceeds {max_tag_bytes} bytes"
+            )));
+        }
+        Ok(obj_type)
+    }
+
     async fn object_types_bounded_probe(
         &self,
         hashes: &[ObjectHash],

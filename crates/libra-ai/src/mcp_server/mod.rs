@@ -6,5 +6,6 @@
 pub mod exec;
 pub mod output;
 pub mod protocol;
+pub mod rate;
 pub mod stdio;
 pub mod tools;

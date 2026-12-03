@@ -6436,3 +6436,95 @@ grep_refusal_gates!(
     env = &[],
     setup = gp10_setup_fxs_populated
 );
+
+#[test]
+fn lf08c_icase_max_depth() {
+    let repo = tempdir().expect("create lf08c grep tempdir");
+    let root = repo.path();
+    super::init_repo_via_cli(root);
+    super::configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo/Sub/Deep")).expect("mkdir fOo/Sub/Deep");
+    fs::create_dir_all(root.join("foo/Sub/Deep")).expect("mkdir foo/Sub/Deep");
+    for rel in [
+        "fOo/top.txt",
+        "fOo/Sub/lvl0.txt",
+        "fOo/Sub/Deep/lvl1.txt",
+        "foo/top.txt",
+        "foo/Sub/lvl0.txt",
+        "foo/Sub/Deep/lvl1.txt",
+    ] {
+        fs::write(root.join(rel), "needle\n").expect("write fixture file");
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    let sub = root.join("fOo");
+    let deep_sub = root.join("fOo/Sub");
+
+    // 1. --max-depth 0 from fOo with :(icase)sub matches only fOo/Sub/lvl0.txt.
+    let d0 = run_libra_command(
+        &["grep", "--max-depth", "0", "needle", "--", ":(icase)sub"],
+        &sub,
+    );
+    assert_cli_success(&d0, "grep --max-depth 0 :(icase)sub from fOo");
+    let d0_lines: Vec<&str> = std::str::from_utf8(&d0.stdout)
+        .expect("utf8 d0")
+        .lines()
+        .collect();
+    assert_eq!(d0_lines, vec!["Sub/lvl0.txt:needle"]);
+
+    // 2. --max-depth 1 from fOo with :(icase)sub includes Sub/Deep/lvl1.txt, excludes foo/*.
+    let d1 = run_libra_command(
+        &["grep", "--max-depth", "1", "needle", "--", ":(icase)sub"],
+        &sub,
+    );
+    assert_cli_success(&d1, "grep --max-depth 1 :(icase)sub from fOo");
+    let mut d1_lines: Vec<&str> = std::str::from_utf8(&d1.stdout)
+        .expect("utf8 d1")
+        .lines()
+        .collect();
+    d1_lines.sort();
+    assert_eq!(
+        d1_lines,
+        vec!["Sub/Deep/lvl1.txt:needle", "Sub/lvl0.txt:needle"]
+    );
+
+    // 3. :(icase,top)foo/sub with --max-depth 0 matches both casings at depth 0 only.
+    let top = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "needle",
+            "--",
+            ":(icase,top)foo/sub",
+        ],
+        &sub,
+    );
+    assert_cli_success(&top, "grep --max-depth 0 :(icase,top)foo/sub");
+    let mut top_lines: Vec<&str> = std::str::from_utf8(&top.stdout)
+        .expect("utf8 top")
+        .lines()
+        .collect();
+    top_lines.sort();
+    assert_eq!(
+        top_lines,
+        vec!["../foo/Sub/lvl0.txt:needle", "Sub/lvl0.txt:needle"]
+    );
+
+    // 4. Partial parent pop :(icase)../sub from fOo/Sub keeps literal fOo prefix.
+    let pop = run_libra_command(
+        &["grep", "--max-depth", "0", "needle", "--", ":(icase)../sub"],
+        &deep_sub,
+    );
+    assert_cli_success(&pop, "grep --max-depth 0 :(icase)../sub from fOo/Sub");
+    let pop_lines: Vec<&str> = std::str::from_utf8(&pop.stdout)
+        .expect("utf8 pop")
+        .lines()
+        .collect();
+    assert_eq!(pop_lines, vec!["lvl0.txt:needle"]);
+}

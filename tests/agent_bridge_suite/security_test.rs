@@ -26,6 +26,7 @@ async fn ctx() -> BridgeContext {
         conn,
         repository_id: "repo-1".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     }
 }
 
@@ -167,6 +168,7 @@ async fn symlink_and_repository_identity_are_rejected() {
         conn: conn.clone(),
         repository_id: "repo-real".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
     ingress_dispatch(
         &good,
@@ -192,6 +194,7 @@ async fn symlink_and_repository_identity_are_rejected() {
         conn: conn.clone(),
         repository_id: "repo-spoofed".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
     ingress_dispatch(
         &spoofed,

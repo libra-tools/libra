@@ -146,7 +146,9 @@ pub use git_store::{
     OBLITERATION_FENCE_ERROR_PREFIX, ObjectHashKind, ObjectIndexRecord, ObjectObliterationRecord,
     ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME, RefCasOutcome, RefKey, RefRecord,
     RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome, RenameBranchRequest,
-    RevisionOrdinalAppendOutcome, RevisionOrdinalMeta, is_obliteration_fenced_error,
+    RevisionOrdinalAppendOutcome, RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp,
+    UpdateRefBatchOutcome, UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
+    UpdateRefCommandOutcome, UpdateRefExpected, UpdateRefLogMeta, is_obliteration_fenced_error,
     is_valid_bridge_operation_id,
 };
 pub use manifest::{

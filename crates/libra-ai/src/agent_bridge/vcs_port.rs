@@ -127,6 +127,7 @@ pub struct BridgeDiffOutput {
     pub total_insertions: usize,
     pub total_deletions: usize,
     pub files: Vec<BridgeDiffFile>,
+    pub files_omitted: usize,
 }
 
 /// Diff error DTO returned by service diff methods.
@@ -206,6 +207,12 @@ pub trait BridgeVcsPort: Send + Sync {
     fn effective_ignore_case_for_workdir(&self, workdir: &Path) -> Result<bool, BridgeStatusError>;
 
     fn default_core_file_mode(&self) -> bool;
+
+    async fn collect_status_json_envelope_bounded(
+        &self,
+        working_dir: &Path,
+        max_entries: usize,
+    ) -> Result<serde_json::Value, BridgeStatusError>;
 
     async fn get_reachable_commits(
         &self,

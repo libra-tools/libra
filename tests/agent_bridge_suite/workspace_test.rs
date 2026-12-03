@@ -41,6 +41,7 @@ fn ctx(db: sea_orm::DatabaseConnection) -> BridgeContext {
         conn: db,
         repository_id: REPO.to_string(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     }
 }
 

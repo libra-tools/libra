@@ -29,7 +29,8 @@ intent-to-add 条目（`libra add -N`）在列表层面就是普通 stage-0 索�
 
 Pathspec 会相对于调用命令时的当前工作目录解析，而不是强制相对于仓库根目录。
 它既支持精确文件匹配、目录前缀过滤和默认通配符，也支持共享 pathspec 引擎的
-`:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)` magic；若 pathspec
+`:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)` magic；子目录中使用
+`:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写；若 pathspec
 解析到仓库外，则会报错。resolve-undo 和 sparse-checkout 集成仍未公开。
 
 skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普通、`-t` 与

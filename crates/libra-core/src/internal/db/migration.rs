@@ -614,6 +614,7 @@ const AGENT_KIND_PI_VERSION: i64 = 2026103101;
 const SYMBOLIC_REF_VERSION: i64 = 2026111702;
 const SYMBOLIC_REFERENCE_VERSION: i64 = 2026120101;
 const NAMESPACE_REFERENCE_VERSION: i64 = 2026120102;
+const AGENT_MCP_STORE_VERSION: i64 = 2026120201;
 const AGENT_KIND_WITH_PI: &[&str] = &[
     "claude_code",
     "cursor",
@@ -1924,22 +1925,26 @@ async fn apply_one_migration_guarded(
                 } else {
                     txn.execute_raw(Statement::from_string(backend, up)).await?;
                 }
-                // I1048-05 test failure injection: compiled into the library
-                // (without `cfg(test)`) so integration tests in
-                // `tests/db_migration_test.rs` can verify transaction rollback
-                // after `up` DDL succeeds and before commit.
-                if version == NAMESPACE_REFERENCE_VERSION
+                // I1048-05 & MC-03 test failure injection: compiled into the
+                // library (without `cfg(test)`) so integration tests can verify
+                // transaction rollback after `up` DDL succeeds and before commit.
+                if (version == NAMESPACE_REFERENCE_VERSION
                     && std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
                     && std::env::var("LIBRA_TEST_MIGRATION_FAIL_AFTER")
                         .ok()
                         .as_deref()
-                        == Some("2026120102")
+                        == Some("2026120102"))
+                    || (version == AGENT_MCP_STORE_VERSION
+                        && std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+                        && std::env::var("LIBRA_TEST_MIGRATION_FAIL_AFTER")
+                            .ok()
+                            .as_deref()
+                            == Some("2026120201"))
                 {
-                    return Err(DbErr::Custom(
-                        "injected migration failure after 2026120102 up \
+                    return Err(DbErr::Custom(format!(
+                        "injected migration failure after {version} up \
                          (LIBRA_TEST_MIGRATION_FAIL_AFTER)"
-                            .to_string(),
-                    ));
+                    )));
                 }
                 if version == 2026072902 && history != RegistryLinkedHistory::Never {
                     // The registry witness the migration's SQL cannot see
@@ -3640,6 +3645,20 @@ pub(crate) fn repository_migrations() -> Vec<Migration> {
             )),
             down: None,
         },
+        // MC-03 / GC-13 (plan-20261019): Repository-only MCP durable store
+        // (seven `agent_mcp_*` tables, independent keyspace from `agent_bridge_*`).
+        sql_migration(
+            AGENT_MCP_STORE_VERSION,
+            "agent_mcp_store",
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120201_agent_mcp_store.sql"
+            )),
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120201_agent_mcp_store_down.sql"
+            )),
+        ),
     ]
 }
 
@@ -4101,9 +4120,9 @@ mod tests {
         // `builtin_migrations()` so silent registry regressions surface
         // here in addition to `tests/db_migration_test.rs`.
         let runner = builtin_runner().expect("CEX-12.5 builtin registry must build clean");
-        assert_eq!(runner.len(), 76);
+        assert_eq!(runner.len(), 77);
         assert!(!runner.is_empty());
-        assert_eq!(runner.max_registered_version(), Some(2026120102));
+        assert_eq!(runner.max_registered_version(), Some(2026120201));
     }
 
     #[test]

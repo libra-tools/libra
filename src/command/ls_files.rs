@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::Path,
 };
 
 use clap::Parser;
@@ -26,7 +26,7 @@ use crate::{
         object_ext,
         output::{OutputConfig, emit_json_data, stdout_write_error},
         path,
-        pathspec::{PathspecError, PathspecSet, literal_pathspecs},
+        pathspec::{PathspecError, PathspecSet, literal_pathspecs, resolve_literal_cwd_parts},
         util,
     },
 };
@@ -1035,35 +1035,73 @@ fn tracked_dir_prefixes(tracked: &HashSet<String>) -> HashSet<String> {
 }
 
 enum DirCollapsePattern {
-    Prefix { pattern: String, icase: bool },
-    Regex { regex: Regex },
+    Prefix {
+        literal_prefix: String,
+        body: String,
+        icase: bool,
+    },
+    Regex {
+        literal_prefix: String,
+        regex: Regex,
+    },
 }
 
 impl DirCollapsePattern {
     fn matches_dir(&self, rel_dir: &str) -> bool {
         match self {
-            Self::Prefix { pattern, icase } => {
-                if pattern.is_empty() {
-                    return true;
+            Self::Prefix {
+                literal_prefix,
+                body,
+                icase,
+            } => {
+                if literal_prefix.is_empty() {
+                    return dir_prefix_matches(body, rel_dir, *icase);
                 }
-                if *icase {
-                    let p = pattern.to_lowercase();
-                    let d = rel_dir.to_lowercase();
-                    d == p
-                        || d.strip_prefix(p.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                } else {
-                    rel_dir == pattern
-                        || rel_dir
-                            .strip_prefix(pattern.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
+                if body.is_empty() {
+                    return dir_prefix_matches(literal_prefix, rel_dir, false);
                 }
+                rel_dir
+                    .strip_prefix(literal_prefix.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rest| dir_prefix_matches(body, rest, *icase))
             }
-            Self::Regex { regex } => {
-                let candidate = format!("{rel_dir}/");
+            Self::Regex {
+                literal_prefix,
+                regex,
+            } => {
+                let target = if literal_prefix.is_empty() {
+                    rel_dir
+                } else {
+                    let Some(rest) = rel_dir
+                        .strip_prefix(literal_prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                    else {
+                        return false;
+                    };
+                    rest
+                };
+                let candidate = format!("{target}/");
                 regex.is_match(&candidate)
             }
         }
+    }
+}
+
+fn dir_prefix_matches(pattern: &str, rel_dir: &str, icase: bool) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    if icase {
+        let p = pattern.to_lowercase();
+        let d = rel_dir.to_lowercase();
+        d == p
+            || d.strip_prefix(p.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        rel_dir == pattern
+            || rel_dir
+                .strip_prefix(pattern)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -1089,18 +1127,21 @@ impl DirCollapseMatcher {
                 parse_dir_pathspec_magic(raw)
             };
             let trailing_slash = body.ends_with('/');
-            let normalized = normalize_dir_spec_body(body, top, current_dir, workdir)?;
-            let has_wild = normalized.contains(['*', '?', '[']);
+            let (literal_prefix, body_suffix) =
+                resolve_literal_cwd_parts(raw, body, top, current_dir, workdir)
+                    .map_err(pathspec_error_to_cli)?;
+            let has_wild = body_suffix.contains(['*', '?', '[']);
             let matcher = if literal || !has_wild {
                 DirCollapsePattern::Prefix {
-                    pattern: normalized,
+                    literal_prefix,
+                    body: body_suffix,
                     icase,
                 }
             } else {
-                let regex_pat = if trailing_slash && !normalized.is_empty() {
-                    format!("{normalized}/")
+                let regex_pat = if trailing_slash && !body_suffix.is_empty() {
+                    format!("{body_suffix}/")
                 } else {
-                    normalized
+                    body_suffix
                 };
                 let regex_src = dir_wildcard_to_regex(&regex_pat, glob);
                 let regex = RegexBuilder::new(&regex_src)
@@ -1110,7 +1151,10 @@ impl DirCollapseMatcher {
                         CliError::fatal(format!("invalid pathspec '{raw}': {err}"))
                             .with_stable_code(StableErrorCode::CliInvalidArguments)
                     })?;
-                DirCollapsePattern::Regex { regex }
+                DirCollapsePattern::Regex {
+                    literal_prefix,
+                    regex,
+                }
             };
             specs.push(DirCollapseSpec {
                 raw: raw.clone(),
@@ -1184,61 +1228,6 @@ fn parse_dir_pathspec_magic(raw: &str) -> (bool, bool, bool, bool, bool, &str) {
         }
     }
     (top, exclude, icase, literal, glob, &long[close + 1..])
-}
-
-fn normalize_dir_spec_body(
-    body: &str,
-    top: bool,
-    current_dir: &Path,
-    workdir: &Path,
-) -> CliResult<String> {
-    let base = if top { workdir } else { current_dir };
-    let body_path = Path::new(body);
-    let abs = if body_path.is_absolute() {
-        body_path.to_path_buf()
-    } else {
-        base.join(body_path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in abs.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(Path::new(component.as_os_str())),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(
-                    normalized.components().next_back(),
-                    Some(Component::Normal(_))
-                ) {
-                    normalized.pop();
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    let relative = pathdiff::diff_paths(&normalized, workdir).ok_or_else(|| {
-        CliError::fatal(format!("failed to relativize pathspec '{body}'"))
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-    })?;
-    let mut text = relative
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(part) => Some(part.to_string_lossy().replace('\\', "/")),
-            Component::ParentDir => Some("..".to_string()),
-            Component::CurDir | Component::RootDir | Component::Prefix(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    while let Some(stripped) = text.strip_prefix("./") {
-        text = stripped.to_string();
-    }
-    while text.len() > 1 && text.ends_with('/') {
-        text.pop();
-    }
-    if text == "." {
-        text.clear();
-    }
-    Ok(text)
 }
 
 fn dir_wildcard_to_regex(pattern: &str, glob: bool) -> String {
@@ -1722,20 +1711,44 @@ fn display_path(path: &str, cwd_relative: &Path, full_name: bool) -> String {
     }
     let has_trailing_slash = path.ends_with('/');
     let trimmed = path.trim_end_matches('/');
-    if let Ok(rest) = Path::new(trimmed).strip_prefix(cwd_relative) {
-        let rest_str = rest.to_string_lossy();
-        return if has_trailing_slash {
-            if rest_str.is_empty() {
-                "./".to_string()
-            } else {
-                format!("{rest_str}/")
-            }
-        } else {
-            rest_str.into_owned()
-        };
+    let cwd_parts: Vec<&str> = cwd_relative
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let path_parts: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let shared = cwd_parts
+        .iter()
+        .zip(path_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let up = cwd_parts.len().saturating_sub(shared);
+    let rest = &path_parts[shared..];
+    let mut rendered = String::new();
+    for _ in 0..up {
+        rendered.push_str("../");
     }
-    let depth = cwd_relative.components().count();
-    format!("{}{}", "../".repeat(depth), path)
+    rendered.push_str(&rest.join("/"));
+    if has_trailing_slash {
+        if rendered.is_empty() {
+            "./".to_string()
+        } else if rendered.ends_with('/') {
+            rendered
+        } else {
+            rendered.push('/');
+            rendered
+        }
+    } else if rendered.is_empty() {
+        ".".to_string()
+    } else {
+        rendered
+    }
 }
 
 fn render_output(

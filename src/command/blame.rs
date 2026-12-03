@@ -40,9 +40,12 @@ use crate::{
 const BLAME_EXAMPLES: &str = "\
 EXAMPLES:
     libra blame src/main.rs                Blame a file at HEAD
-    libra blame src/main.rs abc1234        Blame a file at a specific commit
+    libra blame HEAD -- src/main.rs        Blame a file at an explicit revision
+    libra blame abc1234 src/main.rs        Blame a file at a specific commit (Git order)
+    libra blame src/main.rs abc1234        Blame a file at a specific commit (legacy order)
     libra blame -L 10,20 src/main.rs       Blame lines 10-20
     libra blame -L 10,+5 src/main.rs       Blame 5 lines starting at line 10
+    libra blame -L 10,-5 src/main.rs       Blame 5 lines ending at line 10 (lines 6-10)
     libra blame -L '/fn main/,/^}/' src/main.rs  Blame from a regex match to a regex match
     libra blame -l src/main.rs             Show full commit hashes
     libra blame -s src/main.rs             Suppress the author and date columns
@@ -52,16 +55,18 @@ EXAMPLES:
 #[derive(Parser, Debug)]
 #[command(after_help = BLAME_EXAMPLES)]
 pub struct BlameArgs {
-    /// The file to blame
-    #[clap(value_name = "FILE")]
-    pub file: String,
+    /// Positional revision and/or file arguments before `--`.
+    /// Accepts `[<rev>] <file>` (Git order) or legacy `<file> <rev>`.
+    #[arg(value_name = "ARG")]
+    pub positionals: Vec<String>,
 
-    /// The commit to use for blame
-    #[clap(value_name = "COMMIT", default_value = "HEAD")]
-    pub commit: String,
+    /// File path after an explicit `--` separator (`[<rev>] -- <file>`).
+    #[arg(last = true, value_name = "FILE")]
+    pub after_dash_dash: Vec<String>,
 
-    /// The line range to blame. `END` may be negative (count back from the last
-    /// line), e.g. `-L 1,-2` (Git's form). Repeatable; ranges are merged.
+    /// The line range to blame. `END` may be `+COUNT` (forward from `START`) or
+    /// `-COUNT` (backward from `START`, clamped to line 1), e.g. `-L 3,-4`.
+    /// Repeatable; ranges are merged.
     #[clap(short = 'L', value_name = "RANGE", allow_hyphen_values = true, action = clap::ArgAction::Append)]
     pub line_range: Vec<String>,
 
@@ -198,6 +203,17 @@ fn normalize_for_whitespace(line: &str) -> String {
         .collect()
 }
 
+/// Parsed positional selection for `libra blame`.
+///
+/// Captures the optional positive starting revision, any excluded boundary
+/// revisions (reserved for B548-03), and the target file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlameTargetSpec {
+    pub positive: Option<String>,
+    pub excluded: Vec<String>,
+    pub path: String,
+}
+
 /// Single attributed line of a blame report. Serialised verbatim to JSON.
 #[derive(Debug, Clone, Serialize)]
 pub struct BlameLine {
@@ -210,6 +226,8 @@ pub struct BlameLine {
     /// Raw author timestamp (epoch seconds); surfaced for `-t` and JSON callers.
     pub timestamp: i64,
     pub content: String,
+    #[serde(skip)]
+    pub author_tz: String,
     #[serde(skip)]
     pub boundary: bool,
     #[serde(skip)]
@@ -232,6 +250,7 @@ struct LineBlame {
     commit_id: ObjectHash,
     author: String,
     author_email: String,
+    author_tz: String,
     timestamp: i64,
     content: String,
     boundary: bool,
@@ -242,6 +261,10 @@ struct LineBlame {
 /// the `From` impl below.
 #[derive(Debug, thiserror::Error)]
 enum BlameError {
+    /// Invalid or missing positional CLI arguments (exit 129).
+    #[error("{0}")]
+    InvalidArguments(String),
+
     /// CWD is not inside a `.libra` repository.
     #[error("not a libra repository")]
     NotInRepo,
@@ -268,10 +291,15 @@ enum BlameError {
     FileNotFound { path: String, revision: String },
 
     /// `-L` argument did not match a supported form (`LINE`, `START,END`,
-    /// `START,+COUNT`, or `/regex/` endpoints), a `/regex/` matched no line, or the
-    /// resolved numbers were out of range. Mapped to a usage error.
+    /// `START,+COUNT`, `START,-COUNT`, or `/regex/` endpoints), or a `/regex/`
+    /// matched no line. Mapped to a usage error (exit 129).
     #[error("invalid line range: {0}")]
     InvalidLineRange(String),
+
+    /// `-L` argument failed with a Git-compatible fatal error (exit 128), such
+    /// as `-L invalid empty range` (`+0`/`-0`) or `-L invalid line number: 0`.
+    #[error("{0}")]
+    LineRangeFatal(String),
 
     /// `-L` start is past the end of the file (Git exits 128).
     #[error("file {path} has only {lines} line{plural}")]
@@ -296,6 +324,8 @@ impl From<BlameError> for CliError {
     fn from(error: BlameError) -> Self {
         let message = error.to_string();
         match error {
+            BlameError::InvalidArguments(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             BlameError::NotInRepo => CliError::repo_not_found(),
             BlameError::InvalidRevision(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -314,8 +344,11 @@ impl From<BlameError> for CliError {
             BlameError::InvalidLineRange(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(
-                    r#"supported formats: "10", "10,20", "10,+5", "/regex/", "/start/,/end/""#,
+                    r#"supported formats: "10", "10,20", "10,+5", "10,-5", "/regex/", "/start/,/end/""#,
                 ),
+            BlameError::LineRangeFatal(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
             BlameError::LineRangeStartOutOfBounds { .. } => {
                 CliError::fatal(message)
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -360,6 +393,114 @@ async fn blame_config_bool(key: &str) -> bool {
     }
 }
 
+/// Display options for formatting the commit hash column in human output.
+struct HashColumnStyle {
+    has_caret_boundary: bool,
+    show_root: bool,
+    blank_boundary: bool,
+    long: bool,
+    no_abbrev: bool,
+    abbrev: Option<usize>,
+}
+
+/// Format the commit hash column matching Git's `builtin/blame.c` alignment
+/// rules for `--abbrev`, `-l`/`--no-abbrev`, `--root`, and `-b`.
+fn format_hash_column(
+    full_hash: &str,
+    short_hash: &str,
+    is_boundary: bool,
+    style: &HashColumnStyle,
+) -> String {
+    let hexsz = full_hash.chars().count();
+    let (col_width, use_default_short) = if style.long || style.no_abbrev || style.abbrev == Some(0)
+    {
+        (hexsz, false)
+    } else if let Some(n) = style.abbrev {
+        // Git enforces MINIMUM_ABBREV = 4 and adds 1 column for the `^`
+        // boundary prefix only when the requested abbrev is strictly shorter
+        // than the full OID length (so --abbrev=30 -> 31, --abbrev=40 -> 40,
+        // --abbrev=9000 -> 9000 which clamps non-boundary to 40 and boundary
+        // to `^` + 40 = 41 for SHA-1, or 64 / 65 for SHA-256).
+        let effective = n.max(4);
+        let width = if style.has_caret_boundary && effective < hexsz {
+            effective.saturating_add(1)
+        } else {
+            effective
+        };
+        (width, false)
+    } else {
+        (short_hash.chars().count(), true)
+    };
+
+    if is_boundary {
+        if style.blank_boundary {
+            let blank_width = if use_default_short {
+                col_width
+            } else {
+                col_width.min(hexsz)
+            };
+            " ".repeat(blank_width)
+        } else if style.show_root {
+            if use_default_short {
+                short_hash.to_string()
+            } else {
+                full_hash.chars().take(col_width.min(hexsz)).collect()
+            }
+        } else {
+            let digits = col_width.saturating_sub(1).min(hexsz);
+            format!("^{}", full_hash.chars().take(digits).collect::<String>())
+        }
+    } else if use_default_short {
+        short_hash.to_string()
+    } else {
+        full_hash.chars().take(col_width.min(hexsz)).collect()
+    }
+}
+
+fn parse_fixed_offset(tz: &str) -> Option<chrono::FixedOffset> {
+    let bytes = tz.as_bytes();
+    if bytes.len() != 5 {
+        return None;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1i32,
+        b'-' => -1i32,
+        _ => return None,
+    };
+    let hours: i32 = tz.get(1..3)?.parse().ok()?;
+    let minutes: i32 = tz.get(3..5)?.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+}
+
+fn format_human_date(blame: &BlameLine, raw_timestamp: bool, has_custom_date: bool) -> String {
+    if raw_timestamp {
+        return blame.timestamp.to_string();
+    }
+    if has_custom_date {
+        return blame.date.clone();
+    }
+    if let Some(offset) = parse_fixed_offset(&blame.author_tz)
+        && let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(blame.timestamp, 0)
+    {
+        return utc
+            .with_timezone(&offset)
+            .format("%Y-%m-%d %H:%M:%S %z")
+            .to_string();
+    }
+    blame
+        .date
+        .parse::<DateTime<chrono::FixedOffset>>()
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S %z")
+                .to_string()
+        })
+        .unwrap_or_else(|_| blame.date.clone())
+}
+
 pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResult<()> {
     let result = run_blame(&args).await.map_err(CliError::from)?;
 
@@ -371,11 +512,14 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         return Ok(());
     }
 
+    // Boundary behaviour: defaults come from `blame.showRoot`/`blame.blankBoundary`.
+    let show_root = args.root || blame_config_bool("blame.showRoot").await;
+
     if args.incremental && !args.porcelain && !args.line_porcelain {
-        return render_blame_incremental(&result, &args.file);
+        return render_blame_incremental(&result, &result.file);
     }
     if args.porcelain || args.line_porcelain {
-        return render_blame_porcelain(&result, &args.file, args.line_porcelain);
+        return render_blame_porcelain(&result, &result.file, args.line_porcelain, show_root);
     }
 
     if result.lines.is_empty() {
@@ -383,9 +527,25 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         return Ok(());
     }
 
-    // Boundary behaviour: defaults come from `blame.showRoot`/`blame.blankBoundary`.
-    let show_root = args.root || blame_config_bool("blame.showRoot").await;
     let blank_boundary = args.blank_boundary || blame_config_bool("blame.blankBoundary").await;
+    let hash_style = HashColumnStyle {
+        has_caret_boundary: !show_root
+            && !blank_boundary
+            && result.lines.iter().any(|l| l.boundary),
+        show_root,
+        blank_boundary,
+        long: args.long,
+        no_abbrev: args.no_abbrev,
+        abbrev: args.abbrev,
+    };
+    let line_no_width = result
+        .lines
+        .iter()
+        .map(|l| l.line_number)
+        .max()
+        .unwrap_or(1)
+        .to_string()
+        .len();
 
     // Author/email column width follows the longest value in this output.
     let display_authors: Vec<String> = result
@@ -407,34 +567,8 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 
     let mut output = String::new();
     for (index, blame) in result.lines.iter().enumerate() {
-        // Hash column: `-l` shows the full hash; `--abbrev=<n>` shows n digits;
-        // otherwise the default short hash.
-        let base_hash = if args.long || args.no_abbrev {
-            blame.hash.clone()
-        } else if let Some(n) = args.abbrev {
-            blame.hash.chars().take(n).collect::<String>()
-        } else {
-            blame.short_hash.clone()
-        };
-        let hash_width = base_hash.chars().count();
-        let hash_col = if blame.boundary {
-            if blank_boundary {
-                " ".repeat(hash_width)
-            } else if show_root {
-                base_hash
-            } else {
-                // `^` plus a hash shortened by one keeps the column width.
-                format!(
-                    "^{}",
-                    base_hash
-                        .chars()
-                        .take(hash_width.saturating_sub(1))
-                        .collect::<String>()
-                )
-            }
-        } else {
-            base_hash
-        };
+        let hash_col =
+            format_hash_column(&blame.hash, &blame.short_hash, blame.boundary, &hash_style);
 
         // `-f`/`--show-name` inserts the filename right after the hash column.
         // Libra does not follow renames, so it is the blamed file on every line.
@@ -447,7 +581,7 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         // `-s` suppresses the author/timestamp columns entirely.
         if args.suppress {
             output.push_str(&format!(
-                "{}{} {}) {}\n",
+                "{}{} {:>line_no_width$}) {}\n",
                 hash_col, name_col, blame.line_number, blame.content
             ));
             continue;
@@ -456,23 +590,11 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         // `-e`/`--show-email` shows `<email>` (Git's form) in the author slot.
         let display_author = &display_authors[index];
         let author_short = format!("{display_author:<author_width$}");
-        // `-t` shows the raw epoch timestamp; otherwise the localized date.
-        let date_col = if args.raw_timestamp {
-            blame.timestamp.to_string()
-        } else {
-            blame
-                .date
-                .parse::<DateTime<chrono::FixedOffset>>()
-                .map(|dt| {
-                    dt.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S %z")
-                        .to_string()
-                })
-                .unwrap_or_else(|_| blame.date.clone())
-        };
+        // `-t` shows the raw epoch timestamp; otherwise the formatted author date.
+        let date_col = format_human_date(blame, args.raw_timestamp, args.date.is_some());
 
         output.push_str(&format!(
-            "{}{} ({} {} {}) {}\n",
+            "{}{} ({} {} {:>line_no_width$}) {}\n",
             hash_col, name_col, author_short, date_col, blame.line_number, blame.content
         ));
     }
@@ -483,10 +605,195 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
     Ok(())
 }
 
+/// Validate positional token arity and reject unsupported syntax (`^rev` is
+/// reserved for B548-03) before touching repository state.
+fn validate_positional_structure(
+    positionals: &[String],
+    after_dash_dash: &[String],
+) -> Result<(), BlameError> {
+    if after_dash_dash.len() > 1 {
+        return Err(BlameError::InvalidArguments(
+            "expected a single file path after '--'".to_string(),
+        ));
+    }
+    if positionals.is_empty() && after_dash_dash.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+        ));
+    }
+    if !after_dash_dash.is_empty() && positionals.len() > 1 {
+        return Err(BlameError::InvalidArguments(
+            "too many revision arguments before '--'".to_string(),
+        ));
+    }
+    if after_dash_dash.is_empty() && positionals.len() > 2 {
+        return Err(BlameError::InvalidArguments(format!(
+            "too many positional arguments (expected [<rev>] <file>, got {})",
+            positionals.len()
+        )));
+    }
+    if let Some(excluded) = positionals.iter().find(|arg| arg.starts_with('^')) {
+        return Err(BlameError::InvalidArguments(format!(
+            "excluded revision '{excluded}' is not supported yet"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve positional arguments into `{positive, excluded, path}` given
+/// predicates for revision resolution and path presence (for error reporting).
+fn resolve_target_spec_with<FRev, FPath>(
+    positionals: &[String],
+    after_dash_dash: &[String],
+    mut is_revision: FRev,
+    mut is_existing_path: FPath,
+) -> Result<BlameTargetSpec, BlameError>
+where
+    FRev: FnMut(&str) -> bool,
+    FPath: FnMut(&str) -> bool,
+{
+    validate_positional_structure(positionals, after_dash_dash)?;
+
+    if let [path] = after_dash_dash {
+        let positive = match positionals {
+            [] => None,
+            [rev] => Some(rev.clone()),
+            _ => {
+                return Err(BlameError::InvalidArguments(
+                    "too many revision arguments before '--'".to_string(),
+                ));
+            }
+        };
+        return Ok(BlameTargetSpec {
+            positive,
+            excluded: Vec::new(),
+            path: path.clone(),
+        });
+    }
+
+    match positionals {
+        [path] => Ok(BlameTargetSpec {
+            positive: None,
+            excluded: Vec::new(),
+            path: path.clone(),
+        }),
+        [first, second] => {
+            // B548-18 + B548-12:
+            // 1. If the first argument resolves as a revision (even if it is
+            //    also a file path), choose Git's `<rev> <file>` order.
+            // 2. Otherwise, if the second argument resolves as a revision,
+            //    preserve Libra's legacy `<file> <commit>` order.
+            // 3. Otherwise neither resolves as a revision: report an invalid
+            //    revision error (reporting `second` if `first` looks like an
+            //    existing path in legacy order, otherwise `first`).
+            if is_revision(first) {
+                Ok(BlameTargetSpec {
+                    positive: Some(first.clone()),
+                    excluded: Vec::new(),
+                    path: second.clone(),
+                })
+            } else if is_revision(second) {
+                Ok(BlameTargetSpec {
+                    positive: Some(second.clone()),
+                    excluded: Vec::new(),
+                    path: first.clone(),
+                })
+            } else if is_existing_path(first) {
+                Err(BlameError::InvalidRevision(second.clone()))
+            } else {
+                Err(BlameError::InvalidRevision(first.clone()))
+            }
+        }
+        _ => Err(BlameError::InvalidArguments(
+            "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+        )),
+    }
+}
+
+/// Check whether `file_path` exists in `HEAD`'s tree or the working tree.
+/// Used only to choose the most helpful invalid-revision diagnostic when two
+/// bare arguments both fail revision resolution.
+async fn path_exists_in_head_or_workdir(file_path: &str) -> bool {
+    let target_path = util::to_workdir_path(file_path);
+    if util::working_dir().join(&target_path).exists() {
+        return true;
+    }
+    let Ok(head_id) = get_target_commit("HEAD").await else {
+        return false;
+    };
+    let Ok(head_commit) = load_object::<Commit>(&head_id) else {
+        return false;
+    };
+    tree_contains_path(&head_commit, file_path)
+}
+
+/// Check whether `commit`'s tree contains `file_path`.
+fn tree_contains_path(commit: &Commit, file_path: &str) -> bool {
+    let Ok(tree) = load_object::<Tree>(&commit.tree_id) else {
+        return false;
+    };
+    let Ok(plain_items) = tree.get_plain_items() else {
+        return false;
+    };
+    let target_path = util::to_workdir_path(file_path);
+    plain_items.iter().any(|(path, _)| path == &target_path)
+}
+
+/// Resolve `BlameArgs` positionals against the current repository, returning
+/// both the structured [`BlameTargetSpec`] and the resolved target commit OID.
+async fn resolve_blame_target(
+    positionals: &[String],
+    after_dash_dash: &[String],
+) -> Result<(BlameTargetSpec, ObjectHash), BlameError> {
+    validate_positional_structure(positionals, after_dash_dash)?;
+
+    if !after_dash_dash.is_empty() || positionals.len() == 1 {
+        let spec = resolve_target_spec_with(positionals, after_dash_dash, |_| false, |_| false)?;
+        let rev_label = spec.positive.as_deref().unwrap_or("HEAD");
+        let commit_id = get_target_commit(rev_label)
+            .await
+            .map_err(|_| BlameError::InvalidRevision(rev_label.to_string()))?;
+        return Ok((spec, commit_id));
+    }
+
+    if let [first, second] = positionals {
+        if let Ok(first_oid) = get_target_commit(first).await {
+            let spec = resolve_target_spec_with(
+                positionals,
+                after_dash_dash,
+                |tok| tok == first,
+                |_| false,
+            )?;
+            return Ok((spec, first_oid));
+        }
+        if let Ok(second_oid) = get_target_commit(second).await {
+            let spec = resolve_target_spec_with(
+                positionals,
+                after_dash_dash,
+                |tok| tok == second,
+                |_| false,
+            )?;
+            return Ok((spec, second_oid));
+        }
+        let first_is_path = path_exists_in_head_or_workdir(first).await;
+        let _ = resolve_target_spec_with(
+            positionals,
+            after_dash_dash,
+            |_| false,
+            |tok| tok == first && first_is_path,
+        )?;
+    }
+
+    Err(BlameError::InvalidArguments(
+        "missing file path; usage: libra blame [<rev>] [--] <file>".to_string(),
+    ))
+}
+
 /// Compute the per-line attribution.
 ///
 /// Functional scope:
-/// - Resolves the start commit and reads the file's lines at that revision.
+/// - Resolves positional revision/path arguments and reads the file's lines at
+///   that revision.
 /// - Initialises one [`LineBlame`] per line, blaming everything to the start
 ///   commit, then BFS-walks parents. For each `Equal` chunk in the diff to a
 ///   parent, lines whose content still matches inherit the parent's commit
@@ -499,14 +806,17 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 /// - Shallow-boundary commits are treated as roots via [`ShallowSet`]; failed
 ///   parent loads below a missing shallow file are still skipped so blame can
 ///   produce a partial answer.
-/// - Bad `-L` ranges produce [`BlameError::InvalidLineRange`].
+/// - Bad `-L` ranges produce [`BlameError::InvalidLineRange`] or
+///   [`BlameError::LineRangeFatal`].
 async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
+    validate_positional_structure(&args.positionals, &args.after_dash_dash)?;
     util::require_repo().map_err(|_| BlameError::NotInRepo)?;
     let shallow = ShallowSet::load().map_err(|error| BlameError::Shallow(error.to_string()))?;
 
-    let commit_id = get_target_commit(&args.commit)
-        .await
-        .map_err(|_| BlameError::InvalidRevision(args.commit.clone()))?;
+    let (target, commit_id) =
+        resolve_blame_target(&args.positionals, &args.after_dash_dash).await?;
+    let target_file = &target.path;
+    let target_rev_label = target.positive.as_deref().unwrap_or("HEAD");
 
     let commit_obj = load_object::<Commit>(&commit_id).map_err(|e| BlameError::ObjectLoad {
         kind: "commit",
@@ -514,11 +824,11 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
         detail: e.to_string(),
     })?;
 
-    let target_lines = get_file_lines(&commit_obj, &args.file, &args.commit)?;
+    let target_lines = get_file_lines(&commit_obj, target_file, target_rev_label)?;
 
     if target_lines.is_empty() {
         return Ok(BlameOutput {
-            file: args.file.clone(),
+            file: target_file.clone(),
             revision: commit_id.to_string(),
             lines: Vec::new(),
         });
@@ -532,10 +842,11 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
             commit_id,
             author: commit_obj.author.name.clone(),
             author_email: commit_obj.author.email.clone(),
+            author_tz: commit_obj.author.timezone.clone(),
             timestamp: commit_obj.author.timestamp as i64,
             content: content.clone(),
             boundary: false,
-            source_file: args.file.clone(),
+            source_file: target_file.clone(),
         })
         .collect();
 
@@ -565,7 +876,7 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
             };
 
             let parent_revision = parent_id.to_string();
-            let parent_lines = match get_file_lines(&parent_commit, &args.file, &parent_revision) {
+            let parent_lines = match get_file_lines(&parent_commit, target_file, &parent_revision) {
                 Ok(lines) if !lines.is_empty() => lines,
                 _ => continue,
             };
@@ -628,6 +939,7 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
                             blame.commit_id = *parent_id;
                             blame.author = parent_commit.author.name.clone();
                             blame.author_email = parent_commit.author.email.clone();
+                            blame.author_tz = parent_commit.author.timezone.clone();
                             blame.timestamp = parent_commit.author.timestamp as i64;
                         }
                     }
@@ -646,7 +958,7 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
         detect_moved_lines(
             &mut blame_lines,
             &commit_obj,
-            &args.file,
+            target_file,
             &shallow,
             args.detect_moves.as_deref(),
             &args.detect_copies,
@@ -662,8 +974,9 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
             let (start, end) =
                 parse_line_range(range, &blame_lines).map_err(|error| match error {
                     LineRangeError::Invalid(message) => BlameError::InvalidLineRange(message),
+                    LineRangeError::Fatal(message) => BlameError::LineRangeFatal(message),
                     LineRangeError::StartOutOfBounds => BlameError::LineRangeStartOutOfBounds {
-                        path: args.file.clone(),
+                        path: target_file.clone(),
                         lines: blame_lines.len(),
                         plural: if blame_lines.len() == 1 { "" } else { "s" },
                     },
@@ -701,7 +1014,7 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
     }
 
     Ok(BlameOutput {
-        file: args.file.clone(),
+        file: target_file.clone(),
         revision: commit_id.to_string(),
         lines: filtered_lines
             .into_iter()
@@ -716,6 +1029,7 @@ async fn run_blame(args: &BlameArgs) -> Result<BlameOutput, BlameError> {
                     date: format_blame_date(line.timestamp, args.date.as_deref()),
                     timestamp: line.timestamp,
                     content: line.content,
+                    author_tz: line.author_tz,
                     boundary: line.boundary,
                     source_file: line.source_file,
                 }
@@ -775,9 +1089,17 @@ fn render_blame_porcelain(
     result: &BlameOutput,
     _file: &str,
     line_porcelain: bool,
+    show_root: bool,
 ) -> CliResult<()> {
     use std::{collections::HashSet, io::Write};
 
+    let shallow = ShallowSet::load().map_err(|error| {
+        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint(
+                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
+            )
+    })?;
     let lines = &result.lines;
     // For each line, record the group size when it starts a new consecutive run
     // of lines from the same commit (Git prints this count on the group's first
@@ -830,6 +1152,17 @@ fn render_blame_porcelain(
             buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
             buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
             buf.push_str(&format!("summary {summary}\n"));
+            if line.boundary && !show_root {
+                buf.push_str("boundary\n");
+            } else if !line.boundary
+                && let Some(parent_id) = shallow
+                    .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                    .first()
+                && let Ok(parent_commit) = load_object::<Commit>(parent_id)
+                && tree_contains_path(&parent_commit, &line.source_file)
+            {
+                buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+            }
             buf.push_str(&format!("filename {}\n", line.source_file));
         }
         buf.push_str(&format!("\t{}\n", line.content));
@@ -966,8 +1299,15 @@ fn detect_moved_lines(
             line.to_string()
         }
     };
-    let mut content_owner: HashMap<String, (ObjectHash, String, String, i64, String)> =
-        HashMap::new();
+    struct ContentOwner {
+        id: ObjectHash,
+        name: String,
+        email: String,
+        tz: String,
+        timestamp: i64,
+        source_file: String,
+    }
+    let mut content_owner: HashMap<String, ContentOwner> = HashMap::new();
     for parent_id in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
         let parent = match load_object::<Commit>(parent_id) {
             Ok(parent) => parent,
@@ -989,15 +1329,16 @@ fn detect_moved_lines(
             };
             let source_file = path.display().to_string();
             for line in String::from_utf8_lossy(&blob.data).lines() {
-                content_owner.entry(normalize(line)).or_insert_with(|| {
-                    (
-                        *parent_id,
-                        parent.author.name.clone(),
-                        parent.author.email.clone(),
-                        parent.author.timestamp as i64,
-                        source_file.clone(),
-                    )
-                });
+                content_owner
+                    .entry(normalize(line))
+                    .or_insert_with(|| ContentOwner {
+                        id: *parent_id,
+                        name: parent.author.name.clone(),
+                        email: parent.author.email.clone(),
+                        tz: parent.author.timezone.clone(),
+                        timestamp: parent.author.timestamp as i64,
+                        source_file: source_file.clone(),
+                    });
             }
         }
     }
@@ -1008,7 +1349,7 @@ fn detect_moved_lines(
         }
         let threshold = if content_owner
             .get(&normalize(&blame.content))
-            .is_some_and(|(_, _, _, _, source)| source == file)
+            .is_some_and(|owner| owner.source_file == file)
         {
             move_threshold
         } else {
@@ -1017,14 +1358,13 @@ fn detect_moved_lines(
         if alnum_count(&blame.content) < threshold {
             continue;
         }
-        if let Some((id, name, email, timestamp, source_file)) =
-            content_owner.get(&normalize(&blame.content))
-        {
-            blame.commit_id = *id;
-            blame.author = name.clone();
-            blame.author_email = email.clone();
-            blame.timestamp = *timestamp;
-            blame.source_file = source_file.clone();
+        if let Some(owner) = content_owner.get(&normalize(&blame.content)) {
+            blame.commit_id = owner.id;
+            blame.author = owner.name.clone();
+            blame.author_email = owner.email.clone();
+            blame.author_tz = owner.tz.clone();
+            blame.timestamp = owner.timestamp;
+            blame.source_file = owner.source_file.clone();
         }
     }
     Ok(())
@@ -1039,15 +1379,37 @@ fn format_blame_timestamp(timestamp: i64) -> String {
 /// Parse a `-L` argument into an inclusive `(start, end)` line range.
 ///
 /// Functional scope:
-/// - Accepts `LINE`, `START,END`, and `START,+COUNT` (offset) syntaxes.
+/// - Accepts `LINE`, `START,END`, `START,+COUNT`, `START,-COUNT` (backward
+///   relative to `START`, clamped to line 1), and `/regex/` endpoints.
 ///
 /// Boundary conditions:
-/// - Returns `Err` for non-numeric tokens, zero indices, indices past the
-///   file end, or `start > end`. Each error message is suitable for direct
-///   inclusion in a [`BlameError::InvalidLineRange`].
+/// - `+0` / `-0` produce `Fatal("-L invalid empty range")` (exit 128).
+/// - Line number `0` or negative start line produce
+///   `Fatal("-L invalid line number: ...")` (exit 128).
+/// - Start past EOF (after backward adjustment for `-COUNT`) produces
+///   `StartOutOfBounds` (exit 128).
+/// - Non-numeric tokens or non-matching `/regex/` produce `Invalid` (exit 129).
 enum LineRangeError {
     Invalid(String),
+    Fatal(String),
     StartOutOfBounds,
+}
+
+/// Parse the unsigned count after `+` or `-` in `-L <start>,[+-]<count>`.
+/// Matches Git's `line-range.c`:
+/// - non-empty all-digit strings equal to zero -> Fatal `"-L invalid empty range"` (exit 128)
+/// - non-empty all-digit strings overflowing `usize` -> saturate to `usize::MAX`
+/// - empty or non-digit strings -> usage error (exit 129)
+fn parse_relative_count(raw_token: &str, digits: &str) -> Result<usize, LineRangeError> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LineRangeError::Invalid(format!(
+            "invalid line range count: {raw_token}"
+        )));
+    }
+    if digits.bytes().all(|b| b == b'0') {
+        return Err(LineRangeError::Fatal("-L invalid empty range".to_string()));
+    }
+    Ok(digits.parse::<usize>().unwrap_or(usize::MAX))
 }
 
 fn parse_line_range(
@@ -1058,38 +1420,24 @@ fn parse_line_range(
     let (start_token, end_token) =
         split_line_range_tokens(range_str).map_err(LineRangeError::Invalid)?;
 
-    // Resolve the start endpoint (a number or `/regex/`, searched from the file start).
-    let start = resolve_start_endpoint(start_token, lines).map_err(LineRangeError::Invalid)?;
-
-    // A single endpoint means "from <start> to the end of the file" (matching Git),
-    // not just that one line.
-    let mut end = match end_token {
-        None => total_lines,
-        Some(token) => {
-            resolve_end_endpoint(token, lines, start).map_err(LineRangeError::Invalid)?
-        }
+    // Resolve the start endpoint (a number, empty before `,` defaulting to 1,
+    // or `/regex/` searched from the file start).
+    let start = if start_token.is_empty() && end_token.is_some() {
+        1
+    } else {
+        resolve_start_endpoint(start_token, lines)?
     };
 
-    if start == 0 || start > total_lines {
-        return Err(LineRangeError::StartOutOfBounds);
+    // A single endpoint (or trailing comma like `-L 3,`) spans to EOF.
+    match end_token {
+        None | Some("") => {
+            if start > total_lines {
+                return Err(LineRangeError::StartOutOfBounds);
+            }
+            Ok((start, total_lines))
+        }
+        Some(token) => resolve_end_range(token, lines, start, total_lines),
     }
-    if end == 0 {
-        return Err(LineRangeError::Invalid(format!(
-            "Invalid range {},{} (total lines: {})",
-            start, end, total_lines
-        )));
-    }
-    // Git clamps an end past EOF to the last line.
-    if end > total_lines {
-        end = total_lines;
-    }
-    if start > end {
-        return Err(LineRangeError::Invalid(format!(
-            "Invalid range {},{} (total lines: {})",
-            start, end, total_lines
-        )));
-    }
-    Ok((start, end))
 }
 
 /// Split a `-L` argument into its `<start>` token and optional `<end>` token. The
@@ -1137,59 +1485,258 @@ fn compile_blame_regex(source: &str) -> Result<Regex, String> {
 
 /// Resolve a `<start>` token: a line number, or a `/regex/` resolved to the first
 /// matching line (searched from the start of the file), matching Git.
-fn resolve_start_endpoint(token: &str, lines: &[LineBlame]) -> Result<usize, String> {
+fn resolve_start_endpoint(token: &str, lines: &[LineBlame]) -> Result<usize, LineRangeError> {
     if let Some(source) = regex_token_body(token) {
-        let regex = compile_blame_regex(source)?;
+        let regex = compile_blame_regex(source).map_err(LineRangeError::Invalid)?;
         lines
             .iter()
             .position(|line| regex.is_match(&line.content))
             .map(|index| index + 1)
-            .ok_or_else(|| format!("/{source}/: no match in file"))
+            .ok_or_else(|| LineRangeError::Invalid(format!("/{source}/: no match in file")))
+    } else if let Some(neg) = token.strip_prefix('-')
+        && !neg.is_empty()
+        && neg.bytes().all(|b| b.is_ascii_digit())
+    {
+        Err(LineRangeError::Fatal(format!(
+            "-L invalid line number: {token}"
+        )))
     } else {
-        token
+        let value = token
             .parse::<usize>()
-            .map_err(|_| format!("Invalid start line: {token}"))
+            .map_err(|_| LineRangeError::Invalid(format!("Invalid start line: {token}")))?;
+        if value == 0 {
+            return Err(LineRangeError::Fatal(format!(
+                "-L invalid line number: {token}"
+            )));
+        }
+        Ok(value)
     }
 }
 
-/// Resolve an `<end>` token: a line number, `+COUNT` relative to `start`, or a
-/// `/regex/` resolved to the first matching line at or after `start` (matching Git).
-fn resolve_end_endpoint(token: &str, lines: &[LineBlame], start: usize) -> Result<usize, String> {
+/// Resolve an `<end>` token against `start` into an inclusive `(start, end)`
+/// line range, matching Git's `line-range.c` semantics for `/regex/`, `+COUNT`,
+/// `-COUNT` (backward relative to `start`, clamped to line 1), and absolute
+/// line numbers.
+fn resolve_end_range(
+    token: &str,
+    lines: &[LineBlame],
+    start: usize,
+    total_lines: usize,
+) -> Result<(usize, usize), LineRangeError> {
     if let Some(source) = regex_token_body(token) {
-        let regex = compile_blame_regex(source)?;
-        lines
+        if start > total_lines {
+            return Err(LineRangeError::StartOutOfBounds);
+        }
+        let regex = compile_blame_regex(source).map_err(LineRangeError::Invalid)?;
+        let end = lines
             .iter()
             .enumerate()
             .skip(start.saturating_sub(1))
             .find(|(_, line)| regex.is_match(&line.content))
             .map(|(index, _)| index + 1)
-            .ok_or_else(|| format!("/{source}/: no match at or after line {start}"))
+            .ok_or_else(|| {
+                LineRangeError::Invalid(format!("/{source}/: no match at or after line {start}"))
+            })?;
+        Ok((start, end.min(total_lines)))
     } else if let Some(offset_str) = token.strip_prefix('+') {
-        let offset = offset_str
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid offset: {token}"))?;
-        if offset == 0 {
-            return Err(format!("Invalid offset: {token}"));
+        let count = parse_relative_count(token, offset_str)?;
+        if start > total_lines {
+            return Err(LineRangeError::StartOutOfBounds);
         }
-        Ok(start + offset - 1)
+        let end = start.saturating_add(count - 1).min(total_lines);
+        Ok((start, end))
     } else if let Some(negative) = token.strip_prefix('-') {
-        let count = negative
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid end line: {token}"))?;
-        if count == 0 || count > lines.len() {
-            return Err(format!("Invalid end line: {token}"));
+        let count = parse_relative_count(token, negative)?;
+        // Git selects `count` lines backward ending at `start`, clamping at BOF (1).
+        let range_start = start.saturating_sub(count - 1).max(1);
+        let range_end = start;
+        if range_start > total_lines {
+            return Err(LineRangeError::StartOutOfBounds);
         }
-        Ok(lines.len() - count + 1)
+        Ok((range_start, range_end.min(total_lines)))
     } else {
-        token
+        let end = token
             .parse::<usize>()
-            .map_err(|_| format!("Invalid end line: {token}"))
+            .map_err(|_| LineRangeError::Invalid(format!("Invalid end line: {token}")))?;
+        if end == 0 {
+            return Err(LineRangeError::Fatal(format!(
+                "-L invalid line number: {token}"
+            )));
+        }
+        let (range_start, range_end) = if start > end {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        if range_start > total_lines {
+            return Err(LineRangeError::StartOutOfBounds);
+        }
+        Ok((range_start, range_end.min(total_lines)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_lines(count: usize) -> Vec<LineBlame> {
+        let zero = ObjectHash::zero_str(git_internal::hash::HashKind::Sha1);
+        let oid = crate::internal::object_format::parse_repo_oid(&zero).expect("zero sha1");
+        (1..=count)
+            .map(|n| LineBlame {
+                line_number: n,
+                commit_id: oid,
+                author: "Author".to_string(),
+                author_email: "author@example.com".to_string(),
+                author_tz: "+0000".to_string(),
+                timestamp: 1_700_000_000,
+                content: n.to_string(),
+                boundary: false,
+                source_file: "nine_lines".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parse_line_range_negative_counts_select_backward_like_git() {
+        let lines = synthetic_lines(9);
+        assert_eq!(parse_line_range("3,-4", &lines).ok(), Some((1, 3)));
+        assert_eq!(parse_line_range("3,-10", &lines).ok(), Some((1, 3)));
+        assert_eq!(parse_line_range("3,-3", &lines).ok(), Some((1, 3)));
+        assert_eq!(parse_line_range("3,-2", &lines).ok(), Some((2, 3)));
+        assert_eq!(parse_line_range("3,-1", &lines).ok(), Some((3, 3)));
+        assert_eq!(parse_line_range("5,-2", &lines).ok(), Some((4, 5)));
+        assert_eq!(parse_line_range("1,-4", &lines).ok(), Some((1, 1)));
+        assert_eq!(parse_line_range("10,-2", &lines).ok(), Some((9, 9)));
+        assert!(matches!(
+            parse_line_range("12,-2", &lines),
+            Err(LineRangeError::StartOutOfBounds)
+        ));
+        assert!(matches!(
+            parse_line_range("3,-0", &lines),
+            Err(LineRangeError::Fatal(msg)) if msg == "-L invalid empty range"
+        ));
+        assert!(matches!(
+            parse_line_range("3,+0", &lines),
+            Err(LineRangeError::Fatal(msg)) if msg == "-L invalid empty range"
+        ));
+        assert!(matches!(
+            parse_line_range("3,-abc", &lines),
+            Err(LineRangeError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_line_range("3,-", &lines),
+            Err(LineRangeError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_target_spec_handles_dash_dash_git_legacy_and_disambiguation() {
+        let rev = |s: &str| matches!(s, "HEAD" | "v1" | "ambig");
+        let path = |s: &str| matches!(s, "file.txt" | "ambig" | "other.txt");
+
+        // HEAD -- file
+        let spec = resolve_target_spec_with(&["HEAD".into()], &["file.txt".into()], rev, path)
+            .expect("HEAD -- file");
+        assert_eq!(
+            spec,
+            BlameTargetSpec {
+                positive: Some("HEAD".into()),
+                excluded: Vec::new(),
+                path: "file.txt".into(),
+            }
+        );
+
+        // -- file
+        let spec = resolve_target_spec_with(&[], &["file.txt".into()], rev, path).expect("-- file");
+        assert_eq!(
+            spec,
+            BlameTargetSpec {
+                positive: None,
+                excluded: Vec::new(),
+                path: "file.txt".into(),
+            }
+        );
+
+        // Unambiguous Git bare order: HEAD file.txt
+        let spec = resolve_target_spec_with(&["HEAD".into(), "file.txt".into()], &[], rev, path)
+            .expect("HEAD file.txt");
+        assert_eq!(spec.positive.as_deref(), Some("HEAD"));
+        assert_eq!(spec.path, "file.txt");
+
+        // Legacy order: file.txt HEAD
+        let spec = resolve_target_spec_with(&["file.txt".into(), "HEAD".into()], &[], rev, path)
+            .expect("file.txt HEAD");
+        assert_eq!(spec.positive.as_deref(), Some("HEAD"));
+        assert_eq!(spec.path, "file.txt");
+
+        // Ambiguous: arg1 is both revision and path -> Git order wins
+        let spec = resolve_target_spec_with(&["ambig".into(), "other.txt".into()], &[], rev, path)
+            .expect("ambig other.txt");
+        assert_eq!(spec.positive.as_deref(), Some("ambig"));
+        assert_eq!(spec.path, "other.txt");
+
+        // Invalid arity & excluded revision fail closed
+        assert!(matches!(
+            resolve_target_spec_with(&[], &[], rev, path),
+            Err(BlameError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            resolve_target_spec_with(&[], &["a".into(), "b".into()], rev, path),
+            Err(BlameError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            resolve_target_spec_with(&["a".into(), "b".into(), "c".into()], &[], rev, path),
+            Err(BlameError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            resolve_target_spec_with(&["^HEAD".into()], &["file.txt".into()], rev, path),
+            Err(BlameError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
+    fn format_hash_column_matches_git_abbrev_widths() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let short = &full[..8];
+        let style = |abbrev: Option<usize>, has_caret_boundary: bool| HashColumnStyle {
+            has_caret_boundary,
+            show_root: false,
+            blank_boundary: false,
+            long: false,
+            no_abbrev: false,
+            abbrev,
+        };
+
+        assert_eq!(
+            format_hash_column(full, short, true, &style(Some(30), true)).len(),
+            31
+        );
+        assert_eq!(
+            format_hash_column(full, short, false, &style(Some(30), true)).len(),
+            31
+        );
+        assert_eq!(
+            format_hash_column(full, short, true, &style(Some(40), true)).len(),
+            40
+        );
+        assert_eq!(
+            format_hash_column(full, short, false, &style(Some(40), true)).len(),
+            40
+        );
+        assert_eq!(
+            format_hash_column(full, short, true, &style(Some(9000), true)).len(),
+            41
+        );
+        assert_eq!(
+            format_hash_column(full, short, false, &style(Some(9000), true)).len(),
+            40
+        );
+        assert_eq!(
+            format_hash_column(full, short, false, &style(Some(12), false)).len(),
+            12
+        );
+    }
 
     /// `-w` normalization strips only ASCII whitespace (Git's `isspace` set),
     /// leaving Unicode whitespace such as NBSP intact so it still counts as a

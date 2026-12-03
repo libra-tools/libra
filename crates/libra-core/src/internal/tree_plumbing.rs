@@ -120,6 +120,189 @@ impl From<GitError> for TreePlumbingError {
     }
 }
 
+/// One tree entry computed read-only from the index by
+/// [`compute_tree_ids_from_index`] (ADR-RL-07 / RL-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputedIndexTree {
+    /// Worktree-relative directory path (`""` for the root tree, `"foo"` for `foo`, etc.).
+    pub path: String,
+    /// Computed Git tree object ID. When `has_unclean_descendant` is `false`,
+    /// this equals the exact tree ID `write_tree_from_index` would produce.
+    pub id: ObjectHash,
+    /// True when this directory or any descendant contains an unmerged entry
+    /// (stage 1..=3) or an intent-to-add entry (Git's cache-tree invalidation).
+    pub has_unclean_descendant: bool,
+}
+
+/// Read-only counterpart of [`write_tree_from_index`] (ADR-RL-07 / RL-10).
+///
+/// Computes the Git tree ID of the root directory and every directory implied
+/// by the index using the exact same nested-tree construction rules as
+/// [`write_tree_from_leaves`], **without opening object storage or writing any
+/// tree objects**. Directories (and their ancestors) containing unmerged
+/// conflict stages (1..=3) or intent-to-add entries are flagged with
+/// `has_unclean_descendant = true`. Results are returned in pre-order (root
+/// `""` first, parent directories before their descendants).
+pub fn compute_tree_ids_from_index(
+    index: &Index,
+) -> Result<Vec<ComputedIndexTree>, TreePlumbingError> {
+    compute_tree_ids_from_index_with_limits(index, MAX_TREE_DEPTH, MAX_TREE_ENTRIES)
+}
+
+fn mark_ancestors_unclean(
+    dir: &Path,
+    all_dirs: &mut HashSet<PathBuf>,
+    unclean_dirs: &mut HashSet<PathBuf>,
+) {
+    unclean_dirs.insert(PathBuf::new());
+    all_dirs.insert(PathBuf::new());
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        unclean_dirs.insert(path.to_path_buf());
+        all_dirs.insert(path.to_path_buf());
+        current = path.parent();
+    }
+}
+
+fn compute_tree_ids_from_index_with_limits(
+    index: &Index,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Vec<ComputedIndexTree>, TreePlumbingError> {
+    let mut entries_map: HashMap<PathBuf, Vec<TreeItem>> = HashMap::new();
+    let mut all_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut unclean_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut clean_populated_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut total_entries: usize = 0;
+
+    all_dirs.insert(PathBuf::new());
+
+    for entry in index.tracked_entries(0) {
+        let path = PathBuf::from(&entry.name);
+        let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        if parent.components().count() > max_depth {
+            return Err(TreePlumbingError::Tree(format!(
+                "path '{}' exceeds maximum tree depth ({max_depth})",
+                path.display()
+            )));
+        }
+        if entry.flags.intent_to_add {
+            mark_ancestors_unclean(&parent, &mut all_dirs, &mut unclean_dirs);
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| TreePlumbingError::NonUtf8Path(path.display().to_string()))?
+            .to_string();
+        let mode = index_mode_to_tree_mode(entry.mode, &entry.name)?;
+        charge_tree_build_entry(&mut total_entries, max_entries)?;
+        ensure_ancestor_dirs_bounded(&mut entries_map, &parent, &mut total_entries, max_entries)?;
+        // Track every directory containing at least one clean stage-0 entry or descendant.
+        let mut cur = Some(parent.as_path());
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            all_dirs.insert(dir.to_path_buf());
+            clean_populated_dirs.insert(dir.to_path_buf());
+            cur = dir.parent();
+        }
+        entries_map
+            .entry(parent)
+            .or_default()
+            .push(TreeItem::new(mode, entry.hash, name));
+    }
+
+    for stage in 1u8..=3 {
+        for entry in index.tracked_entries(stage) {
+            let path = PathBuf::from(&entry.name);
+            let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+            if parent.components().count() > max_depth {
+                return Err(TreePlumbingError::Tree(format!(
+                    "path '{}' exceeds maximum tree depth ({max_depth})",
+                    path.display()
+                )));
+            }
+            mark_ancestors_unclean(&parent, &mut all_dirs, &mut unclean_dirs);
+        }
+    }
+
+    let mut subdirs: Vec<PathBuf> = all_dirs
+        .iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    subdirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut computed_ids: HashMap<PathBuf, ObjectHash> = HashMap::with_capacity(all_dirs.len());
+    for subdir in subdirs {
+        let items = entries_map.remove(&subdir).unwrap_or_default();
+        let tree = build_tree_object(items)?;
+        computed_ids.insert(subdir.clone(), tree.id);
+
+        if clean_populated_dirs.contains(&subdir) {
+            let name = subdir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| TreePlumbingError::NonUtf8Path(subdir.display().to_string()))?
+                .to_string();
+            let parent = subdir
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .to_path_buf();
+            entries_map.entry(parent).or_default().push(TreeItem::new(
+                TreeItemMode::Tree,
+                tree.id,
+                name,
+            ));
+        }
+    }
+
+    let root_items = entries_map.remove(Path::new("")).unwrap_or_default();
+    let root_tree = build_tree_object(root_items)?;
+    computed_ids.insert(PathBuf::new(), root_tree.id);
+
+    // Emit in strict pre-order (parent immediately followed by its subtree
+    // descendants): compare normalized path-segment lists lexicographically.
+    let mut ordered_dirs: Vec<(PathBuf, String)> = Vec::with_capacity(all_dirs.len());
+    for dir in all_dirs {
+        let path_str = if dir.as_os_str().is_empty() {
+            String::new()
+        } else {
+            dir.to_str()
+                .ok_or_else(|| TreePlumbingError::NonUtf8Path(dir.display().to_string()))?
+                .replace('\\', "/")
+        };
+        ordered_dirs.push((dir, path_str));
+    }
+    ordered_dirs.sort_by(|(_, a), (_, b)| {
+        let a_iter = (!a.is_empty()).then(|| a.split('/')).into_iter().flatten();
+        let b_iter = (!b.is_empty()).then(|| b.split('/')).into_iter().flatten();
+        a_iter.cmp(b_iter)
+    });
+
+    let mut result = Vec::with_capacity(ordered_dirs.len());
+    for (dir, path_str) in ordered_dirs {
+        let id = computed_ids.get(&dir).copied().unwrap_or(root_tree.id);
+        let has_unclean_descendant = unclean_dirs.contains(&dir);
+        result.push(ComputedIndexTree {
+            path: path_str,
+            id,
+            has_unclean_descendant,
+        });
+    }
+    Ok(result)
+}
+
 /// Build a nested Git tree from the index's stage-0 entries, writing every tree
 /// object (root and subtrees) to the object store, and return the root tree's
 /// object id. An empty index yields the canonical empty tree. File modes are
@@ -637,22 +820,25 @@ fn build_tree_iteratively(
     build_and_save_tree(root_items, storage)
 }
 
-fn build_and_save_tree(
-    mut items: Vec<TreeItem>,
-    storage: &ClientStorage,
-) -> Result<ObjectHash, TreePlumbingError> {
+fn build_tree_object(mut items: Vec<TreeItem>) -> Result<Tree, TreePlumbingError> {
     sort_tree_items_for_git(&mut items);
-    let tree = if items.is_empty() {
+    if items.is_empty() {
         // `Tree::from_tree_items` rejects an empty item list, but an empty
         // directory — most importantly an empty index at the root — must
         // serialize to the canonical empty tree object (`4b825dc…` for SHA-1),
         // matching `git write-tree`.
         let empty_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
-        Tree::from_bytes(&[], empty_id)
-            .map_err(|error| TreePlumbingError::Tree(error.to_string()))?
+        Tree::from_bytes(&[], empty_id).map_err(|error| TreePlumbingError::Tree(error.to_string()))
     } else {
-        Tree::from_tree_items(items).map_err(|error| TreePlumbingError::Tree(error.to_string()))?
-    };
+        Tree::from_tree_items(items).map_err(|error| TreePlumbingError::Tree(error.to_string()))
+    }
+}
+
+fn build_and_save_tree(
+    items: Vec<TreeItem>,
+    storage: &ClientStorage,
+) -> Result<ObjectHash, TreePlumbingError> {
+    let tree = build_tree_object(items)?;
     save_tree_object(&tree, storage)?;
     Ok(tree.id)
 }
@@ -1183,5 +1369,159 @@ mod tests {
             7,
             "expected 1 blob + 6 tree objects after successful build"
         );
+    }
+
+    fn setup_rl10_temp_repo_with_index() -> (
+        tempfile::TempDir,
+        PathBuf,
+        ClientStorage,
+        crate::internal::worktree_scope::ScopeOverrideGuard,
+        Index,
+    ) {
+        let temp = tempfile::tempdir().expect("create rl10 tempdir");
+        let libra_dir = temp.path().join(".libra");
+        let objects_dir = libra_dir.join("objects");
+        std::fs::create_dir_all(&objects_dir).expect("mkdir .libra/objects");
+        let db_path = libra_dir.join("libra.db");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime")
+            .block_on(crate::internal::db::create_database(
+                &db_path.to_string_lossy(),
+            ))
+            .expect("create temporary libra.db");
+        let storage =
+            ClientStorage::try_init_local(objects_dir.clone()).expect("init local storage");
+        let guard = crate::internal::worktree_scope::WorktreeScope::override_scope(
+            temp.path().to_path_buf(),
+        );
+
+        let blob1 = ObjectHash::from_type_and_data(ObjectType::Blob, b"content1\n");
+        let blob2 = ObjectHash::from_type_and_data(ObjectType::Blob, b"content2\n");
+        let empty_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"");
+        storage
+            .put(&blob1, b"content1\n", ObjectType::Blob)
+            .expect("put blob1");
+        storage
+            .put(&blob2, b"content2\n", ObjectType::Blob)
+            .expect("put blob2");
+        storage
+            .put(&empty_blob, b"", ObjectType::Blob)
+            .expect("put empty_blob");
+
+        let mut index = Index::new();
+        let mut e1 = IndexEntry::new_from_blob("wanted_file".to_string(), blob1, 9);
+        e1.mode = 0o100644;
+        index.add(e1);
+        let mut e2 = IndexEntry::new_from_blob("unwanted_file".to_string(), blob2, 9);
+        e2.mode = 0o100644;
+        index.add(e2);
+        let mut e3 = IndexEntry::new_from_blob("foo/file".to_string(), empty_blob, 0);
+        e3.mode = 0o100644;
+        index.add(e3);
+
+        (temp, objects_dir, storage, guard, index)
+    }
+
+    fn collect_object_files(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+        let mut files = std::collections::BTreeSet::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    files.insert(p);
+                }
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn rl10_compute_matches_write() {
+        let (_temp, _objects_dir, _storage, _guard, index) = setup_rl10_temp_repo_with_index();
+        let computed = compute_tree_ids_from_index(&index).expect("compute tree ids");
+        let written_root = write_tree_from_index(&index).expect("write tree from index");
+        let computed_root = computed
+            .iter()
+            .find(|tree| tree.path.is_empty())
+            .expect("computed root entry");
+        assert_eq!(computed_root.id, written_root);
+    }
+
+    #[test]
+    fn rl10_compute_writes_nothing() {
+        let (_temp, objects_dir, storage, _guard, mut index) = setup_rl10_temp_repo_with_index();
+        let new_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"x\n");
+        storage
+            .put(&new_blob, b"x\n", ObjectType::Blob)
+            .expect("put new_blob");
+        let mut new_entry = IndexEntry::new_from_blob("newf".to_string(), new_blob, 2);
+        new_entry.mode = 0o100644;
+        index.add(new_entry);
+
+        let before = collect_object_files(&objects_dir);
+        let _computed = compute_tree_ids_from_index(&index).expect("compute tree ids");
+        let after = collect_object_files(&objects_dir);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn rl10_compute_missing_tree_stays_absent() {
+        let (_temp, _objects_dir, storage, _guard, mut index) = setup_rl10_temp_repo_with_index();
+        let new_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"x\n");
+        storage
+            .put(&new_blob, b"x\n", ObjectType::Blob)
+            .expect("put new_blob");
+        let mut new_entry = IndexEntry::new_from_blob("newf".to_string(), new_blob, 2);
+        new_entry.mode = 0o100644;
+        index.add(new_entry);
+
+        let computed = compute_tree_ids_from_index(&index).expect("compute tree ids");
+        let root = computed
+            .iter()
+            .find(|tree| tree.path.is_empty())
+            .expect("root tree");
+        assert!(!storage.exist(&root.id));
+    }
+
+    #[test]
+    fn rl10_compute_marks_unclean_root() {
+        let (_temp, _objects_dir, _storage, _guard, mut index) = setup_rl10_temp_repo_with_index();
+        let empty_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"");
+        let mut ita = IndexEntry::new_from_blob("foo/new".to_string(), empty_blob, 0);
+        ita.mode = 0o100644;
+        ita.flags.intent_to_add = true;
+        index.add(ita);
+
+        let computed = compute_tree_ids_from_index(&index).expect("compute tree ids");
+        let root = computed
+            .iter()
+            .find(|tree| tree.path.is_empty())
+            .expect("root tree");
+        assert!(root.has_unclean_descendant);
+    }
+
+    #[test]
+    fn rl10_compute_marks_unclean_subdir() {
+        let (_temp, _objects_dir, _storage, _guard, mut index) = setup_rl10_temp_repo_with_index();
+        let empty_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"");
+        let mut ita = IndexEntry::new_from_blob("foo/new".to_string(), empty_blob, 0);
+        ita.mode = 0o100644;
+        ita.flags.intent_to_add = true;
+        index.add(ita);
+
+        let computed = compute_tree_ids_from_index(&index).expect("compute tree ids");
+        let foo = computed
+            .iter()
+            .find(|tree| tree.path == "foo")
+            .expect("foo subtree");
+        assert!(foo.has_unclean_descendant);
     }
 }

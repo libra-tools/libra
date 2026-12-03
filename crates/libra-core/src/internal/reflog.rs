@@ -22,6 +22,7 @@ use crate::internal::{
         reflog,
         reflog::{ActiveModel, Model},
     },
+    worktree_scope::WorktreeScope,
 };
 
 pub const HEAD: &str = "HEAD";
@@ -234,6 +235,19 @@ impl Reflog {
         context: &ReflogContext,
         ref_to_log: &str,
     ) -> Result<(), ReflogError> {
+        let scope = WorktreeScope::current();
+        Self::insert_single_entry_for_scope(db, context, ref_to_log, &scope).await
+    }
+
+    /// Insert a single reflog entry using an explicitly pinned [`WorktreeScope`]
+    /// for `HEAD` entries rather than re-reading the ambient process cwd
+    /// (issues/541 GC-UR-03 / URH-01).
+    pub async fn insert_single_entry_for_scope<C: ConnectionTrait>(
+        db: &C,
+        context: &ReflogContext,
+        ref_to_log: &str,
+        scope: &WorktreeScope,
+    ) -> Result<(), ReflogError> {
         // considering that there are many commands that have not yet used user configs,
         // we just set default user info.
         let name = config::ConfigKv::get_with_conn(db, "user.name")
@@ -250,10 +264,10 @@ impl Reflog {
             .unwrap_or("admin@mega.org".to_string());
         let message = context.to_string();
 
-        // lore.md 2.1: the HEAD reflog is PER-WORKTREE; branch reflogs
-        // (refs/heads/*) stay shared (worktree_id NULL).
+        // lore.md 2.1: the HEAD reflog is PER-WORKTREE; branch/tag/remote
+        // reflogs stay shared (worktree_id NULL).
         let worktree_id = if ref_to_log == HEAD {
-            crate::utils::util::current_worktree_id()
+            scope.worktree_id().map(str::to_string)
         } else {
             None
         };
@@ -282,7 +296,9 @@ impl Reflog {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(())
+        Err(ReflogError::DatabaseError(DbErr::Custom(
+            "failed to insert reflog entry after SQLite busy retries".to_string(),
+        )))
     }
 
     /// insert a reflog record.
@@ -318,6 +334,27 @@ impl Reflog {
         .order_by_desc(reflog::Column::Id)
         .all(db)
         .await?)
+    }
+
+    /// Read all reflog entries for `ref_name` using an explicitly pinned
+    /// [`WorktreeScope`] when `ref_name == "HEAD"`.
+    pub async fn find_all_for_scope<C: ConnectionTrait>(
+        db: &C,
+        ref_name: &str,
+        scope: &WorktreeScope,
+    ) -> Result<Vec<Model>, ReflogError> {
+        let mut query = reflog::Entity::find().filter(reflog::Column::RefName.eq(ref_name));
+        if ref_name == HEAD {
+            query = match scope.worktree_id() {
+                Some(id) => query.filter(reflog::Column::WorktreeId.eq(id.to_string())),
+                None => query.filter(reflog::Column::WorktreeId.is_null()),
+            };
+        }
+        Ok(query
+            .order_by_desc(reflog::Column::Timestamp)
+            .order_by_desc(reflog::Column::Id)
+            .all(db)
+            .await?)
     }
 
     pub async fn find_one<C: ConnectionTrait>(
@@ -356,13 +393,24 @@ impl Reflog {
         store: &dyn crate::storage::GitStore,
         ref_name: &str,
     ) -> Result<Vec<Model>, ReflogError> {
+        let scope = WorktreeScope::current();
+        Self::find_all_for_scope_with_store(store, ref_name, &scope).await
+    }
+
+    /// Read all reflog entries for `ref_name` from a [`crate::storage::GitStore`]
+    /// using an explicitly pinned [`WorktreeScope`] for `HEAD`.
+    pub async fn find_all_for_scope_with_store(
+        store: &dyn crate::storage::GitStore,
+        ref_name: &str,
+        scope: &WorktreeScope,
+    ) -> Result<Vec<Model>, ReflogError> {
         let worktree_id = if ref_name == HEAD {
-            crate::utils::util::current_worktree_id()
+            scope.worktree_id()
         } else {
             None
         };
         let entries = store
-            .list_reflog(ref_name, worktree_id.as_deref(), None)
+            .list_reflog(ref_name, worktree_id, None)
             .await
             .map_err(|err| ReflogError::Storage(err.to_string()))?;
         Ok(entries
@@ -427,6 +475,18 @@ impl Reflog {
         context: &ReflogContext,
         ref_to_log: &str,
     ) -> Result<crate::storage::ReflogWrite, ReflogError> {
+        let scope = WorktreeScope::current();
+        Self::build_reflog_write_for_scope_with_store(cfg_store, context, ref_to_log, &scope).await
+    }
+
+    /// Scoped counterpart of [`Self::build_reflog_write_with_store`] that pins
+    /// the `worktree_id` of `HEAD` entries from `scope` instead of ambient cwd.
+    pub async fn build_reflog_write_for_scope_with_store(
+        cfg_store: &dyn crate::storage::ConfigStore,
+        context: &ReflogContext,
+        ref_to_log: &str,
+        scope: &WorktreeScope,
+    ) -> Result<crate::storage::ReflogWrite, ReflogError> {
         let name = cfg_store
             .get("user.name")
             .await
@@ -440,7 +500,7 @@ impl Reflog {
             .map(|e| e.value)
             .unwrap_or_else(|| "admin@mega.org".to_string());
         let worktree_id = if ref_to_log == HEAD {
-            crate::utils::util::current_worktree_id()
+            scope.worktree_id().map(str::to_string)
         } else {
             None
         };

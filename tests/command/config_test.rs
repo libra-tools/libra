@@ -8096,7 +8096,7 @@ fn test_config_show_origin_and_scope_prefix() {
     );
 }
 
-/// `--file <path>` reads a Git-style INI file (read-only).
+/// `--file <path>` reads and writes a Git-style INI file.
 #[test]
 #[serial(cwd)]
 fn test_config_file_read_only() {
@@ -9614,4 +9614,3668 @@ fn get_regexp_excess_operand_reports_cli_arguments_code() {
         stderr.contains("LBR-CLI-002"),
         "expected LBR-CLI-002 for --get-regexp excess operand, got: {stderr}"
     );
+}
+
+// ============================================================================
+// Issue #549 CG-01 (141 command_test gates + 8 cli::tests gates = 149)
+// ============================================================================
+
+struct CgEnv {
+    _root: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    outside: std::path::PathBuf,
+    home: std::path::PathBuf,
+    libra_home: std::path::PathBuf,
+    xdg: std::path::PathBuf,
+    global_db: std::path::PathBuf,
+    system_db: std::path::PathBuf,
+}
+
+impl CgEnv {
+    fn new_repo() -> Self {
+        Self::create(true, false)
+    }
+
+    fn new_repo_with_vault() -> Self {
+        Self::create(true, true)
+    }
+
+    fn new_outside() -> Self {
+        Self::create(false, false)
+    }
+
+    fn create(init_repo: bool, with_vault: bool) -> Self {
+        let root = tempdir().expect("cg tempdir");
+        let repo = root.path().join("repo");
+        let outside = root.path().join("outside");
+        let home = root.path().join("home");
+        let libra_home = home.join(".libra");
+        let xdg = home.join("xdg");
+        let global_db = root.path().join("global-dir").join("config.db");
+        let system_db = root.path().join("system-dir").join("config.db");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&libra_home).expect("mkdir libra_home");
+        std::fs::create_dir_all(&xdg).expect("mkdir xdg");
+        std::fs::create_dir_all(global_db.parent().expect("global parent"))
+            .expect("mkdir global-dir");
+        std::fs::create_dir_all(system_db.parent().expect("system parent"))
+            .expect("mkdir system-dir");
+
+        let env = Self {
+            _root: root,
+            repo,
+            outside,
+            home,
+            libra_home,
+            xdg,
+            global_db,
+            system_db,
+        };
+        if init_repo {
+            let out = if with_vault {
+                env.run(&["init"])
+            } else {
+                env.run(&["init", "--vault=false"])
+            };
+            assert_cli_success(&out, "cg init");
+        }
+        env
+    }
+
+    fn run_in(&self, args: &[&str], dir: &std::path::Path) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", &self.home)
+            .env("LIBRA_HOME", &self.libra_home)
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
+            .env("LIBRA_TEST", "1")
+            .output()
+            .expect("spawn libra")
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.run_in(args, &self.repo)
+    }
+
+    fn run_outside(&self, args: &[&str]) -> std::process::Output {
+        self.run_in(args, &self.outside)
+    }
+
+    fn settings_path(&self) -> std::path::PathBuf {
+        self.libra_home.join("upgrade").join("settings.json")
+    }
+
+    fn get_local(&self, key: &str) -> String {
+        let out = self.run(&["config", "--local", "--get", key]);
+        assert_cli_success(&out, &format!("get {key}"));
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    fn list_local(&self) -> String {
+        let out = self.run(&["config", "--local", "--list"]);
+        assert_cli_success(&out, "list local");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+}
+
+#[test]
+fn cg01_negative_write_exit() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "core.whitespace", "-trailing-space"]);
+    assert_cli_success(&out, "write -trailing-space");
+}
+
+#[test]
+fn cg01_negative_value() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "core.whitespace", "-trailing-space"]),
+        "write -trailing-space",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-trailing-space");
+}
+
+#[test]
+fn cg01_known_flag_value() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--get"]), "write --get");
+    assert_eq!(env.get_local("user.name"), "--get");
+}
+
+#[test]
+fn cg01_option_argument() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "fallback", "--get", "user.missing"]);
+    assert_cli_success(&out, "--default fallback --get user.missing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_upgrade_rejected() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--global", "upgrade.mode", "--get", "auto"]);
+    assert!(
+        !out.status.success(),
+        "conflicting upgrade.* write must fail"
+    );
+}
+
+#[test]
+fn cg01_upgrade_no_write() {
+    let env = CgEnv::new_repo();
+    let before = std::fs::read(env.settings_path()).ok();
+    let out = env.run(&["config", "--global", "upgrade.mode", "--get", "auto"]);
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(env.settings_path()).ok(), before);
+}
+
+#[test]
+fn cg01_third_operand_rejected() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "one", "two"]);
+    assert!(!out.status.success(), "third operand on bare set must fail");
+}
+
+#[test]
+fn cg01_third_operand_no_write() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "orig"]), "seed orig");
+    let before = env.list_local();
+    let out = env.run(&["config", "user.name", "one", "two"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+    assert_eq!(env.get_local("user.name"), "orig");
+}
+
+#[test]
+fn cg01_delimiter_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--", "core.whitespace", "-trailing-space"]);
+    assert_cli_success(&out, "config -- core.whitespace -trailing-space");
+}
+
+#[test]
+fn cg01_delimiter_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--", "core.whitespace", "-trailing-space"]),
+        "set via --",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-trailing-space");
+}
+
+#[test]
+fn cg01_explicit_get_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "set", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "get", "user.name"]);
+    assert_cli_success(&out, "config get user.name");
+}
+
+#[test]
+fn cg01_explicit_get_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "set", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "get", "user.name"]);
+    assert_cli_success(&out, "config get user.name");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg01_explicit_set_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "set", "user.name", "bob"]);
+    assert_cli_success(&out, "config set user.name bob");
+}
+
+#[test]
+fn cg01_explicit_set_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "set", "user.name", "bob"]), "set");
+    assert_eq!(env.get_local("user.name"), "bob");
+}
+
+#[test]
+fn cg01_get_pattern_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "alpha"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "beta"]), "add 2");
+    let out = env.run(&["config", "--get", "multi.k", "^bet"]);
+    assert_cli_success(&out, "--get key pattern");
+}
+
+#[test]
+fn cg01_get_pattern_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "alpha"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "beta"]), "add 2");
+    let out = env.run(&["config", "--get", "multi.k", "^bet"]);
+    assert_cli_success(&out, "--get key pattern");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "beta\n");
+}
+
+#[test]
+fn cg01_unset_pattern_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "alpha"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "beta"]), "add 2");
+    let out = env.run(&["config", "--unset", "multi.k", "^bet"]);
+    assert_cli_success(&out, "--unset key pattern");
+}
+
+#[test]
+fn cg01_unset_pattern_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "alpha"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "beta"]), "add 2");
+    assert_cli_success(&env.run(&["config", "--unset", "multi.k", "^bet"]), "unset");
+    let all = env.run(&["config", "--get-all", "multi.k"]);
+    assert_cli_success(&all, "get-all");
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "alpha\n");
+}
+
+#[test]
+fn cg01_equals_type_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "flag.enabled", "yes"]), "seed");
+    let out = env.run(&["config", "--type=bool", "--get", "flag.enabled"]);
+    assert_cli_success(&out, "--type=bool --get");
+}
+
+#[test]
+fn cg01_equals_type_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "flag.enabled", "yes"]), "seed");
+    let out = env.run(&["config", "--type=bool", "--get", "flag.enabled"]);
+    assert_cli_success(&out, "--type=bool --get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn cg01_root_value_before_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["--max-connections", "2", "config", "--get", "user.name"]);
+    assert_cli_success(&out, "--max-connections 2 before config");
+}
+
+#[test]
+fn cg01_root_value_before_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["--max-connections", "2", "config", "--get", "user.name"]);
+    assert_cli_success(&out, "--max-connections 2 before config");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg01_root_value_inside_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "--max-connections", "2", "--get", "user.name"]);
+    assert_cli_success(&out, "--max-connections 2 inside config");
+}
+
+#[test]
+fn cg01_root_value_inside_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "--max-connections", "2", "--get", "user.name"]);
+    assert_cli_success(&out, "--max-connections 2 inside config");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg01_unknown_before_key_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--definitely-unknown-flag", "user.name", "val"]);
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn cg01_unknown_before_key_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "orig"]), "seed");
+    let before = env.list_local();
+    let out = env.run(&["config", "--definitely-unknown-flag", "user.name", "val"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg01_other_command_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["status", "--short"]);
+    assert_cli_success(&out, "status --short");
+}
+
+#[test]
+fn cg01_other_command_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["status", "--short"]);
+    assert_cli_success(&out, "status --short");
+    assert!(out.stdout.is_empty(), "clean repo status --short is empty");
+}
+
+#[test]
+fn cg01_alias_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["cfg", "core.whitespace", "-blank-at-eol"]);
+    assert_cli_success(&out, "cfg negative write");
+}
+
+#[test]
+fn cg01_alias_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["cfg", "core.whitespace", "-blank-at-eol"]),
+        "cfg negative write",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-blank-at-eol");
+}
+
+#[test]
+fn cg01_get_key_short_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--get", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "--get key -d fallback");
+}
+
+#[test]
+fn cg01_get_key_short_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--get", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "--get key -d fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_get_key_long_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--get", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "--get key --default fallback");
+}
+
+#[test]
+fn cg01_get_key_long_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--get", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "--get key --default fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_default_equals_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default=fallback", "--get", "user.missing"]);
+    assert_cli_success(&out, "--default=fallback --get");
+}
+
+#[test]
+fn cg01_default_equals_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default=fallback", "--get", "user.missing"]);
+    assert_cli_success(&out, "--default=fallback --get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_file_get_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("sample.ini");
+    std::fs::write(&cfg, "[user]\n\tname = iniuser\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--get",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "--file --get");
+}
+
+#[test]
+fn cg01_file_get_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("sample.ini");
+    std::fs::write(&cfg, "[user]\n\tname = iniuser\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--get",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "--file --get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "iniuser\n");
+}
+
+#[test]
+fn cg01_file_get_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("sample.ini");
+    let raw = b"[user]\n\tname = iniuser\n";
+    std::fs::write(&cfg, raw).expect("write ini");
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "--file",
+            cfg.to_str().unwrap(),
+            "--get",
+            "user.name",
+        ]),
+        "--file --get",
+    );
+    assert_eq!(std::fs::read(&cfg).expect("read ini"), raw);
+}
+
+#[test]
+fn cg01_file_negative_value_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("neg.ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "core.whitespace",
+        "-trailing-space",
+    ]);
+    assert_cli_success(&out, "--file negative value");
+}
+
+#[test]
+fn cg01_file_negative_value_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("neg.ini");
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "--file",
+            cfg.to_str().unwrap(),
+            "core.whitespace",
+            "-trailing-space",
+        ]),
+        "--file negative value",
+    );
+    let read = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--get",
+        "core.whitespace",
+    ]);
+    assert_cli_success(&read, "--file read negative value");
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "-trailing-space\n");
+}
+
+#[test]
+fn cg01_file_known_flag_value_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("flag.ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "user.name",
+        "--get",
+    ]);
+    assert_cli_success(&out, "--file known flag value");
+}
+
+#[test]
+fn cg01_file_known_flag_value_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("flag.ini");
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "--file",
+            cfg.to_str().unwrap(),
+            "user.name",
+            "--get",
+        ]),
+        "--file known flag value",
+    );
+    let read = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--get",
+        "user.name",
+    ]);
+    assert_cli_success(&read, "--file read --get value");
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "--get\n");
+}
+
+#[test]
+fn cg01_file_stdin_write_rejected_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--file", "-", "user.name", "val"]);
+    assert!(!out.status.success(), "--file - write must fail");
+}
+
+#[test]
+fn cg01_file_stdin_write_rejected_2() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let out = env.run(&["config", "--file", "-", "user.name", "val"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+    assert!(!env.repo.join("-").exists(), "must not create file '-'");
+}
+
+#[test]
+fn cg01_raw_upgrade_preserved_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "upgrade.mode", "--get", "value"]);
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "{stderr}");
+}
+
+#[test]
+fn cg01_raw_upgrade_preserved_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["cfg", "upgrade.mode", "--get", "safe", "-d", "bad"]);
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "{stderr}");
+}
+
+#[test]
+fn cg01_raw_upgrade_preserved_3() {
+    let env = CgEnv::new_repo();
+    let before = std::fs::read(env.settings_path()).ok();
+    let out1 = env.run(&["config", "upgrade.mode", "--get", "value"]);
+    let out2 = env.run(&["cfg", "upgrade.mode", "--get", "safe", "-d", "bad"]);
+    assert!(!out1.status.success());
+    assert!(!out2.status.success());
+    assert_eq!(std::fs::read(env.settings_path()).ok(), before);
+}
+
+#[test]
+fn cg01_raw_upgrade_preserved_4() {
+    let env = CgEnv::new_repo();
+    let j_out = env.run(&["--json", "config", "upgrade.mode", "--get", "value"]);
+    assert_eq!(j_out.status.code(), Some(129));
+    let j_err: serde_json::Value =
+        serde_json::from_slice(&j_out.stderr).expect("json error envelope");
+    assert_eq!(j_err["ok"], false);
+    assert_eq!(j_err["error_code"], "LBR-CLI-002");
+
+    let m_out = env.run(&[
+        "--machine",
+        "cfg",
+        "upgrade.mode",
+        "--get",
+        "safe",
+        "-d",
+        "bad",
+    ]);
+    assert_eq!(m_out.status.code(), Some(129));
+    let m_err: serde_json::Value =
+        serde_json::from_slice(&m_out.stderr).expect("machine error envelope");
+    assert_eq!(m_err["ok"], false);
+    assert_eq!(m_err["error_code"], "LBR-CLI-002");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_value_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "upgrade.mode"]);
+    assert_cli_success(&out, "upgrade.mode as value");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_value_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "upgrade.mode"]), "set");
+    assert_eq!(env.get_local("user.name"), "upgrade.mode");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_get_pattern_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "upgrade.mode"]), "set");
+    let out = env.run(&["config", "--get", "user.name", "upgrade.mode"]);
+    assert_cli_success(&out, "--get with upgrade.mode pattern");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_get_pattern_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "upgrade.mode"]), "set");
+    let out = env.run(&["config", "--get", "user.name", "upgrade.mode"]);
+    assert_cli_success(&out, "--get with upgrade.mode pattern");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "upgrade.mode\n");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--default",
+        "upgrade.mode",
+        "--get",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--default upgrade.mode");
+}
+
+#[test]
+fn cg01_upgrade_literal_as_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--default",
+        "upgrade.mode",
+        "--get",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--default upgrade.mode");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "upgrade.mode\n");
+}
+
+#[test]
+fn cg01_flag_after_key_global_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--global"]);
+    assert_cli_success(&out, "user.name --global");
+}
+
+#[test]
+fn cg01_flag_after_key_global_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--global"]), "set");
+    assert_eq!(env.get_local("user.name"), "--global");
+}
+
+#[test]
+fn cg01_flag_after_key_show_origin_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--show-origin"]);
+    assert_cli_success(&out, "user.name --show-origin");
+}
+
+#[test]
+fn cg01_flag_after_key_show_origin_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--show-origin"]), "set");
+    assert_eq!(env.get_local("user.name"), "--show-origin");
+}
+
+macro_rules! cg01_type_equals_after_key_pair {
+    ($exit_fn:ident, $read_fn:ident, $val:expr) => {
+        #[test]
+        fn $exit_fn() {
+            let env = CgEnv::new_repo();
+            let out = env.run(&["config", "user.name", $val]);
+            assert_cli_success(&out, concat!("user.name ", $val));
+        }
+
+        #[test]
+        fn $read_fn() {
+            let env = CgEnv::new_repo();
+            assert_cli_success(&env.run(&["config", "user.name", $val]), "set");
+            assert_eq!(env.get_local("user.name"), $val);
+        }
+    };
+}
+
+cg01_type_equals_after_key_pair!(
+    cg01_flag_after_key_type_equals_1,
+    cg01_flag_after_key_type_equals_2,
+    "--type=bool"
+);
+cg01_type_equals_after_key_pair!(
+    cg01_flag_after_key_type_equals_3,
+    cg01_flag_after_key_type_equals_4,
+    "--type=bool-or-int"
+);
+cg01_type_equals_after_key_pair!(
+    cg01_flag_after_key_type_equals_5,
+    cg01_flag_after_key_type_equals_6,
+    "--type=bool-or-str"
+);
+cg01_type_equals_after_key_pair!(
+    cg01_flag_after_key_type_equals_7,
+    cg01_flag_after_key_type_equals_8,
+    "--type=color"
+);
+
+#[test]
+fn cg01_flag_after_key_file_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--file"]);
+    assert_cli_success(&out, "user.name --file");
+}
+
+#[test]
+fn cg01_flag_after_key_file_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--file"]), "set");
+    assert_eq!(env.get_local("user.name"), "--file");
+}
+
+#[test]
+fn cg01_flag_after_key_file_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--file"]), "set");
+    assert!(
+        !env.repo.join("--file").exists(),
+        "must not create a file backend target"
+    );
+    assert_eq!(env.get_local("user.name"), "--file");
+}
+
+#[test]
+fn cg01_flag_after_key_short_group_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "-z"]);
+    assert_cli_success(&out, "user.name -z");
+}
+
+#[test]
+fn cg01_flag_after_key_short_group_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "-z"]), "set");
+    assert_eq!(env.get_local("user.name"), "-z");
+}
+
+#[test]
+fn cg01_flag_after_key_short_group_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "-z"]);
+    assert_cli_success(&out, "user.name -z");
+    assert!(!out.stdout.contains(&0u8), "must not emit NUL output");
+}
+
+#[test]
+fn cg01_explicit_get_default_after_key_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "get", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "config get key -d fallback");
+}
+
+#[test]
+fn cg01_explicit_get_default_after_key_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "get", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "config get key -d fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_explicit_get_default_after_key_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "get", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "config get key --default fallback");
+}
+
+#[test]
+fn cg01_explicit_get_default_after_key_4() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "get", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "config get key --default fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "a"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "b"]), "add 2");
+    let out = env.run(&["config", "set", "multi.k", "c", "--all"]);
+    assert_cli_success(&out, "config set multi.k c --all");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "a"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "b"]), "add 2");
+    assert_cli_success(
+        &env.run(&["config", "set", "multi.k", "c", "--all"]),
+        "set --all",
+    );
+    let all = env.run(&["config", "--get-all", "multi.k"]);
+    assert_cli_success(&all, "get-all");
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "c\n");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "a"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "b"]), "add 2");
+    let out = env.run(&["config", "unset", "multi.k", "--all"]);
+    assert_cli_success(&out, "config unset multi.k --all");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "a"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "multi.k", "b"]), "add 2");
+    assert_cli_success(
+        &env.run(&["config", "unset", "multi.k", "--all"]),
+        "unset --all",
+    );
+    let get = env.run(&["config", "--local", "--get", "multi.k"]);
+    assert!(!get.status.success(), "multi.k must be unset");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_5() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "list", "--local", "--name-only"]);
+    assert_cli_success(&out, "config list --name-only");
+}
+
+#[test]
+fn cg01_explicit_set_unset_list_boundaries_6() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "list", "--local", "--name-only"]);
+    assert_cli_success(&out, "config list --name-only");
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert!(lines.contains(&"user.name"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains('=')), "{lines:?}");
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_1() {
+    let env = CgEnv::new_repo();
+    // On current HEAD `--worktree` is a declared scope flag; without a worktree
+    // entry, `config --worktree user.name` exits non-zero (and undeclared
+    // pre-key flags remain clap-rejected with exit 129).
+    let out = env.run(&["config", "--worktree", "user.name"]);
+    assert!(!out.status.success());
+    let undeclared = env.run(&["config", "--get-urlmatch", "user.name"]);
+    assert_eq!(undeclared.status.code(), Some(129));
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_2() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let out = env.run(&["config", "--worktree", "user.name"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--blob", "HEAD:.gitconfig", "user.name"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_4() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let out = env.run(&["config", "--blob", "HEAD:.gitconfig", "user.name"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_5() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--blob=HEAD:.gitconfig", "user.name"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_6() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let out = env.run(&["config", "--blob=HEAD:.gitconfig", "user.name"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_7() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "user.name", "--worktree"]),
+        "write --worktree",
+    );
+    assert_eq!(env.get_local("user.name"), "--worktree");
+}
+
+#[test]
+fn cg01_deferred_flags_rejected_unchanged_8() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--blob"]), "write --blob");
+    assert_eq!(env.get_local("user.name"), "--blob");
+}
+
+#[test]
+fn cg01_root_flag_after_key_json_equals_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--json=compact"]);
+    assert_cli_success(&out, "user.name --json=compact");
+}
+
+#[test]
+fn cg01_root_flag_after_key_json_equals_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--json=compact"]);
+    assert_cli_success(&out, "user.name --json=compact");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err(),
+        "must not emit JSON envelope: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn cg01_root_flag_after_key_json_equals_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--json=compact"]), "set");
+    assert_eq!(env.get_local("user.name"), "--json=compact");
+}
+
+#[test]
+fn cg01_root_flag_after_key_machine_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--machine"]);
+    assert_cli_success(&out, "user.name --machine");
+}
+
+#[test]
+fn cg01_root_flag_after_key_machine_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--machine"]);
+    assert_cli_success(&out, "user.name --machine");
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err(),
+        "must not emit machine JSON envelope: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn cg01_root_flag_after_key_machine_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--machine"]), "set");
+    assert_eq!(env.get_local("user.name"), "--machine");
+}
+
+#[test]
+fn cg01_root_flag_after_key_no_pager_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.name", "--no-pager"]);
+    assert_cli_success(&out, "user.name --no-pager");
+}
+
+#[test]
+fn cg01_root_flag_after_key_no_pager_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "--no-pager"]), "set");
+    assert_eq!(env.get_local("user.name"), "--no-pager");
+}
+
+macro_rules! cg01_subcommand_bypass_test {
+    ($fn_name:ident, $subcmd:expr) => {
+        #[test]
+        fn $fn_name() {
+            let env = CgEnv::new_repo();
+            // `--help` after any explicit subcommand must be parsed by that
+            // subcommand rather than isolated behind `--` as a legacy value.
+            let out = env.run(&["config", $subcmd, "--help"]);
+            assert_cli_success(&out, concat!("config ", $subcmd, " --help"));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("Usage:") && stdout.contains($subcmd),
+                "expected subcommand help for {}, got:\n{stdout}",
+                $subcmd
+            );
+        }
+    };
+}
+
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_1, "doctor");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_2, "set");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_3, "get");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_4, "list");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_5, "unset");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_6, "rename-section");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_7, "remove-section");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_8, "import");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_9, "path");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_10, "edit");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_11, "generate-ssh-key");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_12, "generate-gpg-key");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_13, "import-gpg-key");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_14, "export-gpg-key");
+cg01_subcommand_bypass_test!(cg01_all_explicit_subcommands_bypass_15, "remove-gpg-key");
+
+#[test]
+fn cg01_after_default_action_flag_boundary_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default", "fallback", "--get"]);
+    assert!(
+        !out.status.success(),
+        "key --default fallback --get must be rejected"
+    );
+}
+
+#[test]
+fn cg01_after_default_action_flag_boundary_2() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let out = env.run(&["config", "user.missing", "--default", "fallback", "--get"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg01_after_default_file_flag_boundary_1() {
+    let env = CgEnv::new_repo();
+    let probe = env._root.path().join("must-not-touch.ini");
+    let out = env.run(&[
+        "config",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--file",
+        probe.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "key --default fallback --file must be rejected"
+    );
+}
+
+#[test]
+fn cg01_after_default_file_flag_boundary_2() {
+    let env = CgEnv::new_repo();
+    let probe = env._root.path().join("must-not-touch.ini");
+    let out = env.run(&[
+        "config",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--file",
+        probe.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(!probe.exists(), "must neither read nor create target file");
+}
+
+#[test]
+fn cg01_root_progress_value_operand_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--progress", "none", "user.name", "-val"]),
+        "--progress none user.name -val",
+    );
+    assert_eq!(env.get_local("user.name"), "-val");
+}
+
+#[test]
+fn cg01_root_progress_value_operand_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--progress",
+        "none",
+        "upgrade.mode",
+        "--get",
+        "val",
+    ]);
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn cg01_root_progress_value_operand_3() {
+    let env = CgEnv::new_repo();
+    let before = std::fs::read(env.settings_path()).ok();
+    let out = env.run(&[
+        "config",
+        "--progress",
+        "none",
+        "upgrade.mode",
+        "--get",
+        "val",
+    ]);
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(env.settings_path()).ok(), before);
+}
+
+#[test]
+fn cg01_root_progress_value_operand_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--progress", "none", "user.name", "-val"]),
+        "set",
+    );
+    assert!(
+        !env.list_local().contains("none="),
+        "'none' must be consumed by --progress, not treated as a key"
+    );
+}
+
+#[test]
+fn cg01_config_type_value_operand_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.bool", "yes"]), "seed");
+    let out = env.run(&["config", "--type", "bool", "--get", "user.bool"]);
+    assert_cli_success(&out, "--type bool --get user.bool");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn cg01_config_type_value_operand_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--type", "bool", "upgrade.mode", "--get", "val"]);
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn cg01_config_type_value_operand_3() {
+    let env = CgEnv::new_repo();
+    let before = std::fs::read(env.settings_path()).ok();
+    let out = env.run(&["config", "--type", "bool", "upgrade.mode", "--get", "val"]);
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(env.settings_path()).ok(), before);
+}
+
+#[test]
+fn cg01_config_type_value_operand_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.bool", "yes"]), "seed");
+    let out = env.run(&["config", "--type", "bool", "--get", "user.bool"]);
+    assert_cli_success(&out, "--type bool --get");
+    assert!(
+        !env.list_local()
+            .lines()
+            .any(|line| line.starts_with("bool="))
+    );
+}
+
+#[test]
+fn cg01_root_color_optional_value_forms_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["--color", "config", "core.whitespace", "-refname"]),
+        "--color config",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-refname");
+}
+
+#[test]
+fn cg01_root_color_optional_value_forms_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["--color=never", "cfg", "core.whitespace", "-refname"]),
+        "--color=never cfg",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-refname");
+}
+
+#[test]
+fn cg01_root_color_optional_value_forms_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--color", "core.whitespace", "-refname"]),
+        "config --color",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-refname");
+}
+
+#[test]
+fn cg01_root_color_optional_value_forms_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["cfg", "--color=always", "core.whitespace", "-refname"]),
+        "cfg --color=always",
+    );
+    assert_eq!(env.get_local("core.whitespace"), "-refname");
+}
+
+#[test]
+fn cg01_root_color_optional_value_forms_5() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["--color", "status", "--short"]);
+    assert_cli_success(&out, "--color status --short");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--get negative pattern");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--get negative pattern");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-foo\n");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo1"]),
+        "add -foo1",
+    );
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo2"]),
+        "add -foo2",
+    );
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get-all", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--get-all negative pattern");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo1"]),
+        "add -foo1",
+    );
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo2"]),
+        "add -foo2",
+    );
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get-all", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--get-all negative pattern");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-foo1\n-foo2\n");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_5() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get-regexp", "^pat\\.", "-foo"]);
+    assert_cli_success(&out, "--get-regexp negative pattern");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_6() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--get-regexp", "^pat\\.", "-foo"]);
+    assert_cli_success(&out, "--get-regexp negative pattern");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "pat.k -foo\n");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_7() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--unset", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--unset negative pattern");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_8() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "-foo"]), "add -foo");
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    assert_cli_success(&env.run(&["config", "--unset", "pat.k", "-foo"]), "unset");
+    let all = env.run(&["config", "--get-all", "pat.k"]);
+    assert_cli_success(&all, "get-all");
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "bar\n");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_9() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo1"]),
+        "add -foo1",
+    );
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo2"]),
+        "add -foo2",
+    );
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    let out = env.run(&["config", "--unset-all", "pat.k", "-foo"]);
+    assert_cli_success(&out, "--unset-all negative pattern");
+}
+
+#[test]
+fn cg01_negative_value_pattern_actions_10() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo1"]),
+        "add -foo1",
+    );
+    assert_cli_success(
+        &env.run(&["config", "--add", "pat.k", "-foo2"]),
+        "add -foo2",
+    );
+    assert_cli_success(&env.run(&["config", "--add", "pat.k", "bar"]), "add bar");
+    assert_cli_success(
+        &env.run(&["config", "--unset-all", "pat.k", "-foo"]),
+        "unset-all",
+    );
+    let all = env.run(&["config", "--get-all", "pat.k"]);
+    assert_cli_success(&all, "get-all");
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "bar\n");
+}
+
+// ============================================================================
+// Issue #549 CG-02 (148 command_test gates + 2 cli::tests gates = 150)
+// ============================================================================
+
+#[test]
+fn cg02_present() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "--default", "fallback", "user.name"]);
+    assert_cli_success(&out, "present bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg02_missing() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "missing bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_short_default() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "-d", "fallback", "user.missing"]);
+    assert_cli_success(&out, "short -d bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_protected_no_prompt() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "fallback", "vault.env.MY_TOKEN"]);
+    assert!(
+        !out.status.success(),
+        "protected key bare default must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Enter value for"),
+        "protected key bare default must not prompt: {stderr}"
+    );
+}
+
+#[test]
+fn cg02_protected_no_write() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    let before_settings = std::fs::read(env.settings_path()).ok();
+    let out = env.run(&["config", "--default", "fallback", "vault.env.MY_TOKEN"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+    assert_eq!(std::fs::read(env.settings_path()).ok(), before_settings);
+}
+
+#[test]
+fn cg02_set_rejected() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "fallback", "user.name", "newval"]);
+    assert!(!out.status.success(), "bare set with --default must fail");
+}
+
+#[test]
+fn cg02_set_no_write() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "orig"]), "seed");
+    let before = env.list_local();
+    let out = env.run(&["config", "--default", "fallback", "user.name", "newval"]);
+    assert!(!out.status.success());
+    assert_eq!(env.list_local(), before);
+    assert_eq!(env.get_local("user.name"), "orig");
+}
+
+#[test]
+fn cg02_encrypted_redacted() {
+    let env = CgEnv::new_repo_with_vault();
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "set",
+            "--encrypt",
+            "custom.opaque",
+            "super-secret",
+        ]),
+        "set encrypted ordinary key",
+    );
+    let out = env.run(&["config", "custom.opaque", "--default", "fallback"]);
+    assert_cli_success(&out, "bare default on encrypted ordinary key");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "<REDACTED>\n");
+    assert!(!stdout.contains("super-secret"));
+}
+
+#[test]
+fn cg02_empty_missing_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "", "user.missing"]);
+    assert_cli_success(&out, "empty default missing");
+}
+
+#[test]
+fn cg02_empty_missing_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--default", "", "user.missing"]);
+    assert_cli_success(&out, "empty default missing");
+    assert_eq!(out.stdout, b"\n");
+}
+
+#[test]
+fn cg02_empty_present_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "--default", "", "user.name"]);
+    assert_cli_success(&out, "empty default present");
+}
+
+#[test]
+fn cg02_empty_present_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "--default", "", "user.name"]);
+    assert_cli_success(&out, "empty default present");
+    assert_eq!(out.stdout, b"alice\n");
+}
+
+#[test]
+fn cg02_scope_local_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "scope.k", "glob"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--local", "--default", "fallback", "scope.k"]);
+    assert_cli_success(&out, "--local bare default");
+    assert_ne!(String::from_utf8_lossy(&out.stdout), "glob\n");
+}
+
+#[test]
+fn cg02_scope_local_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "scope.k", "glob"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--local", "--default", "fallback", "scope.k"]);
+    assert_cli_success(&out, "--local bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_scope_global_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "scope.k", "glob"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--global", "--default", "fallback", "scope.k"]);
+    assert_cli_success(&out, "--global bare default");
+}
+
+#[test]
+fn cg02_scope_global_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "scope.k", "glob"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--global", "--default", "fallback", "scope.k"]);
+    assert_cli_success(&out, "--global bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "glob\n");
+}
+
+#[test]
+fn cg02_cascade_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "cascade.k", "from-global"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--default", "fallback", "cascade.k"]);
+    assert_cli_success(&out, "cascade bare default");
+}
+
+#[test]
+fn cg02_cascade_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--global", "cascade.k", "from-global"]),
+        "seed global",
+    );
+    let out = env.run(&["config", "--default", "fallback", "cascade.k"]);
+    assert_cli_success(&out, "cascade bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-global\n");
+}
+
+#[test]
+fn cg02_typed_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--bool", "--default", "yes", "flag.missing"]);
+    assert_cli_success(&out, "--bool --default yes");
+}
+
+#[test]
+fn cg02_typed_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "--bool", "--default", "yes", "flag.missing"]);
+    assert_cli_success(&out, "--bool --default yes");
+    assert_eq!(out.stdout, b"true\n");
+}
+
+#[test]
+fn cg02_typed_present_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "flag.present", "yes"]), "seed");
+    let out = env.run(&["config", "--bool", "--default", "no", "flag.present"]);
+    assert_cli_success(&out, "--bool bare present");
+}
+
+#[test]
+fn cg02_typed_present_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "flag.present", "yes"]), "seed");
+    let out = env.run(&["config", "--bool", "--default", "no", "flag.present"]);
+    assert_cli_success(&out, "--bool bare present");
+    assert_eq!(out.stdout, b"true\n");
+}
+
+#[test]
+fn cg02_json_default_1() {
+    let env = CgEnv::new_repo();
+    let bare = env.run(&["--json", "config", "--default", "", "user.missing"]);
+    let explicit = env.run(&["--json", "config", "--default", "", "--get", "user.missing"]);
+    assert_eq!(bare.status.code(), explicit.status.code());
+    assert_cli_success(&bare, "--json bare empty default");
+}
+
+#[test]
+fn cg02_json_default_2() {
+    let env = CgEnv::new_repo();
+    let bare = env.run(&["--json", "config", "--default", "", "user.missing"]);
+    let explicit = env.run(&["--json", "config", "--default", "", "--get", "user.missing"]);
+    assert_cli_success(&bare, "bare json");
+    assert_cli_success(&explicit, "explicit json");
+    assert_eq!(parse_json_stdout(&bare), parse_json_stdout(&explicit));
+}
+
+#[test]
+fn cg02_machine_default_1() {
+    let env = CgEnv::new_repo();
+    let bare = env.run(&["--machine", "config", "--default", "", "user.missing"]);
+    let explicit = env.run(&[
+        "--machine",
+        "config",
+        "--default",
+        "",
+        "--get",
+        "user.missing",
+    ]);
+    assert_eq!(bare.status.code(), explicit.status.code());
+    assert_cli_success(&bare, "--machine bare empty default");
+}
+
+#[test]
+fn cg02_machine_default_2() {
+    let env = CgEnv::new_repo();
+    let bare = env.run(&["--machine", "config", "--default", "", "user.missing"]);
+    let explicit = env.run(&[
+        "--machine",
+        "config",
+        "--default",
+        "",
+        "--get",
+        "user.missing",
+    ]);
+    assert_cli_success(&bare, "bare machine");
+    assert_cli_success(&explicit, "explicit machine");
+    assert_eq!(bare.stdout, explicit.stdout);
+}
+
+#[test]
+fn cg02_null_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "-z", "--default", "", "user.missing"]);
+    assert_cli_success(&out, "-z empty default");
+}
+
+#[test]
+fn cg02_null_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "-z", "--default", "", "user.missing"]);
+    assert_cli_success(&out, "-z empty default");
+    assert_eq!(out.stdout, b"\0");
+}
+
+#[test]
+fn cg02_default_after_key_short_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "bare key -d fallback");
+}
+
+#[test]
+fn cg02_default_after_key_short_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "-d", "fallback"]);
+    assert_cli_success(&out, "bare key -d fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_default_after_key_long_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "bare key --default fallback");
+}
+
+#[test]
+fn cg02_default_after_key_long_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "bare key --default fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_default_after_key_equals_missing_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default=fallback"]);
+    assert_cli_success(&out, "bare key --default=fallback missing");
+}
+
+#[test]
+fn cg02_default_after_key_equals_missing_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default=fallback"]);
+    assert_cli_success(&out, "bare key --default=fallback missing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_default_after_key_equals_missing_3() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["config", "user.missing", "--default=fallback"]),
+        "bare key --default=fallback missing",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_default_after_key_equals_present_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "user.name", "--default=fallback"]);
+    assert_cli_success(&out, "bare key --default=fallback present");
+}
+
+#[test]
+fn cg02_default_after_key_equals_present_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "user.name", "--default=fallback"]);
+    assert_cli_success(&out, "bare key --default=fallback present");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg02_default_after_key_equals_present_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["config", "user.name", "--default=fallback"]),
+        "bare key --default=fallback present",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_missing_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "-dfallback"]);
+    assert_cli_success(&out, "bare key -dfallback missing");
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_missing_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "-dfallback"]);
+    assert_cli_success(&out, "bare key -dfallback missing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_missing_3() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["config", "user.missing", "-dfallback"]),
+        "bare key -dfallback missing",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_present_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "user.name", "-dfallback"]);
+    assert_cli_success(&out, "bare key -dfallback present");
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_present_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&["config", "user.name", "-dfallback"]);
+    assert_cli_success(&out, "bare key -dfallback present");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "alice\n");
+}
+
+#[test]
+fn cg02_default_after_key_short_attached_present_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["config", "user.name", "-dfallback"]),
+        "bare key -dfallback present",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_show_origin_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let bare = env.run(&["config", "--show-origin", "--default", "fb", "user.name"]);
+    let explicit = env.run(&[
+        "config",
+        "--show-origin",
+        "--default",
+        "fb",
+        "--get",
+        "user.name",
+    ]);
+    assert_eq!(bare.status.code(), explicit.status.code());
+    assert_cli_success(&bare, "show-origin bare present");
+}
+
+#[test]
+fn cg02_show_origin_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let bare = env.run(&["config", "--show-origin", "--default", "fb", "user.name"]);
+    let explicit = env.run(&[
+        "config",
+        "--show-origin",
+        "--default",
+        "fb",
+        "--get",
+        "user.name",
+    ]);
+    assert_cli_success(&bare, "bare");
+    assert_cli_success(&explicit, "explicit");
+    assert_eq!(bare.stdout, explicit.stdout);
+}
+
+#[test]
+fn cg02_show_scope_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let bare = env.run(&["config", "--show-scope", "--default", "fb", "user.name"]);
+    let explicit = env.run(&[
+        "config",
+        "--show-scope",
+        "--default",
+        "fb",
+        "--get",
+        "user.name",
+    ]);
+    assert_eq!(bare.status.code(), explicit.status.code());
+    assert_cli_success(&bare, "show-scope bare present");
+}
+
+#[test]
+fn cg02_show_scope_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let bare = env.run(&["config", "--show-scope", "--default", "fb", "user.name"]);
+    let explicit = env.run(&[
+        "config",
+        "--show-scope",
+        "--default",
+        "fb",
+        "--get",
+        "user.name",
+    ]);
+    assert_cli_success(&bare, "bare");
+    assert_cli_success(&explicit, "explicit");
+    assert_eq!(bare.stdout, explicit.stdout);
+}
+
+#[test]
+fn cg02_missing_show_origin_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing show-origin");
+}
+
+#[test]
+fn cg02_missing_show_origin_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing show-origin");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_missing_show_scope_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing show-scope");
+}
+
+#[test]
+fn cg02_missing_show_scope_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing show-scope");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "command\tfallback\n");
+}
+
+#[test]
+fn cg02_missing_null_show_origin_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "-z",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing -z --show-origin");
+}
+
+#[test]
+fn cg02_missing_null_show_origin_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "-z",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing -z --show-origin");
+    assert_eq!(out.stdout, b"command line:\0fallback\0");
+}
+
+#[test]
+fn cg02_missing_json_origin_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["--json", "config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "missing json");
+}
+
+#[test]
+fn cg02_missing_json_origin_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["--json", "config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "missing json");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_missing_json_origin_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["--json", "config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "missing json");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+}
+
+#[test]
+fn cg02_file_bare_default_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file bare default");
+}
+
+#[test]
+fn cg02_file_bare_default_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file bare default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_file_bare_default_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    let raw = b"[user]\n\tname = alice\n";
+    std::fs::write(&cfg, raw).expect("write ini");
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "--file",
+            cfg.to_str().unwrap(),
+            "--default",
+            "fallback",
+            "user.missing",
+        ]),
+        "--file bare default",
+    );
+    assert_eq!(std::fs::read(&cfg).expect("read ini"), raw);
+}
+
+#[test]
+fn cg02_file_bare_default_origin_scope_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file bare default show-origin");
+}
+
+#[test]
+fn cg02_file_bare_default_origin_scope_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file bare default show-origin");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_file_bare_default_origin_scope_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file bare default show-scope");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "command\tfallback\n");
+}
+
+#[test]
+fn cg02_file_bare_default_null_json_machine_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "-z",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file -z --show-origin default");
+    assert_eq!(out.stdout, b"command line:\0fallback\0");
+}
+
+#[test]
+fn cg02_file_bare_default_null_json_machine_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "--file --json default");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_file_bare_default_null_json_machine_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("bare.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let bare = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    let explicit = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--default",
+        "fallback",
+        "--get",
+        "user.missing",
+    ]);
+    assert_cli_success(&bare, "file machine bare");
+    assert_cli_success(&explicit, "file machine explicit");
+    assert_eq!(bare.stdout, explicit.stdout);
+}
+
+#[test]
+fn cg02_outside_repo_default_fallback_1() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "outside repo user.missing --default fallback");
+}
+
+#[test]
+fn cg02_outside_repo_default_fallback_2() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "user.missing", "--default", "fallback"]);
+    assert_cli_success(&out, "outside repo user.missing --default fallback");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_outside_repo_default_fallback_3() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "outside repo --default fallback user.missing");
+}
+
+#[test]
+fn cg02_outside_repo_default_fallback_4() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "--default", "fallback", "user.missing"]);
+    assert_cli_success(&out, "outside repo --default fallback user.missing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_outside_repo_global_hit_1() {
+    let env = CgEnv::new_outside();
+    assert_cli_success(
+        &env.run_outside(&["config", "--global", "user.name", "global-alice"]),
+        "seed global",
+    );
+    let out = env.run_outside(&["config", "user.name", "--default", "fallback"]);
+    assert_cli_success(&out, "outside repo global hit");
+}
+
+#[test]
+fn cg02_outside_repo_global_hit_2() {
+    let env = CgEnv::new_outside();
+    assert_cli_success(
+        &env.run_outside(&["config", "--global", "user.name", "global-alice"]),
+        "seed global",
+    );
+    let out = env.run_outside(&["config", "user.name", "--default", "fallback"]);
+    assert_cli_success(&out, "outside repo global hit");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "global-alice\n");
+}
+
+#[test]
+fn cg02_outside_repo_explicit_local_rejected_1() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "--local", "--default", "fallback", "user.missing"]);
+    assert!(
+        !out.status.success(),
+        "explicit --local outside repo must fail"
+    );
+}
+
+#[test]
+fn cg02_outside_repo_explicit_local_rejected_2() {
+    let env = CgEnv::new_outside();
+    let out = env.run_outside(&["config", "--local", "--default", "fallback", "user.missing"]);
+    assert!(!out.status.success());
+    assert!(
+        !env.outside.join(".libra").exists(),
+        "must not create .libra outside repo"
+    );
+}
+
+#[cfg(unix)]
+struct RestorePermGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RestorePermGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(unix)]
+fn make_unreadable_file(path: &std::path::Path) -> RestorePermGuard {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, b"unreadable placeholder").expect("write placeholder");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    RestorePermGuard {
+        path: path.to_path_buf(),
+    }
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --global store default");
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --global show-origin default");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--system",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --system store default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fallback\n");
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_4() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--system",
+        "-z",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --system -z default");
+    assert_eq!(out.stdout, b"command line:\0fallback\0");
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_5() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --global --json default");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["value"], "fallback");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_6() {
+    let env = CgEnv::new_repo();
+    let bare = env.run(&[
+        "--machine",
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    let explicit = env.run(&[
+        "--machine",
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "--get",
+        "user.missing",
+    ]);
+    assert_cli_success(&bare, "missing --global --machine default");
+    assert_cli_success(&explicit, "explicit machine");
+    assert_eq!(bare.stdout, explicit.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_7() {
+    let env = CgEnv::new_repo();
+    let _guard = make_unreadable_file(&env.global_db);
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "unreadable --global store default");
+}
+
+#[cfg(unix)]
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_8() {
+    let env = CgEnv::new_repo();
+    let _guard = make_unreadable_file(&env.global_db);
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "unreadable --global store default");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unable to access"),
+        "expected warning on unreadable store, got: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_9() {
+    let env = CgEnv::new_repo();
+    let _guard = make_unreadable_file(&env.global_db);
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "unreadable --global fallback");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command\tcommand line:\tfallback\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cg02_explicit_store_missing_unreadable_default_10() {
+    let env = CgEnv::new_repo();
+    let before_local = env.list_local();
+    let _guard = make_unreadable_file(&env.global_db);
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "--global",
+            "--default",
+            "fallback",
+            "user.missing",
+        ]),
+        "unreadable --global fallback",
+    );
+    assert_eq!(env.list_local(), before_local);
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "repo combined missing human");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command\tcommand line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "repo combined missing NUL");
+    assert_eq!(out.stdout, b"command\0command line:\0fallback\0");
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "repo combined missing JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_4() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "repo combined missing machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], "command line:");
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_5() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("comb.ini");
+    std::fs::write(&cfg, "[a]\n\tb = c\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "file combined missing human");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command\tcommand line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_6() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("comb.ini");
+    std::fs::write(&cfg, "[a]\n\tb = c\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "file combined missing NUL");
+    assert_eq!(out.stdout, b"command\0command line:\0fallback\0");
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_7() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("comb.ini");
+    std::fs::write(&cfg, "[a]\n\tb = c\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "file combined missing JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], "command line:");
+}
+
+#[test]
+fn cg02_show_scope_and_origin_combined_8() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("comb.ini");
+    std::fs::write(&cfg, "[a]\n\tb = c\n").expect("write ini");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "file combined missing machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], "command line:");
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "repo present combined human");
+    let line = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    assert_eq!(fields.len(), 3, "{line}");
+    assert_eq!(fields[0], "local");
+    assert!(fields[1].starts_with("file:"), "{line}");
+    assert_eq!(fields[2], "alice");
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "repo present combined NUL");
+    let parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    assert_eq!(parts.len(), 4, "{:?}", out.stdout);
+    assert_eq!(parts[0], b"local");
+    assert!(parts[1].starts_with(b"file:"));
+    assert_eq!(parts[2], b"alice");
+    assert!(parts[3].is_empty());
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "repo present combined JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "local");
+    assert!(
+        json["data"]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+    assert_eq!(json["data"]["value"], "alice");
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "repo present combined machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "local");
+    assert!(
+        json["data"]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_5() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("present.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "file present combined human");
+    let expected = format!("command\tfile:{}\talice\n", cfg.display());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_6() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("present.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "file present combined NUL");
+    let expected = format!("command\0file:{}\0alice\0", cfg.display());
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_7() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("present.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "file present combined JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], format!("file:{}", cfg.display()));
+}
+
+#[test]
+fn cg02_present_show_scope_and_origin_combined_8() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("present.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "file present combined machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["origin"], format!("file:{}", cfg.display()));
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "m.k", "v1"]), "add 1");
+    assert_cli_success(&env.run(&["config", "--add", "m.k", "v2"]), "add 2");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "m.k",
+    ]);
+    assert_cli_success(&out, "--get-all human");
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 2);
+    for (line, val) in lines.iter().zip(["v1", "v2"]) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 3, "{line}");
+        assert_eq!(fields[0], "local");
+        assert!(fields[1].starts_with("file:"));
+        assert_eq!(fields[2], val);
+    }
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_2() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "m.k", "v1"]), "add 1");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--get-all",
+        "m.k",
+    ]);
+    assert_cli_success(&out, "--get-all NUL");
+    let parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    assert_eq!(parts.len(), 4, "{:?}", out.stdout);
+    assert_eq!(parts[0], b"local");
+    assert!(parts[1].starts_with(b"file:"));
+    assert_eq!(parts[2], b"v1");
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_3() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "m.k", "v1"]), "add 1");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "m.k",
+    ]);
+    assert_cli_success(&out, "--get-all JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "local");
+    assert!(
+        json["data"]["entries"][0]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_4() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "--add", "m.k", "v1"]), "add 1");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "m.k",
+    ]);
+    assert_cli_success(&out, "--get-all machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "local");
+    assert!(
+        json["data"]["entries"][0]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_5() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "rx.k", "val"]), "seed");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^rx\\.",
+    ]);
+    assert_cli_success(&out, "--get-regexp human");
+    let line = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    assert_eq!(fields.len(), 3, "{line}");
+    assert_eq!(fields[0], "local");
+    assert!(fields[1].starts_with("file:"));
+    assert_eq!(fields[2], "rx.k val");
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_6() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "rx.k", "val"]), "seed");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--get-regexp",
+        "^rx\\.",
+    ]);
+    assert_cli_success(&out, "--get-regexp NUL");
+    let parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    assert_eq!(parts.len(), 4, "{:?}", out.stdout);
+    assert_eq!(parts[0], b"local");
+    assert!(parts[1].starts_with(b"file:"));
+    assert_eq!(parts[2], b"rx.k\nval");
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_7() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "rx.k", "val"]), "seed");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^rx\\.",
+    ]);
+    assert_cli_success(&out, "--get-regexp JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "local");
+    assert!(
+        json["data"]["entries"][0]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_get_all_and_regexp_8() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "rx.k", "val"]), "seed");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^rx\\.",
+    ]);
+    assert_cli_success(&out, "--get-regexp machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "local");
+    assert!(
+        json["data"]["entries"][0]["origin"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("file:"))
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--list",
+    ]);
+    assert_cli_success(&out, "--file --list human");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("command\tfile:{}\tsec.k=v1\n", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--list",
+    ]);
+    assert_cli_success(&out, "--file --list NUL");
+    assert_eq!(
+        out.stdout,
+        format!("command\0file:{}\0sec.k\nv1\0", cfg.display()).into_bytes()
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--list",
+    ]);
+    assert_cli_success(&out, "--file --list JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_4() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n").expect("write ini");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--list",
+    ]);
+    assert_cli_success(&out, "--file --list machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_5() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n\tk = v2\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "sec.k",
+    ]);
+    assert_cli_success(&out, "--file --get-all human");
+    let expected = format!(
+        "command\tfile:{}\tv1\ncommand\tfile:{}\tv2\n",
+        cfg.display(),
+        cfg.display()
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_6() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n\tk = v2\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--get-all",
+        "sec.k",
+    ]);
+    assert_cli_success(&out, "--file --get-all NUL");
+    let expected = format!(
+        "command\0file:{}\0v1\0command\0file:{}\0v2\0",
+        cfg.display(),
+        cfg.display()
+    );
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_7() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n\tk = v2\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "sec.k",
+    ]);
+    assert_cli_success(&out, "--file --get-all JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_list_and_get_all_8() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("f.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = v1\n\tk = v2\n").expect("write ini");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-all",
+        "sec.k",
+    ]);
+    assert_cli_success(&out, "--file --get-all machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp human");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("command\tfile:{}\tsec.k val\n", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "-z",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp NUL");
+    assert_eq!(
+        out.stdout,
+        format!("command\0file:{}\0sec.k\nval\0", cfg.display()).into_bytes()
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_3() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--name-only",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp --name-only human");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("command\tfile:{}\tsec.k\n", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_4() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--name-only",
+        "-z",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp --name-only -z");
+    assert_eq!(
+        out.stdout,
+        format!("command\0file:{}\0sec.k\0", cfg.display()).into_bytes()
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_5() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "--json",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp JSON");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_shared_prefix_file_get_regexp_6() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("rx.ini");
+    std::fs::write(&cfg, "[sec]\n\tk = val\n").expect("write ini");
+    let out = env.run(&[
+        "--machine",
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        "^sec\\.",
+    ]);
+    assert_cli_success(&out, "--file --get-regexp machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["entries"][0]["scope"], "command");
+    assert_eq!(
+        json["data"]["entries"][0]["origin"],
+        format!("file:{}", cfg.display())
+    );
+}
+
+#[test]
+fn cg02_show_scope_null_present_and_default_1() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(&env.run(&["config", "user.name", "alice"]), "seed");
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "-z",
+        "--default",
+        "fb",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "present --show-scope -z");
+    assert_eq!(out.stdout, b"local\0alice\0");
+}
+
+#[test]
+fn cg02_show_scope_null_present_and_default_2() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--show-scope",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+#[test]
+fn cg02_file_and_explicit_show_scope_null_1() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("s.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "file missing --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+#[test]
+fn cg02_file_and_explicit_show_scope_null_2() {
+    let env = CgEnv::new_repo();
+    let cfg = env.repo.join("s.ini");
+    std::fs::write(&cfg, "[user]\n\tname = alice\n").expect("write ini");
+    let out = env.run(&[
+        "config",
+        "--file",
+        cfg.to_str().unwrap(),
+        "--show-scope",
+        "-z",
+        "--default",
+        "fallback",
+        "user.name",
+    ]);
+    assert_cli_success(&out, "file present --show-scope -z");
+    assert_eq!(out.stdout, b"command\0alice\0");
+}
+
+#[test]
+fn cg02_file_and_explicit_show_scope_null_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--global",
+        "--show-scope",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing global --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+#[test]
+fn cg02_file_and_explicit_show_scope_null_4() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "--system",
+        "--show-scope",
+        "-z",
+        "--default",
+        "fallback",
+        "user.missing",
+    ]);
+    assert_cli_success(&out, "missing system --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+// Post-default read modifier ordering across both `config` and `cfg` (20 gates).
+#[test]
+fn cg02_post_default_read_modifier_orders_1() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--show-origin",
+    ]);
+    assert_cli_success(&out, "config post-default --show-origin");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_2() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "user.missing",
+            "--default",
+            "fallback",
+            "--show-origin",
+        ]),
+        "config post-default --show-origin",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_3() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "cfg",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--show-origin",
+    ]);
+    assert_cli_success(&out, "cfg post-default --show-origin");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command line:\tfallback\n"
+    );
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_4() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "cfg",
+            "user.missing",
+            "--default",
+            "fallback",
+            "--show-origin",
+        ]),
+        "cfg post-default --show-origin",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_5() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--show-scope",
+        "-z",
+    ]);
+    assert_cli_success(&out, "config post-default --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_6() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "user.missing",
+            "--default",
+            "fallback",
+            "--show-scope",
+            "-z",
+        ]),
+        "config post-default --show-scope -z",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_7() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "cfg",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--show-scope",
+        "-z",
+    ]);
+    assert_cli_success(&out, "cfg post-default --show-scope -z");
+    assert_eq!(out.stdout, b"command\0fallback\0");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_8() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "cfg",
+            "user.missing",
+            "--default",
+            "fallback",
+            "--show-scope",
+            "-z",
+        ]),
+        "cfg post-default --show-scope -z",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_9() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "flag.missing",
+        "--default",
+        "yes",
+        "--global",
+        "--type=bool",
+    ]);
+    assert_cli_success(&out, "config post-default --global --type=bool");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_10() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "flag.missing",
+            "--default",
+            "yes",
+            "--global",
+            "--type=bool",
+        ]),
+        "config post-default --global --type=bool",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_11() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "cfg",
+        "flag.missing",
+        "--default",
+        "yes",
+        "--global",
+        "--type=bool",
+    ]);
+    assert_cli_success(&out, "cfg post-default --global --type=bool");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_12() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "cfg",
+            "flag.missing",
+            "--default",
+            "yes",
+            "--global",
+            "--type=bool",
+        ]),
+        "cfg post-default --global --type=bool",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_13() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["config", "user.missing", "--default", "fallback", "--json"]);
+    assert_cli_success(&out, "config post-default --json");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["value"], "fallback");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_14() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["config", "user.missing", "--default", "fallback", "--json"]),
+        "config post-default --json",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_15() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["cfg", "user.missing", "--default", "fallback", "--json"]);
+    assert_cli_success(&out, "cfg post-default --json");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["value"], "fallback");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+    assert_eq!(json["data"]["default_applied"], true);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_16() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["cfg", "user.missing", "--default", "fallback", "--json"]),
+        "cfg post-default --json",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_17() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "config",
+        "user.missing",
+        "--default",
+        "fallback",
+        "--machine",
+    ]);
+    assert_cli_success(&out, "config post-default --machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["value"], "fallback");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_18() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "user.missing",
+            "--default",
+            "fallback",
+            "--machine",
+        ]),
+        "config post-default --machine",
+    );
+    assert_eq!(env.list_local(), before);
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_19() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&["cfg", "user.missing", "--default", "fallback", "--machine"]);
+    assert_cli_success(&out, "cfg post-default --machine");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["value"], "fallback");
+    assert_eq!(json["data"]["origin"], "command line:");
+    assert_eq!(json["data"]["scope"], "command");
+}
+
+#[test]
+fn cg02_post_default_read_modifier_orders_20() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+    assert_cli_success(
+        &env.run(&["cfg", "user.missing", "--default", "fallback", "--machine"]),
+        "cfg post-default --machine",
+    );
+    assert_eq!(env.list_local(), before);
 }

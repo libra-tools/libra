@@ -27,6 +27,7 @@ async fn ctx() -> BridgeContext {
         conn,
         repository_id: "repo-1".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     }
 }
 
@@ -282,12 +283,14 @@ async fn status_get_totals_are_repository_scoped() {
         conn: conn.clone(),
         repository_id: "repo-1".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
     let repo2 = BridgeContext {
         repo: conn.clone(),
         conn: conn.clone(),
         repository_id: "repo-2".into(),
         worktree_id: None,
+        source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
     };
     // Note: bridge_session_id is a global primary key, so each repo uses its
     // own session id.

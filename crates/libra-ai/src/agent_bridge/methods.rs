@@ -17,7 +17,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
 
 use super::{
-    ingress::{BridgeContext, StoreBridgeContext},
+    ingress::{BridgeContext, BridgeTables, StoreBridgeContext},
     protocol::{BridgeError, BridgeRequest, BridgeResponse, JSONRPC_VERSION, MAX_PAGE},
     vcs::{self, DiffMode},
 };
@@ -222,10 +222,11 @@ async fn context_get(
     ctx: &BridgeContext,
     _request: &BridgeRequest,
 ) -> Result<BridgeResponse, BridgeError> {
-    let sessions = list_sessions(&ctx.conn, &ctx.repository_id, 10)
+    let tables = ctx.source.tables();
+    let sessions = list_sessions(&ctx.conn, tables, &ctx.repository_id, 10)
         .await
         .map_err(db_error("context.get: list sessions"))?;
-    let checkpoints = list_checkpoints(&ctx.conn, &ctx.repository_id, 10)
+    let checkpoints = list_checkpoints(&ctx.conn, tables, &ctx.repository_id, 10)
         .await
         .map_err(db_error("context.get: list checkpoints"))?;
     Ok(ok_envelope(
@@ -245,7 +246,7 @@ async fn status_get(
     ctx: &BridgeContext,
     _request: &BridgeRequest,
 ) -> Result<BridgeResponse, BridgeError> {
-    let totals = totals(&ctx.conn, &ctx.repository_id)
+    let totals = totals(&ctx.conn, ctx.source.tables(), &ctx.repository_id)
         .await
         .map_err(db_error("status.get: read totals"))?;
     Ok(ok_envelope(
@@ -268,9 +269,15 @@ async fn history_search(
 ) -> Result<BridgeResponse, BridgeError> {
     let term = param_str(&request.params, "query");
     let (limit, warnings) = page_limit(&request.params);
-    let sessions = search_sessions(&ctx.conn, &ctx.repository_id, term.as_deref(), limit)
-        .await
-        .map_err(db_error("history.search: query sessions"))?;
+    let sessions = search_sessions(
+        &ctx.conn,
+        ctx.source.tables(),
+        &ctx.repository_id,
+        term.as_deref(),
+        limit,
+    )
+    .await
+    .map_err(db_error("history.search: query sessions"))?;
     Ok(ok_envelope(
         ctx,
         json!({
@@ -291,10 +298,15 @@ async fn checkpoint_list(
 ) -> Result<BridgeResponse, BridgeError> {
     let session_id = param_str(&request.params, "session_id");
     let (limit, warnings) = page_limit(&request.params);
-    let checkpoints =
-        list_checkpoints_filtered(&ctx.conn, &ctx.repository_id, session_id.as_deref(), limit)
-            .await
-            .map_err(db_error("checkpoint.list: query checkpoints"))?;
+    let checkpoints = list_checkpoints_filtered(
+        &ctx.conn,
+        ctx.source.tables(),
+        &ctx.repository_id,
+        session_id.as_deref(),
+        limit,
+    )
+    .await
+    .map_err(db_error("checkpoint.list: query checkpoints"))?;
     Ok(ok_envelope(
         ctx,
         json!({ "limit": limit, "checkpoints": checkpoints }),
@@ -311,9 +323,14 @@ async fn checkpoint_show(
 ) -> Result<BridgeResponse, BridgeError> {
     let checkpoint_id = param_str(&request.params, "checkpoint_id")
         .ok_or_else(|| BridgeError::invalid_params("checkpoint.show requires checkpoint_id"))?;
-    let row = get_checkpoint(&ctx.conn, &ctx.repository_id, &checkpoint_id)
-        .await
-        .map_err(db_error("checkpoint.show: read checkpoint"))?;
+    let row = get_checkpoint(
+        &ctx.conn,
+        ctx.source.tables(),
+        &ctx.repository_id,
+        &checkpoint_id,
+    )
+    .await
+    .map_err(db_error("checkpoint.show: read checkpoint"))?;
     let Some(row) = row else {
         return Err(BridgeError::scope_mismatch(format!(
             "bridge checkpoint '{checkpoint_id}' does not exist"
@@ -369,9 +386,14 @@ pub(super) async fn resolve_checkpoint_commit(
     ctx: &BridgeContext,
     checkpoint_id: &str,
 ) -> Result<git_internal::hash::ObjectHash, BridgeError> {
-    let row = get_checkpoint(&ctx.conn, &ctx.repository_id, checkpoint_id)
-        .await
-        .map_err(db_error("resolve checkpoint commit"))?;
+    let row = get_checkpoint(
+        &ctx.conn,
+        ctx.source.tables(),
+        &ctx.repository_id,
+        checkpoint_id,
+    )
+    .await
+    .map_err(db_error("resolve checkpoint commit"))?;
     let Some((_, _, agent_checkpoint_id, target_oid)) = row else {
         return Err(BridgeError::scope_mismatch(format!(
             "bridge checkpoint '{checkpoint_id}' does not exist in this repository"
@@ -428,16 +450,21 @@ fn db_error(context: &'static str) -> impl Fn(sea_orm::DbErr) -> BridgeError {
 
 async fn list_sessions(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
     limit: i64,
 ) -> Result<Vec<Value>, sea_orm::DbErr> {
+    let sql = format!(
+        "SELECT bridge_session_id, session_state, last_event_seq, last_acked_seq, \
+                created_at \
+         FROM {} WHERE repository_id = ? \
+         ORDER BY created_at DESC LIMIT ?",
+        tables.session
+    );
     let rows = conn
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT bridge_session_id, session_state, last_event_seq, last_acked_seq, \
-                    created_at \
-             FROM agent_bridge_session WHERE repository_id = ? \
-             ORDER BY created_at DESC LIMIT ?",
+            &sql,
             [repository_id.into(), limit.into()],
         ))
         .await?;
@@ -456,17 +483,20 @@ async fn list_sessions(
 
 async fn search_sessions(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
     term: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>, sea_orm::DbErr> {
+    let session_table = tables.session;
     let (sql, values): (String, Vec<sea_orm::Value>) = if let Some(term) = term {
         (
-            "SELECT bridge_session_id, session_state, last_acked_seq, created_at \
-             FROM agent_bridge_session WHERE repository_id = ? \
-               AND (bridge_session_id LIKE ? OR agent_id LIKE ?) \
-             ORDER BY created_at DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "SELECT bridge_session_id, session_state, last_acked_seq, created_at \
+                 FROM {session_table} WHERE repository_id = ? \
+                   AND (bridge_session_id LIKE ? OR agent_id LIKE ?) \
+                 ORDER BY created_at DESC LIMIT ?"
+            ),
             vec![
                 repository_id.into(),
                 format!("%{term}%").into(),
@@ -476,10 +506,11 @@ async fn search_sessions(
         )
     } else {
         (
-            "SELECT bridge_session_id, session_state, last_acked_seq, created_at \
-             FROM agent_bridge_session WHERE repository_id = ? \
-             ORDER BY created_at DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "SELECT bridge_session_id, session_state, last_acked_seq, created_at \
+                 FROM {session_table} WHERE repository_id = ? \
+                 ORDER BY created_at DESC LIMIT ?"
+            ),
             vec![repository_id.into(), (limit as i64).into()],
         )
     };
@@ -504,30 +535,37 @@ async fn search_sessions(
 
 async fn totals(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
 ) -> Result<(i64, i64, i64), sea_orm::DbErr> {
-    let sessions = count_scalar(conn, "agent_bridge_session", Some(repository_id)).await?;
+    let sessions = count_scalar(conn, tables.session, Some(repository_id)).await?;
     // The event and checkpoint tables carry no repository_id column — they are
     // keyed by bridge_session_id — so their counts MUST be scoped through the
-    // owning session's repository (GC-LB-06). Counting them without the join
-    // would leak global totals across every repository.
-    let events = count_via_session(conn, "agent_bridge_event", "e", repository_id).await?;
+    // owning session's repository (GC-LB-06). MCP has no event table, so its
+    // event count is always 0 (MC-04 AC-15).
+    let events = match tables.event {
+        Some(event_table) => {
+            count_via_session(conn, tables.session, event_table, "e", repository_id).await?
+        }
+        None => 0,
+    };
     let checkpoints =
-        count_via_session(conn, "agent_bridge_checkpoint", "c", repository_id).await?;
+        count_via_session(conn, tables.session, tables.checkpoint, "c", repository_id).await?;
     Ok((sessions, events, checkpoints))
 }
 
-/// Count rows in a session-keyed table (`agent_bridge_event` / `agent_bridge_
-/// checkpoint`) restricted to one repository via a JOIN to `agent_bridge_session`.
+/// Count rows in a session-keyed table restricted to one repository via a JOIN
+/// to its owning session table.
 async fn count_via_session(
     conn: &DatabaseConnection,
+    session_table: &str,
     table: &str,
     alias: &str,
     repository_id: &str,
 ) -> Result<i64, sea_orm::DbErr> {
     let sql = format!(
         "SELECT COUNT(*) AS n FROM {table} {alias} \
-         JOIN agent_bridge_session s ON s.bridge_session_id = {alias}.bridge_session_id \
+         JOIN {session_table} s ON s.bridge_session_id = {alias}.bridge_session_id \
          WHERE s.repository_id = ?"
     );
     let rows = conn
@@ -572,37 +610,43 @@ async fn count_scalar(
 
 async fn list_checkpoints(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
     limit: i64,
 ) -> Result<Vec<Value>, sea_orm::DbErr> {
-    list_checkpoints_filtered(conn, repository_id, None, limit as usize).await
+    list_checkpoints_filtered(conn, tables, repository_id, None, limit as usize).await
 }
 
 async fn list_checkpoints_filtered(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
     session_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>, sea_orm::DbErr> {
     // Scope on repository through the owning session (GC-LB-06): a checkpoint
     // is only visible when its session belongs to the caller's repository.
+    let checkpoint_table = tables.checkpoint;
+    let session_table = tables.session;
     let (sql, values): (String, Vec<sea_orm::Value>) = match session_id {
         Some(sid) => (
-            "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
-             FROM agent_bridge_checkpoint c \
-             JOIN agent_bridge_session s ON s.bridge_session_id = c.bridge_session_id \
-             WHERE s.repository_id = ? AND c.bridge_session_id = ? \
-             ORDER BY c.created_at DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
+                 FROM {checkpoint_table} c \
+                 JOIN {session_table} s ON s.bridge_session_id = c.bridge_session_id \
+                 WHERE s.repository_id = ? AND c.bridge_session_id = ? \
+                 ORDER BY c.created_at DESC LIMIT ?"
+            ),
             vec![repository_id.into(), sid.into(), (limit as i64).into()],
         ),
         None => (
-            "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
-             FROM agent_bridge_checkpoint c \
-             JOIN agent_bridge_session s ON s.bridge_session_id = c.bridge_session_id \
-             WHERE s.repository_id = ? \
-             ORDER BY c.created_at DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
+                 FROM {checkpoint_table} c \
+                 JOIN {session_table} s ON s.bridge_session_id = c.bridge_session_id \
+                 WHERE s.repository_id = ? \
+                 ORDER BY c.created_at DESC LIMIT ?"
+            ),
             vec![repository_id.into(), (limit as i64).into()],
         ),
     };
@@ -628,16 +672,21 @@ async fn list_checkpoints_filtered(
 
 async fn get_checkpoint(
     conn: &DatabaseConnection,
+    tables: BridgeTables,
     repository_id: &str,
     checkpoint_id: &str,
 ) -> Result<Option<(String, String, Option<String>, Option<String>)>, sea_orm::DbErr> {
+    let sql = format!(
+        "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
+         FROM {} c \
+         JOIN {} s ON s.bridge_session_id = c.bridge_session_id \
+         WHERE s.repository_id = ? AND c.checkpoint_id = ?",
+        tables.checkpoint, tables.session
+    );
     let rows = conn
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT c.checkpoint_id, c.bridge_session_id, c.agent_checkpoint_id, c.target_oid \
-             FROM agent_bridge_checkpoint c \
-             JOIN agent_bridge_session s ON s.bridge_session_id = c.bridge_session_id \
-             WHERE s.repository_id = ? AND c.checkpoint_id = ?",
+            &sql,
             [repository_id.into(), checkpoint_id.into()],
         ))
         .await?;
@@ -1143,7 +1192,14 @@ async fn load_sqlite_bridge_catalog_snapshot_with_conn(
         })
         .collect();
 
-    let event_count = count_via_session(conn, "agent_bridge_event", "e", repository_id).await?;
+    let event_count = count_via_session(
+        conn,
+        "agent_bridge_session",
+        "agent_bridge_event",
+        "e",
+        repository_id,
+    )
+    .await?;
     Ok(BridgeCatalogSnapshot {
         sessions,
         checkpoints,

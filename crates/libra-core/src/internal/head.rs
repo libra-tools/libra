@@ -288,38 +288,71 @@ impl Head {
         ))
     }
 
-    async fn query_remote_head_with_conn<C>(db: &C, remote: &str) -> Option<reference::Model>
+    async fn query_remote_head_with_conn<C>(
+        db: &C,
+        remote: &str,
+    ) -> Result<Option<reference::Model>, BranchStoreError>
     where
         C: ConnectionTrait,
     {
-        for attempt in 0..=Self::SQLITE_BUSY_MAX_RETRIES {
+        Self::query_remote_head_with_conn_retries(
+            db,
+            remote,
+            Self::SQLITE_BUSY_MAX_RETRIES,
+            Self::SQLITE_BUSY_RETRY_BASE_MS,
+        )
+        .await
+    }
+
+    async fn query_remote_head_with_conn_retries<C>(
+        db: &C,
+        remote: &str,
+        max_retries: usize,
+        retry_base_ms: u64,
+    ) -> Result<Option<reference::Model>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let ref_name = format!("refs/remotes/{remote}/HEAD");
+        for attempt in 0..=max_retries {
             match reference::Entity::find()
                 .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
                 .filter(reference::Column::Remote.eq(remote))
-                .one(db)
+                .all(db)
                 .await
             {
-                Ok(model) => return model,
-                Err(err)
-                    if Self::is_sqlite_busy(&err) && attempt < Self::SQLITE_BUSY_MAX_RETRIES =>
-                {
-                    sleep(Duration::from_millis(
-                        Self::SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
-                    ))
-                    .await;
+                Ok(rows) if rows.len() > 1 => {
+                    return Err(BranchStoreError::Corrupt {
+                        name: ref_name,
+                        detail: format!(
+                            "more than one remote HEAD row exists for remote '{remote}'; inspect \
+                             the duplicates and remove the extra rows"
+                        ),
+                    });
+                }
+                Ok(mut rows) if !rows.is_empty() => return Ok(Some(rows.remove(0))),
+                Ok(_) => return Ok(None),
+                Err(err) if Self::is_sqlite_busy(&err) && attempt < max_retries => {
+                    sleep(Duration::from_millis(retry_base_ms * (attempt as u64 + 1))).await;
+                }
+                Err(err) if Self::is_sqlite_busy(&err) => {
+                    return Err(BranchStoreError::Query(format!(
+                        "failed to query remote HEAD for '{remote}' after SQLite busy retries: \
+                         {err}"
+                    )));
                 }
                 Err(err) => {
-                    tracing::error!(
-                        remote,
-                        error = %err,
-                        "Failed to query remote HEAD"
-                    );
-                    return None;
+                    return Err(BranchStoreError::Query(format!(
+                        "failed to query remote HEAD for '{remote}': {err}"
+                    )));
                 }
             }
         }
 
-        None
+        Err(BranchStoreError::Query(format!(
+            "failed to query remote HEAD for '{remote}' after SQLite busy retries; retry when \
+             the repository is idle"
+        )))
     }
 
     pub async fn current_with_conn<C>(db: &C) -> Head
@@ -430,6 +463,12 @@ impl Head {
             return Ok(None);
         };
         match target {
+            crate::storage::RefTarget::Symbolic(name) if name.trim().is_empty() => {
+                Err(BranchStoreError::Corrupt {
+                    name: format!("refs/remotes/{remote}/HEAD"),
+                    detail: "symbolic remote HEAD branch name is empty".to_string(),
+                })
+            }
             crate::storage::RefTarget::Symbolic(name) => Ok(Some(Head::Branch(name))),
             crate::storage::RefTarget::Direct(commit) => {
                 let parsed = parse_ref_commit(
@@ -791,10 +830,14 @@ impl Head {
     where
         C: ConnectionTrait,
     {
-        let Some(head) = Self::query_remote_head_with_conn(db, remote).await else {
+        let Some(head) = Self::query_remote_head_with_conn(db, remote).await? else {
             return Ok(None);
         };
         match head.name {
+            Some(name) if name.trim().is_empty() => Err(BranchStoreError::Corrupt {
+                name: format!("refs/remotes/{remote}/HEAD"),
+                detail: "symbolic remote HEAD branch name is empty".to_string(),
+            }),
             Some(name) => Ok(Some(Head::Branch(name))),
             None => {
                 let commit_hash = head.commit.ok_or_else(|| BranchStoreError::Corrupt {
@@ -953,7 +996,7 @@ impl Head {
         }
         for attempt in 0..=Self::SQLITE_BUSY_MAX_RETRIES {
             let head = match remote {
-                Some(remote) => Self::query_remote_head_with_conn(db, remote).await,
+                Some(remote) => Self::query_remote_head_with_conn(db, remote).await?,
                 // lore.md 2.1: a linked worktree has no HEAD row until first
                 // seeded — a missing per-worktree HEAD falls to the INSERT
                 // branch (which tags the row with the current worktree id)
@@ -963,10 +1006,7 @@ impl Head {
                 // `Corrupt` here turned "this scope has two HEAD rows and I
                 // cannot tell which is yours" into "you have none", and
                 // inserted a third.
-                None => match Self::query_local_head_rows_for_scope_with_conn(db, scope).await {
-                    Ok(model) => model,
-                    Err(e) => return Err(e),
-                },
+                None => Self::query_local_head_rows_for_scope_with_conn(db, scope).await?,
             };
 
             let write_result = match head {
@@ -1132,7 +1172,7 @@ impl Head {
 
     /// Fail-closed branch occupancy check relative to one explicitly pinned
     /// worktree. Recovery must not infer its scope from the caller's cwd.
-    pub(crate) async fn branch_checked_out_elsewhere_for_scope_result_with_conn<C>(
+    pub async fn branch_checked_out_elsewhere_for_scope_result_with_conn<C>(
         db: &C,
         branch: &str,
         scope: &WorktreeScope,
@@ -1203,6 +1243,46 @@ impl Head {
         }
     }
 
+    /// Delete the persisted remote HEAD row (`refs/remotes/<remote>/HEAD`) on
+    /// the caller's connection/transaction using the fallible remote HEAD
+    /// query. Returns `Ok(true)` if a row was deleted, `Ok(false)` when no row
+    /// existed, and `Err(...)` on duplicate rows, SQLite busy exhaustion, or
+    /// any database error.
+    pub async fn delete_remote_head_with_conn<C>(
+        db: &C,
+        remote: &str,
+    ) -> Result<bool, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        for attempt in 0..=Self::SQLITE_BUSY_MAX_RETRIES {
+            let Some(head) = Self::query_remote_head_with_conn(db, remote).await? else {
+                return Ok(false);
+            };
+            let active: reference::ActiveModel = head.into();
+            match active.delete(db).await {
+                Ok(_) => return Ok(true),
+                Err(err)
+                    if Self::is_sqlite_busy(&err) && attempt < Self::SQLITE_BUSY_MAX_RETRIES =>
+                {
+                    sleep(Duration::from_millis(
+                        Self::SQLITE_BUSY_RETRY_BASE_MS * (attempt as u64 + 1),
+                    ))
+                    .await;
+                }
+                Err(err) => {
+                    return Err(BranchStoreError::Query(format!(
+                        "failed to delete remote HEAD for '{remote}': {err}"
+                    )));
+                }
+            }
+        }
+
+        Err(BranchStoreError::Query(format!(
+            "failed to delete remote HEAD for '{remote}' after SQLite busy retries"
+        )))
+    }
+
     /// Delete the persisted remote HEAD row (`refs/remotes/<remote>/HEAD`).
     pub async fn delete_remote_head(remote: &str) -> Result<(), BranchStoreError> {
         match crate::storage::runtime::detect_current_repo_backend()
@@ -1213,12 +1293,7 @@ impl Head {
                 let txn = crate::internal::db::begin_write_transaction(&db_conn)
                     .await
                     .map_err(|e| BranchStoreError::Query(e.to_string()))?;
-                reference::Entity::delete_many()
-                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
-                    .filter(reference::Column::Remote.eq(remote))
-                    .exec(&txn)
-                    .await
-                    .map_err(|e| BranchStoreError::Query(e.to_string()))?;
+                Self::delete_remote_head_with_conn(&txn, remote).await?;
                 txn.commit()
                     .await
                     .map_err(|e| BranchStoreError::Query(e.to_string()))
@@ -1942,6 +2017,398 @@ mod tests {
         assert!(
             !dot_libra.join("libra.db").exists(),
             "RB-13 facades must never create or touch libra.db on a redb repository"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    async fn urm01_open_isolated_sqlite() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        sea_orm::DatabaseConnection,
+    ) {
+        let dir = tempdir().expect("create isolated sqlite tempdir");
+        let db_path = dir.path().join("libra.db");
+        crate::internal::db::create_database(db_path.to_str().expect("utf-8 db path"))
+            .await
+            .expect("create sqlite schema");
+        let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+            .await
+            .expect("connect isolated sqlite");
+        (dir, db_path, db)
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn urm01_remote_head_query_is_fallible() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let (_dir, _path, db) = urm01_open_isolated_sqlite().await;
+
+        assert!(
+            Head::query_remote_head_with_conn(&db, "origin")
+                .await
+                .expect("absent remote HEAD returns Ok(None)")
+                .is_none()
+        );
+        assert!(
+            Head::remote_current_result_with_conn(&db, "origin")
+                .await
+                .expect("absent remote HEAD returns Ok(None)")
+                .is_none()
+        );
+
+        // Non-busy DB error: drop reference table so SELECT fails with SQLITE_ERROR.
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "DROP TABLE reference".to_string(),
+        ))
+        .await
+        .expect("drop reference table");
+
+        let query_err = Head::query_remote_head_with_conn(&db, "origin")
+            .await
+            .expect_err("non-busy SELECT error must not fold into Ok(None)");
+        assert!(
+            matches!(query_err, BranchStoreError::Query(_)),
+            "expected Query error, got {query_err:?}"
+        );
+        let current_err = Head::remote_current_result_with_conn(&db, "origin")
+            .await
+            .expect_err("remote_current_result_with_conn must propagate SELECT error");
+        assert!(
+            matches!(current_err, BranchStoreError::Query(_)),
+            "expected Query error, got {current_err:?}"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn urm01_remote_head_update_uses_fallible_query() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let (_dir, _path, db) = urm01_open_isolated_sqlite().await;
+        let oid =
+            crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &"1".repeat(40))
+                .expect("parse sha1 oid");
+
+        // Replace `reference` with a view that faults ONLY on remote HEAD SELECTs.
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')"
+                .to_string(),
+        ))
+        .await
+        .expect("seed remote HEAD row");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+        ))
+        .await
+        .expect("rename reference");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ))
+        .await
+        .expect("create faulting view");
+
+        let err = Head::update_for_scope_result_with_conn(
+            &db,
+            Head::Detached(oid),
+            Some("origin"),
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect_err("writer must propagate SELECT failure instead of falling into INSERT");
+        assert!(
+            matches!(err, BranchStoreError::Query(_)),
+            "expected Query error, got {err:?}"
+        );
+
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT name, \"commit\" FROM reference_backing WHERE kind = 'Head' AND remote = 'origin'"
+                    .to_string(),
+            ))
+            .await
+            .expect("inspect backing table");
+        assert_eq!(rows.len(), 1, "writer must not insert a second row");
+        assert_eq!(
+            rows[0]
+                .try_get_by_index::<Option<String>>(0)
+                .unwrap()
+                .as_deref(),
+            Some("main")
+        );
+        assert_eq!(rows[0].try_get_by_index::<Option<String>>(1).unwrap(), None);
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn urm01_remote_head_delete_is_transactional() {
+        use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let (_dir, _path, db) = urm01_open_isolated_sqlite().await;
+        let oid =
+            crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &"2".repeat(40))
+                .expect("parse sha1 oid");
+
+        Head::update_for_scope_result_with_conn(
+            &db,
+            Head::Detached(oid),
+            Some("origin"),
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect("seed detached remote HEAD");
+
+        // Rollback test: delete inside a transaction and roll back -> row survives.
+        let txn = db.begin().await.expect("begin txn");
+        let deleted = Head::delete_remote_head_with_conn(&txn, "origin")
+            .await
+            .expect("delete on txn");
+        assert!(deleted, "expected row deletion to report true");
+        assert!(
+            Head::remote_current_result_with_conn(&txn, "origin")
+                .await
+                .expect("read inside txn")
+                .is_none(),
+            "remote HEAD must be absent inside the same txn"
+        );
+        txn.rollback().await.expect("rollback txn");
+        assert!(
+            matches!(
+                Head::remote_current_result_with_conn(&db, "origin")
+                    .await
+                    .expect("read after rollback"),
+                Some(Head::Detached(got)) if got == oid
+            ),
+            "rolled-back delete must preserve the remote HEAD row"
+        );
+
+        // Commit test: delete inside a transaction and commit -> row removed; repeat is Ok(false).
+        let txn = db.begin().await.expect("begin commit txn");
+        assert!(
+            Head::delete_remote_head_with_conn(&txn, "origin")
+                .await
+                .expect("delete on commit txn")
+        );
+        txn.commit().await.expect("commit delete txn");
+        assert!(
+            Head::remote_current_result_with_conn(&db, "origin")
+                .await
+                .expect("read after commit")
+                .is_none()
+        );
+        assert!(
+            !Head::delete_remote_head_with_conn(&db, "origin")
+                .await
+                .expect("deleting missing remote HEAD is Ok(false)")
+        );
+
+        // Non-busy DB error during delete fails closed instead of returning Ok(false).
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "DROP TABLE reference".to_string(),
+        ))
+        .await
+        .expect("drop reference table");
+        let err = Head::delete_remote_head_with_conn(&db, "origin")
+            .await
+            .expect_err("delete on broken schema must fail closed");
+        assert!(
+            matches!(err, BranchStoreError::Query(_)),
+            "expected Query error, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn urm01_remote_head_duplicate_rows_fail_closed() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let (_dir, _path, db) = urm01_open_isolated_sqlite().await;
+        let oid_a = "3".repeat(40);
+        let oid_b = "4".repeat(40);
+        let oid_c =
+            crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &"5".repeat(40))
+                .expect("parse sha1 oid");
+
+        // Seed two detached remote HEAD rows for the same remote (SQLite allows
+        // multiple NULL `name` values under idx_name_kind_remote).
+        for commit in [&oid_a, &oid_b] {
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!(
+                    "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', '{commit}', 'origin')"
+                ),
+            ))
+            .await
+            .expect("insert duplicate remote HEAD");
+        }
+
+        let read_err = Head::remote_current_result_with_conn(&db, "origin")
+            .await
+            .expect_err("duplicate remote HEAD rows must fail closed on read");
+        assert!(
+            matches!(read_err, BranchStoreError::Corrupt { .. }),
+            "expected Corrupt error on read, got {read_err:?}"
+        );
+
+        let write_err = Head::update_for_scope_result_with_conn(
+            &db,
+            Head::Detached(oid_c),
+            Some("origin"),
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect_err("duplicate remote HEAD rows must fail closed on write");
+        assert!(
+            matches!(write_err, BranchStoreError::Corrupt { .. }),
+            "expected Corrupt error on write, got {write_err:?}"
+        );
+
+        let delete_err = Head::delete_remote_head_with_conn(&db, "origin")
+            .await
+            .expect_err("duplicate remote HEAD rows must fail closed on delete");
+        assert!(
+            matches!(delete_err, BranchStoreError::Corrupt { .. }),
+            "expected Corrupt error on delete, got {delete_err:?}"
+        );
+
+        // Verify exact 2 original rows remain (no arbitrary pick, no 3rd row, no deletion).
+        let remaining = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+            .filter(reference::Column::Remote.eq("origin"))
+            .all(&db)
+            .await
+            .expect("query duplicate rows");
+        assert_eq!(remaining.len(), 2, "duplicate rows must remain untouched");
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn urm01_remote_head_busy_exhaustion_fails_closed() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(HashKind::Sha1);
+        let (_dir, db_path, setup_db) = urm01_open_isolated_sqlite().await;
+        let oid =
+            crate::internal::object_format::parse_hex_for_kind(HashKind::Sha1, &"6".repeat(40))
+                .expect("parse sha1 oid");
+        Head::update_for_scope_result_with_conn(
+            &setup_db,
+            Head::Detached(oid),
+            Some("origin"),
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect("seed remote HEAD");
+
+        // Switch out of WAL so an EXCLUSIVE lock blocks readers with SQLITE_BUSY.
+        setup_db
+            .execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA journal_mode = DELETE".to_string(),
+            ))
+            .await
+            .expect("switch journal_mode");
+        drop(setup_db);
+
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+
+        // Connection A holds an EXCLUSIVE lock for the duration of the busy check.
+        let mut locker_opts = ConnectOptions::new(url.clone());
+        locker_opts.max_connections(1).sqlx_logging(false);
+        let locker = Database::connect(locker_opts)
+            .await
+            .expect("connect locker");
+        locker
+            .execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "BEGIN EXCLUSIVE".to_string(),
+            ))
+            .await
+            .expect("acquire exclusive lock");
+
+        // Connection B has busy_timeout=0 so every SQLite attempt hits SQLITE_BUSY immediately.
+        let mut reader_opts = ConnectOptions::new(url);
+        reader_opts.max_connections(1).sqlx_logging(false);
+        let reader = Database::connect(reader_opts)
+            .await
+            .expect("connect reader");
+        reader
+            .execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "PRAGMA busy_timeout = 0".to_string(),
+            ))
+            .await
+            .expect("disable sqlite busy_timeout");
+
+        // Fast-retry verification of the exact retry exhaustion loop.
+        let fast_err = Head::query_remote_head_with_conn_retries(&reader, "origin", 2, 10)
+            .await
+            .expect_err("busy exhaustion must return Err instead of Ok(None)");
+        assert!(
+            matches!(fast_err, BranchStoreError::Query(_)),
+            "expected Query error on busy exhaustion, got {fast_err:?}"
+        );
+        assert!(
+            fast_err.to_string().contains("busy retries")
+                || fast_err.to_string().contains("locked"),
+            "unexpected busy error message: {fast_err}"
+        );
+
+        // Full production-limit check via `remote_current_result_with_conn`.
+        let prod_err = Head::remote_current_result_with_conn(&reader, "origin")
+            .await
+            .expect_err("production remote HEAD query must fail closed on busy exhaustion");
+        assert!(
+            matches!(prod_err, BranchStoreError::Query(_)),
+            "expected Query error, got {prod_err:?}"
+        );
+
+        // Release lock and verify refs and reflog are completely untouched.
+        locker
+            .execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "ROLLBACK".to_string(),
+            ))
+            .await
+            .expect("release exclusive lock");
+
+        let after = Head::remote_current_result_with_conn(&reader, "origin")
+            .await
+            .expect("read after lock release");
+        assert!(
+            matches!(after, Some(Head::Detached(got)) if got == oid),
+            "remote HEAD row must remain intact after busy exhaustion: {after:?}"
+        );
+        let reflog_count: i64 = reader
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reflog".to_string(),
+            ))
+            .await
+            .expect("count reflog rows")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count int");
+        assert_eq!(
+            reflog_count, 0,
+            "busy exhaustion must write zero reflog rows"
         );
     }
 }
