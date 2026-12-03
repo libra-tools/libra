@@ -477,9 +477,8 @@ fn validate_artifact_url(
             "artifact segment '{seg_artifact}' lacks the 'libra-' prefix"
         )));
     };
-    // §A.1/§A.6: Windows `.exe` suffix is an R0 follow-up; auto-upgrade never
-    // enters the Windows download path, so the strict grammar (no suffix)
-    // stands for every platform in R0.
+    // Release URLs stay suffixless for every platform. Windows adds its
+    // executable suffix only to the local staging path before probing.
     if url_platform != platform.as_str() {
         return Err(invalid(format!(
             "url platform '{url_platform}' does not match artifact platform '{platform}'"

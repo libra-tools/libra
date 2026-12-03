@@ -464,6 +464,27 @@ pub fn open_private_directory(path: &Path) -> io::Result<File> {
 /// Atomically rename the held file beneath the held target directory, without
 /// replacing a pre-existing key and without resolving any ancestor pathname.
 pub fn publish_private_file(file: &File, target: &File, name: &OsStr) -> io::Result<()> {
+    publish_private_file_with_replace(file, target, name, false)
+}
+
+/// Atomically replace an existing file beneath the held target directory.
+/// This is used by the signed upgrade transaction to publish a verified
+/// candidate over the installed executable. The source handle and destination
+/// parent are held throughout the rename.
+pub(crate) fn publish_private_file_replacing(
+    file: &File,
+    target: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    publish_private_file_with_replace(file, target, name, true)
+}
+
+fn publish_private_file_with_replace(
+    file: &File,
+    target: &File,
+    name: &OsStr,
+    replace: bool,
+) -> io::Result<()> {
     validate_component(name)?;
     let name: Vec<_> = name.encode_wide().collect();
     let length = std::mem::size_of::<FILE_RENAME_INFORMATION>() + name.len() * 2;
@@ -471,8 +492,9 @@ pub fn publish_private_file(file: &File, target: &File, name: &OsStr) -> io::Res
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: aligned, zeroed storage is large enough for the variable-length
-    // name. ReplaceIfExists remains false and both handles are held throughout.
+    // name. The checked source and destination handles remain held.
     let status = unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = target.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -656,6 +678,7 @@ pub fn rename_entry_at(
         destination_parent,
         destination_name,
         true,
+        false,
     )
 }
 
@@ -675,6 +698,26 @@ pub fn rename_file_at(
         destination_parent,
         destination_name,
         false,
+        false,
+    )
+}
+
+/// Publish a verified file over an existing entry, replacing it atomically.
+pub(crate) fn rename_file_at_replacing(
+    source_parent: &File,
+    source_name: &OsStr,
+    expected_identity: (u64, u64),
+    destination_parent: &File,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    rename_entry_kind_at(
+        source_parent,
+        source_name,
+        expected_identity,
+        destination_parent,
+        destination_name,
+        false,
+        true,
     )
 }
 
@@ -685,6 +728,7 @@ fn rename_entry_kind_at(
     destination_parent: &File,
     destination_name: &OsStr,
     directory: bool,
+    replace: bool,
 ) -> io::Result<()> {
     validate_component(destination_name)?;
     let destination_info = information(destination_parent)?;
@@ -716,9 +760,10 @@ fn rename_entry_kind_at(
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: the aligned buffer holds the complete variable-length name. The
-    // checked source and destination handles remain held, and the zeroed
-    // ReplaceIfExists field forbids replacing any existing destination entry.
+    // checked source and destination handles remain held. Replacement is
+    // explicit so non-transactional callers remain no-replace.
     let status = unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = destination_parent.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -1209,6 +1254,26 @@ pub fn try_lock(file: &File) -> io::Result<bool> {
         return Ok(false);
     }
     Err(error)
+}
+
+/// Acquire a blocking exclusive LockFileEx lock on byte zero.
+pub(crate) fn lock_blocking(file: &File) -> io::Result<()> {
+    // SAFETY: OVERLAPPED is zeroed for byte zero; synchronous disk handle stays live.
+    let result = unsafe {
+        let mut offset: OVERLAPPED = std::mem::zeroed();
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut offset,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<()> {

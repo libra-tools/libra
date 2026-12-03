@@ -15,7 +15,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 use base64::Engine as _;
 use libra::internal::upgrade::{
-    flow::{DecisionContext, FlowError, SkipReason, UpgradeDecision, decide_from_envelope},
+    flow::{DecisionContext, FlowError, UpgradeDecision, decide_from_envelope},
     lock::InstallDir,
     manifest::{ReleaseVersion, SIGNATURE_DOMAIN_PREFIX, verify_envelope_bytes},
     marker::{
@@ -298,7 +298,7 @@ fn upgrade_persisted_floor_reports_effective_floor_when_no_key_qualifies() {
 }
 
 #[test]
-fn upgrade_windows_is_explicitly_unsupported() {
+fn upgrade_windows_uses_the_signed_install_plan() {
     let trust = install_test_trust();
     let env = envelope(&payload("2.0.0", 5));
     let ctx = DecisionContext {
@@ -313,13 +313,10 @@ fn upgrade_windows_is_explicitly_unsupported() {
         installed_channel: UpgradeChannel::Stable,
         allow_downgrade: false,
     };
-    assert!(matches!(
-        decide_from_envelope(&ctx, &env).unwrap(),
-        UpgradeDecision::Skip {
-            reason: SkipReason::UnsupportedPlatform(Platform::WindowsAmd64),
-            ..
-        }
-    ));
+    let UpgradeDecision::Install(plan) = decide_from_envelope(&ctx, &env).unwrap() else {
+        panic!("Windows must produce a signed install plan");
+    };
+    assert_eq!(plan.artifact.platform, Platform::WindowsAmd64);
 }
 
 #[test]
