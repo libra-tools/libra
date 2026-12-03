@@ -2336,6 +2336,12 @@ pub async fn read_cascaded_config_value(
 pub async fn core_file_mode() -> crate::utils::error::CliResult<bool> {
     use crate::utils::error::{CliError, StableErrorCode};
 
+    if let Some(entry) = current_cli_config_override_last("core.fileMode")
+        && let Some(value) = trim_non_empty_config_value(entry.value)
+    {
+        return resolve_core_file_mode(Some(&value)).map_err(CliError::command_usage);
+    }
+
     let mut raw = None;
     for key in ["core.fileMode", "core.filemode"] {
         match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, key).await {
@@ -2937,7 +2943,7 @@ pub async fn read_cascaded_config_keys_by_prefix_strict(
 ) -> Result<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
     let local_path = match local_target {
-        LocalIdentityTarget::CurrentRepo => match try_get_storage_path(None) {
+        LocalIdentityTarget::CurrentRepo => match current_repo_storage_dir() {
             Ok(storage) => Some(storage.join(DATABASE)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -3115,7 +3121,7 @@ pub async fn read_cascaded_subsection_values_strict(
     }
 
     let local_path = match local_target {
-        LocalIdentityTarget::CurrentRepo => match try_get_storage_path(None) {
+        LocalIdentityTarget::CurrentRepo => match current_repo_storage_dir() {
             Ok(storage) => Some(storage.join(DATABASE)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -3523,6 +3529,13 @@ async fn local_env_value_for_target(
     Ok(Some(entry.value))
 }
 
+fn current_repo_storage_dir() -> std::io::Result<std::path::PathBuf> {
+    if let Some(scope) = crate::internal::worktree_scope::WorktreeScope::request_scope() {
+        return Ok(scope.storage);
+    }
+    try_get_storage_path(None)
+}
+
 /// Resolve the storage path for the given local target and read a single key.
 ///
 /// Returns `Ok(None)` when the target's `.libra/libra.db` does not exist
@@ -3533,7 +3546,7 @@ async fn local_config_entry_for_target(
 ) -> Result<Option<ConfigKvEntry>> {
     match local_target {
         LocalIdentityTarget::CurrentRepo => {
-            let storage = match crate::utils::util::try_get_storage_path(None) {
+            let storage = match current_repo_storage_dir() {
                 Ok(storage) => storage,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => {
@@ -3556,7 +3569,7 @@ async fn local_config_entry_for_target_case_insensitive(
 ) -> Result<Option<ConfigKvEntry>> {
     match local_target {
         LocalIdentityTarget::CurrentRepo => {
-            let storage = match crate::utils::util::try_get_storage_path(None) {
+            let storage = match current_repo_storage_dir() {
                 Ok(storage) => storage,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => {
@@ -3581,7 +3594,7 @@ async fn local_config_entries_for_target_case_insensitive(
 ) -> Result<Vec<ConfigKvEntry>> {
     match local_target {
         LocalIdentityTarget::CurrentRepo => {
-            let storage = match crate::utils::util::try_get_storage_path(None) {
+            let storage = match current_repo_storage_dir() {
                 Ok(storage) => storage,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(Vec::new());
@@ -3616,7 +3629,7 @@ async fn local_config_entries_for_keys_for_target_case_insensitive(
 ) -> Result<Vec<(String, ConfigKvEntry)>> {
     match local_target {
         LocalIdentityTarget::CurrentRepo => {
-            let storage = match crate::utils::util::try_get_storage_path(None) {
+            let storage = match current_repo_storage_dir() {
                 Ok(storage) => storage,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(Vec::new());
@@ -3684,7 +3697,7 @@ async fn local_config_value_for_target(
 ) -> Result<Option<String>> {
     match local_target {
         LocalIdentityTarget::CurrentRepo => {
-            let storage = match try_get_storage_path(None) {
+            let storage = match current_repo_storage_dir() {
                 Ok(storage) => storage,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => {
@@ -3791,7 +3804,7 @@ pub async fn read_cascaded_config_value_fresh_conn(key: &str) -> Option<String> 
     {
         return Some(value);
     }
-    let storage_dir = match try_get_storage_path(None) {
+    let storage_dir = match current_repo_storage_dir() {
         Ok(storage) => Some(storage),
         // Not inside a repository: local scope is genuinely absent.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -3834,6 +3847,11 @@ async fn read_cascaded_fresh_conn_at(
     global_db: Option<&Path>,
     key: &str,
 ) -> Option<String> {
+    if let Some(entry) = current_cli_config_override_last(key)
+        && let Some(value) = trim_non_empty_config_value(entry.value)
+    {
+        return Some(value);
+    }
     /// Per-scope outcome — the three-way split is the point (Codex r12):
     /// only a scope that PROVABLY holds no value falls through to the next
     /// one. A failing local store must not let a configured global value
@@ -9472,6 +9490,688 @@ mod tests {
                 .await
                 .expect("redb post get_by_prefix");
             assert!(post.is_empty());
+        })
+        .await;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2/Final: CO-10, CO-33, CO-35 unit gates
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cfg10_non_strict_value() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg10val", "persisted-value", false)
+            .await
+            .expect("seed persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        assert_eq!(
+            read_cascaded_config_value(target, "custom.cfg10val")
+                .await
+                .expect("baseline")
+                .as_deref(),
+            Some("persisted-value")
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.cfg10val=first-override",
+                "CUSTOM.CFG10VAL=  trimmed-last-override  ",
+            ])
+            .expect("parse overrides"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value(target, "custom.cfg10val")
+                    .await
+                    .expect("override hit")
+                    .as_deref(),
+                Some("trimmed-last-override")
+            );
+        })
+        .await;
+
+        // After override scope ends, persisted value is still read untouched.
+        assert_eq!(
+            read_cascaded_config_value(target, "custom.cfg10val")
+                .await
+                .expect("post scope")
+                .as_deref(),
+            Some("persisted-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn cfg10_non_strict_empty() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg10empty", "persisted-fallback", false)
+            .await
+            .expect("seed persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        for raw in ["custom.cfg10empty=", "custom.cfg10empty=   \t  "] {
+            let overrides = Arc::new(CliConfigOverrides::parse_all([raw]).expect("parse"));
+            with_cli_config_overrides(overrides, async {
+                assert_eq!(
+                    read_cascaded_config_value(target, "custom.cfg10empty")
+                        .await
+                        .expect("blank non-strict override must fall back")
+                        .as_deref(),
+                    Some("persisted-fallback"),
+                    "failed for raw override {raw:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cfg33_decrypted_value() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        // Seed an encrypted row with undecryptable ciphertext and NO vault configured.
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg33dec", "not-valid-ciphertext", true)
+            .await
+            .expect("seed encrypted row");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        // Baseline without override fails trying to decrypt via vault.
+        assert!(
+            read_cascaded_config_value_decrypted(target, "custom.cfg33dec")
+                .await
+                .is_err(),
+            "baseline encrypted row without vault must fail decryption"
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "custom.cfg33dec=first",
+                "CUSTOM.CFG33DEC=  override-decrypted  ",
+            ])
+            .expect("parse overrides"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_config_value_decrypted(target, "custom.cfg33dec")
+                    .await
+                    .expect("non-empty override must bypass vault decryption")
+                    .as_deref(),
+                Some("override-decrypted")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg33_decrypted_empty() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "custom.cfg33empty", "  persisted-plain  ", false)
+            .await
+            .expect("seed plain row");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        for raw in ["custom.cfg33empty=", "custom.cfg33empty=   "] {
+            let overrides = Arc::new(CliConfigOverrides::parse_all([raw]).expect("parse"));
+            with_cli_config_overrides(overrides, async {
+                assert_eq!(
+                    read_cascaded_config_value_decrypted(target, "custom.cfg33empty")
+                        .await
+                        .expect("empty override must fall back")
+                        .as_deref(),
+                    Some("persisted-plain"),
+                    "failed for raw override {raw:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cfg35_no_override_default() {
+        use crate::internal::{
+            db::create_database,
+            worktree_scope::{RequestScope, with_request_scope},
+        };
+
+        // Pure core helper preserves platform default when raw value is absent.
+        assert_eq!(resolve_core_file_mode(None), Ok(cfg!(unix)));
+
+        // End-to-end `core_file_mode()` in a clean repository with neither
+        // override nor persisted setting returns the exact platform default.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let dot_libra = repo_root.join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join(DATABASE);
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create repo db");
+        db.close().await.expect("close db");
+
+        let scope = RequestScope::resolve(repo_root).expect("resolve repo scope");
+        let resolved = with_request_scope(Some(scope), async {
+            with_cli_config_override_lease(None, core_file_mode()).await
+        })
+        .await
+        .expect("core_file_mode without override");
+        assert_eq!(resolved, cfg!(unix));
+    }
+
+    #[tokio::test]
+    async fn cfg35_spelling_loop() {
+        use crate::internal::{
+            db::create_database,
+            worktree_scope::{RequestScope, with_request_scope},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let dot_libra = repo_root.join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join(DATABASE);
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create repo db");
+        // Seed lowercase persisted `core.filemode=false`.
+        ConfigKv::set_with_conn(&db, "core.filemode", "false", false)
+            .await
+            .expect("seed lowercase core.filemode");
+        db.close().await.expect("close db");
+
+        let scope = RequestScope::resolve(repo_root.clone()).expect("resolve scope");
+
+        // Persisted lowercase `core.filemode` is honored via the spelling loop.
+        let persisted_lower = with_request_scope(Some(scope.clone()), async {
+            with_cli_config_override_lease(None, core_file_mode()).await
+        })
+        .await
+        .expect("persisted lowercase");
+        assert!(!persisted_lower);
+
+        // Both override spellings (`core.filemode` and `core.fileMode`) behave identically.
+        for (raw, expected) in [
+            ("core.filemode=true", true),
+            ("core.fileMode=true", true),
+            ("core.filemode=false", false),
+            ("core.fileMode=false", false),
+            ("CORE.FILEMODE=true", true),
+        ] {
+            let overrides = Arc::new(CliConfigOverrides::parse_all([raw]).expect("parse"));
+            let resolved = with_request_scope(Some(scope.clone()), async {
+                with_cli_config_overrides(overrides, core_file_mode()).await
+            })
+            .await
+            .expect("core_file_mode with override");
+            assert_eq!(resolved, expected, "mismatch for override {raw:?}");
+        }
+
+        // Whitespace-only override under either spelling falls back to persisted lowercase `false`.
+        for blank in ["core.fileMode=   ", "core.filemode="] {
+            let overrides = Arc::new(CliConfigOverrides::parse_all([blank]).expect("parse"));
+            let resolved = with_request_scope(Some(scope.clone()), async {
+                with_cli_config_overrides(overrides, core_file_mode()).await
+            })
+            .await
+            .expect("blank override falls back to spelling loop");
+            assert!(!resolved, "blank override {blank:?} must fall back");
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2/Final (CO-11): Fresh reader unit gates
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cfg11_fresh_value() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "core.excludesFile", "/persisted/ignore", false)
+            .await
+            .expect("seed persisted excludesFile");
+        loc_db.close().await.expect("close db");
+
+        assert_eq!(
+            read_cascaded_fresh_conn_at(Some(&loc_path), None, "core.excludesFile")
+                .await
+                .as_deref(),
+            Some("/persisted/ignore")
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "core.excludesFile=/first/ignore",
+                "CORE.EXCLUDESFILE=  /override/ignore  ",
+            ])
+            .expect("parse overrides"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_fresh_conn_at(Some(&loc_path), None, "core.excludesFile")
+                    .await
+                    .as_deref(),
+                Some("/override/ignore")
+            );
+            // Direct public fresh entry also returns trimmed override without repo lookup.
+            assert_eq!(
+                read_cascaded_config_value_fresh_conn("core.excludesFile")
+                    .await
+                    .as_deref(),
+                Some("/override/ignore")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg11_fresh_empty() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "core.excludesFile", "/persisted/fallback", false)
+            .await
+            .expect("seed persisted");
+        loc_db.close().await.expect("close db");
+
+        for raw in ["core.excludesFile=", "core.excludesFile=   \t "] {
+            let overrides = Arc::new(CliConfigOverrides::parse_all([raw]).expect("parse"));
+            with_cli_config_overrides(overrides, async {
+                assert_eq!(
+                    read_cascaded_fresh_conn_at(Some(&loc_path), None, "core.excludesFile")
+                        .await
+                        .as_deref(),
+                    Some("/persisted/fallback"),
+                    "empty/blank fresh override {raw:?} must fall back to persisted value"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cfg11_fresh_unusable() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Corrupt local DB file -> ScopeRead::Unusable.
+        let bad_local = tmp.path().join("corrupt-local.db");
+        std::fs::write(&bad_local, b"not a valid sqlite database").expect("write corrupt db");
+
+        // Valid global DB containing a fallback value that must NOT be consulted on local Unusable.
+        let glob_path = tmp.path().join("global.db");
+        let glob_db = create_database(glob_path.to_str().expect("utf8"))
+            .await
+            .expect("create global db");
+        ConfigKv::set_with_conn(
+            &glob_db,
+            "core.excludesFile",
+            "/global/should-not-leak",
+            false,
+        )
+        .await
+        .expect("seed global");
+        glob_db.close().await.expect("close global db");
+
+        // Unrelated override misses `core.excludesFile` -> local Unusable MUST return None,
+        // NOT fall back to global!
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["custom.unrelated=value"]).expect("parse"));
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                read_cascaded_fresh_conn_at(
+                    Some(&bad_local),
+                    Some(&glob_path),
+                    "core.excludesFile",
+                )
+                .await,
+                None,
+                "local Unusable must NOT fall back to global on override miss"
+            );
+        })
+        .await;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2/Final (CO-03): Prefix aggregate unit gates
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cfg03_prefix_match() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "mergetool.persisted.cmd", "true", false)
+            .await
+            .expect("seed persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["mergetool.cliTool.cmd=echo hi"]).expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let keys = read_cascaded_config_keys_by_prefix_strict(target, "mergetool.")
+                .await
+                .expect("prefix query");
+            assert!(keys.contains("mergetool.persisted.cmd"));
+            assert!(keys.contains("mergetool.cliTool.cmd"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg03_prefix_nonmatch() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "merge.tool=vimdiff",
+                "mergetoolx.foo.cmd=true",
+                "custom.mergetool.cmd=true",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let keys = read_cascaded_config_keys_by_prefix_strict(target, "mergetool.")
+                .await
+                .expect("prefix query");
+            assert!(!keys.contains("merge.tool"));
+            assert!(!keys.contains("mergetoolx.foo.cmd"));
+            assert!(!keys.contains("custom.mergetool.cmd"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg03_prefix_case() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "MERGETOOL.MyTool.CMD=cmd1",
+                "MergeTool.mytool.path=/bin/true",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            // Entire prefix comparison is ASCII case-insensitive per existing `config_key_has_prefix`.
+            let keys_lower =
+                read_cascaded_config_keys_by_prefix_strict(target, "mergetool.mytool.")
+                    .await
+                    .expect("lower prefix");
+            assert!(keys_lower.contains("MERGETOOL.MyTool.CMD"));
+            assert!(keys_lower.contains("MergeTool.mytool.path"));
+
+            let keys_upper =
+                read_cascaded_config_keys_by_prefix_strict(target, "MERGETOOL.MYTOOL.")
+                    .await
+                    .expect("upper prefix");
+            assert!(keys_upper.contains("MERGETOOL.MyTool.CMD"));
+            assert!(keys_upper.contains("MergeTool.mytool.path"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg03_original_key_set() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "mergetool.Foo.cmd=first",
+                "mergetool.Foo.cmd=second",
+                "MERGETOOL.Foo.CMD=third",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let keys = read_cascaded_config_keys_by_prefix_strict(target, "mergetool.")
+                .await
+                .expect("prefix query");
+            // Preserves raw string BTreeSet contract: identical strings deduplicate while distinct
+            // raw-key spellings remain separate entries.
+            assert!(keys.contains("mergetool.Foo.cmd"));
+            assert!(keys.contains("MERGETOOL.Foo.CMD"));
+            let matched: Vec<&String> = keys
+                .iter()
+                .filter(|k| k.eq_ignore_ascii_case("mergetool.foo.cmd"))
+                .collect();
+            assert_eq!(matched.len(), 2);
+        })
+        .await;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2/Final (CO-12): Subsection aggregate unit gates
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cfg12_last_wins() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "merge.custom.driver=first-cmd",
+                "MERGE.custom.DRIVER=second-cmd",
+                "merge.custom.driver=final-cmd",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection query");
+            assert_eq!(map.get("custom").map(String::as_str), Some("final-cmd"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg12_case() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "merge.Alpha.driver=upper-alpha",
+                "merge.alpha.driver=lower-alpha",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection query");
+            assert_eq!(map.get("Alpha").map(String::as_str), Some("upper-alpha"));
+            assert_eq!(map.get("alpha").map(String::as_str), Some("lower-alpha"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg12_dotted() {
+        let target = LocalIdentityTarget::None;
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["MERGE.corp.Prod.v2.DRIVER=dotted-cmd"]).expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection query");
+            assert_eq!(
+                map.get("corp.Prod.v2").map(String::as_str),
+                Some("dotted-cmd")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg12_empty() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "merge.emptySub.driver", "persisted-cmd", false)
+            .await
+            .expect("seed persisted");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides =
+            Arc::new(CliConfigOverrides::parse_all(["merge.emptySub.driver="]).expect("parse"));
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection query");
+            assert_eq!(
+                map.get("emptySub").map(String::as_str),
+                Some(""),
+                "present-empty override must be preserved and must not fall back to persisted"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg12_shadow_before_decrypt() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        // Undecryptable ciphertext with encrypted=true and no vault configured.
+        ConfigKv::set_with_conn(&loc_db, "merge.brokenEnc.driver", "bad-ciphertext", true)
+            .await
+            .expect("seed encrypted row");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        // Without override, decrypting the encrypted row fails closed.
+        assert!(
+            read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .is_err(),
+            "unshadowed undecryptable row must error"
+        );
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["MERGE.brokenEnc.DRIVER=plain-override"])
+                .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("shadowed encrypted row must be filtered BEFORE decryption");
+            assert_eq!(
+                map.get("brokenEnc").map(String::as_str),
+                Some("plain-override")
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cfg12_unshadowed() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let loc_path = tmp.path().join("local.db");
+        let loc_db = create_database(loc_path.to_str().expect("utf8"))
+            .await
+            .expect("create local db");
+        ConfigKv::set_with_conn(&loc_db, "merge.keepLocal.driver", "local-driver", false)
+            .await
+            .expect("seed keepLocal");
+        ConfigKv::set_with_conn(&loc_db, "merge.shadowed.driver", "local-old", false)
+            .await
+            .expect("seed shadowed");
+        loc_db.close().await.expect("close db");
+
+        let target = LocalIdentityTarget::ExplicitDb(&loc_path);
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all([
+                "merge.shadowed.driver=cli-new",
+                "merge.added.driver=cli-added",
+            ])
+            .expect("parse"),
+        );
+        with_cli_config_overrides(overrides, async {
+            let map = read_cascaded_subsection_values_strict(target, "merge", "driver")
+                .await
+                .expect("subsection query");
+            assert_eq!(
+                map.get("keepLocal").map(String::as_str),
+                Some("local-driver")
+            );
+            assert_eq!(map.get("shadowed").map(String::as_str), Some("cli-new"));
+            assert_eq!(map.get("added").map(String::as_str), Some("cli-added"));
+        })
+        .await;
+
+        // Also verify unshadowed undecryptable local subsection still fails closed
+        // when a DIFFERENT subsection is overridden.
+        let bad_path = tmp.path().join("bad.db");
+        let bad_db = create_database(bad_path.to_str().expect("utf8"))
+            .await
+            .expect("create bad db");
+        ConfigKv::set_with_conn(&bad_db, "merge.unshadowedEnc.driver", "bad-cipher", true)
+            .await
+            .expect("seed unshadowed encrypted row");
+        bad_db.close().await.expect("close bad db");
+
+        let other_ov =
+            Arc::new(CliConfigOverrides::parse_all(["merge.other.driver=ok"]).expect("parse"));
+        with_cli_config_overrides(other_ov, async {
+            assert!(
+                read_cascaded_subsection_values_strict(
+                    LocalIdentityTarget::ExplicitDb(&bad_path),
+                    "merge",
+                    "driver",
+                )
+                .await
+                .is_err(),
+                "unshadowed encrypted subsection must retain fail-closed error policy"
+            );
         })
         .await;
     }

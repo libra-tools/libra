@@ -666,6 +666,7 @@ fn main() {
     // Root `-c` overrides cannot bind into the desktop UI, so reject them with
     // a fixed operand-free diagnostic before entering the GUI launch branch.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    libra::utils::trace::emit_startup_trace(&argv);
     if let Some(err) = cli::ui_config_override_rejection(&argv) {
         let sanitized = cli::sanitize_git_dir_and_work_tree_argv(&argv);
         let output = OutputConfig::resolve_from_argv(&sanitized);

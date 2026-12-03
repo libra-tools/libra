@@ -5,7 +5,10 @@ use std::path::Path;
 
 use git_internal::{
     hash::ObjectHash,
-    internal::{index::Index, object::commit::Commit},
+    internal::{
+        index::Index,
+        object::{commit::Commit, tree::Tree},
+    },
 };
 use libra_ai::{
     agent_bridge::vcs_port::{
@@ -25,8 +28,8 @@ use crate::{
             resume_prepared_bridge_commit, run_commit,
         },
         diff::{
-            BoundedDiffSnapshot, DiffArgs, DiffError, DiffOutput, run_diff_for_service,
-            run_diff_for_service_bounded,
+            BoundedDiffSnapshot, DiffArgs, DiffError, DiffOutput, DiffSnapshot,
+            diff_index_snapshot, run_diff_for_service, run_diff_for_service_bounded,
         },
         log::get_reachable_commits,
         restore::{RestoreArgs, execute_checked_typed},
@@ -60,6 +63,9 @@ fn service_output() -> OutputConfig {
 fn map_commit_error(error: CommitError) -> BridgeCommitError {
     match error {
         CommitError::BridgeFenceChanged => BridgeCommitError::BridgeFenceChanged,
+        CommitError::HookRefusedByPolicy { hook } => {
+            BridgeCommitError::HookRefused(hook.to_string())
+        }
         other => BridgeCommitError::Other(other.to_string()),
     }
 }
@@ -106,6 +112,8 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
         &self,
         req: BridgeCommitRequest,
     ) -> Result<BridgeCommitOutcome, BridgeCommitError> {
+        let refuse_hooks = req.refuse_hooks;
+        let is_fenced = req.expected_parent.is_some();
         let args = CommitArgs {
             message: Some(req.message),
             signoff: req.signoff,
@@ -115,7 +123,24 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
             expected_tree: req.expected_tree,
             ..CommitArgs::default()
         };
-        let output = if crate::internal::operation::current_operation_id().is_none()
+        let run_inner = |args: CommitArgs| async move {
+            if refuse_hooks {
+                crate::internal::repo_hooks::with_hook_policy(
+                    crate::internal::repo_hooks::HookPolicy::Refuse,
+                    Box::pin(run_commit(args, &service_output())),
+                )
+                .await
+            } else {
+                Box::pin(run_commit(args, &service_output())).await
+            }
+        };
+        // Fenced MCP commits (MC-18/MC-08) rely on `commit`'s atomic ref/reflog
+        // CAS and MCP's private write lock rather than wrapping the whole commit
+        // in `run_with_operation`'s worktree lease, so concurrent CLI commits can
+        // advance HEAD without deadlocking and are rejected atomically with
+        // `LBR-AGENT-038`. Unguarded Harness commits keep `run_with_operation`.
+        let outcome = if !is_fenced
+            && crate::internal::operation::current_operation_id().is_none()
             && let Some(scope) = crate::internal::worktree_scope::WorktreeScope::request_scope()
         {
             let meta = crate::internal::operation::OperationMetaV2 {
@@ -124,14 +149,14 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
                 ..crate::internal::operation::OperationMetaV2::default()
             };
             let captured_err = std::cell::RefCell::new(None);
-            let outcome = Box::pin(crate::internal::operation::run_with_operation(
+            let op_outcome = Box::pin(crate::internal::operation::run_with_operation(
                 &scope,
                 meta,
                 crate::internal::operation::MutationClass::RepoMutation,
                 |_txn| {
                     let captured_err = &captured_err;
                     Box::pin(async move {
-                        match Box::pin(run_commit(args, &service_output())).await {
+                        match run_inner(args).await {
                             Ok(out) => Ok(out),
                             Err(err) => {
                                 let msg = err.to_string();
@@ -145,7 +170,7 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
                 },
             ))
             .await;
-            match outcome {
+            match op_outcome {
                 Ok(res) => res.value,
                 Err(op_err) => {
                     if let Some(err) = captured_err.into_inner() {
@@ -154,11 +179,20 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
                     return Err(BridgeCommitError::Other(op_err.to_string()));
                 }
             }
-        } else {
-            Box::pin(run_commit(args, &service_output()))
+        } else if is_fenced {
+            // Execute without an outer pinned request scope so change-revision
+            // persistence records a standalone revision without requiring an
+            // outer `run_with_operation` worktree lease that would serialize
+            // competing CLI commits before `update_head_and_reflog`'s CAS.
+            crate::internal::worktree_scope::with_request_scope(None, run_inner(args))
                 .await
                 .map_err(map_commit_error)?
+        } else {
+            run_inner(args).await.map_err(map_commit_error)?
         };
+        let post_commit_skipped =
+            outcome.post_commit == crate::internal::repo_hooks::AdvisoryOutcome::RefusedByPolicy;
+        let output = outcome.output;
         Ok(BridgeCommitOutcome {
             commit: output.commit,
             short_id: output.short_id,
@@ -168,7 +202,19 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
             root_commit: output.root_commit,
             signoff: output.signoff,
             signed: output.signed,
+            post_commit_skipped,
         })
+    }
+
+    fn runnable_commit_hooks(&self) -> Result<Vec<String>, String> {
+        crate::internal::repo_hooks::runnable_commit_hooks()
+            .map(|hooks| {
+                hooks
+                    .into_iter()
+                    .map(|hook| hook.as_str().to_string())
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
     }
 
     async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String> {
@@ -291,6 +337,18 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
             new_modes: s.new_modes,
         });
         run_diff_for_service_bounded(args, snapshot)
+            .await
+            .map(map_diff_output)
+            .map_err(map_diff_error)
+    }
+
+    async fn run_diff_index_snapshot(
+        &self,
+        head: Option<(ObjectHash, Tree)>,
+        index: Index,
+        paths: Vec<String>,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+        diff_index_snapshot(DiffSnapshot { head, index }, paths)
             .await
             .map(map_diff_output)
             .map_err(map_diff_error)

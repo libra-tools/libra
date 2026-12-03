@@ -544,6 +544,12 @@ async fn execute_inner(args: ConfigArgs, output: &OutputConfig) -> CliResult<()>
     // Resolve subcommand: either explicit or translated from Git-compat flags
     let cmd = resolve_command(&args)?;
 
+    // CO-09 / ADR-CFG-03: reject unsupported root `-c` combinations before any
+    // `--file`/`--blob` open, `upgrade.*` routing, DB read, prompt, output, or
+    // write — including when an explicit scope (`--local`/`--global`/`--system`)
+    // is requested.
+    reject_unsupported_cli_config_overrides(&args, &cmd)?;
+
     // `--file <path>` reads/writes a Git-style INI file instead of the stores
     // (Git's one-off script form). Writes never touch the SQLite store.
     if args.file.is_some() && (args.global || args.system || args.blob.is_some()) {
@@ -613,6 +619,8 @@ async fn execute_inner(args: ConfigArgs, output: &OutputConfig) -> CliResult<()>
                 scope,
                 use_cascade,
                 explicit_set,
+                args.show_origin,
+                args.show_scope,
                 null,
                 output,
             )
@@ -1773,8 +1781,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                     regexp: *regexp,
                     value_pattern: value_pattern.clone(),
                     fixed_value: *fixed_value,
-                    show_origin: *show_origin,
-                    show_scope: *show_scope,
+                    show_origin: args.show_origin || *show_origin,
+                    show_scope: args.show_scope || *show_scope,
                     default: default.clone(),
                     null: args.null,
                     value_type: match get_type.as_deref() {
@@ -1794,8 +1802,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                 value_type: list_type,
             } => ResolvedCommand::List {
                 name_only: *name_only,
-                show_origin: *show_origin,
-                show_scope: *show_scope,
+                show_origin: args.show_origin || *show_origin,
+                show_scope: args.show_scope || *show_scope,
                 vault: *vault,
                 ssh_keys: *ssh_keys,
                 gpg_keys: *gpg_keys,
@@ -2166,6 +2174,8 @@ async fn handle_set(
     scope: ConfigScope,
     use_cascade: bool,
     explicit_set: bool,
+    show_origin: bool,
+    show_scope: bool,
     null: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
@@ -2359,8 +2369,8 @@ async fn handle_set(
                 false,
                 None,
                 false,
-                false,
-                false,
+                show_origin,
+                show_scope,
                 None,
                 scope,
                 use_cascade,
@@ -3354,7 +3364,8 @@ async fn handle_get(
     } else {
         // Get single value (last-one-wins). With a value-pattern operand the
         // pattern selects among the stored values, like Git.
-        let entry: Option<(ConfigKvEntry, ConfigScope)> = if let Some(pattern) = value_pattern {
+        let entry: Option<(ConfigKvEntry, ResolvedGetOrigin)> = if let Some(pattern) = value_pattern
+        {
             let matcher = compile_value_matcher(pattern, fixed_value)?;
             let candidates: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
                 get_all_cascaded(key).await.map_err(config_read_cli_error)?
@@ -3379,16 +3390,32 @@ async fn handle_get(
             let mut selected = None;
             for (entry, entry_scope) in candidates.into_iter().rev() {
                 if entry_matches_value_pattern(&entry, entry_scope, &matcher, use_cascade).await? {
-                    selected = Some((entry, entry_scope));
+                    selected = Some((entry, ResolvedGetOrigin::Scope(entry_scope)));
                     break;
                 }
             }
             selected
         } else if use_cascade {
-            get_cascaded(key).await.map_err(config_read_cli_error)?
+            if let Some(override_entry) =
+                crate::internal::config::current_cli_config_override_last(key)
+            {
+                Some((
+                    ConfigKvEntry {
+                        key: override_entry.identity.canonical_key(),
+                        value: override_entry.value,
+                        encrypted: false,
+                    },
+                    ResolvedGetOrigin::Command,
+                ))
+            } else {
+                get_cascaded(key)
+                    .await
+                    .map_err(config_read_cli_error)?
+                    .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+            }
         } else {
             match ScopedConfig::get(scope, key).await {
-                Ok(opt) => opt.map(|e| (e, scope)),
+                Ok(opt) => opt.map(|e| (e, ResolvedGetOrigin::Scope(scope))),
                 Err(err) => {
                     return handle_explicit_read_error(
                         err,
@@ -3405,13 +3432,16 @@ async fn handle_get(
             }
         };
 
-        let (display_value, origin_scope) = match entry {
-            Some((ref e, s)) => {
-                let val = apply_value_type(
-                    render_get_value(e, reveal, s, use_cascade).await?,
-                    value_type,
-                )?;
-                (val, s)
+        let (display_value, origin) = match entry {
+            Some((ref e, origin)) => {
+                let raw = match origin {
+                    ResolvedGetOrigin::Command => e.value.clone(),
+                    ResolvedGetOrigin::Scope(s) => {
+                        render_get_value(e, reveal, s, use_cascade).await?
+                    }
+                };
+                let val = apply_value_type(raw, value_type)?;
+                (val, origin)
             }
             None => {
                 if let Some(d) = default {
@@ -3489,14 +3519,14 @@ async fn handle_get(
                     "action": "get",
                     "key": key,
                     "value": display_value,
-                    "origin": read_record_prefix(origin_scope, true, false, false),
-                    "scope": scope_name(origin_scope),
+                    "origin": origin.origin_label(),
+                    "scope": origin.scope_label(),
                     "default_applied": false,
                 }),
                 output,
             )?;
         } else if !output.quiet {
-            let prefix = read_record_prefix(origin_scope, show_origin, show_scope, null);
+            let prefix = origin.record_prefix(show_origin, show_scope, null);
             if null {
                 if !prefix.is_empty() {
                     print!("{prefix}\0");
@@ -6593,6 +6623,115 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
 // ─────────────────────────────────────────────────────────────────────────────
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedGetOrigin {
+    Command,
+    Scope(ConfigScope),
+}
+
+impl ResolvedGetOrigin {
+    fn scope_label(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Scope(scope) => scope_name(scope),
+        }
+    }
+
+    fn origin_label(self) -> String {
+        match self {
+            Self::Command => "command line:".to_string(),
+            Self::Scope(scope) => read_record_prefix(scope, true, false, false),
+        }
+    }
+
+    fn record_prefix(self, show_origin: bool, show_scope: bool, null: bool) -> String {
+        match self {
+            Self::Command => format_scope_origin_prefix(
+                Some("command"),
+                Some("command line:"),
+                show_scope,
+                show_origin,
+                null,
+            ),
+            Self::Scope(scope) => read_record_prefix(scope, show_origin, show_scope, null),
+        }
+    }
+}
+
+fn has_active_cli_config_overrides() -> bool {
+    crate::internal::config::current_cli_config_overrides()
+        .is_some_and(|overrides| !overrides.is_empty())
+}
+
+/// Pre-preflight guard rejecting unsupported root `-c` + `config` combinations
+/// before repository discovery, scope resolution, or command dispatch
+/// (ADR-CFG-03, CO-09).
+pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> CliResult<()> {
+    if is_schema_doctor_request(args) {
+        validate_schema_doctor_args(args)?;
+    }
+    upgrade_namespace_raw_preflight(args)?;
+    let cmd = resolve_command(args)?;
+    reject_unsupported_cli_config_overrides_for_cmd(args, &cmd)
+}
+
+/// Reject unsupported `libra -c <key>=<value> config ...` combinations before
+/// any config DB read, file open, prompt, output, or write (ADR-CFG-03, CO-09).
+fn reject_unsupported_cli_config_overrides(
+    args: &ConfigArgs,
+    cmd: &ResolvedCommand,
+) -> CliResult<()> {
+    if !has_active_cli_config_overrides() {
+        return Ok(());
+    }
+    reject_unsupported_cli_config_overrides_for_cmd(args, cmd)
+}
+
+fn reject_unsupported_cli_config_overrides_for_cmd(
+    args: &ConfigArgs,
+    cmd: &ResolvedCommand,
+) -> CliResult<()> {
+    if args.file.is_some() {
+        return Err(CliError::command_usage(
+            "global '-c' overrides cannot be combined with `config --file`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(
+            "read or edit the target file without root '-c', or query cascade scopes directly",
+        ));
+    }
+    match cmd {
+        ResolvedCommand::Get { regexp: true, .. } => Err(CliError::command_usage(
+            "global '-c' overrides cannot be combined with `config --get-regexp`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
+        ResolvedCommand::Get { all: true, .. } => Err(CliError::command_usage(
+            "global '-c' overrides cannot be combined with `config get --all` / `--get-all`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
+        ResolvedCommand::Get {
+            value_pattern: Some(_),
+            ..
+        } => Err(CliError::command_usage(
+            "global '-c' overrides cannot be combined with `config get` value-pattern filtering",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(
+            "use exact `libra -c <key>=<value> config get <key>` without a value pattern, or remove root '-c'",
+        )),
+        ResolvedCommand::List { .. } => Err(CliError::command_usage(
+            "global '-c' overrides cannot be combined with `config list` / `--list`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(
+            "use exact `libra -c <key>=<value> config get <key>` or run `libra config list` without root '-c'",
+        )),
+        _ => Ok(()),
+    }
+}
 
 fn scope_name(scope: ConfigScope) -> &'static str {
     match scope {

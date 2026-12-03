@@ -2866,3 +2866,153 @@ fn stash_show_merge_autostash() {
     assert_eq!(missing.status.code(), Some(129));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("LBR-CLI-003"));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `stash` 2 core.fileMode sites (whole-tree & pathspec)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_stash_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode fails stash push closed.
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "stash", "push"], root);
+    assert!(
+        !invalid.status.success(),
+        "invalid core.fileMode must fail stash push closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = root.join("stash_mode.sh");
+        std::fs::write(&script, "#!/bin/sh\necho stash\n").expect("write stash_mode.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_cli_success(
+            &run_libra_command(&["add", "stash_mode.sh"], root),
+            "add stash_mode.sh",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track stash_mode", "--no-verify"], root),
+            "commit stash_mode.sh",
+        );
+
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // Site 1 (`stash.rs` `has_changes`, whole-tree `stash push`):
+        // `-c core.fileMode=false` treats mode-only change as clean (nothing stashed).
+        let whole_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "stash",
+                "push",
+                "-m",
+                "whole-false",
+            ],
+            root,
+        );
+        assert_cli_success(&whole_false, "-c core.fileMode=false stash push");
+        let list_after_whole_false = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_after_whole_false, "stash list after whole-false");
+        assert!(
+            String::from_utf8_lossy(&list_after_whole_false.stdout)
+                .trim()
+                .is_empty(),
+            "whole-tree stash push under -c core.fileMode=false must not create a stash; got: {}",
+            String::from_utf8_lossy(&list_after_whole_false.stdout)
+        );
+
+        // Site 2 (`stash.rs` `run_push_pathspec`, `stash push -- <path>`):
+        // `-c core.fileMode=false` treats mode-only change on selected path as clean.
+        let path_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "stash",
+                "push",
+                "-m",
+                "path-false",
+                "--",
+                "stash_mode.sh",
+            ],
+            root,
+        );
+        assert_cli_success(&path_false, "-c core.fileMode=false stash push -- path");
+        let list_after_path_false = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_after_path_false, "stash list after path-false");
+        assert!(
+            String::from_utf8_lossy(&list_after_path_false.stdout)
+                .trim()
+                .is_empty(),
+            "pathspec stash push under -c core.fileMode=false must not create a stash; got: {}",
+            String::from_utf8_lossy(&list_after_path_false.stdout)
+        );
+
+        // Now persist `core.fileMode=false` and verify `-c core.filemode=true` activates BOTH sites.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+
+        // Site 1 with override `true`:
+        let whole_true = run_libra_command(
+            &[
+                "-c",
+                "core.filemode=true",
+                "stash",
+                "push",
+                "-m",
+                "whole-true",
+            ],
+            root,
+        );
+        assert_cli_success(&whole_true, "-c core.filemode=true stash push");
+        let list_whole_true = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_whole_true, "stash list after whole-true");
+        assert!(
+            String::from_utf8_lossy(&list_whole_true.stdout).contains("whole-true"),
+            "whole-tree stash push under -c core.filemode=true must stash mode-only change; got: {}",
+            String::from_utf8_lossy(&list_whole_true.stdout)
+        );
+        assert_cli_success(
+            &run_libra_command(&["stash", "drop"], root),
+            "drop whole-true stash",
+        );
+
+        // Site 2 with override `true`:
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("re-chmod 755");
+        let path_true = run_libra_command(
+            &[
+                "-c",
+                "core.filemode=true",
+                "stash",
+                "push",
+                "-m",
+                "path-true",
+                "--",
+                "stash_mode.sh",
+            ],
+            root,
+        );
+        assert_cli_success(&path_true, "-c core.filemode=true stash push -- path");
+        let list_path_true = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_path_true, "stash list after path-true");
+        assert!(
+            String::from_utf8_lossy(&list_path_true.stdout).contains("path-true"),
+            "pathspec stash push under -c core.filemode=true must stash mode-only change; got: {}",
+            String::from_utf8_lossy(&list_path_true.stdout)
+        );
+    }
+}

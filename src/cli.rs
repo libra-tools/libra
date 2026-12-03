@@ -2879,19 +2879,88 @@ fn check_protected_raw_override_bytes(raw_operand: &[u8]) -> CliResult<()> {
         return Ok(());
     };
     if crate::internal::config::is_protected_cli_override_key(raw_key) {
-        let err = crate::internal::config::ConfigOverrideParseError::ProtectedKey {
-            key: raw_key.to_string(),
-        };
+        let canonical_key = crate::internal::config::ConfigKeyIdentity::parse(raw_key)
+            .map(|id| id.canonical_key())
+            .unwrap_or_else(|_| raw_key.to_ascii_lowercase());
+        let err =
+            crate::internal::config::ConfigOverrideParseError::ProtectedKey { key: canonical_key };
         return Err(CliError::command_usage(err.to_string())
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
     }
     Ok(())
 }
 
+/// Check a joined `-c<rest>` operand where clap may accept `-c=<key>=<value>`
+/// as well as `-c<key>=<value>` (ADR-CFG-05, CO-15).
+fn check_protected_joined_override_bytes(raw_rest: &[u8]) -> CliResult<()> {
+    check_protected_raw_override_bytes(raw_rest)?;
+    if let Some(after_eq) = raw_rest.strip_prefix(b"=") {
+        check_protected_raw_override_bytes(after_eq)?;
+    }
+    Ok(())
+}
+
+/// Collect values belonging to protected `-c <key>=<value>` overrides from
+/// raw leading argv tokens so `classify_parse_error` can redact them as
+/// defense-in-depth without ever modifying plain non-protected diagnostics
+/// (ADR-CFG-05, CO-15).
+fn collect_protected_override_values(argv: &[std::ffi::OsString]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut record = |operand: &str| {
+        let candidate = operand.strip_prefix('=').unwrap_or(operand);
+        if let Some((raw_key, val)) = candidate.split_once('=')
+            && !val.is_empty()
+            && crate::internal::config::is_protected_cli_override_key(raw_key)
+        {
+            values.push(val.to_string());
+        }
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let Some(arg) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if arg == "-c" {
+            if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                record(next);
+            }
+            i = (i + 2).min(argv.len());
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-c") {
+            record(rest);
+        } else if !arg.starts_with("--")
+            && let Some(pos) = arg[1..].find('c')
+        {
+            let rest = &arg[1 + pos + 1..];
+            if !rest.is_empty() {
+                record(rest);
+            } else if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                record(next);
+            }
+        }
+        i += 1;
+    }
+    values
+}
+
+fn redact_protected_values(mut text: String, protected_values: &[String]) -> String {
+    for val in protected_values {
+        if !val.is_empty() && text.contains(val.as_str()) {
+            text = text.replace(val.as_str(), "<REDACTED>");
+        }
+    }
+    text
+}
+
 /// Pre-clap raw-argv scan rejecting reserved and protected `-c <key>=<value>`
 /// overrides BEFORE alias expansion, rewrites, clap parsing, repository
 /// discovery, or any persistent config/DB open (ADR-CFG-02, ADR-CFG-05,
-/// CO-14, CO-27, CO-28).
+/// CO-14, CO-27, CO-28, CO-15).
 ///
 /// Only leading root options before the subcommand or `--` are inspected;
 /// subcommand-local `-c` options are untouched, and override values are never
@@ -2920,7 +2989,7 @@ fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliRes
                         if pos + 1 < bytes.len() - 1 {
                             matched_joined = true;
                             if short_ch == 'c' {
-                                check_protected_raw_override_bytes(&bytes[1 + pos + 1..])?;
+                                check_protected_joined_override_bytes(&bytes[1 + pos + 1..])?;
                             }
                         }
                         break;
@@ -2974,7 +3043,7 @@ fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliRes
             if meta.get_action().takes_values() {
                 if short_ch == 'c' {
                     if !remaining.is_empty() {
-                        check_protected_raw_override_bytes(remaining.as_bytes())?;
+                        check_protected_joined_override_bytes(remaining.as_bytes())?;
                     } else if let Some(operand) = argv.get(i + 1) {
                         check_protected_raw_override_bytes(operand.as_encoded_bytes())?;
                         advance = 2;
@@ -5510,7 +5579,10 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         return cli_error;
     }
 
+    let protected_values = collect_protected_override_values(argv);
     let (message, usage, mut hints) = parse_error_components(err);
+    let message = redact_protected_values(message, &protected_values);
+    let usage = usage.map(|u| redact_protected_values(u, &protected_values));
     hints.extend(crate::utils::error::removed_code_web_alias_hints(argv));
     let mut cli_error = if find_subcommand_index(argv).is_some() {
         match err.kind() {
@@ -5525,7 +5597,7 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         cli_error = cli_error.with_usage(usage);
     }
     for hint in hints {
-        cli_error = cli_error.with_hint(hint);
+        cli_error = cli_error.with_hint(redact_protected_values(hint, &protected_values));
     }
 
     cli_error
@@ -6617,9 +6689,13 @@ async fn maybe_execute_in_scope_cli_override_hook() -> CliResult<bool> {
 }
 
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
+    // Reset per-invocation warnings before early rejection so stale warnings
+    // from prior in-process calls can never surface on protected-key errors
+    // (ADR-CFG-05, CO-15).
+    utils::output::reset_warning_tracker();
     // Reject reserved/protected `-c <key>=<value>` overrides on the raw argv
     // BEFORE alias expansion, rewrites, clap parsing, or any persistent config/
-    // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28).
+    // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28, CO-15).
     reject_protected_root_config_overrides(&argv)?;
     let argv = expand_git_aliases(argv).await?;
     remember_error_render_argv(&argv);
@@ -6689,6 +6765,11 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         CliError::command_usage(err.to_string())
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
     })?;
+    if !cli_config_overrides.is_empty()
+        && let Commands::Config(ref cfg) = args.command
+    {
+        command::config::reject_unsupported_cli_config_overrides_preflight(cfg)?;
+    }
     let dispatch_future = Box::pin(async move {
         #[cfg(debug_assertions)]
         if maybe_execute_in_scope_cli_override_hook().await? {
@@ -10313,7 +10394,7 @@ mod tests {
         #[cfg(feature = "fastcdc")]
         let mut cases = cases;
         #[cfg(feature = "fastcdc")]
-        cases.push(("media", vec!["libra", "media", "info", "a"], true));
+        cases.push(("media", vec!["libra", "media", "inspect", "a"], true));
 
         let covered_top_level: BTreeSet<String> = cases
             .iter()

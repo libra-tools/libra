@@ -381,9 +381,8 @@ pub struct GrepArgs {
     #[clap(long = "full-name")]
     full_name: bool,
 
-    /// Open matching files in a pager (accepted for Git parity: diagnoses
-    /// non-worktree modes and is otherwise explicitly unsupported because
-    /// Libra never launches an external pager command).
+    /// Open matching files in a pager (worktree and --no-index only; defaults
+    /// to GIT_PAGER, core.pager, PAGER, or less).
     #[clap(
         short = 'O',
         long = "open-files-in-pager",
@@ -561,6 +560,7 @@ impl GrepAttributeReader {
                     {
                         let idx_key = rel.to_string_lossy().replace('\\', "/");
                         if let Some(entry) = index.get(&idx_key, 0)
+                            && !entry.flags.intent_to_add
                             && let Ok(blob) = load_object::<
                                 git_internal::internal::object::blob::Blob,
                             >(&entry.hash)
@@ -811,6 +811,119 @@ pub struct GrepOutput {
     /// File-ordered human render entries interleaving text matches and binary match notices.
     #[serde(skip)]
     render_items: Vec<GrepRenderItem>,
+    /// Display paths of selected files for `-O`/`--open-files-in-pager`.
+    #[serde(skip)]
+    pager_files: Vec<String>,
+}
+
+enum GrepRunError {
+    /// Standard grep command error (normalized to Git grep exit code 2).
+    Command(CliError),
+    /// Error whose explicit exit code (for example Git exit 128) must be preserved.
+    Exact(CliError),
+}
+
+impl From<CliError> for GrepRunError {
+    fn from(err: CliError) -> Self {
+        Self::Command(err)
+    }
+}
+
+/// Resolve the pager command for `-O`/`--open-files-in-pager` following Git's
+/// 5-level priority: explicit `-O<cmd>` > `GIT_PAGER` > `core.pager` > `PAGER` > `less`.
+/// `LIBRA_PAGER` controls normal output paging policy and does not participate here.
+async fn resolve_open_in_pager_command(explicit: &str) -> CliResult<String> {
+    if !explicit.trim().is_empty() {
+        return Ok(explicit.to_string());
+    }
+    if let Ok(git_pager) = std::env::var("GIT_PAGER")
+        && !git_pager.trim().is_empty()
+    {
+        return Ok(git_pager);
+    }
+    let local_target = if util::require_repo().is_ok() {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+    if let Some(core_pager) =
+        crate::internal::config::read_cascaded_config_value_strict(local_target, "core.pager")
+            .await
+            .map_err(|err| {
+                CliError::fatal(format!("failed to read config 'core.pager': {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        && !core_pager.trim().is_empty()
+    {
+        return Ok(core_pager);
+    }
+    if let Ok(pager) = std::env::var("PAGER")
+        && !pager.trim().is_empty()
+    {
+        return Ok(pager);
+    }
+    Ok("less".to_string())
+}
+
+/// Launch the `-O` pager with each matched path passed as a distinct positional
+/// argument (`sh -c '<pager> "$@"' <pager> <files...>` on Unix, matching Git's
+/// `run_pager` / `prepare_shell_cmd` so shell options/redirections in `<pager>`
+/// work while filenames are never word-split, expanded, or executed).
+#[cfg(unix)]
+fn run_open_files_in_pager(pager_cmd: &str, files: &[String]) -> CliResult<()> {
+    let script = format!("{pager_cmd} \"$@\"");
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .arg(pager_cmd)
+        .args(files)
+        .status()
+        .map_err(|err| {
+            CliError::fatal(format!("failed to launch pager '{pager_cmd}': {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_exit_code(128)
+        })?;
+    if !status.success() {
+        if let Some(code) = status.code() {
+            return Err(CliError::silent_exit(code));
+        }
+        return Err(
+            CliError::fatal(format!("pager '{pager_cmd}' terminated by signal"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_exit_code(128),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn run_open_files_in_pager(pager_cmd: &str, files: &[String]) -> CliResult<()> {
+    let mut parts = pager_cmd.split_whitespace();
+    let Some(program) = parts.next() else {
+        return Err(CliError::fatal("pager command must not be empty")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+    };
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .args(files)
+        .status()
+        .map_err(|err| {
+            CliError::fatal(format!("failed to launch pager '{pager_cmd}': {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_exit_code(128)
+        })?;
+    if !status.success() {
+        if let Some(code) = status.code() {
+            return Err(CliError::silent_exit(code));
+        }
+        return Err(
+            CliError::fatal(format!("pager '{pager_cmd}' terminated by signal"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+                .with_exit_code(128),
+        );
+    }
+    Ok(())
 }
 
 pub async fn execute(args: GrepArgs) {
@@ -878,7 +991,28 @@ pub(crate) async fn execute_safe_with_resolution(
         .map_err(|error| error.with_exit_code(2))?;
     let result = run_grep(&args, resolution)
         .await
-        .map_err(|error| error.with_exit_code(2))?;
+        .map_err(|error| match error {
+            GrepRunError::Command(err) => err.with_exit_code(2),
+            GrepRunError::Exact(err) => err,
+        })?;
+    if let Some(explicit_pager) = args.open_files_in_pager.as_deref() {
+        for _warning in &result.warnings {
+            record_warning();
+        }
+        for warning in &result.warnings {
+            eprintln!("warning: {}: {}", warning.path, warning.message);
+        }
+        if result.pager_files.is_empty() {
+            return Err(CliError::silent_exit(1));
+        }
+        if output.quiet {
+            return Ok(());
+        }
+        let pager_cmd = resolve_open_in_pager_command(explicit_pager)
+            .await
+            .map_err(|error| error.with_exit_code(2))?;
+        return run_open_files_in_pager(&pager_cmd, &result.pager_files);
+    }
     let has_selected_results = has_selected_results(&args, &result);
     render_grep_output(&args, &result, output, dialect, &color_config)?;
 
@@ -1519,7 +1653,7 @@ async fn resolve_grep_inputs(
 async fn run_grep(
     args: &GrepArgs,
     resolution: Option<&argv::GrepArgvResolution>,
-) -> CliResult<GrepOutput> {
+) -> Result<GrepOutput, GrepRunError> {
     // ADR-GR-01: `--[no-]exclude-standard` only selects ignore-rule handling
     // for filesystem walks (`--no-index`) or untracked inclusion (`--untracked`);
     // on tracked contents (default / `--cached` / `--tree`) Git rejects it with
@@ -1533,24 +1667,21 @@ async fn run_grep(
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_hint(
             "use --no-index or --untracked to search filesystem contents with --[no-]exclude-standard",
-        ));
+        )
+        .into());
     }
 
     let resolved = resolve_grep_inputs(args, resolution).await?;
-    if args.open_files_in_pager.is_some() {
-        if args.cached || args.tree.is_some() || !resolved.revs.is_empty() {
-            return Err(grep_usage_error(
-                "--open-files-in-pager only works on the worktree",
-            ));
-        }
-        return Err(CliError::failure("--open-files-in-pager is not supported")
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("use 'libra grep -l <pattern>' and open the listed files yourself"));
+    if args.open_files_in_pager.is_some()
+        && (args.cached || args.tree.is_some() || !resolved.revs.is_empty())
+    {
+        return Err(GrepRunError::Exact(
+            grep_usage_error("--open-files-in-pager only works on the worktree")
+                .with_exit_code(128),
+        ));
     }
     if args.recurse_submodules && !args.no_index && args.untracked {
-        return Err(grep_usage_error(
-            "--untracked not supported with --recurse-submodules",
-        ));
+        return Err(grep_usage_error("--untracked not supported with --recurse-submodules").into());
     }
     let dialect = resolve_grep_pattern_type(args).await?;
     let patterns = resolved.patterns;
@@ -1588,6 +1719,7 @@ async fn run_grep(
     let mut files_without_matches: Vec<String> = Vec::new();
     let mut binary_matches: Vec<String> = Vec::new();
     let mut render_items: Vec<GrepRenderItem> = Vec::new();
+    let mut pager_files: Vec<String> = Vec::new();
     let mut warnings: Vec<GrepWarning> = Vec::new();
     let mut total_matches = 0usize;
     let mut matched_file_count = 0usize;
@@ -1614,7 +1746,8 @@ async fn run_grep(
                     "failed to read search input '{}': {}",
                     display_name, message
                 ))
-                .with_stable_code(StableErrorCode::RepoCorrupt));
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .into());
             }
         };
 
@@ -1643,6 +1776,9 @@ async fn run_grep(
                     path_str.clone()
                 };
                 files_without_matches.push(entry_name);
+                if args.open_files_in_pager.is_some() {
+                    pager_files.push(display_name);
+                }
             }
             continue;
         }
@@ -1688,9 +1824,15 @@ async fn run_grep(
                     path_str.clone()
                 };
                 files_without_matches.push(entry_name);
+                if args.open_files_in_pager.is_some() {
+                    pager_files.push(display_name);
+                }
             }
         } else {
             matched_file_count += 1;
+            if args.open_files_in_pager.is_some() && !args.files_without_matches {
+                pager_files.push(display_name.clone());
+            }
             if args.files_with_matches {
                 let entry_name = if search_file.revision.is_some() {
                     display_name.clone()
@@ -1803,6 +1945,7 @@ async fn run_grep(
         binary_matches,
         warnings,
         render_items,
+        pager_files,
     })
 }
 
@@ -3080,6 +3223,9 @@ fn tracked_files_from_index(
     let mut files = Vec::new();
     let mut gitlinks = Vec::new();
     for entry in index.tracked_entries(0) {
+        if include_blob_hash && entry.flags.intent_to_add {
+            continue;
+        }
         if is_gitlink_mode(entry.mode) {
             gitlinks.push(PathBuf::from(&entry.name));
             continue;
@@ -4412,5 +4558,55 @@ mod tests {
             bad_err.message(),
             "Invalid regexp to look for hunk header: ^("
         );
+    }
+
+    #[test]
+    fn open_files_in_pager_option_parsing() {
+        use std::ffi::OsString;
+
+        use clap::CommandFactory;
+
+        use crate::cli::Cli;
+
+        let parse = |raw: &[&str]| -> GrepArgs {
+            let root = Cli::command();
+            let input: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            let res = argv::normalize_grep_argv(input, &root);
+            assert!(res.is_grep, "expected grep subcommand for {raw:?}");
+            GrepArgs::try_parse_from(&res.argv[1..]).unwrap_or_else(|e| {
+                panic!("failed to parse {raw:?} (rewritten {:?}): {e}", res.argv)
+            })
+        };
+
+        // Long form with explicit pager value (`--open-files-in-pager=<cmd>`).
+        let long_explicit = parse(&["libra", "grep", "--open-files-in-pager=my-pager", "hit"]);
+        assert_eq!(
+            long_explicit.open_files_in_pager.as_deref(),
+            Some("my-pager")
+        );
+        assert_eq!(long_explicit.pattern.as_deref(), Some("hit"));
+
+        // Short form with attached pager value (`-O<cmd>`).
+        let short_explicit = parse(&["libra", "grep", "-Omy-pager", "hit"]);
+        assert_eq!(
+            short_explicit.open_files_in_pager.as_deref(),
+            Some("my-pager")
+        );
+        assert_eq!(short_explicit.pattern.as_deref(), Some("hit"));
+
+        // Short form without value (`-O hit`) uses default pager and keeps `hit` as pattern.
+        let short_default = parse(&["libra", "grep", "-O", "hit"]);
+        assert_eq!(short_default.open_files_in_pager.as_deref(), Some(""));
+        assert_eq!(short_default.pattern.as_deref(), Some("hit"));
+
+        // Long form without `=` (`--open-files-in-pager hit`) uses default pager and keeps `hit` as pattern.
+        let long_default = parse(&["libra", "grep", "--open-files-in-pager", "hit"]);
+        assert_eq!(long_default.open_files_in_pager.as_deref(), Some(""));
+        assert_eq!(long_default.pattern.as_deref(), Some("hit"));
+
+        // Without `-O`, `open_files_in_pager` is `None`.
+        let none = parse(&["libra", "grep", "hit"]);
+        assert_eq!(none.open_files_in_pager, None);
+        assert_eq!(none.pattern.as_deref(), Some("hit"));
     }
 }

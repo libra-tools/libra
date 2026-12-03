@@ -1,9 +1,11 @@
 # Memory：为 Libra Agent 提供持久化、可版本化的知识
 
+> **现行实现指针（plan-20260926 已收口）：** 本文保留为 Code 时代（2026-08-10）的双层 Memory + MCP 历史设计稿，不代表当前已交付实现。**现行 `MEM-01` / `MEM-02` 实现为 [`docs/development/plan/plan-20260926.md`](../plan/plan-20260926.md) 交付的确定性、零权威、可重建投影模型**（`crates/libra-ai/src/memory/**` + `libra memory status|list|show|recall|search|rebuild`，无 LLM、无新 ref、无 MCP 暴露；开发设计见 [`docs/development/commands/memory.md`](../commands/memory.md)，用户文档见 [`docs/commands/memory.md`](../../commands/memory.md)）。
+>
 > **Out-of-scope of `tracing/plan.md`**（§0 范围声明）：AI-agent persistent memory 设计面（agent knowledge store）不属于 AG-16~AG-24 外部捕获改进计划。本文已按当前事实对齐两项历史冲突：`LifecycleEventKind` 现为 13 个变体；MCP transport 使用 `libra code --stdio`。Memory MCP 工具仍须等待 `tracing/code.md` 所列 C9 default-deny 生产授权闭环，不能因为 transport 已存在就提前暴露。
 
-> Status: draft
-> Last updated: 2026-08-10
+> Status: historical-draft — superseded for MEM-01/MEM-02 by [`docs/development/plan/plan-20260926.md`](../plan/plan-20260926.md) (current implementation: deterministic zero-authority projection)
+> Last updated: 2026-12-03 (status pointer updated by plan-20260926 DM-09; original design text from 2026-08-10 preserved below for historical reference)
 > Scope: 规范 Memory 子系统——agent 跨 run / thread / branch 的持久化知识存储，及其在 Libra 三层对象模型（快照/事件/投影）、运行时生命周期与 MCP 边界上的落地约定。
 
 本文档规范 `Memory`——一个让 agent 能够跨 run、跨 thread、跨 branch 记住事物的 Libra 子系统，且不会像 `CLAUDE.md` 这样的扁平大块文件那样污染上下文。

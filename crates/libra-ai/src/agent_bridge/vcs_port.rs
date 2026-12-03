@@ -10,7 +10,10 @@ use std::{
 
 use git_internal::{
     hash::ObjectHash,
-    internal::{index::Index, object::commit::Commit},
+    internal::{
+        index::Index,
+        object::{commit::Commit, tree::Tree},
+    },
 };
 use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStamps};
 
@@ -43,6 +46,7 @@ pub struct BridgeCommitRequest {
     pub expected_parent: Option<ExpectedParent>,
     pub expected_head_ref: Option<HeadRef>,
     pub expected_tree: Option<ObjectHash>,
+    pub refuse_hooks: bool,
 }
 
 /// Outcome DTO returned by [`BridgeVcsPort::run_commit`].
@@ -56,12 +60,14 @@ pub struct BridgeCommitOutcome {
     pub root_commit: bool,
     pub signoff: bool,
     pub signed: bool,
+    pub post_commit_skipped: bool,
 }
 
 /// Error DTO returned by commit / prepared-commit recovery operations.
 #[derive(Debug, Clone)]
 pub enum BridgeCommitError {
     BridgeFenceChanged,
+    HookRefused(String),
     Other(String),
 }
 
@@ -69,6 +75,9 @@ impl fmt::Display for BridgeCommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BridgeFenceChanged => write!(f, "bridge commit fence changed"),
+            Self::HookRefused(hook) => {
+                write!(f, "repository hook '{hook}' refused by active hook policy")
+            }
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
@@ -193,6 +202,11 @@ pub trait BridgeVcsPort: Send + Sync {
         req: BridgeCommitRequest,
     ) -> Result<BridgeCommitOutcome, BridgeCommitError>;
 
+    /// Inspect the current repository for runnable commit-lifecycle hooks
+    /// (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`)
+    /// without executing any hook process (MC-23 / MC-08).
+    fn runnable_commit_hooks(&self) -> Result<Vec<String>, String>;
+
     async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String>;
 
     async fn resume_prepared_bridge_commit(
@@ -250,6 +264,13 @@ pub trait BridgeVcsPort: Send + Sync {
         &self,
         req: BridgeDiffRequest,
         snapshot: Option<BridgeBoundedDiffSnapshot>,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError>;
+
+    async fn run_diff_index_snapshot(
+        &self,
+        head: Option<(ObjectHash, Tree)>,
+        index: Index,
+        paths: Vec<String>,
     ) -> Result<BridgeDiffOutput, BridgeDiffError>;
 
     async fn run_restore_checked(&self, req: BridgeRestoreRequest) -> anyhow::Result<()>;

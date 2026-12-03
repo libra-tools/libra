@@ -2136,6 +2136,119 @@ macro_rules! grep_refusal_gates {
         }
     };
     (
+        U128 $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
+        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident;
+        code = $code:expr,
+        category = $cat:expr,
+        msg = $msg:expr,
+        argv = $argv:expr,
+        env = $env:expr,
+        setup = $setup:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert_eq!(out.status.code(), Some(128));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert!(out.stdout.is_empty(), "expected empty stdout");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let line = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg
+            });
+            assert_eq!(actual, expected);
+        }
+    };
+    (
         UH $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
         $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
         code = $code:expr,
@@ -6091,13 +6204,14 @@ fn gp08_global_literal_keeps_depth() {
 }
 
 // =========================================================================
-// GP-09: -O / --open-files-in-pager classification (ADR-GP-10)
+// GP-09 -> REL-GR-02 (GR-02/GR-29/GR-26): -O / --open-files-in-pager
+// Non-worktree modes fail with LBR-CLI-002 / exit 128; worktree and --no-index
+// dispatch matched paths to the resolved pager (superseding the GP-09
+// LBR-UNSUPPORTED-001 stub).
 // =========================================================================
 
-const GP09_H3: &str = "use 'libra grep -l <pattern>' and open the listed files yourself";
-
 grep_refusal_gates!(
-    U gp09_cached__msg, gp09_cached__code, gp09_cached__exit,
+    U128 gp09_cached__msg, gp09_cached__code, gp09_cached__exit,
       gp09_cached__stdout, gp09_cached__json, gp09_cached__machine_lines,
       gp09_cached__machine_json;
     code = "LBR-CLI-002", category = "cli",
@@ -6108,7 +6222,7 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp09_rev__msg, gp09_rev__code, gp09_rev__exit,
+    U128 gp09_rev__msg, gp09_rev__code, gp09_rev__exit,
       gp09_rev__stdout, gp09_rev__json, gp09_rev__machine_lines,
       gp09_rev__machine_json;
     code = "LBR-CLI-002", category = "cli",
@@ -6119,45 +6233,12 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp09_tree__msg, gp09_tree__code, gp09_tree__exit,
+    U128 gp09_tree__msg, gp09_tree__code, gp09_tree__exit,
       gp09_tree__stdout, gp09_tree__json, gp09_tree__machine_lines,
       gp09_tree__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--open-files-in-pager only works on the worktree",
     argv = &["grep", "--tree", "HEAD", "-O", "mmap"],
-    env = &[],
-    setup = gp_noop_setup
-);
-
-grep_refusal_gates!(
-    X gp09_worktree__msg, gp09_worktree__code, gp09_worktree__exit,
-      gp09_worktree__stdout, gp09_worktree__json, gp09_worktree__machine_lines,
-      gp09_worktree__machine_json, gp09_worktree__hint;
-    msg = "--open-files-in-pager is not supported",
-    hint = GP09_H3,
-    argv = &["grep", "-O", "mmap"],
-    env = &[],
-    setup = gp_noop_setup
-);
-
-grep_refusal_gates!(
-    X gp09_no_index__msg, gp09_no_index__code, gp09_no_index__exit,
-      gp09_no_index__stdout, gp09_no_index__json, gp09_no_index__machine_lines,
-      gp09_no_index__machine_json, gp09_no_index__hint;
-    msg = "--open-files-in-pager is not supported",
-    hint = GP09_H3,
-    argv = &["grep", "--no-index", "-O", "mmap", "--", "file"],
-    env = &[],
-    setup = gp_noop_setup
-);
-
-grep_refusal_gates!(
-    X gp09_attached_cmd__msg, gp09_attached_cmd__code, gp09_attached_cmd__exit,
-      gp09_attached_cmd__stdout, gp09_attached_cmd__json, gp09_attached_cmd__machine_lines,
-      gp09_attached_cmd__machine_json, gp09_attached_cmd__hint;
-    msg = "--open-files-in-pager is not supported",
-    hint = GP09_H3,
-    argv = &["grep", "-O./less", "mmap"],
     env = &[],
     setup = gp_noop_setup
 );
@@ -6527,4 +6608,822 @@ fn lf08c_icase_max_depth() {
         .lines()
         .collect();
     assert_eq!(pop_lines, vec!["lvl0.txt:needle"]);
+}
+
+// =========================================================================
+// plan-20261117-grep Phase 1 VER gates (GR-00, GR-01, GR-02, GR-29, GR-26,
+// GR-03, GR-21, GR-27)
+// =========================================================================
+
+#[cfg(unix)]
+fn gr_write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create script parent dir");
+    }
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+#[cfg(unix)]
+fn gr_isolated_home_env(home_root: &Path) -> Vec<(&'static str, String)> {
+    let config_home = home_root.join(".config");
+    let libra_home = home_root.join(".libra");
+    fs::create_dir_all(&config_home).expect("create isolated config_home");
+    fs::create_dir_all(&libra_home).expect("create isolated libra_home");
+    vec![
+        ("HOME", home_root.display().to_string()),
+        ("USERPROFILE", home_root.display().to_string()),
+        ("XDG_CONFIG_HOME", config_home.display().to_string()),
+        (
+            "LIBRA_CONFIG_GLOBAL_DB",
+            libra_home.join("config.db").display().to_string(),
+        ),
+        (
+            "LIBRA_CONFIG_SYSTEM_DB",
+            libra_home.join("system-config.db").display().to_string(),
+        ),
+    ]
+}
+
+#[cfg(unix)]
+fn gr_run_with_isolated_env(
+    args: &[&str],
+    cwd: &Path,
+    home_root: &Path,
+    extra: &[(&str, &str)],
+) -> std::process::Output {
+    let owned = gr_isolated_home_env(home_root);
+    let mut env_refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    env_refs.extend_from_slice(extra);
+    run_libra_command_with_env(args, cwd, &env_refs)
+}
+
+#[test]
+fn positional_rev_and_prefix() {
+    // Fixture F00: commit C1 (a.txt, sub/b.txt, file) + lightweight tag v1,
+    // then C2 updating a.txt to "hello three\n".
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "hello one\n").expect("write a.txt");
+    fs::write(repo.join("sub/b.txt"), "hello two\nbye\n").expect("write sub/b.txt");
+    fs::write(
+        repo.join("file"),
+        "foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n",
+    )
+    .expect("write file");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit C1",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], &repo), "tag v1");
+
+    fs::write(repo.join("a.txt"), "hello three\n").expect("update a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit C2",
+    );
+
+    // AC1: `libra grep hello v1` searches v1 with `v1:` prefix (worktree C2 text absent).
+    let out = run_libra_command(&["grep", "hello", "v1"], &repo);
+    assert_cli_success(&out, "GR-00 AC1");
+    assert_eq!(out.stdout, b"v1:a.txt:hello one\nv1:sub/b.txt:hello two\n");
+
+    // AC2 (reconciled with shipped GP-01 ADR-GP-02): `--tree v1 hello` searches the same
+    // commit tree without the `<rev>:` prefix, preserving Libra's unprefixed `--tree` contract.
+    let out = run_libra_command(&["grep", "--tree", "v1", "hello"], &repo);
+    assert_cli_success(&out, "GR-00 AC2");
+    assert_eq!(out.stdout, b"a.txt:hello one\nsub/b.txt:hello two\n");
+
+    // AC3: `-n --column --invert-match -w -e baz HEAD -- file` orders `<rev>:<path>:<line>:<col>:`.
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-n",
+            "--column",
+            "--invert-match",
+            "-w",
+            "-e",
+            "baz",
+            "HEAD",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-00 AC3");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:file:1:1:foo mmap bar\nHEAD:file:2:1:foo_mmap bar\nHEAD:file:3:1:foo_mmap bar mmap\nHEAD:file:4:1:foo mmap bar_mmap\n"
+    );
+
+    // AC4: `-n -e mmap HEAD -- file`.
+    let out = run_libra_command(&["grep", "-n", "-e", "mmap", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&out, "GR-00 AC4");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:file:1:foo mmap bar\nHEAD:file:2:foo_mmap bar\nHEAD:file:3:foo_mmap bar mmap\nHEAD:file:4:foo mmap bar_mmap\nHEAD:file:5:foo_mmap bar mmap baz\n"
+    );
+
+    // AC5: worktree `-e mmap -- file` keeps bare `<path>:` prefix.
+    let out = run_libra_command(&["grep", "-e", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "GR-00 AC5");
+    assert_eq!(
+        out.stdout,
+        b"file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\nfile:foo mmap bar_mmap\nfile:foo_mmap bar mmap baz\n"
+    );
+
+    // AC6: `-e mmap HEAD` treats `HEAD` as revision with `HEAD:` prefix.
+    let out = run_libra_command(&["grep", "-e", "mmap", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-00 AC6");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:file:foo mmap bar\nHEAD:file:foo_mmap bar\nHEAD:file:foo_mmap bar mmap\nHEAD:file:foo mmap bar_mmap\nHEAD:file:foo_mmap bar mmap baz\n"
+    );
+
+    // AC7: multiple positional revisions preserve order and per-rev prefix.
+    let out = run_libra_command(&["grep", "hello", "v1", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-00 AC7");
+    assert_eq!(
+        out.stdout,
+        b"v1:a.txt:hello one\nv1:sub/b.txt:hello two\nHEAD:a.txt:hello three\nHEAD:sub/b.txt:hello two\n"
+    );
+
+    // AC8: `--column --invert-match -w -e baz HEAD -- file`.
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "--invert-match",
+            "-w",
+            "-e",
+            "baz",
+            "HEAD",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-00 AC8");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:file:1:foo mmap bar\nHEAD:file:1:foo_mmap bar\nHEAD:file:1:foo_mmap bar mmap\nHEAD:file:1:foo mmap bar_mmap\n"
+    );
+}
+
+#[test]
+fn cached_excludes_intent_to_add() {
+    // Fixture F01 (#918): committed file1/file2, intent-to-add `intend-to-add`, staged `s.txt`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("file1"), "one\n").expect("write file1");
+    fs::write(repo.join("file2"), "two\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], &repo),
+        "add initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit initial",
+    );
+
+    fs::write(repo.join("intend-to-add"), "intend to add this\n").expect("write intend-to-add");
+    assert_cli_success(
+        &run_libra_command(&["add", "-N", "intend-to-add"], &repo),
+        "add -N intend-to-add",
+    );
+
+    fs::write(repo.join("s.txt"), "one\n").expect("write s.txt");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], &repo), "add s.txt");
+
+    // AC1: `libra grep -L --cached one` lists only `file2` (excludes `intend-to-add`).
+    let out = run_libra_command(&["grep", "-L", "--cached", "one"], &repo);
+    assert_cli_success(&out, "GR-01 AC1");
+    assert_eq!(out.stdout, b"file2\n");
+
+    // AC2: worktree `libra grep intend` still searches on-disk `intend-to-add`.
+    let out = run_libra_command(&["grep", "intend"], &repo);
+    assert_cli_success(&out, "GR-01 AC2");
+    assert_eq!(out.stdout, b"intend-to-add:intend to add this\n");
+
+    // AC3: `libra grep -L --cached nonexistent_string` equals tracked staged files minus i-t-a.
+    let out = run_libra_command(&["grep", "-L", "--cached", "nonexistent_string"], &repo);
+    assert_cli_success(&out, "GR-01 AC3");
+    assert_eq!(out.stdout, b"file1\nfile2\ns.txt\n");
+
+    // AC4: `--cached one` matches committed `file1` and staged non-i-t-a `s.txt`.
+    let out = run_libra_command(&["grep", "--cached", "one"], &repo);
+    assert_cli_success(&out, "GR-01 AC4");
+    assert_eq!(out.stdout, b"file1:one\ns.txt:one\n");
+
+    // AC5: `--untracked intend` still searches `intend-to-add`.
+    let out = run_libra_command(&["grep", "--untracked", "intend"], &repo);
+    assert_cli_success(&out, "GR-01 AC5");
+    assert_eq!(out.stdout, b"intend-to-add:intend to add this\n");
+
+    // AC6: `--cached intend` does not read i-t-a worktree content (exit 1, empty stdout).
+    let out = run_libra_command(&["grep", "--cached", "intend"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn open_files_in_pager() {
+    // Fixture F02: external temp root T with stub T/bin/rec, repo R, non-repo T/n, and repo R2.
+    let t = tempdir().expect("tempdir T");
+    let home = t.path().join("home");
+    let args_file = t.path().join("args");
+    let rec = t.path().join("bin/rec");
+    gr_write_exec_script(
+        &rec,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            args_file.display()
+        ),
+    );
+
+    let r = t.path().join("repo");
+    fs::create_dir_all(r.join("sub")).expect("mkdir R/sub");
+    super::init_repo_via_cli(&r);
+    super::configure_identity_via_cli(&r);
+    fs::write(r.join("a.txt"), "hit\n").expect("write a.txt");
+    fs::write(r.join("sub/s.txt"), "hit\n").expect("write sub/s.txt");
+    fs::write(r.join("none.txt"), "nothing\n").expect("write none.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &r), "add R");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &r),
+        "commit R",
+    );
+
+    let non_repo = t.path().join("n");
+    fs::create_dir_all(non_repo.join("sub")).expect("mkdir T/n/sub");
+    fs::write(non_repo.join("x.txt"), "hit\n").expect("write x.txt");
+    fs::write(non_repo.join("sub/y.txt"), "hit\n").expect("write sub/y.txt");
+
+    let r2 = t.path().join("repo2");
+    fs::create_dir_all(&r2).expect("mkdir R2");
+    super::init_repo_via_cli(&r2);
+    super::configure_identity_via_cli(&r2);
+    for special in [
+        "sp ace.txt",
+        "q\"uote.txt",
+        "$(touch PWNED).txt",
+        "semi;colon.txt",
+        "-lead.txt",
+    ] {
+        fs::write(r2.join(special), "hit\n").expect("write special file");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &r2), "add R2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &r2),
+        "commit R2",
+    );
+
+    // AC1 & AC3: `--open-files-in-pager=<pager> hit` passes matched paths and leaves stdout empty.
+    let _ = fs::remove_file(&args_file);
+    let long_flag = format!("--open-files-in-pager={}", rec.display());
+    let out = gr_run_with_isolated_env(&["grep", &long_flag, "hit"], &r, &home, &[]);
+    assert_cli_success(&out, "GR-02 AC1");
+    assert!(out.stdout.is_empty(), "GR-02 AC3: expected empty stdout");
+    assert_eq!(
+        fs::read(&args_file).expect("read T/args AC1"),
+        b"a.txt\nsub/s.txt\n"
+    );
+
+    // AC2: `-O<cmd> hit` (attached value) passes matched paths.
+    let _ = fs::remove_file(&args_file);
+    let short_flag = format!("-O{}", rec.display());
+    let out = gr_run_with_isolated_env(&["grep", &short_flag, "hit"], &r, &home, &[]);
+    assert_cli_success(&out, "GR-02 AC2");
+    assert_eq!(
+        fs::read(&args_file).expect("read T/args AC2"),
+        b"a.txt\nsub/s.txt\n"
+    );
+
+    // AC4: `-O<cmd> --no-index hit` in non-repo directory T/n.
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(
+        &["grep", &short_flag, "--no-index", "hit"],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_cli_success(&out, "GR-02 AC4");
+    assert_eq!(
+        fs::read(&args_file).expect("read T/args AC4"),
+        b"sub/y.txt\nx.txt\n"
+    );
+
+    // AC5 & AC6: no match does not launch pager and exits 1.
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(&["grep", &short_flag, "zzz"], &r, &home, &[]);
+    assert_eq!(out.status.code(), Some(1), "GR-02 AC6");
+    assert!(!args_file.exists(), "GR-02 AC5: pager must not be launched");
+
+    // AC7: pager string is evaluated by shell (supports args and redirection).
+    let _ = fs::remove_file(&args_file);
+    let shell_pager = format!("-Oprintf \"<%s>\\n\" > {}", args_file.display());
+    let out = gr_run_with_isolated_env(&["grep", &shell_pager, "hit"], &r, &home, &[]);
+    assert_cli_success(&out, "GR-02 AC7");
+    assert_eq!(
+        fs::read(&args_file).expect("read T/args AC7"),
+        b"<a.txt>\n<sub/s.txt>\n"
+    );
+
+    // AC8: special filenames are passed verbatim as separate positional args (no injection/split).
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(&["grep", &short_flag, "hit"], &r2, &home, &[]);
+    assert_cli_success(&out, "GR-02 AC8");
+    assert_eq!(
+        fs::read(&args_file).expect("read T/args AC8"),
+        b"$(touch PWNED).txt\n-lead.txt\nq\"uote.txt\nsemi;colon.txt\nsp ace.txt\n"
+    );
+    assert!(
+        !r2.join("PWNED").exists(),
+        "command substitution in filename must never execute"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_files_in_pager_priority() {
+    // Fixture F29: executable stubs gp, cp, pp, less under T/bin, repo R, non-repo T/n.
+    let t = tempdir().expect("tempdir T");
+    let home = t.path().join("home");
+    let bin_dir = t.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir T/bin");
+    for name in ["gp", "cp", "pp", "less"] {
+        let out_path = t.path().join(format!("{name}.out"));
+        gr_write_exec_script(
+            &bin_dir.join(name),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"{name}\" \"$@\" > \"{}\"\n",
+                out_path.display()
+            ),
+        );
+    }
+
+    let r = t.path().join("repo");
+    fs::create_dir_all(r.join("sub")).expect("mkdir R/sub");
+    super::init_repo_via_cli(&r);
+    super::configure_identity_via_cli(&r);
+    fs::write(r.join("a.txt"), "hit\n").expect("write a.txt");
+    fs::write(r.join("sub/s.txt"), "hit\n").expect("write sub/s.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &r), "add R");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &r),
+        "commit R",
+    );
+
+    let non_repo = t.path().join("n");
+    fs::create_dir_all(non_repo.join("sub")).expect("mkdir T/n/sub");
+    fs::write(non_repo.join("x.txt"), "hit\n").expect("write x.txt");
+    fs::write(non_repo.join("sub/y.txt"), "hit\n").expect("write sub/y.txt");
+
+    let clear_outs = || {
+        for name in ["gp", "cp", "pp", "less"] {
+            let _ = fs::remove_file(t.path().join(format!("{name}.out")));
+        }
+    };
+    let custom_path = format!("{}:/usr/bin:/bin", bin_dir.display());
+
+    // Configure `core.pager = cp` in repo R.
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "set", "core.pager", "cp"], &r, &home, &[]),
+        "config set core.pager cp",
+    );
+
+    // AC1: GIT_PAGER wins over core.pager and PAGER.
+    clear_outs();
+    let out = gr_run_with_isolated_env(
+        &["grep", "-O", "hit"],
+        &r,
+        &home,
+        &[("PATH", &custom_path), ("GIT_PAGER", "gp"), ("PAGER", "pp")],
+    );
+    assert_cli_success(&out, "GR-29 AC1");
+    assert_eq!(
+        fs::read_to_string(t.path().join("gp.out")).expect("read gp.out"),
+        "gp\na.txt\nsub/s.txt\n"
+    );
+    assert!(!t.path().join("cp.out").exists());
+    assert!(!t.path().join("pp.out").exists());
+    assert!(!t.path().join("less.out").exists());
+
+    // AC2: Without GIT_PAGER, core.pager wins over PAGER.
+    clear_outs();
+    let out = gr_run_with_isolated_env(
+        &["grep", "-O", "hit"],
+        &r,
+        &home,
+        &[("PATH", &custom_path), ("PAGER", "pp")],
+    );
+    assert_cli_success(&out, "GR-29 AC2");
+    assert_eq!(
+        fs::read_to_string(t.path().join("cp.out")).expect("read cp.out"),
+        "cp\na.txt\nsub/s.txt\n"
+    );
+    assert!(!t.path().join("gp.out").exists());
+    assert!(!t.path().join("pp.out").exists());
+    assert!(!t.path().join("less.out").exists());
+
+    // Unset core.pager for AC3/AC4.
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "unset", "core.pager"], &r, &home, &[]),
+        "config unset core.pager",
+    );
+
+    // AC3: Without GIT_PAGER and core.pager, PAGER is used.
+    clear_outs();
+    let out = gr_run_with_isolated_env(
+        &["grep", "-O", "hit"],
+        &r,
+        &home,
+        &[("PATH", &custom_path), ("PAGER", "pp")],
+    );
+    assert_cli_success(&out, "GR-29 AC3");
+    assert_eq!(
+        fs::read_to_string(t.path().join("pp.out")).expect("read pp.out"),
+        "pp\na.txt\nsub/s.txt\n"
+    );
+    assert!(!t.path().join("gp.out").exists());
+    assert!(!t.path().join("cp.out").exists());
+    assert!(!t.path().join("less.out").exists());
+
+    // AC4: With all three unset, falls back to `less`.
+    clear_outs();
+    let out =
+        gr_run_with_isolated_env(&["grep", "-O", "hit"], &r, &home, &[("PATH", &custom_path)]);
+    assert_cli_success(&out, "GR-29 AC4");
+    let less_out = fs::read_to_string(t.path().join("less.out")).expect("read less.out");
+    let less_lines: Vec<&str> = less_out.lines().collect();
+    assert!(less_lines.contains(&"a.txt"), "less.out:\n{less_out}");
+    assert!(less_lines.contains(&"sub/s.txt"), "less.out:\n{less_out}");
+    assert!(!t.path().join("gp.out").exists());
+    assert!(!t.path().join("cp.out").exists());
+    assert!(!t.path().join("pp.out").exists());
+
+    // AC5: LIBRA_PAGER=never does not affect `-O` pager selection.
+    clear_outs();
+    let out = gr_run_with_isolated_env(
+        &["grep", "-O", "hit"],
+        &r,
+        &home,
+        &[
+            ("PATH", &custom_path),
+            ("LIBRA_PAGER", "never"),
+            ("GIT_PAGER", "gp"),
+        ],
+    );
+    assert_cli_success(&out, "GR-29 AC5");
+    assert_eq!(
+        fs::read_to_string(t.path().join("gp.out")).expect("read gp.out AC5"),
+        "gp\na.txt\nsub/s.txt\n"
+    );
+
+    // AC6: Long option without `=` (`--open-files-in-pager hit`) treats `hit` as pattern.
+    clear_outs();
+    let out = gr_run_with_isolated_env(
+        &["grep", "--open-files-in-pager", "hit"],
+        &r,
+        &home,
+        &[("PATH", &custom_path), ("GIT_PAGER", "gp")],
+    );
+    assert_cli_success(&out, "GR-29 AC6");
+    assert_eq!(
+        fs::read_to_string(t.path().join("gp.out")).expect("read gp.out AC6"),
+        "gp\na.txt\nsub/s.txt\n"
+    );
+
+    // AC7 & AC8: Non-repo `--no-index -O hit` with shell GIT_PAGER dispatches paths and leaves stdout empty.
+    let pager_args = t.path().join("pager-args");
+    let _ = fs::remove_file(&pager_args);
+    let git_pager_cmd = format!("printf \"%s\\n\" >{}", pager_args.display());
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "-O", "hit"],
+        &non_repo,
+        &home,
+        &[("GIT_PAGER", &git_pager_cmd)],
+    );
+    assert_cli_success(&out, "GR-29 AC7");
+    assert!(out.stdout.is_empty(), "GR-29 AC8: expected empty stdout");
+    assert_eq!(
+        fs::read(&pager_args).expect("read T/pager-args"),
+        b"sub/y.txt\nx.txt\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_files_in_pager_worktree_only() {
+    // Fixture F26: stub T/bin/rec and repo R with committed a.txt and sub/s.txt.
+    let t = tempdir().expect("tempdir T");
+    let home = t.path().join("home");
+    let args_file = t.path().join("args");
+    let rec = t.path().join("bin/rec");
+    gr_write_exec_script(
+        &rec,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            args_file.display()
+        ),
+    );
+
+    let r = t.path().join("repo");
+    fs::create_dir_all(r.join("sub")).expect("mkdir R/sub");
+    super::init_repo_via_cli(&r);
+    super::configure_identity_via_cli(&r);
+    fs::write(r.join("a.txt"), "hit\n").expect("write a.txt");
+    fs::write(r.join("sub/s.txt"), "hit\n").expect("write sub/s.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &r), "add R");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &r),
+        "commit R",
+    );
+
+    let rec_str = rec.display().to_string();
+    let short_flag = format!("-O{}", rec.display());
+
+    // AC1, AC2, AC3: `--cached -O hit` exits 128 with worktree-only diagnostic, empty stdout, no pager spawn.
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(
+        &["grep", "--cached", "-O", "hit"],
+        &r,
+        &home,
+        &[("GIT_PAGER", &rec_str)],
+    );
+    assert_eq!(out.status.code(), Some(128), "GR-26 AC1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--open-files-in-pager only works on the worktree"),
+        "GR-26 AC2 stderr:\n{stderr}"
+    );
+    assert!(
+        !args_file.exists(),
+        "GR-26 AC3: pager must not spawn for --cached"
+    );
+    assert!(out.stdout.is_empty(), "GR-26 AC3: expected empty stdout");
+
+    // AC4, AC5, AC6: `-O<cmd> hit HEAD` exits 128 with worktree-only diagnostic, no pager spawn.
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(&["grep", &short_flag, "hit", "HEAD"], &r, &home, &[]);
+    assert_eq!(out.status.code(), Some(128), "GR-26 AC4");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--open-files-in-pager only works on the worktree"),
+        "GR-26 AC5 stderr:\n{stderr}"
+    );
+    assert!(
+        !args_file.exists(),
+        "GR-26 AC6: pager must not spawn for positional <rev>"
+    );
+
+    // AC7, AC8: `-O<cmd> --tree HEAD hit` exits 128, no pager spawn.
+    let _ = fs::remove_file(&args_file);
+    let out = gr_run_with_isolated_env(
+        &["grep", &short_flag, "--tree", "HEAD", "hit"],
+        &r,
+        &home,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128), "GR-26 AC7");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--open-files-in-pager only works on the worktree"),
+        "GR-26 AC7 stderr:\n{stderr}"
+    );
+    assert!(
+        !args_file.exists(),
+        "GR-26 AC8: pager must not spawn for --tree"
+    );
+}
+
+#[test]
+fn binary_nul_output_and_flags() {
+    // Fixture F03 (#920): binary files including exact NUL offsets 7999 and 8000.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a"), b"binary\0file\0m[*]c\0*\0\n").expect("write a");
+    fs::write(repo.join("bin.dat"), b"foo\0bar\nfoo line2\n").expect("write bin.dat");
+    fs::write(repo.join("t.txt"), b"text\n").expect("write t.txt");
+    fs::write(repo.join("nomatch.bin"), b"zzz\0\n").expect("write nomatch.bin");
+
+    let mut edge = Vec::with_capacity(8001);
+    for _ in 0..79 {
+        edge.extend_from_slice(&[b'x'; 99]);
+        edge.push(b'\n');
+    }
+    edge.extend_from_slice(&[b'x'; 96]);
+    edge.extend_from_slice(b"foo\0\n");
+    assert_eq!(edge[7999], 0);
+    assert!(!edge[..7999].contains(&0));
+    fs::write(repo.join("edge.dat"), &edge).expect("write edge.dat");
+
+    let mut late = Vec::with_capacity(8005);
+    for _ in 0..80 {
+        late.extend_from_slice(&[b'x'; 99]);
+        late.push(b'\n');
+    }
+    late.extend_from_slice(b"\0foo\n");
+    assert!(!late[..8000].contains(&0));
+    assert_eq!(late[8000], 0);
+    fs::write(repo.join("late.dat"), &late).expect("write late.dat");
+
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F03");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F03",
+    );
+
+    // AC1 & AC2: `libra grep ina a` prints `Binary file a matches\n` with empty stderr.
+    let out = run_libra_command(&["grep", "ina", "a"], &repo);
+    assert_cli_success(&out, "GR-03 AC1");
+    assert_eq!(out.stdout, b"Binary file a matches\n");
+    assert!(
+        out.stderr.is_empty(),
+        "GR-03 AC2 stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // AC3 & AC4: `-I foo bin.dat` produces empty stdout and exits 1.
+    let out = run_libra_command(&["grep", "-I", "foo", "bin.dat"], &repo);
+    assert!(out.stdout.is_empty(), "GR-03 AC3");
+    assert_eq!(out.status.code(), Some(1), "GR-03 AC4");
+
+    // AC5: `-a foo bin.dat` searches as text preserving raw NUL bytes.
+    let out = run_libra_command(&["grep", "-a", "foo", "bin.dat"], &repo);
+    assert_cli_success(&out, "GR-03 AC5");
+    assert_eq!(out.stdout, b"bin.dat:foo\0bar\nbin.dat:foo line2\n");
+
+    // AC6: NUL at byte offset 7999 is treated as binary.
+    let out = run_libra_command(&["grep", "foo", "edge.dat"], &repo);
+    assert_cli_success(&out, "GR-03 AC6");
+    assert_eq!(out.stdout, b"Binary file edge.dat matches\n");
+
+    // AC7: NUL at byte offset 8000 is treated as text.
+    let out = run_libra_command(&["grep", "foo", "late.dat"], &repo);
+    assert_cli_success(&out, "GR-03 AC7");
+    assert_eq!(out.stdout, b"late.dat:\0foo\n");
+
+    // AC8: non-matching binary file produces no output (exit 1).
+    let out = run_libra_command(&["grep", "foo", "nomatch.bin"], &repo);
+    assert!(out.stdout.is_empty(), "GR-03 AC8");
+    assert_eq!(out.status.code(), Some(1), "GR-03 AC8 exit");
+}
+
+#[test]
+fn binary_detection_and_attributes() {
+    // Fixture F21 (#920 part 2/3): `.gitattributes` `diff`/`binary` and `--cached` precedence.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("nd.txt"), b"foo text\n").expect("write nd.txt");
+    fs::write(repo.join("bm.txt"), b"foo text\n").expect("write bm.txt");
+    fs::write(repo.join("dz.bin"), b"foo\0x\n").expect("write dz.bin");
+    fs::write(repo.join("raw.bin"), b"foo\0y\n").expect("write raw.bin");
+    fs::write(repo.join("b2.bin"), b"foo\0z\n").expect("write b2.bin");
+    fs::write(repo.join("t"), b"text\n").expect("write t");
+    fs::write(
+        repo.join(".gitattributes"),
+        b"nd.txt -diff\nbm.txt binary\ndz.bin diff\nb2.bin binary diff\n",
+    )
+    .expect("write .gitattributes");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F21");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F21",
+    );
+
+    // AC1: `b2.bin binary diff` searches as text despite NUL.
+    let out = run_libra_command(&["grep", "foo", "b2.bin"], &repo);
+    assert_cli_success(&out, "GR-21 AC1");
+    assert_eq!(out.stdout, b"b2.bin:foo\0z\n");
+
+    // AC2: `nd.txt -diff` is treated as binary.
+    let out = run_libra_command(&["grep", "foo", "nd.txt"], &repo);
+    assert_cli_success(&out, "GR-21 AC2");
+    assert_eq!(out.stdout, b"Binary file nd.txt matches\n");
+
+    // AC3: `bm.txt binary` is treated as binary.
+    let out = run_libra_command(&["grep", "foo", "bm.txt"], &repo);
+    assert_cli_success(&out, "GR-21 AC3");
+    assert_eq!(out.stdout, b"Binary file bm.txt matches\n");
+
+    // AC4: `dz.bin diff` is searched as text despite NUL.
+    let out = run_libra_command(&["grep", "foo", "dz.bin"], &repo);
+    assert_cli_success(&out, "GR-21 AC4");
+    assert_eq!(out.stdout, b"dz.bin:foo\0x\n");
+
+    // AC5: unstaged worktree `.gitattributes` overrides index for `--cached`.
+    fs::write(repo.join(".gitattributes"), b"raw.bin diff\n").expect("update .gitattributes");
+    let out = run_libra_command(&["grep", "--cached", "foo"], &repo);
+    assert_cli_success(&out, "GR-21 AC5");
+    assert_eq!(
+        out.stdout,
+        b"Binary file b2.bin matches\nbm.txt:foo text\nBinary file dz.bin matches\nnd.txt:foo text\nraw.bin:foo\0y\n"
+    );
+
+    // AC6: removing worktree `.gitattributes` causes `--cached` to fall back to index rules.
+    fs::remove_file(repo.join(".gitattributes")).expect("remove .gitattributes");
+    let out = run_libra_command(&["grep", "--cached", "foo"], &repo);
+    assert_cli_success(&out, "GR-21 AC6");
+    assert_eq!(
+        out.stdout,
+        b"b2.bin:foo\0z\nBinary file bm.txt matches\ndz.bin:foo\0x\nBinary file nd.txt matches\nBinary file raw.bin matches\n"
+    );
+
+    // AC7 & AC8: unstaged `t -diff` applies to both `--cached text t` and worktree `text t`.
+    fs::write(repo.join(".gitattributes"), b"t -diff\n").expect("write t -diff");
+    let out = run_libra_command(&["grep", "--cached", "text", "t"], &repo);
+    assert_cli_success(&out, "GR-21 AC7");
+    assert_eq!(out.stdout, b"Binary file t matches\n");
+
+    let out = run_libra_command(&["grep", "text", "t"], &repo);
+    assert_cli_success(&out, "GR-21 AC8");
+    assert_eq!(out.stdout, b"Binary file t matches\n");
+}
+
+#[test]
+fn gitattributes_rev_checkin_precedence() {
+    // Fixture F27 (#920 part 3/3): `<rev>` uses worktree `.gitattributes` only (no index/rev fallback).
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("nd.txt"), b"foo text\n").expect("write nd.txt");
+    fs::write(repo.join("bm.txt"), b"foo text\n").expect("write bm.txt");
+    fs::write(repo.join("dz.bin"), b"foo\0x\n").expect("write dz.bin");
+    fs::write(repo.join("raw.bin"), b"foo\0y\n").expect("write raw.bin");
+    fs::write(
+        repo.join(".gitattributes"),
+        b"nd.txt -diff\nbm.txt binary\ndz.bin diff\n",
+    )
+    .expect("write .gitattributes");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F27");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F27",
+    );
+
+    // AC1: `libra grep foo HEAD` applies worktree `.gitattributes`.
+    let out = run_libra_command(&["grep", "foo", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-27 AC1");
+    assert_eq!(
+        out.stdout,
+        b"Binary file HEAD:bm.txt matches\nHEAD:dz.bin:foo\0x\nBinary file HEAD:nd.txt matches\nBinary file HEAD:raw.bin matches\n"
+    );
+
+    // AC6: `libra grep foo HEAD -- nd.txt` applies worktree `.gitattributes` with pathspec.
+    let out = run_libra_command(&["grep", "foo", "HEAD", "--", "nd.txt"], &repo);
+    assert_cli_success(&out, "GR-27 AC6");
+    assert_eq!(out.stdout, b"Binary file HEAD:nd.txt matches\n");
+
+    // AC2: worktree `.gitattributes` overrides index and HEAD `.gitattributes`.
+    fs::write(repo.join(".gitattributes"), b"raw.bin diff\n").expect("update .gitattributes");
+    let out = run_libra_command(&["grep", "foo", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-27 AC2");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:bm.txt:foo text\nBinary file HEAD:dz.bin matches\nHEAD:nd.txt:foo text\nHEAD:raw.bin:foo\0y\n"
+    );
+
+    // AC3: deleting worktree `.gitattributes` does NOT fall back to index `.gitattributes`.
+    fs::remove_file(repo.join(".gitattributes")).expect("remove .gitattributes");
+    let expected_no_attr = b"HEAD:bm.txt:foo text\nBinary file HEAD:dz.bin matches\nHEAD:nd.txt:foo text\nBinary file HEAD:raw.bin matches\n";
+    let out = run_libra_command(&["grep", "foo", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-27 AC3");
+    assert_eq!(out.stdout, expected_no_attr);
+
+    // AC4 & AC5: removing `.gitattributes` from index too does NOT read `HEAD:.gitattributes`
+    // and falls back to NUL detection.
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", ".gitattributes"], &repo),
+        "rm --cached .gitattributes",
+    );
+    let out = run_libra_command(&["grep", "foo", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-27 AC4/AC5");
+    assert_eq!(out.stdout, expected_no_attr);
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout_str.contains("Binary file HEAD:dz.bin matches"));
+    assert!(stdout_str.contains("Binary file HEAD:raw.bin matches"));
 }

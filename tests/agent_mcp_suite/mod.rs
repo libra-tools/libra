@@ -1,6 +1,7 @@
 //! Submodules for the aggregated `agent_mcp_suite` integration test binary.
 
 mod checkpoint_read_test;
+mod commit_test;
 mod conformance_test;
 mod diff_test;
 mod envelope_test;

@@ -1,6 +1,6 @@
 ### `cli.cross-cutting-flags`
 
-目的：集中覆盖 `src/cli.rs` 根结构（`Cli`）上的全局 flag —— `--json`(`-J`)/`--machine`/`--quiet`(`-q`)/`--color`/`--no-color`/`--progress`/`--exit-code-on-warning`（以及 `issues/557` Phase 1–2 新增的调用级根参数 `-c <key>=<value>`，完整回归在 `tests/command/config_test.rs` 与 `output_flags_test.rs` 覆盖），断言其语义本身，而不是依赖各功能场景顺带触发。本场景的内联 `libra()` 已对齐 §3.3.1 更新后的规范（含 `TMPDIR` 与 git/ssh 感知 `SAFE_PATH`），可作为其他场景收敛的样板。
+目的：集中覆盖 `src/cli.rs` 根结构（`Cli`）上的全局 flag —— `--json`(`-J`)/`--machine`/`--quiet`(`-q`)/`--color`/`--no-color`/`--progress`/`--exit-code-on-warning`（以及 `issues/557` 32/32 全量落地的调用级根参数 `-c <key>=<value>`，含受保护键无值脱敏诊断、`config` 不支持组合预检前拒绝与全级联/聚合读取器，完整回归在 `tests/command/{config,switch,add,status,diff,commit,stash,update_index,mergetool,merge,cli_error,output_flags}_test.rs` 覆盖），断言其语义本身，而不是依赖各功能场景顺带触发。本场景的内联 `libra()` 已对齐 §3.3.1 更新后的规范（含 `TMPDIR` 与 git/ssh 感知 `SAFE_PATH`），可作为其他场景收敛的样板。
 
 最小步骤：
 

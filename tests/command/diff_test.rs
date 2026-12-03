@@ -10421,3 +10421,70 @@ fn unmerged_diff_headers_quote_esc_and_newline_paths() {
     let staged_text = String::from_utf8(staged.stdout).expect("staged diff stdout utf8");
     assert_eq!(staged_text, format!("* Unmerged path {expected_quoted}\n"));
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `diff` core.fileMode `-c` override acceptance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_diff_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid override fails closed before emitting diff output.
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "diff"], root);
+    assert!(
+        !invalid.status.success(),
+        "invalid core.fileMode must fail diff closed"
+    );
+    assert!(invalid.stdout.is_empty(), "failed diff must emit no stdout");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = root.join("diff_mode.sh");
+        std::fs::write(&script, "#!/bin/sh\necho diff\n").expect("write diff_mode.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_cli_success(
+            &run_libra_command(&["add", "diff_mode.sh"], root),
+            "add diff_mode.sh",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track diff_mode", "--no-verify"], root),
+            "commit diff_mode.sh",
+        );
+
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // `-c core.fileMode=false` suppresses mode-only diff.
+        let diff_false = run_libra_command(&["-c", "core.fileMode=false", "diff"], root);
+        assert_cli_success(&diff_false, "-c core.fileMode=false diff");
+        assert!(
+            diff_false.stdout.is_empty(),
+            "mode-only diff must be empty with -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&diff_false.stdout)
+        );
+
+        // Persisted `false` is overridden by `-c core.filemode=true`.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+        let diff_true = run_libra_command(&["-c", "core.filemode=true", "diff"], root);
+        assert_cli_success(&diff_true, "-c core.filemode=true diff");
+        let stdout = String::from_utf8_lossy(&diff_true.stdout);
+        assert!(
+            stdout.contains("old mode 100644") && stdout.contains("new mode 100755"),
+            "expected mode diff with -c core.filemode=true, got:\n{stdout}"
+        );
+    }
+}

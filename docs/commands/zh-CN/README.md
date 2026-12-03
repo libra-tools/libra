@@ -20,7 +20,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `--json` | `-J` | 输出 JSON（格式：`pretty`、`compact`、`ndjson`） |
 | `--machine` | | 严格机器模式（隐含 `--json=ndjson --no-pager --color=never --quiet`） |
 | `-C <path>` | | 运行命令前按顺序切换到 `<path>`；可重复并位于其它全局标志之后。空路径不切换。 |
-| `-c <key>=<value>` | | 仅在本次调用中覆盖配置键值（可重复、后出现者生效；无等号 `-c <key>` 与受保护键以 `LBR-CLI-002` fail-closed 拒绝；完整边界收口追踪于 `issues/557` / `REL-CFG-01`）。 |
+| `-c <key>=<value>` | | 仅在本次调用中覆盖配置键值（仅限子命令前的根级全局选项，区别于 `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch` 的本地 `-c`；可重复、后出现者生效；无等号 `-c <key>` 与受保护键以 `LBR-CLI-002` 及无值脱敏诊断 fail-closed 拒绝；`issues/557` 32/32 编码已收口，发布由 `REL-CFG-01` 追踪）。 |
 | `--bare` | | 本次调用把当前目录视为裸仓库（不写入 `core.bare`）；与 `init` 组合等价于 `init --bare`。 |
 | `--git-dir=<path>` / `--git-dir <path>` | | 使用 `<path>` 作为仓库存储目录。 |
 | `--work-tree=<path>` / `--work-tree <path>` | | 使用 `<path>` 作为工作树。 |

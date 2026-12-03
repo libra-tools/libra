@@ -63,6 +63,7 @@ Set `LIBRA_FINE_EXIT_CODES=1` to re-enable the legacy fine-grained exit codes (2
 
 - `branch -d` / `--delete` refusals (not fully merged, missing branch, currently checked-out branch) exit **1**. Codes stay `LBR-REPO-003` or `LBR-CLI-003`.
 - `branch --column` combined with `-v`/`--verbose` when column mode is actually enabled exits **128** (Git `die` parity); the stable code remains `LBR-CLI-002`. `--no-column`, `--column=never`, and non-TTY `--column=auto` do not trigger the override.
+- `grep -O` / `--open-files-in-pager` combined with `--cached`, `--tree`, or positional `<rev>` exits **128** (`--open-files-in-pager only works on the worktree`, `GR-26`); the stable code remains `LBR-CLI-002`.
 
 The MCP front end (`libra agent mcp`) reuses `LBR-AGENT-022..038` as tool errors (`result.isError` with `structuredContent.stable_code`). It does not allocate new stable codes. The trigger for each code under MCP is in the agent command docs.
 
@@ -96,7 +97,7 @@ structured report is always present.
 | Exit | Stable code | Category | Meaning | Typical examples |
 | --- | --- | --- | --- | --- |
 | `129` | `LBR-CLI-001` | `cli` | Unknown command | `libra wat` |
-| `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) exit `128` — see the notes below the table |
+| `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) / `grep -O` with `--cached`/`--tree`/`<rev>` (`--open-files-in-pager only works on the worktree`, `GR-26`) exit `128` — see the notes below the table |
 | `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision, a non-commit object for `HEAD`/`refs/heads/*`/`refs/remotes/*`, or a missing/malformed/dangling tag target for `refs/tags/*` ; `update-ref` fatals exit `128` instead (except out-of-scope `--stdin` refs/`symref-*` which exit `129`), and `symbolic-ref` missing/non-symbolic reads exit `128` (`1` under `-q`/`--quiet`) — see the notes below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
 | `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`), `init` re-initialization on a repository with an unknown stored `core.objectformat` (read-only no-migration check before layout top-up; never falls back to `sha1`, `IN-13`) |
@@ -119,7 +120,7 @@ structured report is always present.
 | `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material, `rebase` replay signing failure (`SA-08j`) |
 | `128` | `LBR-AUTH-002` | `auth` | Remote rejected authentication or authorization; exact cause not established | SSH public-key rejection, forbidden push, insufficient scope |
 | `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index, failed to read `core.sharedRepository` / `init.templateDir` / `init.defaultObjectFormat` (`IN-06`/`IN-07`/`IN-08`/`IN-09`), `update-index --remove --again` `stat` permission error (`UX-04`), `reset` pathspec stat/content/racy refresh I/O error (`I660-19`/`I660-22`/`I660-23`) |
-| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker, failed to adjust shared permissions on pack/idx, database, index, `COMMIT_EDITMSG`, `info/operation-pointer.json`, lease dirs, `maintenance.lock`, or object-index repair markers (`IN-06`/`IN-07`) |
+| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker, `grep -O` pager command spawn failure (`GR-02`/`GR-26`), failed to adjust shared permissions on pack/idx, database, index, `COMMIT_EDITMSG`, `info/operation-pointer.json`, lease dirs, `maintenance.lock`, or object-index repair markers (`IN-06`/`IN-07`) |
 | `128` | `LBR-INTERNAL-001` | `internal` | Unexpected internal invariant failure | invariant break, unclassified internal failure |
 | `128` | `LBR-BISECT-001` | `repo` | `bisect view` / `bisect run` invoked outside an active bisect session | running `bisect view` before `bisect start` |
 | `128` | `LBR-BISECT-002` | `internal` | `bisect run` command exited with code ≥ 128 or was killed by a signal | run script aborted via SIGINT, exit 130 |
@@ -172,6 +173,8 @@ structured report is always present.
 | `diag` | `LBR-AGENT-050` | `internal` | Redb capture queue recovery isolated damaged uncommitted tail or orphan segment bytes into `.libra/private/capture-queue/quarantine/`; committed frames and DB highwaters remain intact | reported by `libra agent doctor` (human `Capture queue` line and JSON `capture_queue.redb_queue.quarantine_diagnostic_code`) when `quarantine/` holds one or more isolated artifacts after a producer crash |
 | `128` | `LBR-MEMORY-001` | `repo` | Memory projection is stale and refuses to answer (ADR-DM-10 fail-closed) | `libra memory status`/`list`/`show` after a commit/change advanced beyond the last rebuild; pass `--allow-stale` to read anyway |
 | `128` | `LBR-MEMORY-002` | `repo` | Requested memory episode id is absent from the current window projection | `libra memory show <id>` with an unknown episode id |
+| `129` | `LBR-MEMORY-003` | `cli` | Memory search query is empty, contains NUL, or exceeds query bounds (4 KiB / 256 B per term / 32 terms) | `libra memory search ""` or an oversized query |
+| `128` | `LBR-MEMORY-004` | `repo` | SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available | `libra memory search <q>` on a Redb repository or when FTS5 capability is unavailable |
 | `9` | `LBR-WARN-001` | `warning` | Command completed with warnings | `--exit-code-on-warning` |
 
 > **update-ref exit-code exception** — `src/command/update_ref.rs:107-113` stamps **every**
@@ -236,6 +239,7 @@ structured report is always present.
 | `LBR-CLI-003` | Invalid object, revision, pathspec, or move target |
 | `LBR-ADD-001` | `libra add` matched no paths and nothing already staged |
 | `LBR-MERGE-001` | Merge shortlog commit scan exceeded the maximum scan limit (100,000 commits); reduce the merge range and retry |
+| `LBR-MEMORY-003` | The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max). |
 
 ### Repository
 
@@ -248,6 +252,7 @@ structured report is always present.
 | `LBR-WORKTREE-002` | A worktree/workspace scope is corrupt or unreadable; repair it before trusting any diagnostic report |
 | `LBR-MEMORY-001` | The memory projection is stale and refuses to answer (ADR-DM-10); run `libra memory rebuild` or pass `--allow-stale` |
 | `LBR-MEMORY-002` | The requested memory episode id is absent from the current window projection |
+| `LBR-MEMORY-004` | The SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available. |
 
 `config set --plaintext` refuses an existing encrypted value with `LBR-REPO-003`
 (exit 128), including ASCII case fallback. Clear that ordinary key with

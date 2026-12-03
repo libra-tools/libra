@@ -1566,6 +1566,12 @@ pub fn xdg_config_home(file: &str) -> Option<PathBuf> {
 }
 
 pub fn optional_cascaded_config_path(key: &str, workdir: &Path) -> Option<PathBuf> {
+    if crate::internal::config::current_cli_config_overrides()
+        .is_some_and(|overrides| !overrides.is_empty())
+    {
+        return read_cascaded_config_value_sync(key).map(|raw| expand_config_path(&raw, workdir));
+    }
+
     let cache_key = ConfigPathCacheKey {
         workdir: workdir.to_path_buf(),
         key: key.to_string(),
@@ -1585,6 +1591,8 @@ pub fn optional_cascaded_config_path(key: &str, workdir: &Path) -> Option<PathBu
 
 fn read_cascaded_config_value_sync(key: &str) -> Option<String> {
     let key = key.to_string();
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1597,7 +1605,19 @@ fn read_cascaded_config_value_sync(key: &str) -> Option<String> {
         // acquire here then burns sqlx's full 30 s timeout per lookup (two
         // ~28.7 s stalls per `add` on the single-threaded test harness,
         // W5-09). See `read_cascaded_config_value_fresh_conn`.
-        runtime.block_on(crate::internal::config::read_cascaded_config_value_fresh_conn(&key))
+        // Explicitly rebind both the revocable CLI `-c` override lease and the
+        // caller's request worktree scope on this sync worker thread (ADR-CFG-02, CO-11).
+        let read_fut = crate::internal::config::with_cli_config_override_lease(
+            override_lease,
+            crate::internal::config::read_cascaded_config_value_fresh_conn(&key),
+        );
+        match request_scope {
+            Some(scope) => runtime.block_on(crate::internal::worktree_scope::with_request_scope(
+                Some(scope),
+                read_fut,
+            )),
+            None => runtime.block_on(read_fut),
+        }
     })
     .join()
     .ok()
@@ -6024,11 +6044,23 @@ pub fn check_gitignore_bounded(workdir: &Path, path: &Path) -> Option<bool> {
     let workdir_owned = workdir.to_path_buf();
     let path_owned = path.to_path_buf();
     let walk_epoch = secure_ignore_walk_epoch();
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
     let answer = crate::internal::io_deadline::with_io_deadline(move || {
-        let is_dir = fs::symlink_metadata(&path_owned)
-            .map(|meta| meta.file_type().is_dir())
-            .unwrap_or(false);
-        check_gitignore_as_dir_for_walk(&workdir_owned, &path_owned, is_dir, walk_epoch)
+        crate::internal::config::with_cli_config_override_lease_sync(override_lease, || {
+            let run = || {
+                let is_dir = fs::symlink_metadata(&path_owned)
+                    .map(|meta| meta.file_type().is_dir())
+                    .unwrap_or(false);
+                check_gitignore_as_dir_for_walk(&workdir_owned, &path_owned, is_dir, walk_epoch)
+            };
+            match request_scope {
+                Some(scope) => {
+                    crate::internal::worktree_scope::with_request_scope_sync(Some(scope), run)
+                }
+                None => run(),
+            }
+        })
     })
     .ok()?;
     if ignore_read_failed() {
@@ -6043,8 +6075,19 @@ pub fn check_gitignore_bounded_as_dir(workdir: &Path, path: &Path, is_dir: bool)
     let workdir_owned = workdir.to_path_buf();
     let path_owned = path.to_path_buf();
     let walk_epoch = secure_ignore_walk_epoch();
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
     let answer = crate::internal::io_deadline::with_io_deadline(move || {
-        check_gitignore_as_dir_for_walk(&workdir_owned, &path_owned, is_dir, walk_epoch)
+        crate::internal::config::with_cli_config_override_lease_sync(override_lease, || {
+            let run =
+                || check_gitignore_as_dir_for_walk(&workdir_owned, &path_owned, is_dir, walk_epoch);
+            match request_scope {
+                Some(scope) => {
+                    crate::internal::worktree_scope::with_request_scope_sync(Some(scope), run)
+                }
+                None => run(),
+            }
+        })
     })
     .ok()?;
     if ignore_read_failed() {
@@ -6096,21 +6139,33 @@ pub fn directory_ignore_context_bounded(
     let target = dir.join(".libra-ignore-context");
     let epoch = secure_ignore_walk_epoch();
     let layers = crate::internal::layer::ExclusionSnapshot::for_request();
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
     let context = crate::internal::io_deadline::with_io_deadline(move || {
-        let _guard = IgnoreOpEpochGuard(IGNORE_OP_EPOCH.with(|cell| cell.replace(epoch)));
-        let matchers = ignore_sources_for_target(&workdir, &target)
-            .into_iter()
-            .map(|source| {
-                source
-                    .preloaded
-                    .unwrap_or_else(|| cached_ignore_file(&source.path, &source.base))
-            })
-            .collect();
-        DirectoryIgnoreContext {
-            workdir,
-            matchers,
-            layers,
-        }
+        crate::internal::config::with_cli_config_override_lease_sync(override_lease, || {
+            let run = || {
+                let _guard = IgnoreOpEpochGuard(IGNORE_OP_EPOCH.with(|cell| cell.replace(epoch)));
+                let matchers = ignore_sources_for_target(&workdir, &target)
+                    .into_iter()
+                    .map(|source| {
+                        source
+                            .preloaded
+                            .unwrap_or_else(|| cached_ignore_file(&source.path, &source.base))
+                    })
+                    .collect();
+                DirectoryIgnoreContext {
+                    workdir,
+                    matchers,
+                    layers,
+                }
+            };
+            match request_scope {
+                Some(scope) => {
+                    crate::internal::worktree_scope::with_request_scope_sync(Some(scope), run)
+                }
+                None => run(),
+            }
+        })
     })
     .map_err(|()| {
         io::Error::new(
@@ -9068,6 +9123,175 @@ mod test {
                     || second_msg.contains("exceeded maximum memory budget")),
             "expected pre-allocation memory budget rejection on second chained search, got {second_err}"
         );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2/Final (CO-11): Sync thread binding & path cache isolation
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cfg11_sync_binding() {
+        use std::sync::Arc;
+
+        use crate::internal::config::{
+            CliConfigOverrideLease, CliConfigOverrides, with_cli_config_override_lease,
+            with_cli_config_override_lease_sync, with_cli_config_overrides,
+        };
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=sync-bound.ignore"])
+                .expect("parse override"),
+        );
+
+        // 1. Async task-local override is explicitly rebound into `read_cascaded_config_value_sync`'s OS thread.
+        let async_read = with_cli_config_overrides(Arc::clone(&overrides), async {
+            read_cascaded_config_value_sync("core.excludesFile")
+        })
+        .await;
+        assert_eq!(async_read.as_deref(), Some("sync-bound.ignore"));
+
+        // 2. Sync task-local lease is also explicitly rebound, and stops answering once revoked.
+        let lease = CliConfigOverrideLease::new(overrides);
+        let before_revoke = with_cli_config_override_lease_sync(Some(lease.clone()), || {
+            read_cascaded_config_value_sync("core.excludesFile")
+        });
+        assert_eq!(before_revoke.as_deref(), Some("sync-bound.ignore"));
+
+        lease.revoke();
+        let after_revoke = with_cli_config_override_lease(Some(lease), async {
+            read_cascaded_config_value_sync("core.excludesFile")
+        })
+        .await;
+        assert_ne!(after_revoke.as_deref(), Some("sync-bound.ignore"));
+    }
+
+    #[tokio::test]
+    async fn cfg11_cache_hit_bypass() {
+        use std::sync::Arc;
+
+        use crate::internal::{
+            config::{
+                CliConfigOverrides, ConfigKv, with_cli_config_override_lease,
+                with_cli_config_overrides,
+            },
+            db::create_database,
+            worktree_scope::{RequestScope, with_request_scope},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workdir = tmp.path().join("repo-bypass");
+        let dot_libra = workdir.join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join(DATABASE);
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create repo db");
+        ConfigKv::set_with_conn(&db, "core.excludesFile", "persisted.ignore", false)
+            .await
+            .expect("seed persisted excludesFile");
+        db.close().await.expect("close db");
+
+        let scope = RequestScope::resolve(workdir.clone()).expect("resolve scope");
+
+        // Warm CONFIG_PATH_CACHE with a non-override lookup.
+        let warmed = with_request_scope(Some(scope.clone()), async {
+            with_cli_config_override_lease(None, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(warmed, Some(workdir.join("persisted.ignore")));
+
+        // An active `-c` override MUST bypass the warmed cache entry.
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=override-hit.ignore"])
+                .expect("parse override"),
+        );
+        let overridden = with_request_scope(Some(scope), async {
+            with_cli_config_overrides(overrides, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(overridden, Some(workdir.join("override-hit.ignore")));
+    }
+
+    #[tokio::test]
+    async fn cfg11_cache_no_leak() {
+        use std::sync::Arc;
+
+        use crate::internal::{
+            config::{
+                CliConfigOverrides, ConfigKv, with_cli_config_override_lease,
+                with_cli_config_overrides,
+            },
+            db::create_database,
+            worktree_scope::{RequestScope, with_request_scope},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workdir = tmp.path().join("repo-noleak");
+        let dot_libra = workdir.join(".libra");
+        std::fs::create_dir_all(&dot_libra).expect("mkdir .libra");
+        let db_path = dot_libra.join(DATABASE);
+        let db = create_database(db_path.to_str().expect("utf8"))
+            .await
+            .expect("create repo db");
+        ConfigKv::set_with_conn(&db, "core.excludesFile", "clean-persisted.ignore", false)
+            .await
+            .expect("seed persisted excludesFile");
+        db.close().await.expect("close db");
+
+        let scope = RequestScope::resolve(workdir.clone()).expect("resolve scope");
+
+        // 1. Call WITH override first (even before any cache warm) — must NOT populate cache.
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=transient-override.ignore"])
+                .expect("parse override"),
+        );
+        let during = with_request_scope(Some(scope.clone()), async {
+            with_cli_config_overrides(overrides, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(during, Some(workdir.join("transient-override.ignore")));
+
+        // 2. Subsequent non-override call MUST observe the clean persisted value (no leak).
+        let after = with_request_scope(Some(scope.clone()), async {
+            with_cli_config_override_lease(None, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(after, Some(workdir.join("clean-persisted.ignore")));
+
+        // 3. Another override call after cache warm still overrides and does NOT overwrite cache.
+        let overrides2 = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=second-override.ignore"])
+                .expect("parse override 2"),
+        );
+        let during2 = with_request_scope(Some(scope.clone()), async {
+            with_cli_config_overrides(overrides2, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(during2, Some(workdir.join("second-override.ignore")));
+
+        let final_clean = with_request_scope(Some(scope), async {
+            with_cli_config_override_lease(None, async {
+                optional_cascaded_config_path("core.excludesFile", &workdir)
+            })
+            .await
+        })
+        .await;
+        assert_eq!(final_clean, Some(workdir.join("clean-persisted.ignore")));
     }
 }
 

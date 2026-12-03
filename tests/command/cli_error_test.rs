@@ -1505,3 +1505,134 @@ fn cfg28_apikey() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 Phase 2/Final (CO-15): Protected redaction & plain value echo
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg15_human_protected() {
+    const SENTINEL: &str = "CFG15_HUMAN_SECRET_9f2a1d";
+    let temp = tempdir().expect("tempdir");
+    init_cfg557_repo(temp.path());
+
+    for key in [
+        "auth.token.github",
+        "USER.PASSWORD",
+        "vault.roottoken",
+        "vault.roottoken_enc",
+        "core.objectformat",
+        "upgrade.mode",
+        "includeIf.onbranch:main.path",
+    ] {
+        let sep = format!("{key}={SENTINEL}");
+        let joined = format!("-c{key}={SENTINEL}");
+        let joined_eq = format!("-c={key}={SENTINEL}");
+
+        for args in [
+            vec!["-c", sep.as_str(), "status"],
+            vec![joined.as_str(), "status"],
+            vec![joined_eq.as_str(), "status"],
+        ] {
+            let output = run_libra(&args, temp.path());
+            assert_eq!(output.status.code(), Some(129), "args={args:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let (stderr, report) = parse_cli_error_stderr(&output.stderr);
+            assert_eq!(report.error_code, "LBR-CLI-002", "args={args:?}");
+            assert!(
+                !stdout.contains(SENTINEL),
+                "stdout leaked sentinel: {stdout}"
+            );
+            assert!(
+                !stderr.contains(SENTINEL),
+                "stderr leaked sentinel: {stderr}"
+            );
+            assert!(
+                stderr.contains("is protected"),
+                "expected fixed protected diagnostic for {args:?}; stderr={stderr}"
+            );
+        }
+    }
+
+    // Even a malformed short cluster carrying a protected key must not leak its value.
+    let bad_cluster = format!("-zcuser.password={SENTINEL}");
+    let out = run_libra(&[bad_cluster.as_str(), "status"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains(SENTINEL),
+        "stdout leaked sentinel: {stdout}"
+    );
+    assert!(
+        !stderr.contains(SENTINEL),
+        "stderr leaked sentinel: {stderr}"
+    );
+}
+
+#[test]
+fn cfg15_history_plain_value() {
+    let temp = tempdir().expect("tempdir");
+    init_cfg557_repo_with_commit(temp.path());
+
+    // Plain invalid history config (`commit.gpgSign`) retains existing human echo of plain value.
+    let out = run_libra(
+        &[
+            "-c",
+            "commit.gpgSign=INVALID_HIST_VAL_15",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "probe",
+            "--no-verify",
+        ],
+        temp.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "invalid commit.gpgSign override must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("INVALID_HIST_VAL_15") && stderr.contains("commit.gpgSign"),
+        "plain invalid history config override must retain human value echo; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg15_non_strict_plain_value() {
+    let temp = tempdir().expect("tempdir");
+    init_cfg557_repo_with_commit(temp.path());
+
+    // Plain invalid non-strict reader (`core.fileMode`) retains existing human echo.
+    let out_fm = run_libra(
+        &["-c", "core.fileMode=BAD_NS_BOOL_15", "status"],
+        temp.path(),
+    );
+    assert_eq!(out_fm.status.code(), Some(129));
+    let stderr_fm = String::from_utf8_lossy(&out_fm.stderr);
+    assert!(
+        stderr_fm.contains("BAD_NS_BOOL_15") && stderr_fm.contains("core.filemode"),
+        "non-strict core.fileMode invalid override must retain human value echo; stderr={stderr_fm}"
+    );
+
+    // Plain invalid `commit.verbose` retains existing human echo.
+    let out_cv = run_libra(
+        &[
+            "-c",
+            "commit.verbose=BAD_VERBOSE_15",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "probe",
+            "--no-verify",
+        ],
+        temp.path(),
+    );
+    assert!(!out_cv.status.success());
+    let stderr_cv = String::from_utf8_lossy(&out_cv.stderr);
+    assert!(
+        stderr_cv.contains("BAD_VERBOSE_15") && stderr_cv.contains("commit.verbose"),
+        "non-strict commit.verbose invalid override must retain human value echo; stderr={stderr_cv}"
+    );
+}

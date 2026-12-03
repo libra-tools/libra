@@ -9,15 +9,21 @@ use std::path::Path;
 use serde_json::Value;
 
 mod checkpoint;
+mod commit;
 mod repo;
 
 use super::{
+    output::EnvelopeOutcome,
     protocol::{
         ToolInvokeError, output_schema_with_error, tool_error_result, tool_success_result,
         value_matches_schema,
     },
     session::{DEFAULT_READONLY_ACTOR, McpWriteSession},
 };
+
+/// Optional post-redaction / post-truncation callback invoked by the MCP
+/// result envelope before re-measuring the full JSON-RPC response (MC-34).
+pub type ToolFinalizeFn = fn(EnvelopeOutcome, &mut Value, &Value);
 
 /// Server-derived read execution context passed into read tools.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +76,7 @@ pub struct Tool {
     pub read_only: bool,
     fixture: fn(&Path) -> ToolFixture,
     invoke: fn(&ToolContext<'_>, &Value) -> Result<Value, ToolInvokeError>,
+    finalize: Option<ToolFinalizeFn>,
 }
 
 fn write_tool_requires_session(
@@ -105,7 +112,14 @@ impl Tool {
             read_only: true,
             fixture,
             invoke,
+            finalize: None,
         }
+    }
+
+    /// Attach a post-redaction / post-truncation envelope finalize callback (MC-34).
+    pub fn with_finalize(mut self, finalize: ToolFinalizeFn) -> Self {
+        self.finalize = Some(finalize);
+        self
     }
 
     /// Register one write tool (only exposed when `--allow-write` is enabled).
@@ -129,6 +143,7 @@ impl Tool {
             read_only: false,
             fixture,
             invoke: write_tool_requires_session,
+            finalize: None,
         }
     }
 
@@ -159,6 +174,7 @@ pub fn registered_tools_for_mode(allow_write: bool) -> Vec<Tool> {
     ];
     if allow_write {
         tools.push(checkpoint::checkpoint_create_tool());
+        tools.push(commit::commit_tool());
     }
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {
@@ -170,12 +186,21 @@ pub fn registered_tools_for_mode(allow_write: bool) -> Vec<Tool> {
         tools.push(alloc_tool());
         tools.push(status_pause_tool());
         tools.push(bounded_diff_tool());
+        tools.push(finalize_test_tool());
         if allow_write {
             tools.push(test_repo_write_tool());
         }
     }
     tools.sort_by(|left, right| left.name.cmp(right.name));
     tools
+}
+
+/// Look up the optional envelope `finalize` callback for `name` (MC-34).
+pub fn finalize_fn_for_tool(name: &str, allow_write: bool) -> Option<ToolFinalizeFn> {
+    registered_tools_for_mode(allow_write)
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .and_then(|tool| tool.finalize)
 }
 
 pub fn tools_list_wire() -> Vec<Value> {
@@ -786,4 +811,117 @@ fn bounded_diff_invoke(
             })
     })?;
     Ok(result.0)
+}
+
+#[cfg(debug_assertions)]
+fn finalize_test_tool() -> Tool {
+    Tool::declare(
+        "libra_test_finalize",
+        "Test-only tool exercising envelope EnvelopeOutcome reporting and post-finalize re-measurement (MC-34). Hidden unless LIBRA_TEST=1.",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "text": {"type": "string"},
+                "pad": {"type": "integer"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "patch", "patch_omitted"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "patch": {"type": ["string", "null"]},
+                            "patch_omitted": {"type": "boolean"},
+                            "omitted_reason": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "outcome", "pad"],
+            "properties": {
+                "text": {"type": "string"},
+                "pad": {"type": "string"},
+                "truncated": {"type": "boolean"},
+                "files": {"type": "array"},
+                "outcome": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["redacted", "truncated"],
+                    "properties": {
+                        "redacted": {"type": "boolean"},
+                        "truncated": {"type": "boolean"}
+                    }
+                }
+            }
+        }),
+        finalize_test_fixture,
+        finalize_test_invoke,
+    )
+    .with_finalize(finalize_test_finalize)
+}
+
+#[cfg(debug_assertions)]
+fn finalize_test_fixture(_repo: &Path) -> ToolFixture {
+    ToolFixture::new(
+        serde_json::json!({"text": "clean", "pad": 0}),
+        serde_json::json!({"pad": -1}),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn finalize_test_invoke(
+    _ctx: &ToolContext<'_>,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    let text = arguments
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let pad = arguments.get("pad").and_then(Value::as_i64).unwrap_or(0);
+    if !(0..=262_144).contains(&pad) {
+        return Err(ToolInvokeError::invalid_params(
+            "pad must be from 0 through 262144",
+        ));
+    }
+    let mut payload = serde_json::json!({
+        "text": text,
+        "pad": "",
+        "outcome": {
+            "redacted": false,
+            "truncated": false
+        }
+    });
+    if let Some(files) = arguments.get("files").cloned()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("files".to_string(), files);
+        obj.insert("truncated".to_string(), Value::Bool(false));
+    }
+    Ok(payload)
+}
+
+#[cfg(debug_assertions)]
+fn finalize_test_finalize(outcome: EnvelopeOutcome, structured: &mut Value, arguments: &Value) {
+    let pad = arguments
+        .get("pad")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    if let Some(obj) = structured.as_object_mut() {
+        obj.insert(
+            "outcome".to_string(),
+            serde_json::json!({
+                "redacted": outcome.redacted,
+                "truncated": outcome.truncated,
+            }),
+        );
+        obj.insert("pad".to_string(), Value::String("x".repeat(pad)));
+    }
 }

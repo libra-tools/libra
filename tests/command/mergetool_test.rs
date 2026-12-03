@@ -662,3 +662,75 @@ fn mergetool_routes_index_publish() {
         "mergetool must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-03): `mergetool` prefix aggregate `-c` override gates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg03_reject_unknown_override() {
+    let repo = conflicted_repo();
+    let root = repo.path();
+    configure_cmd(root, "deferred", "printf 'must not run\\n' > \"$MERGED\"");
+
+    let output = run_libra_command(
+        &["-c", "mergetool.futureToolPreference=true", "mergetool"],
+        root,
+    );
+    assert!(
+        !output.status.success(),
+        "unknown mergetool.* -c override must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("mergetool.futureToolPreference' is not supported"),
+        "expected deferred mergetool config rejection, got:\n{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("conflict.txt"))
+            .expect("working tree")
+            .contains("<<<<<<<"),
+        "mergetool must not invoke configured tool when unknown override is rejected"
+    );
+}
+
+#[test]
+fn cfg03_supported_override() {
+    let repo = conflicted_repo();
+    let root = repo.path();
+
+    let output = run_libra_command(
+        &[
+            "-c",
+            "merge.tool=cli-tool",
+            "-c",
+            "mergetool.cli-tool.cmd=printf 'resolved by cli override\\n' > \"$MERGED\"",
+            "-c",
+            "mergetool.cli-tool.trustExitCode=true",
+            "-c",
+            "mergetool.keepBackup=false",
+            "mergetool",
+        ],
+        root,
+    );
+    assert_cli_success(&output, "mergetool with supported -c overrides");
+    assert_eq!(
+        std::fs::read_to_string(root.join("conflict.txt")).expect("resolved file"),
+        "resolved by cli override\n"
+    );
+
+    // None of the transient overrides may persist into local config.
+    for key in [
+        "merge.tool",
+        "mergetool.cli-tool.cmd",
+        "mergetool.cli-tool.trustExitCode",
+        "mergetool.keepBackup",
+    ] {
+        assert!(
+            !run_libra_command(&["config", "--local", "get", key], root)
+                .status
+                .success(),
+            "override {key} must not persist"
+        );
+    }
+}

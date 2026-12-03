@@ -2014,6 +2014,105 @@ async fn commit_create(
     let message = vcs::parse_commit_message(&request.params)?;
     let signoff = param_bool(&request.params, "signoff");
     let allow_empty = param_bool(&request.params, "allow_empty");
+    if ctx.source == super::ingress::BridgeSource::Mcp {
+        let params = request.params.as_ref().ok_or_else(|| {
+            BridgeError::invalid_params("MCP commit.create requires params object")
+        })?;
+        let expected_parent = match params.get("expected_head") {
+            Some(Value::Null) => vcs::ExpectedParent::Unborn,
+            Some(Value::String(oid)) => {
+                crate::internal::object_format::parse_repo_oid(oid).map_err(|_| {
+                    BridgeError::invalid_params(format!(
+                        "expected_head '{oid}' is not a valid object id"
+                    ))
+                })?;
+                vcs::ExpectedParent::Commit(oid.clone())
+            }
+            _ => {
+                return Err(BridgeError::invalid_params(
+                    "MCP commit.create requires 'expected_head' (OID string or null)",
+                ));
+            }
+        };
+        let expected_head_ref = match params.get("expected_head_ref") {
+            Some(Value::Null) => Some(vcs::HeadRef::Detached),
+            Some(Value::String(branch)) if !branch.is_empty() => {
+                Some(vcs::HeadRef::Branch(branch.clone()))
+            }
+            _ => {
+                return Err(BridgeError::invalid_params(
+                    "MCP commit.create requires 'expected_head_ref' (branch name or null)",
+                ));
+            }
+        };
+        let expected_tree = match params.get("expected_tree").and_then(Value::as_str) {
+            Some(oid) => crate::internal::object_format::parse_repo_oid(oid).map_err(|_| {
+                BridgeError::invalid_params(format!(
+                    "expected_tree '{oid}' is not a valid object id"
+                ))
+            })?,
+            None => {
+                return Err(BridgeError::invalid_params(
+                    "MCP commit.create requires 'expected_tree' (tree OID string)",
+                ));
+            }
+        };
+        let mut result = vcs::commit_create_for_mcp(
+            &message,
+            allow_empty,
+            expected_parent,
+            expected_head_ref,
+            Some(expected_tree),
+        )
+        .await?;
+        let commit = result
+            .get("commit")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BridgeError::internal("commit.create produced no commit id".to_string())
+            })?
+            .to_string();
+        let evidence_ids = evidence_ids(request);
+        let recorded = storage::finish_operation_unless_terminal_for_source(
+            &ctx.conn,
+            ctx.source,
+            operation_id,
+            "applied",
+            Some(&commit),
+            now_ms(),
+        )
+        .await
+        .map_err(|error| {
+            vcs::internal_hiding_host_paths(
+                &format!("commit.create published {commit} but could not record it"),
+                error,
+            )
+        })?;
+        if !recorded {
+            return replay_durable_operation(ctx, operation_id, "commit.create", session_id)
+                .await?
+                .ok_or_else(|| {
+                    BridgeError::internal(
+                        "commit.create result write was rejected without a durable outcome",
+                    )
+                    .retryable()
+                });
+        }
+        record_association_links(
+            ctx,
+            session,
+            session_id,
+            operation_id,
+            "commit",
+            &commit,
+            &evidence_ids,
+        )
+        .await?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("session_id".to_string(), json!(session_id));
+        }
+        return Ok(result);
+    }
     // The claim is held for the whole execution, so a replay in another
     // process cannot answer for a live operation. The pause seam runs before
     // the claim, so a test can finalize an operation whose executor has not

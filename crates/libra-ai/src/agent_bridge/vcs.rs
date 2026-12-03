@@ -458,7 +458,37 @@ pub(crate) async fn diff_data_bounded(
         .run_diff_for_service_bounded(req, snapshot)
         .await
         .map_err(map_diff_error)?;
+    format_bounded_diff_output(mode, limit, output)
+}
 
+/// Bounded staged-diff variant bound to a pre-captured `(head, index)` snapshot
+/// (plan-20261019 MC-27).
+pub(crate) async fn diff_staged_snapshot_bounded(
+    head: Option<(ObjectHash, git_internal::internal::object::tree::Tree)>,
+    index: git_internal::internal::index::Index,
+    paths: Vec<String>,
+    limit: usize,
+) -> Result<(Value, Vec<Value>), BridgeError> {
+    for path in &paths {
+        canonicalize_existing_spelling(path)?;
+    }
+    if util::require_repo().is_err() {
+        return Err(map_diff_error(BridgeDiffError::NotInRepo));
+    }
+    let vcs_port =
+        bridge_vcs_port().map_err(|error| internal_hiding_host_paths("diff.get", error))?;
+    let output = vcs_port
+        .run_diff_index_snapshot(head, index, paths)
+        .await
+        .map_err(map_diff_error)?;
+    format_bounded_diff_output(DiffMode::Staged, limit, output)
+}
+
+fn format_bounded_diff_output(
+    mode: DiffMode,
+    limit: usize,
+    output: super::vcs_port::BridgeDiffOutput,
+) -> Result<(Value, Vec<Value>), BridgeError> {
     let mut warnings: Vec<Value> = Vec::new();
     let total_files = output.files.len();
     let mut budget = MAX_DIFF_PATCH_BYTES;
@@ -751,7 +781,54 @@ fn map_commit_port_error(error: BridgeCommitError) -> BridgeError {
         BridgeCommitError::BridgeFenceChanged => BridgeError::stale_fence(
             "stale_state: repository state changed before commit publication; refresh and retry",
         ),
+        BridgeCommitError::HookRefused(hook) => BridgeError::denied(format!(
+            "hooks_present: repository hook '{hook}' refused by MCP hook policy; run `libra commit` in your terminal instead"
+        ))
+        .resource("hooks_present"),
         other => internal_hiding_host_paths("commit.create", other),
+    }
+}
+
+/// Pre-check runnable commit-lifecycle hooks before MCP commit execution (MC-08 / MC-23).
+///
+/// Fails closed if any runnable commit hook (`pre-commit`, `prepare-commit-msg`,
+/// `commit-msg`, `post-commit`) exists or if hook inspection fails. Never writes
+/// to the repository or spawns any hook process.
+pub fn precheck_mcp_commit_hooks() -> Result<(), BridgeError> {
+    let vcs_port =
+        bridge_vcs_port().map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+    match vcs_port.runnable_commit_hooks() {
+        Ok(hooks) if hooks.is_empty() => Ok(()),
+        Ok(hooks) => Err(BridgeError::denied(format!(
+            "hooks_present: repository has runnable commit hooks ({}); MCP does not execute repository hooks — run `libra commit` in your terminal instead",
+            hooks.join(", ")
+        ))
+        .resource("hooks_present")),
+        Err(detail) => Err(BridgeError::denied(format!(
+            "hooks_present: failed to inspect repository commit hooks ({detail}); refusing MCP commit"
+        ))
+        .resource("hooks_present")),
+    }
+}
+
+fn maybe_pause_commit_after_hook_precheck() {
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var("LIBRA_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let Ok(ready_path) = std::env::var("LIBRA_MCP_TEST_COMMIT_AFTER_HOOK_PRECHECK_READY_FILE")
+        else {
+            return;
+        };
+        let Ok(go_path) = std::env::var("LIBRA_MCP_TEST_COMMIT_AFTER_HOOK_PRECHECK_GO_FILE") else {
+            return;
+        };
+        let _ = std::fs::write(&ready_path, b"ready\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(&go_path).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -792,12 +869,13 @@ fn check_fenced_commit_precondition(
 async fn run_commit_via_port(
     vcs_port: &dyn BridgeVcsPort,
     req: BridgeCommitRequest,
+    include_post_commit_skipped: bool,
 ) -> Result<Value, BridgeError> {
     let output = vcs_port
         .run_commit(req)
         .await
         .map_err(map_commit_port_error)?;
-    Ok(json!({
+    let mut payload = json!({
         "commit": output.commit,
         "short_id": output.short_id,
         "subject": output.subject,
@@ -806,7 +884,14 @@ async fn run_commit_via_port(
         "root_commit": output.root_commit,
         "signoff": output.signoff,
         "signed": output.signed
-    }))
+    });
+    if include_post_commit_skipped && let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "post_commit_skipped".to_string(),
+            Value::Bool(output.post_commit_skipped),
+        );
+    }
+    Ok(payload)
 }
 
 pub async fn commit_create_unguarded(
@@ -823,28 +908,22 @@ pub async fn commit_create_unguarded(
         expected_parent: None,
         expected_head_ref: None,
         expected_tree: None,
+        refuse_hooks: false,
     };
 
     // Bridge callers provide a task-scoped fence. `run_commit` runs configured
     // hooks first, then takes the exclusive repository lock and rechecks that
     // fence before writing trees, objects, or refs.
-    run_commit_via_port(vcs_port, req).await
+    run_commit_via_port(vcs_port, req, false).await
 }
 
-/// Create a commit fenced atomically by expected parent (commit OID or unborn
-/// branch), optional expected HEAD symbolic reference, and optional expected
-/// staged tree OID (MC-18, MC-24, MC-43, MC-28).
-///
-/// The preconditions are checked at entry and re-checked atomically inside
-/// `commit`'s ref/reflog transaction (`update_head_and_reflog`) and before
-/// writing the commit object (`expected_tree`). Any mismatch maps to
-/// `BridgeError::stale_fence` (`LBR-AGENT-038`) with zero ref or reflog writes.
-pub async fn commit_create_fenced(
+async fn commit_create_fenced_inner(
     message: &str,
     allow_empty: bool,
     expected_parent: ExpectedParent,
     expected_head_ref: Option<HeadRef>,
     expected_tree: Option<ObjectHash>,
+    refuse_hooks: bool,
 ) -> Result<Value, BridgeError> {
     let storage = util::try_get_storage_path(None).map_err(|_| {
         BridgeError::scope_mismatch("not_a_repository: fenced commit needs Libra storage")
@@ -865,6 +944,24 @@ pub async fn commit_create_fenced(
         expected_head_ref.as_ref(),
     )?;
 
+    if let Some(expected_tree_id) = expected_tree {
+        let index_path = crate::utils::path::try_index()
+            .map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+        let index = if index_path.exists() {
+            git_internal::internal::index::Index::load(&index_path)
+                .map_err(|error| internal_hiding_host_paths("commit.create", error))?
+        } else {
+            git_internal::internal::index::Index::new()
+        };
+        let actual_tree = crate::internal::tree_plumbing::compute_tree_id_from_index(&index)
+            .map_err(|error| internal_hiding_host_paths("commit.create", error))?;
+        if actual_tree != expected_tree_id {
+            return Err(BridgeError::stale_fence(
+                "stale_state: staged index tree changed before commit publication; refresh and retry",
+            ));
+        }
+    }
+
     let vcs_port =
         bridge_vcs_port().map_err(|error| internal_hiding_host_paths("commit.create", error))?;
     let req = BridgeCommitRequest {
@@ -874,8 +971,76 @@ pub async fn commit_create_fenced(
         expected_parent: Some(expected_parent),
         expected_head_ref,
         expected_tree,
+        refuse_hooks,
     };
-    run_commit_via_port(vcs_port, req).await
+    run_commit_via_port(vcs_port, req, true).await
+}
+
+/// Create a commit fenced atomically by expected parent (commit OID or unborn
+/// branch), optional expected HEAD symbolic reference, and optional expected
+/// staged tree OID (MC-18, MC-24, MC-43, MC-28).
+///
+/// The preconditions are checked at entry and re-checked atomically inside
+/// `commit`'s ref/reflog transaction (`update_head_and_reflog`) and before
+/// writing the commit object (`expected_tree`). Any mismatch maps to
+/// `BridgeError::stale_fence` (`LBR-AGENT-038`) with zero ref or reflog writes.
+pub async fn commit_create_fenced(
+    message: &str,
+    allow_empty: bool,
+    expected_parent: ExpectedParent,
+    expected_head_ref: Option<HeadRef>,
+    expected_tree: Option<ObjectHash>,
+) -> Result<Value, BridgeError> {
+    commit_create_fenced_inner(
+        message,
+        allow_empty,
+        expected_parent,
+        expected_head_ref,
+        expected_tree,
+        false,
+    )
+    .await
+}
+
+/// Execute a fenced commit under `HookPolicy::Refuse` after `precheck_mcp_commit_hooks`
+/// has already succeeded (MC-08).
+pub async fn commit_create_fenced_refusing_hooks(
+    message: &str,
+    allow_empty: bool,
+    expected_parent: ExpectedParent,
+    expected_head_ref: Option<HeadRef>,
+    expected_tree: Option<ObjectHash>,
+) -> Result<Value, BridgeError> {
+    maybe_pause_commit_after_hook_precheck();
+    commit_create_fenced_inner(
+        message,
+        allow_empty,
+        expected_parent,
+        expected_head_ref,
+        expected_tree,
+        true,
+    )
+    .await
+}
+
+/// MCP commit execution path (MC-08): pre-checks runnable commit hooks with
+/// zero writes, then runs `commit_create_fenced` under `HookPolicy::Refuse`.
+pub async fn commit_create_for_mcp(
+    message: &str,
+    allow_empty: bool,
+    expected_parent: ExpectedParent,
+    expected_head_ref: Option<HeadRef>,
+    expected_tree: Option<ObjectHash>,
+) -> Result<Value, BridgeError> {
+    precheck_mcp_commit_hooks()?;
+    commit_create_fenced_refusing_hooks(
+        message,
+        allow_empty,
+        expected_parent,
+        expected_head_ref,
+        expected_tree,
+    )
+    .await
 }
 
 /// Validate a `commit.create` message param.
@@ -1676,6 +1841,10 @@ mod tests {
                 Err(BridgeCommitError::BridgeFenceChanged)
             }
 
+            fn runnable_commit_hooks(&self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+
             async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String> {
                 Err("unused".to_string())
             }
@@ -1764,6 +1933,15 @@ mod tests {
                 Err(BridgeDiffError::Other("unused".to_string()))
             }
 
+            async fn run_diff_index_snapshot(
+                &self,
+                _head: Option<(ObjectHash, git_internal::internal::object::tree::Tree)>,
+                _index: Index,
+                _paths: Vec<String>,
+            ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+                Err(BridgeDiffError::Other("unused".to_string()))
+            }
+
             async fn run_restore_checked(&self, _req: BridgeRestoreRequest) -> anyhow::Result<()> {
                 anyhow::bail!("unused")
             }
@@ -1789,7 +1967,9 @@ mod tests {
                 expected_parent: Some(ExpectedParent::Commit("a".repeat(40))),
                 expected_head_ref: Some(HeadRef::Branch("main".to_string())),
                 expected_tree: None,
+                refuse_hooks: false,
             },
+            true,
         )
         .await
         .expect_err("BridgeFenceChanged must map to stale_fence");

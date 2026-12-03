@@ -1725,3 +1725,343 @@ fn switch_orphan_same_refs_unchanged() {
     );
     assert_eq!(after.stdout, before.stdout);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-30): `switch` `-c checkout.defaultRemote` & `checkout.guess`
+// ---------------------------------------------------------------------------
+
+struct DualRemoteSwitchFixture {
+    repo: tempfile::TempDir,
+    origin_commit: String,
+    upstream_commit: String,
+}
+
+fn setup_cfg30_dual_remote_fixture() -> DualRemoteSwitchFixture {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Commit on distinct origin-tip branch.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "origin-tip"], p),
+        "switch -c origin-tip",
+    );
+    std::fs::write(p.join("origin.txt"), "from origin\n").expect("write origin.txt");
+    assert_cli_success(&run_libra_command(&["add", "origin.txt"], p), "add origin");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "origin commit", "--no-verify"], p),
+        "commit origin",
+    );
+    let origin_out = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&origin_out, "rev-parse origin");
+    let origin_commit = String::from_utf8_lossy(&origin_out.stdout)
+        .trim()
+        .to_string();
+
+    // Commit on distinct upstream-tip branch from main.
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "upstream-tip"], p),
+        "switch -c upstream-tip",
+    );
+    std::fs::write(p.join("upstream.txt"), "from upstream\n").expect("write upstream.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "upstream.txt"], p),
+        "add upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "upstream commit", "--no-verify"], p),
+        "commit upstream",
+    );
+    let upstream_out = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&upstream_out, "rev-parse upstream");
+    let upstream_commit = String::from_utf8_lossy(&upstream_out.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        origin_commit, upstream_commit,
+        "dual-remote fixture must point remotes at distinct commits"
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch to main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "origin-tip"], p),
+        "delete origin-tip",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "upstream-tip"], p),
+        "delete upstream-tip",
+    );
+
+    for (remote, commit) in [("origin", &origin_commit), ("upstream", &upstream_commit)] {
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "remote",
+                    "add",
+                    remote,
+                    &format!("https://example.com/{remote}.git"),
+                ],
+                p,
+            ),
+            "add remote",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/{remote}/feature"),
+                    commit,
+                ],
+                p,
+            ),
+            "update remote tracking ref",
+        );
+    }
+
+    DualRemoteSwitchFixture {
+        repo,
+        origin_commit,
+        upstream_commit,
+    }
+}
+
+#[test]
+fn cfg30_override_target() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    let out = run_libra_command(
+        &["-c", "checkout.defaultRemote=upstream", "switch", "feature"],
+        p,
+    );
+    assert_cli_success(&out, "-c checkout.defaultRemote=upstream switch feature");
+
+    let head = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    assert_eq!(
+        head_sha, fixture.upstream_commit,
+        "switch must check out the commit belonging to the overridden remote"
+    );
+    assert_ne!(head_sha, fixture.origin_commit);
+    assert!(p.join("upstream.txt").exists());
+    assert!(!p.join("origin.txt").exists());
+}
+
+#[test]
+fn cfg30_override_upstream() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    let out = run_libra_command(
+        &["-c", "checkout.defaultRemote=upstream", "switch", "feature"],
+        p,
+    );
+    assert_cli_success(&out, "-c checkout.defaultRemote=upstream switch feature");
+
+    let remote = run_libra_command(&["config", "get", "branch.feature.remote"], p);
+    assert_cli_success(&remote, "config get branch.feature.remote");
+    assert_eq!(
+        String::from_utf8_lossy(&remote.stdout).trim(),
+        "upstream",
+        "newly created branch upstream remote must match overridden defaultRemote"
+    );
+
+    let merge = run_libra_command(&["config", "get", "branch.feature.merge"], p);
+    assert_cli_success(&merge, "config get branch.feature.merge");
+    assert_eq!(
+        String::from_utf8_lossy(&merge.stdout).trim(),
+        "refs/heads/feature"
+    );
+}
+
+#[test]
+fn cfg30_last_wins() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    let out = run_libra_command(
+        &[
+            "-c",
+            "checkout.defaultRemote=origin",
+            "-c",
+            "CHECKOUT.DEFAULTREMOTE=upstream",
+            "switch",
+            "feature",
+        ],
+        p,
+    );
+    assert_cli_success(&out, "repeated -c checkout.defaultRemote switch feature");
+
+    let head = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        fixture.upstream_commit,
+        "last override must win"
+    );
+    let remote = run_libra_command(&["config", "get", "branch.feature.remote"], p);
+    assert_cli_success(&remote, "branch.feature.remote");
+    assert_eq!(String::from_utf8_lossy(&remote.stdout).trim(), "upstream");
+}
+
+#[test]
+fn cfg30_no_persistence() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    // Case 1: no persisted checkout.defaultRemote -> remains absent after switch.
+    let out = run_libra_command(
+        &["-c", "checkout.defaultRemote=upstream", "switch", "feature"],
+        p,
+    );
+    assert_cli_success(&out, "-c checkout.defaultRemote=upstream switch feature");
+    let persisted = run_libra_command(&["config", "--local", "get", "checkout.defaultRemote"], p);
+    assert!(
+        !persisted.status.success(),
+        "override must not persist checkout.defaultRemote into local config"
+    );
+
+    // Case 2: persisted value (`origin`) stays intact after overriding with `upstream`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "feature"], p),
+        "delete feature",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "checkout.defaultRemote", "origin"], p),
+        "persist checkout.defaultRemote=origin",
+    );
+    let out2 = run_libra_command(
+        &["-c", "checkout.defaultRemote=upstream", "switch", "feature"],
+        p,
+    );
+    assert_cli_success(&out2, "override over persisted defaultRemote");
+    let persisted_after =
+        run_libra_command(&["config", "--local", "get", "checkout.defaultRemote"], p);
+    assert_cli_success(&persisted_after, "read persisted checkout.defaultRemote");
+    assert_eq!(
+        String::from_utf8_lossy(&persisted_after.stdout).trim(),
+        "origin",
+        "persisted checkout.defaultRemote must remain unchanged"
+    );
+}
+
+#[test]
+fn cfg30_empty_shadows() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    // Persist a valid defaultRemote first.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "checkout.defaultRemote", "upstream"], p),
+        "persist checkout.defaultRemote=upstream",
+    );
+
+    // Present-empty override shadows the persisted remote and falls into AmbiguousGuessRemote (128).
+    let out = run_libra_command(&["-c", "checkout.defaultRemote=", "switch", "feature"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "present-empty checkout.defaultRemote must fail with AmbiguousGuessRemote (128); stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("matched multiple remote-tracking branches"),
+        "expected AmbiguousGuessRemote diagnostic, got: {stderr}"
+    );
+    let branches = run_libra_command(&["branch", "--list"], p);
+    assert_cli_success(&branches, "branch --list");
+    assert!(
+        !String::from_utf8_lossy(&branches.stdout).contains("feature"),
+        "ambiguous switch must not create local feature branch"
+    );
+}
+
+#[test]
+fn cfg30_no_guess() {
+    let fixture = setup_cfg30_dual_remote_fixture();
+    let p = fixture.repo.path();
+
+    let out = run_libra_command(
+        &[
+            "-c",
+            "checkout.defaultRemote=upstream",
+            "-c",
+            "checkout.guess=true",
+            "switch",
+            "--no-guess",
+            "feature",
+        ],
+        p,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "--no-guess must take precedence over -c overrides; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let branches = run_libra_command(&["branch", "--list"], p);
+    assert_cli_success(&branches, "branch --list");
+    assert!(
+        !String::from_utf8_lossy(&branches.stdout).contains("feature"),
+        "--no-guess must not create feature branch"
+    );
+}
+
+#[test]
+fn cfg30_guess_false_disables() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let head = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head, "rev-parse HEAD");
+    let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", "https://example.com/origin.git"],
+            p,
+        ),
+        "add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/guessed", &head_sha], p),
+        "add remote tracking branch",
+    );
+    // Persist checkout.guess=true to confirm `-c checkout.guess=false` shadows it.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "checkout.guess", "true"], p),
+        "persist checkout.guess=true",
+    );
+
+    let disabled = run_libra_command(&["-c", "checkout.guess=false", "switch", "guessed"], p);
+    assert_eq!(
+        disabled.status.code(),
+        Some(129),
+        "-c checkout.guess=false must disable DWIM guessing; stderr={}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    let branches = run_libra_command(&["branch", "--list"], p);
+    assert_cli_success(&branches, "branch --list");
+    assert!(
+        !String::from_utf8_lossy(&branches.stdout).contains("guessed"),
+        "disabled guess must not create local guessed branch"
+    );
+
+    // Malformed checkout.guess override keeps existing invalid configuration error contract.
+    let malformed = run_libra_command(&["-c", "checkout.guess=notabool", "switch", "guessed"], p);
+    assert!(!malformed.status.success());
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(
+        stderr.contains("invalid checkout.guess configuration") && stderr.contains("LBR-CLI-002"),
+        "malformed checkout.guess override must preserve error contract; stderr={stderr}"
+    );
+}

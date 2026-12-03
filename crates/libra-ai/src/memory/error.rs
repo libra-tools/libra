@@ -6,6 +6,10 @@ use thiserror::Error;
 pub enum MemoryError {
     #[error("memory projection error: {0}")]
     Projection(String),
+    #[error("invalid memory search query: {0}")]
+    InvalidSearchQuery(String),
+    #[error("memory FTS5 search unavailable: {0}")]
+    FtsUnavailable(String),
     #[error("git object error: {0}")]
     Git(#[from] git_internal::errors::GitError),
     #[error("change store error: {0}")]

@@ -344,6 +344,12 @@ pub enum StableErrorCode {
     /// `libra memory show <id>` was given an `episode_id` that is absent from
     /// the current window projection (GC-DM-01; identity is ADR-DM-01).
     MemoryEpisodeNotFound,
+    /// `libra memory search` query was empty, contained a NUL byte, or exceeded
+    /// the DM-08 query bounds (4 KiB total, 256 B per term, or 32 terms max).
+    MemorySearchQueryInvalid,
+    /// SQLite FTS5 full-text search index is unavailable for this repository or
+    /// runtime (`ADR-DM-06`, `DM-08`); other `libra memory` subcommands stay usable.
+    MemoryFtsUnavailable,
     /// The realtime capture queue cannot accept another durable envelope.
     /// `041`..`045` stay reserved for the capture-push plan.
     CaptureQueueFull,
@@ -431,6 +437,8 @@ impl StableErrorCode {
             Self::UpgradeSettingsInvalid => "LBR-UPGRADE-001",
             Self::MemoryProjectionStale => "LBR-MEMORY-001",
             Self::MemoryEpisodeNotFound => "LBR-MEMORY-002",
+            Self::MemorySearchQueryInvalid => "LBR-MEMORY-003",
+            Self::MemoryFtsUnavailable => "LBR-MEMORY-004",
             Self::CaptureQueueFull => "LBR-AGENT-046",
             Self::CaptureDatabaseBusy => "LBR-AGENT-047",
             Self::CaptureSchemaTooNew => "LBR-AGENT-048",
@@ -457,7 +465,8 @@ impl StableErrorCode {
             | Self::WorktreeCursorInvalid
             | Self::WorktreeScopeCorrupt
             | Self::MemoryProjectionStale
-            | Self::MemoryEpisodeNotFound => CliErrorCategory::Repo,
+            | Self::MemoryEpisodeNotFound
+            | Self::MemoryFtsUnavailable => CliErrorCategory::Repo,
             Self::ConfigSchemaFuture
             | Self::UpgradeSettingsInvalid
             | Self::CloudNotConfigured => CliErrorCategory::Config,
@@ -475,7 +484,9 @@ impl StableErrorCode {
                 CliErrorCategory::Internal
             }
             Self::WarningEmitted => CliErrorCategory::Warning,
-            Self::AddNothingStaged | Self::MergeShortlogScanLimitExceeded => CliErrorCategory::Cli,
+            Self::AddNothingStaged
+            | Self::MergeShortlogScanLimitExceeded
+            | Self::MemorySearchQueryInvalid => CliErrorCategory::Cli,
             Self::BisectNotActive | Self::BisectNoCandidates => CliErrorCategory::Repo,
             // Obliteration: not-found/packed are object-state (Repo); the
             // confirmation refusal is a Conflict-style block against an
@@ -713,6 +724,12 @@ impl StableErrorCode {
             }
             Self::MemoryEpisodeNotFound => {
                 "The requested memory episode id is absent from the current window projection."
+            }
+            Self::MemorySearchQueryInvalid => {
+                "The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max)."
+            }
+            Self::MemoryFtsUnavailable => {
+                "The SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available."
             }
             Self::MergeShortlogScanLimitExceeded => {
                 "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
@@ -2337,6 +2354,8 @@ mod tests {
             (StableErrorCode::WorktreeScopeCorrupt, "LBR-WORKTREE-002"),
             (StableErrorCode::MemoryProjectionStale, "LBR-MEMORY-001"),
             (StableErrorCode::MemoryEpisodeNotFound, "LBR-MEMORY-002"),
+            (StableErrorCode::MemorySearchQueryInvalid, "LBR-MEMORY-003"),
+            (StableErrorCode::MemoryFtsUnavailable, "LBR-MEMORY-004"),
             (StableErrorCode::CaptureQueueFull, "LBR-AGENT-046"),
             (StableErrorCode::CaptureDatabaseBusy, "LBR-AGENT-047"),
             (StableErrorCode::CaptureSchemaTooNew, "LBR-AGENT-048"),
@@ -2412,6 +2431,14 @@ mod tests {
         );
         assert_eq!(
             StableErrorCode::MemoryEpisodeNotFound.category(),
+            CliErrorCategory::Repo,
+        );
+        assert_eq!(
+            StableErrorCode::MemorySearchQueryInvalid.category(),
+            CliErrorCategory::Cli,
+        );
+        assert_eq!(
+            StableErrorCode::MemoryFtsUnavailable.category(),
             CliErrorCategory::Repo,
         );
         assert_eq!(

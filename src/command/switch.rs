@@ -661,6 +661,21 @@ async fn resolve_guess_enabled(guess: bool, no_guess: bool) -> Result<bool, Swit
     if guess {
         return Ok(true);
     }
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("checkout.guess")
+    {
+        return match entry.value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(true),
+            "false" | "no" | "off" | "0" => Ok(false),
+            _ => Err(SwitchError::DelegatedCli(
+                CliError::fatal(format!(
+                    "invalid checkout.guess configuration: invalid value '{}' for key 'checkout.guess': expected bool (true/false)",
+                    entry.value
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("set checkout.guess to a boolean (true/false)."),
+            )),
+        };
+    }
     let val = match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
         SwitchError::DelegatedCli(
             CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::IoReadFailed),
@@ -695,6 +710,11 @@ async fn resolve_guess_enabled(guess: bool, no_guess: bool) -> Result<bool, Swit
 /// Read `checkout.defaultRemote`, used to break ties when several remotes carry
 /// a branch with the guessed name.
 async fn read_checkout_default_remote() -> Result<Option<String>, SwitchError> {
+    if let Some(entry) =
+        crate::internal::config::current_cli_config_override_last("checkout.defaultRemote")
+    {
+        return Ok(Some(entry.value));
+    }
     match ConfigKv::get("checkout.defaultRemote").await {
         Ok(entry) => Ok(entry.map(|e| e.value)),
         Err(err) => Err(SwitchError::DelegatedCli(

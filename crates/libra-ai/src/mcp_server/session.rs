@@ -37,7 +37,11 @@ use super::{
 use crate::internal::ai::agent_bridge::{ingress::BridgeSource, storage as bridge_storage};
 use crate::{
     internal::{
-        ai::agent_bridge::vcs_port::{BridgeCommitRequest, bridge_vcs_port},
+        ai::agent_bridge::{
+            authorization as bridge_auth,
+            vcs::{self, ExpectedParent, HeadRef},
+            vcs_port::{BridgeCommitRequest, bridge_vcs_port},
+        },
         head::Head,
     },
     storage::StorageBackendKind,
@@ -321,6 +325,16 @@ impl McpWriteSession {
             match name.as_str() {
                 "libra_checkpoint_create" => {
                     execute_checkpoint_create(
+                        &pinned_storage,
+                        &repository_id,
+                        &actor,
+                        &bridge_session_id,
+                        &args,
+                    )
+                    .await
+                }
+                "libra_commit" => {
+                    execute_commit(
                         &pinned_storage,
                         &repository_id,
                         &actor,
@@ -747,6 +761,231 @@ fn checkpoint_result_value(
     })
 }
 
+async fn execute_commit(
+    pinned_storage: &PinnedStorageRoot,
+    repository_id: &str,
+    actor: &str,
+    bridge_session_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    let storage = pinned_storage.path();
+    let client_op_id = parse_client_operation_id(arguments)?;
+    let durable_op_id = durable_operation_id(actor, &client_op_id);
+    let message = vcs::parse_commit_message(&Some(arguments.clone()))
+        .map_err(|err| ToolInvokeError::invalid_params(err.message))?;
+
+    let (expected_parent, expected_head_val) = match arguments.get("expected_head") {
+        Some(Value::Null) => (ExpectedParent::Unborn, Value::Null),
+        Some(Value::String(oid)) => {
+            crate::internal::object_format::parse_repo_oid(oid).map_err(|_| {
+                ToolInvokeError::invalid_params(format!(
+                    "expected_head '{oid}' is not a valid object id"
+                ))
+            })?;
+            (
+                ExpectedParent::Commit(oid.clone()),
+                Value::String(oid.clone()),
+            )
+        }
+        _ => {
+            return Err(ToolInvokeError::invalid_params(
+                "libra_commit requires 'expected_head' (commit OID string or null)",
+            ));
+        }
+    };
+    let (expected_head_ref, expected_head_ref_val) = match arguments.get("expected_head_ref") {
+        Some(Value::Null) => (HeadRef::Detached, Value::Null),
+        Some(Value::String(branch)) if !branch.is_empty() => (
+            HeadRef::Branch(branch.clone()),
+            Value::String(branch.clone()),
+        ),
+        _ => {
+            return Err(ToolInvokeError::invalid_params(
+                "libra_commit requires 'expected_head_ref' (branch name or null)",
+            ));
+        }
+    };
+    let (expected_tree, expected_tree_str) =
+        match arguments.get("expected_tree").and_then(Value::as_str) {
+            Some(oid) => {
+                let parsed = crate::internal::object_format::parse_repo_oid(oid).map_err(|_| {
+                    ToolInvokeError::invalid_params(format!(
+                        "expected_tree '{oid}' is not a valid object id"
+                    ))
+                })?;
+                (parsed, oid.to_string())
+            }
+            None => {
+                return Err(ToolInvokeError::invalid_params(
+                    "libra_commit requires 'expected_tree' (staged tree OID string)",
+                ));
+            }
+        };
+    let allow_empty = match arguments.get("allow_empty") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ToolInvokeError::invalid_params(
+                "allow_empty must be a boolean",
+            ));
+        }
+    };
+
+    // Check existing operation/intent BEFORE acquiring the repo lock so replays
+    // return the original commit id and quarantine/digest conflicts fail fast.
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await? {
+        if existing.operation.status == "quarantined" {
+            return Err(ToolInvokeError::denied(
+                "operation is quarantined after an interrupted commit; inspect repository state and issue a new operation_id",
+            ));
+        }
+        let Some(intent) = existing.intent else {
+            return Err(ToolInvokeError::denied(
+                "operation exists without an intent record; inspect repository state and issue a new operation_id",
+            ));
+        };
+        let intent_value: Value = serde_json::from_str(&intent.request_json).map_err(|_| {
+            ToolInvokeError::internal("stored MCP intent request_json is not valid JSON")
+        })?;
+        let stored_client_args = intent_value
+            .get("client_args")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if intent.tool != "libra_commit" || &stored_client_args != arguments {
+            return Err(ToolInvokeError::digest_conflict(
+                "operation_id was previously used with different tool or parameters",
+            ));
+        }
+        if existing.operation.status == "applied"
+            && let Some(result_json) = intent.result_json
+        {
+            let value: Value = serde_json::from_str(&result_json).map_err(|_| {
+                ToolInvokeError::internal("stored MCP intent result_json is not valid JSON")
+            })?;
+            return Ok(value);
+        }
+        return Err(ToolInvokeError::denied(
+            "operation is not replayable in its current state; issue a new operation_id",
+        ));
+    }
+
+    // Operator-injected approval for `--allow-write --actor <actor>` (ADR-MC-06 / MC-08 AC-14).
+    let approval_json = json!({
+        "approver": format!("operator:--allow-write:{actor}"),
+        "decision": "approved",
+    });
+    let bridge_params = json!({
+        "allow_empty": allow_empty,
+        "approval": approval_json,
+        "expected_head": expected_head_val,
+        "expected_head_ref": expected_head_ref_val,
+        "expected_tree": expected_tree_str,
+        "message": message,
+        "operation_id": durable_op_id,
+        "session_id": bridge_session_id,
+    });
+    let parsed_approval = bridge_auth::Approval::from_params(&Some(bridge_params.clone()))
+        .transpose()
+        .map_err(|err| ToolInvokeError::invalid_params(err.message))?;
+    bridge_auth::enforce("commit.create", parsed_approval.as_ref())
+        .map_err(|err| ToolInvokeError::denied(err.message))?;
+
+    let request_value = json!({
+        "bridge_params": bridge_params,
+        "client_args": arguments,
+        "method": "commit.create",
+    });
+    let request_json = serde_json::to_string(&request_value)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize canonical commit request"))?;
+    if request_json.len() > MAX_INTENT_PAYLOAD_BYTES {
+        return Err(ToolInvokeError::payload_too_large(format!(
+            "canonical MCP write request exceeds {MAX_INTENT_PAYLOAD_BYTES} UTF-8 bytes"
+        )));
+    }
+    let bridge_params_str = serde_json::to_string(&bridge_params)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize bridge params for digest"))?;
+    let params_digest = sha256_hex(bridge_params_str.as_bytes());
+
+    let _repo_lock = acquire_repo_lock_for_storage(pinned_storage)?;
+
+    // Hook pre-check BEFORE admitting or mutating anything: any runnable commit
+    // hook refuses immediately with LBR-AGENT-035 (reason = "hooks_present") and
+    // zero repository or MCP store writes (MC-08 AC-16..20).
+    if let Err(err) = vcs::precheck_mcp_commit_hooks() {
+        return Err(ToolInvokeError::denied_reason("hooks_present", err.message));
+    }
+
+    admit_fresh_write_operation(
+        storage,
+        &AdmitWriteInput {
+            repository_id,
+            actor,
+            bridge_session_id,
+            durable_op_id: &durable_op_id,
+            tool: "libra_commit",
+            method: "commit.create",
+            params_digest: &params_digest,
+            request_json: &request_json,
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+
+    let commit_result = vcs::commit_create_fenced_refusing_hooks(
+        &message,
+        allow_empty,
+        expected_parent,
+        Some(expected_head_ref),
+        Some(expected_tree),
+    )
+    .await;
+    let mut result_val = match commit_result {
+        Ok(value) => value,
+        Err(err) => {
+            finalize_operation_failed(storage, &durable_op_id).await?;
+            if err.resource.as_deref() == Some("hooks_present") {
+                return Err(ToolInvokeError::denied_reason("hooks_present", err.message));
+            }
+            return Err(ToolInvokeError {
+                stable_code: err.stable_code,
+                message: err.message,
+                retryable: err.retryable,
+                reason: None,
+            });
+        }
+    };
+    let Some(commit_oid) = result_val
+        .get("commit")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        finalize_operation_failed(storage, &durable_op_id).await?;
+        return Err(ToolInvokeError::internal(
+            "commit.create produced no commit id",
+        ));
+    };
+
+    // Crash failpoint strictly after commit effect (HEAD updated) and before
+    // recording `applied` so restart reconciles the pending row to `quarantined`
+    // (MC-08 AC-15).
+    maybe_trigger_crash_point("after_commit_effect");
+
+    insert_commit_links(storage, bridge_session_id, &commit_oid, &durable_op_id).await?;
+
+    if let Some(obj) = result_val.as_object_mut() {
+        obj.insert("operation_id".to_string(), Value::String(client_op_id));
+        obj.insert(
+            "session_id".to_string(),
+            Value::String(bridge_session_id.to_string()),
+        );
+    }
+    let result_json = serde_json::to_string(&result_val)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize commit result"))?;
+    finalize_operation_applied(storage, &durable_op_id, &commit_oid, &result_json, true).await?;
+
+    Ok(result_val)
+}
+
 #[cfg(debug_assertions)]
 async fn execute_test_repo_write(
     pinned_storage: &PinnedStorageRoot,
@@ -873,6 +1112,7 @@ async fn execute_test_repo_write(
             expected_parent: None,
             expected_head_ref: None,
             expected_tree: None,
+            refuse_hooks: false,
         })
         .await;
     let outcome = match commit_result {
@@ -1377,6 +1617,37 @@ mod redb_mcp_store {
         checkpoint_id: &str,
         durable_op_id: &str,
     ) -> Result<(), ToolInvokeError> {
+        insert_operation_link(
+            storage,
+            bridge_session_id,
+            "checkpoint",
+            checkpoint_id,
+            durable_op_id,
+        )
+    }
+
+    pub(super) fn insert_commit_link(
+        storage: &Path,
+        bridge_session_id: &str,
+        commit_id: &str,
+        durable_op_id: &str,
+    ) -> Result<(), ToolInvokeError> {
+        insert_operation_link(
+            storage,
+            bridge_session_id,
+            "commit",
+            commit_id,
+            durable_op_id,
+        )
+    }
+
+    fn insert_operation_link(
+        storage: &Path,
+        bridge_session_id: &str,
+        source_type: &str,
+        source_id: &str,
+        durable_op_id: &str,
+    ) -> Result<(), ToolInvokeError> {
         let db = open_rw(storage)?;
         let wtx =
             begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
@@ -1385,11 +1656,11 @@ mod redb_mcp_store {
             let mut tbl = wtx
                 .open_table(MCP_LINKS)
                 .map_err(|err| ToolInvokeError::internal(format!("redb open links: {err}")))?;
-            let key = link_key("checkpoint", checkpoint_id, "operation", durable_op_id);
+            let key = link_key(source_type, source_id, "operation", durable_op_id);
             let rec = McpLinkRecord {
                 bridge_session_id: bridge_session_id.to_string(),
-                source_type: "checkpoint".to_string(),
-                source_id: checkpoint_id.to_string(),
+                source_type: source_type.to_string(),
+                source_id: source_id.to_string(),
                 target_type: "operation".to_string(),
                 target_id: durable_op_id.to_string(),
             };
@@ -3083,6 +3354,76 @@ async fn insert_checkpoint_row(
                     target_oid,
                     created_at,
                 );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-sqlite`",
+                ))
+            }
+        }
+    }
+}
+
+async fn insert_commit_links(
+    storage: &Path,
+    bridge_session_id: &str,
+    commit_id: &str,
+    durable_op_id: &str,
+) -> Result<(), ToolInvokeError> {
+    match crate::storage::runtime::detect_repo_backend(storage)
+        .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?
+    {
+        StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage = storage.to_path_buf();
+                let bridge_session_id = bridge_session_id.to_string();
+                let commit_id = commit_id.to_string();
+                let durable_op_id = durable_op_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::insert_commit_link(
+                        &storage,
+                        &bridge_session_id,
+                        &commit_id,
+                        &durable_op_id,
+                    )
+                })
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("link insert join: {err}")))?
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (bridge_session_id, commit_id, durable_op_id);
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-redb`",
+                ))
+            }
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db_path = storage.join(crate::utils::util::DATABASE);
+                let conn = crate::internal::db::open_cached_repository(&db_path)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open repository DB: {err}"))
+                    })?;
+                bridge_storage::insert_link_for_source(
+                    &conn,
+                    BridgeSource::Mcp,
+                    bridge_session_id,
+                    "commit",
+                    commit_id,
+                    "operation",
+                    durable_op_id,
+                    bridge_storage::LinkSingularity::ByRelation,
+                    now_ms(),
+                )
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("insert MCP link: {err}")))?;
+                Ok(())
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (bridge_session_id, commit_id, durable_op_id);
                 Err(ToolInvokeError::internal(
                     "this Libra binary was compiled without `storage-sqlite`",
                 ))

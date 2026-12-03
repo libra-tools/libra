@@ -1902,3 +1902,189 @@ fn cfg31_ui_json() {
         assert_eq!(parsed["exit_code"], 129, "args={args:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 Phase 2/Final (CO-15): JSON, machine, warning, tracing redaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg15_json_protected() {
+    const SENTINEL: &str = "CFG15_JSON_SECRET_4b8e2c";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    for key in ["auth.token.github", "user.password", "vault.roottoken_enc"] {
+        let ov = format!("{key}={SENTINEL}");
+        for args in [
+            vec!["--json", "-c", ov.as_str(), "status"],
+            vec!["-c", ov.as_str(), "--json", "status"],
+        ] {
+            let out = run(&args, temp.path());
+            assert_eq!(out.status.code(), Some(129), "args={args:?}");
+            assert!(out.stdout.is_empty(), "JSON error must not write stdout");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains(SENTINEL),
+                "JSON error must never contain protected value; stderr={stderr}"
+            );
+            let parsed = stderr_single_json(&out);
+            assert_eq!(parsed["ok"], false, "args={args:?}");
+            assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+            assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+        }
+    }
+}
+
+#[test]
+fn cfg15_machine_protected() {
+    const SENTINEL: &str = "CFG15_MACHINE_SECRET_6a1f9e";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    for key in ["auth.token.github", "user.password", "vault.gpg.seckey_enc"] {
+        let ov = format!("{key}={SENTINEL}");
+        for args in [
+            vec!["--machine", "-c", ov.as_str(), "status"],
+            vec!["-c", ov.as_str(), "--machine", "status"],
+        ] {
+            let out = run(&args, temp.path());
+            assert_eq!(out.status.code(), Some(129), "args={args:?}");
+            assert!(out.stdout.is_empty(), "machine error must not write stdout");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains(SENTINEL),
+                "machine error must never contain protected value; stderr={stderr}"
+            );
+            assert_eq!(
+                stderr.trim().lines().count(),
+                1,
+                "machine mode must emit single-line NDJSON; stderr={stderr}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("invalid NDJSON: {e}; stderr={stderr}"));
+            assert_eq!(parsed["ok"], false, "args={args:?}");
+            assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+            assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+        }
+    }
+}
+
+#[test]
+fn cfg15_warning_protected() {
+    const SENTINEL: &str = "CFG15_WARNING_SECRET_7e3c5a";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    let home = temp.path().join(".libra-test-home");
+    let config_home = home.join(".config");
+    std::fs::create_dir_all(&config_home).expect("mkdir config");
+
+    let ov = format!("auth.token.github={SENTINEL}");
+    for extra_flags in [
+        vec!["--exit-code-on-warning", "-c", ov.as_str(), "status"],
+        vec![
+            "--json",
+            "--exit-code-on-warning",
+            "-c",
+            ov.as_str(),
+            "status",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(&extra_flags)
+            .current_dir(temp.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+            .env(
+                "LIBRA_CONFIG_SYSTEM_DB",
+                home.join(".libra/system-config.db"),
+            )
+            .env("LIBRA_TEST", "1")
+            // Trigger warning-producing env vars to verify early protected rejection
+            // happens before warnings and never leaks the protected value into warnings.
+            .env("GIT_LITERAL_PATHSPECS", "bogus-warning-trigger")
+            .env("LIBRA_TEST_PREFLIGHT_WARNING", "preflight-warning-probe")
+            .output()
+            .expect("spawn libra");
+        assert_eq!(out.status.code(), Some(129), "args={extra_flags:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
+            "warnings/output must never contain protected value; stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("preflight-warning-probe")
+                && !stderr.contains("GIT_LITERAL_PATHSPECS"),
+            "protected rejection must exit before runtime/preflight warnings run; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn cfg15_tracing_protected() {
+    const SENTINEL: &str = "CFG15_TRACING_SECRET_8d2b4f";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    let home = temp.path().join(".libra-test-home");
+    let config_home = home.join(".config");
+    std::fs::create_dir_all(&config_home).expect("mkdir config");
+    let log_file = temp.path().join("cfg15-trace.log");
+
+    let ov = format!("user.password={SENTINEL}");
+    // 1. Human mode with LIBRA_LOG=trace writing to both stderr and file sink.
+    let out_file = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(["-c", ov.as_str(), "status"])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_LOG", "trace")
+        .env("LIBRA_LOG_FILE", &log_file)
+        .output()
+        .expect("spawn libra with trace log file");
+    assert_eq!(out_file.status.code(), Some(129));
+    let stdout1 = String::from_utf8_lossy(&out_file.stdout);
+    let stderr1 = String::from_utf8_lossy(&out_file.stderr);
+    let file_log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !stdout1.contains(SENTINEL) && !stderr1.contains(SENTINEL) && !file_log.contains(SENTINEL),
+        "tracing log file and stdio must never contain protected value; stderr={stderr1}; log={file_log}"
+    );
+
+    // 2. Human mode with LIBRA_LOG=trace directly on stderr (no file sink).
+    let out_stderr = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(["-c", &format!("auth.token.gh={SENTINEL}"), "status"])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_LOG", "trace")
+        .output()
+        .expect("spawn libra with stderr trace");
+    assert_eq!(out_stderr.status.code(), Some(129));
+    let stdout2 = String::from_utf8_lossy(&out_stderr.stdout);
+    let stderr2 = String::from_utf8_lossy(&out_stderr.stderr);
+    assert!(
+        !stdout2.contains(SENTINEL) && !stderr2.contains(SENTINEL),
+        "stderr tracing must never contain protected value; stderr={stderr2}"
+    );
+}

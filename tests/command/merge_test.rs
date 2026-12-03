@@ -17683,3 +17683,59 @@ fn merge_routes_index_publish() {
         "merge must bump index-tx epoch (before={before}, after={after})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-12): `merge` custom driver `-c` subsection override gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg12_override_driver() {
+    #[cfg(unix)]
+    {
+        let repo = merge_driver_repo(Some("merge=custom"), None);
+        let root = repo.path();
+
+        // Seed a persisted driver that would fail if not shadowed by `-c`.
+        assert_cli_success(
+            &run_libra_command(&["config", "merge.custom.driver", "exit 42"], root),
+            "seed failing persisted merge.custom.driver",
+        );
+
+        let (override_cmd, log_path) = external_driver_fixture_command(root, "clean");
+        let override_arg = format!("MERGE.custom.DRIVER={override_cmd}");
+        let output = run_libra_command(
+            &[
+                "-c",
+                "merge.custom.driver=exit 99",
+                "-c",
+                &override_arg,
+                "merge",
+                "driver-side",
+                "-m",
+                "merge with override driver",
+            ],
+            root,
+        );
+        assert_cli_success(&output, "merge with -c merge.custom.driver override");
+
+        assert!(
+            log_path.exists(),
+            "overridden external merge driver must have executed and written its log"
+        );
+        let merged = std::fs::read_to_string(root.join("driver.txt")).expect("read merged file");
+        assert!(
+            !merged.contains("<<<<<<<"),
+            "override merge driver must resolve conflicts cleanly; got:\n{merged}"
+        );
+
+        // Persisted driver must remain untouched.
+        let persisted =
+            run_libra_command(&["config", "--local", "get", "merge.custom.driver"], root);
+        assert_cli_success(&persisted, "read persisted merge.custom.driver");
+        assert_eq!(
+            String::from_utf8_lossy(&persisted.stdout).trim(),
+            "exit 42",
+            "merge.custom.driver override must not persist"
+        );
+    }
+}

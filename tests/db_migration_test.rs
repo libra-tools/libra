@@ -6281,6 +6281,60 @@ async fn memory_path_search_is_repository_role_only() {
     conn.close().await.expect("close repository database");
 }
 
+/// DM-08 AC7: Rolling back `2026092902_memory_path_search` after the FTS5
+/// virtual table has been topped up must drop `memory_episode_fts` BEFORE its
+/// external-content table, leaving zero `memory_episode_fts*` shadow tables in
+/// `sqlite_master`.
+#[tokio::test]
+async fn memory_projection_down_leaves_no_fts_shadow_tables() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().expect("builtin registry must build clean");
+    runner
+        .run_pending_up_to(&conn, 2026092902)
+        .await
+        .expect("migrations through DM-10");
+
+    let created = libra::internal::ai::memory::ensure_fts_table(&conn)
+        .await
+        .expect("top up memory_episode_fts");
+    assert!(created, "FTS5 virtual table must be created");
+
+    let before_fts = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT name FROM sqlite_master WHERE name LIKE 'memory_episode_fts%'",
+        ))
+        .await
+        .expect("inspect sqlite_master before down");
+    assert!(
+        before_fts.len() > 1,
+        "FTS5 virtual table and shadow tables must exist before down, found {}",
+        before_fts.len()
+    );
+
+    let rolled = runner
+        .rollback_to(&conn, 2026092901)
+        .await
+        .expect("rollback DM-10 with FTS5 active");
+    assert_eq!(rolled, vec![2026092902]);
+
+    let after_fts = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT name FROM sqlite_master WHERE name LIKE 'memory_episode_fts%'",
+        ))
+        .await
+        .expect("inspect sqlite_master after down");
+    assert!(
+        after_fts.is_empty(),
+        "down must leave zero memory_episode_fts* virtual or shadow tables, found {}",
+        after_fts.len()
+    );
+    assert!(!table_exists(&conn, "memory_episode_search_doc").await);
+    assert!(!table_exists(&conn, "memory_episode_path").await);
+}
+
 // ---- PI-07: the Repository agent_kind CHECK rebuild on its dedicated connection ----
 
 /// The schema tip just below the `hermes` CHECK expansion.

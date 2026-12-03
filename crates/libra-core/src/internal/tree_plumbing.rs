@@ -179,6 +179,21 @@ pub fn compute_tree_ids_from_index(
     compute_tree_ids_from_index_with_limits(index, MAX_TREE_DEPTH, MAX_TREE_ENTRIES)
 }
 
+/// Compute the root Git tree object ID of `index` in memory without opening
+/// object storage or writing any loose/packed objects (plan-20261019 MC-25).
+///
+/// Wraps [`compute_tree_ids_from_index`] so it shares the exact stage-0 entry
+/// filtering (skipping `intent_to_add` entries) and nested-tree construction
+/// rules with [`write_tree_from_index`].
+pub fn compute_tree_id_from_index(index: &Index) -> Result<ObjectHash, TreePlumbingError> {
+    let trees = compute_tree_ids_from_index(index)?;
+    trees
+        .into_iter()
+        .find(|entry| entry.path.is_empty())
+        .map(|entry| entry.id)
+        .ok_or_else(|| TreePlumbingError::Tree("missing root tree entry".to_string()))
+}
+
 fn mark_ancestors_unclean(
     dir: &Path,
     all_dirs: &mut HashSet<PathBuf>,
@@ -1563,5 +1578,32 @@ mod tests {
             .find(|tree| tree.path == "foo")
             .expect("foo subtree");
         assert!(foo.has_unclean_descendant);
+    }
+
+    #[test]
+    fn mc25_compute_tree_id_matches_write_and_skips_intent_to_add() {
+        let (_temp, objects_dir, storage, _guard, mut index) = setup_rl10_temp_repo_with_index();
+        let empty_blob = ObjectHash::from_type_and_data(ObjectType::Blob, b"");
+        let mut ita = IndexEntry::new_from_blob("intent_only.txt".to_string(), empty_blob, 0);
+        ita.mode = 0o100644;
+        ita.flags.intent_to_add = true;
+        index.add(ita);
+
+        let before = collect_object_files(&objects_dir);
+        let computed_root = compute_tree_id_from_index(&index).expect("compute root tree id");
+        let after = collect_object_files(&objects_dir);
+        assert_eq!(before, after, "compute_tree_id_from_index wrote objects");
+        assert!(!storage.exist(&computed_root));
+
+        let written_root = write_tree_from_index(&index).expect("write tree from index");
+        assert_eq!(computed_root, written_root);
+    }
+
+    #[test]
+    fn mc25_compute_tree_id_empty_index() {
+        let index = Index::new();
+        let computed = compute_tree_id_from_index(&index).expect("empty tree id");
+        let expected = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        assert_eq!(computed, expected);
     }
 }

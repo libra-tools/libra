@@ -5480,3 +5480,121 @@ fn ux07_verbose_quiet_stdout() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `update-index` core.fileMode `-c` override acceptance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_update_index_mode() {
+    use super::{assert_cli_success, create_committed_repo_via_cli};
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode fails closed.
+    let invalid = run_libra_command(
+        &["-c", "core.fileMode=notabool", "update-index", "--refresh"],
+        root,
+    );
+    assert_eq!(
+        invalid.status.code(),
+        Some(129),
+        "invalid core.fileMode must fail update-index closed; stderr={}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. `-c core.fileMode=false` records new executable path as 100644.
+        let exec_a = root.join("ux_false.sh");
+        std::fs::write(&exec_a, "#!/bin/sh\necho a\n").expect("write ux_false.sh");
+        std::fs::set_permissions(&exec_a, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-c",
+                    "core.fileMode=false",
+                    "update-index",
+                    "--add",
+                    "ux_false.sh",
+                ],
+                root,
+            ),
+            "-c core.fileMode=false update-index --add",
+        );
+        let stage_a = run_libra_command(&["ls-files", "--stage", "ux_false.sh"], root);
+        assert_cli_success(&stage_a, "ls-files --stage ux_false.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_a.stdout).starts_with("100644 "),
+            "expected 100644 under -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_a.stdout)
+        );
+
+        // 2. Explicit `--cacheinfo 100755,...` still takes precedence under `-c core.fileMode=false`.
+        let hash_out = run_libra_command(&["hash-object", "-w", "ux_false.sh"], root);
+        assert_cli_success(&hash_out, "hash-object -w");
+        let oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+        let spec = format!("100755,{oid},ux_explicit.sh");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-c",
+                    "core.fileMode=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &spec,
+                ],
+                root,
+            ),
+            "-c core.fileMode=false update-index --cacheinfo 100755",
+        );
+        let stage_explicit = run_libra_command(&["ls-files", "--stage", "ux_explicit.sh"], root);
+        assert_cli_success(&stage_explicit, "ls-files --stage ux_explicit.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_explicit.stdout).starts_with("100755 "),
+            "explicit --cacheinfo mode must not be masked by -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_explicit.stdout)
+        );
+
+        // 3. Persisted `core.fileMode=false` is overridden by `-c core.filemode=true`.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+        let exec_b = root.join("ux_true.sh");
+        std::fs::write(&exec_b, "#!/bin/sh\necho b\n").expect("write ux_true.sh");
+        std::fs::set_permissions(&exec_b, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-c",
+                    "core.filemode=true",
+                    "update-index",
+                    "--add",
+                    "ux_true.sh",
+                ],
+                root,
+            ),
+            "-c core.filemode=true update-index --add",
+        );
+        let stage_b = run_libra_command(&["ls-files", "--stage", "ux_true.sh"], root);
+        assert_cli_success(&stage_b, "ls-files --stage ux_true.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_b.stdout).starts_with("100755 "),
+            "expected 100755 under -c core.filemode=true, got: {}",
+            String::from_utf8_lossy(&stage_b.stdout)
+        );
+    }
+}

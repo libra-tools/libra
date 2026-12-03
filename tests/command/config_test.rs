@@ -13835,3 +13835,1056 @@ fn cfg02_status() {
         "status.branch override must not persist"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-10): Non-strict scalar consumer gates
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg10_commit_verbose() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Verbose Tester"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "verbose@example.com"]),
+        "set user.email",
+    );
+
+    std::fs::write(env.repo.join("v.txt"), "line one\n").expect("write v.txt");
+    assert_cli_success(&env.run(&["add", "v.txt"]), "add v.txt");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "base", "--no-verify"]),
+        "base commit",
+    );
+
+    // Persisted commit.verbose=false is shadowed by `-c commit.verbose=true`.
+    assert_cli_success(
+        &env.run(&["config", "set", "commit.verbose", "false"]),
+        "persist commit.verbose=false",
+    );
+    std::fs::write(env.repo.join("v.txt"), "line one\nline two\n").expect("update v.txt");
+    assert_cli_success(&env.run(&["add", "v.txt"]), "stage v.txt");
+
+    let verbose_commit = env.run(&[
+        "-c",
+        "commit.verbose=false",
+        "-c",
+        "COMMIT.VERBOSE=true",
+        "commit",
+        "-m",
+        "verbose via override",
+        "--no-verify",
+    ]);
+    assert_cli_success(&verbose_commit, "-c COMMIT.VERBOSE=true commit");
+    let stderr = String::from_utf8_lossy(&verbose_commit.stderr);
+    assert!(
+        stderr.contains("@@") || stderr.contains("+line two"),
+        "expected staged diff on stderr when -c COMMIT.VERBOSE=true, got:\n{stderr}"
+    );
+
+    // Persisted commit.verbose must remain `false`.
+    assert_eq!(env.get_local("commit.verbose"), "false");
+
+    // Blank non-strict override falls back to persisted `false` (no diff on stderr).
+    std::fs::write(env.repo.join("v.txt"), "line one\nline two\nline three\n")
+        .expect("update v.txt again");
+    assert_cli_success(&env.run(&["add", "v.txt"]), "stage v.txt again");
+    let blank_override = env.run(&[
+        "-c",
+        "commit.verbose=   ",
+        "commit",
+        "-m",
+        "fallback to persisted false",
+        "--no-verify",
+    ]);
+    assert_cli_success(&blank_override, "-c 'commit.verbose=   ' commit");
+    let blank_stderr = String::from_utf8_lossy(&blank_override.stderr);
+    assert!(
+        !blank_stderr.contains("+line three"),
+        "blank non-strict override must fall back to persisted false, got:\n{blank_stderr}"
+    );
+}
+
+#[test]
+fn cfg10_identity_env() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Persisted Name"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "persisted@example.com"]),
+        "set user.email",
+    );
+
+    std::fs::write(env.repo.join("id.txt"), "one\n").expect("write id.txt");
+    assert_cli_success(&env.run(&["add", "id.txt"]), "add id.txt");
+
+    // Environment variables MUST keep precedence over `-c user.name` / `-c user.email`.
+    let env_commit = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args([
+            "-c",
+            "user.name=Override Name",
+            "-c",
+            "user.email=override@example.com",
+            "commit",
+            "-m",
+            "env wins",
+            "--no-verify",
+        ])
+        .current_dir(&env.repo)
+        .env("HOME", &env.home)
+        .env("LIBRA_HOME", &env.libra_home)
+        .env("XDG_CONFIG_HOME", &env.xdg)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &env.global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &env.system_db)
+        .env("LIBRA_TEST", "1")
+        .env("GIT_AUTHOR_NAME", "Env Author")
+        .env("GIT_AUTHOR_EMAIL", "env-author@example.com")
+        .env("GIT_COMMITTER_NAME", "Env Committer")
+        .env("GIT_COMMITTER_EMAIL", "env-committer@example.com")
+        .output()
+        .expect("spawn libra commit with env identity");
+    assert_cli_success(&env_commit, "commit with env identity + -c user.*");
+
+    let log_env = env.run(&["log", "-n", "1", "--format=%an <%ae> | %cn <%ce>"]);
+    assert_cli_success(&log_env, "log env identity");
+    assert_eq!(
+        String::from_utf8_lossy(&log_env.stdout).trim(),
+        "Env Author <env-author@example.com> | Env Committer <env-committer@example.com>",
+        "GIT_* identity env vars must keep precedence over -c user.name/user.email"
+    );
+
+    // Without identity env vars, `-c user.name`/`user.email` overrides persisted config.
+    std::fs::write(env.repo.join("id.txt"), "two\n").expect("update id.txt");
+    assert_cli_success(&env.run(&["add", "id.txt"]), "add id.txt 2");
+    let override_commit = std::process::Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args([
+            "-c",
+            "user.name=Override Name",
+            "-c",
+            "user.email=override@example.com",
+            "commit",
+            "-m",
+            "override wins over persisted",
+            "--no-verify",
+        ])
+        .current_dir(&env.repo)
+        .env("HOME", &env.home)
+        .env("LIBRA_HOME", &env.libra_home)
+        .env("XDG_CONFIG_HOME", &env.xdg)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &env.global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &env.system_db)
+        .env("LIBRA_TEST", "1")
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .env_remove("EMAIL")
+        .output()
+        .expect("spawn libra commit with -c identity");
+    assert_cli_success(&override_commit, "commit with -c user.*");
+
+    let log_ov = env.run(&["log", "-n", "1", "--format=%an <%ae> | %cn <%ce>"]);
+    assert_cli_success(&log_ov, "log override identity");
+    assert_eq!(
+        String::from_utf8_lossy(&log_ov.stdout).trim(),
+        "Override Name <override@example.com> | Override Name <override@example.com>",
+        "-c user.name/user.email must override persisted config when identity env vars are unset"
+    );
+    assert_eq!(env.get_local("user.name"), "Persisted Name");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-11): `core.excludesFile` consecutive invocations
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg11_excludes_file() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "user.name", "Excludes Tester"]),
+        "set user.name",
+    );
+    assert_cli_success(
+        &env.run(&["config", "set", "user.email", "excludes@example.com"]),
+        "set user.email",
+    );
+    std::fs::write(env.repo.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&env.run(&["add", "base.txt"]), "add base");
+    assert_cli_success(
+        &env.run(&["commit", "-m", "base", "--no-verify"]),
+        "commit base",
+    );
+
+    let persisted_ignore = env.outside.join("persisted.gitignore");
+    let override_ignore = env.outside.join("override.gitignore");
+    std::fs::write(&persisted_ignore, "*.persisted\n").expect("write persisted ignore");
+    std::fs::write(&override_ignore, "*.overridden\n").expect("write override ignore");
+
+    std::fs::write(env.repo.join("a.persisted"), "p\n").expect("write a.persisted");
+    std::fs::write(env.repo.join("b.overridden"), "o\n").expect("write b.overridden");
+
+    assert_cli_success(
+        &env.run(&[
+            "config",
+            "set",
+            "core.excludesFile",
+            persisted_ignore.to_str().expect("utf8 path"),
+        ]),
+        "set persisted core.excludesFile",
+    );
+
+    // 1. Baseline without override: `*.persisted` ignored, `b.overridden` visible.
+    let s1 = env.run(&["status", "--short"]);
+    assert_cli_success(&s1, "baseline status");
+    let out1 = String::from_utf8_lossy(&s1.stdout);
+    assert!(
+        !out1.contains("a.persisted") && out1.contains("b.overridden"),
+        "baseline must apply persisted core.excludesFile; got:\n{out1}"
+    );
+
+    // 2. With `-c core.excludesFile=<override>`: `*.overridden` ignored, `a.persisted` visible.
+    let ov_arg = format!(
+        "core.excludesFile={}",
+        override_ignore.to_str().expect("utf8 path")
+    );
+    let s2 = env.run(&["-c", &ov_arg, "status", "--short"]);
+    assert_cli_success(&s2, "-c core.excludesFile=<override> status");
+    let out2 = String::from_utf8_lossy(&s2.stdout);
+    assert!(
+        out2.contains("a.persisted") && !out2.contains("b.overridden"),
+        "-c core.excludesFile must apply override ignore file; got:\n{out2}"
+    );
+
+    // 3. Subsequent invocation without `-c`: still observes persisted ignore (no persistence / leak).
+    let s3 = env.run(&["status", "--short"]);
+    assert_cli_success(&s3, "post-override status");
+    let out3 = String::from_utf8_lossy(&s3.stdout);
+    assert!(
+        !out3.contains("a.persisted") && out3.contains("b.overridden"),
+        "post-override call must observe clean persisted excludesFile; got:\n{out3}"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-01): Exact `config` get & `--default` data flow
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg01_override_beats_default() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.alpha=from-cli",
+        "config",
+        "--default",
+        "from-default",
+        "--get",
+        "custom.alpha",
+    ]);
+    assert_cli_success(&out, "-c override beats --default on --get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-cli\n");
+
+    let explicit = env.run(&[
+        "-c",
+        "custom.alpha=from-cli-sub",
+        "config",
+        "get",
+        "--default",
+        "from-default",
+        "custom.alpha",
+    ]);
+    assert_cli_success(&explicit, "-c override beats --default on config get");
+    assert_eq!(String::from_utf8_lossy(&explicit.stdout), "from-cli-sub\n");
+}
+
+#[test]
+fn cfg01_empty_beats_default() {
+    let env = CgEnv::new_repo();
+    // Seed a persisted value too to confirm present-empty override shadows BOTH persisted & default.
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.empty01", "persisted-val"]),
+        "seed persisted custom.empty01",
+    );
+
+    let out = env.run(&[
+        "-c",
+        "custom.empty01=",
+        "config",
+        "--default",
+        "fallback-val",
+        "--get",
+        "custom.empty01",
+    ]);
+    assert_cli_success(&out, "present-empty override must beat --default");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\n",
+        "present-empty override must print empty line, not default"
+    );
+}
+
+#[test]
+fn cfg01_missing_uses_default() {
+    let env = CgEnv::new_repo();
+    // Unrelated `-c` override present, requested key missing in all scopes -> uses `--default`.
+    let out = env.run(&[
+        "-c",
+        "custom.other=1",
+        "config",
+        "--default",
+        "used-fallback",
+        "--get",
+        "custom.absent01",
+    ]);
+    assert_cli_success(&out, "missing key with unrelated -c uses --default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "used-fallback\n");
+}
+
+#[test]
+fn cfg01_explicit_scope_default() {
+    let env = CgEnv::new_repo();
+    // `--local` must NOT mix in command scope even when `-c` overrides the same key.
+    let local_out = env.run(&[
+        "-c",
+        "custom.scoped01=from-cli",
+        "config",
+        "--local",
+        "--default",
+        "from-default",
+        "--get",
+        "custom.scoped01",
+    ]);
+    assert_cli_success(&local_out, "--local --default must ignore command scope");
+    assert_eq!(String::from_utf8_lossy(&local_out.stdout), "from-default\n");
+
+    // Same for `--global` when global DB is absent.
+    let global_out = env.run(&[
+        "-c",
+        "custom.scoped01=from-cli",
+        "config",
+        "--global",
+        "--default",
+        "global-fallback",
+        "--get",
+        "custom.scoped01",
+    ]);
+    assert_cli_success(&global_out, "--global --default must ignore command scope");
+    assert_eq!(
+        String::from_utf8_lossy(&global_out.stdout),
+        "global-fallback\n"
+    );
+
+    // When local has a persisted value, `--local --default` reads local, NOT command override.
+    assert_cli_success(
+        &env.run(&["config", "--local", "set", "custom.scoped01", "from-local"]),
+        "set local custom.scoped01",
+    );
+    let local_hit = env.run(&[
+        "-c",
+        "custom.scoped01=from-cli",
+        "config",
+        "--local",
+        "--default",
+        "from-default",
+        "--get",
+        "custom.scoped01",
+    ]);
+    assert_cli_success(&local_hit, "--local --default reads local value");
+    assert_eq!(String::from_utf8_lossy(&local_hit.stdout), "from-local\n");
+}
+
+#[test]
+fn cfg01_typed_default() {
+    let env = CgEnv::new_repo();
+
+    // Typed override canonicalization (`--bool` turns `yes` -> `true`, `--int` turns `2k` -> `2048`).
+    let bool_hit = env.run(&[
+        "-c",
+        "custom.flag01=yes",
+        "config",
+        "--bool",
+        "--default",
+        "false",
+        "--get",
+        "custom.flag01",
+    ]);
+    assert_cli_success(&bool_hit, "--bool override canonicalization");
+    assert_eq!(String::from_utf8_lossy(&bool_hit.stdout), "true\n");
+
+    let int_hit = env.run(&[
+        "-c",
+        "custom.size01=2k",
+        "config",
+        "--int",
+        "--default",
+        "10",
+        "--get",
+        "custom.size01",
+    ]);
+    assert_cli_success(&int_hit, "--int override canonicalization");
+    assert_eq!(String::from_utf8_lossy(&int_hit.stdout), "2048\n");
+
+    // Typed missing falls back to canonicalized `--default`.
+    let int_default = env.run(&[
+        "-c",
+        "custom.other=1",
+        "config",
+        "--int",
+        "--default",
+        "3k",
+        "--get",
+        "custom.absent_int",
+    ]);
+    assert_cli_success(&int_default, "--int missing uses canonicalized default");
+    assert_eq!(String::from_utf8_lossy(&int_default.stdout), "3072\n");
+}
+
+#[test]
+fn cfg21_bare_default() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.bare21=from-cli-bare",
+        "config",
+        "--default",
+        "bare-fallback",
+        "custom.bare21",
+    ]);
+    assert_cli_success(&out, "bare key + --default with -c override");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-cli-bare\n");
+}
+
+#[test]
+fn cfg21_bare_empty() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.bare-empty21", "persisted"]),
+        "seed persisted bare-empty21",
+    );
+    let out = env.run(&[
+        "-c",
+        "custom.bare-empty21=",
+        "config",
+        "--default",
+        "bare-fallback",
+        "custom.bare-empty21",
+    ]);
+    assert_cli_success(&out, "bare key present-empty override must beat --default");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
+}
+
+#[test]
+fn cfg21_bare_missing() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.unrelated=1",
+        "config",
+        "--default",
+        "bare-missing-fallback",
+        "custom.bare-absent21",
+    ]);
+    assert_cli_success(&out, "bare key missing with unrelated -c uses --default");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "bare-missing-fallback\n"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-15): Plain `config --type` invalid value echo
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg15_typed_plain_value() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.count15=NOT_AN_INT_15",
+        "config",
+        "--type=int",
+        "get",
+        "custom.count15",
+    ]);
+    assert!(
+        !out.status.success(),
+        "invalid --type=int override must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("NOT_AN_INT_15"),
+        "plain config --type invalid override must retain human value echo; stderr={stderr}"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-08): Exact `config` source & display
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg08_last_wins() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.order08", "persisted"]),
+        "seed persisted custom.order08",
+    );
+    let out = env.run(&[
+        "-c",
+        "custom.order08=first",
+        "-c",
+        "CUSTOM.ORDER08=second",
+        "-c",
+        "Custom.Order08=final-winner",
+        "config",
+        "get",
+        "custom.order08",
+    ]);
+    assert_cli_success(&out, "last override wins on config get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "final-winner\n");
+}
+
+#[test]
+fn cfg08_explicit_get() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.explicit08=cli-explicit",
+        "config",
+        "get",
+        "custom.explicit08",
+    ]);
+    assert_cli_success(&out, "explicit config get reads command override");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cli-explicit\n");
+}
+
+#[test]
+fn cfg08_hidden_get() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.hidden08=cli-hidden",
+        "config",
+        "--get",
+        "custom.hidden08",
+    ]);
+    assert_cli_success(&out, "hidden config --get reads command override");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cli-hidden\n");
+
+    // Bare ordinary key read also routes through the same command source.
+    let bare = env.run(&[
+        "-c",
+        "custom.hidden08=cli-bare",
+        "config",
+        "custom.hidden08",
+    ]);
+    assert_cli_success(&bare, "bare config <key> reads command override");
+    assert_eq!(String::from_utf8_lossy(&bare.stdout), "cli-bare\n");
+}
+
+#[test]
+fn cfg08_origin() {
+    let env = CgEnv::new_repo();
+    let out_sub = env.run(&[
+        "-c",
+        "custom.origin08=val-origin",
+        "config",
+        "get",
+        "--show-origin",
+        "custom.origin08",
+    ]);
+    assert_cli_success(&out_sub, "config get --show-origin");
+    assert_eq!(
+        String::from_utf8_lossy(&out_sub.stdout),
+        "command line:\tval-origin\n"
+    );
+
+    let out_flag = env.run(&[
+        "-c",
+        "custom.origin08=val-origin",
+        "config",
+        "--show-origin",
+        "--get",
+        "custom.origin08",
+    ]);
+    assert_cli_success(&out_flag, "config --show-origin --get");
+    assert_eq!(
+        String::from_utf8_lossy(&out_flag.stdout),
+        "command line:\tval-origin\n"
+    );
+}
+
+#[test]
+fn cfg08_scope() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "-c",
+        "custom.scope08=val-scope",
+        "config",
+        "get",
+        "--show-scope",
+        "custom.scope08",
+    ]);
+    assert_cli_success(&out, "config get --show-scope");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "command\tval-scope\n");
+
+    let both = env.run(&[
+        "-c",
+        "custom.scope08=val-scope",
+        "config",
+        "--show-scope",
+        "--show-origin",
+        "--get",
+        "custom.scope08",
+    ]);
+    assert_cli_success(&both, "config --show-scope --show-origin --get");
+    assert_eq!(
+        String::from_utf8_lossy(&both.stdout),
+        "command\tcommand line:\tval-scope\n"
+    );
+}
+
+#[test]
+fn cfg08_json() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "--json",
+        "-c",
+        "custom.json08=val-json",
+        "config",
+        "get",
+        "custom.json08",
+    ]);
+    assert_cli_success(&out, "--json -c ... config get");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid JSON envelope");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["data"]["action"], "get");
+    assert_eq!(parsed["data"]["key"], "custom.json08");
+    assert_eq!(parsed["data"]["value"], "val-json");
+    assert_eq!(parsed["data"]["origin"], "command line:");
+    assert_eq!(parsed["data"]["scope"], "command");
+    assert_eq!(parsed["data"]["default_applied"], false);
+}
+
+#[test]
+fn cfg08_machine() {
+    let env = CgEnv::new_repo();
+    let out = env.run(&[
+        "--machine",
+        "-c",
+        "custom.machine08=val-machine",
+        "config",
+        "get",
+        "custom.machine08",
+    ]);
+    assert_cli_success(&out, "--machine -c ... config get");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim().lines().count(),
+        1,
+        "machine mode must emit a single NDJSON line; stdout={stdout}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("valid NDJSON envelope");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["data"]["action"], "get");
+    assert_eq!(parsed["data"]["key"], "custom.machine08");
+    assert_eq!(parsed["data"]["value"], "val-machine");
+    assert_eq!(parsed["data"]["origin"], "command line:");
+    assert_eq!(parsed["data"]["scope"], "command");
+    assert_eq!(parsed["data"]["default_applied"], false);
+}
+
+#[test]
+fn cfg08_no_persistence() {
+    let env = CgEnv::new_repo();
+    // Legal `config set` with an active `-c` override writes ONLY the explicit target key,
+    // never persisting the transient `-c` override into any scope.
+    let set_out = env.run(&[
+        "-c",
+        "custom.transient08=must-not-persist",
+        "config",
+        "set",
+        "custom.saved08",
+        "explicit-write",
+    ]);
+    assert_cli_success(&set_out, "-c ... config set custom.saved08");
+
+    assert_eq!(env.get_local("custom.saved08"), "explicit-write");
+    assert!(
+        !env.run(&["config", "get", "custom.transient08"])
+            .status
+            .success(),
+        "transient -c override must not be persisted by config set"
+    );
+    let local_list = env.list_local();
+    assert!(
+        !local_list.contains("custom.transient08") && !local_list.contains("must-not-persist"),
+        "local config list must not contain transient override; list={local_list}"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 Phase 2/Final (CO-09): Unsupported `-c` + `config` rejections
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn assert_cfg09_rejected(out: &std::process::Output, label: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "{label}: expected exit 129; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "{label}: rejected combo must emit no stdout; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "{label}: expected LBR-CLI-002; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg09_get_all() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.multi09", "v1"]),
+        "seed custom.multi09",
+    );
+
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.multi09=v2",
+            "config",
+            "get",
+            "--all",
+            "custom.multi09",
+        ]),
+        "-c + config get --all",
+    );
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.multi09=v2",
+            "config",
+            "--get-all",
+            "custom.multi09",
+        ]),
+        "-c + config --get-all",
+    );
+}
+
+#[test]
+fn cfg09_regexp() {
+    let env = CgEnv::new_repo();
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.re09=val",
+            "config",
+            "get",
+            "--regexp",
+            "^custom\\.",
+        ]),
+        "-c + config get --regexp",
+    );
+    assert_cfg09_rejected(
+        &env.run(&["-c", "custom.re09=val", "config", "--get-regexp", "^custom"]),
+        "-c + config --get-regexp",
+    );
+}
+
+#[test]
+fn cfg09_list() {
+    let env = CgEnv::new_repo();
+    assert_cfg09_rejected(
+        &env.run(&["-c", "custom.list09=val", "config", "list"]),
+        "-c + config list",
+    );
+    assert_cfg09_rejected(
+        &env.run(&["-c", "custom.list09=val", "config", "--list"]),
+        "-c + config --list",
+    );
+    assert_cfg09_rejected(
+        &env.run(&["-c", "custom.list09=val", "config", "-l"]),
+        "-c + config -l",
+    );
+}
+
+#[test]
+fn cfg09_value_pattern() {
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.pat09", "alpha"]),
+        "seed custom.pat09",
+    );
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.pat09=beta",
+            "config",
+            "get",
+            "custom.pat09",
+            "--value-pattern",
+            "^al",
+        ]),
+        "-c + config get --value-pattern",
+    );
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.pat09=beta",
+            "config",
+            "--get",
+            "custom.pat09",
+            "^al",
+        ]),
+        "-c + config --get <key> <value-pattern>",
+    );
+}
+
+#[test]
+fn cfg09_file() {
+    let env = CgEnv::new_repo();
+    let cfg_file = env.outside.join("standalone.ini");
+    std::fs::write(&cfg_file, "[custom]\n\tfile09 = from-file\n").expect("write ini");
+    let file_str = cfg_file.to_str().expect("utf8 path");
+
+    // Must reject before opening/reading/writing `--file`, even for nonexistent target files.
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.file09=from-cli",
+            "config",
+            "--file",
+            file_str,
+            "--get",
+            "custom.file09",
+        ]),
+        "-c + config --file --get",
+    );
+    let missing_file = env.outside.join("does-not-exist.ini");
+    assert_cfg09_rejected(
+        &env.run(&[
+            "-c",
+            "custom.file09=from-cli",
+            "config",
+            "--file",
+            missing_file.to_str().expect("utf8"),
+            "set",
+            "custom.file09",
+            "written",
+        ]),
+        "-c + config --file set",
+    );
+    assert!(
+        !missing_file.exists(),
+        "rejected -c + --file set must not create the file"
+    );
+}
+
+#[test]
+fn cfg09_explicit_scope() {
+    let env = CgEnv::new_outside();
+    // Run OUTSIDE any repository AND without global/system DBs to prove the unified
+    // rejection guard fires BEFORE scope/store resolution or command dispatch!
+    for scope_flag in ["--local", "--global", "--system"] {
+        assert_cfg09_rejected(
+            &env.run_outside(&[
+                "-c",
+                "custom.scope09=val",
+                "config",
+                scope_flag,
+                "--get-all",
+                "custom.scope09",
+            ]),
+            &format!("-c + config {scope_flag} --get-all"),
+        );
+        assert_cfg09_rejected(
+            &env.run_outside(&[
+                "-c",
+                "custom.scope09=val",
+                "config",
+                scope_flag,
+                "--get-regexp",
+                "^custom",
+            ]),
+            &format!("-c + config {scope_flag} --get-regexp"),
+        );
+        assert_cfg09_rejected(
+            &env.run_outside(&["-c", "custom.scope09=val", "config", scope_flag, "--list"]),
+            &format!("-c + config {scope_flag} --list"),
+        );
+        assert_cfg09_rejected(
+            &env.run_outside(&[
+                "-c",
+                "custom.scope09=val",
+                "config",
+                scope_flag,
+                "--get",
+                "custom.scope09",
+                "^val",
+            ]),
+            &format!("-c + config {scope_flag} --get value-pattern"),
+        );
+    }
+}
+
+/// Spawn `libra` attached to a real PTY (with `LIBRA_TEST` unset so interactive
+/// prompts WOULD execute if reached) without typing any stdin, asserting bounded
+/// exit and returning `(exit_code, transcript)`.
+fn run_config_in_pty_expect_immediate_exit(args: &[&str], cwd: &std::path::Path) -> (u32, String) {
+    use std::io::Read;
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let home = cwd.join(".libra-test-home");
+    let config_home = home.join(".config");
+    std::fs::create_dir_all(&config_home).expect("isolated config dir");
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_libra"));
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd.cwd(cwd);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
+    cmd.env("XDG_CONFIG_HOME", &config_home);
+    cmd.env(
+        "LIBRA_CONFIG_GLOBAL_DB",
+        home.join(".libra").join("config.db"),
+    );
+    cmd.env(
+        "LIBRA_CONFIG_SYSTEM_DB",
+        home.join(".libra").join("system-config.db"),
+    );
+    cmd.env("LANG", "C");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TERM", "dumb");
+
+    let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let drain_sink = std::sync::Arc::clone(&sink);
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        while let Ok(read) = reader.read(&mut buf) {
+            if read == 0 {
+                break;
+            }
+            drain_sink
+                .lock()
+                .expect("pty sink")
+                .extend_from_slice(&buf[..read]);
+        }
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll pty child") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let seen = String::from_utf8_lossy(&sink.lock().expect("pty sink")).into_owned();
+                panic!(
+                    "`libra {}` blocked (likely prompted!) on a real PTY; saw:\n{seen}",
+                    args.join(" ")
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    drop(pair.master);
+    let _ = drain.join();
+    let output = sink.lock().expect("pty sink").clone();
+    (
+        status.exit_code(),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
+}
+
+#[test]
+fn cfg21_protected_no_prompt() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let (code, transcript) = run_config_in_pty_expect_immediate_exit(
+        &[
+            "-c",
+            "custom.ordinary=1",
+            "config",
+            "--default",
+            "fallback",
+            "user.password",
+        ],
+        p,
+    );
+    assert_eq!(
+        code, 129,
+        "bare protected key + --default with ordinary -c must exit 129; transcript=\n{transcript}"
+    );
+    assert!(
+        !transcript.contains("Enter value for"),
+        "bare protected key + --default must NEVER prompt on a real PTY; transcript=\n{transcript}"
+    );
+    assert!(
+        transcript.contains("--default cannot be used with protected key"),
+        "expected protected-key --default rejection; transcript=\n{transcript}"
+    );
+}
+
+#[test]
+fn cfg21_protected_no_write() {
+    let env = CgEnv::new_repo();
+    let before = env.list_local();
+
+    let out = env.run(&[
+        "-c",
+        "custom.ordinary=1",
+        "config",
+        "--default",
+        "fallback",
+        "user.password",
+    ]);
+    assert_cfg09_rejected(&out, "bare protected key + --default with ordinary -c");
+
+    let after = env.list_local();
+    assert_eq!(
+        before, after,
+        "rejected protected bare key + --default must perform zero config writes"
+    );
+    assert!(
+        !env.run(&["config", "--local", "get", "user.password"])
+            .status
+            .success(),
+        "user.password must not be created"
+    );
+    assert!(
+        !env.run(&["config", "--local", "get", "custom.ordinary"])
+            .status
+            .success(),
+        "ordinary -c override must not be persisted"
+    );
+}

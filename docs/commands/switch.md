@@ -105,11 +105,13 @@ libra switch --track origin/main       # Track and switch to remote branch
 libra switch --track feature            # Assumes origin/feature
 ```
 
-**`--guess` / `--no-guess`**: When `<branch>` is not an existing local branch but exactly one remote has a tracking branch of that name, `--guess` (the default) creates a local branch of the same name, sets it to track that remote branch, and switches to it -- the same single-step behavior as `--track <remote>/<branch>`. Guessing is on by default; the effective setting follows `--no-guess` > `--guess` > `checkout.guess` (default `true`), so an explicit flag always overrides the config. When several remotes carry the name, the switch fails with an ambiguity error (exit 128) unless `checkout.defaultRemote` selects one. The explicit `remote/branch` form (e.g. `libra switch origin/main`) is unaffected and still errors with a hint to use `--track`.
+**`--guess` / `--no-guess`**: When `<branch>` is not an existing local branch but exactly one remote has a tracking branch of that name, `--guess` (the default) creates a local branch of the same name, sets it to track that remote branch, and switches to it -- the same single-step behavior as `--track <remote>/<branch>`. Guessing is on by default; the effective setting follows `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > persistent `checkout.guess` (default `true`), so an explicit flag always overrides config and malformed values fail closed. When several remotes carry the name, the switch fails with an ambiguity error (exit 128) unless `-c checkout.defaultRemote=<remote>` (last wins; a present-empty `-c checkout.defaultRemote=` shadows any persistent default and stays ambiguous without falling back; overrides are never persisted) or persistent `checkout.defaultRemote` selects one. Plain `libra checkout <branch>` does not perform remote-tracking guessing; use `libra switch --track <remote>/<branch>` or `libra -c checkout.defaultRemote=<remote> switch <branch>` instead. The explicit `remote/branch` form (e.g. `libra switch origin/main`) is unaffected and still errors with a hint to use `--track`.
 
 ```bash
-libra switch feature                   # Auto-track origin/feature if only origin has it
-libra switch --no-guess feature        # Fail instead of guessing a remote branch
+libra switch feature                                       # Auto-track origin/feature if only origin has it
+libra -c checkout.defaultRemote=upstream switch feature    # Disambiguate multiple remotes for one invocation
+libra -c checkout.guess=false switch feature               # Disable DWIM guessing for one invocation
+libra switch --no-guess feature                            # Fail instead of guessing a remote branch
 ```
 
 ## Common Commands

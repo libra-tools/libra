@@ -62,6 +62,10 @@ EXAMPLES:
     libra blame -L 10,-5 src/main.rs       Blame 5 lines ending at line 10 (lines 6-10)
     libra blame -L '/fn main/,/^}/' src/main.rs  Blame from a regex match to a regex match
     libra blame -f -C -C1 HEAD -- copy.rs  Follow whole-file copies across commits
+    libra blame -c src/main.rs             Show git-annotate compatible tab-separated output
+    libra blame --ignore-rev abc1234 src/main.rs   Ignore a commit when attributing lines
+    libra blame --ignore-revs-file .git-blame-ignore-revs src/main.rs  Ignore revisions listed in a file
+    libra blame --first-parent src/main.rs Follow only the first parent at merge commits
     libra blame -l src/main.rs             Show full commit hashes
     libra blame -s src/main.rs             Suppress the author and date columns
     libra blame -w src/main.rs             Ignore whitespace-only changes when attributing lines
@@ -167,6 +171,24 @@ pub struct BlameArgs {
     /// Matches Git's `-w` (ignore-all-whitespace) semantics.
     #[clap(short = 'w', long = "ignore-whitespace")]
     pub ignore_whitespace: bool,
+
+    /// Use the same tab-separated output format as `git annotate`.
+    #[clap(short = 'c')]
+    pub annotate_compat: bool,
+
+    /// Ignore changes made by the specified revision when attributing lines
+    /// (single non-merge commit).
+    #[clap(long = "ignore-rev", value_name = "REV", action = clap::ArgAction::Append)]
+    pub ignore_rev: Vec<String>,
+
+    /// Ignore revisions listed in FILE (one full object ID per line; `#`
+    /// comments and blank lines are skipped).
+    #[clap(long = "ignore-revs-file", value_name = "FILE", action = clap::ArgAction::Append)]
+    pub ignore_revs_file: Vec<String>,
+
+    /// Follow only the first parent commit upon seeing a merge commit.
+    #[clap(long = "first-parent")]
+    pub first_parent: bool,
 }
 
 /// Strip every whitespace character from a line for `-w` comparison, mirroring
@@ -392,10 +414,19 @@ enum BlameError {
     #[error("blame tree enumeration exceeded limit: {0}")]
     TreeLimitExceeded(String),
 
+    /// Fuzzy ignored-revision hunk mapping exceeded its line-length, hunk-size,
+    /// line-count, or comparison budget.
+    #[error("blame ignore-revision fuzzy matching exceeded limit: {0}")]
+    IgnoreHunkLimitExceeded(String),
+
     /// Staged-only worktree/index target failed validation or concurrent-race
     /// verification (mapped to `CliInvalidTarget`).
     #[error("{0}")]
     StagedTargetInvalid(String),
+
+    /// `--ignore-revs-file` could not be opened or read.
+    #[error("could not open object name list: '{path}': {detail}")]
+    IgnoreRevsFileUnreadable { path: String, detail: String },
 }
 
 impl From<std::io::Error> for BlameError {
@@ -454,9 +485,18 @@ impl From<BlameError> for CliError {
                         "narrow the history range with ^<rev> or -L, or reduce -C copy-search depth",
                     )
             }
+            BlameError::IgnoreHunkLimitExceeded(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(128)
+                .with_hint(
+                    "narrow the line range with -L or remove the oversized commit from --ignore-rev/--ignore-revs-file",
+                ),
             BlameError::StagedTargetInvalid(_) => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidTarget)
             }
+            BlameError::IgnoreRevsFileUnreadable { .. } => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_exit_code(128),
         }
     }
 }
@@ -513,49 +553,40 @@ fn is_effective_boundary(blame: &BlameLine, show_root: bool) -> bool {
 }
 
 /// Format the commit hash column matching Git's `builtin/blame.c` alignment
-/// rules for `--abbrev`, `-l`/`--no-abbrev`, `--root`, and `-b`.
+/// rules for `--abbrev`, `-l`/`--no-abbrev`, `--root`, `-b`, and `-c`.
 fn format_hash_column(
     full_hash: &str,
-    short_hash: &str,
+    _short_hash: &str,
     effective_boundary: bool,
     style: &HashColumnStyle,
 ) -> String {
     let hexsz = full_hash.chars().count();
-    let (col_width, use_default_short) = if style.long || style.no_abbrev || style.abbrev == Some(0)
-    {
-        (hexsz, false)
-    } else if let Some(n) = style.abbrev {
-        // Git enforces MINIMUM_ABBREV = 4 and adds 1 column for the `^`
-        // boundary prefix only when the requested abbrev is strictly shorter
-        // than the full OID length (so --abbrev=30 -> 31, --abbrev=40 -> 40,
-        // --abbrev=9000 -> 9000 which clamps non-boundary to 40 and boundary
-        // to `^` + 40 = 41 for SHA-1, or 64 / 65 for SHA-256). Under `-b`,
-        // `has_caret_boundary` is false so `-b --abbrev=9000` clamps to `hexsz`.
-        let effective = n.max(4);
-        let width = if style.has_caret_boundary && effective < hexsz {
+    let col_width = if style.long || style.no_abbrev || style.abbrev == Some(0) {
+        hexsz
+    } else {
+        // Git enforces MINIMUM_ABBREV = 4 (default 7 in small repos) and adds
+        // 1 column for the `^` boundary prefix only when a boundary line is
+        // rendered with `^` and the requested abbrev is strictly shorter than
+        // the full OID length (so default -> 7 without `^` or 8 with `^`;
+        // --abbrev=30 -> 31 with `^`; --abbrev=40 -> 40; --abbrev=9000 ->
+        // clamps non-boundary to 40 and boundary to `^` + 40 = 41 for SHA-1,
+        // or 64 / 65 for SHA-256). Under `-b` or `-c`, `has_caret_boundary`
+        // is false so `-b --abbrev=9000` clamps to `hexsz`.
+        let effective = style.abbrev.unwrap_or(7).max(4);
+        if style.has_caret_boundary && effective < hexsz {
             effective.saturating_add(1)
         } else {
             effective
-        };
-        (width, false)
-    } else {
-        (short_hash.chars().count(), true)
+        }
     };
 
     if effective_boundary {
         if style.blank_boundary {
-            let blank_width = if use_default_short {
-                col_width
-            } else {
-                col_width.min(hexsz)
-            };
-            " ".repeat(blank_width)
+            " ".repeat(col_width.min(hexsz))
         } else {
             let digits = col_width.saturating_sub(1).min(hexsz);
             format!("^{}", full_hash.chars().take(digits).collect::<String>())
         }
-    } else if use_default_short {
-        short_hash.to_string()
     } else {
         full_hash.chars().take(col_width.min(hexsz)).collect()
     }
@@ -608,26 +639,8 @@ fn format_human_date(blame: &BlameLine, raw_timestamp: bool, has_custom_date: bo
 pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResult<()> {
     let result = run_blame(&args).await.map_err(CliError::from)?;
 
-    // B548-45 transitional fail-closed guards: `--json` (unlocked by B548-41 /
-    // B548-47) and `--incremental` (unlocked by B548-46 / B548-59) remain
-    // explicitly rejected for staged-only targets without ever reporting
-    // `RepoCorrupt` or emitting blame stdout.
-    if result.is_staged_only && out_config.is_json() {
-        return Err(
-            CliError::command_usage("--json is not yet supported for staged-only files")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
-    }
-
     if out_config.is_json() {
         return emit_json_data("blame", &result, out_config);
-    }
-
-    if result.is_staged_only && args.incremental && !args.porcelain && !args.line_porcelain {
-        return Err(CliError::command_usage(
-            "--incremental is not yet supported for staged-only files",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
     if out_config.quiet {
@@ -652,6 +665,7 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
     let blank_boundary = args.blank_boundary || blame_config_bool("blame.blankBoundary").await;
     let hash_style = HashColumnStyle {
         has_caret_boundary: !blank_boundary
+            && !args.annotate_compat
             && result
                 .lines
                 .iter()
@@ -709,7 +723,11 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 
     let mut output = String::new();
     for (index, blame) in result.lines.iter().enumerate() {
-        let effective_boundary = is_effective_boundary(blame, show_root);
+        let effective_boundary = if args.annotate_compat && !blank_boundary {
+            false
+        } else {
+            is_effective_boundary(blame, show_root)
+        };
         let hash_col = format_hash_column(
             &blame.hash,
             &blame.short_hash,
@@ -717,7 +735,7 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
             &hash_style,
         );
 
-        let name_col = if show_filename_col {
+        let name_col = if show_filename_col && !args.annotate_compat {
             format!(" {:<filename_width$}", blame.source_file)
         } else {
             String::new()
@@ -734,14 +752,24 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
 
         // `-e`/`--show-email` shows `<email>` (Git's form) in the author slot.
         let display_author = &display_authors[index];
-        let author_short = format!("{display_author:<author_width$}");
         // `-t` shows the raw epoch timestamp; otherwise the formatted author date.
         let date_col = format_human_date(blame, args.raw_timestamp, args.date.is_some());
 
-        output.push_str(&format!(
-            "{}{} ({} {} {:>line_no_width$}) {}\n",
-            hash_col, name_col, author_short, date_col, blame.line_number, blame.content
-        ));
+        if args.annotate_compat {
+            // Git's `-c` (`OUTPUT_ANNOTATE_COMPAT`): tab-separated fields,
+            // author/email right-aligned to width 10, date right-aligned to 10,
+            // line number, and `)` immediately followed by the line content.
+            output.push_str(&format!(
+                "{}{}\t({:>10}\t{:>10}\t{}){}\n",
+                hash_col, name_col, display_author, date_col, blame.line_number, blame.content
+            ));
+        } else {
+            let author_short = format!("{display_author:<author_width$}");
+            output.push_str(&format!(
+                "{}{} ({} {} {:>line_no_width$}) {}\n",
+                hash_col, name_col, author_short, date_col, blame.line_number, blame.content
+            ));
+        }
     }
 
     let mut pager = Pager::with_config(out_config)?;
@@ -1477,6 +1505,17 @@ const MAX_COPY_SCAN_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const COPY_CANDIDATE_METADATA_COST_BYTES: usize = 64;
 const MAX_LINE_OCCURRENCES_PER_CANDIDATE: usize = 64;
 const MAX_WALK_STEPS: usize = 100_000;
+const MAX_IGNORE_REVS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IGNORE_REVS_ENTRIES: usize = 100_000;
+const MAX_IGNORE_TAG_BYTES: u64 = 1024 * 1024;
+const MAX_IGNORE_TAG_DEPTH: usize = 32;
+const MAX_IGNORE_FUZZY_QUADRATIC_CELLS: usize = 4096;
+const IGNORE_FUZZY_WINDOW_RADIUS: usize = 64;
+const MAX_IGNORE_HUNK_LINE_BYTES: usize = 64 * 1024;
+const MAX_IGNORE_HUNK_FINGERPRINT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IGNORE_HUNK_LINES: usize = 16_384;
+const MAX_IGNORE_TOTAL_FINGERPRINT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IGNORE_HUNK_SIMILARITY_OPS: usize = 64_000_000;
 
 /// Resource limits enforced during `blame` execution.
 #[derive(Debug, Clone, Copy)]
@@ -1489,6 +1528,11 @@ struct BlameLimits {
     max_blob_cache_bytes: usize,
     max_candidate_blob_bytes: usize,
     max_copy_scan_bytes: usize,
+    max_ignore_hunk_line_bytes: usize,
+    max_ignore_hunk_fingerprint_bytes: usize,
+    max_ignore_hunk_lines: usize,
+    max_ignore_total_fingerprint_bytes: usize,
+    max_ignore_hunk_similarity_ops: usize,
 }
 
 impl Default for BlameLimits {
@@ -1502,6 +1546,11 @@ impl Default for BlameLimits {
             max_blob_cache_bytes: MAX_BLOB_CACHE_BYTES,
             max_candidate_blob_bytes: MAX_COPY_CANDIDATE_BYTES,
             max_copy_scan_bytes: MAX_COPY_SCAN_TOTAL_BYTES,
+            max_ignore_hunk_line_bytes: MAX_IGNORE_HUNK_LINE_BYTES,
+            max_ignore_hunk_fingerprint_bytes: MAX_IGNORE_HUNK_FINGERPRINT_BYTES,
+            max_ignore_hunk_lines: MAX_IGNORE_HUNK_LINES,
+            max_ignore_total_fingerprint_bytes: MAX_IGNORE_TOTAL_FINGERPRINT_BYTES,
+            max_ignore_hunk_similarity_ops: MAX_IGNORE_HUNK_SIMILARITY_OPS,
         }
     }
 }
@@ -1526,6 +1575,35 @@ impl CopyScanBudget {
         let next = self.used_bytes.saturating_add(bytes);
         if next > self.limit_bytes {
             return Err(BlameError::CopySearchLimitExceeded(self.limit_bytes));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+}
+
+/// Cumulative byte budget enforced across fuzzy ignored-revision hunk
+/// fingerprinting in one blame invocation.
+#[derive(Debug, Clone, Copy)]
+struct IgnoreFingerprintBudget {
+    used_bytes: usize,
+    limit_bytes: usize,
+}
+
+impl IgnoreFingerprintBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            limit_bytes,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), BlameError> {
+        let next = self.used_bytes.saturating_add(bytes);
+        if next > self.limit_bytes {
+            return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+                "cumulative ignored-hunk fingerprint budget of {} bytes exceeded",
+                self.limit_bytes
+            )));
         }
         self.used_bytes = next;
         Ok(())
@@ -2167,9 +2245,649 @@ where
     Ok(migrated_files.into_iter().collect())
 }
 
+/// Validate `--ignore-rev` and `--ignore-revs-file` flag multiplicity and
+/// combination rules fail-closed before touching repository objects.
+fn validate_ignore_options(args: &BlameArgs) -> Result<(), BlameError> {
+    if !args.ignore_rev.is_empty() && !args.ignore_revs_file.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "cannot combine --ignore-rev and --ignore-revs-file".to_string(),
+        ));
+    }
+    if args.ignore_rev.len() > 1 {
+        return Err(BlameError::InvalidArguments(
+            "multiple --ignore-rev options are not supported".to_string(),
+        ));
+    }
+    if args.ignore_revs_file.len() > 1 {
+        return Err(BlameError::InvalidArguments(
+            "multiple --ignore-revs-file options are not supported".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read an `--ignore-revs-file` from a regular file (following symlinks to
+/// regular files) with a hard byte bound so directories, FIFOs/devices, huge
+/// files, or unbounded streams fail closed without blocking or unbounded memory
+/// allocation.
+fn read_ignore_revs_file_bounded(path: &str, max_bytes: u64) -> Result<Vec<u8>, BlameError> {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Open with `O_NONBLOCK` (without `O_NOFOLLOW` so symlinks to regular
+        // files continue working) so a FIFO or blocking device never hangs in
+        // `open(2)` before `fstat` verifies regular-file type.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| BlameError::IgnoreRevsFileUnreadable {
+                path: path.to_string(),
+                detail: err.to_string(),
+            })?
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let pre_meta =
+            std::fs::metadata(path).map_err(|err| BlameError::IgnoreRevsFileUnreadable {
+                path: path.to_string(),
+                detail: err.to_string(),
+            })?;
+        if pre_meta.is_dir() {
+            return Err(BlameError::IgnoreRevsFileUnreadable {
+                path: path.to_string(),
+                detail: "is a directory".to_string(),
+            });
+        }
+        if !pre_meta.is_file() {
+            return Err(BlameError::IgnoreRevsFileUnreadable {
+                path: path.to_string(),
+                detail: "not a regular file".to_string(),
+            });
+        }
+        std::fs::File::open(path).map_err(|err| BlameError::IgnoreRevsFileUnreadable {
+            path: path.to_string(),
+            detail: err.to_string(),
+        })?
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|err| BlameError::IgnoreRevsFileUnreadable {
+            path: path.to_string(),
+            detail: err.to_string(),
+        })?;
+    if meta.is_dir() {
+        return Err(BlameError::IgnoreRevsFileUnreadable {
+            path: path.to_string(),
+            detail: "is a directory".to_string(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(BlameError::IgnoreRevsFileUnreadable {
+            path: path.to_string(),
+            detail: "not a regular file".to_string(),
+        });
+    }
+    if meta.len() > max_bytes {
+        return Err(BlameError::InvalidArguments(format!(
+            "ignore-revs-file '{path}' exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(64 * 1024)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| BlameError::IgnoreRevsFileUnreadable {
+            path: path.to_string(),
+            detail: err.to_string(),
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BlameError::InvalidArguments(format!(
+            "ignore-revs-file '{path}' exceeds maximum size of {max_bytes} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Parse raw `--ignore-revs-file` bytes into repository OIDs following Git's
+/// `oidset_parse_file_carefully` rules:
+/// - Any embedded NUL byte fails closed with `invalid object name:` (`CliInvalidArguments`).
+/// - `#` starts a comment running to end of line; blank/whitespace-only lines are skipped.
+/// - Every non-empty entry must be a full-length hex OID for `kind`; any other
+///   syntax fails closed with `invalid object name:`.
+fn parse_ignore_revs_file_entries(
+    bytes: &[u8],
+    kind: HashKind,
+) -> Result<Vec<ObjectHash>, BlameError> {
+    let mut entries = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.contains(&0) {
+            let preview: String = String::from_utf8_lossy(line)
+                .replace('\0', "\\0")
+                .chars()
+                .take(80)
+                .collect();
+            return Err(BlameError::InvalidArguments(format!(
+                "invalid object name: {preview}"
+            )));
+        }
+        let line_str = std::str::from_utf8(line).map_err(|_| {
+            BlameError::InvalidArguments("invalid object name: non-UTF-8 line".to_string())
+        })?;
+        let without_comment = match line_str.find('#') {
+            Some(idx) => &line_str[..idx],
+            None => line_str,
+        };
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if entries.len() >= MAX_IGNORE_REVS_ENTRIES {
+            return Err(BlameError::InvalidArguments(format!(
+                "ignore-revs-file exceeds maximum of {MAX_IGNORE_REVS_ENTRIES} entries"
+            )));
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BlameError::InvalidArguments(format!(
+                "invalid object name: {trimmed}"
+            )));
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        let oid = crate::internal::object_format::parse_hex_for_kind(kind, &normalized)
+            .map_err(|_| BlameError::InvalidArguments(format!("invalid object name: {trimmed}")))?;
+        entries.push(oid);
+    }
+    Ok(entries)
+}
+
+/// Resolve a single `--ignore-rev <REV>` entry: must resolve to an existing
+/// non-merge commit object (non-commit objects like `X^{tree}`, missing
+/// objects, merge commits, and annotated tags fail closed).
+async fn resolve_single_ignore_rev(
+    rev: &str,
+    shallow: &ShallowSet,
+    store: &dyn BlameObjectStore,
+) -> Result<ObjectHash, BlameError> {
+    use crate::utils::util::CommitBaseError;
+
+    if rev.is_empty() || rev.contains('\0') {
+        let preview: String = rev.replace('\0', "\\0").chars().take(80).collect();
+        return Err(BlameError::InvalidArguments(format!(
+            "invalid object name: {preview}"
+        )));
+    }
+    let oid = util::resolve_object_spec_bounded_typed(rev, MAX_IGNORE_TAG_BYTES)
+        .await
+        .map_err(|err| match err {
+            CommitBaseError::InvalidReference(_)
+            | CommitBaseError::HeadUnborn
+            | CommitBaseError::Ambiguous { .. } => BlameError::InvalidRevision(rev.to_string()),
+            CommitBaseError::ReadFailure(detail) | CommitBaseError::CorruptReference(detail) => {
+                BlameError::ObjectLoad {
+                    kind: "object",
+                    object_id: rev.to_string(),
+                    detail,
+                }
+            }
+        })?;
+    let resolved = super::replace::resolve(oid);
+    let storage = util::try_objects_storage().map_err(|e| BlameError::ObjectLoad {
+        kind: "object",
+        object_id: oid.to_string(),
+        detail: e.to_string(),
+    })?;
+    let exists = storage
+        .exist_checked(&resolved)
+        .map_err(|e| BlameError::ObjectLoad {
+            kind: "object",
+            object_id: oid.to_string(),
+            detail: e.to_string(),
+        })?;
+    if !exists {
+        return Err(BlameError::InvalidRevision(rev.to_string()));
+    }
+    let obj_type = storage
+        .get_object_type_streaming(&resolved, MAX_IGNORE_TAG_BYTES)
+        .map_err(|e| BlameError::ObjectLoad {
+            kind: "object",
+            object_id: oid.to_string(),
+            detail: e.to_string(),
+        })?;
+    match obj_type {
+        ObjectType::Commit => {
+            let commit = store.load_commit(&oid)?;
+            if shallow
+                .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                .len()
+                > 1
+            {
+                return Err(BlameError::InvalidArguments(format!(
+                    "ignoring merge commit '{rev}' is not supported"
+                )));
+            }
+            Ok(oid)
+        }
+        ObjectType::Tag => Err(BlameError::InvalidArguments(format!(
+            "ignoring annotated tag '{rev}' via --ignore-rev is not supported"
+        ))),
+        other => Err(BlameError::InvalidRevision(format!(
+            "{rev} (expected commit, found {other})"
+        ))),
+    }
+}
+
+/// Inspect and peel an `--ignore-revs-file` OID entry:
+/// - Missing object -> fail closed (`InvalidRevision`).
+/// - Commit -> validate non-merge and return `Ok(Some(commit_oid))`.
+/// - Annotated tag -> bounded peel with cycle detection; if it peels to a
+///   non-merge commit return `Ok(Some(commit_oid))`, if to tree/blob return
+///   `Ok(None)`.
+/// - Tree / Blob -> silently skip (`Ok(None)`), matching Git `t8013:43-47`.
+fn inspect_ignore_file_oid(
+    oid: ObjectHash,
+    storage: &crate::utils::client_storage::ClientStorage,
+    shallow: &ShallowSet,
+    store: &dyn BlameObjectStore,
+) -> Result<Option<ObjectHash>, BlameError> {
+    use std::collections::HashSet;
+
+    let mut current = oid;
+    let mut visited: HashSet<ObjectHash> = HashSet::new();
+    for _ in 0..=MAX_IGNORE_TAG_DEPTH {
+        if !visited.insert(current) {
+            return Err(BlameError::ObjectLoad {
+                kind: "tag",
+                object_id: current.to_string(),
+                detail: "annotated tag cycle detected while resolving ignore-revs-file".to_string(),
+            });
+        }
+        let resolved = super::replace::resolve(current);
+        let exists = storage
+            .exist_checked(&resolved)
+            .map_err(|e| BlameError::ObjectLoad {
+                kind: "object",
+                object_id: current.to_string(),
+                detail: e.to_string(),
+            })?;
+        if !exists {
+            return Err(BlameError::InvalidRevision(current.to_string()));
+        }
+        let obj_type = storage
+            .get_object_type_streaming(&resolved, MAX_IGNORE_TAG_BYTES)
+            .map_err(|e| BlameError::ObjectLoad {
+                kind: "object",
+                object_id: current.to_string(),
+                detail: e.to_string(),
+            })?;
+        match obj_type {
+            ObjectType::Commit => {
+                let commit = store.load_commit(&current)?;
+                if shallow
+                    .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                    .len()
+                    > 1
+                {
+                    return Err(BlameError::InvalidArguments(format!(
+                        "ignoring merge commit '{current}' is not supported"
+                    )));
+                }
+                return Ok(Some(current));
+            }
+            ObjectType::Tree | ObjectType::Blob => {
+                return Ok(None);
+            }
+            ObjectType::Tag => {
+                let (data, loaded_type) = storage
+                    .get_typed_with_limit(&resolved, MAX_IGNORE_TAG_BYTES)
+                    .map_err(|e| BlameError::ObjectLoad {
+                        kind: "tag",
+                        object_id: current.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                if loaded_type != ObjectType::Tag {
+                    return Err(BlameError::ObjectLoad {
+                        kind: "tag",
+                        object_id: current.to_string(),
+                        detail: format!("expected tag object, found {loaded_type}"),
+                    });
+                }
+                let tag_obj = git_internal::internal::object::tag::Tag::from_bytes(&data, resolved)
+                    .map_err(|e| BlameError::ObjectLoad {
+                        kind: "tag",
+                        object_id: current.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                current = tag_obj.object_hash;
+            }
+            other => {
+                return Err(BlameError::ObjectLoad {
+                    kind: "object",
+                    object_id: current.to_string(),
+                    detail: format!("unexpected object type {other}"),
+                });
+            }
+        }
+    }
+    Err(BlameError::ObjectLoad {
+        kind: "tag",
+        object_id: oid.to_string(),
+        detail: format!("annotated tag chain exceeded maximum depth of {MAX_IGNORE_TAG_DEPTH}"),
+    })
+}
+
+async fn resolve_ignored_commits(
+    args: &BlameArgs,
+    kind: HashKind,
+    shallow: &ShallowSet,
+    store: &dyn BlameObjectStore,
+) -> Result<std::collections::HashSet<ObjectHash>, BlameError> {
+    use std::collections::HashSet;
+
+    validate_ignore_options(args)?;
+    let mut ignored = HashSet::new();
+
+    if let Some(rev) = args.ignore_rev.first() {
+        let oid = resolve_single_ignore_rev(rev, shallow, store).await?;
+        ignored.insert(oid);
+        return Ok(ignored);
+    }
+
+    if let Some(path) = args.ignore_revs_file.first() {
+        let bytes = read_ignore_revs_file_bounded(path, MAX_IGNORE_REVS_FILE_BYTES)?;
+        let raw_oids = parse_ignore_revs_file_entries(&bytes, kind)?;
+        if raw_oids.is_empty() {
+            return Ok(ignored);
+        }
+        let storage = util::try_objects_storage().map_err(|e| BlameError::ObjectLoad {
+            kind: "object",
+            object_id: path.clone(),
+            detail: e.to_string(),
+        })?;
+        for oid in raw_oids {
+            if let Some(commit_oid) = inspect_ignore_file_oid(oid, &storage, shallow, store)? {
+                ignored.insert(commit_oid);
+            }
+        }
+    }
+
+    Ok(ignored)
+}
+
+/// Build a sorted multiset of adjacent byte pairs (bigrams) for a line,
+/// mirroring Git's `get_fingerprint` in `blame.c` for fuzzy ignored-commit
+/// line matching. Consecutive ASCII whitespace pairs are skipped.
+/// Fails closed BEFORE allocating when `line.len() > max_line_bytes`.
+fn line_bigram_fingerprint(
+    line: &str,
+    max_line_bytes: usize,
+) -> Result<Vec<(u16, u32)>, BlameError> {
+    let bytes = line.as_bytes();
+    if bytes.len() > max_line_bytes {
+        return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+            "ignored-hunk line of {} bytes exceeds maximum of {} bytes",
+            bytes.len(),
+            max_line_bytes
+        )));
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pairs: Vec<u16> = Vec::with_capacity(bytes.len().saturating_sub(1).max(1));
+    if bytes.len() == 1 {
+        pairs.push(u16::from(bytes[0]) << 8);
+    } else {
+        for win in bytes.windows(2) {
+            let (c0, c1) = (win[0], win[1]);
+            if c0.is_ascii_whitespace() && c1.is_ascii_whitespace() {
+                continue;
+            }
+            pairs.push((u16::from(c0) << 8) | u16::from(c1));
+        }
+        if pairs.is_empty() {
+            pairs.push(u16::from(bytes[0]) << 8);
+        }
+    }
+    pairs.sort_unstable();
+    let mut counts: Vec<(u16, u32)> = Vec::new();
+    for pair in pairs {
+        if let Some(last) = counts.last_mut()
+            && last.0 == pair
+        {
+            last.1 = last.1.saturating_add(1);
+        } else {
+            counts.push((pair, 1));
+        }
+    }
+    Ok(counts)
+}
+
+fn fingerprint_similarity(a: &[(u16, u32)], b: &[(u16, u32)]) -> i64 {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut score = 0i64;
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                score = score.saturating_add(i64::from(a[i].1.min(b[j].1)));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    score
+}
+
+/// Validate both sides of an ignored replacement hunk against per-line,
+/// aggregate-hunk, line-count, and cumulative invocation budgets BEFORE
+/// allocating any fingerprint vectors.
+fn check_ignored_hunk_budget(
+    parent_hunk: &[String],
+    current_hunk: &[String],
+    limits: BlameLimits,
+    budget: &mut IgnoreFingerprintBudget,
+) -> Result<(), BlameError> {
+    let total_lines = parent_hunk.len().saturating_add(current_hunk.len());
+    if total_lines > limits.max_ignore_hunk_lines {
+        return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+            "ignored replacement hunk has {total_lines} lines (limit {})",
+            limits.max_ignore_hunk_lines
+        )));
+    }
+
+    let mut total_bytes = 0usize;
+    for line in parent_hunk.iter().chain(current_hunk.iter()) {
+        let len = line.len();
+        if len > limits.max_ignore_hunk_line_bytes {
+            return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+                "ignored-hunk line of {len} bytes exceeds maximum of {} bytes",
+                limits.max_ignore_hunk_line_bytes
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        if total_bytes > limits.max_ignore_hunk_fingerprint_bytes {
+            return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+                "ignored replacement hunk exceeds aggregate fingerprint budget of {} bytes",
+                limits.max_ignore_hunk_fingerprint_bytes
+            )));
+        }
+    }
+
+    // Charge at least 1 byte per line so empty-line hunks also consume the
+    // cumulative invocation budget.
+    budget.charge(total_bytes.max(total_lines))
+}
+
+/// Map each line in a replacement hunk (`current_hunk`) of an ignored commit
+/// to its best corresponding line index in `parent_hunk`, mirroring Git's
+/// `fuzzy_find_matching_lines` + proportional fill. Iterative (zero stack
+/// overflow risk), pre-validated against explicit per-line / per-hunk /
+/// cumulative fingerprint budgets BEFORE allocation, and bounded on similarity
+/// comparisons.
+fn map_ignored_hunk(
+    parent_hunk: &[String],
+    current_hunk: &[String],
+    limits: BlameLimits,
+    budget: &mut IgnoreFingerprintBudget,
+) -> Result<Vec<usize>, BlameError> {
+    if parent_hunk.is_empty() || current_hunk.is_empty() {
+        return Ok(Vec::new());
+    }
+    check_ignored_hunk_budget(parent_hunk, current_hunk, limits, budget)?;
+
+    let mut parent_fps: Vec<Vec<(u16, u32)>> = Vec::with_capacity(parent_hunk.len());
+    for l in parent_hunk {
+        parent_fps.push(line_bigram_fingerprint(
+            l,
+            limits.max_ignore_hunk_line_bytes,
+        )?);
+    }
+    let mut current_fps: Vec<Vec<(u16, u32)>> = Vec::with_capacity(current_hunk.len());
+    for l in current_hunk {
+        current_fps.push(line_bigram_fingerprint(
+            l,
+            limits.max_ignore_hunk_line_bytes,
+        )?);
+    }
+
+    let mut matched: Vec<Option<usize>> = vec![None; current_hunk.len()];
+    let mut stack: Vec<(usize, usize, usize, usize)> =
+        vec![(0, parent_hunk.len(), 0, current_hunk.len())];
+    let mut similarity_ops = 0usize;
+
+    while let Some((p_start, p_end, c_start, c_end)) = stack.pop() {
+        if p_start >= p_end || c_start >= c_end {
+            continue;
+        }
+        let p_len = p_end - p_start;
+        let c_len = c_end - c_start;
+        let use_window = p_len.saturating_mul(c_len) > MAX_IGNORE_FUZZY_QUADRATIC_CELLS;
+
+        let mut best_choice: Option<(i64, i64, usize, usize, usize)> = None;
+        for (c_off, c_fp) in current_fps[c_start..c_end].iter().enumerate() {
+            let c_idx = c_start + c_off;
+            let expected_p = p_start + c_off.saturating_mul(p_len) / c_len;
+            let (scan_start, scan_end) = if use_window {
+                (
+                    expected_p
+                        .saturating_sub(IGNORE_FUZZY_WINDOW_RADIUS)
+                        .max(p_start),
+                    expected_p
+                        .saturating_add(IGNORE_FUZZY_WINDOW_RADIUS + 1)
+                        .min(p_end),
+                )
+            } else {
+                (p_start, p_end)
+            };
+
+            let mut best_sim = 0i64;
+            let mut second_best_sim = 0i64;
+            let mut best_p_for_c: Option<usize> = None;
+            let mut best_dist = usize::MAX;
+
+            for (p_off, p_fp) in parent_fps[scan_start..scan_end].iter().enumerate() {
+                let step_cost = p_fp.len().saturating_add(c_fp.len()).saturating_add(1);
+                similarity_ops = similarity_ops.saturating_add(step_cost);
+                if similarity_ops > limits.max_ignore_hunk_similarity_ops {
+                    return Err(BlameError::IgnoreHunkLimitExceeded(format!(
+                        "ignored replacement hunk exceeded similarity work budget of {} ops",
+                        limits.max_ignore_hunk_similarity_ops
+                    )));
+                }
+                let p_idx = scan_start + p_off;
+                let sim = fingerprint_similarity(p_fp, c_fp);
+                if sim <= 0 {
+                    continue;
+                }
+                let dist = p_idx.abs_diff(expected_p);
+                if sim > best_sim || (sim == best_sim && dist < best_dist) {
+                    if best_p_for_c.is_some() {
+                        second_best_sim = second_best_sim.max(best_sim);
+                    }
+                    best_sim = sim;
+                    best_p_for_c = Some(p_idx);
+                    best_dist = dist;
+                } else if sim > second_best_sim {
+                    second_best_sim = sim;
+                }
+            }
+
+            if let Some(p_idx) = best_p_for_c {
+                let certainty = best_sim.saturating_mul(2).saturating_sub(second_best_sim);
+                let replace = match best_choice {
+                    None => true,
+                    Some((b_cert, b_sim, b_dist, _, _)) => {
+                        (certainty, best_sim) > (b_cert, b_sim)
+                            || ((certainty, best_sim) == (b_cert, b_sim) && best_dist < b_dist)
+                    }
+                };
+                if replace {
+                    best_choice = Some((certainty, best_sim, best_dist, c_idx, p_idx));
+                }
+            }
+        }
+
+        if let Some((_, _, _, best_c, best_p)) = best_choice {
+            matched[best_c] = Some(best_p);
+            if best_p + 1 < p_end && best_c + 1 < c_end {
+                stack.push((best_p + 1, p_end, best_c + 1, c_end));
+            }
+            if p_start < best_p && c_start < best_c {
+                stack.push((p_start, best_p, c_start, best_c));
+            }
+        }
+    }
+
+    // Fill remaining unmatched target lines proportionally between adjacent
+    // matched parent anchors (or clamp to the nearest parent line in the hunk).
+    let mut c_idx = 0usize;
+    while c_idx < matched.len() {
+        if matched[c_idx].is_some() {
+            c_idx += 1;
+            continue;
+        }
+        let c_lo = c_idx;
+        while c_idx < matched.len() && matched[c_idx].is_none() {
+            c_idx += 1;
+        }
+        let c_hi = c_idx;
+        let p_lo = if c_lo > 0 {
+            matched[c_lo - 1].map_or(0, |p| p + 1)
+        } else {
+            0
+        };
+        let p_hi = if c_hi < matched.len() {
+            matched[c_hi].unwrap_or(parent_hunk.len())
+        } else {
+            parent_hunk.len()
+        };
+        let run_len = c_hi - c_lo;
+        for (offset, slot) in matched[c_lo..c_hi].iter_mut().enumerate() {
+            let p = if p_lo < p_hi {
+                p_lo + offset.saturating_mul(p_hi - p_lo) / run_len
+            } else {
+                p_lo.min(parent_hunk.len().saturating_sub(1))
+            };
+            *slot = Some(p);
+        }
+    }
+
+    Ok(matched.into_iter().map(|opt| opt.unwrap_or(0)).collect())
+}
+
 /// Core BFS blame history walk over `store`, propagating all object-store
 /// failures and failing closed when `limits.max_walk_steps` or
 /// `limits.max_copy_scan_bytes` is exceeded.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn walk_blame_history(
     store: &dyn BlameObjectStore,
@@ -2185,6 +2903,42 @@ fn walk_blame_history(
     minimal: bool,
     limits: BlameLimits,
 ) -> Result<(), BlameError> {
+    let empty_ignored = std::collections::HashSet::new();
+    walk_blame_history_with_options(
+        store,
+        cache,
+        commit_id,
+        commit_obj,
+        target_file,
+        blame_lines,
+        excluded_commits,
+        &empty_ignored,
+        false,
+        shallow,
+        copy_move,
+        ignore_whitespace,
+        minimal,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_blame_history_with_options(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    commit_id: ObjectHash,
+    commit_obj: &Commit,
+    target_file: &str,
+    blame_lines: &mut [LineBlame],
+    excluded_commits: &std::collections::HashSet<ObjectHash>,
+    ignored_commits: &std::collections::HashSet<ObjectHash>,
+    first_parent: bool,
+    shallow: &ShallowSet,
+    copy_move: CopyMoveConfig,
+    ignore_whitespace: bool,
+    minimal: bool,
+    limits: BlameLimits,
+) -> Result<(), BlameError> {
     let mut copy_budget = CopyScanBudget::new(limits.max_copy_scan_bytes);
     walk_blame_history_from_seeds(
         store,
@@ -2192,6 +2946,8 @@ fn walk_blame_history(
         vec![(commit_id, commit_obj.clone(), target_file.to_string())],
         blame_lines,
         excluded_commits,
+        ignored_commits,
+        first_parent,
         shallow,
         copy_move,
         ignore_whitespace,
@@ -2218,6 +2974,8 @@ fn walk_staged_blame_history(
     index: &Index,
     blame_lines: &mut [LineBlame],
     excluded_commits: &std::collections::HashSet<ObjectHash>,
+    ignored_commits: &std::collections::HashSet<ObjectHash>,
+    first_parent: bool,
     shallow: &ShallowSet,
     copy_move: CopyMoveConfig,
     ignore_whitespace: bool,
@@ -2289,6 +3047,8 @@ fn walk_staged_blame_history(
         seeds,
         blame_lines,
         excluded_commits,
+        ignored_commits,
+        first_parent,
         shallow,
         copy_move,
         ignore_whitespace,
@@ -2306,6 +3066,8 @@ fn walk_blame_history_from_seeds(
     seeds: Vec<(ObjectHash, Commit, String)>,
     blame_lines: &mut [LineBlame],
     excluded_commits: &std::collections::HashSet<ObjectHash>,
+    ignored_commits: &std::collections::HashSet<ObjectHash>,
+    first_parent: bool,
     shallow: &ShallowSet,
     copy_move: CopyMoveConfig,
     ignore_whitespace: bool,
@@ -2319,6 +3081,7 @@ fn walk_blame_history_from_seeds(
     let mut queue: VecDeque<(ObjectHash, Commit, String)> = VecDeque::new();
     let mut in_queue: HashSet<(ObjectHash, String)> = HashSet::new();
     let mut total_steps = initial_steps;
+    let mut ignore_budget = IgnoreFingerprintBudget::new(limits.max_ignore_total_fingerprint_bytes);
 
     for (seed_id, seed_commit, seed_file) in seeds {
         let seed_key = (seed_id, seed_file.clone());
@@ -2342,7 +3105,19 @@ fn walk_blame_history_from_seeds(
             continue;
         }
 
-        let parent_ids = shallow.parents_for_walk(&current_id, &current_commit.parent_commit_ids);
+        let all_parent_ids =
+            shallow.parents_for_walk(&current_id, &current_commit.parent_commit_ids);
+        let is_ignored_commit = ignored_commits.contains(&current_id);
+        if is_ignored_commit && all_parent_ids.len() > 1 {
+            return Err(BlameError::InvalidArguments(format!(
+                "ignoring merge commit '{current_id}' is not supported"
+            )));
+        }
+        let parent_ids = if first_parent {
+            &all_parent_ids[..all_parent_ids.len().min(1)]
+        } else {
+            all_parent_ids
+        };
         if parent_ids.is_empty() {
             continue;
         }
@@ -2406,40 +3181,97 @@ fn walk_blame_history_from_seeds(
                         compute_equal_pairs(compute_diff(diff_parent, diff_current))
                     };
                     let mut migrated_any = false;
-                    for (old_line, new_line) in equal_pairs {
+                    for &(old_line, new_line) in &equal_pairs {
                         let Some(final_indices) = new_line
                             .checked_sub(1)
                             .and_then(|idx| cur_to_final.get(idx))
                         else {
                             continue;
                         };
-                        let parent_line = old_line
+                        let parent_valid = old_line
                             .checked_sub(1)
-                            .and_then(|idx| parent_lines.get(idx));
+                            .is_some_and(|idx| idx < parent_lines.len());
+                        if !parent_valid {
+                            continue;
+                        }
                         for &final_idx in final_indices {
                             if let Some(blame) = blame_lines.get_mut(final_idx)
                                 && blame.origin == current_origin
                                 && blame.source_file == current_file
                             {
-                                let is_match = if ignore_whitespace {
-                                    let blame_key = normalize_for_whitespace(&blame.content);
-                                    parent_line.map(|l| normalize_for_whitespace(l))
-                                        == Some(blame_key)
-                                } else {
-                                    parent_line == Some(&blame.content)
+                                blame.origin = LineOrigin::Committed(parent_id);
+                                blame.orig_line_number = old_line;
+                                blame.author = parent_commit.author.name.clone();
+                                blame.author_email = parent_commit.author.email.clone();
+                                blame.author_tz = parent_commit.author.timezone.clone();
+                                blame.timestamp = parent_commit.author.timestamp as i64;
+                                migrated_any = true;
+                            }
+                        }
+                    }
+
+                    // For an ignored commit, map modified/replacement hunks
+                    // (`del_len > 0 && ins_len > 0`) to parent lines via fuzzy
+                    // bigram matching; pure insertions (`del_len == 0`) remain
+                    // attributed to the ignored commit.
+                    if is_ignored_commit {
+                        let mut prev_old = 0usize;
+                        let mut prev_new = 0usize;
+                        let mut hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> =
+                            Vec::new();
+                        for &(old_1, new_1) in &equal_pairs {
+                            let old_0 = old_1.saturating_sub(1);
+                            let new_0 = new_1.saturating_sub(1);
+                            if prev_old < old_0 && prev_new < new_0 {
+                                hunks.push((prev_old..old_0, prev_new..new_0));
+                            }
+                            prev_old = old_0.saturating_add(1);
+                            prev_new = new_0.saturating_add(1);
+                        }
+                        if prev_old < parent_lines.len() && prev_new < current_lines.len() {
+                            hunks.push((
+                                prev_old..parent_lines.len(),
+                                prev_new..current_lines.len(),
+                            ));
+                        }
+
+                        for (p_range, c_range) in hunks {
+                            let has_tracked = c_range.clone().any(|c_idx| {
+                                cur_to_final.get(c_idx).is_some_and(|v| !v.is_empty())
+                            });
+                            if !has_tracked {
+                                continue;
+                            }
+                            let mapping = map_ignored_hunk(
+                                &diff_parent[p_range.clone()],
+                                &diff_current[c_range.clone()],
+                                limits,
+                                &mut ignore_budget,
+                            )?;
+                            for (offset, p_offset) in mapping.into_iter().enumerate() {
+                                let c_idx = c_range.start + offset;
+                                let old_line = p_range.start + p_offset + 1;
+                                let Some(final_indices) = cur_to_final.get(c_idx) else {
+                                    continue;
                                 };
-                                if is_match {
-                                    blame.origin = LineOrigin::Committed(parent_id);
-                                    blame.orig_line_number = old_line;
-                                    blame.author = parent_commit.author.name.clone();
-                                    blame.author_email = parent_commit.author.email.clone();
-                                    blame.author_tz = parent_commit.author.timezone.clone();
-                                    blame.timestamp = parent_commit.author.timestamp as i64;
-                                    migrated_any = true;
+                                for &final_idx in final_indices {
+                                    if let Some(blame) = blame_lines.get_mut(final_idx)
+                                        && blame.origin == current_origin
+                                        && blame.source_file == current_file
+                                    {
+                                        blame.origin = LineOrigin::Committed(parent_id);
+                                        blame.orig_line_number = old_line;
+                                        blame.author = parent_commit.author.name.clone();
+                                        blame.author_email = parent_commit.author.email.clone();
+                                        blame.author_tz = parent_commit.author.timezone.clone();
+                                        blame.timestamp = parent_commit.author.timestamp as i64;
+                                        migrated_any = true;
+                                    }
                                 }
                             }
                         }
                     }
+
                     if migrated_any {
                         let next_key = (parent_id, current_file.clone());
                         if in_queue.insert(next_key) {
@@ -3254,6 +4086,8 @@ async fn run_blame_with_limits(
     args: &BlameArgs,
     limits: BlameLimits,
 ) -> Result<BlameOutput, BlameError> {
+    validate_ignore_options(args)?;
+
     let maybe_stolen_score = args.positionals.is_empty()
         && args.after_dash_dash.is_empty()
         && (args
@@ -3282,6 +4116,7 @@ async fn run_blame_with_limits(
 
     let store = RepoObjectStore;
     let commit_obj = store.load_commit(&commit_id)?;
+    let ignored_commits = resolve_ignored_commits(args, commit_id.kind(), &shallow, &store).await?;
 
     let mut cache = BlameObjectCache::with_limits(limits);
     let (target_lines, staged_snapshot, display_file): (
@@ -3401,6 +4236,8 @@ async fn run_blame_with_limits(
             &snapshot.index,
             &mut blame_lines,
             &excluded_commits,
+            &ignored_commits,
+            args.first_parent,
             &shallow,
             copy_move,
             args.ignore_whitespace,
@@ -3408,7 +4245,7 @@ async fn run_blame_with_limits(
             limits,
         )?;
     } else {
-        walk_blame_history(
+        walk_blame_history_with_options(
             &store,
             &mut cache,
             commit_id,
@@ -3416,6 +4253,8 @@ async fn run_blame_with_limits(
             &display_file,
             &mut blame_lines,
             &excluded_commits,
+            &ignored_commits,
+            args.first_parent,
             &shallow,
             copy_move,
             args.ignore_whitespace,
@@ -3637,25 +4476,18 @@ fn render_blame_porcelain(
     }
 }
 
-/// Git's `--incremental` format: one header + metadata block per contiguous
-/// group, `boundary` for boundary commits, and a single trailing `filename`.
-fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<()> {
-    use std::{collections::HashSet, io::Write};
+/// Render blame output in Git's `--incremental` format into a `String`, reading
+/// committed metadata through `store` and emitting synthetic uncommitted
+/// metadata (omitting `boundary` and `previous`) without calling `load_commit`
+/// for `line.uncommitted` lines.
+fn render_blame_incremental_with_store(
+    store: &dyn BlameObjectStore,
+    shallow: &ShallowSet,
+    result: &BlameOutput,
+    show_root: bool,
+) -> CliResult<String> {
+    use std::collections::HashSet;
 
-    if result.is_staged_only || result.lines.iter().any(|l| l.uncommitted) {
-        return Err(CliError::command_usage(
-            "--incremental is not yet supported for staged-only files",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
-    }
-
-    let shallow = ShallowSet::load().map_err(|error| {
-        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-            .with_hint(
-                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
-            )
-    })?;
     let lines = &result.lines;
     let mut buf = String::new();
     let mut emitted: HashSet<String> = HashSet::new();
@@ -3674,48 +4506,77 @@ fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<
             end - index
         ));
         if emitted.insert(line.hash.clone()) {
-            let hash =
-                crate::internal::object_format::parse_repo_oid(&line.hash).map_err(|_| {
-                    CliError::fatal(format!("invalid blame commit hash '{}'", line.hash))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-            let commit = load_object::<Commit>(&hash).map_err(|error| {
-                CliError::fatal(format!("failed to load commit {}: {error}", line.hash))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-            })?;
-            let (parsed_message, _) = crate::common_utils::parse_commit_msg(&commit.message);
-            let summary = parsed_message.lines().next().unwrap_or("").trim();
-            buf.push_str(&format!("author {}\n", commit.author.name));
-            buf.push_str(&format!("author-mail <{}>\n", commit.author.email));
-            buf.push_str(&format!("author-time {}\n", commit.author.timestamp));
-            buf.push_str(&format!("author-tz {}\n", commit.author.timezone));
-            buf.push_str(&format!("committer {}\n", commit.committer.name));
-            buf.push_str(&format!("committer-mail <{}>\n", commit.committer.email));
-            buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
-            buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
-            buf.push_str(&format!("summary {summary}\n"));
-            let effective_boundary = is_effective_boundary(line, show_root);
-            if effective_boundary {
-                buf.push_str("boundary\n");
-            } else if !line.boundary
-                && let Some(parent_id) = shallow
-                    .parents_for_walk(&commit.id, &commit.parent_commit_ids)
-                    .first()
-            {
-                let parent_commit = load_object::<Commit>(parent_id).map_err(|e| {
-                    CliError::fatal(format!("failed to load commit {parent_id}: {e}"))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-                if tree_contains_path_checked(&parent_commit, &line.source_file)
-                    .map_err(CliError::from)?
+            if line.uncommitted {
+                // Synthetic uncommitted metadata: never load a commit object,
+                // and omit `boundary` and `previous`.
+                buf.push_str(&format!("author {}\n", line.author));
+                buf.push_str(&format!("author-mail <{}>\n", line.author_email));
+                buf.push_str(&format!("author-time {}\n", line.timestamp));
+                buf.push_str(&format!("author-tz {}\n", line.author_tz));
+                buf.push_str(&format!("committer {}\n", line.author));
+                buf.push_str(&format!("committer-mail <{}>\n", line.author_email));
+                buf.push_str(&format!("committer-time {}\n", line.timestamp));
+                buf.push_str(&format!("committer-tz {}\n", line.author_tz));
+                buf.push_str(&format!("summary {}\n", uncommitted_summary(&result.file)));
+            } else {
+                let hash =
+                    crate::internal::object_format::parse_repo_oid(&line.hash).map_err(|_| {
+                        CliError::fatal(format!("invalid blame commit hash '{}'", line.hash))
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                let commit = store.load_commit(&hash).map_err(CliError::from)?;
+                let (parsed_message, _) = crate::common_utils::parse_commit_msg(&commit.message);
+                let summary = parsed_message.lines().next().unwrap_or("").trim();
+                buf.push_str(&format!("author {}\n", commit.author.name));
+                buf.push_str(&format!("author-mail <{}>\n", commit.author.email));
+                buf.push_str(&format!("author-time {}\n", commit.author.timestamp));
+                buf.push_str(&format!("author-tz {}\n", commit.author.timezone));
+                buf.push_str(&format!("committer {}\n", commit.committer.name));
+                buf.push_str(&format!("committer-mail <{}>\n", commit.committer.email));
+                buf.push_str(&format!("committer-time {}\n", commit.committer.timestamp));
+                buf.push_str(&format!("committer-tz {}\n", commit.committer.timezone));
+                buf.push_str(&format!("summary {summary}\n"));
+                let effective_boundary = is_effective_boundary(line, show_root);
+                if effective_boundary {
+                    buf.push_str("boundary\n");
+                } else if !line.boundary
+                    && let Some(parent_id) = shallow
+                        .parents_for_walk(&commit.id, &commit.parent_commit_ids)
+                        .first()
                 {
-                    buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                    let parent_commit = store.load_commit(parent_id).map_err(CliError::from)?;
+                    let target_path = store.resolve_tree_path(&line.source_file);
+                    if lookup_blob_in_tree_direct(store, &parent_commit.tree_id, &target_path)
+                        .map_err(CliError::from)?
+                        .is_some()
+                    {
+                        buf.push_str(&format!("previous {parent_id} {}\n", line.source_file));
+                    }
                 }
             }
         }
         buf.push_str(&format!("filename {}\n", line.source_file));
         index = end;
     }
+
+    Ok(buf)
+}
+
+/// Git's `--incremental` format: one header + metadata block per contiguous
+/// group, `boundary` for boundary commits, `previous` for committed parents
+/// (omitted for synthetic uncommitted groups), and a trailing `filename`.
+fn render_blame_incremental(result: &BlameOutput, show_root: bool) -> CliResult<()> {
+    use std::io::Write;
+
+    let shallow = ShallowSet::load().map_err(|error| {
+        CliError::fatal(BlameError::Shallow(error.to_string()).to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint(
+                "each line of .libra/shallow must be a full object id; remove the file if the clone is complete",
+            )
+    })?;
+    let store = RepoObjectStore;
+    let buf = render_blame_incremental_with_store(&store, &shallow, result, show_root)?;
 
     let stdout = std::io::stdout();
     match stdout.lock().write_all(buf.as_bytes()) {
@@ -5750,6 +6611,7 @@ mod tests {
             copy_level: 2,
             copy_threshold: 1,
         };
+        let empty_ignored = std::collections::HashSet::new();
         walk_staged_blame_history(
             &store,
             &mut cache,
@@ -5760,6 +6622,8 @@ mod tests {
             &Index::new(),
             &mut lines,
             &std::collections::HashSet::new(),
+            &empty_ignored,
+            false,
             &shallow,
             copy_cc1,
             false,
@@ -5861,6 +6725,30 @@ mod tests {
                 2
             );
             assert_eq!(line_porc.matches("filename horse\n").count(), 2);
+
+            // B548-46 & B548-59: `--incremental` on uncommitted lines must NEVER
+            // call `load_commit` and must omit `previous` and `boundary`.
+            let inc = render_blame_incremental_with_store(&empty_store, &shallow, &output, false)
+                .expect("incremental renders uncommitted lines without commit loads");
+            assert!(
+                empty_store.load_commit_calls.borrow().is_empty(),
+                "incremental must never call load_commit on uncommitted lines ({kind:?})"
+            );
+            assert!(inc.starts_with(&format!("{zero_hex} 1 1 2\n")));
+            assert_eq!(inc.matches("author Not Committed Yet\n").count(), 1);
+            assert!(inc.contains("author-mail <not.committed.yet>\n"));
+            assert!(inc.contains("committer Not Committed Yet\n"));
+            assert!(inc.contains("committer-mail <not.committed.yet>\n"));
+            assert!(inc.contains("summary Version of horse from horse\n"));
+            assert!(inc.ends_with("filename horse\n"));
+            assert!(
+                !inc.contains("previous "),
+                "incremental must omit previous for uncommitted group: {inc}"
+            );
+            assert!(
+                !inc.contains("boundary\n"),
+                "incremental must omit boundary for uncommitted group: {inc}"
+            );
         }
 
         // Enforce step & copy-scan budgets on `walk_staged_blame_history`, and
@@ -5894,6 +6782,8 @@ mod tests {
                 &Index::new(),
                 &mut zero_step_lines,
                 &std::collections::HashSet::new(),
+                &empty_ignored,
+                false,
                 &shallow,
                 copy_cc1,
                 false,
@@ -5921,6 +6811,8 @@ mod tests {
                 &Index::new(),
                 &mut zero_step_lines,
                 &std::collections::HashSet::new(),
+                &empty_ignored,
+                false,
                 &shallow,
                 copy_cc1,
                 false,
@@ -5968,6 +6860,8 @@ mod tests {
                 &unchanged_index,
                 &mut single_c_lines,
                 &std::collections::HashSet::new(),
+                &empty_ignored,
+                false,
                 &shallow,
                 CopyMoveConfig {
                     move_threshold: None,
@@ -5981,5 +6875,470 @@ mod tests {
             .expect("single -C1 on unchanged index succeeds");
             assert_eq!(single_c_lines[0].origin, LineOrigin::Uncommitted);
         }
+    }
+
+    #[test]
+    fn parse_ignore_revs_file_handles_comments_blanks_nul_and_bounds() {
+        let oid_a = MockObjectStore::oid(0x1111);
+        let oid_b = MockObjectStore::oid(0x2222);
+
+        // Comments, inline comments, CRLF, and blank lines are accepted.
+        let valid = format!(
+            "# leading comment\n\n  {oid_a}  # inline comment\r\n   \t \n{}\n",
+            oid_b.to_string().to_ascii_uppercase()
+        );
+        let parsed = parse_ignore_revs_file_entries(valid.as_bytes(), HashKind::Sha1)
+            .expect("valid ignore-revs-file");
+        assert_eq!(parsed, vec![oid_a, oid_b]);
+
+        // Embedded NUL byte fails closed with CliInvalidArguments and `invalid object name:`.
+        let mut with_nul = oid_a.to_string().into_bytes();
+        with_nul.extend_from_slice(b"\0garbage\n");
+        let nul_err = parse_ignore_revs_file_entries(&with_nul, HashKind::Sha1)
+            .expect_err("NUL byte must fail closed");
+        let nul_cli = CliError::from(nul_err);
+        assert_eq!(nul_cli.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(
+            nul_cli.to_string().contains("invalid object name:"),
+            "NUL error must contain 'invalid object name:', got: {nul_cli}"
+        );
+
+        // Non-hex / ref name / wrong-length OID fail closed.
+        for bad in ["not-a-rev\n", "HEAD\n", "deadbeef\n", "X^{tree}\n"] {
+            let err = parse_ignore_revs_file_entries(bad.as_bytes(), HashKind::Sha1)
+                .expect_err("invalid object name must fail");
+            assert_eq!(
+                CliError::from(err).stable_code(),
+                StableErrorCode::CliInvalidArguments
+            );
+        }
+
+        // SHA-256 parses 64-hex and rejects 40-hex.
+        let sha256_zero = ObjectHash::zero_str(HashKind::Sha256);
+        let parsed_256 = parse_ignore_revs_file_entries(sha256_zero.as_bytes(), HashKind::Sha256)
+            .expect("sha256 64-hex");
+        assert_eq!(parsed_256.len(), 1);
+        assert_eq!(parsed_256[0].to_string(), sha256_zero);
+        assert!(
+            parse_ignore_revs_file_entries(oid_a.to_string().as_bytes(), HashKind::Sha256).is_err()
+        );
+
+        // Bounded file read rejects oversized files and directories without OOM.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_err = read_ignore_revs_file_bounded(&dir.path().to_string_lossy(), 64)
+            .expect_err("directory must fail closed");
+        assert!(matches!(
+            dir_err,
+            BlameError::IgnoreRevsFileUnreadable { .. }
+        ));
+
+        let big_file = dir.path().join("big_ignore");
+        std::fs::write(&big_file, vec![b'#'; 128]).expect("write big");
+        let big_err = read_ignore_revs_file_bounded(&big_file.to_string_lossy(), 64)
+            .expect_err("oversized ignore file must fail closed");
+        assert!(matches!(big_err, BlameError::InvalidArguments(_)));
+    }
+
+    #[test]
+    fn ignored_commit_and_first_parent_walk_attribution() {
+        let mut store = MockObjectStore::default();
+        let b_a = store.insert_blob(1, b"line 1 original\nline 2 original\n".to_vec());
+        let b_b = store.insert_blob(2, b"line 1 original\nline 2 modified in B\n".to_vec());
+        let b_x = store.insert_blob(
+            3,
+            b"line 1 original reformatted\nline 2 modified in B reformatted\nbrand new line\n"
+                .to_vec(),
+        );
+
+        let t_a = store.insert_tree(10, vec![("file", b_a)]);
+        let c_a = store.insert_commit("AuthorA", t_a, vec![], "A");
+        let t_b = store.insert_tree(11, vec![("file", b_b)]);
+        let c_b = store.insert_commit("AuthorB", t_b, vec![c_a.id], "B");
+        let t_x = store.insert_tree(12, vec![("file", b_x)]);
+        let c_x = store.insert_commit("AuthorX", t_x, vec![c_b.id], "X");
+
+        let shallow = ShallowSet::empty();
+        let no_copy = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 0,
+            copy_threshold: DEFAULT_MOVE_COPY_SCORE,
+        };
+        let mut ignored = std::collections::HashSet::new();
+        ignored.insert(c_x.id);
+
+        // Ignore commit X: line 1 traces to A, line 2 traces to B; Wait - line 3 is
+        // part of a 2->3 replacement hunk, whereas pure insertion after an equal line stays X!
+        let b_pure = store.insert_blob(
+            4,
+            b"line 1 original\ninserted by X\nline 2 modified in B\n".to_vec(),
+        );
+        let t_pure = store.insert_tree(13, vec![("file", b_pure)]);
+        let c_pure = store.insert_commit("AuthorPure", t_pure, vec![c_b.id], "XPure");
+        ignored.insert(c_pure.id);
+
+        let mut cache = BlameObjectCache::with_limits(BlameLimits::default());
+        let mut lines_x = init_blame_lines(
+            &c_x,
+            "file",
+            &[
+                "line 1 original reformatted",
+                "line 2 modified in B reformatted",
+                "brand new line",
+            ],
+        );
+        walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_x.id,
+            &c_x,
+            "file",
+            &mut lines_x,
+            &std::collections::HashSet::new(),
+            &ignored,
+            false,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            BlameLimits::default(),
+        )
+        .expect("ignore X walk succeeds");
+        assert_eq!(lines_x[0].origin, LineOrigin::Committed(c_a.id));
+        assert_eq!(lines_x[1].origin, LineOrigin::Committed(c_b.id));
+
+        let mut lines_pure = init_blame_lines(
+            &c_pure,
+            "file",
+            &["line 1 original", "inserted by X", "line 2 modified in B"],
+        );
+        walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_pure.id,
+            &c_pure,
+            "file",
+            &mut lines_pure,
+            &std::collections::HashSet::new(),
+            &ignored,
+            false,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            BlameLimits::default(),
+        )
+        .expect("pure insertion walk succeeds");
+        assert_eq!(lines_pure[0].origin, LineOrigin::Committed(c_a.id));
+        assert_eq!(lines_pure[1].origin, LineOrigin::Committed(c_pure.id));
+        assert_eq!(lines_pure[2].origin, LineOrigin::Committed(c_b.id));
+
+        // First-parent merge test: merge commit M with parents [c_a, c_side]
+        let b_side =
+            store.insert_blob(5, b"line 1 original\nline 2 original\nside line\n".to_vec());
+        let t_side = store.insert_tree(14, vec![("file", b_side)]);
+        let c_side = store.insert_commit("SideAuthor", t_side, vec![c_a.id], "side");
+        let c_merge = store.insert_commit("MergeAuthor", t_side, vec![c_a.id, c_side.id], "merge");
+
+        // Without --first-parent: line 3 attributes to c_side.
+        let mut lines_all = init_blame_lines(
+            &c_merge,
+            "file",
+            &["line 1 original", "line 2 original", "side line"],
+        );
+        walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_merge.id,
+            &c_merge,
+            "file",
+            &mut lines_all,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            false,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            BlameLimits::default(),
+        )
+        .expect("all-parent merge walk");
+        assert_eq!(lines_all[0].origin, LineOrigin::Committed(c_a.id));
+        assert_eq!(lines_all[2].origin, LineOrigin::Committed(c_side.id));
+
+        // With --first-parent: line 3 stays at c_merge.
+        let mut lines_fp = init_blame_lines(
+            &c_merge,
+            "file",
+            &["line 1 original", "line 2 original", "side line"],
+        );
+        walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_merge.id,
+            &c_merge,
+            "file",
+            &mut lines_fp,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            true,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            BlameLimits::default(),
+        )
+        .expect("first-parent merge walk");
+        assert_eq!(lines_fp[0].origin, LineOrigin::Committed(c_a.id));
+        assert_eq!(lines_fp[2].origin, LineOrigin::Committed(c_merge.id));
+    }
+
+    #[test]
+    fn ignore_hunk_fingerprint_budget_enforces_limits_and_propagates_fail_closed() {
+        // 1. Direct `line_bigram_fingerprint` rejects oversized line before allocating.
+        let oversized_line = "x".repeat(65);
+        let line_err = line_bigram_fingerprint(&oversized_line, 64)
+            .expect_err("oversized line must fail closed");
+        assert!(matches!(line_err, BlameError::IgnoreHunkLimitExceeded(_)));
+        let cli_err = CliError::from(line_err);
+        assert_eq!(cli_err.stable_code(), StableErrorCode::RepoStateInvalid);
+        assert_eq!(cli_err.exit_code(), 128);
+
+        // 2. Per-line budget fails closed on either parent or current hunk side.
+        let tight_line_limits = BlameLimits {
+            max_ignore_hunk_line_bytes: 32,
+            ..BlameLimits::default()
+        };
+        let mut budget = IgnoreFingerprintBudget::new(1024);
+        assert!(matches!(
+            map_ignored_hunk(
+                &["a".repeat(33)],
+                &["short".to_string()],
+                tight_line_limits,
+                &mut budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+        assert!(matches!(
+            map_ignored_hunk(
+                &["short".to_string()],
+                &["b".repeat(33)],
+                tight_line_limits,
+                &mut budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+
+        // 3. Aggregate per-hunk byte budget fails closed even when every line is short.
+        let tight_hunk_limits = BlameLimits {
+            max_ignore_hunk_line_bytes: 64,
+            max_ignore_hunk_fingerprint_bytes: 50,
+            ..BlameLimits::default()
+        };
+        let mut budget = IgnoreFingerprintBudget::new(1024);
+        assert!(matches!(
+            map_ignored_hunk(
+                &["a".repeat(20), "b".repeat(20)],
+                &["c".repeat(20)],
+                tight_hunk_limits,
+                &mut budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+
+        // 4. Line-count budget fails closed even for empty lines (0 bytes each).
+        let tight_lines_limits = BlameLimits {
+            max_ignore_hunk_lines: 4,
+            ..BlameLimits::default()
+        };
+        let mut budget = IgnoreFingerprintBudget::new(1024);
+        assert!(matches!(
+            map_ignored_hunk(
+                &[String::new(), String::new(), String::new()],
+                &[String::new(), String::new()],
+                tight_lines_limits,
+                &mut budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+
+        // 5. Cumulative invocation budget fails closed across multiple hunks.
+        let limits = BlameLimits::default();
+        let mut cum_budget = IgnoreFingerprintBudget::new(30);
+        map_ignored_hunk(
+            &["0123456789".to_string()],
+            &["abcdefghij".to_string()],
+            limits,
+            &mut cum_budget,
+        )
+        .expect("first 20-byte hunk fits in 30-byte cumulative budget");
+        assert!(matches!(
+            map_ignored_hunk(
+                &["0123456789".to_string()],
+                &["abcdefghij".to_string()],
+                limits,
+                &mut cum_budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+
+        // 6. Similarity work-ops cap fails closed on tight ops limit.
+        let tight_ops_limits = BlameLimits {
+            max_ignore_hunk_similarity_ops: 2,
+            ..BlameLimits::default()
+        };
+        let mut ops_budget = IgnoreFingerprintBudget::new(1024);
+        assert!(matches!(
+            map_ignored_hunk(
+                &["hello world".to_string(), "goodbye world".to_string()],
+                &["hello rust".to_string(), "goodbye rust".to_string()],
+                tight_ops_limits,
+                &mut ops_budget
+            ),
+            Err(BlameError::IgnoreHunkLimitExceeded(_))
+        ));
+
+        // 7. `walk_blame_history_with_options` propagates IgnoreHunkLimitExceeded
+        //    when an oversized hunk is tracked, and succeeds when `-L`-style filtering
+        //    excludes that hunk.
+        let mut store = MockObjectStore::default();
+        let b_a = store.insert_blob(
+            1,
+            format!("short line\nanchor unchanged\n{}\n", "A".repeat(80)).into_bytes(),
+        );
+        let b_x = store.insert_blob(
+            2,
+            format!("short line edited\nanchor unchanged\n{}\n", "B".repeat(80)).into_bytes(),
+        );
+        let t_a = store.insert_tree(10, vec![("file", b_a)]);
+        let c_a = store.insert_commit("AuthorA", t_a, vec![], "A");
+        let t_x = store.insert_tree(11, vec![("file", b_x)]);
+        let c_x = store.insert_commit("AuthorX", t_x, vec![c_a.id], "X");
+
+        let shallow = ShallowSet::empty();
+        let no_copy = CopyMoveConfig {
+            move_threshold: None,
+            copy_level: 0,
+            copy_threshold: DEFAULT_MOVE_COPY_SCORE,
+        };
+        let mut ignored = std::collections::HashSet::new();
+        ignored.insert(c_x.id);
+        let tight_walk_limits = BlameLimits {
+            max_ignore_hunk_line_bytes: 64,
+            ..BlameLimits::default()
+        };
+        let mut cache = BlameObjectCache::with_limits(tight_walk_limits);
+
+        let long_b = "B".repeat(80);
+        let mut all_lines = init_blame_lines(
+            &c_x,
+            "file",
+            &["short line edited", "anchor unchanged", &long_b],
+        );
+        let err = walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_x.id,
+            &c_x,
+            "file",
+            &mut all_lines,
+            &std::collections::HashSet::new(),
+            &ignored,
+            false,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            tight_walk_limits,
+        )
+        .expect_err("tracked oversized hunk must fail closed");
+        assert!(matches!(err, BlameError::IgnoreHunkLimitExceeded(_)));
+
+        // Tracking only line 1 skips the untracked line-3 hunk and succeeds.
+        let mut narrowed = vec![init_blame_lines(&c_x, "file", &["short line edited"]).remove(0)];
+        walk_blame_history_with_options(
+            &store,
+            &mut cache,
+            c_x.id,
+            &c_x,
+            "file",
+            &mut narrowed,
+            &std::collections::HashSet::new(),
+            &ignored,
+            false,
+            &shallow,
+            no_copy,
+            false,
+            false,
+            tight_walk_limits,
+        )
+        .expect("narrowed range excluding oversized hunk succeeds");
+        assert_eq!(narrowed[0].origin, LineOrigin::Committed(c_a.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_ignore_revs_file_rejects_fifo_and_allows_symlink_to_regular_file() {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular file + symlink pointing to it must both succeed.
+        let regular = dir.path().join("regular.ignore");
+        std::fs::write(&regular, b"# valid\n").expect("write regular");
+        let regular_link = dir.path().join("link_to_regular.ignore");
+        std::os::unix::fs::symlink(&regular, &regular_link).expect("symlink regular");
+        let bytes = read_ignore_revs_file_bounded(&regular_link.to_string_lossy(), 1024)
+            .expect("symlink to regular file must succeed");
+        assert_eq!(bytes, b"# valid\n");
+
+        // FIFO with NO writer must return immediately without blocking and fail as IoReadFailed.
+        let fifo = dir.path().join("no_writer.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("c_fifo");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path and `mkfifo` only creates the test FIFO.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let fifo_err = read_ignore_revs_file_bounded(&fifo.to_string_lossy(), 1024)
+            .expect_err("FIFO without writer must fail closed immediately");
+        assert!(
+            matches!(
+                &fifo_err,
+                BlameError::IgnoreRevsFileUnreadable { detail, .. }
+                    if detail.contains("not a regular file")
+            ),
+            "unexpected FIFO error: {fifo_err:?}"
+        );
+        let fifo_cli = CliError::from(fifo_err);
+        assert_eq!(fifo_cli.stable_code(), StableErrorCode::IoReadFailed);
+        assert_eq!(fifo_cli.exit_code(), 128);
+
+        // Symlink pointing to a FIFO must also fail closed immediately.
+        let fifo_link = dir.path().join("link_to_fifo");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).expect("symlink fifo");
+        let link_err = read_ignore_revs_file_bounded(&fifo_link.to_string_lossy(), 1024)
+            .expect_err("symlink to FIFO must fail closed immediately");
+        assert!(matches!(
+            &link_err,
+            BlameError::IgnoreRevsFileUnreadable { detail, .. }
+                if detail.contains("not a regular file")
+        ));
+
+        // FIFO WITH an open writer must still fail closed on `fstat` without waiting for EOF.
+        let _keep_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .expect("open fifo rw nonblock");
+        let writer_err = read_ignore_revs_file_bounded(&fifo.to_string_lossy(), 1024)
+            .expect_err("FIFO with writer must fail closed immediately");
+        assert!(matches!(
+            &writer_err,
+            BlameError::IgnoreRevsFileUnreadable { detail, .. }
+                if detail.contains("not a regular file")
+        ));
     }
 }

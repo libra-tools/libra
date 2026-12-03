@@ -104,11 +104,13 @@ libra switch --track origin/main       # 跟踪并切换到远程分支
 libra switch --track feature            # 假设 origin/feature
 ```
 
-**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `checkout.guess`（默认 `true`）。多个远程同名时会以歧义错误失败（退出码 128），除非 `checkout.defaultRemote` 指定一个远程。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
+**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > 持久 `checkout.guess`（默认 `true`），畸形值仍按既有错误 fail-closed。多个远程同名时会以歧义错误失败（退出码 128），除非 `-c checkout.defaultRemote=<remote>`（同名多次覆盖最后生效；空值 `-c checkout.defaultRemote=` 会遮蔽持久远端并保持歧义退出 128，不回退且不持久化）或持久 `checkout.defaultRemote` 指定一个远程。普通 `libra checkout <branch>` 不具备远端跟踪猜测，请改用 `libra switch --track <remote>/<branch>` 或 `libra -c checkout.defaultRemote=<remote> switch <branch>`。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
 
 ```bash
-libra switch feature                   # 如果只有 origin 有 feature，则自动 tracking
-libra switch --no-guess feature        # 禁止远程分支猜测
+libra switch feature                                       # 如果只有 origin 有 feature，则自动 tracking
+libra -c checkout.defaultRemote=upstream switch feature    # 单次调用通过 -c 消歧多远端
+libra -c checkout.guess=false switch feature               # 单次调用关闭 DWIM 猜测
+libra switch --no-guess feature                            # 禁止远程分支猜测
 ```
 
 ## 常用命令

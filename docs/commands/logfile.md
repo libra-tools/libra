@@ -41,6 +41,24 @@ filter configuration, independently of this console restriction.
 | `LIBRA_LOG_ROTATION` | `never` (default), `minutely`, `hourly`, or `daily`. When rolling, each active file is written as `<file>.<date-suffix>` so no single file grows without limit. Rotation only *splits* logs by time — it does **not** delete old files, so total disk usage still needs external retention (e.g. `logrotate`, or point `LIBRA_LOG_FILE` at a dedicated directory). |
 | `LIBRA_LOG` / `RUST_LOG` | `tracing-subscriber` env filter. Falls back to `libra=debug` when only `LIBRA_LOG_FILE` is set. |
 
+### Command trace environment variables (`LIBRA_TRACE` / `GIT_TRACE`)
+
+Libra also provides lightweight process-level command invocation tracing via
+`LIBRA_TRACE` and its Git-compatible fallback `GIT_TRACE`. When neither
+variable is set, startup tracing performs no allocations and no I/O. Trace
+lines emit only static command/subcommand names (`trace: built-in: ...`), never
+arbitrary argument values, and never write to `--json` stdout.
+
+| Value | Behavior | Reference |
+|-------|----------|-----------|
+| `1`, `true` | Emit a built-in command trace line (`trace: built-in: <command>[ <sub>] invoke`) to stderr. Bare `libra --version` logs `version`. | `TRACE-MARK-STDERR` |
+| `2` | Emit a UTC ISO-8601 timestamp immediately after `trace: built-in: ` on stderr (`trace: built-in: <ISO8601> <command>[ <sub>] invoke`). | `TRACE-MARK-STDERR` |
+| `0`, `false` | Silently disable tracing: emit no `trace:` line, emit no `warning: LIBRA_TRACE`, and create no trace file. | `TRACE-MARK-OFF` |
+| Absolute path (e.g. `/tmp/trace.out`) | Create or append to the target file with mode governed by umask. If the path cannot be opened (for example, a directory), print `warning: LIBRA_TRACE disabled: cannot open trace target` once to stderr and continue without altering the exit code. | `TRACE-MARK-FILE` |
+| Integer fd `0..=1023` (Unix only) | On Unix, write directly to the inherited descriptor without closing or duplicating it. Values above `1023` warn `warning: LIBRA_TRACE disabled: fd out of range`; non-Unix targets warn `warning: LIBRA_TRACE disabled: fd unsupported on this platform`. | `TRACE-MARK-FD` |
+| `GIT_TRACE` (when `LIBRA_TRACE` is unset) | Fallback alias using the exact same sink parsing rules (stderr levels, `0`/`false`, absolute path append, Unix fd). | `TRACE-MARK-GIT` |
+| Both `LIBRA_TRACE` and `GIT_TRACE` set | `LIBRA_TRACE` wins unconditionally. When active, Libra emits `trace: built-in: precedence: LIBRA_TRACE overrides GIT_TRACE` to the `LIBRA_TRACE` sink and ignores `GIT_TRACE`. When `LIBRA_TRACE` is `0`/`false`, tracing stays off and no `GIT_TRACE` file is created. | `TRACE-MARK-PRECEDENCE` |
+
 ## Options
 
 | Option | Description | Example |

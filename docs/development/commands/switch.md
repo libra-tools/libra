@@ -35,6 +35,7 @@ flowchart TD
 
 ## 实现历史
 
+- 2026-12-03（plan `issues/557.md` `CO-30` / #557）：`resolve_guess_enabled` 与 `read_checkout_default_remote` 优先查询 `internal::config::current_cli_config_override_last`（未命中时委托既有 `ConfigKv::get_bool_with_*` / `ConfigKv::get`），使 `libra -c checkout.defaultRemote=<remote> switch <branch>` 与 `libra -c checkout.guess=<bool> switch <branch>` 生效且不持久化；present-empty `-c checkout.defaultRemote=` 遮蔽持久值并走 `AmbiguousGuessRemote`（退出码 128）；显式 `--no-guess`/`--guess` 保持优先；畸形 `checkout.guess` 沿用既有错误合同；普通 `checkout` 远端猜测不在本版范围内。回归：`tests/command/switch_test.rs` 的 7 项 `cfg30_*` 及基线 `test_switch_guess_ambiguous_resolved_by_default_remote`。
 - 2026-07-14（plan-20260708 P1-12）：`switch -` 通过 `resolve_previous_checkout_target` 与单行 `find_latest_navigation` SQL 查询当前 worktree 的 HEAD reflog，只采用最新 `switch`/`checkout` movement，不把完整 reflog 载入内存；本地分支来源跟随当前 tip，detached 来源用 reflog `old_oid` 完整值。无记录、来源分支已删除、损坏 message/OID/object 或存储错误均在任何 HEAD/index/worktree 写入前 fail-closed。`NavigationCommand` 让 switch/checkout 的 HEAD 更新与正确 action 的 reflog 写入共用事务路径；回归 target：`compat_previous_branch_shortcut`。
 - 2026-07-14（plan-20260708 P1-10）：所有真正改变状态的 switch 在渲染成功输出前 advisory 运行 `.libra/hooks/post-checkout <old> <new> 1`；already-on no-op 不运行，`LIBRA_NO_HOOKS=1` 显式绕过。回归 target：`compat_libra_hooks_lifecycle`。
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。

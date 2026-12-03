@@ -6326,3 +6326,148 @@ fn commit_help_hides_expected_parent() {
         "MC-18 AC-5: internal commit fence fields must never appear in `libra commit --help`:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `commit` core.fileMode `-c` override acceptance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_commit_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode fails commit -a closed.
+    let invalid = run_libra_command(
+        &[
+            "-c",
+            "core.fileMode=notabool",
+            "commit",
+            "-a",
+            "-m",
+            "should fail",
+            "--no-verify",
+        ],
+        root,
+    );
+    assert!(
+        !invalid.status.success(),
+        "invalid core.fileMode must fail commit -a closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = root.join("commit_mode.sh");
+        std::fs::write(&script, "#!/bin/sh\necho commit\n").expect("write commit_mode.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_cli_success(
+            &run_libra_command(&["add", "commit_mode.sh"], root),
+            "add commit_mode.sh",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track commit_mode", "--no-verify"], root),
+            "commit commit_mode.sh",
+        );
+
+        // Mode-only change in worktree.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // Site 1 (`commit -a`): `-c core.fileMode=false` ignores mode-only change.
+        let commit_all_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "commit",
+                "-a",
+                "-m",
+                "no mode change",
+                "--no-verify",
+            ],
+            root,
+        );
+        assert!(
+            !commit_all_false.status.success(),
+            "commit -a with -c core.fileMode=false must see nothing to commit"
+        );
+
+        // Site 2 (`commit -- <path>`): `-c core.fileMode=false` ignores mode-only change.
+        let commit_path_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "commit",
+                "-m",
+                "no path mode change",
+                "--no-verify",
+                "--",
+                "commit_mode.sh",
+            ],
+            root,
+        );
+        assert!(
+            !commit_path_false.status.success(),
+            "commit -- <path> with -c core.fileMode=false must see nothing to commit"
+        );
+
+        // Persist core.fileMode=false, then override with `-c core.filemode=true` for both sites.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+
+        let commit_all_true = run_libra_command(
+            &[
+                "-c",
+                "core.filemode=true",
+                "commit",
+                "-a",
+                "-m",
+                "record exec bit via -a",
+                "--no-verify",
+            ],
+            root,
+        );
+        assert_cli_success(&commit_all_true, "-c core.filemode=true commit -a");
+        let tree_exec = run_libra_command(&["ls-tree", "HEAD", "commit_mode.sh"], root);
+        assert_cli_success(&tree_exec, "ls-tree HEAD commit_mode.sh");
+        assert!(
+            String::from_utf8_lossy(&tree_exec.stdout).starts_with("100755 "),
+            "expected 100755 after -c core.filemode=true commit -a, got: {}",
+            String::from_utf8_lossy(&tree_exec.stdout)
+        );
+
+        // Flip back to 0644 and commit via pathspec site with `-c core.fileMode=true`.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let commit_path_true = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=true",
+                "commit",
+                "-m",
+                "record plain bit via pathspec",
+                "--no-verify",
+                "--",
+                "commit_mode.sh",
+            ],
+            root,
+        );
+        assert_cli_success(&commit_path_true, "-c core.fileMode=true commit -- path");
+        let tree_plain = run_libra_command(&["ls-tree", "HEAD", "commit_mode.sh"], root);
+        assert_cli_success(&tree_plain, "ls-tree HEAD after pathspec commit");
+        assert!(
+            String::from_utf8_lossy(&tree_plain.stdout).starts_with("100644 "),
+            "expected 100644 after -c core.fileMode=true commit -- path, got: {}",
+            String::from_utf8_lossy(&tree_plain.stdout)
+        );
+    }
+}

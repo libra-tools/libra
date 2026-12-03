@@ -711,7 +711,19 @@ fn handle_tools_call(
         session.actor(),
         session.write_session().map(Arc::as_ref),
     ) {
-        Ok(outcome) => jsonrpc_result(id, outcome),
+        Ok(outcome) => {
+            let response = jsonrpc_result(id, outcome);
+            if let Some(finalize_fn) = crate::internal::ai::mcp_server::tools::finalize_fn_for_tool(
+                name,
+                session.allow_write(),
+            ) {
+                super::output::finalize_tool_result_with(response, |env_outcome, structured| {
+                    finalize_fn(env_outcome, structured, &arguments);
+                })
+            } else {
+                response
+            }
+        }
         Err(message) => jsonrpc_error(id, JSONRPC_INVALID_PARAMS, &message),
     }
 }

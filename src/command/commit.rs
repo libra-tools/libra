@@ -42,7 +42,8 @@ use crate::{
         log::date_parser::parse_date,
         reflog::{ReflogAction, ReflogContext, with_reflog},
         repo_hooks::{
-            RepoHook, replay_repo_hook_output, run_advisory_repo_hook, run_repo_hook_with_io,
+            AdvisoryOutcome, RepoHook, RepoHookError, replay_repo_hook_output,
+            run_advisory_repo_hook, run_repo_hook_with_io,
         },
         tree_plumbing,
     },
@@ -691,6 +692,9 @@ pub enum CommitError {
     #[error("{hook} hook failed: {detail}")]
     RepositoryHook { hook: &'static str, detail: String },
 
+    #[error("repository hook '{hook}' refused by active hook policy")]
+    HookRefusedByPolicy { hook: &'static str },
+
     #[error("failed to write commit message file '{path}': {detail}")]
     MessageFileWrite { path: String, detail: String },
 
@@ -877,10 +881,12 @@ impl From<CommitError> for CliError {
                     },
                 )
             }
-            CommitError::PreCommitHook(..) | CommitError::RepositoryHook { .. } => {
+            CommitError::PreCommitHook(..)
+            | CommitError::RepositoryHook { .. }
+            | CommitError::HookRefusedByPolicy { .. } => {
                 CliError::failure(error.to_string())
-                .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint("use --no-verify to bypass repository hooks")
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    .with_hint("use --no-verify to bypass repository hooks")
             }
             CommitError::ConventionalCommit(..) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -1053,6 +1059,32 @@ pub struct CommitOutput {
     /// fake `[branch hash]` line (#477 HF-27 MC9).
     #[serde(skip)]
     pub dry_run_preview: bool,
+}
+
+/// Internal execution outcome returned by [`run_commit`] (plan-20261019 MC-08).
+///
+/// Wraps [`CommitOutput`] (whose serialized CLI JSON surface is unchanged) with
+/// the advisory `post-commit` hook outcome so callers executing under
+/// [`crate::internal::repo_hooks::HookPolicy::Refuse`] can surface
+/// `post_commit_skipped` without altering CLI or Harness output.
+#[derive(Debug, Clone)]
+pub struct CommitOutcome {
+    pub output: CommitOutput,
+    pub post_commit: AdvisoryOutcome,
+}
+
+impl std::ops::Deref for CommitOutcome {
+    type Target = CommitOutput;
+
+    fn deref(&self) -> &Self::Target {
+        &self.output
+    }
+}
+
+impl std::ops::DerefMut for CommitOutcome {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.output
+    }
 }
 
 /// Parse author string in format "Name <email>" and return (name, email)
@@ -1530,11 +1562,12 @@ async fn resolve_commit_message_settings(
 
 /// Pure execution entry point. Receives `&OutputConfig` only for hook I/O
 /// control (human mode: inherit, JSON/machine mode: piped). Does NOT render
-/// output — returns [`CommitOutput`] on success for the caller to render.
+/// output — returns [`CommitOutcome`] (wrapping [`CommitOutput`] plus the
+/// `post-commit` advisory hook outcome) on success for the caller to render.
 pub async fn run_commit(
     args: CommitArgs,
     output: &OutputConfig,
-) -> Result<CommitOutput, CommitError> {
+) -> Result<CommitOutcome, CommitError> {
     let dry_run = args.dry_run || args.porcelain || args.short;
     let message_settings = resolve_commit_message_settings(&args, output, dry_run).await?;
     let verbose_preview = dry_run && message_settings.verbose;
@@ -1672,7 +1705,7 @@ async fn run_commit_partial_only(
     output: &OutputConfig,
     dry_run: bool,
     message_settings: CommitMessageSettings,
-) -> Result<CommitOutput, CommitError> {
+) -> Result<CommitOutcome, CommitError> {
     let live_index_path = path::index();
     let parent_dir = live_index_path.parent().ok_or_else(|| {
         CommitError::IndexLoad(format!(
@@ -1869,7 +1902,7 @@ async fn run_commit_with_index(
     output: &OutputConfig,
     dry_run: bool,
     message_settings: CommitMessageSettings,
-) -> Result<CommitOutput, CommitError> {
+) -> Result<CommitOutcome, CommitError> {
     let is_amend = args.amend;
     let merge_state =
         crate::command::merge::MergeState::load_optional_sync().map_err(CommitError::IndexLoad)?;
@@ -2289,25 +2322,28 @@ async fn run_commit_with_index(
                 grandpa_commit_id,
                 &format_commit_msg(&commit_message, None),
             );
-            return Ok(with_sequence_warnings(
-                build_commit_output(
-                    &commit,
-                    &commit_message,
-                    &files_changed,
-                    true,
-                    is_signoff,
-                    if is_conventional && !skip_conventional_check {
-                        Some(true)
-                    } else {
-                        None
-                    },
-                    false,
-                    show_author_date,
-                    porcelain_text.take(),
-                )
-                .await,
-                agent_config_warning.into_iter().collect(),
-            ));
+            return Ok(CommitOutcome {
+                output: with_sequence_warnings(
+                    build_commit_output(
+                        &commit,
+                        &commit_message,
+                        &files_changed,
+                        true,
+                        is_signoff,
+                        if is_conventional && !skip_conventional_check {
+                            Some(true)
+                        } else {
+                            None
+                        },
+                        false,
+                        show_author_date,
+                        porcelain_text.take(),
+                    )
+                    .await,
+                    agent_config_warning.into_iter().collect(),
+                ),
+                post_commit: AdvisoryOutcome::NotRun,
+            });
         }
 
         let gpg_sign_keyid = args
@@ -2406,8 +2442,8 @@ async fn run_commit_with_index(
         )
         .await
         .map_err(|error| CommitError::ChangeRevision(error.to_string()))?;
-        if !skip_all_hooks {
-            run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
+        let post_commit = if !skip_all_hooks {
+            let outcome = run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
             let rewrite_input = format!("{} {}\n", parents_commit_ids[0], commit.id);
             run_advisory_repo_hook(
                 RepoHook::PostRewrite,
@@ -2416,7 +2452,10 @@ async fn run_commit_with_index(
                 output,
             )
             .await;
-        }
+            outcome
+        } else {
+            AdvisoryOutcome::NotRun
+        };
         let notes_warnings = crate::command::notes::rewrite_notes_for_amend(
             &parents_commit_ids[0].to_string(),
             &commit.id.to_string(),
@@ -2429,21 +2468,24 @@ async fn run_commit_with_index(
         } else {
             None
         };
-        return Ok(with_sequence_warnings(
-            build_commit_output(
-                &commit,
-                &commit_message,
-                &files_changed,
-                is_amend,
-                is_signoff,
-                conventional_result,
-                gpg_sig.is_some(),
-                show_author_date,
-                porcelain_text.take(),
-            )
-            .await,
-            sequence_warnings,
-        ));
+        return Ok(CommitOutcome {
+            output: with_sequence_warnings(
+                build_commit_output(
+                    &commit,
+                    &commit_message,
+                    &files_changed,
+                    is_amend,
+                    is_signoff,
+                    conventional_result,
+                    gpg_sig.is_some(),
+                    show_author_date,
+                    porcelain_text.take(),
+                )
+                .await,
+                sequence_warnings,
+            ),
+            post_commit,
+        });
     }
 
     // Normal (non-amend) path
@@ -2538,10 +2580,10 @@ async fn run_commit_with_index(
             preview.short_id.clear();
             preview.dry_run_preview = true;
         }
-        return Ok(with_sequence_warnings(
-            preview,
-            agent_config_warning.into_iter().collect(),
-        ));
+        return Ok(CommitOutcome {
+            output: with_sequence_warnings(preview, agent_config_warning.into_iter().collect()),
+            post_commit: AdvisoryOutcome::NotRun,
+        });
     }
 
     let gpg_sign_keyid = args
@@ -2637,30 +2679,35 @@ async fn run_commit_with_index(
     record_current_repo_commit_revision_for_active_operation(commit.id.to_string(), None)
         .await
         .map_err(|error| CommitError::ChangeRevision(error.to_string()))?;
-    if !skip_all_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
-    }
+    let post_commit = if !skip_all_hooks {
+        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await
+    } else {
+        AdvisoryOutcome::NotRun
+    };
 
     let conventional_result = if is_conventional && !skip_conventional_check {
         Some(true)
     } else {
         None
     };
-    Ok(with_sequence_warnings(
-        build_commit_output(
-            &commit,
-            &commit_message,
-            &files_changed,
-            is_amend,
-            is_signoff,
-            conventional_result,
-            gpg_sig.is_some(),
-            show_author_date,
-            porcelain_text.take(),
-        )
-        .await,
-        sequence_warnings,
-    ))
+    Ok(CommitOutcome {
+        output: with_sequence_warnings(
+            build_commit_output(
+                &commit,
+                &commit_message,
+                &files_changed,
+                is_amend,
+                is_signoff,
+                conventional_result,
+                gpg_sig.is_some(),
+                show_author_date,
+                porcelain_text.take(),
+            )
+            .await,
+            sequence_warnings,
+        ),
+        post_commit,
+    })
 }
 
 fn refresh_noop_amend_committer_timestamp(
@@ -3679,9 +3726,14 @@ async fn run_checked_repo_hook(
 ) -> Result<(), CommitError> {
     let Some(hook_output) = run_repo_hook_with_io(hook, args, stdin, writable_message_file)
         .await
-        .map_err(|error| CommitError::RepositoryHook {
-            hook: hook.as_str(),
-            detail: error.to_string(),
+        .map_err(|error| match error {
+            RepoHookError::RefusedByPolicy { hook } => CommitError::HookRefusedByPolicy {
+                hook: hook.as_str(),
+            },
+            other => CommitError::RepositoryHook {
+                hook: hook.as_str(),
+                detail: other.to_string(),
+            },
         })?
     else {
         return Ok(());
@@ -4152,7 +4204,7 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
     // Keep the large commit state machine off callers' stacks. In particular,
     // direct library consumers and Tokio's default-size worker/test threads
     // must not have to embed the whole `run_commit` future in their own future.
-    let result = Box::pin(run_commit(args, output))
+    let CommitOutcome { output: result, .. } = Box::pin(run_commit(args, output))
         .await
         .map_err(CliError::from)?;
     // rerere: a commit may have finalized a resolved merge — record the

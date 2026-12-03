@@ -182,6 +182,23 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
     })
 }
 
+/// Pre-captured HEAD tree + index snapshot for single-read staged diffs
+/// (plan-20261019 MC-27). Passing a `DiffSnapshot` guarantees the diff engine
+/// never reloads `.libra/index` or re-reads `HEAD`.
+pub struct DiffSnapshot {
+    pub head: Option<(ObjectHash, Tree)>,
+    pub index: Index,
+}
+
+impl std::fmt::Debug for DiffSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiffSnapshot")
+            .field("head_oid", &self.head.as_ref().map(|(oid, _)| oid))
+            .field("index_entries", &self.index.tracked_entries(0).len())
+            .finish()
+    }
+}
+
 pub(crate) async fn run_diff(
     args: &DiffArgs,
     output: &OutputConfig,
@@ -190,12 +207,39 @@ pub(crate) async fn run_diff(
     ignore_regexes: &[regex::Regex],
     diff_algorithm: &DiffAlgorithm,
 ) -> Result<DiffOutput, DiffError> {
+    run_diff_with_snapshot(
+        args,
+        output,
+        config,
+        pickaxe,
+        ignore_regexes,
+        diff_algorithm,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn run_diff_with_snapshot(
+    args: &DiffArgs,
+    output: &OutputConfig,
+    config: &ResolvedDiffConfig,
+    pickaxe: Option<&DiffPickaxe>,
+    ignore_regexes: &[regex::Regex],
+    diff_algorithm: &DiffAlgorithm,
+    snapshot: Option<DiffSnapshot>,
+) -> Result<DiffOutput, DiffError> {
     util::require_repo().map_err(|_| DiffError::NotInRepo)?;
     tracing::debug!("diff args: {:?}", args);
     if args.combined_revisions.len() >= 3 {
         return run_combined_diff(args).await;
     }
-    let index = Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?;
+    let (snapshot_head, index) = match snapshot {
+        Some(DiffSnapshot { head, index }) => (Some(head), index),
+        None => (
+            None,
+            Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?,
+        ),
+    };
     // ADR-FM-05: whether working-tree mode differences count is controlled by
     // core.fileMode (invalid values fail diff closed before any output).
     let file_mode = crate::internal::config::core_file_mode()
@@ -237,16 +281,35 @@ pub(crate) async fn run_diff(
     // the hint mid-scan, and the SAME handle is awaited afterwards — the
     // scan runs exactly once and a huge tree is never truncated (#466,
     // cf. #372). `finish()` erases the hint when the scan completes.
-    let old_side = resolve_diff_side(
-        &args.old,
-        args.staged,
-        false,
-        &index,
-        file_mode,
-        false,
-        args.plumbing_empty_old,
-    )
-    .await?;
+    let old_side = if let Some(head_opt) = snapshot_head
+        && args.staged
+        && args.old.is_none()
+        && !args.plumbing_empty_old
+    {
+        let mut blobs = Vec::new();
+        let mut modes = HashMap::new();
+        if let Some((_, head_tree)) = head_opt {
+            collect_tree_entries(&head_tree, Path::new(""), &mut blobs, &mut modes)?;
+        }
+        DiffSide {
+            label: "HEAD".to_string(),
+            blobs,
+            modes,
+            worktree_entries: WorktreeContents::default(),
+            is_worktree: false,
+        }
+    } else {
+        resolve_diff_side(
+            &args.old,
+            args.staged,
+            false,
+            &index,
+            file_mode,
+            false,
+            args.plumbing_empty_old,
+        )
+        .await?
+    };
     let (mut new_side, index) = if scan_hint.enabled {
         // `Index` is not `Clone`; move it into the blocking task through an
         // `Arc` and take it back out afterwards.
@@ -2218,7 +2281,7 @@ pub struct BoundedDiffSnapshot {
 }
 
 /// Resource limits and optional snapshot for [`run_diff_bounded`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BoundedDiffOptions {
     pub(crate) max_file_bytes: u64,
     pub(crate) max_file_lines: usize,
@@ -2226,6 +2289,7 @@ pub(crate) struct BoundedDiffOptions {
     pub(crate) max_files: usize,
     pub(crate) max_entry_bytes: usize,
     pub(crate) captured_snapshot: Option<BoundedDiffSnapshot>,
+    pub(crate) index_snapshot: Option<DiffSnapshot>,
 }
 
 struct CountingWriter(usize);
@@ -2307,18 +2371,13 @@ fn insert_bounded_pair(
     }
 }
 
-fn populate_tree_into_pairs(
-    tree_id: &ObjectHash,
+fn populate_loaded_tree_into_pairs(
+    tree: &Tree,
     prefix: &Path,
     is_second: bool,
     pathspecs: &PathspecSet,
     pairs: &mut std::collections::BTreeMap<PathBuf, BoundedPair>,
 ) -> Result<(), DiffError> {
-    let tree = load_object::<Tree>(tree_id).map_err(|e| DiffError::ObjectLoad {
-        kind: "tree",
-        object_id: tree_id.to_string(),
-        detail: e.to_string(),
-    })?;
     for item in &tree.tree_items {
         let item_path = prefix.join(&item.name);
         match item.mode {
@@ -2346,6 +2405,21 @@ fn populate_tree_into_pairs(
         }
     }
     Ok(())
+}
+
+fn populate_tree_into_pairs(
+    tree_id: &ObjectHash,
+    prefix: &Path,
+    is_second: bool,
+    pathspecs: &PathspecSet,
+    pairs: &mut std::collections::BTreeMap<PathBuf, BoundedPair>,
+) -> Result<(), DiffError> {
+    let tree = load_object::<Tree>(tree_id).map_err(|e| DiffError::ObjectLoad {
+        kind: "tree",
+        object_id: tree_id.to_string(),
+        detail: e.to_string(),
+    })?;
+    populate_loaded_tree_into_pairs(&tree, prefix, is_second, pathspecs, pairs)
 }
 
 fn populate_index_into_pairs(
@@ -2510,51 +2584,77 @@ pub(crate) async fn run_diff_bounded(
             .map_err(pathspec_error_to_diff)?;
     let workdir = util::working_dir();
 
-    // Fast low-memory streaming path for staged diff (`args.staged && args.old.is_none() && args.new.is_none() && snapshot.is_none() && !args.reverse`):
-    // iterates `Index::tracked_entries(0)` by reference without cloning every
-    // path into an intermediate `BTreeMap`, keeping peak heap well below 16 MiB
-    // even for thousands of 4 KiB paths (MC-37 AC-7/AC-8).
+    // Fast low-memory streaming path for staged diff (live staged diff OR
+    // MC-27 pre-captured `DiffSnapshot`): iterates `Index::tracked_entries(0)`
+    // by reference without cloning every path into an intermediate `BTreeMap`,
+    // keeping peak heap well below 16 MiB even for thousands of 4 KiB paths
+    // (MC-37 AC-7/AC-8). When `bounded.index_snapshot` is provided, neither
+    // `HEAD` nor `.libra/index` is re-read.
     let use_streaming_staged = bounded.captured_snapshot.is_none()
-        && args.staged
-        && args.old.is_none()
-        && args.new.is_none()
-        && !args.reverse;
+        && (bounded.index_snapshot.is_some()
+            || (args.staged && args.old.is_none() && args.new.is_none() && !args.reverse));
 
     if use_streaming_staged {
         let mut head_entries: BTreeMap<PathBuf, (ObjectHash, u32)> = BTreeMap::new();
-        if let Some(commit_hash) = Head::current_commit().await {
-            let commit =
-                load_object::<Commit>(&commit_hash).map_err(|e| DiffError::ObjectLoad {
-                    kind: "commit",
-                    object_id: commit_hash.to_string(),
-                    detail: e.to_string(),
-                })?;
-            let mut head_pairs: BTreeMap<PathBuf, BoundedPair> = BTreeMap::new();
-            populate_tree_into_pairs(
-                &commit.tree_id,
-                Path::new(""),
-                false,
-                &pathspecs,
-                &mut head_pairs,
-            )?;
-            for (path, pair) in head_pairs {
-                if let (Some(h), Some(m)) = (pair.old_hash, pair.old_mode) {
-                    head_entries.insert(path, (h, m));
+        let (index, from_index_snapshot) = if let Some(snapshot) = bounded.index_snapshot {
+            if let Some((_, head_tree)) = snapshot.head {
+                let mut head_pairs: BTreeMap<PathBuf, BoundedPair> = BTreeMap::new();
+                populate_loaded_tree_into_pairs(
+                    &head_tree,
+                    Path::new(""),
+                    false,
+                    &pathspecs,
+                    &mut head_pairs,
+                )?;
+                for (path, pair) in head_pairs {
+                    if let (Some(h), Some(m)) = (pair.old_hash, pair.old_mode) {
+                        head_entries.insert(path, (h, m));
+                    }
                 }
             }
-        }
-
-        let index = Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?;
+            (snapshot.index, true)
+        } else {
+            if let Some(commit_hash) = Head::current_commit().await {
+                let commit =
+                    load_object::<Commit>(&commit_hash).map_err(|e| DiffError::ObjectLoad {
+                        kind: "commit",
+                        object_id: commit_hash.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                let mut head_pairs: BTreeMap<PathBuf, BoundedPair> = BTreeMap::new();
+                populate_tree_into_pairs(
+                    &commit.tree_id,
+                    Path::new(""),
+                    false,
+                    &pathspecs,
+                    &mut head_pairs,
+                )?;
+                for (path, pair) in head_pairs {
+                    if let (Some(h), Some(m)) = (pair.old_hash, pair.old_mode) {
+                        head_entries.insert(path, (h, m));
+                    }
+                }
+            }
+            (
+                Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?,
+                false,
+            )
+        };
         let mut index_entries: Vec<&IndexEntry> = index
             .tracked_entries(0)
             .into_iter()
             .filter(|entry| {
                 !entry.flags.intent_to_add
                     && (pathspecs.is_empty() || pathspecs.matches_path(Path::new(&entry.name)))
-                    && !ignore::should_ignore(Path::new(&entry.name), IgnorePolicy::Respect, &index)
+                    && (from_index_snapshot
+                        || !ignore::should_ignore(
+                            Path::new(&entry.name),
+                            IgnorePolicy::Respect,
+                            &index,
+                        ))
             })
             .collect();
-        index_entries.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        index_entries.sort_unstable_by(|a, b| Path::new(&a.name).cmp(Path::new(&b.name)));
 
         let mut head_iter = head_entries.into_iter().peekable();
         let mut idx_pos = 0usize;

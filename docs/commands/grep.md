@@ -78,7 +78,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Pathspec | | positional (trailing) | Restrict search to files matching the given paths. |
 | Tree | | `--tree <REVISION>` | Search in the specified commit tree without a `<rev>:` prefix (Libra extension; mutually exclusive with positional `<rev>` arguments). |
 | Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | Toggle pair (last one given wins). Gitlink (`160000`) entries are silently skipped across working-tree, `--cached`, positional `<rev>`, and `--tree` searches. When `--recurse-submodules` is active, any in-scope populated submodule (`<path>/.git` or `<path>/.libra` present in the working tree) is refused with `LBR-UNSUPPORTED-001` (exit 2) until submodule search lands (#552); unpopulated gitlinks are skipped. Mutually exclusive with `--untracked` (`--untracked not supported with --recurse-submodules`, `LBR-CLI-002`, exit 2; Git: 128); ignored under `--no-index`. |
-| Cached | | `--cached` | Search in the index (staging area) instead of the working tree. Cannot be combined with positional `<rev>` arguments. |
+| Cached | | `--cached` | Search in the index (staging area) instead of the working tree. Excludes intent-to-add (`libra add -N`) placeholder entries (matching Git; working-tree and `--untracked` searches continue searching their on-disk contents; ignored intent-to-add entries remain searchable under `--untracked`). Cannot be combined with positional `<rev>` arguments. |
 | Untracked | | `--untracked` | In addition to tracked files, also search untracked, non-ignored files in the working tree. With `--no-exclude-standard`, ignored files are included too. Cannot be combined with `--cached`, `--tree`, or positional `<rev>` arguments. |
 | No index | | `--no-index` | Search the filesystem directly (the given pathspecs, or the current directory) without a repository or index. Paths are pathspecs (globs and magic such as `:(literal)`, `:(top)`, `:(icase)`, `:(exclude)`); overlapping roots are searched once, and a missing literal path after `--` matches nothing. Works outside a repository, recurses every file including ignored ones (skipping `.git`/`.libra`), and shows paths relative to the current directory. With `--exclude-standard`, standard ignore rules are applied (see below). Cannot be combined with `--cached`, `--untracked`, `--tree`, or positional `<rev>` arguments. |
 | Full name | | `--full-name` | Show paths relative to the repository root instead of the current directory. Repository-mode searches display paths relative to the current directory by default; this restores the worktree-root-relative form. `--no-index` is unaffected. |
@@ -87,7 +87,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Heading | | `--heading` / `--no-heading` | Print each file name once as a heading above its matches instead of prefixing every line. `--no-heading` is the default. |
 | Break | | `--break` / `--no-break` | Print an empty line between matches from different files. `--no-break` is the default. |
 | Null | `-z` | `--null` | Output a NUL byte after the file name (and line number) instead of `:`, for machine consumption. |
-| Open files in pager | `-O[<cmd>]` | `--open-files-in-pager[=<cmd>]` | Accepted for Git parity (any `<cmd>` value must be attached). With `--cached`, positional `<rev>`, or `--tree`, reports Git's diagnostic `--open-files-in-pager only works on the worktree` (`LBR-CLI-002`, exit 2; Git: 128). Otherwise (working tree or `--no-index`), explicitly unsupported (`LBR-UNSUPPORTED-001`, exit 2) because Libra never launches an external pager command; use `libra grep -l <pattern>` and open the listed files yourself. |
+| Open files in pager | `-O[<cmd>]` | `--open-files-in-pager[=<cmd>]` | Open matching files in a pager instead of printing matching lines to stdout (worktree and `--no-index` only). Short `-O<cmd>` takes an attached value and long `--open-files-in-pager=<cmd>` requires `=`; a bare `-O` or `--open-files-in-pager` never consumes the following argument as a pager command. Default pager priority follows Git: `-O<cmd>` / `--open-files-in-pager=<cmd>` > `GIT_PAGER` > `core.pager` > `PAGER` > `less` (`LIBRA_PAGER` controls normal output paging policy and does not participate). On Unix, the pager command string is evaluated by `/bin/sh -c '<pager> "$@"'` so shell options and redirections work while every matched path is passed verbatim as an independent positional argument (never split, globbed, or shell-expanded). No matches exit `1` without launching the pager. With `--cached`, positional `<rev>`, or `--tree`, fails before searching or spawning any pager with `--open-files-in-pager only works on the worktree` (`LBR-CLI-002`, exit `128`). Known differences (`DEFER-GR-03`): `+/<pattern>` jump arguments and `-I` for `less`/`vi`, fallback to plain output for `cat`/empty pager, and leading `=` in `-O=<cmd>` are not yet replicated. |
 
 ### Option Details
 
@@ -295,10 +295,16 @@ src/utils.rs
 src/config.rs
 ```
 
-Tree search (`--tree`):
+Positional revision search (`<rev>`):
 
 ```text
 HEAD~3:src/main.rs:// TODO: old code
+```
+
+Tree search (`--tree`, unprefixed):
+
+```text
+src/main.rs:// TODO: old code
 ```
 
 ## Structured Output (JSON)
@@ -513,7 +519,7 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | Negated last line in `diff.<driver>.xfuncname`/`funcname` under `-p` (`Last expression must not be negated: <line>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Invalid `color.grep` or `color.ui` boolean/when value (`bad boolean config value '<value>' for '<key>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Invalid `color.grep.<slot>` color specification (`invalid color value '<value>' for 'color.grep.<slot>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
-| `-O`/`--open-files-in-pager` with `--cached`, positional `<rev>`, or `--tree` (`--open-files-in-pager only works on the worktree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
-| `-O`/`--open-files-in-pager` on the working tree or `--no-index` (`--open-files-in-pager is not supported`) | `LBR-UNSUPPORTED-001` (Unsupported) | 2 |
+| `-O`/`--open-files-in-pager` with `--cached`, positional `<rev>`, or `--tree` (`--open-files-in-pager only works on the worktree`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
+| Failed to launch `-O` pager | `LBR-IO-002` (IoWriteFailed) | 128 |
 | `--recurse-submodules` with `--untracked` (`--untracked not supported with --recurse-submodules`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | `--recurse-submodules` with a populated submodule in scope (`--recurse-submodules cannot search populated submodule '<path>'`) | `LBR-UNSUPPORTED-001` (Unsupported) | 2 |

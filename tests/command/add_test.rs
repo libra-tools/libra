@@ -7059,3 +7059,98 @@ fn lf08a_icase_conservative_regression() {
         "expected ignored diagnostic for :(icase)missing.ign, got:\n{stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `add` core.fileMode `-c` override acceptance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_add_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode override fails closed before staging.
+    std::fs::write(root.join("bad.txt"), "bad\n").expect("write bad.txt");
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "add", "bad.txt"], root);
+    assert_eq!(
+        invalid.status.code(),
+        Some(129),
+        "invalid core.fileMode must fail closed; stderr={}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. New executable file staged under `-c core.fileMode=false` becomes 100644.
+        let exec_new = root.join("exec_new.sh");
+        std::fs::write(&exec_new, "#!/bin/sh\necho hi\n").expect("write exec_new.sh");
+        std::fs::set_permissions(&exec_new, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(&["-c", "core.fileMode=false", "add", "exec_new.sh"], root),
+            "-c core.fileMode=false add exec_new.sh",
+        );
+        let stage_false = run_libra_command(&["ls-files", "--stage", "exec_new.sh"], root);
+        assert_cli_success(&stage_false, "ls-files --stage exec_new.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_false.stdout).starts_with("100644 "),
+            "expected 100644 with -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_false.stdout)
+        );
+
+        // 2. Explicit `--chmod=+x` takes precedence over `-c core.fileMode=false`.
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-c",
+                    "core.fileMode=false",
+                    "add",
+                    "--chmod=+x",
+                    "exec_new.sh",
+                ],
+                root,
+            ),
+            "-c core.fileMode=false add --chmod=+x",
+        );
+        let stage_chmod = run_libra_command(&["ls-files", "--stage", "exec_new.sh"], root);
+        assert_cli_success(&stage_chmod, "ls-files --stage after --chmod=+x");
+        assert!(
+            String::from_utf8_lossy(&stage_chmod.stdout).starts_with("100755 "),
+            "explicit --chmod=+x must override -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_chmod.stdout)
+        );
+
+        // 3. Persisted core.fileMode=false is overridden by `-c core.filemode=true`.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+        let exec_true = root.join("exec_true.sh");
+        std::fs::write(&exec_true, "#!/bin/sh\necho two\n").expect("write exec_true.sh");
+        std::fs::set_permissions(&exec_true, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(&["-c", "core.filemode=true", "add", "exec_true.sh"], root),
+            "-c core.filemode=true add exec_true.sh",
+        );
+        let stage_true = run_libra_command(&["ls-files", "--stage", "exec_true.sh"], root);
+        assert_cli_success(&stage_true, "ls-files --stage exec_true.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_true.stdout).starts_with("100755 "),
+            "expected 100755 with -c core.filemode=true, got: {}",
+            String::from_utf8_lossy(&stage_true.stdout)
+        );
+        // Persisted setting stays `false`.
+        let persisted = run_libra_command(&["config", "--local", "get", "core.fileMode"], root);
+        assert_cli_success(&persisted, "check persisted core.fileMode");
+        assert_eq!(String::from_utf8_lossy(&persisted.stdout).trim(), "false");
+    }
+}

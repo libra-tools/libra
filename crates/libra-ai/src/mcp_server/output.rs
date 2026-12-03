@@ -12,11 +12,38 @@ use serde_json::Value;
 
 use super::protocol;
 
+/// Summary of transformations applied by the MCP tool-result envelope before
+/// invoking a tool's `finalize` callback (plan-20261019 MC-34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeOutcome {
+    /// `true` when redaction replaced any substring across any field of
+    /// `structuredContent`.
+    pub redacted: bool,
+    /// `true` when the envelope truncated one or more truncatable fields to
+    /// fit the serialized JSON-RPC response within [`MAX_RESPONSE_BYTES`].
+    pub truncated: bool,
+}
+
 /// Redact a JSON-RPC response when its `result` is a tool result.
 ///
 /// Handshake and `ping` results have no `structuredContent` and are unchanged.
 /// A tool result's text copy is rebuilt from the scrubbed `structuredContent`.
 pub fn finalize_tool_result(message: Value) -> Value {
+    finalize_tool_result_with(message, |_, _| {})
+}
+
+/// Redact, bound, finalize, and re-measure a JSON-RPC tool response
+/// (plan-20261019 MC-16, MC-19, MC-34).
+///
+/// For non-error tool results, invokes `finalize(outcome, &mut structured)`
+/// after redaction and any envelope truncation, rebuilds `content[0].text`
+/// from the finalized `structuredContent`, and re-measures the complete
+/// serialized JSON-RPC response against [`MAX_RESPONSE_BYTES`] without
+/// altering content after `finalize`. Exceeding 256 KiB returns `LBR-AGENT-028`.
+pub fn finalize_tool_result_with<F>(message: Value, finalize: F) -> Value
+where
+    F: FnOnce(EnvelopeOutcome, &mut Value),
+{
     let Some(result) = message.get("result").cloned() else {
         return message;
     };
@@ -24,8 +51,9 @@ pub fn finalize_tool_result(message: Value) -> Value {
         return message;
     }
     let id = message.get("id").cloned().unwrap_or(Value::Null);
-    let mut finished = match redact_tool_result(&result) {
-        Ok(clean) => {
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let (mut finished, redacted) = match redact_tool_result(&result) {
+        Ok((clean, redacted)) => {
             let mut message = message;
             let Some(object) = message.as_object_mut() else {
                 return protocol::jsonrpc_result(
@@ -38,7 +66,7 @@ pub fn finalize_tool_result(message: Value) -> Value {
                 );
             };
             object.insert("result".to_string(), clean);
-            message
+            (message, redacted)
         }
         Err(reason) => {
             return protocol::jsonrpc_result(
@@ -47,11 +75,65 @@ pub fn finalize_tool_result(message: Value) -> Value {
             );
         }
     };
-    if response_exceeds_limit(&finished) && !truncate_diff_patches_to_fit(&mut finished) {
-        return protocol::jsonrpc_result(
-            id,
-            protocol::tool_error_result("LBR-AGENT-028", "MCP tool result exceeds 256 KiB", false),
-        );
+    let mut truncated = false;
+    if response_exceeds_limit(&finished) {
+        if !truncate_diff_patches_to_fit(&mut finished) {
+            return protocol::jsonrpc_result(
+                id,
+                protocol::tool_error_result(
+                    "LBR-AGENT-028",
+                    "MCP tool result exceeds 256 KiB",
+                    false,
+                ),
+            );
+        }
+        truncated = true;
+    }
+    if !is_error {
+        let outcome = EnvelopeOutcome {
+            redacted,
+            truncated,
+        };
+        let Some(structured) = finished
+            .get_mut("result")
+            .and_then(|r| r.get_mut("structuredContent"))
+        else {
+            return protocol::jsonrpc_result(
+                id,
+                protocol::tool_error_result(
+                    "LBR-AGENT-034",
+                    "tool result is missing structuredContent; the original result was discarded",
+                    false,
+                ),
+            );
+        };
+        finalize(outcome, structured);
+        let Ok(text) = serde_json::to_string(structured) else {
+            return protocol::jsonrpc_result(
+                id,
+                protocol::tool_error_result(
+                    "LBR-AGENT-034",
+                    "tool result could not be serialized after finalize; the original result was discarded",
+                    false,
+                ),
+            );
+        };
+        if let Some(result_obj) = finished.get_mut("result").and_then(Value::as_object_mut) {
+            result_obj.insert(
+                "content".to_string(),
+                serde_json::json!([{ "type": "text", "text": text }]),
+            );
+        }
+        if response_exceeds_limit(&finished) {
+            return protocol::jsonrpc_result(
+                id,
+                protocol::tool_error_result(
+                    "LBR-AGENT-028",
+                    "MCP tool result exceeds 256 KiB",
+                    false,
+                ),
+            );
+        }
     }
     finished
 }
@@ -152,7 +234,7 @@ fn truncate_diff_patches_to_fit(message: &mut Value) -> bool {
     !response_exceeds_limit(message)
 }
 
-fn redact_tool_result(result: &Value) -> Result<Value, String> {
+fn redact_tool_result(result: &Value) -> Result<(Value, bool), String> {
     let Some(structured) = result.get("structuredContent") else {
         return Err(
             "tool result is missing structuredContent; the original result was discarded"
@@ -166,8 +248,11 @@ fn redact_tool_result(result: &Value) -> Result<Value, String> {
         "tool result could not be serialized for redaction; the original result was discarded"
             .to_string()
     })?;
-    let (redacted, _) = crate::internal::ai::review::redact_untrusted(&bytes);
-    let parsed: Value = serde_json::from_str(&redacted).map_err(|_| {
+    let (redacted_str, summary) = crate::internal::ai::review::redact_untrusted(&bytes);
+    let was_redacted = summary.matches > 0
+        || summary.bytes_redacted > 0
+        || redacted_str.as_bytes() != bytes.as_slice();
+    let parsed: Value = serde_json::from_str(&redacted_str).map_err(|_| {
         "tool result redaction did not produce JSON; the original result was discarded".to_string()
     })?;
     let clean = scrub_json(parsed);
@@ -186,7 +271,7 @@ fn redact_tool_result(result: &Value) -> Result<Value, String> {
         "content".to_string(),
         serde_json::json!([{ "type": "text", "text": text }]),
     );
-    Ok(rebuilt)
+    Ok((rebuilt, was_redacted))
 }
 
 fn scrub_json(value: Value) -> Value {

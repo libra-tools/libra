@@ -288,6 +288,121 @@ pub async fn projection_is_stale_with_capture<C1: ConnectionTrait, C2: Connectio
     }
 }
 
+/// Read combined `commit` + `agent_session` + `agent_run` projection state in
+/// SQLite and derive overall freshness against all three sources
+/// (ADR-DM-03, DM-05, DM-07).
+pub async fn read_status_with_sources<C1: ConnectionTrait, C2: ConnectionTrait>(
+    proj_conn: &C1,
+    capture_conn: Option<&C2>,
+    libra_dir: Option<&std::path::Path>,
+    repo_id: &str,
+    horizon_runs: usize,
+) -> Result<Option<ProjectionStatus>, MemoryError> {
+    use sea_orm::{Statement, Value};
+
+    let base = read_status_with_capture(proj_conn, capture_conn, repo_id).await?;
+    let run_row = proj_conn
+        .query_one_raw(Statement::from_sql_and_values(
+            proj_conn.get_database_backend(),
+            "SELECT schema_version, rules_version, horizon_truncated, revoked_count, \
+             aged_out_count, rebuilt_at, fingerprint FROM `memory_projection_state` \
+             WHERE repo_id = ? AND source_kind = 'agent_run'",
+            [Value::from(repo_id.to_string())],
+        ))
+        .await?;
+
+    let current_run_fp = match libra_dir {
+        Some(dir) => {
+            super::derive_agent_run::current_agent_run_fingerprint(dir, horizon_runs, None)?
+        }
+        None => super::derive_agent_run::empty_agent_run_fingerprint(),
+    };
+    let run_source_empty = current_run_fp == super::derive_agent_run::empty_agent_run_fingerprint();
+
+    if base.is_none() && run_row.is_none() {
+        return Ok(None);
+    }
+
+    let run_status = run_row.map(|row| {
+        let stored_fp: String = row.try_get("", "fingerprint").unwrap_or_default();
+        ProjectionStatus {
+            schema_version: row.try_get("", "schema_version").unwrap_or(0),
+            rules_version: row.try_get("", "rules_version").unwrap_or(0),
+            horizon_truncated: row.try_get::<i64>("", "horizon_truncated").unwrap_or(0) == 1,
+            revoked_count: row.try_get("", "revoked_count").unwrap_or(0),
+            aged_out_count: row.try_get("", "aged_out_count").unwrap_or(0),
+            rebuilt_at: row.try_get("", "rebuilt_at").unwrap_or(0),
+            is_fresh: stored_fp == current_run_fp,
+        }
+    });
+
+    Ok(Some(merge_projection_statuses(
+        base,
+        run_status,
+        run_source_empty,
+    )))
+}
+
+/// Return `Some(true)` if any of `commit`, `agent_session`, or `agent_run`
+/// projections is stale, `Some(false)` if all are fresh, and `None` if never built.
+pub async fn projection_is_stale_with_sources<C1: ConnectionTrait, C2: ConnectionTrait>(
+    proj_conn: &C1,
+    capture_conn: Option<&C2>,
+    libra_dir: Option<&std::path::Path>,
+    repo_id: &str,
+    horizon_runs: usize,
+) -> Result<Option<bool>, MemoryError> {
+    match read_status_with_sources(proj_conn, capture_conn, libra_dir, repo_id, horizon_runs)
+        .await?
+    {
+        Some(status) => Ok(Some(!status.is_fresh)),
+        None => Ok(None),
+    }
+}
+
+/// Count evidence edges with `resolution_status = 'unresolved'` for `repo_id`
+/// in SQLite (`ADR-DM-11`, `GC-DM-04`).
+pub async fn count_unresolved_evidence<C: ConnectionTrait>(
+    conn: &C,
+    repo_id: &str,
+) -> Result<i64, MemoryError> {
+    use sea_orm::{Statement, Value};
+
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) AS cnt FROM `memory_episode_evidence` ev \
+             JOIN `memory_episode` ep ON ep.episode_id = ev.episode_id \
+             WHERE ep.repo_id = ? AND ev.resolution_status = 'unresolved'",
+            [Value::from(repo_id.to_string())],
+        ))
+        .await?;
+    Ok(row
+        .and_then(|r| r.try_get::<i64>("", "cnt").ok())
+        .unwrap_or(0))
+}
+
+/// Count Episodes with `outcome = 'unknown'` for `repo_id` in SQLite
+/// (plan-20260926 "Outcome 映射").
+pub async fn count_unknown_outcomes<C: ConnectionTrait>(
+    conn: &C,
+    repo_id: &str,
+) -> Result<i64, MemoryError> {
+    use sea_orm::{Statement, Value};
+
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) AS cnt FROM `memory_episode` \
+             WHERE repo_id = ? AND outcome = 'unknown'",
+            [Value::from(repo_id.to_string())],
+        ))
+        .await?;
+    Ok(row
+        .and_then(|r| r.try_get::<i64>("", "cnt").ok())
+        .unwrap_or(0))
+}
+
 fn merge_projection_statuses(
     commit_status: Option<ProjectionStatus>,
     session_status: Option<ProjectionStatus>,
@@ -839,6 +954,98 @@ pub async fn projection_is_stale_with_stores(
         Some(status) => Ok(Some(!status.is_fresh)),
         None => Ok(None),
     }
+}
+
+/// Read combined `commit` + `agent_session` + `agent_run` projection state via
+/// [`crate::storage::GitStateStore`] + optional [`crate::storage::CaptureStore`]
+/// + optional `<libra_dir>` (Redb and SQLite, DM-05, DM-07).
+pub async fn read_status_with_stores_and_runs(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: Option<&dyn crate::storage::CaptureStore>,
+    libra_dir: Option<&std::path::Path>,
+    repo_id: &str,
+    horizon_runs: usize,
+) -> Result<Option<ProjectionStatus>, MemoryError> {
+    let base = read_status_with_stores(state_store, capture_store, repo_id).await?;
+    let run_record = state_store
+        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::AgentRun)
+        .await?;
+
+    let current_run_fp = match libra_dir {
+        Some(dir) => {
+            super::derive_agent_run::current_agent_run_fingerprint(dir, horizon_runs, None)?
+        }
+        None => super::derive_agent_run::empty_agent_run_fingerprint(),
+    };
+    let run_source_empty = current_run_fp == super::derive_agent_run::empty_agent_run_fingerprint();
+
+    if base.is_none() && run_record.is_none() {
+        return Ok(None);
+    }
+
+    let run_status = run_record.map(|state| ProjectionStatus {
+        schema_version: state.schema_version,
+        rules_version: state.rules_version,
+        horizon_truncated: state.horizon_truncated,
+        revoked_count: state.revoked_count,
+        aged_out_count: state.aged_out_count,
+        rebuilt_at: state.rebuilt_at,
+        is_fresh: state.fingerprint == current_run_fp,
+    });
+
+    Ok(Some(merge_projection_statuses(
+        base,
+        run_status,
+        run_source_empty,
+    )))
+}
+
+/// Return `Some(true)` if any of `commit`, `agent_session`, or `agent_run`
+/// projections is stale on [`crate::storage::GitStateStore`].
+pub async fn projection_is_stale_with_stores_and_runs(
+    state_store: &dyn crate::storage::GitStateStore,
+    capture_store: Option<&dyn crate::storage::CaptureStore>,
+    libra_dir: Option<&std::path::Path>,
+    repo_id: &str,
+    horizon_runs: usize,
+) -> Result<Option<bool>, MemoryError> {
+    match read_status_with_stores_and_runs(
+        state_store,
+        capture_store,
+        libra_dir,
+        repo_id,
+        horizon_runs,
+    )
+    .await?
+    {
+        Some(status) => Ok(Some(!status.is_fresh)),
+        None => Ok(None),
+    }
+}
+
+/// Count unresolved evidence edges and unknown outcomes on a
+/// [`crate::storage::GitStateStore`] (`ADR-DM-11`, Outcome mapping).
+pub async fn count_diagnostics_with_store(
+    state_store: &dyn crate::storage::GitStateStore,
+    repo_id: &str,
+) -> Result<(i64, i64), MemoryError> {
+    let episodes = state_store.list_memory_episodes(repo_id).await?;
+    let mut unresolved = 0_i64;
+    let mut unknown = 0_i64;
+    for ep in &episodes {
+        if ep.outcome == crate::storage::MemoryOutcome::Unknown {
+            unknown += 1;
+        }
+        let edges = state_store
+            .list_memory_episode_evidence(&ep.episode_id)
+            .await?;
+        for edge in edges {
+            if edge.resolution_status == crate::storage::MemoryResolutionStatus::Unresolved {
+                unresolved += 1;
+            }
+        }
+    }
+    Ok((unresolved, unknown))
 }
 
 /// List every Episode currently in the projection window for `repo_id` via

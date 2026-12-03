@@ -6032,3 +6032,121 @@ fn lf08b_icase_rename_probe() {
         "staged status :(icase)*.txt from fOo must report only fOo rename"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `status` 3 core.fileMode sites (foreground, scan, cache)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_status_scan_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Site 1 (`src/command/status.rs` foreground validation): invalid override fails closed.
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "status", "--short"], root);
+    assert_eq!(
+        invalid.status.code(),
+        Some(129),
+        "foreground status must fail closed on invalid core.fileMode; stderr={}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert!(
+        invalid.stdout.is_empty(),
+        "fail-closed status must emit no stdout"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = root.join("mode_probe.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ok\n").expect("write mode_probe.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_cli_success(
+            &run_libra_command(&["add", "mode_probe.sh"], root),
+            "add mode_probe.sh",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track mode_probe", "--no-verify"], root),
+            "commit mode_probe.sh",
+        );
+
+        // Make a mode-only change in the working tree.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // Site 2 (`src/command/status/scan.rs`): full scan respects `-c core.fileMode=false`.
+        let scan_false =
+            run_libra_command(&["-c", "core.fileMode=false", "status", "--short"], root);
+        assert_cli_success(&scan_false, "-c core.fileMode=false status --short");
+        assert!(
+            String::from_utf8_lossy(&scan_false.stdout)
+                .trim()
+                .is_empty(),
+            "scan path with -c core.fileMode=false must hide mode-only change, got: {}",
+            String::from_utf8_lossy(&scan_false.stdout)
+        );
+
+        // Site 2 reverse: persisted `false`, `-c core.filemode=true` reports mode-only change.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+        let scan_true = run_libra_command(&["-c", "core.filemode=true", "status", "--short"], root);
+        assert_cli_success(&scan_true, "-c core.filemode=true status --short");
+        assert!(
+            String::from_utf8_lossy(&scan_true.stdout).contains(" M mode_probe.sh"),
+            "scan path with -c core.filemode=true must report mode-only change, got: {}",
+            String::from_utf8_lossy(&scan_true.stdout)
+        );
+
+        // Site 3 (`src/command/status/cache.rs`): populate dirty cache with mode-only change,
+        // then re-verify with `--check-dirty` under both `-c core.fileMode=true` and `false`.
+        assert_cli_success(
+            &run_libra_command(&["-c", "core.fileMode=true", "status", "--scan"], root),
+            "populate dirty cache with mode-only change",
+        );
+        let cached_before = run_libra_command(&["status", "--cached"], root);
+        assert_cli_success(&cached_before, "verify dirty cache contains mode_probe.sh");
+        assert!(
+            String::from_utf8_lossy(&cached_before.stdout).contains("mode_probe.sh"),
+            "expected cached dirty row for mode_probe.sh, got: {}",
+            String::from_utf8_lossy(&cached_before.stdout)
+        );
+
+        let check_dirty_true = run_libra_command(
+            &["-c", "core.fileMode=true", "status", "--check-dirty"],
+            root,
+        );
+        assert_cli_success(
+            &check_dirty_true,
+            "-c core.fileMode=true status --check-dirty",
+        );
+        assert!(
+            String::from_utf8_lossy(&check_dirty_true.stdout).contains("mode_probe.sh"),
+            "cache re-verify with -c core.fileMode=true must confirm mode-only change, got: {}",
+            String::from_utf8_lossy(&check_dirty_true.stdout)
+        );
+
+        let check_dirty_false = run_libra_command(
+            &["-c", "core.fileMode=false", "status", "--check-dirty"],
+            root,
+        );
+        assert_cli_success(
+            &check_dirty_false,
+            "-c core.fileMode=false status --check-dirty",
+        );
+        assert!(
+            !String::from_utf8_lossy(&check_dirty_false.stdout).contains("mode_probe.sh"),
+            "cache re-verify with -c core.fileMode=false must prune mode-only change, got: {}",
+            String::from_utf8_lossy(&check_dirty_false.stdout)
+        );
+    }
+}

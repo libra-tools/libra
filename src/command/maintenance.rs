@@ -6177,6 +6177,10 @@ mod tests {
                 "the Redb repository database; ref/object inventory lives in its tables, not in file-joined object paths",
             ),
             (
+                "tmp",
+                "ephemeral staging directory (such as checkout-restore rollback snapshots); holds temporary working-tree copies cleaned up on drop, never Git object ids or GC roots",
+            ),
+            (
                 "redb",
                 "the Redb backend directory; its database files are read through the storage backend, not as file-backed GC roots",
             ),

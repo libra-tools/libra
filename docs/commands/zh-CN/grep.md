@@ -77,13 +77,13 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | Pathspec | | 尾随位置参数 | 将搜索限制到匹配给定路径的文件。 |
 | Tree | | `--tree <REVISION>` | 在指定提交树中搜索，不加 `<rev>:` 前缀（Libra 扩展；与位置 `<rev>` 互斥）。 |
 | Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | 互覆盖开关（后出现者生效）。所有仓库模式（工作树、`--cached`、位置 `<rev>`、`--tree`）均静默跳过 gitlink（`160000`）条目。启用 `--recurse-submodules` 时，范围内若存在已检出的子模块（工作树中 `<path>/.git` 或 `<path>/.libra` 存在），以 `LBR-UNSUPPORTED-001`（退出码 2）显式拒绝（#552），未检出的 gitlink 照常跳过；与 `--untracked` 互斥（`--untracked not supported with --recurse-submodules`，`LBR-CLI-002`，退出码 2；Git 为 128）；`--no-index` 下忽略该标志。 |
-| Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。不能与位置 `<rev>` 同用。 |
+| Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。排除 intent-to-add（`libra add -N`）占位条目（与 Git 一致；普通工作树与 `--untracked` 搜索仍读取其磁盘内容；被 ignore 的 intent-to-add 条目在 `--untracked` 下仍参与搜索）。不能与位置 `<rev>` 同用。 |
 | Untracked | | `--untracked` | 除已跟踪文件外，还搜索工作树中未跟踪、非忽略的文件。加 `--no-exclude-standard` 时也包含被忽略的文件。不能与 `--cached`、`--tree` 或位置 `<rev>` 同用。 |
 | No index | | `--no-index` | 直接搜索文件系统（给定 pathspec 或当前目录），不使用仓库或索引。路径按 pathspec 解析（支持通配符与 `:(literal)`/`:(top)`/`:(icase)`/`:(exclude)` 等魔法；重叠根只搜索一次；`--` 后缺失的字面路径按无匹配处理）。可在仓库外使用，递归遍历每个文件（包括被忽略的，跳过 `.git`/`.libra`），显示相对当前目录的路径。加 `--exclude-standard` 时套用标准忽略规则（见下）。不能与 `--cached`、`--untracked`、`--tree` 或位置 `<rev>` 同用。 |
 | Full name | | `--full-name` | 显示相对仓库根的路径而不是相对当前目录。仓库模式搜索默认显示相对当前目录的路径；此 flag 恢复工作树根相对形式。`--no-index` 不受影响。 |
 | Exclude standard | | `--exclude-standard` / `--no-exclude-standard` | 选择文件系统搜索是否套用标准忽略规则（`.gitignore`/`.libraignore`、`info/exclude`、`core.excludesFile`）。仅对 `--no-index`（默认**包含**被忽略文件，`--exclude-standard` 时排除）或 `--untracked`（默认**排除**被忽略文件，`--no-exclude-standard` 时包含）有意义。对已跟踪内容（默认 / `--cached` / `--tree`）使用任一 flag 是用法错误：`--[no-]exclude-standard cannot be used for tracked contents`（退出码 2；Git 为 128，登记为有意差异）。两个 flag 互覆盖，后出现者生效（Git 语义）。 |
 | Max depth | | `--max-depth <DEPTH>` / `--recursive` / `--no-recursive` | 每个 pathspec 下最多下降 DEPTH 层目录（`--recursive` 等价 `--max-depth -1`，`--no-recursive` 等价 `--max-depth 0`；三者按出现顺序最后者生效）。直接位于 pathspec 目录内的文件深度为 0；负值表示无限制。含活动通配符的正向 pathspec 对自身匹配的文件不受 `--max-depth` 限制，而字面 pathspec（含 `:(literal)` 与 `--literal-pathspecs`）及排除项仍受深度限制。未给 pathspec 时从当前目录度量深度（无 pathspec 的仓库模式搜索限定到当前目录；传 `:/` 可搜索整个工作树）。 |
-| Open files in pager | `-O[<cmd>]` | `--open-files-in-pager[=<cmd>]` | 为对齐 Git 接受该参数（`<cmd>` 值必须紧贴）。与 `--cached`、位置 `<rev>` 或 `--tree` 同用时返回 Git 的诊断 `--open-files-in-pager only works on the worktree`（`LBR-CLI-002`，退出码 2；Git 为 128）；其它情况（工作树或 `--no-index`）显式返回不支持（`LBR-UNSUPPORTED-001`，退出码 2），Libra 不会启动任何外部程序，请改用 `libra grep -l <pattern>` 后自行打开列出的文件。 |
+| Open files in pager | `-O[<cmd>]` | `--open-files-in-pager[=<cmd>]` | 在分页器中打开命中文件而不在 stdout 打印匹配行（仅支持工作树与 `--no-index`）。短选项 `-O<cmd>` 仅接受紧贴值，长选项 `--open-files-in-pager=<cmd>` 需用 `=`；裸 `-O` 或 `--open-files-in-pager` 不会吞掉后续参数。默认分页器优先级遵循 Git：`-O<cmd>` / `--open-files-in-pager=<cmd>` > `GIT_PAGER` > `core.pager` > `PAGER` > `less`（`LIBRA_PAGER` 仅控制普通输出分页策略，不参与 `-O` 选择）。Unix 下以 `/bin/sh -c '<pager> "$@"'` 执行分页器命令，使命令中的参数与重定向生效，同时每个命中路径作为独立位置参数逐字传入（不拆分、不展开、不执行）。无匹配时退出 `1` 且不启动分页器。与 `--cached`、位置 `<rev>` 或 `--tree` 同用时，在搜索和启动分页器前即以 `--open-files-in-pager only works on the worktree` 拒绝（`LBR-CLI-002`，退出码 `128`）。已知差异（`DEFER-GR-03`）：`less`/`vi` 的 `+/<pattern>` 跳转参数与 `-i` 时的 `-I`、pager 为 `cat`/空串退化为普通输出以及 `-O=<cmd>` 的前导 `=` 尚未复刻。 |
 
 ### 选项细节
 
@@ -291,10 +291,16 @@ src/utils.rs
 src/config.rs
 ```
 
-Tree 搜索（`--tree`）：
+位置修订搜索（`<rev>`）：
 
 ```text
 HEAD~3:src/main.rs:// TODO: old code
+```
+
+Tree 搜索（`--tree`，无前缀）：
+
+```text
+src/main.rs:// TODO: old code
 ```
 
 ## 结构化输出（JSON）
@@ -507,7 +513,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | `-p` 下 `diff.<driver>.xfuncname`/`funcname` 最后一行以 `!` 否定（`Last expression must not be negated: <line>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `color.grep` 或 `color.ui` 布尔/模式配置无效（`bad boolean config value '<value>' for '<key>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `color.grep.<slot>` 颜色值无效（`invalid color value '<value>' for 'color.grep.<slot>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
-| `-O`/`--open-files-in-pager` 与 `--cached`、位置 `<rev>` 或 `--tree` 同用（`--open-files-in-pager only works on the worktree`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
-| `-O`/`--open-files-in-pager` 用于工作树或 `--no-index`（`--open-files-in-pager is not supported`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |
+| `-O`/`--open-files-in-pager` 与 `--cached`、位置 `<rev>` 或 `--tree` 同用（`--open-files-in-pager only works on the worktree`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
+| 启动 `-O` 分页器失败 | `LBR-IO-002`（IoWriteFailed） | 128 |
 | `--recurse-submodules` 与 `--untracked` 同用（`--untracked not supported with --recurse-submodules`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `--recurse-submodules` 范围内存在已检出子模块（`--recurse-submodules cannot search populated submodule '<path>'`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |

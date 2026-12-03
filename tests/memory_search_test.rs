@@ -1,0 +1,932 @@
+#![recursion_limit = "256"]
+
+//! plan-20260926 DM-08: on-demand SQLite FTS5 external-content virtual table,
+//! frozen BM25(8.0, 4.0, 2.0) ranking, transactional posting updates, literal
+//! query escaping (`LBR-MEMORY-003`), graceful FTS unavailability degradation
+//! (`LBR-MEMORY-004`), Repository-role isolation, and `memory status`
+//! integrity-check verification.
+
+use std::{borrow::Cow, fs, path::Path, process::Command};
+
+use libra::internal::ai::memory::{
+    Episode, EvidenceEdge, MAX_FTS_QUERY_BYTES, MAX_FTS_TERM_BYTES, MAX_FTS_TERMS, MemoryError,
+    Outcome, PathRow, SourceKind, content_digest, normalize_and_escape_fts_query,
+};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::ai::memory::{
+    FTS_UNAVAILABLE_INJECT_ENV, FtsIntegrityStatus, check_fts_integrity, ensure_fts_table,
+    fts_table_exists, project_episodes, search_episodes_fts,
+};
+
+#[cfg(feature = "storage-sqlite")]
+async fn setup_sqlite_memory_db() -> sea_orm::DatabaseConnection {
+    use sea_orm::{ConnectionTrait, Database};
+
+    let db = Database::connect("sqlite::memory:")
+        .await
+        .expect("connect sqlite memory");
+    db.execute_unprepared("PRAGMA foreign_keys = ON")
+        .await
+        .expect("pragma fk");
+    db.execute_unprepared(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/sql/migrations/2026092901_memory_core.sql"
+    )))
+    .await
+    .expect("migration 2026092901");
+    db.execute_unprepared(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/sql/migrations/2026092902_memory_path_search.sql"
+    )))
+    .await
+    .expect("migration 2026092902");
+    db
+}
+
+#[allow(dead_code)]
+fn make_episode(
+    repo_id: &str,
+    key: &str,
+    ended_at: i64,
+    title: &str,
+    body: &str,
+    paths: &[&[u8]],
+) -> Episode {
+    let mut ep = Episode {
+        episode_id: Episode::compute_episode_id(repo_id, SourceKind::Commit, key),
+        repo_id: repo_id.to_string(),
+        source_kind: SourceKind::Commit,
+        source_key: key.to_string(),
+        outcome: Outcome::Succeeded,
+        actor: Some("tester".to_string()),
+        started_at: ended_at - 10,
+        ended_at,
+        anchor_commit: Some("1111111111111111111111111111111111111111".to_string()),
+        change_id: Some(key.to_string()),
+        title: title.to_string(),
+        body: body.to_string(),
+        content_digest: String::new(),
+        producer: Cow::Borrowed("derived-v1"),
+        rules_version: 1,
+        evidence: vec![EvidenceEdge {
+            kind: "commit".to_string(),
+            ref_id: "1111111111111111111111111111111111111111".to_string(),
+            link_confidence: "identity".to_string(),
+            resolution_status: "resolved".to_string(),
+        }],
+        paths: paths
+            .iter()
+            .map(|p| PathRow {
+                code_path: p.to_vec(),
+                change_kind: "modified".to_string(),
+                blob_oid_at_end: Some("2222222222222222222222222222222222222222".to_string()),
+                ended_at,
+            })
+            .collect(),
+    };
+    ep.content_digest = content_digest(&ep);
+    ep
+}
+
+fn run_libra_isolated(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let home = cwd.join(".libra-test-home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("mkdir isolated config home");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn libra binary")
+}
+
+fn init_committed_repo(dir: &Path, backend_env: &[(&str, &str)]) {
+    let init = run_libra_isolated(dir, &["init"], backend_env);
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let cfg_name = run_libra_isolated(dir, &["config", "user.name", "Test User"], backend_env);
+    assert!(cfg_name.status.success());
+    let cfg_email = run_libra_isolated(
+        dir,
+        &["config", "user.email", "test@libra.test"],
+        backend_env,
+    );
+    assert!(cfg_email.status.success());
+    fs::write(dir.join("alpha.rs"), "pub fn alpha_signal() {}\n").expect("write alpha.rs");
+    let add = run_libra_isolated(dir, &["add", "alpha.rs"], backend_env);
+    assert!(add.status.success());
+    let commit = run_libra_isolated(
+        dir,
+        &[
+            "commit",
+            "-m",
+            "feat: alpha_signal projection search fixture\n\nDetailed search body token.",
+            "--no-verify",
+        ],
+        backend_env,
+    );
+    assert!(
+        commit.status.success(),
+        "commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+}
+
+/// DM-08 VER: Assert that bundled SQLite in this build has FTS5 compiled in.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn fts5_is_available_in_this_build() {
+    let db = setup_sqlite_memory_db().await;
+    assert!(!fts_table_exists(&db).await.expect("check fts absence"));
+    let created = ensure_fts_table(&db)
+        .await
+        .expect("bundled SQLite must support FTS5");
+    assert!(created, "first ensure_fts_table must create virtual table");
+    assert!(fts_table_exists(&db).await.expect("check fts presence"));
+    assert_eq!(
+        check_fts_integrity(&db).await.expect("integrity check"),
+        FtsIntegrityStatus::Ok
+    );
+}
+
+/// DM-08 AC1: Creating `memory_episode_fts` for the first time backfills all
+/// pre-existing `memory_episode_search_doc` rows inside the same transaction.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn first_create_backfills_existing_rows() {
+    let db = setup_sqlite_memory_db().await;
+    let ep = make_episode(
+        "repo-1",
+        "chg-preexisting",
+        1_700_000_100,
+        "Preexisting quarantine recovery",
+        "Backfilled automatically when FTS5 virtual table is first created.",
+        &[b"src/recovery.rs"],
+    );
+    project_episodes(&db, std::slice::from_ref(&ep))
+        .await
+        .expect("project before FTS exists");
+    assert!(
+        !fts_table_exists(&db).await.expect("check fts"),
+        "project_episodes must not eagerly create FTS before first use"
+    );
+
+    let res = search_episodes_fts(&db, "repo-1", "quarantine", 10, false)
+        .await
+        .expect("first search tops up and backfills");
+    assert!(fts_table_exists(&db).await.expect("fts now exists"));
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].episode_id, ep.episode_id);
+    assert_eq!(
+        check_fts_integrity(&db).await.expect("integrity check"),
+        FtsIntegrityStatus::Ok
+    );
+}
+
+/// DM-08 AC2: Updates and deletes against `memory_episode_search_doc` maintain
+/// FTS5 postings transactionally (including external-content `'delete'` backfill
+/// of old values), keeping `'integrity-check'` clean.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn posting_updates_are_transactional() {
+    let db = setup_sqlite_memory_db().await;
+    ensure_fts_table(&db).await.expect("create fts");
+
+    let ep_v1 = make_episode(
+        "repo-1",
+        "chg-txn",
+        1_700_000_200,
+        "obsolete_canary_title",
+        "obsolete_canary_body",
+        &[b"src/old.rs"],
+    );
+    project_episodes(&db, std::slice::from_ref(&ep_v1))
+        .await
+        .expect("project v1");
+
+    let hit_v1 = search_episodes_fts(&db, "repo-1", "obsolete_canary_title", 10, false)
+        .await
+        .expect("search v1");
+    assert_eq!(hit_v1.hits.len(), 1);
+
+    // Replace the same episode in-place with completely different title/body.
+    let ep_v2 = make_episode(
+        "repo-1",
+        "chg-txn",
+        1_700_000_300,
+        "fresh_replacement_title",
+        "fresh_replacement_body",
+        &[b"src/new.rs"],
+    );
+    project_episodes(&db, std::slice::from_ref(&ep_v2))
+        .await
+        .expect("project v2");
+
+    let old_hits = search_episodes_fts(&db, "repo-1", "obsolete_canary_title", 10, false)
+        .await
+        .expect("search old token");
+    assert!(
+        old_hits.hits.is_empty(),
+        "old external-content posting must have been backfilled-deleted"
+    );
+    let new_hits = search_episodes_fts(&db, "repo-1", "fresh_replacement_title", 10, false)
+        .await
+        .expect("search new token");
+    assert_eq!(new_hits.hits.len(), 1);
+    assert_eq!(new_hits.hits[0].episode_id, ep_v2.episode_id);
+    assert_eq!(
+        check_fts_integrity(&db).await.expect("integrity check"),
+        FtsIntegrityStatus::Ok
+    );
+}
+
+/// DM-08 AC3: BM25 ordering is frozen at `bm25(memory_episode_fts, 8.0, 4.0, 2.0)`
+/// (`title > body > paths_text`) with deterministic tie-break
+/// `ended_at DESC, episode_id ASC`.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn bm25_order_is_frozen() {
+    let db = setup_sqlite_memory_db().await;
+    // Construct three episodes with identical total lengths per column except
+    // which column holds the query token `zephyr`, so BM25 weights (8, 4, 2)
+    // uniquely separate title > body > paths_text.
+    let ep_title = make_episode(
+        "repo-1",
+        "chg-rank-title",
+        100,
+        "zephyr",
+        "alpha",
+        &[b"plain.rs"],
+    );
+    let ep_body = make_episode(
+        "repo-1",
+        "chg-rank-body",
+        200,
+        "alpha",
+        "zephyr",
+        &[b"plain.rs"],
+    );
+    let ep_path = make_episode(
+        "repo-1",
+        "chg-rank-path",
+        300,
+        "alpha",
+        "alpha",
+        &[b"zephyr.rs"],
+    );
+
+    // Also add two identical-text episodes to verify tie-break:
+    // ended_at DESC, then episode_id ASC.
+    let ep_tie_newer = make_episode(
+        "repo-1",
+        "chg-tie-newer",
+        500,
+        "tiebreaker",
+        "same",
+        &[b"same.rs"],
+    );
+    let ep_tie_a = make_episode(
+        "repo-1",
+        "chg-tie-a",
+        400,
+        "tiebreaker",
+        "same",
+        &[b"same.rs"],
+    );
+    let ep_tie_b = make_episode(
+        "repo-1",
+        "chg-tie-b",
+        400,
+        "tiebreaker",
+        "same",
+        &[b"same.rs"],
+    );
+
+    project_episodes(
+        &db,
+        &[
+            ep_path.clone(),
+            ep_body.clone(),
+            ep_title.clone(),
+            ep_tie_b.clone(),
+            ep_tie_a.clone(),
+            ep_tie_newer.clone(),
+        ],
+    )
+    .await
+    .expect("project bm25 fixture");
+
+    let ranked = search_episodes_fts(&db, "repo-1", "zephyr", 10, false)
+        .await
+        .expect("search zephyr");
+    let ranked_ids: Vec<&str> = ranked.hits.iter().map(|h| h.episode_id.as_str()).collect();
+    assert_eq!(
+        ranked_ids,
+        vec![
+            ep_title.episode_id.as_str(),
+            ep_body.episode_id.as_str(),
+            ep_path.episode_id.as_str(),
+        ],
+        "BM25 weights (8.0, 4.0, 2.0) must rank title > body > paths_text"
+    );
+    assert!(ranked.hits[0].bm25_score < ranked.hits[1].bm25_score);
+    assert!(ranked.hits[1].bm25_score < ranked.hits[2].bm25_score);
+
+    let ties = search_episodes_fts(&db, "repo-1", "tiebreaker", 10, false)
+        .await
+        .expect("search tiebreaker");
+    assert_eq!(ties.hits.len(), 3);
+    assert_eq!(
+        ties.hits[0].episode_id, ep_tie_newer.episode_id,
+        "ended_at DESC breaks equal BM25 scores first"
+    );
+    let mut expected_same_ts = [ep_tie_a.episode_id.as_str(), ep_tie_b.episode_id.as_str()];
+    expected_same_ts.sort();
+    assert_eq!(
+        [
+            ties.hits[1].episode_id.as_str(),
+            ties.hits[2].episode_id.as_str()
+        ],
+        expected_same_ts,
+        "episode_id ASC breaks equal BM25 and equal ended_at"
+    );
+}
+
+/// DM-08 AC4: Adversarial FTS5 operators/quotes are escaped safely as double-
+/// quoted literals; queries exceeding 4 KiB, 256 B per term, or 32 terms (or
+/// empty/NUL) fail closed with `LBR-MEMORY-003`.
+#[tokio::test]
+async fn query_literal_escaping_is_adversarial_safe() {
+    // Pure boundary checks work on every feature configuration (SQLite + Redb).
+    let over_bytes = "a ".repeat((MAX_FTS_QUERY_BYTES / 2) + 1);
+    assert!(matches!(
+        normalize_and_escape_fts_query(&over_bytes),
+        Err(MemoryError::InvalidSearchQuery(_))
+    ));
+    let over_term = "z".repeat(MAX_FTS_TERM_BYTES + 1);
+    assert!(matches!(
+        normalize_and_escape_fts_query(&over_term),
+        Err(MemoryError::InvalidSearchQuery(_))
+    ));
+    let over_terms = (0..=MAX_FTS_TERMS)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(matches!(
+        normalize_and_escape_fts_query(&over_terms),
+        Err(MemoryError::InvalidSearchQuery(_))
+    ));
+    assert!(matches!(
+        normalize_and_escape_fts_query("  "),
+        Err(MemoryError::InvalidSearchQuery(_))
+    ));
+    assert!(matches!(
+        normalize_and_escape_fts_query("bad\0query"),
+        Err(MemoryError::InvalidSearchQuery(_))
+    ));
+
+    // SQLite execution of adversarial operator-laden queries must not raise syntax errors.
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let db = setup_sqlite_memory_db().await;
+        let ep = make_episode(
+            "repo-1",
+            "chg-adv",
+            1_700_000_500,
+            "Literal OR NOT title:bar \"quoted\"",
+            "Body with NEAR/3 (parens*) ^caret -minus",
+            &[b"src/main.rs"],
+        );
+        project_episodes(&db, &[ep]).await.expect("project adv");
+
+        for adversarial in [
+            r#"OR NOT "quoted" title:bar"#,
+            r#"(parens*) ^caret -minus NEAR/3"#,
+            r#"""""""#,
+            r#"foo:bar AND OR NOT ("unbalanced"#,
+        ] {
+            let res = search_episodes_fts(&db, "repo-1", adversarial, 10, false);
+            assert!(
+                res.await.is_ok(),
+                "adversarial query `{adversarial}` must never fail with FTS5 syntax error"
+            );
+        }
+
+        // CLI check: over-limit queries emit LBR-MEMORY-003.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+        init_committed_repo(dir.path(), &env);
+        let reb = run_libra_isolated(dir.path(), &["memory", "rebuild"], &env);
+        assert!(reb.status.success());
+
+        for bad in [&over_bytes, &over_term, &over_terms] {
+            let out = run_libra_isolated(dir.path(), &["memory", "search", bad], &env);
+            assert!(!out.status.success(), "oversized query must fail");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-MEMORY-003"),
+                "expected LBR-MEMORY-003, got stderr: {stderr}"
+            );
+        }
+    }
+}
+
+/// DM-08 AC5: When FTS capability is unavailable (injected via `LIBRA_TEST=1` +
+/// `LIBRA_TEST_MEMORY_FTS_UNAVAILABLE=1` on SQLite, or on a Redb repository),
+/// ONLY `memory search` fails with `LBR-MEMORY-004` while `status`, `list`,
+/// `show`, `recall`, and `rebuild` all continue working cleanly.
+#[test]
+fn injected_capability_failure_degrades_search_only() {
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+        init_committed_repo(dir.path(), &base_env);
+
+        let injected_env = [
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            (FTS_UNAVAILABLE_INJECT_ENV, "1"),
+        ];
+
+        // rebuild, status, list, show, recall must ALL succeed even with FTS disabled!
+        let reb = run_libra_isolated(dir.path(), &["memory", "rebuild"], &injected_env);
+        assert!(
+            reb.status.success(),
+            "rebuild must succeed when FTS is disabled: {}",
+            String::from_utf8_lossy(&reb.stderr)
+        );
+        let st = run_libra_isolated(dir.path(), &["--json", "memory", "status"], &injected_env);
+        assert!(
+            st.status.success(),
+            "status must succeed when FTS is disabled: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let st_json: serde_json::Value =
+            serde_json::from_slice(&st.stdout).expect("parse status json");
+        assert_eq!(
+            st_json["data"]["fts_integrity"].as_str(),
+            Some("unavailable")
+        );
+
+        let lst = run_libra_isolated(dir.path(), &["--json", "memory", "list"], &injected_env);
+        assert!(lst.status.success());
+        let lst_json: serde_json::Value =
+            serde_json::from_slice(&lst.stdout).expect("parse list json");
+        let ep_id = lst_json["data"]["episodes"][0]["episode_id"]
+            .as_str()
+            .expect("episode_id");
+
+        let sh = run_libra_isolated(dir.path(), &["memory", "show", ep_id], &injected_env);
+        assert!(
+            sh.status.success(),
+            "show must succeed when FTS is disabled"
+        );
+
+        let rec = run_libra_isolated(
+            dir.path(),
+            &["memory", "recall", "--path", "alpha.rs"],
+            &injected_env,
+        );
+        assert!(
+            rec.status.success(),
+            "recall must succeed when FTS is disabled"
+        );
+
+        // ONLY `search` returns LBR-MEMORY-004!
+        let srch = run_libra_isolated(
+            dir.path(),
+            &["memory", "search", "alpha_signal"],
+            &injected_env,
+        );
+        assert!(
+            !srch.status.success(),
+            "search must fail when FTS capability is unavailable"
+        );
+        let stderr = String::from_utf8_lossy(&srch.stderr);
+        assert!(
+            stderr.contains("LBR-MEMORY-004"),
+            "search must emit LBR-MEMORY-004, got: {stderr}"
+        );
+    }
+
+    #[cfg(feature = "storage-redb")]
+    {
+        let dir = tempfile::tempdir().expect("redb tempdir");
+        let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+        init_committed_repo(dir.path(), &redb_env);
+
+        let reb = run_libra_isolated(dir.path(), &["memory", "rebuild"], &redb_env);
+        assert!(
+            reb.status.success(),
+            "redb rebuild must succeed: {}",
+            String::from_utf8_lossy(&reb.stderr)
+        );
+        let st = run_libra_isolated(dir.path(), &["--json", "memory", "status"], &redb_env);
+        assert!(st.status.success());
+        let st_json: serde_json::Value =
+            serde_json::from_slice(&st.stdout).expect("parse redb status json");
+        assert_eq!(
+            st_json["data"]["fts_integrity"].as_str(),
+            Some("unavailable")
+        );
+
+        let srch = run_libra_isolated(dir.path(), &["memory", "search", "alpha_signal"], &redb_env);
+        assert!(!srch.status.success());
+        let stderr = String::from_utf8_lossy(&srch.stderr);
+        assert!(
+            stderr.contains("LBR-MEMORY-004"),
+            "redb memory search must degrade cleanly to LBR-MEMORY-004, got: {stderr}"
+        );
+    }
+}
+
+/// DM-08 AC6: The FTS5 virtual table top-up is strictly Repository-role only;
+/// global and system config databases never receive `memory_episode_fts*`.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn fts_top_up_is_repository_role_only() {
+    use libra::{
+        internal::db::{self, DatabaseRole},
+        utils::test::ConfigDbFixture,
+    };
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let fixture = ConfigDbFixture::new().expect("create config DB fixture");
+
+    for (role, path) in [
+        (
+            DatabaseRole::GlobalConfig,
+            fixture.global_db().to_path_buf(),
+        ),
+        (
+            DatabaseRole::SystemConfig,
+            fixture.system_db().to_path_buf(),
+        ),
+    ] {
+        let conn = db::create_database_for_role(path.to_str().unwrap(), role)
+            .await
+            .expect("create config database");
+        let err = ensure_fts_table(&conn)
+            .await
+            .expect_err("FTS top-up must refuse non-Repository config databases");
+        assert!(matches!(err, MemoryError::FtsUnavailable(_)));
+        let rows = conn
+            .query_all_raw(Statement::from_string(
+                conn.get_database_backend(),
+                "SELECT name FROM sqlite_master WHERE name LIKE 'memory_episode_fts%'",
+            ))
+            .await
+            .expect("query sqlite_master");
+        assert!(
+            rows.is_empty(),
+            "config database must have zero memory_episode_fts* objects"
+        );
+        conn.close().await.expect("close config db");
+    }
+
+    let repo_path = fixture.root().join("repo.db");
+    let repo_conn = db::create_database(repo_path.to_str().unwrap())
+        .await
+        .expect("create repo db");
+    let created = ensure_fts_table(&repo_conn)
+        .await
+        .expect("FTS top-up must succeed on Repository role");
+    assert!(created);
+    assert!(fts_table_exists(&repo_conn).await.expect("fts exists"));
+    repo_conn.close().await.expect("close repo db");
+}
+
+/// DM-08 AC8: After `libra memory rebuild`, `libra memory status --json` runs
+/// the FTS5 `'integrity-check'` and reports success (`fts_integrity == "ok"`),
+/// and `libra --json memory search` returns byte-identical deterministic JSON.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn status_runs_fts_integrity_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    init_committed_repo(dir.path(), &env);
+
+    let reb = run_libra_isolated(dir.path(), &["memory", "rebuild"], &env);
+    assert!(
+        reb.status.success(),
+        "rebuild failed: {}",
+        String::from_utf8_lossy(&reb.stderr)
+    );
+
+    let st = run_libra_isolated(dir.path(), &["--json", "memory", "status"], &env);
+    assert!(
+        st.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).expect("parse status json");
+    assert_eq!(st_json["data"]["stale"].as_bool(), Some(false));
+    assert_eq!(st_json["data"]["fts_integrity"].as_str(), Some("ok"));
+    assert_eq!(st_json["data"]["fts_integrity_ok"].as_bool(), Some(true));
+
+    // Byte-identical deterministic `memory search --json` on unchanged repo state.
+    let s1 = run_libra_isolated(
+        dir.path(),
+        &["--json", "memory", "search", "alpha_signal"],
+        &env,
+    );
+    assert!(
+        s1.status.success(),
+        "search 1 failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let s2 = run_libra_isolated(
+        dir.path(),
+        &["--json", "memory", "search", "alpha_signal"],
+        &env,
+    );
+    assert!(s2.status.success());
+    assert_eq!(
+        s1.stdout, s2.stdout,
+        "memory search --json must be byte-for-byte deterministic"
+    );
+    let s_json: serde_json::Value = serde_json::from_slice(&s1.stdout).expect("parse search json");
+    let hits = s_json["data"]["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("alpha_signal")
+    );
+}
+
+/// Regression (Codex Wave U R1 #1): Deleting/replacing more episodes than
+/// `FTS_DELETE_ROWID_PAGE_SIZE` must span multiple keyset-paginated FTS5
+/// deletion batches, leave zero stale external-content postings, preserve
+/// out-of-scope episodes, and pass `'integrity-check'`.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn multi_batch_fts_deletion_and_replacement_preserves_integrity() {
+    use libra::internal::ai::memory::{fts::FTS_DELETE_ROWID_PAGE_SIZE, rebuild};
+    use sea_orm::ConnectionTrait;
+
+    let db = setup_sqlite_memory_db().await;
+    // Provide empty commit source tables so `rebuild` exercises
+    // `fts_delete_search_docs_for_scope` across all seeded commit rows.
+    db.execute_unprepared(
+        "CREATE TABLE change_identity (change_id TEXT, repo_id TEXT); \
+         CREATE TABLE change_revision (change_id TEXT, commit_oid TEXT, created_op_id TEXT, visibility TEXT, revision_ordinal INTEGER); \
+         CREATE TABLE ai_operation_link (operation_id TEXT PRIMARY KEY, change_id TEXT, session_id TEXT, run_id TEXT, tool_invocation_id TEXT, intent_id TEXT, repo_id TEXT, worktree_id TEXT, workspace_id TEXT, lease_generation INTEGER, config_provenance_digest TEXT, redaction_version TEXT)",
+    )
+    .await
+    .expect("create empty commit source tables");
+
+    ensure_fts_table(&db).await.expect("create fts");
+
+    let count = FTS_DELETE_ROWID_PAGE_SIZE * 2 + 17;
+    let mut initial = Vec::with_capacity(count + 2);
+    for idx in 0..count {
+        initial.push(make_episode(
+            "repo-batch",
+            &format!("chg-batch-{idx:04}"),
+            1_700_000_000 + idx as i64,
+            &format!("stale_multibatch_title_{idx:04}"),
+            &format!("stale_multibatch_body shared_obsolete_token idx_{idx:04}"),
+            &[b"src/batch.rs"],
+        ));
+    }
+    // Keep one agent_session episode in the same repo and one commit episode in
+    // a different repo to confirm multi-batch scope filtering is exact.
+    let mut kept_session = make_episode(
+        "repo-batch",
+        "sess-keep-001",
+        1_700_010_000,
+        "kept_session_survivor",
+        "session body must survive commit rebuild",
+        &[],
+    );
+    kept_session.source_kind = SourceKind::AgentSession;
+    kept_session.episode_id =
+        Episode::compute_episode_id("repo-batch", SourceKind::AgentSession, "sess-keep-001");
+    kept_session.content_digest = content_digest(&kept_session);
+    initial.push(kept_session);
+
+    initial.push(make_episode(
+        "repo-other",
+        "chg-other-001",
+        1_700_010_001,
+        "other_repo_survivor",
+        "other repo body must survive repo-batch rebuild",
+        &[b"src/other.rs"],
+    ));
+
+    project_episodes(&db, &initial)
+        .await
+        .expect("project multi-batch initial corpus");
+
+    // Sanity check before deletion: first and last batch items are searchable.
+    assert_eq!(
+        search_episodes_fts(&db, "repo-batch", "stale_multibatch_title_0000", 5, false)
+            .await
+            .expect("search first")
+            .hits
+            .len(),
+        1
+    );
+    assert_eq!(
+        search_episodes_fts(
+            &db,
+            "repo-batch",
+            &format!("stale_multibatch_title_{:04}", count - 1),
+            5,
+            false
+        )
+        .await
+        .expect("search last")
+        .hits
+        .len(),
+        1
+    );
+
+    // Trigger commit-only rebuild on `repo-batch` -> deletes all `count` commit
+    // search docs across multiple keyset pages.
+    let report = rebuild(&db, "repo-batch", 1000)
+        .await
+        .expect("multi-batch rebuild");
+    assert_eq!(report.projected, 0);
+
+    // Zero stale postings remain for the deleted multi-batch corpus.
+    assert!(
+        search_episodes_fts(&db, "repo-batch", "shared_obsolete_token", 10, false)
+            .await
+            .expect("search obsolete token")
+            .hits
+            .is_empty(),
+        "multi-batch deletion must leave zero stale FTS postings"
+    );
+
+    // Out-of-scope episodes remain intact and searchable.
+    assert_eq!(
+        search_episodes_fts(&db, "repo-batch", "kept_session_survivor", 5, false)
+            .await
+            .expect("search kept session")
+            .hits
+            .len(),
+        1
+    );
+    assert_eq!(
+        search_episodes_fts(&db, "repo-other", "other_repo_survivor", 5, false)
+            .await
+            .expect("search other repo")
+            .hits
+            .len(),
+        1
+    );
+
+    // Re-populate with replacement episodes across > page_size and verify
+    // integrity check stays clean.
+    let mut replacements = Vec::with_capacity(FTS_DELETE_ROWID_PAGE_SIZE + 5);
+    for idx in 0..(FTS_DELETE_ROWID_PAGE_SIZE + 5) {
+        replacements.push(make_episode(
+            "repo-batch",
+            &format!("chg-repl-{idx:04}"),
+            1_700_020_000 + idx as i64,
+            &format!("fresh_multibatch_title_{idx:04}"),
+            "fresh_multibatch_token",
+            &[b"src/fresh.rs"],
+        ));
+    }
+    project_episodes(&db, &replacements)
+        .await
+        .expect("project replacements");
+
+    assert_eq!(
+        search_episodes_fts(&db, "repo-batch", "fresh_multibatch_token", 10, false)
+            .await
+            .expect("search fresh token")
+            .hits
+            .len(),
+        10
+    );
+    assert_eq!(
+        check_fts_integrity(&db).await.expect("integrity check"),
+        FtsIntegrityStatus::Ok
+    );
+}
+
+/// Regression (Codex Wave U R1 #2): Real SQLite errors during FTS5 `'rebuild'`
+/// inside `memory rebuild` must propagate as errors and roll back the
+/// transaction rather than silently returning `Ok(())`.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn rebuild_propagates_real_fts_rebuild_error_and_rolls_back() {
+    use libra::internal::ai::memory::{list_episodes, meta, rebuild};
+    use sea_orm::ConnectionTrait;
+
+    // 1. Trigger error specifically during `REBUILD_FTS_SQL`: seed only an
+    //    `agent_session` episode so commit-only `rebuild` performs zero FTS
+    //    scope deletes/inserts and reaches `fts_sync_after_rebuild_in_txn`.
+    let db = setup_sqlite_memory_db().await;
+    db.execute_unprepared(
+        "CREATE TABLE change_identity (change_id TEXT, repo_id TEXT); \
+         CREATE TABLE change_revision (change_id TEXT, commit_oid TEXT, created_op_id TEXT, visibility TEXT, revision_ordinal INTEGER); \
+         CREATE TABLE ai_operation_link (operation_id TEXT PRIMARY KEY, change_id TEXT, session_id TEXT, run_id TEXT, tool_invocation_id TEXT, intent_id TEXT, repo_id TEXT, worktree_id TEXT, workspace_id TEXT, lease_generation INTEGER, config_provenance_digest TEXT, redaction_version TEXT)",
+    )
+    .await
+    .expect("create source tables");
+
+    let mut initial = make_episode(
+        "repo-fts-err",
+        "sess-committed",
+        1_700_030_000,
+        "committed_before_failure",
+        "must survive failed rebuild",
+        &[],
+    );
+    initial.source_kind = SourceKind::AgentSession;
+    initial.episode_id =
+        Episode::compute_episode_id("repo-fts-err", SourceKind::AgentSession, "sess-committed");
+    initial.content_digest = content_digest(&initial);
+    project_episodes(&db, std::slice::from_ref(&initial))
+        .await
+        .expect("project initial episode");
+    db.execute_unprepared(
+        "INSERT INTO memory_projection_state \
+         VALUES ('repo-fts-err', 'commit', '{}', 'fp-before-failure', 1, 1, 0, 0, 0, 12345)",
+    )
+    .await
+    .expect("seed projection state");
+    ensure_fts_table(&db).await.expect("create fts table");
+
+    // Inject a deterministic SQLite failure specifically when FTS5 `'rebuild'`
+    // clears `memory_episode_fts_data`.
+    db.execute_unprepared(
+        "CREATE TRIGGER fail_fts_rebuild_test BEFORE DELETE ON memory_episode_fts_data \
+         BEGIN SELECT RAISE(ABORT, 'injected fts rebuild sqlite failure'); END",
+    )
+    .await
+    .expect("create fts failure trigger");
+
+    let err = rebuild(&db, "repo-fts-err", 100)
+        .await
+        .expect_err("rebuild must fail when FTS5 rebuild raises a real SQLite error");
+    assert!(
+        matches!(err, MemoryError::Database(_))
+            && (err.to_string().contains("1811")
+                || err.to_string().contains("constraint failed")
+                || err
+                    .to_string()
+                    .contains("injected fts rebuild sqlite failure")),
+        "expected MemoryError::Database carrying trigger failure, got: {err}"
+    );
+
+    // Prior committed projection and projection state must remain intact.
+    let episodes_after = list_episodes(&db, "repo-fts-err")
+        .await
+        .expect("list episodes after rollback");
+    assert_eq!(episodes_after.len(), 1);
+    assert_eq!(episodes_after[0].episode_id, initial.episode_id);
+    let state_after = meta(&db, "repo-fts-err")
+        .await
+        .expect("read meta after rollback")
+        .expect("meta must still exist");
+    assert_eq!(state_after.0, "fp-before-failure");
+
+    // 2. Corrupt/missing FTS5 shadow table must also fail rebuild and roll back.
+    db.execute_unprepared("DROP TRIGGER fail_fts_rebuild_test")
+        .await
+        .expect("drop trigger");
+    db.execute_unprepared("DROP TABLE memory_episode_fts_data")
+        .await
+        .expect("drop shadow table");
+    let corrupt_err = rebuild(&db, "repo-fts-err", 100)
+        .await
+        .expect_err("rebuild must fail when FTS5 shadow table is missing");
+    assert!(
+        matches!(corrupt_err, MemoryError::Database(_)),
+        "expected MemoryError::Database for corrupt FTS5 table, got: {corrupt_err}"
+    );
+    let state_after_corrupt = meta(&db, "repo-fts-err")
+        .await
+        .expect("read meta after corrupt rollback")
+        .expect("meta must still exist");
+    assert_eq!(state_after_corrupt.0, "fp-before-failure");
+}

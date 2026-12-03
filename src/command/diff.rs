@@ -1432,7 +1432,21 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
 }
 
 #[doc(hidden)]
-pub use self::compare::BoundedDiffSnapshot;
+pub use self::compare::{BoundedDiffSnapshot, DiffSnapshot};
+
+/// Thin bounded staged-diff wrapper bound to a pre-captured [`DiffSnapshot`]
+/// (plan-20261019 MC-27). Routes strictly through the MC-31/MC-37 bounded diff
+/// engine (1 MiB pre-read object cap, 10 000 line cap, global patch/entry caps,
+/// disabled rename detection, `--no-ext-diff`, `--no-textconv`) without
+/// reloading `.libra/index` or re-reading `HEAD`.
+#[doc(hidden)]
+pub async fn diff_index_snapshot(
+    snapshot: DiffSnapshot,
+    paths: Vec<String>,
+) -> Result<DiffOutput, DiffError> {
+    let args = DiffArgs::for_service(true, None, paths);
+    run_diff_for_service_bounded_inner(args, None, Some(snapshot)).await
+}
 
 /// Bounded service diff entry point reserved for MCP read tools (MC-31 / MC-37).
 ///
@@ -1444,13 +1458,21 @@ pub use self::compare::BoundedDiffSnapshot;
 /// staged-snapshot diffs (MC-27).
 #[doc(hidden)]
 pub async fn run_diff_for_service_bounded(
+    args: DiffArgs,
+    snapshot: Option<BoundedDiffSnapshot>,
+) -> Result<DiffOutput, DiffError> {
+    run_diff_for_service_bounded_inner(args, snapshot, None).await
+}
+
+async fn run_diff_for_service_bounded_inner(
     mut args: DiffArgs,
     snapshot: Option<BoundedDiffSnapshot>,
+    index_snapshot: Option<DiffSnapshot>,
 ) -> Result<DiffOutput, DiffError> {
     if util::require_repo().is_err() {
         return Err(DiffError::NotInRepo);
     }
-    if snapshot.is_none() {
+    if snapshot.is_none() && index_snapshot.is_none() {
         resolve_positional_revisions(&mut args).await?;
     }
     let diff_algorithm = resolve_diff_algorithm(&args)?;
@@ -1465,6 +1487,7 @@ pub async fn run_diff_for_service_bounded(
         max_files: compare::MCP_DIFF_MAX_FILES,
         max_entry_bytes: compare::MCP_DIFF_MAX_ENTRY_BYTES,
         captured_snapshot: snapshot,
+        index_snapshot,
     };
     let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
     apply_relative_filter(&args, &mut result);

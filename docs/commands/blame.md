@@ -5,8 +5,8 @@ Trace each line of a file to the commit that last introduced it.
 ## Synopsis
 
 ```
-libra blame [<rev>] [^<rev>] [--] <file> [-L <range>]...
-libra blame <file> <commit> [-L <range>]...
+libra blame [<options>] [<rev>] [^<rev>] [--] <file> [-L <range>]...
+libra blame [<options>] <file> <commit> [-L <range>]...
 ```
 
 ## Description
@@ -40,10 +40,14 @@ For large files, the `-L` option restricts output to a specific line range, redu
 | Ignore whitespace | `-w` | `--ignore-whitespace` | Ignore whitespace when comparing the parent's and child's versions of a line, so a whitespace-only change is attributed to the older commit. Matches Git's `-w` (ignore-all-whitespace) semantics. |
 | Detect moves | `-M[<score>]` | | Re-attribute contiguous line blocks moved within the file across parent revisions (default score 20 alphanumeric characters; `0` uses default). |
 | Detect copies | `-C[<score>]` | | Detect contiguous line blocks copied from other files and continue tracing through the source file's history. Repeatable: `-C` searches files modified/deleted in the same commit; `-C -C` also searches all parent files when the blamed file is created (including staged-only new files against `HEAD`); `-C -C -C` searches all parent files in every commit. The last explicit numeric score wins (bare `-C` preserves an earlier explicit score; default 20). |
+| Annotate layout | `-c` | | Use `git annotate`-compatible tab-separated layout (`<hash>\t(<author right-aligned to 10>\t<date>\t<line>)<content>`); omits `^` boundary prefixes and filename columns (matching Git) and combines with `-e` / `--show-email`, `-l`, `-b`, `--root`. Ignored when `--porcelain`, `--line-porcelain`, `--incremental`, or `--json` is active. |
+| Ignore revision | | `--ignore-rev <REV>` | Ignore changes made by a single non-merge commit on linear history when attributing lines (modified replacement hunks map to parent lines via fuzzy bigram similarity; unmappable pure insertions retain the ignored commit OID). Fuzzy hunk matching enforces pre-allocation and work safety budgets (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative per invocation, 64M bigram-merge ops per hunk; failing closed with `LBR-REPO-003`, exit 128). Non-commit objects (e.g. `X^{tree}`), missing revisions, merge commits, repeated `--ignore-rev`, annotated tags (`DEFER-548-04`), and combining with `--ignore-revs-file` fail closed with zero stdout. |
+| Ignore revisions file | | `--ignore-revs-file <FILE>` | Ignore commits listed in `<FILE>` (must resolve to a regular file — symlinks to regular files are followed, while directories, FIFOs, and other non-regular files fail closed without blocking via `O_NONBLOCK` + `fstat` on Unix; one full-length repository OID per line; `#` comments and blank lines are skipped; tree/blob OIDs are silently skipped matching Git; annotated tag OIDs are peeled to commits; bounded read up to 16 MiB / 100,000 entries). Embedded NUL bytes (`invalid object name:`, `LBR-CLI-002`), invalid revisions, missing objects, merge commits, unreadable or non-regular files, oversized ignored hunks (`LBR-REPO-003`), multiple `--ignore-revs-file`, and combining with `--ignore-rev` fail closed with zero stdout (and structured JSON errors under `--json`). |
+| First parent | | `--first-parent` | Follow only the first parent commit upon seeing a merge commit (side-branch changes stay attributed to the merge commit; respects `.libra/shallow` boundaries). |
 | Date mode | | `--date=<MODE>` | Date rendering mode for the author column (`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`). |
-| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. Fails closed (`LBR-CLI-002`, zero stdout) for staged-only targets until dedicated staged incremental support lands. |
+| Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. Supports staged-only uncommitted lines for both SHA-1 (40-zero OID) and SHA-256 (64-zero OID) with synthetic `Not Committed Yet` metadata while omitting `boundary` and `previous` without loading a commit object. |
 | Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output with true `<orig-line> <final-line> [<group-size>]` headers; groups split whenever OID, source file, original line number, or final line number is non-contiguous (commit metadata once per commit, re-emitting `filename` when a commit's source file changes). Supports uncommitted lines in staged-only files with all-zero OIDs (40 zeros for SHA-1, 64 zeros for SHA-256) and synthetic `Not Committed Yet` metadata (also supported by `--line-porcelain`). |
-| JSON | | `--json` | Emit structured JSON output for committed targets. Fails closed (`LBR-CLI-002`, structured JSON error on stderr, zero blame stdout) for staged-only targets until dedicated staged JSON support lands. |
+| JSON | | `--json` | Emit structured JSON output with the stable 8-field `BlameLine` schema for both committed and staged-only targets (uncommitted lines emit 40/64-zero `hash`, `"00000000"` `short_hash`, `"Not Committed Yet"`, `"not.committed.yet"`, synthetic `timestamp`/`date`, 1-based `line_number`, and exact `content`). |
 | Quiet | | `--quiet` | Validate inputs but suppress all blame output. |
 
 ### Line Range Formats (`-L`)
@@ -114,6 +118,17 @@ libra blame -L2 -C -C -C1 tres
 # Ignore whitespace-only changes when attributing lines
 libra blame -w src/main.rs
 
+# Annotate-compatible tab-separated layout (with or without email)
+libra blame -c src/main.rs
+libra blame -c -e src/main.rs
+
+# Ignore a formatting commit or a file of revisions
+libra blame --ignore-rev abc1234 src/main.rs
+libra blame --ignore-revs-file .git-blame-ignore-revs src/main.rs
+
+# Follow only the first parent across merges
+libra blame --first-parent src/main.rs
+
 # JSON output for agents
 libra --json blame src/main.rs
 ```
@@ -178,7 +193,7 @@ Libra's `-L` supports numeric ranges (`N`, `N,M`, `N,+C`, `N,-M` counting backwa
 
 When a file is already tracked in `HEAD` or an explicit positive revision is provided (including `HEAD -- <file>`), `libra blame` always reads from the commit tree rather than the index or working tree, ensuring reproducible committed attribution. Neither `.libra/index` nor the working tree is ever modified.
 
-When **no** explicit positive revision is given and `<file>` is absent from `HEAD` but staged as a regular stage-0 file in the index (e.g. a newly copied and staged file like `horse`), Libra reads a concurrency-verified read-only worktree snapshot on Unix (using per-component `openat(..., O_DIRECTORY | O_NOFOLLOW)` with post-read `".."` parent-chain, `fstat`/`fstatat`, and index re-verification) and attributes matching lines across `HEAD`'s history under `-C` while marking unattributed lines as uncommitted (`Not Committed Yet`, `<not.committed.yet>`, all-zero OID matching the repository hash format) without loading a commit object. Conflict stages (1/2/3), missing or diverging worktree bytes, non-regular index modes (symlinks `0120000`, gitlinks `0160000`), symlink escapes, concurrent path/file/index races, and Windows staged-only worktree reads (`DEFER-548-05`) all fail closed (`LBR-CLI-003`), while a staged entry referencing a missing blob fails closed as `LBR-REPO-002`. Default human output, `--porcelain`, and `--line-porcelain` support uncommitted lines; `--incremental` and `--json` currently fail closed (`LBR-CLI-002`) for staged-only targets.
+When **no** explicit positive revision is given and `<file>` is absent from `HEAD` but staged as a regular stage-0 file in the index (e.g. a newly copied and staged file like `horse`), Libra reads a concurrency-verified read-only worktree snapshot on Unix (using per-component `openat(..., O_DIRECTORY | O_NOFOLLOW)` with post-read `".."` parent-chain, `fstat`/`fstatat`, and index re-verification) and attributes matching lines across `HEAD`'s history under `-C` while marking unattributed lines as uncommitted (`Not Committed Yet`, `<not.committed.yet>`, all-zero OID matching the repository hash format) without loading a commit object. Conflict stages (1/2/3), missing or diverging worktree bytes, non-regular index modes (symlinks `0120000`, gitlinks `0160000`), symlink escapes, concurrent path/file/index races, and Windows staged-only worktree reads (`DEFER-548-05`) all fail closed (`LBR-CLI-003`), while a staged entry referencing a missing blob fails closed as `LBR-REPO-002`. Default human output, `--porcelain`, `--line-porcelain`, `--incremental` (omitting `previous` and `boundary` for uncommitted groups), and `--json` (all 8 `BlameLine` fields) all support uncommitted lines for both SHA-1 and SHA-256 repositories.
 
 ### Positional revision and file arguments
 
@@ -199,7 +214,8 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Line range (regex) | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | Line range (funcname) | Not supported | `-L :<funcname>` | N/A |
 | Reverse blame | Not supported | `--reverse` | N/A |
-| Show email | `-e` / `--show-email` (default human output) | `-e` / `--show-email` | N/A |
+| Show email | `-e` / `--show-email` (default human output & `-c -e`) | `-e` / `--show-email` | N/A |
+| Annotate layout | `-c` (tab-separated layout, `-c -e` supported) | `-c` | N/A |
 | Long hash | `-l` | `-l` | N/A |
 | No abbrev | `--no-abbrev` | `--no-abbrev` | N/A |
 | Suppress author/date | `-s` | `-s` | N/A |
@@ -211,13 +227,14 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Ignore whitespace | `-w` / `--ignore-whitespace` (ignore-all-whitespace) | `-w` | N/A |
 | Minimal line mapping | `--minimal` / `--no-minimal` (last flag wins; minimum-edit-script mapping via `similar`'s RawMyers) | `--minimal` / `--no-minimal` | N/A |
 | Porcelain format | `-p` / `--porcelain` / `--line-porcelain` (true `<orig-line> <final-line>` headers, non-contiguous group splitting, `boundary`, first-parent same-path `previous`, and uncommitted staged-only lines for SHA-1/SHA-256) | `-p` / `--porcelain` / `--line-porcelain` | N/A |
-| Incremental output | `--incremental` (true `<orig-line> <final-line> <count>` groups, metadata/`boundary`/`previous`/`filename`, no content lines; staged-only targets fail closed `LBR-CLI-002`) | `--incremental` | N/A |
+| Incremental output | `--incremental` (true `<orig-line> <final-line> <count>` groups, metadata/`boundary`/`previous`/`filename`, no content lines; staged-only SHA-1/SHA-256 uncommitted lines omitting `previous`) | `--incremental` | N/A |
 | Move/copy detection | `-M[<score>]` / `-C[<score>]` (3-level `-C`/`-C -C`/`-C -C -C` with multi-commit source history tracing and Unix staged-only new-file attribution; Windows staged worktree read deferred `DEFER-548-05`) | `-M` / `-C` (move/copy detection) | N/A |
-| Ignore revisions | Not supported | `--ignore-rev` / `--ignore-revs-file` | N/A |
+| Ignore revisions | `--ignore-rev <rev>` (single non-merge commit) / `--ignore-revs-file <file>` (multi-commit, `#` comments, blanks, tree/blob silent skip, annotated tag OID peel; merge/repeated/mixing/direct annotated tag deferred `DEFER-548-04`) | `--ignore-rev` / `--ignore-revs-file` | N/A |
+| First parent | `--first-parent` (follow first parent only at merge commits; respects shallow boundaries) | `--first-parent` | N/A |
 | Working tree contents | Not supported | `--contents <file>` | N/A |
 | Date format | `--date=<mode>` | `--date <format>` | N/A |
 | Encoding | Not supported | `--encoding <encoding>` | N/A |
-| JSON output | `--json` | Not supported | Not supported |
+| JSON output | `--json` (committed and staged-only SHA-1/SHA-256 targets) | Not supported | Not supported |
 | Quiet mode | `--quiet` | Not supported | N/A |
 | Pager | Automatic | Configurable | Configurable |
 
@@ -232,5 +249,8 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Empty `-L` range (`+0`/`-0`) or invalid line number (`0` / negative start) | `LBR-CLI-002` | 128 |
 | `-L` start past end of file | `LBR-CLI-003` | 128 |
 | Staged-only conflict stages (1/2/3), missing/mismatched worktree file, non-regular index mode (`0120000`/`0160000`), symlink escape, concurrent race, or Windows staged read (`DEFER-548-05`) | `LBR-CLI-003` | 129 |
-| `--incremental` or `--json` on a staged-only target (pending staged incremental/JSON support) | `LBR-CLI-002` | 129 |
-| Failed to read the commit, tree, index, or staged blob object | `LBR-REPO-002` | 128 |
+| Mixing `--ignore-rev` + `--ignore-revs-file`, repeated `--ignore-rev`/`--ignore-revs-file`, ignoring merge commits or direct annotated tags (`DEFER-548-04`), embedded NUL bytes (`invalid object name:`), invalid OID syntax, or oversized `--ignore-revs-file` | `LBR-CLI-002` | 129 |
+| Unreadable or non-regular `--ignore-revs-file` (missing file, directory, FIFO, or device) | `LBR-IO-001` | 128 |
+| Non-existent or non-commit `--ignore-rev` (e.g. `X^{tree}`), or missing object OID in `--ignore-revs-file` | `LBR-CLI-003` | 129 |
+| History walk, copy-scan, tree enumeration, or ignored-hunk fuzzy matching budget exceeded (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative, 64M similarity ops) | `LBR-REPO-003` | 128 |
+| Failed to read the commit, tree, index, tag, or staged blob object | `LBR-REPO-002` | 128 |

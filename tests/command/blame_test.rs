@@ -847,6 +847,10 @@ async fn blame_runs_with_sha1() {
         detect_copies: Vec::new(),
         date: None,
         incremental: false,
+        annotate_compat: false,
+        ignore_rev: Vec::new(),
+        ignore_revs_file: Vec::new(),
+        first_parent: false,
     })
     .await;
 }
@@ -884,6 +888,10 @@ async fn blame_runs_with_sha256() {
         detect_copies: Vec::new(),
         date: None,
         incremental: false,
+        annotate_compat: false,
+        ignore_rev: Vec::new(),
+        ignore_revs_file: Vec::new(),
+        first_parent: false,
     })
     .await;
 }
@@ -1003,6 +1011,10 @@ async fn blame_root_flag_is_accepted_noop() {
         detect_copies: Vec::new(),
         date: None,
         incremental: false,
+        annotate_compat: false,
+        ignore_rev: Vec::new(),
+        ignore_revs_file: Vec::new(),
+        first_parent: false,
     })
     .await;
 }
@@ -4198,10 +4210,12 @@ fn issue_548_staged_renderer_guards() {
     }
 }
 
-/// B548-45: staged-only targets remain fail-closed guarded for `--incremental`
-/// (until B548-46/B548-59) and `--json` (until B548-41/B548-47) on BOTH SHA-1
-/// and SHA-256 repos, emitting zero blame stdout, structured JSON error under
-/// `--json`, and never reporting `RepoCorrupt` (`LBR-REPO-002`).
+/// B548-45 (post-B548-46/59/41/47 migration): `--incremental` and `--json`
+/// transitional rejections for SHA-1 and SHA-256 staged-only targets have been
+/// unlocked and migrated to `issue_548_staged_horse_incremental`,
+/// `issue_548_staged_horse_incremental_hashes`, `issue_548_staged_horse_json`,
+/// and `issue_548_staged_horse_json_sha256`. Retains the non-`RepoCorrupt`
+/// (`LBR-REPO-002`) regression contract across both hash kinds.
 #[test]
 fn issue_548_staged_inc_json_guards() {
     for object_format in ["sha1", "sha256"] {
@@ -4221,56 +4235,19 @@ fn issue_548_staged_inc_json_guards() {
         fs::write(p.join("horse"), "base\nstaged-only-line\n").unwrap();
         assert_cli_success(&run_libra_command(&["add", "horse"], p), "add horse");
 
-        // AC1, AC2, AC3: `--incremental` fails closed, zero stdout, never RepoCorrupt.
         for args in [
             &["blame", "--incremental", "--", "horse"][..],
             &["blame", "--incremental", "-C", "-C1", "--", "horse"][..],
-        ] {
-            let inc = run_libra_command(args, p);
-            assert!(
-                !inc.status.success(),
-                "AC1 {object_format} {args:?} must fail closed"
-            );
-            assert!(
-                inc.stdout.is_empty(),
-                "AC2 {object_format} {args:?} must emit zero stdout, got: {}",
-                String::from_utf8_lossy(&inc.stdout)
-            );
-            let (_stderr, report) = parse_cli_error_stderr(&inc.stderr);
-            assert_eq!(
-                report.error_code, "LBR-CLI-002",
-                "AC3 {object_format} {args:?} must not report RepoCorrupt"
-            );
-        }
-
-        // AC4, AC5, AC6: `--json` emits structured JSON error, zero blame stdout, never RepoCorrupt.
-        for args in [
             &["--json", "blame", "--", "horse"][..],
             &["--json", "blame", "-C", "-C1", "--", "horse"][..],
         ] {
-            let json_out = run_libra_command(args, p);
+            let out = run_libra_command(args, p);
+            assert_cli_success(&out, &format!("{object_format} {args:?} non-RepoCorrupt"));
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
-                !json_out.status.success(),
-                "AC4 {object_format} {args:?} must fail closed"
+                !stderr.contains("LBR-REPO-002"),
+                "{object_format} {args:?} must never report RepoCorrupt: {stderr}"
             );
-            assert!(
-                json_out.stdout.is_empty(),
-                "AC5 {object_format} {args:?} must emit zero blame stdout, got: {}",
-                String::from_utf8_lossy(&json_out.stdout)
-            );
-            let err_json: serde_json::Value = serde_json::from_slice(&json_out.stderr)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "AC4 {object_format} {args:?} stderr must be valid JSON ({e}): {}",
-                        String::from_utf8_lossy(&json_out.stderr)
-                    )
-                });
-            assert_eq!(err_json["ok"], false, "AC4 structured error ok=false");
-            assert_eq!(
-                err_json["error_code"], "LBR-CLI-002",
-                "AC6 {object_format} {args:?} must not report RepoCorrupt"
-            );
-            assert_ne!(err_json["error_code"], "LBR-REPO-002");
         }
     }
 }
@@ -4498,4 +4475,1810 @@ fn issue_548_staged_horse_line_porcelain() {
         );
         assert_eq!(l_text.matches("filename horse\n").count(), 2);
     }
+}
+
+/// Parse `--incremental` blame output into a map keyed by the group header
+/// (`<oid> <orig> <final> <count>`), normalizing wall-clock timestamps on
+/// `Not Committed Yet` blocks and returning those timestamps for tolerance
+/// verification.
+fn parse_incremental_blocks(
+    text: &str,
+) -> (std::collections::BTreeMap<String, Vec<String>>, Vec<i64>) {
+    let mut blocks = std::collections::BTreeMap::new();
+    let mut timestamps = Vec::new();
+    let mut current_header: Option<String> = None;
+    let mut current_fields: Vec<String> = Vec::new();
+    let mut in_uncommitted = false;
+
+    for raw_line in text.lines() {
+        if current_header.is_none() {
+            current_header = Some(raw_line.to_string());
+            current_fields.clear();
+            in_uncommitted = false;
+            continue;
+        }
+        if raw_line == "author Not Committed Yet" {
+            in_uncommitted = true;
+            current_fields.push(raw_line.to_string());
+        } else if in_uncommitted && let Some(rest) = raw_line.strip_prefix("author-time ") {
+            timestamps.push(rest.parse::<i64>().expect("numeric author-time"));
+            current_fields.push("author-time <UNCOMMITTED_TS>".to_string());
+        } else if in_uncommitted && let Some(rest) = raw_line.strip_prefix("committer-time ") {
+            timestamps.push(rest.parse::<i64>().expect("numeric committer-time"));
+            current_fields.push("committer-time <UNCOMMITTED_TS>".to_string());
+        } else {
+            current_fields.push(raw_line.to_string());
+            if raw_line.starts_with("filename ") {
+                let header = current_header.take().expect("active header");
+                blocks.insert(header, std::mem::take(&mut current_fields));
+                in_uncommitted = false;
+            }
+        }
+    }
+    assert!(
+        current_header.is_none(),
+        "unterminated incremental block in output:\n{text}"
+    );
+    (blocks, timestamps)
+}
+
+/// B548-46: SHA-1 staged uncommitted lines in `--incremental` (skips
+/// `load_object::<Commit>`, `author`, `committer`, `summary`, `boundary`,
+/// `filename`, omits `previous` for synthetic uncommitted groups, and matches
+/// fixed Git header and fields).
+#[test]
+fn issue_548_staged_horse_incremental() {
+    let horse_content = "one\ntwo\ninserted\nnew-uncommitted-line\nthree\n";
+    let (libra_repo, git_repo) = setup_paired_horse_repos("sha1", horse_content);
+    let tz_env = [("TZ", "UTC")];
+    let zero_sha1 = "0".repeat(40);
+
+    // Pure uncommitted staged-only file (`-- horse` without `-C`): single group,
+    // exact byte-for-byte parity (modulo wall-clock timestamp).
+    let g_pure = run_isolated_git(
+        &["blame", "--incremental", "--", "horse"],
+        git_repo.path(),
+        &tz_env,
+    );
+    let l_pure = run_libra_command_with_env(
+        &["blame", "--incremental", "--", "horse"],
+        libra_repo.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_pure, "B548-46 pure staged --incremental");
+    let l_pure_text = String::from_utf8_lossy(&l_pure.stdout);
+    let g_pure_text = String::from_utf8_lossy(&g_pure.stdout);
+    let (l_pure_blocks, l_pure_ts) = parse_incremental_blocks(&l_pure_text);
+    let (g_pure_blocks, g_pure_ts) = parse_incremental_blocks(&g_pure_text);
+    assert_eq!(
+        l_pure_blocks, g_pure_blocks,
+        "pure staged --incremental mismatch:\nlibra:\n{l_pure_text}\ngit:\n{g_pure_text}"
+    );
+    assert_eq!(l_pure_ts.len(), g_pure_ts.len());
+    for (lt, gt) in l_pure_ts.iter().zip(g_pure_ts.iter()) {
+        assert!((lt - gt).abs() <= 5, "timestamp diverged: {lt} vs {gt}");
+    }
+
+    // Mixed committed + uncommitted (`-C -C1 -- horse`): each commit appears once,
+    // so every record's header + fields match Git identically.
+    let g_mixed = run_isolated_git(
+        &["blame", "--incremental", "-C", "-C1", "--", "horse"],
+        git_repo.path(),
+        &tz_env,
+    );
+    let l_mixed = run_libra_command_with_env(
+        &["blame", "--incremental", "-C", "-C1", "--", "horse"],
+        libra_repo.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_mixed, "B548-46 mixed staged --incremental");
+    let l_mixed_text = String::from_utf8_lossy(&l_mixed.stdout);
+    let g_mixed_text = String::from_utf8_lossy(&g_mixed.stdout);
+    let (l_blocks, l_ts) = parse_incremental_blocks(&l_mixed_text);
+    let (g_blocks, g_ts) = parse_incremental_blocks(&g_mixed_text);
+    assert_eq!(
+        l_blocks, g_blocks,
+        "mixed staged --incremental mismatch:\nlibra:\n{l_mixed_text}\ngit:\n{g_mixed_text}"
+    );
+    assert_eq!(l_ts.len(), g_ts.len());
+    for (lt, gt) in l_ts.iter().zip(g_ts.iter()) {
+        assert!((lt - gt).abs() <= 5, "timestamp diverged: {lt} vs {gt}");
+    }
+
+    // Explicit AC assertions on the uncommitted record (line 4) and committed root (line 1).
+    let uncomm_header = format!("{zero_sha1} 4 4 1");
+    let uncomm_fields = l_blocks
+        .get(&uncomm_header)
+        .expect("AC8 uncommitted header present");
+    assert!(
+        uncomm_fields
+            .iter()
+            .any(|l| l == "author Not Committed Yet"),
+        "AC2 author"
+    );
+    assert!(
+        uncomm_fields
+            .iter()
+            .any(|l| l == "committer Not Committed Yet"),
+        "AC3 committer"
+    );
+    assert!(
+        uncomm_fields
+            .iter()
+            .any(|l| l == "summary Version of horse from horse"),
+        "AC4 summary"
+    );
+    assert!(
+        !uncomm_fields.iter().any(|l| l == "boundary"),
+        "AC5 uncommitted group has no boundary"
+    );
+    assert!(
+        !uncomm_fields.iter().any(|l| l.starts_with("previous ")),
+        "AC7 uncommitted group omits previous: {uncomm_fields:?}"
+    );
+    assert_eq!(
+        uncomm_fields.last().map(String::as_str),
+        Some("filename horse"),
+        "AC6 filename"
+    );
+
+    // AC5: committed root group (line 1, mouse-Initial) carries `boundary`.
+    assert!(
+        l_blocks
+            .iter()
+            .any(|(hdr, fields)| hdr.ends_with(" 1 1 1") && fields.iter().any(|f| f == "boundary")),
+        "AC5 root committed group should emit boundary: {l_blocks:?}"
+    );
+}
+
+/// B548-59: dual-hash (`sha1` 40-zero OID & `sha256` 64-zero OID) compatibility
+/// for staged uncommitted lines under `--incremental`.
+#[test]
+fn issue_548_staged_horse_incremental_hashes() {
+    let horse_content = "one\ntwo\ninserted\nuncommitted-a\nuncommitted-b\nthree\n";
+    let tz_env = [("TZ", "UTC")];
+
+    for (object_format, zero_len) in [("sha1", 40usize), ("sha256", 64usize)] {
+        let (libra_repo, git_repo) = setup_paired_horse_repos(object_format, horse_content);
+        let zero_oid = "0".repeat(zero_len);
+
+        let g_out = run_isolated_git(
+            &["blame", "--incremental", "-C", "-C1", "--", "horse"],
+            git_repo.path(),
+            &tz_env,
+        );
+        let l_out = run_libra_command_with_env(
+            &["blame", "--incremental", "-C", "-C1", "--", "horse"],
+            libra_repo.path(),
+            &tz_env,
+        );
+        assert_cli_success(&l_out, &format!("B548-59 {object_format} --incremental"));
+
+        let l_text = String::from_utf8_lossy(&l_out.stdout);
+        let g_text = String::from_utf8_lossy(&g_out.stdout);
+        let (l_blocks, l_ts) = parse_incremental_blocks(&l_text);
+        let (g_blocks, g_ts) = parse_incremental_blocks(&g_text);
+        assert_eq!(
+            l_blocks, g_blocks,
+            "{object_format} --incremental mismatch:\nlibra:\n{l_text}\ngit:\n{g_text}"
+        );
+        assert_eq!(l_ts.len(), g_ts.len());
+        for (lt, gt) in l_ts.iter().zip(g_ts.iter()) {
+            assert!((lt - gt).abs() <= 5, "{object_format} timestamp diverged");
+        }
+
+        let uncomm_hdr = format!("{zero_oid} 4 4 2");
+        let fields = l_blocks
+            .get(&uncomm_hdr)
+            .unwrap_or_else(|| panic!("{object_format} missing {uncomm_hdr} in {l_blocks:?}"));
+        assert!(!fields.iter().any(|l| l.starts_with("previous ")));
+        assert_eq!(fields.last().map(String::as_str), Some("filename horse"));
+    }
+}
+
+/// Shared verifier for B548-41 (SHA-1) and B548-47 (SHA-256) `--json` on
+/// staged-only files, pinning all 8 `BlameLine` fields and exact 8-key schema.
+fn assert_staged_horse_json_contract(object_format: &str, zero_len: usize) {
+    let horse_content = "one\ntwo\ninserted\nnew-uncommitted-line\nthree\n";
+    let (libra_repo, git_repo) = setup_paired_horse_repos(object_format, horse_content);
+    let tz_env = [("TZ", "UTC")];
+    let zero_oid = "0".repeat(zero_len);
+
+    // Fetch Git's uncommitted timestamp via `--porcelain` to verify timestamp & date parity.
+    let g_porc = run_isolated_git(
+        &["blame", "--porcelain", "-C", "-C1", "--", "horse"],
+        git_repo.path(),
+        &tz_env,
+    );
+    let g_text = String::from_utf8_lossy(&g_porc.stdout);
+    let (_, g_ts) = normalize_porcelain_uncommitted_timestamps(&g_text);
+    assert!(!g_ts.is_empty(), "expected git uncommitted timestamp");
+    let git_uncomm_ts = g_ts[0];
+
+    let l_json_out = run_libra_command_with_env(
+        &["--json", "blame", "-C", "-C1", "--", "horse"],
+        libra_repo.path(),
+        &tz_env,
+    );
+    assert_cli_success(&l_json_out, &format!("{object_format} --json staged horse"));
+    let json = parse_json_stdout(&l_json_out);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "blame");
+    assert_eq!(json["data"]["file"], "horse");
+
+    let lines = json["data"]["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 5, "{object_format} expected 5 lines");
+
+    let expected_keys = vec![
+        "author",
+        "author_email",
+        "content",
+        "date",
+        "hash",
+        "line_number",
+        "short_hash",
+        "timestamp",
+    ];
+    for entry in lines {
+        let mut keys: Vec<&str> = entry
+            .as_object()
+            .expect("line object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, expected_keys, "{object_format} exact 8-field schema");
+    }
+
+    // Verify committed lines (1, 2, 3, 5) and uncommitted line (4) all 8 fields.
+    assert_eq!(lines[0]["author"], "Initial");
+    assert_eq!(lines[1]["author"], "Second");
+    assert_eq!(lines[2]["author"], "Fifth");
+    assert_eq!(lines[4]["author"], "Third");
+
+    let u = &lines[3];
+    assert_eq!(u["hash"], zero_oid, "AC1 {object_format} all-zero hash");
+    assert_eq!(u["short_hash"], "00000000", "AC2 short_hash");
+    assert_eq!(u["author"], "Not Committed Yet", "AC3 author");
+    assert_eq!(u["author_email"], "not.committed.yet", "AC4 author_email");
+    let ts = u["timestamp"].as_i64().expect("AC5 numeric timestamp");
+    assert!(
+        (ts - git_uncomm_ts).abs() <= 5,
+        "AC5 {object_format} synthetic timestamp diverged: libra={ts} git={git_uncomm_ts}"
+    );
+    let date_str = u["date"].as_str().expect("AC6 date string");
+    let parsed_dt = DateTime::parse_from_rfc3339(date_str)
+        .unwrap_or_else(|e| panic!("AC6 invalid RFC3339 date '{date_str}': {e}"));
+    assert_eq!(
+        parsed_dt.timestamp(),
+        ts,
+        "AC6 date must match synthetic timestamp"
+    );
+    assert_eq!(u["line_number"], 4, "AC7 1-based line_number");
+    assert_eq!(u["content"], "new-uncommitted-line", "AC8 exact content");
+}
+
+/// B548-41: SHA-1 staged uncommitted lines `--json` contract (all 8 `BlameLine` fields).
+#[test]
+fn issue_548_staged_horse_json() {
+    assert_staged_horse_json_contract("sha1", 40);
+}
+
+/// B548-47: SHA-256 staged uncommitted lines `--json` contract (all 8 `BlameLine` fields,
+/// isolated subprocess + tempdir).
+#[test]
+fn issue_548_staged_horse_json_sha256() {
+    assert_staged_horse_json_contract("sha256", 64);
+}
+
+/// B548-05: `-c` annotate tab-separated layout and `-c -e` email display verified
+/// byte-for-byte against system Git (`t8002-blame.sh:16, 28` & `TC-3037` `--show-email`
+/// regression), preserving other output modes and machine/JSON output contracts.
+#[test]
+fn issue_548_annotate_format() {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("file", "alpha\nbeta\n")],
+        "A",
+        "a@b.c",
+        "root commit",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "c1 OID parity");
+
+    let (c2_l, c2_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("file", "alpha\nbeta\ngamma\n")],
+        "Longer Author Name",
+        "longer.author@example.com",
+        "second commit",
+        "1700000100 +0800",
+    );
+    assert_eq!(c2_l, c2_g, "c2 OID parity");
+
+    // AC1 & AC2: byte-for-byte parity with Git for `-c`, `-c -e`, `-c -l`, `-c -b`,
+    // `-c --root`, `-c -f`, `-c --show-email`, and `TC-3037` `--show-email`.
+    let parity_cases: &[(&str, &[&str])] = &[
+        ("AC1 -c", &["blame", "-c", "file"]),
+        ("AC2 -c -e", &["blame", "-c", "-e", "file"]),
+        (
+            "AC2 -c --show-email",
+            &["blame", "-c", "--show-email", "file"],
+        ),
+        ("AC1 -c -l", &["blame", "-c", "-l", "file"]),
+        ("AC1 -c -b", &["blame", "-c", "-b", "file"]),
+        ("AC1 -c --root", &["blame", "-c", "--root", "file"]),
+        ("AC1 -c -f", &["blame", "-c", "-f", "file"]),
+        ("TC-3037 --show-email", &["blame", "--show-email", "file"]),
+    ];
+
+    for (label, args) in parity_cases {
+        let g = run_isolated_git(args, git_repo.path(), &[]);
+        let l = run_libra_command(args, libra_repo.path());
+        assert_cli_success(&l, label);
+        assert_eq!(l.status.code(), g.status.code(), "{label} exit code");
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "{label} byte-for-byte mismatch:\nlibra:\n{:?}\ngit:\n{:?}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    // AC3: other output modes keep their published contracts (`--porcelain` and
+    // `--line-porcelain` take precedence over `-c`, default human output unchanged).
+    for flag in ["--porcelain", "--line-porcelain"] {
+        let g = run_isolated_git(&["blame", "-c", flag, "file"], git_repo.path(), &[]);
+        let l = run_libra_command(&["blame", "-c", flag, "file"], libra_repo.path());
+        assert_cli_success(&l, &format!("AC3 -c {flag}"));
+        assert_eq!(l.stdout, g.stdout, "AC3 -c {flag} parity");
+    }
+
+    // AC4: machine / JSON output preserves the exact 8-field `BlameLine` schema.
+    let json_out = run_libra_command(&["--json", "blame", "-c", "-e", "file"], libra_repo.path());
+    assert_cli_success(&json_out, "AC4 --json blame -c -e");
+    let json = parse_json_stdout(&json_out);
+    assert_eq!(json["command"], "blame");
+    let lines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["hash"], c1_l);
+    assert_eq!(lines[2]["hash"], c2_l);
+    assert_eq!(lines[0]["author_email"], "a@b.c");
+    assert_eq!(lines[2]["author_email"], "longer.author@example.com");
+
+    let machine_out = run_libra_command(&["--machine", "blame", "-c", "file"], libra_repo.path());
+    assert_cli_success(&machine_out, "AC4 --machine blame -c");
+    let machine_stdout = String::from_utf8_lossy(&machine_out.stdout);
+    assert_eq!(machine_stdout.lines().filter(|l| !l.is_empty()).count(), 1);
+}
+
+/// Build the `t8013 #4` (`TC-3036`) linear `A -> B -> X` fixture in paired Libra
+/// and Git repositories with identical commit OIDs and lightweight tags `A`, `B`, `X`.
+fn setup_paired_ignore_repos(
+    object_format: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, String, String, String) {
+    let (libra_repo, git_repo) = init_paired_repos_with_format(object_format);
+
+    let (a_l, a_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("file", "line 1\nline 2\n")],
+        "AuthorA",
+        "a@example.com",
+        "A",
+        "1700000000 +0000",
+    );
+    assert_eq!(a_l, a_g, "A OID parity");
+    assert_cli_success(
+        &run_libra_command(&["tag", "A"], libra_repo.path()),
+        "libra tag A",
+    );
+    assert!(
+        run_isolated_git(&["tag", "A"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+
+    let (b_l, b_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("file", "line 1\nline 2 modified in B\n")],
+        "AuthorB",
+        "b@example.com",
+        "B",
+        "1700000100 +0000",
+    );
+    assert_eq!(b_l, b_g, "B OID parity");
+    assert_cli_success(
+        &run_libra_command(&["tag", "B"], libra_repo.path()),
+        "libra tag B",
+    );
+    assert!(
+        run_isolated_git(&["tag", "B"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+
+    let (x_l, x_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[(
+            "file",
+            "line 1 reformatted in X\nline 2 modified in B reformatted in X\n",
+        )],
+        "AuthorX",
+        "x@example.com",
+        "X",
+        "1700000200 +0000",
+    );
+    assert_eq!(x_l, x_g, "X OID parity");
+    assert_cli_success(
+        &run_libra_command(&["tag", "X"], libra_repo.path()),
+        "libra tag X",
+    );
+    assert!(
+        run_isolated_git(&["tag", "X"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+
+    (libra_repo, git_repo, a_l, b_l, x_l)
+}
+
+/// Build a paired Libra + Git repository containing a real 2-parent merge commit:
+///   c1 (base) -> c_main (main)   \
+///             -> c_side (side)   -> c_merge (parents: [c_main, c_side])
+fn setup_paired_merge_repos() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (libra_repo, git_repo) = init_paired_repos();
+
+    let (c1_l, c1_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("file.txt", "base1\nbase2\n")],
+        "BaseAuthor",
+        "base@example.com",
+        "base",
+        "1700000000 +0000",
+    );
+    assert_eq!(c1_l, c1_g, "base OID parity");
+
+    // Create `side` branch at c1 and commit side-branch changes.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], libra_repo.path()),
+        "libra switch -c side",
+    );
+    assert!(
+        run_isolated_git(&["checkout", "-q", "-b", "side"], git_repo.path(), &[])
+            .status
+            .success()
+    );
+    let (side_l, side_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            ("file.txt", "base1\nbase2\nside-added\n"),
+            ("side_only.txt", "side-only-line\n"),
+        ],
+        "SideAuthor",
+        "side@example.com",
+        "side commit",
+        "1700000100 +0000",
+    );
+    assert_eq!(side_l, side_g, "side OID parity");
+
+    // Switch back to default branch (`main` / `master`) and advance first-parent.
+    let main_branch_l = String::from_utf8_lossy(
+        &run_libra_command(&["branch", "--list"], libra_repo.path()).stdout,
+    )
+    .lines()
+    .map(|l| l.trim_start_matches('*').trim().to_string())
+    .find(|b| b != "side" && !b.is_empty())
+    .expect("main branch in libra");
+    let main_branch_g = String::from_utf8_lossy(
+        &run_isolated_git(&["branch", "--list"], git_repo.path(), &[]).stdout,
+    )
+    .lines()
+    .map(|l| l.trim_start_matches('*').trim().to_string())
+    .find(|b| b != "side" && !b.is_empty())
+    .expect("main branch in git");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", &main_branch_l], libra_repo.path()),
+        "libra switch main",
+    );
+    assert!(
+        run_isolated_git(&["checkout", "-q", &main_branch_g], git_repo.path(), &[])
+            .status
+            .success()
+    );
+    let (main_l, main_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[("main_only.txt", "main-only-line\n")],
+        "MainAuthor",
+        "main@example.com",
+        "main commit",
+        "1700000200 +0000",
+    );
+    assert_eq!(main_l, main_g, "main OID parity");
+
+    // Merge `side` into main with identical identity/date/message in both repos.
+    let merge_env = [
+        ("GIT_AUTHOR_NAME", "MergeAuthor"),
+        ("GIT_AUTHOR_EMAIL", "merge@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000300 +0000"),
+        ("GIT_COMMITTER_NAME", "MergeAuthor"),
+        ("GIT_COMMITTER_EMAIL", "merge@example.com"),
+        ("GIT_COMMITTER_DATE", "1700000300 +0000"),
+    ];
+    let l_merge = run_libra_command_with_env(
+        &["merge", "side", "-m", "merge side\n", "--no-verify"],
+        libra_repo.path(),
+        &merge_env,
+    );
+    assert_cli_success(&l_merge, "libra merge side");
+    let g_merge = run_isolated_git(
+        &["merge", "-q", "--no-ff", "-m", "merge side\n", "side"],
+        git_repo.path(),
+        &merge_env,
+    );
+    assert!(
+        g_merge.status.success(),
+        "git merge failed: {}",
+        String::from_utf8_lossy(&g_merge.stderr)
+    );
+    let merge_l = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD"], libra_repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    let merge_g = String::from_utf8_lossy(
+        &run_isolated_git(&["rev-parse", "HEAD"], git_repo.path(), &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(merge_l, merge_g, "merge commit OID parity");
+
+    (libra_repo, git_repo, c1_l, main_l, side_l, merge_l)
+}
+
+/// B548-06: linear single `--ignore-rev` attribution (`t8013 #4` / `TC-3036`),
+/// unmappable pure insertion retaining ignored OID, and fail-closed rejection of
+/// missing revision, merge commit, repeated `--ignore-rev`, non-commit `X^{tree}`,
+/// and `--ignore-rev` + `--ignore-revs-file` mixing. (Standalone `--ignore-revs-file`
+/// transitional rejection unlocked in B548-13..32 and tested in `issue_548_ignore_file*`.)
+#[test]
+fn issue_548_ignore_revisions() {
+    let (libra_repo, git_repo, a_oid, b_oid, x_oid) = setup_paired_ignore_repos("sha1");
+
+    // AC1 & AC2: TC-3036 (`t8013 #4`): `--ignore-rev X` attributes line 1 -> A, line 2 -> B.
+    let g_human = run_isolated_git(
+        &["blame", "--ignore-rev", "X", "file"],
+        git_repo.path(),
+        &[],
+    );
+    let l_human = run_libra_command(&["blame", "--ignore-rev", "X", "file"], libra_repo.path());
+    assert_cli_success(&l_human, "AC1/2 blame --ignore-rev X file");
+    assert_eq!(
+        l_human.stdout,
+        g_human.stdout,
+        "AC1/2 human parity mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_human.stdout),
+        String::from_utf8_lossy(&g_human.stdout)
+    );
+    let rows: Vec<&str> = std::str::from_utf8(&l_human.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0].starts_with(&format!("^{}", &a_oid[..7])),
+        "AC1 line 1 -> A"
+    );
+    assert!(rows[1].starts_with(&b_oid[..8]), "AC2 line 2 -> B");
+
+    // AC3: unmappable added lines in an ignored commit (file created in the
+    // ignored commit with no parent blob, and pure insertion into an existing
+    // file) retain the ignored commit OID when no parent line exists.
+    let (ins_l, ins_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[
+            (
+                "file",
+                "line 1 reformatted in X\npurely inserted line\nline 2 modified in B reformatted in X\n",
+            ),
+            ("new_in_ins.txt", "created only in ignored commit\n"),
+        ],
+        "Inserter",
+        "ins@example.com",
+        "pure insert",
+        "1700000300 +0000",
+    );
+    assert_eq!(ins_l, ins_g, "pure-insert OID parity");
+    let g_new = run_isolated_git(
+        &["blame", "--ignore-rev", &ins_g, "new_in_ins.txt"],
+        git_repo.path(),
+        &[],
+    );
+    let l_new = run_libra_command(
+        &["blame", "--ignore-rev", &ins_l, "new_in_ins.txt"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_new, "AC3 new file in ignored commit");
+    assert_eq!(
+        l_new.stdout,
+        g_new.stdout,
+        "AC3 unmappable new-file parity:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_new.stdout),
+        String::from_utf8_lossy(&g_new.stdout)
+    );
+    let new_json = parse_json_stdout(&run_libra_command(
+        &["--json", "blame", "--ignore-rev", &ins_l, "new_in_ins.txt"],
+        libra_repo.path(),
+    ));
+    assert_eq!(
+        new_json["data"]["lines"][0]["hash"], ins_l,
+        "AC3 unmappable new file retains ignored commit OID"
+    );
+
+    // Pure insertion between unchanged lines of an existing file also cannot
+    // map to any deleted parent line in Libra and retains the ignored OID.
+    let l_ins = run_libra_command(
+        &["blame", "--ignore-rev", &ins_l, "file"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ins, "AC3 pure insertion --ignore-rev");
+    let ins_json = parse_json_stdout(&run_libra_command(
+        &["--json", "blame", "--ignore-rev", &ins_l, "file"],
+        libra_repo.path(),
+    ));
+    assert_eq!(ins_json["data"]["lines"][0]["hash"], x_oid);
+    assert_eq!(
+        ins_json["data"]["lines"][1]["hash"], ins_l,
+        "AC3 pure insertion retains ignored commit OID"
+    );
+    assert_eq!(ins_json["data"]["lines"][2]["hash"], x_oid);
+
+    // AC4 & AC5: nonexistent ignore revision fails closed with zero stdout.
+    let missing = run_libra_command(
+        &["blame", "--ignore-rev", "no-such-revision", "file"],
+        libra_repo.path(),
+    );
+    assert!(!missing.status.success(), "AC4 missing ignore rev fails");
+    assert!(
+        missing.stdout.is_empty(),
+        "AC5 missing ignore rev zero stdout"
+    );
+
+    // AC7: repeated `--ignore-rev` fails closed with zero stdout.
+    let repeated = run_libra_command(
+        &[
+            "blame",
+            "--ignore-rev",
+            &x_oid,
+            "--ignore-rev",
+            &b_oid,
+            "file",
+        ],
+        libra_repo.path(),
+    );
+    assert!(
+        !repeated.status.success(),
+        "AC7 repeated --ignore-rev fails"
+    );
+    assert!(
+        repeated.stdout.is_empty(),
+        "AC7 repeated --ignore-rev zero stdout"
+    );
+    let (_stderr, rep_report) = parse_cli_error_stderr(&repeated.stderr);
+    assert_eq!(rep_report.error_code, "LBR-CLI-002");
+
+    // Annotated tag via direct `--ignore-rev` remains fail-closed (DEFER-548-04).
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "annotated X", "XT", "X"],
+            libra_repo.path(),
+        ),
+        "libra tag -a XT",
+    );
+    let ann_direct = run_libra_command(&["blame", "--ignore-rev", "XT", "file"], libra_repo.path());
+    assert!(
+        !ann_direct.status.success(),
+        "direct --ignore-rev XT fails (DEFER-548-04)"
+    );
+    assert!(
+        ann_direct.stdout.is_empty(),
+        "direct --ignore-rev XT zero stdout"
+    );
+
+    // AC6: ignoring a merge commit is explicitly rejected with zero stdout.
+    let (merge_libra, _merge_git, _c1, _main, _side, merge_oid) = setup_paired_merge_repos();
+    let merge_ign = run_libra_command(
+        &["blame", "--ignore-rev", &merge_oid, "file.txt"],
+        merge_libra.path(),
+    );
+    assert!(!merge_ign.status.success(), "AC6 merge commit ignore fails");
+    assert!(
+        merge_ign.stdout.is_empty(),
+        "AC6 merge commit ignore zero stdout"
+    );
+    let (_stderr, m_report) = parse_cli_error_stderr(&merge_ign.stderr);
+    assert_eq!(m_report.error_code, "LBR-CLI-002");
+}
+
+/// B548-23: single `--ignore-rev` output contracts for `--line-porcelain` (byte-for-byte
+/// parity with Git on final lines and source OIDs) and `--json` (matches human output).
+#[test]
+fn issue_548_ignore_output_formats() {
+    let (libra_repo, git_repo, a_oid, b_oid, _x_oid) = setup_paired_ignore_repos("sha1");
+
+    // AC1 & AC2: `--line-porcelain --ignore-rev X file` matches Git byte-for-byte.
+    let g_lp = run_isolated_git(
+        &["blame", "--line-porcelain", "--ignore-rev", "X", "file"],
+        git_repo.path(),
+        &[],
+    );
+    let l_lp = run_libra_command(
+        &["blame", "--line-porcelain", "--ignore-rev", "X", "file"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_lp, "AC1/2 --line-porcelain --ignore-rev X file");
+    assert_eq!(
+        l_lp.stdout,
+        g_lp.stdout,
+        "AC1/2 line-porcelain mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_lp.stdout),
+        String::from_utf8_lossy(&g_lp.stdout)
+    );
+    let lp_headers = parse_porcelain_headers(std::str::from_utf8(&l_lp.stdout).expect("utf8"));
+    assert_eq!(lp_headers.len(), 2);
+    assert_eq!(lp_headers[0].0, a_oid, "AC2 line 1 OID = A");
+    assert_eq!(lp_headers[0].2, 1, "AC1 final line 1");
+    assert_eq!(lp_headers[1].0, b_oid, "AC2 line 2 OID = B");
+    assert_eq!(lp_headers[1].2, 2, "AC1 final line 2");
+
+    // AC3 & AC4: `--json` final lines and source OIDs match human output.
+    let l_human = run_libra_command(
+        &["blame", "--no-abbrev", "-s", "--ignore-rev", "X", "file"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_human, "human --no-abbrev -s --ignore-rev X");
+    let l_json = run_libra_command(
+        &["--json", "blame", "--ignore-rev", "X", "file"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_json, "AC3/4 --json --ignore-rev X");
+    let json = parse_json_stdout(&l_json);
+    let json_lines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(json_lines.len(), 2);
+    assert_eq!(json_lines[0]["line_number"], 1, "AC3 JSON line 1");
+    assert_eq!(json_lines[0]["hash"], a_oid, "AC4 JSON OID 1 = A");
+    assert_eq!(json_lines[1]["line_number"], 2, "AC3 JSON line 2");
+    assert_eq!(json_lines[1]["hash"], b_oid, "AC4 JSON OID 2 = B");
+    let human_stdout = String::from_utf8_lossy(&l_human.stdout);
+    let human_rows: Vec<&str> = human_stdout.lines().collect();
+    assert!(human_rows[0].contains(&a_oid[..39]));
+    assert!(human_rows[1].contains(&b_oid));
+}
+
+/// B548-56 (post-B548-13 & B548-32 migration): permanent fail-closed guards for
+/// `--ignore-rev` + `--ignore-revs-file` mixing, multiple `--ignore-revs-file`,
+/// and unreadable `--ignore-revs-file` (missing file / directory), in both text
+/// and `--json` modes with zero blame stdout. (Valid file & JSON unlocked and
+/// migrated to `issue_548_ignore_file` / `issue_548_ignore_file_outputs`.)
+#[test]
+fn issue_548_ignore_file_guards() {
+    let (libra_repo, _git_repo, _a_oid, _b_oid, x_oid) = setup_paired_ignore_repos("sha1");
+    let p = libra_repo.path();
+    let ignore_file = p.join("ignore_revs");
+    fs::write(&ignore_file, format!("{x_oid}\n")).unwrap();
+    let ignore_path = ignore_file.to_string_lossy().to_string();
+
+    // AC1 & AC2: `--ignore-rev` + `--ignore-revs-file` fails closed, zero stdout (text + JSON).
+    let mix = run_libra_command(
+        &[
+            "blame",
+            "--ignore-rev",
+            "X",
+            "--ignore-revs-file",
+            &ignore_path,
+            "file",
+        ],
+        p,
+    );
+    assert!(!mix.status.success(), "AC1 mixing must fail closed");
+    assert!(mix.stdout.is_empty(), "AC2 mixing zero stdout");
+    let (_stderr, mix_report) = parse_cli_error_stderr(&mix.stderr);
+    assert_eq!(mix_report.error_code, "LBR-CLI-002");
+
+    let mix_json = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--ignore-rev",
+            "X",
+            "--ignore-revs-file",
+            &ignore_path,
+            "file",
+        ],
+        p,
+    );
+    assert!(!mix_json.status.success(), "mixing --json must fail");
+    assert!(mix_json.stdout.is_empty(), "mixing --json zero stdout");
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&mix_json.stderr).expect("valid JSON error on stderr");
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error_code"], "LBR-CLI-002");
+
+    // Multiple `--ignore-revs-file` fails closed (DEFER-548-04).
+    let multi = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            &ignore_path,
+            "--ignore-revs-file",
+            &ignore_path,
+            "file",
+        ],
+        p,
+    );
+    assert!(
+        !multi.status.success(),
+        "multiple --ignore-revs-file must fail"
+    );
+    assert!(
+        multi.stdout.is_empty(),
+        "multiple --ignore-revs-file zero stdout"
+    );
+
+    // AC3 & AC4: unreadable ignore-revs-file (missing path & directory) fails closed, zero stdout.
+    for unreadable in [
+        p.join("does_not_exist_ignore_file")
+            .to_string_lossy()
+            .to_string(),
+        p.to_string_lossy().to_string(),
+    ] {
+        let out = run_libra_command(&["blame", "--ignore-revs-file", &unreadable, "file"], p);
+        assert!(
+            !out.status.success(),
+            "AC3 unreadable '{unreadable}' must fail"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "AC4 unreadable '{unreadable}' zero stdout"
+        );
+
+        let jout = run_libra_command(
+            &["--json", "blame", "--ignore-revs-file", &unreadable, "file"],
+            p,
+        );
+        assert!(!jout.status.success(), "unreadable --json must fail");
+        assert!(
+            jout.stdout.is_empty(),
+            "unreadable --json zero blame stdout"
+        );
+        let jerr: serde_json::Value =
+            serde_json::from_slice(&jout.stderr).expect("valid JSON error");
+        assert_eq!(jerr["ok"], false);
+    }
+}
+
+/// B548-62 (post-B548-24 & B548-42 migration): permanent fail-closed guards for
+/// NUL bytes, invalid revisions, and missing objects inside `--ignore-revs-file`
+/// (zero stdout). Tree OID silent-skip was unlocked in B548-42 and migrated to
+/// `issue_548_ignore_file_object_kinds`.
+#[test]
+fn issue_548_ignore_file_object_guards() {
+    let (libra_repo, _git_repo, _a_oid, b_oid, _x_oid) = setup_paired_ignore_repos("sha1");
+    let p = libra_repo.path();
+
+    // AC1 & AC2: NUL byte fails closed with zero stdout.
+    let nul_path = p.join("ignore_nul");
+    let mut nul_bytes = b_oid.into_bytes();
+    nul_bytes.extend_from_slice(b"\0garbage\n");
+    fs::write(&nul_path, &nul_bytes).unwrap();
+    let nul_out = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            nul_path.to_str().unwrap(),
+            "file",
+        ],
+        p,
+    );
+    assert!(!nul_out.status.success(), "AC1 NUL byte fails closed");
+    assert!(nul_out.stdout.is_empty(), "AC2 NUL byte zero stdout");
+
+    // AC3 & AC4: invalid revision fails closed with zero stdout.
+    let bad_path = p.join("ignore_bad");
+    fs::write(&bad_path, "not-a-valid-revision\n").unwrap();
+    let bad_out = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            bad_path.to_str().unwrap(),
+            "file",
+        ],
+        p,
+    );
+    assert!(!bad_out.status.success(), "AC3 invalid rev fails closed");
+    assert!(bad_out.stdout.is_empty(), "AC4 invalid rev zero stdout");
+
+    // AC5 & AC6: missing full-length object OID fails closed with zero stdout.
+    let missing_path = p.join("ignore_missing");
+    fs::write(&missing_path, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n").unwrap();
+    let missing_out = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            missing_path.to_str().unwrap(),
+            "file",
+        ],
+        p,
+    );
+    assert!(
+        !missing_out.status.success(),
+        "AC5 missing object fails closed"
+    );
+    assert!(
+        missing_out.stdout.is_empty(),
+        "AC6 missing object zero stdout"
+    );
+}
+
+/// B548-13 (post-B548-42 migration): `--ignore-revs-file` valid file parsing —
+/// single commit matching `--ignore-rev`, multiple commits on two-line fixture
+/// matching Git, `#` comment lines (full-line and inline), and blank lines.
+/// (Annotated tag entry semantics unlocked in B548-42 → `issue_548_ignore_file_object_kinds`.)
+#[test]
+fn issue_548_ignore_file() {
+    let (libra_repo, git_repo, a_oid, b_oid, x_oid) = setup_paired_ignore_repos("sha1");
+
+    // Add a second ignored commit Y after X so we can test multi-commit ignore files.
+    let (y_l, y_g) = commit_paired_with_author(
+        libra_repo.path(),
+        git_repo.path(),
+        &[(
+            "file",
+            "line 1 reformatted in X and Y\nline 2 modified in B reformatted in X and Y\n",
+        )],
+        "AuthorY",
+        "y@example.com",
+        "Y",
+        "1700000300 +0000",
+    );
+    assert_eq!(y_l, y_g, "Y OID parity");
+
+    // AC1: single commit in file at revision X matches direct `--ignore-rev X`.
+    let single_file = libra_repo.path().join("single.ignore");
+    fs::write(&single_file, format!("{x_oid}\n")).unwrap();
+    let by_rev = run_libra_command(
+        &["blame", "--ignore-rev", "X", "X", "--", "file"],
+        libra_repo.path(),
+    );
+    let by_file = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            single_file.to_str().unwrap(),
+            "X",
+            "--",
+            "file",
+        ],
+        libra_repo.path(),
+    );
+    assert_cli_success(&by_rev, "direct --ignore-rev X");
+    assert_cli_success(&by_file, "AC1 single-commit --ignore-revs-file");
+    assert_eq!(
+        by_file.stdout, by_rev.stdout,
+        "AC1 single file == single --ignore-rev"
+    );
+
+    // AC2, AC3, AC4, AC5: multi-commit file with `#` full-line & inline comments and blank lines.
+    let multi_content = format!(
+        "# Leading comment\n\n   \t  \n{x_oid} # ignore commit X\n\n# Another comment\n  {y_l}  \n\n"
+    );
+    let l_multi_path = libra_repo.path().join("multi.ignore");
+    let g_multi_path = git_repo.path().join("multi.ignore");
+    fs::write(&l_multi_path, &multi_content).unwrap();
+    fs::write(&g_multi_path, &multi_content).unwrap();
+
+    let g_out = run_isolated_git(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            g_multi_path.to_str().unwrap(),
+            "file",
+        ],
+        git_repo.path(),
+        &[],
+    );
+    let l_out = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_multi_path.to_str().unwrap(),
+            "file",
+        ],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_out, "AC2-5 multi-commit --ignore-revs-file");
+    assert_eq!(
+        l_out.stdout,
+        g_out.stdout,
+        "AC2-5 parity mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_out.stdout),
+        String::from_utf8_lossy(&g_out.stdout)
+    );
+    let rows: Vec<&str> = std::str::from_utf8(&l_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0].starts_with(&format!("^{}", &a_oid[..7])),
+        "AC2 line 1 -> A"
+    );
+    assert!(rows[1].starts_with(&b_oid[..8]), "AC3 line 2 -> B");
+}
+
+/// B548-24: `--ignore-revs-file` validation for embedded NUL bytes
+/// (`CliInvalidArguments`, stderr contains `invalid object name:`, zero stdout,
+/// mirroring `t8013:330-339` / `ff099c5dc9`), invalid revisions, and missing objects.
+#[test]
+fn issue_548_ignore_file_validation() {
+    let (libra_repo, git_repo, _a_oid, b_oid, _x_oid) = setup_paired_ignore_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1, AC2, AC3: `printf "%s\0garbage\n" "$rev_b" >ignore_nul`
+    // Upstream Git commit `ff099c5dc9` (`t8013:330-339`) rejects embedded NUL
+    // bytes with `invalid object name:`; older Git binaries silently truncate
+    // at NUL, so assert Libra's fail-closed contract directly here.
+    let mut nul_payload = b_oid.into_bytes();
+    nul_payload.extend_from_slice(b"\0garbage\n");
+    let l_nul = lp.join("ignore_nul");
+    fs::write(&l_nul, &nul_payload).unwrap();
+
+    let l_res = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_nul.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert!(!l_res.status.success(), "AC1 NUL returns non-zero");
+    assert!(l_res.stdout.is_empty(), "AC3 NUL zero stdout");
+    let (stderr, report) = parse_cli_error_stderr(&l_res.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002", "AC1 CliInvalidArguments");
+    assert!(
+        stderr.contains("invalid object name:"),
+        "AC2 stderr must contain 'invalid object name:', got: {stderr}"
+    );
+
+    // AC4 & AC5: invalid revision in ignore file fails closed with zero stdout.
+    let l_inv = lp.join("ignore_invalid");
+    let g_inv = gp.join("ignore_invalid");
+    fs::write(&l_inv, "not_a_hex_oid\n").unwrap();
+    fs::write(&g_inv, "not_a_hex_oid\n").unwrap();
+    let g_inv_res = run_isolated_git(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            g_inv.to_str().unwrap(),
+            "file",
+        ],
+        gp,
+        &[],
+    );
+    assert!(!g_inv_res.status.success(), "git rejects invalid rev");
+    let inv_res = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_inv.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert!(
+        !inv_res.status.success(),
+        "AC4 invalid rev returns non-zero"
+    );
+    assert!(inv_res.stdout.is_empty(), "AC5 invalid rev zero stdout");
+
+    // AC6 & AC7: missing full-length object OID in ignore file fails closed with zero stdout.
+    let l_miss = lp.join("ignore_missing");
+    fs::write(&l_miss, "1111111111111111111111111111111111111111\n").unwrap();
+    let miss_res = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_miss.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert!(
+        !miss_res.status.success(),
+        "AC6 missing object returns non-zero"
+    );
+    assert!(miss_res.stdout.is_empty(), "AC7 missing object zero stdout");
+}
+
+/// B548-42: `--ignore-revs-file` non-commit object (`rev-parse X^{tree}` silently
+/// skipped per `t8013:43-47`), direct `--ignore-rev X^{tree}` rejected (`t8013:39-41`,
+/// zero stdout), and annotated tag entry in `--ignore-revs-file` aligned with a
+/// paired Git control fixture.
+#[test]
+fn issue_548_ignore_file_object_kinds() {
+    let (libra_repo, git_repo, a_oid, b_oid, _x_oid) = setup_paired_ignore_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1 (`t8013:43-47`): tree OID resolved by `rev-parse X^{tree}` in ignore file
+    // is silently accepted/skipped, matching Git byte-for-byte.
+    let tree_oid_l =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "X^{tree}"], lp).stdout)
+            .trim()
+            .to_string();
+    let tree_oid_g =
+        String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "X^{tree}"], gp, &[]).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(tree_oid_l, tree_oid_g, "X^{{tree}} OID parity");
+
+    let l_tree_file = lp.join("ignore_tree");
+    let g_tree_file = gp.join("ignore_tree");
+    fs::write(&l_tree_file, format!("{tree_oid_l}\n")).unwrap();
+    fs::write(&g_tree_file, format!("{tree_oid_g}\n")).unwrap();
+
+    let g_tree = run_isolated_git(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            g_tree_file.to_str().unwrap(),
+            "file",
+        ],
+        gp,
+        &[],
+    );
+    let l_tree = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_tree_file.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert!(
+        g_tree.status.success(),
+        "git skips tree OID in ignore-revs-file"
+    );
+    assert_cli_success(&l_tree, "AC1 libra skips tree OID in ignore-revs-file");
+    assert_eq!(
+        l_tree.stdout,
+        g_tree.stdout,
+        "AC1 tree OID skip parity:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l_tree.stdout),
+        String::from_utf8_lossy(&g_tree.stdout)
+    );
+
+    // AC2 & AC3 (`t8013:39-41`): direct `--ignore-rev X^{tree}` fails with zero stdout.
+    let g_direct_tree = run_isolated_git(&["blame", "--ignore-rev", "X^{tree}", "file"], gp, &[]);
+    let l_direct_tree = run_libra_command(&["blame", "--ignore-rev", "X^{tree}", "file"], lp);
+    assert!(
+        !g_direct_tree.status.success(),
+        "git rejects --ignore-rev X^{{tree}}"
+    );
+    assert!(
+        !l_direct_tree.status.success(),
+        "AC2 libra rejects --ignore-rev X^{{tree}}"
+    );
+    assert!(
+        l_direct_tree.stdout.is_empty(),
+        "AC3 direct --ignore-rev X^{{tree}} emits zero stdout"
+    );
+
+    // AC4: annotated tag `XT` entry in `--ignore-revs-file` matches paired Git control
+    // fixture (both annotated tag OID `rev-parse XT` and literal tag name `XT`).
+    let tag_env = [
+        ("GIT_COMMITTER_NAME", "Tagger"),
+        ("GIT_COMMITTER_EMAIL", "tagger@example.com"),
+        ("GIT_COMMITTER_DATE", "1700000250 +0000"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-a", "-m", "annotated tag X", "XT", "X"],
+            lp,
+            &tag_env,
+        ),
+        "libra tag -a XT",
+    );
+    assert!(
+        run_isolated_git(
+            &["tag", "-a", "-m", "annotated tag X", "XT", "X"],
+            gp,
+            &tag_env
+        )
+        .status
+        .success()
+    );
+    let xt_oid_l = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "XT"], lp).stdout)
+        .trim()
+        .to_string();
+    let xt_oid_g = String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "XT"], gp, &[]).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(xt_oid_l.len(), 40, "libra annotated tag XT OID length");
+    assert_eq!(xt_oid_g.len(), 40, "git annotated tag XT OID length");
+
+    let l_tag_oid_file = lp.join("ignore_tag_oid");
+    let g_tag_oid_file = gp.join("ignore_tag_oid");
+    fs::write(&l_tag_oid_file, format!("{xt_oid_l}\n")).unwrap();
+    fs::write(&g_tag_oid_file, format!("{xt_oid_g}\n")).unwrap();
+
+    let g_tag_oid = run_isolated_git(
+        &[
+            "blame",
+            "--line-porcelain",
+            "--ignore-revs-file",
+            g_tag_oid_file.to_str().unwrap(),
+            "file",
+        ],
+        gp,
+        &[],
+    );
+    let l_tag_oid = run_libra_command(
+        &[
+            "blame",
+            "--line-porcelain",
+            "--ignore-revs-file",
+            l_tag_oid_file.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert_eq!(
+        l_tag_oid.status.success(),
+        g_tag_oid.status.success(),
+        "AC4 annotated tag OID exit parity (libra stderr: {}, git stderr: {})",
+        String::from_utf8_lossy(&l_tag_oid.stderr),
+        String::from_utf8_lossy(&g_tag_oid.stderr)
+    );
+    if g_tag_oid.status.success() {
+        assert_eq!(
+            l_tag_oid.stdout,
+            g_tag_oid.stdout,
+            "AC4 annotated tag OID output parity:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l_tag_oid.stdout),
+            String::from_utf8_lossy(&g_tag_oid.stdout)
+        );
+        let headers =
+            parse_porcelain_headers(std::str::from_utf8(&l_tag_oid.stdout).expect("utf8"));
+        assert_eq!(headers[0].0, a_oid);
+        assert_eq!(headers[1].0, b_oid);
+    }
+
+    // Literal tag name `XT` (not a hex OID) in `--ignore-revs-file` is rejected by both Git & Libra.
+    let l_tag_name_file = lp.join("ignore_tag_name");
+    let g_tag_name_file = gp.join("ignore_tag_name");
+    fs::write(&l_tag_name_file, "XT\n").unwrap();
+    fs::write(&g_tag_name_file, "XT\n").unwrap();
+    let g_tag_name = run_isolated_git(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            g_tag_name_file.to_str().unwrap(),
+            "file",
+        ],
+        gp,
+        &[],
+    );
+    let l_tag_name = run_libra_command(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            l_tag_name_file.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert!(
+        !g_tag_name.status.success(),
+        "git rejects literal tag name XT in ignore file"
+    );
+    assert!(
+        !l_tag_name.status.success(),
+        "libra rejects literal tag name XT in ignore file"
+    );
+    assert!(l_tag_name.stdout.is_empty());
+}
+
+/// B548-32: `--ignore-revs-file` output contracts (`--line-porcelain` matching Git,
+/// `--json` matching human) and `--json` structured errors (zero blame stdout) for
+/// NUL byte, invalid revision, and missing object entries.
+#[test]
+fn issue_548_ignore_file_outputs() {
+    let (libra_repo, git_repo, a_oid, b_oid, x_oid) = setup_paired_ignore_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let l_valid = lp.join("valid.ignore");
+    let g_valid = gp.join("valid.ignore");
+    fs::write(&l_valid, format!("# ignore X\n{x_oid}\n")).unwrap();
+    fs::write(&g_valid, format!("# ignore X\n{x_oid}\n")).unwrap();
+
+    // AC1: `--line-porcelain` with `--ignore-revs-file` matches Git byte-for-byte.
+    let g_lp = run_isolated_git(
+        &[
+            "blame",
+            "--line-porcelain",
+            "--ignore-revs-file",
+            g_valid.to_str().unwrap(),
+            "file",
+        ],
+        gp,
+        &[],
+    );
+    let l_lp = run_libra_command(
+        &[
+            "blame",
+            "--line-porcelain",
+            "--ignore-revs-file",
+            l_valid.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_lp, "AC1 --line-porcelain --ignore-revs-file");
+    assert_eq!(l_lp.stdout, g_lp.stdout, "AC1 line-porcelain parity");
+    let headers = parse_porcelain_headers(std::str::from_utf8(&l_lp.stdout).expect("utf8"));
+    assert_eq!(headers[0].0, a_oid);
+    assert_eq!(headers[1].0, b_oid);
+
+    // AC2: `--json` with `--ignore-revs-file` matches human output source OIDs.
+    let l_json = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--ignore-revs-file",
+            l_valid.to_str().unwrap(),
+            "file",
+        ],
+        lp,
+    );
+    assert_cli_success(&l_json, "AC2 --json --ignore-revs-file");
+    let json = parse_json_stdout(&l_json);
+    let lines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["hash"], a_oid, "AC2 line 1 -> A");
+    assert_eq!(lines[1]["hash"], b_oid, "AC2 line 2 -> B");
+
+    // AC3, AC4, AC5: `--json` structured error (zero blame stdout) for NUL, invalid rev, missing object.
+    let mut nul_payload = b_oid.into_bytes();
+    nul_payload.extend_from_slice(b"\0garbage\n");
+    let nul_file = lp.join("json_nul.ignore");
+    fs::write(&nul_file, &nul_payload).unwrap();
+
+    let inv_file = lp.join("json_invalid.ignore");
+    fs::write(&inv_file, "not-a-rev\n").unwrap();
+
+    let miss_file = lp.join("json_missing.ignore");
+    fs::write(&miss_file, "2222222222222222222222222222222222222222\n").unwrap();
+
+    for (label, file_path, expected_code) in [
+        ("AC3 NUL byte", &nul_file, "LBR-CLI-002"),
+        ("AC4 invalid rev", &inv_file, "LBR-CLI-002"),
+        ("AC5 missing object", &miss_file, "LBR-CLI-003"),
+    ] {
+        let out = run_libra_command(
+            &[
+                "--json",
+                "blame",
+                "--ignore-revs-file",
+                file_path.to_str().unwrap(),
+                "file",
+            ],
+            lp,
+        );
+        assert!(!out.status.success(), "{label} must fail");
+        assert!(
+            out.stdout.is_empty(),
+            "{label} must emit zero blame stdout, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err_json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+            panic!(
+                "{label} stderr must be valid JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(err_json["ok"], false, "{label} ok=false");
+        assert_eq!(err_json["error_code"], expected_code, "{label} error code");
+    }
+}
+
+/// B548-07: `--first-parent` history walk in merge repositories (matching Git
+/// byte-for-byte), preserving default all-parent attribution, shallow boundary
+/// behavior, and missing-object fail-closed behavior.
+#[test]
+fn issue_548_first_parent() {
+    let (libra_repo, git_repo, c1_oid, main_oid, side_oid, merge_oid) = setup_paired_merge_repos();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1: merge history with `--first-parent` attributes side-branch lines to the
+    // merge commit (matching Git byte-for-byte in human and porcelain outputs).
+    for args in [
+        &["blame", "--first-parent", "file.txt"][..],
+        &["blame", "--first-parent", "--porcelain", "file.txt"][..],
+        &["blame", "--first-parent", "side_only.txt"][..],
+        &["blame", "--first-parent", "--porcelain", "side_only.txt"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert_cli_success(&l, &format!("AC1 {args:?}"));
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "AC1 {args:?} mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+
+    let fp_json = parse_json_stdout(&run_libra_command(
+        &["--json", "blame", "--first-parent", "file.txt"],
+        lp,
+    ));
+    assert_eq!(fp_json["data"]["lines"][0]["hash"], c1_oid);
+    assert_eq!(fp_json["data"]["lines"][1]["hash"], c1_oid);
+    assert_eq!(
+        fp_json["data"]["lines"][2]["hash"], merge_oid,
+        "AC1 side-branch line stays on merge commit under --first-parent"
+    );
+
+    // AC2: without `--first-parent`, existing all-parent attribution still traces
+    // side-branch lines to `side_oid`, matching Git byte-for-byte.
+    for args in [
+        &["blame", "file.txt"][..],
+        &["blame", "--porcelain", "file.txt"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert_cli_success(&l, &format!("AC2 {args:?}"));
+        assert_eq!(l.stdout, g.stdout, "AC2 {args:?} parity");
+    }
+    let default_json = parse_json_stdout(&run_libra_command(&["--json", "blame", "file.txt"], lp));
+    assert_eq!(default_json["data"]["lines"][0]["hash"], c1_oid);
+    assert_eq!(
+        default_json["data"]["lines"][2]["hash"], side_oid,
+        "AC2 without --first-parent line 3 traces to side commit"
+    );
+
+    // AC3: shallow boundary handling does not regress (marking `main_oid` shallow
+    // stops first-parent walk at `main_oid` as boundary!).
+    fs::write(lp.join(".libra/shallow"), format!("{main_oid}\n")).unwrap();
+    let shallow_out =
+        run_libra_command(&["blame", "--first-parent", "--porcelain", "file.txt"], lp);
+    assert_cli_success(&shallow_out, "AC3 --first-parent with shallow boundary");
+    let shallow_text = String::from_utf8_lossy(&shallow_out.stdout);
+    let shallow_headers = parse_porcelain_headers(&shallow_text);
+    assert_eq!(
+        shallow_headers[0].0, main_oid,
+        "AC3 shallow boundary stops first-parent walk at main_oid"
+    );
+    assert!(
+        shallow_text.contains("\nboundary\n"),
+        "AC3 shallow commit is marked boundary: {shallow_text}"
+    );
+    assert_eq!(
+        shallow_headers[2].0, merge_oid,
+        "AC3 side-branch line stays on merge commit"
+    );
+    fs::remove_file(lp.join(".libra/shallow")).unwrap();
+
+    // AC4: missing first-parent commit fails closed with RepoCorrupt (exit 128, zero stdout).
+    fs::remove_file(loose_object_path(lp, &main_oid)).expect("remove loose main parent commit");
+    let missing_parent = run_libra_command(&["blame", "--first-parent", "file.txt"], lp);
+    assert_eq!(
+        missing_parent.status.code(),
+        Some(128),
+        "AC4 missing first parent must exit 128"
+    );
+    assert!(
+        missing_parent.stdout.is_empty(),
+        "AC4 missing first parent zero stdout"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&missing_parent.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002", "AC4 RepoCorrupt");
+}
+
+/// Regression test for `--ignore-revs-file` FIFO blocking guard (Wave-U R1 P2):
+/// - A FIFO with NO writer returns promptly without blocking (`LBR-IO-001`, exit 128, zero stdout).
+/// - A FIFO WITH an open writer returns promptly without blocking (`LBR-IO-001`, exit 128, zero stdout).
+/// - A symlink to a FIFO returns promptly without blocking (`LBR-IO-001`, exit 128, zero stdout).
+/// - A symlink pointing to a regular `--ignore-revs-file` continues to work and matches the regular file.
+#[cfg(unix)]
+#[test]
+fn issue_548_ignore_file_rejects_fifo_and_follows_regular_symlink() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        time::{Duration, Instant},
+    };
+
+    let (libra_repo, _git_repo, a_oid, b_oid, x_oid) = setup_paired_ignore_repos("sha1");
+    let lp = libra_repo.path();
+
+    let run_with_timeout = |args: &[&str], label: &str| -> std::process::Output {
+        let mut child = spawn_libra_command_with_env(args, lp, &[]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().expect("try_wait on libra blame").is_some() {
+                return child
+                    .wait_with_output()
+                    .expect("collect output after prompt exit");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label}: libra blame hung past 10s timeout on FIFO");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // 1. Real FIFO with NO writer.
+    let fifo_path = lp.join("ignore_no_writer.fifo");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("c_fifo");
+    // SAFETY: `c_fifo` is a valid NUL-terminated path and `mkfifo` only creates the test FIFO.
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    let fifo_str = fifo_path.to_str().expect("utf8 fifo path");
+
+    let fifo_out = run_with_timeout(
+        &["blame", "--ignore-revs-file", fifo_str, "file"],
+        "FIFO without writer (text)",
+    );
+    assert_eq!(
+        fifo_out.status.code(),
+        Some(128),
+        "FIFO without writer must exit 128"
+    );
+    assert!(
+        fifo_out.stdout.is_empty(),
+        "FIFO without writer must emit zero stdout"
+    );
+    let (stderr, report) = parse_cli_error_stderr(&fifo_out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-001");
+    assert!(
+        stderr.contains("not a regular file"),
+        "expected 'not a regular file' in stderr, got: {stderr}"
+    );
+
+    let fifo_json = run_with_timeout(
+        &["--json", "blame", "--ignore-revs-file", fifo_str, "file"],
+        "FIFO without writer (JSON)",
+    );
+    assert_eq!(fifo_json.status.code(), Some(128));
+    assert!(fifo_json.stdout.is_empty());
+    let jerr: serde_json::Value =
+        serde_json::from_slice(&fifo_json.stderr).expect("valid JSON error on stderr");
+    assert_eq!(jerr["ok"], false);
+    assert_eq!(jerr["error_code"], "LBR-IO-001");
+
+    // 2. Symlink pointing to the FIFO must also fail promptly without blocking.
+    let fifo_link = lp.join("link_to_fifo.ignore");
+    std::os::unix::fs::symlink(&fifo_path, &fifo_link).expect("symlink to fifo");
+    let fifo_link_out = run_with_timeout(
+        &[
+            "blame",
+            "--ignore-revs-file",
+            fifo_link.to_str().expect("utf8 fifo link"),
+            "file",
+        ],
+        "symlink to FIFO",
+    );
+    assert_eq!(fifo_link_out.status.code(), Some(128));
+    assert!(fifo_link_out.stdout.is_empty());
+    let (_stderr, link_report) = parse_cli_error_stderr(&fifo_link_out.stderr);
+    assert_eq!(link_report.error_code, "LBR-IO-001");
+
+    // 3. FIFO WITH an open writer holding the pipe open must NOT block waiting for EOF.
+    let _writer_guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo_path)
+        .expect("open fifo rw nonblock");
+    let fifo_writer_out = run_with_timeout(
+        &["blame", "--ignore-revs-file", fifo_str, "file"],
+        "FIFO with active writer",
+    );
+    assert_eq!(fifo_writer_out.status.code(), Some(128));
+    assert!(fifo_writer_out.stdout.is_empty());
+    let (_stderr, writer_report) = parse_cli_error_stderr(&fifo_writer_out.stderr);
+    assert_eq!(writer_report.error_code, "LBR-IO-001");
+
+    // 4. Symlink pointing to a regular ignore-revs file MUST continue to work.
+    let regular_file = lp.join("regular.ignore");
+    fs::write(&regular_file, format!("{x_oid}\n")).expect("write regular ignore file");
+    let regular_link = lp.join("link_to_regular.ignore");
+    std::os::unix::fs::symlink(&regular_file, &regular_link).expect("symlink to regular file");
+
+    let by_regular = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--ignore-revs-file",
+            regular_file.to_str().expect("utf8 regular"),
+            "file",
+        ],
+        lp,
+    );
+    let by_symlink = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--ignore-revs-file",
+            regular_link.to_str().expect("utf8 regular link"),
+            "file",
+        ],
+        lp,
+    );
+    assert_cli_success(&by_regular, "regular ignore-revs-file");
+    assert_cli_success(&by_symlink, "symlink to regular ignore-revs-file");
+    assert_eq!(
+        by_symlink.stdout, by_regular.stdout,
+        "symlink to regular ignore-revs-file must match regular file"
+    );
+    let parsed = parse_json_stdout(&by_symlink);
+    let lines = parsed["data"]["lines"].as_array().expect("lines");
+    assert_eq!(lines[0]["hash"], a_oid);
+    assert_eq!(lines[1]["hash"], b_oid);
+}
+
+/// Regression test for ignored-revision hunk fingerprint budgets (Wave-U R1 P1):
+/// - An ignored replacement hunk containing a line > 64 KiB fails closed with
+///   `LBR-REPO-003` (exit 128, zero stdout, structured JSON error under `--json`)
+///   before allocating fingerprint vectors, while narrowing with `-L` to an
+///   unaffected hunk succeeds.
+/// - An ignored replacement hunk whose lines are each < 64 KiB but whose aggregate
+///   bytes across both hunk sides exceed 4 MiB also fails closed cleanly.
+#[test]
+fn issue_548_ignore_hunk_fingerprint_budget_fails_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let p = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Budget Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "budget@example.com"], p),
+        "config user.email",
+    );
+
+    // Build commit A:
+    // - `long_line.txt`: line 1 short, line 2 anchor, line 3 = 70 KiB (> 64 KiB cap)
+    // - `big_hunk.txt`: 50 lines * ~45 KiB (~2.25 MiB per side -> ~4.5 MiB total > 4 MiB cap)
+    let long_a = format!(
+        "short line original\nanchor unchanged\n{}\n",
+        "a".repeat(70 * 1024)
+    );
+    let mut big_a = String::with_capacity(50 * 46 * 1024);
+    for i in 0..50 {
+        big_a.push_str(&format!("orig-{i:02}-"));
+        big_a.push_str(&"x".repeat(45 * 1024));
+        big_a.push('\n');
+    }
+    fs::write(p.join("long_line.txt"), &long_a).expect("write long_line A");
+    fs::write(p.join("big_hunk.txt"), &big_a).expect("write big_hunk A");
+    assert_cli_success(
+        &run_libra_command(&["add", "long_line.txt", "big_hunk.txt"], p),
+        "add A",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit A", "--no-verify"], p),
+        "commit A",
+    );
+    let a_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Build commit X modifying both files in place.
+    let long_x = format!(
+        "short line reformatted\nanchor unchanged\n{}\n",
+        "b".repeat(70 * 1024)
+    );
+    let mut big_x = String::with_capacity(50 * 46 * 1024);
+    for i in 0..50 {
+        big_x.push_str(&format!("edit-{i:02}-"));
+        big_x.push_str(&"y".repeat(45 * 1024));
+        big_x.push('\n');
+    }
+    fs::write(p.join("long_line.txt"), &long_x).expect("write long_line X");
+    fs::write(p.join("big_hunk.txt"), &big_x).expect("write big_hunk X");
+    assert_cli_success(
+        &run_libra_command(&["add", "long_line.txt", "big_hunk.txt"], p),
+        "add X",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit X", "--no-verify"], p),
+        "commit X",
+    );
+    let x_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Oversized single line (> 64 KiB) fails closed with LBR-REPO-003, exit 128, zero stdout.
+    for (label, args) in [
+        (
+            "long line text",
+            &["blame", "--ignore-rev", &x_oid, "long_line.txt"][..],
+        ),
+        (
+            "big hunk text",
+            &["blame", "--ignore-rev", &x_oid, "big_hunk.txt"][..],
+        ),
+    ] {
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(128), "{label} must exit 128");
+        assert!(out.stdout.is_empty(), "{label} must emit zero stdout");
+        let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-REPO-003",
+            "{label} RepoStateInvalid"
+        );
+    }
+
+    for (label, file) in [
+        ("long line json", "long_line.txt"),
+        ("big hunk json", "big_hunk.txt"),
+    ] {
+        let jout = run_libra_command(&["--json", "blame", "--ignore-rev", &x_oid, file], p);
+        assert_eq!(jout.status.code(), Some(128), "{label} must exit 128");
+        assert!(jout.stdout.is_empty(), "{label} must emit zero stdout");
+        let jerr: serde_json::Value =
+            serde_json::from_slice(&jout.stderr).expect("valid JSON error on stderr");
+        assert_eq!(jerr["ok"], false);
+        assert_eq!(jerr["error_code"], "LBR-REPO-003");
+    }
+
+    // 2. Narrowing `-L 1,1` to the unaffected short-line hunk succeeds and attributes line 1 to A.
+    let narrowed = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--ignore-rev",
+            &x_oid,
+            "-L",
+            "1,1",
+            "long_line.txt",
+        ],
+        p,
+    );
+    assert_cli_success(&narrowed, "narrowed -L 1,1 must succeed");
+    let json = parse_json_stdout(&narrowed);
+    let lines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["hash"], a_oid, "line 1 attributes back to A");
 }
