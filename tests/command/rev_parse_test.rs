@@ -2231,16 +2231,20 @@ fn describe_suffix_inside_the_refs_tags_namespace() {
         "AC3: the literal tag wins"
     );
 
-    // AC5: a local branch literally named `refs/tags/<describe>` is found by the
-    // complete-name lookup.
+    // AC5 (updated for SY-14): non-canonical `Branch` rows named `refs/tags/*`
+    // are forbidden by SY-14; a literal lightweight tag at `refs/tags/<describe>`
+    // pointing to `c2` wins over the describe suffix pointing to `c1`.
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
     assert_cli_success(
-        &run_libra_command(&["branch", &format!("refs/tags/dw-1-g{short}"), &c1], p),
-        "literal branch",
+        &run_libra_command(&["tag", &format!("dw-1-g{short}"), &c2], p),
+        "literal lightweight tag",
     );
     assert_eq!(
         resolve(&format!("refs/tags/dw-1-g{short}")),
-        c1,
-        "AC5: the complete-name branch lookup wins"
+        c2,
+        "AC5: the literal tag lookup wins over describe suffix"
     );
 }
 

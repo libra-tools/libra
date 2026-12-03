@@ -453,6 +453,31 @@ pub struct BridgePublicationRecord {
     pub phase: BridgePublicationPhase,
 }
 
+/// One compare-and-swap reference mutation inside [`GitStore::update_refs_cas_batch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefCasBatchOp {
+    /// Target reference key to mutate or delete.
+    pub key: RefKey,
+    /// Expected prior target (`None` => ref must not currently exist).
+    pub expected: Option<RefTarget>,
+    /// New target (`None` => delete the ref).
+    pub new_target: Option<RefTarget>,
+    /// Reflog entries appended atomically in the same transaction.
+    pub reflogs: Vec<ReflogWrite>,
+}
+
+/// Atomic outcome of [`GitStore::update_refs_cas_batch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefBatchCasOutcome {
+    /// Every operation in the batch passed CAS and committed atomically.
+    Applied,
+    /// Operation at `index` failed compare-and-swap; the entire batch rolled back.
+    CasConflict {
+        index: usize,
+        actual: Option<RefTarget>,
+    },
+}
+
 /// Request to atomically rename a local branch (`old_name -> new_name`),
 /// migrate its reflog, and re-point the current worktree's symbolic `HEAD`
 /// inside a single storage write transaction.
@@ -1003,10 +1028,16 @@ pub(crate) fn validate_ref_key(key: &RefKey) -> StorageResult<()> {
             Ok(())
         }
         RefKey::RemoteHead { remote } => validate_non_empty_identifier(remote, "remote"),
-        RefKey::LocalBranch { name } => validate_non_empty_identifier(name, "branch name"),
+        RefKey::LocalBranch { name } => {
+            validate_non_empty_identifier(name, "branch name")?;
+            crate::internal::branch::validate_branch_storage_name(name, None)
+                .map_err(|detail| StorageBackendError::BackendInternal { detail })
+        }
         RefKey::RemoteBranch { remote, name } => {
             validate_non_empty_identifier(remote, "remote")?;
-            validate_non_empty_identifier(name, "branch name")
+            validate_non_empty_identifier(name, "branch name")?;
+            crate::internal::branch::validate_branch_storage_name(name, Some(remote))
+                .map_err(|detail| StorageBackendError::BackendInternal { detail })
         }
         RefKey::Tag { name } => validate_non_empty_identifier(name, "tag name"),
     }
@@ -1402,6 +1433,17 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         new_target: Option<&RefTarget>,
         reflogs: &[ReflogWrite],
     ) -> StorageResult<RefCasOutcome>;
+
+    /// Atomically compare-and-swap a batch of reference mutations and their
+    /// accompanying reflogs inside ONE single storage write transaction.
+    ///
+    /// If ANY operation fails CAS (`RefBatchCasOutcome::CasConflict`) or any
+    /// storage/SY-14/D/F constraint fails, the entire write transaction is
+    /// aborted with ZERO persisted ref or reflog mutations.
+    async fn update_refs_cas_batch_atomic(
+        &self,
+        ops: &[RefCasBatchOp],
+    ) -> StorageResult<RefBatchCasOutcome>;
 
     /// Atomically compare `key` against `expected` (and, when
     /// `expected_ref_gen` is `Some(want_gen)`, also require the per-ref
@@ -6981,6 +7023,385 @@ mod tests {
             assert!(
                 err.to_string().contains("SY-14 guard"),
                 "expected SY-14 guard error for direct {conflicting_direct}, got: {err}"
+            );
+        }
+
+        // SY-14 remote branch duplicate short + full exclusivity on Redb.
+        let short_remote = RefKey::RemoteBranch {
+            remote: "origin".to_string(),
+            name: "main".to_string(),
+        };
+        let full_remote = RefKey::RemoteBranch {
+            remote: "origin".to_string(),
+            name: "refs/remotes/origin/main".to_string(),
+        };
+        store
+            .update_ref_cas(&short_remote, None, Some(&RefTarget::Direct(oid(303))), &[])
+            .await
+            .expect("seed short remote branch");
+        let dup_err = store
+            .update_ref_cas(&full_remote, None, Some(&RefTarget::Direct(oid(304))), &[])
+            .await
+            .expect_err("SY-14 must reject duplicate full remote branch when short exists");
+        assert!(
+            dup_err.to_string().contains("SY-14 guard"),
+            "expected SY-14 guard error for duplicate remote branch, got: {dup_err}"
+        );
+
+        // High-level Branch helper updates the existing short row in place when
+        // called with the full ref name, and finds/deletes via either spelling.
+        crate::internal::branch::Branch::update_branch_with_store(
+            &store,
+            "refs/remotes/origin/main",
+            &oid(305),
+            Some("origin"),
+        )
+        .await
+        .expect("Branch::update_branch_with_store updates existing short row via full name");
+        let found_short = crate::internal::branch::Branch::find_branch_result_with_store(
+            &store,
+            "main",
+            Some("origin"),
+        )
+        .await
+        .expect("find via short name")
+        .expect("row present via short name");
+        let found_full = crate::internal::branch::Branch::find_branch_result_with_store(
+            &store,
+            "refs/remotes/origin/main",
+            Some("origin"),
+        )
+        .await
+        .expect("find via full name")
+        .expect("row present via full name");
+        assert_eq!(found_short.commit.to_string(), oid(305));
+        assert_eq!(found_full.commit.to_string(), oid(305));
+        assert_eq!(
+            crate::internal::branch::Branch::list_branches_result_with_store(
+                &store,
+                Some("origin")
+            )
+            .await
+            .expect("list origin branches")
+            .len(),
+            1
+        );
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    async fn sy14_malformed_branch_names_and_atomic_batch_cas_parity() {
+        use tempfile::tempdir;
+
+        let sq_dir = tempdir().expect("sqlite dir");
+        let rb_dir = tempdir().expect("redb dir");
+        let sq_store = SqliteGitStore::create(&sq_dir.path().join("libra.db"))
+            .await
+            .expect("create sqlite git store");
+        let rb_store =
+            RedbGitStore::create(rb_dir.path().join("git.redb")).expect("create redb git store");
+        let stores: [&dyn GitStore; 2] = [&sq_store, &rb_store];
+
+        let bad_remote_names = [
+            "refs/heads/main",
+            "refs/remotes/other/main",
+            "refs/remotes/origin/refs/heads/main",
+            "refs/remotes/origin//main",
+            "refs/remotes/origin/",
+            "refs/remotes/origin/feature..bad",
+            "refs/remotes/origin/.hidden",
+            "refs/remotes/origin/bad name",
+            "refs/remotes/origin/topic.lock",
+            "refs/remotes/origin/a@{0}",
+            "feature..bad",
+            ".hidden",
+            "bad name",
+            "topic.lock",
+            "a@{0}",
+            "/main",
+            "main/",
+            "a//b",
+        ];
+        let bad_local_names = [
+            "refs/heads/main",
+            "refs/tags/v1",
+            "a//b",
+            "/topic",
+            "topic/",
+            "feature..bad",
+            ".hidden",
+            "bad name",
+            "topic.lock",
+            "a@{0}",
+        ];
+        for store in stores {
+            for bad in bad_remote_names {
+                assert!(
+                    crate::internal::branch::Branch::find_branch_result_with_store(
+                        store,
+                        bad,
+                        Some("origin"),
+                    )
+                    .await
+                    .expect("probe on malformed remote name returns Ok(None) without hitting store")
+                    .is_none(),
+                    "Branch::find_branch_result_with_store must treat malformed '{bad}' as absent"
+                );
+                assert!(
+                    crate::internal::branch::Branch::update_branch_with_store(
+                        store,
+                        bad,
+                        &oid(401),
+                        Some("origin"),
+                    )
+                    .await
+                    .is_err(),
+                    "Branch::update_branch_with_store must reject malformed '{bad}'"
+                );
+                assert!(
+                    crate::internal::branch::Branch::delete_branch_result_with_store(
+                        store,
+                        bad,
+                        Some("origin"),
+                    )
+                    .await
+                    .is_err(),
+                    "Branch::delete_branch_result_with_store must reject malformed '{bad}'"
+                );
+                let key = RefKey::RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: bad.to_string(),
+                };
+                assert!(
+                    store.get_ref(&key).await.is_err(),
+                    "GitStore::get_ref must reject malformed remote branch '{bad}'"
+                );
+                assert!(
+                    store
+                        .update_ref_cas(&key, None, Some(&RefTarget::Direct(oid(402))), &[])
+                        .await
+                        .is_err(),
+                    "GitStore::update_ref_cas insert must reject malformed remote branch '{bad}'"
+                );
+                assert!(
+                    store.update_ref_cas(&key, None, None, &[]).await.is_err(),
+                    "GitStore::update_ref_cas delete must reject malformed remote branch '{bad}'"
+                );
+            }
+
+            // Malformed / Git-invalid LocalBranch names rejected before lookup, write, and delete.
+            for bad_local in bad_local_names {
+                assert!(
+                    crate::internal::branch::Branch::find_branch_result_with_store(
+                        store, bad_local, None,
+                    )
+                    .await
+                    .expect("probe on malformed local name returns Ok(None) without hitting store")
+                    .is_none(),
+                    "Branch::find_branch_result_with_store must treat malformed local '{bad_local}' as absent"
+                );
+                assert!(
+                    crate::internal::branch::Branch::update_branch_with_store(
+                        store,
+                        bad_local,
+                        &oid(403),
+                        None,
+                    )
+                    .await
+                    .is_err(),
+                    "Branch::update_branch_with_store must reject malformed local '{bad_local}'"
+                );
+                assert!(
+                    crate::internal::branch::Branch::delete_branch_result_with_store(
+                        store, bad_local, None,
+                    )
+                    .await
+                    .is_err(),
+                    "Branch::delete_branch_result_with_store must reject malformed local '{bad_local}'"
+                );
+                let key = RefKey::LocalBranch {
+                    name: bad_local.to_string(),
+                };
+                assert!(
+                    store.get_ref(&key).await.is_err(),
+                    "GitStore::get_ref must reject malformed local branch '{bad_local}'"
+                );
+                assert!(
+                    store
+                        .update_ref_cas(&key, None, Some(&RefTarget::Direct(oid(403))), &[])
+                        .await
+                        .is_err(),
+                    "GitStore::update_ref_cas insert must reject malformed local branch '{bad_local}'"
+                );
+                assert!(
+                    store.update_ref_cas(&key, None, None, &[]).await.is_err(),
+                    "GitStore::update_ref_cas delete must reject malformed local branch '{bad_local}'"
+                );
+            }
+
+            // Legacy URL remotes with valid branch suffixes still succeed identically.
+            let url_remote = "ssh://git.example.com/org/repo.git";
+            crate::internal::branch::Branch::update_branch_with_store(
+                store,
+                &format!("refs/remotes/{url_remote}/main"),
+                &oid(409),
+                Some(url_remote),
+            )
+            .await
+            .expect("URL remote with valid branch suffix must succeed");
+            assert!(
+                crate::internal::branch::Branch::find_branch_result_with_store(
+                    store,
+                    "main",
+                    Some(url_remote),
+                )
+                .await
+                .expect("find URL remote branch")
+                .is_some()
+            );
+
+            // Atomic `update_refs_cas_batch_atomic`: a conflict on op 1 rolls back op 0 completely.
+            let k0 = RefKey::Tag {
+                name: "refs/tags/atomic-ok".to_string(),
+            };
+            let k1 = RefKey::Tag {
+                name: "refs/tags/atomic-conflict".to_string(),
+            };
+            let batch_outcome = store
+                .update_refs_cas_batch_atomic(&[
+                    RefCasBatchOp {
+                        key: k0.clone(),
+                        expected: None,
+                        new_target: Some(RefTarget::Direct(oid(410))),
+                        reflogs: vec![],
+                    },
+                    RefCasBatchOp {
+                        key: k1.clone(),
+                        expected: Some(RefTarget::Direct(oid(411))),
+                        new_target: Some(RefTarget::Direct(oid(412))),
+                        reflogs: vec![],
+                    },
+                ])
+                .await
+                .expect("batch returns CasConflict outcome");
+            assert_eq!(
+                batch_outcome,
+                RefBatchCasOutcome::CasConflict {
+                    index: 1,
+                    actual: None,
+                }
+            );
+            assert_eq!(
+                store.get_ref(&k0).await.expect("op 0 must be rolled back"),
+                None
+            );
+        }
+
+        // Directly verify SQLite `Branch::*_with_conn` and the `2026120302`
+        // database trigger reject malformed/Git-invalid local and remote rows.
+        use sea_orm::{ConnectionTrait, Statement};
+        let conn = crate::internal::db::schema::establish_connection_for_role(
+            sq_dir
+                .path()
+                .join("libra.db")
+                .to_str()
+                .expect("utf8 db path"),
+            crate::internal::db::schema::DatabaseRole::Repository,
+        )
+        .await
+        .expect("reopen sqlite db");
+        let backend = conn.get_database_backend();
+        // Seed valid local and remote Branch rows to exercise the SQLite
+        // `AFTER UPDATE` SY-14 trigger directly via raw SQL `UPDATE`.
+        crate::internal::branch::Branch::update_branch_with_conn(
+            &conn,
+            "sy14-valid-local",
+            &oid(422),
+            None,
+        )
+        .await
+        .expect("seed valid local branch for UPDATE trigger test");
+        crate::internal::branch::Branch::update_branch_with_conn(
+            &conn,
+            "sy14-valid-remote",
+            &oid(423),
+            Some("origin"),
+        )
+        .await
+        .expect("seed valid remote branch for UPDATE trigger test");
+
+        for bad_local in bad_local_names {
+            assert!(
+                crate::internal::branch::Branch::update_branch_with_conn(
+                    &conn,
+                    bad_local,
+                    &oid(420),
+                    None,
+                )
+                .await
+                .is_err(),
+                "SQLite Branch::update_branch_with_conn must reject '{bad_local}'"
+            );
+            let trigger_err = conn
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, NULL)",
+                    [bad_local.into(), oid(420).into()],
+                ))
+                .await
+                .expect_err("SQLite SY-14 INSERT trigger must reject malformed local Branch");
+            assert!(
+                trigger_err.to_string().contains("SY-14 guard"),
+                "expected SY-14 INSERT trigger error for local '{bad_local}', got: {trigger_err}"
+            );
+            let update_trigger_err = conn
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "UPDATE reference SET name = ? WHERE name = 'sy14-valid-local' AND kind = 'Branch' AND remote IS NULL",
+                    [bad_local.into()],
+                ))
+                .await
+                .expect_err("SQLite SY-14 UPDATE trigger must reject malformed local Branch");
+            assert!(
+                update_trigger_err.to_string().contains("SY-14 guard"),
+                "expected SY-14 UPDATE trigger error for local '{bad_local}', got: {update_trigger_err}"
+            );
+        }
+        for bad_remote in bad_remote_names {
+            assert!(
+                crate::internal::branch::Branch::update_branch_with_conn(
+                    &conn,
+                    bad_remote,
+                    &oid(421),
+                    Some("origin"),
+                )
+                .await
+                .is_err(),
+                "SQLite Branch::update_branch_with_conn must reject remote '{bad_remote}'"
+            );
+            let trigger_err = conn
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO reference (name, kind, \"commit\", remote) VALUES (?, 'Branch', ?, 'origin')",
+                    [bad_remote.into(), oid(421).into()],
+                ))
+                .await
+                .expect_err("SQLite SY-14 INSERT trigger must reject malformed remote Branch");
+            assert!(
+                trigger_err.to_string().contains("SY-14 guard"),
+                "expected SY-14 INSERT trigger error for remote '{bad_remote}', got: {trigger_err}"
+            );
+            let update_trigger_err = conn
+                .execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "UPDATE reference SET name = ? WHERE name = 'sy14-valid-remote' AND kind = 'Branch' AND remote = 'origin'",
+                    [bad_remote.into()],
+                ))
+                .await
+                .expect_err("SQLite SY-14 UPDATE trigger must reject malformed remote Branch");
+            assert!(
+                update_trigger_err.to_string().contains("SY-14 guard"),
+                "expected SY-14 UPDATE trigger error for remote '{bad_remote}', got: {update_trigger_err}"
             );
         }
     }

@@ -327,6 +327,128 @@ where
     }
 }
 
+/// Validate a `reference` `Branch` row name against SY-09 / SY-14 canonical
+/// invariants and Git `check-ref-format` rules (mirroring `2026120301` and
+/// `2026120302` across SQLite and Redb).
+pub fn validate_branch_storage_name(branch_name: &str, remote: Option<&str>) -> Result<(), String> {
+    if branch_name.is_empty() {
+        return Err(
+            "SY-14 guard: non-canonical Branch refname is forbidden in reference".to_string(),
+        );
+    }
+    match remote {
+        None => {
+            if branch_name.starts_with("refs/heads/") || branch_name.starts_with("refs/tags/") {
+                return Err(
+                    "SY-14 guard: non-canonical Branch refname is forbidden in reference"
+                        .to_string(),
+                );
+            }
+            let valid = if branch_name.starts_with("refs/") {
+                crate::utils::util::is_valid_refname(branch_name)
+            } else {
+                crate::utils::util::is_valid_refname(&format!("refs/heads/{branch_name}"))
+            };
+            if !valid {
+                return Err(
+                    "SY-14 guard: non-canonical Branch refname is forbidden in reference"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        Some(r) => remote_branch_name_variants(branch_name, r).map(|_| ()),
+    }
+}
+
+/// Validate and normalize a remote-tracking branch name for `remote`, returning
+/// `(canonical_short_name, full_ref_name)`.
+///
+/// - `"refs/remotes/<remote>/<short>"` -> `Ok(("<short>", "refs/remotes/<remote>/<short>"))`
+/// - `"<short>"` (not starting with `"refs/"`) -> `Ok(("<short>", "refs/remotes/<remote>/<short>"))`
+/// - Any malformed or Git-invalid spelling (`refs/heads/*`, mismatched remote,
+///   nested `refs/` suffix, `..`, `.hidden`, spaces, control chars, `.lock`,
+///   `@{`, `:`, `\`, `~`, `^`, `?`, `*`, `[`, leading/trailing `/`, `//`, or
+///   empty) returns `Err("SY-14 guard: non-canonical Branch refname is forbidden in reference")`
+///   so both SQLite and Redb reject invalid names before lookup or mutation.
+pub fn remote_branch_name_variants(
+    branch_name: &str,
+    remote: &str,
+) -> Result<(String, String), String> {
+    if remote.trim().is_empty() || branch_name.is_empty() {
+        return Err(
+            "SY-14 guard: non-canonical Branch refname is forbidden in reference".to_string(),
+        );
+    }
+    let prefix = format!("refs/remotes/{remote}/");
+    let (short, full) = if let Some(short) = branch_name.strip_prefix(&prefix) {
+        if short.starts_with("refs/") {
+            return Err(
+                "SY-14 guard: non-canonical Branch refname is forbidden in reference".to_string(),
+            );
+        }
+        (short.to_string(), branch_name.to_string())
+    } else if branch_name.starts_with("refs/") {
+        return Err(
+            "SY-14 guard: non-canonical Branch refname is forbidden in reference".to_string(),
+        );
+    } else {
+        (branch_name.to_string(), format!("{prefix}{branch_name}"))
+    };
+    if !crate::utils::util::is_valid_refname(&format!("refs/heads/{short}")) {
+        return Err(
+            "SY-14 guard: non-canonical Branch refname is forbidden in reference".to_string(),
+        );
+    }
+    Ok((short, full))
+}
+
+async fn resolve_branch_key_with_store(
+    store: &dyn crate::storage::GitStore,
+    branch_name: &str,
+    remote: Option<&str>,
+) -> Result<(crate::storage::RefKey, Option<crate::storage::RefTarget>), BranchStoreError> {
+    let Some(r) = remote else {
+        validate_branch_storage_name(branch_name, None).map_err(BranchStoreError::Query)?;
+        let key = crate::storage::RefKey::LocalBranch {
+            name: branch_name.to_string(),
+        };
+        let target = store
+            .get_ref(&key)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        return Ok((key, target));
+    };
+
+    let (short, full) =
+        remote_branch_name_variants(branch_name, r).map_err(BranchStoreError::Query)?;
+    let short_key = crate::storage::RefKey::RemoteBranch {
+        remote: r.to_string(),
+        name: short,
+    };
+    let short_target = store
+        .get_ref(&short_key)
+        .await
+        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+    let full_key = crate::storage::RefKey::RemoteBranch {
+        remote: r.to_string(),
+        name: full.clone(),
+    };
+    let full_target = store
+        .get_ref(&full_key)
+        .await
+        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+    match (short_target, full_target) {
+        (Some(_), Some(_)) => Err(BranchStoreError::Corrupt {
+            name: full,
+            detail: "duplicate short and full remote branch rows in reference store".to_string(),
+        }),
+        (Some(target), None) => Ok((short_key, Some(target))),
+        (None, Some(target)) => Ok((full_key, Some(target))),
+        (None, None) => Ok((short_key, None)),
+    }
+}
+
 async fn query_reference_with_conn<C>(
     db: &C,
     branch_name: &str,
@@ -335,15 +457,30 @@ async fn query_reference_with_conn<C>(
 where
     C: ConnectionTrait,
 {
-    reference::Entity::find()
-        .filter(reference::Column::Name.eq(branch_name))
+    let Some(remote) = remote else {
+        validate_branch_storage_name(branch_name, None).map_err(DbErr::Custom)?;
+        return reference::Entity::find()
+            .filter(reference::Column::Name.eq(branch_name))
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_null())
+            .one(db)
+            .await;
+    };
+
+    let (short, full) = remote_branch_name_variants(branch_name, remote).map_err(DbErr::Custom)?;
+    let mut rows = reference::Entity::find()
         .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
-        .filter(match remote {
-            Some(remote) => reference::Column::Remote.eq(remote),
-            None => reference::Column::Remote.is_null(),
-        })
-        .one(db)
-        .await
+        .filter(reference::Column::Remote.eq(remote))
+        .filter(reference::Column::Name.is_in([short, full.clone()]))
+        .all(db)
+        .await?;
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(rows.pop()),
+        _ => Err(DbErr::Custom(format!(
+            "corrupt reference table: duplicate short and full remote branch rows for '{full}'"
+        ))),
+    }
 }
 
 /// Maximum number of retry attempts when SQLite reports `database is locked`.
@@ -647,20 +784,12 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<bool, BranchStoreError> {
-        let key = match remote {
-            Some(r) => crate::storage::RefKey::RemoteBranch {
-                remote: r.to_string(),
-                name: branch_name.to_string(),
-            },
-            None => crate::storage::RefKey::LocalBranch {
-                name: branch_name.to_string(),
-            },
-        };
-        store
-            .get_ref(&key)
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(false);
+        }
+        resolve_branch_key_with_store(store, branch_name, remote)
             .await
-            .map(|opt| opt.is_some())
-            .map_err(|err| BranchStoreError::Query(err.to_string()))
+            .map(|(_, opt)| opt.is_some())
     }
 
     pub async fn find_branch_result_with_store(
@@ -668,33 +797,29 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<Option<Self>, BranchStoreError> {
-        let key = match remote {
-            Some(r) => crate::storage::RefKey::RemoteBranch {
-                remote: r.to_string(),
-                name: branch_name.to_string(),
-            },
-            None => crate::storage::RefKey::LocalBranch {
-                name: branch_name.to_string(),
-            },
-        };
-        let Some(target) = store
-            .get_ref(&key)
-            .await
-            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(None);
+        }
+        let (key, Some(target)) = resolve_branch_key_with_store(store, branch_name, remote).await?
         else {
             return Ok(None);
+        };
+        let resolved_name = match &key {
+            crate::storage::RefKey::LocalBranch { name }
+            | crate::storage::RefKey::RemoteBranch { name, .. } => name.clone(),
+            _ => branch_name.to_string(),
         };
         match target {
             crate::storage::RefTarget::Direct(commit_str) => {
                 let commit =
                     crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
                         BranchStoreError::Corrupt {
-                            name: branch_name.to_string(),
+                            name: resolved_name.clone(),
                             detail: err.to_string(),
                         }
                     })?;
                 Ok(Some(Self {
-                    name: branch_name.to_string(),
+                    name: resolved_name,
                     commit,
                     remote: remote.map(ToOwned::to_owned),
                 }))
@@ -738,6 +863,7 @@ impl Branch {
         commit_hash: &str,
         remote: Option<&str>,
     ) -> Result<(), BranchStoreError> {
+        validate_branch_storage_name(branch_name, remote).map_err(BranchStoreError::Query)?;
         if remote.is_none() {
             let scope = crate::internal::worktree_scope::WorktreeScope::current();
             if let Some(other) =
@@ -754,21 +880,9 @@ impl Branch {
                 });
             }
         }
-        let key = match remote {
-            Some(r) => crate::storage::RefKey::RemoteBranch {
-                remote: r.to_string(),
-                name: branch_name.to_string(),
-            },
-            None => crate::storage::RefKey::LocalBranch {
-                name: branch_name.to_string(),
-            },
-        };
         let target = crate::storage::RefTarget::Direct(commit_hash.to_string());
         for _ in 0..8 {
-            let current = store
-                .get_ref(&key)
-                .await
-                .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+            let (key, current) = resolve_branch_key_with_store(store, branch_name, remote).await?;
             match store
                 .update_ref_cas(&key, current.as_ref(), Some(&target), &[])
                 .await
@@ -789,15 +903,10 @@ impl Branch {
         commit_hash: &str,
         remote: Option<&str>,
     ) -> Result<(), BranchStoreError> {
-        let key = match remote {
-            Some(r) => crate::storage::RefKey::RemoteBranch {
-                remote: r.to_string(),
-                name: branch_name.to_string(),
-            },
-            None => crate::storage::RefKey::LocalBranch {
-                name: branch_name.to_string(),
-            },
-        };
+        let (key, existing) = resolve_branch_key_with_store(store, branch_name, remote).await?;
+        if existing.is_some() {
+            return Err(BranchStoreError::AlreadyExists(branch_name.to_string()));
+        }
         let target = crate::storage::RefTarget::Direct(commit_hash.to_string());
         match store
             .update_ref_cas(&key, None, Some(&target), &[])
@@ -816,6 +925,7 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<(), BranchStoreError> {
+        validate_branch_storage_name(branch_name, remote).map_err(BranchStoreError::Query)?;
         if remote.is_none() {
             let scope = crate::internal::worktree_scope::WorktreeScope::current();
             if let Some(other) =
@@ -832,20 +942,9 @@ impl Branch {
                 });
             }
         }
-        let key = match remote {
-            Some(r) => crate::storage::RefKey::RemoteBranch {
-                remote: r.to_string(),
-                name: branch_name.to_string(),
-            },
-            None => crate::storage::RefKey::LocalBranch {
-                name: branch_name.to_string(),
-            },
-        };
         for _ in 0..8 {
-            let Some(current) = store
-                .get_ref(&key)
-                .await
-                .map_err(|err| BranchStoreError::Query(err.to_string()))?
+            let (key, Some(current)) =
+                resolve_branch_key_with_store(store, branch_name, remote).await?
             else {
                 return Err(BranchStoreError::NotFound(branch_name.to_string()));
             };
@@ -900,6 +999,9 @@ impl Branch {
     where
         C: ConnectionTrait,
     {
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(false);
+        }
         query_reference_with_conn(db, branch_name, remote)
             .await
             .map(|branch| branch.is_some())
@@ -911,6 +1013,9 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<bool, BranchStoreError> {
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(false);
+        }
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|err| BranchStoreError::Query(err.to_string()))?
         {
@@ -941,6 +1046,9 @@ impl Branch {
     where
         C: ConnectionTrait,
     {
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(None);
+        }
         let branch = query_reference_with_conn(db, branch_name, remote)
             .await
             .map_err(|err| BranchStoreError::Query(err.to_string()))?;
@@ -1056,6 +1164,9 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<Option<Self>, BranchStoreError> {
+        if validate_branch_storage_name(branch_name, remote).is_err() {
+            return Ok(None);
+        }
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|err| BranchStoreError::Query(err.to_string()))?
         {
@@ -1190,6 +1301,7 @@ impl Branch {
         // Remote-tracking refs are exempt: nothing checks them out, and
         // `branch_checked_out_elsewhere_result_with_conn` filters
         // `remote IS NULL` anyway.
+        validate_branch_storage_name(branch_name, remote).map_err(DbErr::Custom)?;
         if remote.is_none()
             && let Some(other) =
                 crate::internal::head::Head::branch_checked_out_elsewhere_result_with_conn(
@@ -1219,16 +1331,26 @@ impl Branch {
                     branch.commit = Set(Some(commit_hash.to_owned()));
                     branch.update(db).await.map(|_| ())
                 }
-                None => reference::ActiveModel {
-                    name: Set(Some(branch_name.to_owned())),
-                    kind: Set(reference::ConfigKind::Branch),
-                    commit: Set(Some(commit_hash.to_owned())),
-                    remote: Set(remote.map(|s| s.to_owned())),
-                    ..Default::default()
+                None => {
+                    let insert_name = match remote {
+                        Some(r) => {
+                            remote_branch_name_variants(branch_name, r)
+                                .map_err(DbErr::Custom)?
+                                .0
+                        }
+                        None => branch_name.to_owned(),
+                    };
+                    reference::ActiveModel {
+                        name: Set(Some(insert_name)),
+                        kind: Set(reference::ConfigKind::Branch),
+                        commit: Set(Some(commit_hash.to_owned())),
+                        remote: Set(remote.map(|s| s.to_owned())),
+                        ..Default::default()
+                    }
+                    .insert(db)
+                    .await
+                    .map(|_| ())
                 }
-                .insert(db)
-                .await
-                .map(|_| ()),
             };
 
             match write_result {
@@ -1260,6 +1382,7 @@ impl Branch {
         remote: Option<&str>,
         provenance_key: Option<&str>,
     ) -> Result<(), BranchStoreError> {
+        validate_branch_storage_name(branch_name, remote).map_err(BranchStoreError::Query)?;
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|error| BranchStoreError::Query(error.to_string()))?
         {
@@ -1275,7 +1398,15 @@ impl Branch {
                 )
                 .await?;
                 if let Some(provenance_key) = provenance_key {
-                    let encoded = serde_json::to_string(&(remote, branch_name))
+                    let canonical_name = match remote {
+                        Some(r) => {
+                            remote_branch_name_variants(branch_name, r)
+                                .map_err(BranchStoreError::Query)?
+                                .0
+                        }
+                        None => branch_name.to_string(),
+                    };
+                    let encoded = serde_json::to_string(&(remote, canonical_name.as_str()))
                         .map_err(|error| BranchStoreError::Query(error.to_string()))?;
                     let meta =
                         match crate::storage::runtime::open_current_repo_metadata_store_read_write()
@@ -1286,10 +1417,10 @@ impl Branch {
                                 let key = match remote {
                                     Some(r) => crate::storage::RefKey::RemoteBranch {
                                         remote: r.to_string(),
-                                        name: branch_name.to_string(),
+                                        name: canonical_name.clone(),
                                     },
                                     None => crate::storage::RefKey::LocalBranch {
-                                        name: branch_name.to_string(),
+                                        name: canonical_name.clone(),
                                     },
                                 };
                                 let target =
@@ -1311,10 +1442,10 @@ impl Branch {
                         let key = match remote {
                             Some(r) => crate::storage::RefKey::RemoteBranch {
                                 remote: r.to_string(),
-                                name: branch_name.to_string(),
+                                name: canonical_name.clone(),
                             },
                             None => crate::storage::RefKey::LocalBranch {
-                                name: branch_name.to_string(),
+                                name: canonical_name,
                             },
                         };
                         let target = crate::storage::RefTarget::Direct(commit_hash.to_string());
@@ -1343,8 +1474,18 @@ impl Branch {
                     let _ = txn.rollback().await;
                     return Err(BranchStoreError::AlreadyExists(branch_name.to_string()));
                 }
+                let insert_name = match remote {
+                    Some(r) => match remote_branch_name_variants(branch_name, r) {
+                        Ok((short, _)) => short,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(BranchStoreError::Query(err));
+                        }
+                    },
+                    None => branch_name.to_owned(),
+                };
                 let insert = reference::ActiveModel {
-                    name: Set(Some(branch_name.to_owned())),
+                    name: Set(Some(insert_name)),
                     kind: Set(reference::ConfigKind::Branch),
                     commit: Set(Some(commit_hash.to_owned())),
                     remote: Set(remote.map(|value| value.to_owned())),
@@ -1622,6 +1763,7 @@ impl Branch {
     where
         C: ConnectionTrait,
     {
+        validate_branch_storage_name(branch_name, remote).map_err(BranchStoreError::Query)?;
         // §C.4.4: deleting a branch another worktree has checked out leaves
         // that worktree's HEAD dangling. `switch -C` reached here directly —
         // deleting first and recreating after — so the guard on the UPDATE
@@ -1685,6 +1827,7 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<(), BranchStoreError> {
+        validate_branch_storage_name(branch_name, remote).map_err(BranchStoreError::Query)?;
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
             BranchStoreError::Delete {
                 name: branch_name.to_string(),
@@ -1736,6 +1879,7 @@ impl Branch {
         remote: Option<&str>,
         reflog_name: &str,
     ) -> Result<(), BranchStoreError> {
+        validate_branch_storage_name(storage_name, remote).map_err(BranchStoreError::Query)?;
         match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
             BranchStoreError::Delete {
                 name: storage_name.to_string(),
@@ -1794,15 +1938,11 @@ impl Branch {
                         name: storage_name.to_string(),
                         detail: err.to_string(),
                     })?;
-                let key = match remote {
-                    Some(r) => crate::storage::RefKey::RemoteBranch {
-                        remote: r.to_string(),
-                        name: storage_name.to_string(),
-                    },
-                    None => crate::storage::RefKey::LocalBranch {
-                        name: storage_name.to_string(),
-                    },
-                };
+                let (key, existing) =
+                    resolve_branch_key_with_store(store.as_ref(), storage_name, remote).await?;
+                if existing.is_none() {
+                    return Err(BranchStoreError::NotFound(storage_name.to_string()));
+                }
                 store
                     .delete_refs_with_reflogs_batch_atomic(
                         &[(key, Some(reflog_name.to_string()))],

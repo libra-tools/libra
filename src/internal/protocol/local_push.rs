@@ -98,8 +98,10 @@ pub(crate) async fn apply_local_push_to_libra(
                 _ => DenyCurrentBranch::Refuse,
             };
             let mut warnings = Vec::new();
+            let mut batch_ops = Vec::with_capacity(updates.len());
+            let mut batch_refs = Vec::with_capacity(updates.len());
             for update in updates {
-                if apply_one_update_with_store(
+                let (warned, op) = prepare_one_update_with_store(
                     &*config_store,
                     &*git_store,
                     update,
@@ -109,9 +111,32 @@ pub(crate) async fn apply_local_push_to_libra(
                     deny,
                     dry_run,
                 )
-                .await?
-                {
+                .await?;
+                if warned {
                     warnings.push("updating the current branch".to_string());
+                }
+                if let Some(op) = op {
+                    batch_refs.push(update.remote_ref.clone());
+                    batch_ops.push(op);
+                }
+            }
+            if !dry_run && !batch_ops.is_empty() {
+                let outcome = git_store
+                    .update_refs_cas_batch_atomic(&batch_ops)
+                    .await
+                    .map_err(|e| format!("failed to apply atomic local push batch: {e}"))?;
+                if let crate::storage::git_store::RefBatchCasOutcome::CasConflict {
+                    index,
+                    actual,
+                } = outcome
+                {
+                    let failed_ref = batch_refs
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or("<unknown>");
+                    return Err(format!(
+                        "concurrent ref modification while updating '{failed_ref}': found {actual:?}"
+                    ));
                 }
             }
             Ok(warnings)
@@ -177,7 +202,7 @@ pub(crate) async fn apply_local_push_to_libra(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_one_update_with_store(
+async fn prepare_one_update_with_store(
     config_store: &dyn crate::storage::config_store::ConfigStore,
     store: &dyn crate::storage::git_store::GitStore,
     update: &PushRefUpdate,
@@ -186,18 +211,45 @@ async fn apply_one_update_with_store(
     force_override: bool,
     deny: DenyCurrentBranch,
     dry_run: bool,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<crate::storage::git_store::RefCasBatchOp>), String> {
     let remote_ref = &update.remote_ref;
+    let is_tag = remote_ref.starts_with("refs/tags/");
     let (storage_name, remote_scope) = target_branch_storage(remote_ref);
 
-    let current =
+    let ref_key = if is_tag {
+        crate::storage::git_store::RefKey::Tag {
+            name: remote_ref.to_string(),
+        }
+    } else {
+        match remote_scope {
+            Some(ref remote) => crate::storage::git_store::RefKey::RemoteBranch {
+                remote: remote.clone(),
+                name: storage_name.clone(),
+            },
+            None => crate::storage::git_store::RefKey::LocalBranch {
+                name: storage_name.clone(),
+            },
+        }
+    };
+
+    let current = if is_tag {
+        match store
+            .get_ref(&ref_key)
+            .await
+            .map_err(|e| format!("failed to inspect target ref '{remote_ref}': {e}"))?
+        {
+            Some(crate::storage::git_store::RefTarget::Direct(oid)) => Some(oid),
+            _ => None,
+        }
+    } else {
         Branch::find_branch_result_with_store(store, &storage_name, remote_scope.as_deref())
             .await
             .map_err(|e| format!("failed to inspect target ref '{remote_ref}': {e}"))?
-            .map(|b| b.commit.to_string());
+            .map(|b| b.commit.to_string())
+    };
 
     let mut warned_checked_out = false;
-    if checked_out.as_deref().is_some_and(|b| b == storage_name) {
+    if !is_tag && checked_out.as_deref().is_some_and(|b| b == storage_name) {
         match deny {
             DenyCurrentBranch::Refuse => {
                 return Err(format!(
@@ -210,23 +262,13 @@ async fn apply_one_update_with_store(
         }
     }
 
-    let ref_key = match remote_scope {
-        Some(remote) => crate::storage::git_store::RefKey::RemoteBranch {
-            remote,
-            name: storage_name.clone(),
-        },
-        None => crate::storage::git_store::RefKey::LocalBranch {
-            name: storage_name.clone(),
-        },
-    };
-
-    match update.kind {
+    let op = match update.kind {
         PushRefUpdateKind::Delete => {
-            if let (Some(expected), Some(found)) = (update.old_oid.as_deref(), current.as_deref())
-                && expected != found
+            if let Some(expected) = update.old_oid.as_deref()
+                && current.as_deref() != Some(expected)
             {
                 return Err(format!(
-                    "failed to delete '{remote_ref}': expected {expected} but found {found}"
+                    "failed to delete '{remote_ref}': expected {expected} but found {current:?}"
                 ));
             }
             if !dry_run && let Some(found) = current.as_deref() {
@@ -242,26 +284,21 @@ async fn apply_one_update_with_store(
                 )
                 .await
                 .map_err(|e| format!("failed to build reflog for '{remote_ref}': {e}"))?;
-                let expected_target =
-                    crate::storage::git_store::RefTarget::Direct(found.to_string());
-                let outcome = store
-                    .update_ref_cas(&ref_key, Some(&expected_target), None, &[reflog_write])
-                    .await
-                    .map_err(|e| format!("failed to delete '{remote_ref}': {e}"))?;
-                if !matches!(
-                    outcome,
-                    crate::storage::git_store::RefCasOutcome::Applied { .. }
-                ) {
-                    return Err(format!(
-                        "concurrent ref modification while deleting '{remote_ref}'"
-                    ));
-                }
+                Some(crate::storage::git_store::RefCasBatchOp {
+                    key: ref_key,
+                    expected: Some(crate::storage::git_store::RefTarget::Direct(
+                        found.to_string(),
+                    )),
+                    new_target: None,
+                    reflogs: vec![reflog_write],
+                })
+            } else {
+                None
             }
         }
         PushRefUpdateKind::Update => {
             let is_new = current.is_none();
-            let cas_mismatch = current.as_deref() != update.old_oid.as_deref() && !is_new;
-            if cas_mismatch {
+            if current.as_deref() != update.old_oid.as_deref() {
                 return Err(format!(
                     "CAS mismatch on '{remote_ref}': expected {:?} but found {:?}",
                     update.old_oid, current
@@ -287,32 +324,23 @@ async fn apply_one_update_with_store(
                 )
                 .await
                 .map_err(|e| format!("failed to build reflog for '{remote_ref}': {e}"))?;
-                let expected_target = current
-                    .as_ref()
-                    .map(|oid| crate::storage::git_store::RefTarget::Direct(oid.clone()));
-                let new_target =
-                    crate::storage::git_store::RefTarget::Direct(update.new_oid.clone());
-                let outcome = store
-                    .update_ref_cas(
-                        &ref_key,
-                        expected_target.as_ref(),
-                        Some(&new_target),
-                        &[reflog_write],
-                    )
-                    .await
-                    .map_err(|e| format!("failed to update '{remote_ref}': {e}"))?;
-                if !matches!(
-                    outcome,
-                    crate::storage::git_store::RefCasOutcome::Applied { .. }
-                ) {
-                    return Err(format!(
-                        "concurrent ref modification while updating '{remote_ref}'"
-                    ));
-                }
+                Some(crate::storage::git_store::RefCasBatchOp {
+                    key: ref_key,
+                    expected: update
+                        .old_oid
+                        .as_ref()
+                        .map(|oid| crate::storage::git_store::RefTarget::Direct(oid.clone())),
+                    new_target: Some(crate::storage::git_store::RefTarget::Direct(
+                        update.new_oid.clone(),
+                    )),
+                    reflogs: vec![reflog_write],
+                })
+            } else {
+                None
             }
         }
-    }
-    Ok(warned_checked_out)
+    };
+    Ok((warned_checked_out, op))
 }
 
 async fn target_checked_out_branch_with_store(
@@ -359,17 +387,33 @@ async fn apply_one_update<C: ConnectionTrait>(
     deny: DenyCurrentBranch,
 ) -> Result<bool, String> {
     let remote_ref = &update.remote_ref;
+    let is_tag = remote_ref.starts_with("refs/tags/");
     let (storage_name, remote_scope) = target_branch_storage(remote_ref);
 
-    let current = Branch::find_branch_result_with_conn(txn, &storage_name, remote_scope.as_deref())
-        .await
-        .map_err(|e| format!("failed to inspect target ref '{remote_ref}': {e}"))?
-        .map(|b| b.commit.to_string());
+    let existing_tag = if is_tag {
+        reference::Entity::find()
+            .filter(reference::Column::Name.eq(Some(remote_ref.clone())))
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+            .one(txn)
+            .await
+            .map_err(|e| format!("failed to inspect target ref '{remote_ref}': {e}"))?
+    } else {
+        None
+    };
+
+    let current = if is_tag {
+        existing_tag.as_ref().and_then(|row| row.commit.clone())
+    } else {
+        Branch::find_branch_result_with_conn(txn, &storage_name, remote_scope.as_deref())
+            .await
+            .map_err(|e| format!("failed to inspect target ref '{remote_ref}': {e}"))?
+            .map(|b| b.commit.to_string())
+    };
 
     // Checked-out branch protection, following the target's policy: `warn`
     // allows the update and reports it, `ignore` allows it silently.
     let mut warned_checked_out = false;
-    if checked_out.as_deref().is_some_and(|b| b == storage_name) {
+    if !is_tag && checked_out.as_deref().is_some_and(|b| b == storage_name) {
         match deny {
             DenyCurrentBranch::Refuse => {
                 return Err(format!(
@@ -384,25 +428,34 @@ async fn apply_one_update<C: ConnectionTrait>(
 
     match update.kind {
         PushRefUpdateKind::Delete => {
-            if let (Some(expected), Some(found)) = (update.old_oid.as_deref(), current.as_deref())
-                && expected != found
+            if let Some(expected) = update.old_oid.as_deref()
+                && current.as_deref() != Some(expected)
             {
                 return Err(format!(
-                    "failed to delete '{remote_ref}': expected {expected} but found {found}"
+                    "failed to delete '{remote_ref}': expected {expected} but found {current:?}"
                 ));
             }
             if let Some(found) = current.as_deref() {
                 let zero = ObjectHash::zero_str(hash_kind).to_string();
                 reflog_entry(txn, remote_ref, found, &zero, &storage_name).await?;
-                Branch::delete_branch_result_with_conn(txn, &storage_name, None)
-                    .await
-                    .map_err(|e| format!("failed to delete '{remote_ref}': {e}"))?;
+                if is_tag {
+                    if let Some(tag_row) = existing_tag {
+                        let active: reference::ActiveModel = tag_row.into();
+                        active
+                            .delete(txn)
+                            .await
+                            .map_err(|e| format!("failed to delete '{remote_ref}': {e}"))?;
+                    }
+                } else {
+                    Branch::delete_branch_result_with_conn(txn, &storage_name, None)
+                        .await
+                        .map_err(|e| format!("failed to delete '{remote_ref}': {e}"))?;
+                }
             }
         }
         PushRefUpdateKind::Update => {
             let is_new = current.is_none();
-            let cas_mismatch = current.as_deref() != update.old_oid.as_deref() && !is_new;
-            if cas_mismatch {
+            if current.as_deref() != update.old_oid.as_deref() {
                 return Err(format!(
                     "CAS mismatch on '{remote_ref}': expected {:?} but found {:?}",
                     update.old_oid, current
@@ -417,14 +470,39 @@ async fn apply_one_update<C: ConnectionTrait>(
                 .clone()
                 .unwrap_or_else(|| ObjectHash::zero_str(hash_kind).to_string());
             reflog_entry(txn, remote_ref, &old, &update.new_oid, &storage_name).await?;
-            Branch::update_branch_with_conn(
-                txn,
-                &storage_name,
-                &update.new_oid,
-                remote_scope.as_deref(),
-            )
-            .await
-            .map_err(|e| format!("failed to update '{remote_ref}': {e}"))?;
+            if is_tag {
+                match existing_tag {
+                    Some(tag_row) => {
+                        let mut active: reference::ActiveModel = tag_row.into();
+                        active.commit = sea_orm::Set(Some(update.new_oid.clone()));
+                        active
+                            .update(txn)
+                            .await
+                            .map_err(|e| format!("failed to update '{remote_ref}': {e}"))?;
+                    }
+                    None => {
+                        let new_row = reference::ActiveModel {
+                            name: sea_orm::Set(Some(remote_ref.clone())),
+                            kind: sea_orm::Set(reference::ConfigKind::Tag),
+                            commit: sea_orm::Set(Some(update.new_oid.clone())),
+                            ..Default::default()
+                        };
+                        new_row
+                            .insert(txn)
+                            .await
+                            .map_err(|e| format!("failed to update '{remote_ref}': {e}"))?;
+                    }
+                }
+            } else {
+                Branch::update_branch_with_conn(
+                    txn,
+                    &storage_name,
+                    &update.new_oid,
+                    remote_scope.as_deref(),
+                )
+                .await
+                .map_err(|e| format!("failed to update '{remote_ref}': {e}"))?;
+            }
         }
     }
     Ok(warned_checked_out)
@@ -628,5 +706,477 @@ mod tests {
             !dot_libra.join("libra.db").exists(),
             "pure redb RB-16b must never create libra.db"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn redb_local_push_tags_cas_and_atomic_batch_rollback() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target_dir = tmp.path().join("target-redb-tags");
+        let dot_libra = target_dir.join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let _paths = init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init redb target");
+
+        let config_store = open_repo_config_store_read_write(&dot_libra)
+            .await
+            .expect("open config store");
+        ConfigKv::set_with_store(&*config_store, "libra.repoid", "repo-redb-tags", false)
+            .await
+            .expect("set repoid");
+        ConfigKv::set_with_store(&*config_store, "core.bare", "false", false)
+            .await
+            .expect("set core.bare");
+        drop(config_store);
+
+        let git_store = open_git_store_read_write(&dot_libra)
+            .await
+            .expect("open git store");
+        Head::update_for_scope_result_with_store(
+            &*git_store,
+            Head::Branch("main".to_string()),
+            None,
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect("set HEAD");
+        drop(git_store);
+
+        let empty_tree_oid = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let commit1_bytes = format!(
+            "tree {empty_tree_oid}\nauthor T <t@example.com> 1700000000 +0000\ncommitter T <t@example.com> 1700000000 +0000\n\nc1\n"
+        )
+        .into_bytes();
+        let commit1_oid = ObjectHash::from_type_and_data(ObjectType::Commit, &commit1_bytes);
+        let commit2_bytes = format!(
+            "tree {empty_tree_oid}\nparent {commit1_oid}\nauthor T <t@example.com> 1700000001 +0000\ncommitter T <t@example.com> 1700000001 +0000\n\nc2\n"
+        )
+        .into_bytes();
+        let commit2_oid = ObjectHash::from_type_and_data(ObjectType::Commit, &commit2_bytes);
+        let mut objs = HashSet::new();
+        objs.insert(Entry {
+            hash: empty_tree_oid,
+            data: Vec::new(),
+            obj_type: ObjectType::Tree,
+            chain_len: 0,
+        });
+        objs.insert(Entry {
+            hash: commit1_oid,
+            data: commit1_bytes,
+            obj_type: ObjectType::Commit,
+            chain_len: 0,
+        });
+        objs.insert(Entry {
+            hash: commit2_oid,
+            data: commit2_bytes,
+            obj_type: ObjectType::Commit,
+            chain_len: 0,
+        });
+
+        // 1. Create tag `refs/tags/v1` and verify it is stored as `RefKey::Tag` (NOT `LocalBranch`) with reflog.
+        let create_updates = vec![PushRefUpdate {
+            local_ref: "refs/tags/v1".to_string(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: None,
+            new_oid: commit1_oid.to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &create_updates,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("create tag on redb target");
+        let ro_git = open_git_store_read_only(&dot_libra)
+            .await
+            .expect("open ro git store");
+        assert_eq!(
+            ro_git
+                .get_ref(&crate::storage::git_store::RefKey::Tag {
+                    name: "refs/tags/v1".to_string(),
+                })
+                .await
+                .expect("read tag ref"),
+            Some(crate::storage::git_store::RefTarget::Direct(
+                commit1_oid.to_string()
+            ))
+        );
+        assert!(
+            ro_git
+                .list_refs(None)
+                .await
+                .expect("list redb refs")
+                .iter()
+                .all(|rec| !matches!(
+                    rec.key,
+                    crate::storage::git_store::RefKey::LocalBranch { .. }
+                )),
+            "tag must not be stored as LocalBranch"
+        );
+        assert_eq!(
+            ro_git
+                .list_reflog("refs/tags/v1", None, None)
+                .await
+                .expect("tag reflog")
+                .len(),
+            1
+        );
+        drop(ro_git);
+
+        // 2. Creating with `old_oid: None` when tag already exists must fail CAS.
+        let create_again_err = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &create_updates,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("old_oid=None must fail CAS when tag exists");
+        assert!(
+            create_again_err.contains("CAS mismatch"),
+            "{create_again_err}"
+        );
+
+        // 3. Atomic multi-ref batch rollback: valid new tag `refs/tags/v_rolled_back`
+        //    paired with a failing stale-CAS update on `refs/tags/v1` must leave
+        //    ZERO mutations on Redb!
+        let bad_batch = vec![
+            PushRefUpdate {
+                local_ref: "refs/tags/v_rolled_back".to_string(),
+                remote_ref: "refs/tags/v_rolled_back".to_string(),
+                old_oid: None,
+                new_oid: commit1_oid.to_string(),
+                kind: PushRefUpdateKind::Update,
+                forced: false,
+            },
+            PushRefUpdate {
+                local_ref: "refs/tags/v1".to_string(),
+                remote_ref: "refs/tags/v1".to_string(),
+                old_oid: Some(commit2_oid.to_string()),
+                new_oid: commit2_oid.to_string(),
+                kind: PushRefUpdateKind::Update,
+                forced: false,
+            },
+        ];
+        let batch_err =
+            apply_local_push_to_libra(&target_dir, HashKind::Sha1, &bad_batch, &objs, false, false)
+                .await
+                .expect_err("multi-ref batch with stale CAS must fail");
+        assert!(batch_err.contains("CAS mismatch"), "{batch_err}");
+        let ro_git = open_git_store_read_only(&dot_libra)
+            .await
+            .expect("open ro git store after failed batch");
+        assert_eq!(
+            ro_git
+                .get_ref(&crate::storage::git_store::RefKey::Tag {
+                    name: "refs/tags/v_rolled_back".to_string(),
+                })
+                .await
+                .expect("rolled back tag must not exist"),
+            None
+        );
+        assert!(
+            ro_git
+                .list_reflog("refs/tags/v_rolled_back", None, None)
+                .await
+                .expect("rolled back tag reflog")
+                .is_empty()
+        );
+        drop(ro_git);
+
+        // 4. Update tag with matching `old_oid`, then delete it, then verify stale
+        //    `old_oid: Some(...)` fails on BOTH Update and Delete when absent!
+        let update_tag = vec![PushRefUpdate {
+            local_ref: "refs/tags/v1".to_string(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: Some(commit1_oid.to_string()),
+            new_oid: commit2_oid.to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &update_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("update tag v1");
+        let delete_tag = vec![PushRefUpdate {
+            local_ref: String::new(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: Some(commit2_oid.to_string()),
+            new_oid: ObjectHash::zero_str(HashKind::Sha1),
+            kind: PushRefUpdateKind::Delete,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &delete_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("delete tag v1");
+        let ro_git = open_git_store_read_only(&dot_libra)
+            .await
+            .expect("open ro git store after delete");
+        assert_eq!(
+            ro_git
+                .get_ref(&crate::storage::git_store::RefKey::Tag {
+                    name: "refs/tags/v1".to_string(),
+                })
+                .await
+                .expect("deleted tag absent"),
+            None
+        );
+        assert_eq!(
+            ro_git
+                .list_reflog("refs/tags/v1", None, None)
+                .await
+                .expect("tag reflog after create+update+delete")
+                .len(),
+            3
+        );
+        drop(ro_git);
+
+        let stale_update_on_deleted = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &update_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("Update with stale old_oid on deleted tag must fail CAS");
+        assert!(
+            stale_update_on_deleted.contains("CAS mismatch"),
+            "{stale_update_on_deleted}"
+        );
+
+        let stale_delete_on_deleted = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &delete_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("Delete with stale old_oid on deleted tag must fail CAS");
+        assert!(
+            stale_delete_on_deleted.contains("expected"),
+            "{stale_delete_on_deleted}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+mod sqlite_tests {
+    use git_internal::internal::object::types::ObjectType;
+
+    use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn sqlite_local_push_tags_storage_kind_reflogs_and_cas_preservation() {
+        let _backend = crate::utils::test::ScopedEnvVar::set("LIBRA_STORAGE_BACKEND", "sqlite");
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target_dir = tmp.path().join("target-sqlite-tags");
+        std::fs::create_dir_all(&target_dir).expect("mkdir target");
+        crate::utils::test::setup_with_new_libra_in(&target_dir).await;
+        let db_path = target_dir.join(".libra").join("libra.db");
+
+        let empty_tree_oid = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let commit1_bytes = format!(
+            "tree {empty_tree_oid}\nauthor T <t@example.com> 1700000000 +0000\ncommitter T <t@example.com> 1700000000 +0000\n\nc1\n"
+        )
+        .into_bytes();
+        let commit1_oid = ObjectHash::from_type_and_data(ObjectType::Commit, &commit1_bytes);
+        let commit2_bytes = format!(
+            "tree {empty_tree_oid}\nparent {commit1_oid}\nauthor T <t@example.com> 1700000001 +0000\ncommitter T <t@example.com> 1700000001 +0000\n\nc2\n"
+        )
+        .into_bytes();
+        let commit2_oid = ObjectHash::from_type_and_data(ObjectType::Commit, &commit2_bytes);
+        let mut objs = HashSet::new();
+        objs.insert(Entry {
+            hash: empty_tree_oid,
+            data: Vec::new(),
+            obj_type: ObjectType::Tree,
+            chain_len: 0,
+        });
+        objs.insert(Entry {
+            hash: commit1_oid,
+            data: commit1_bytes,
+            obj_type: ObjectType::Commit,
+            chain_len: 0,
+        });
+        objs.insert(Entry {
+            hash: commit2_oid,
+            data: commit2_bytes,
+            obj_type: ObjectType::Commit,
+            chain_len: 0,
+        });
+
+        // 1. Create tag `refs/tags/v1` and verify `ConfigKind::Tag` (NOT `ConfigKind::Branch`) + reflog.
+        let create_tag = vec![PushRefUpdate {
+            local_ref: "refs/tags/v1".to_string(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: None,
+            new_oid: commit1_oid.to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &create_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("create tag on sqlite target");
+        let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+            .await
+            .expect("open target sqlite db");
+        let tag_row = reference::Entity::find()
+            .filter(reference::Column::Name.eq(Some("refs/tags/v1".to_string())))
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+            .one(&db)
+            .await
+            .expect("query tag row")
+            .expect("tag row must exist as ConfigKind::Tag");
+        assert_eq!(
+            tag_row.commit.as_deref(),
+            Some(commit1_oid.to_string().as_str())
+        );
+        assert!(
+            reference::Entity::find()
+                .filter(reference::Column::Name.eq(Some("refs/tags/v1".to_string())))
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+                .one(&db)
+                .await
+                .expect("query branch row")
+                .is_none(),
+            "tag must never be stored as ConfigKind::Branch"
+        );
+        assert_eq!(
+            crate::internal::model::reflog::Entity::find()
+                .filter(crate::internal::model::reflog::Column::RefName.eq("refs/tags/v1"))
+                .all(&db)
+                .await
+                .expect("query tag reflogs")
+                .len(),
+            1
+        );
+
+        // 2. Duplicate create (`old_oid: None`) must fail CAS.
+        let dup_err = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &create_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("old_oid=None must fail when tag exists");
+        assert!(dup_err.contains("CAS mismatch"), "{dup_err}");
+
+        // 3. Update with matching `old_oid`, then delete, then verify stale `old_oid`
+        //    on absent tag fails BOTH Update and Delete!
+        let update_tag = vec![PushRefUpdate {
+            local_ref: "refs/tags/v1".to_string(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: Some(commit1_oid.to_string()),
+            new_oid: commit2_oid.to_string(),
+            kind: PushRefUpdateKind::Update,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &update_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("update tag v1");
+        let delete_tag = vec![PushRefUpdate {
+            local_ref: String::new(),
+            remote_ref: "refs/tags/v1".to_string(),
+            old_oid: Some(commit2_oid.to_string()),
+            new_oid: ObjectHash::zero_str(HashKind::Sha1),
+            kind: PushRefUpdateKind::Delete,
+            forced: false,
+        }];
+        apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &delete_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect("delete tag v1");
+        assert!(
+            reference::Entity::find()
+                .filter(reference::Column::Name.eq(Some("refs/tags/v1".to_string())))
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                .one(&db)
+                .await
+                .expect("query deleted tag")
+                .is_none()
+        );
+        assert_eq!(
+            crate::internal::model::reflog::Entity::find()
+                .filter(crate::internal::model::reflog::Column::RefName.eq("refs/tags/v1"))
+                .all(&db)
+                .await
+                .expect("query tag reflogs after create+update+delete")
+                .len(),
+            3
+        );
+
+        let stale_update = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &update_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("Update with stale old_oid on deleted tag must fail CAS");
+        assert!(stale_update.contains("CAS mismatch"), "{stale_update}");
+        let stale_delete = apply_local_push_to_libra(
+            &target_dir,
+            HashKind::Sha1,
+            &delete_tag,
+            &objs,
+            false,
+            false,
+        )
+        .await
+        .expect_err("Delete with stale old_oid on deleted tag must fail CAS");
+        assert!(stale_delete.contains("expected"), "{stale_delete}");
+
+        crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
     }
 }

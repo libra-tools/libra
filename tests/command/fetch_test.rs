@@ -4858,10 +4858,14 @@ fn test_fetch_short_destination_completion_and_anonymous_targets() {
         "AC4: refs/heads/h exists"
     );
 
-    // AC5–AC7 (I997-01): a completed tag destination is now a supported
-    // explicit refspec and writes the fetched commit as a tag ref.
+    // AC5–AC7 (I997-01 + CLN-01): a completed `tags/*` destination is a
+    // supported explicit refspec for a tag source and writes the fetched tag ref.
     assert_cli_success(
-        &run_libra_command(&["fetch", "origin", "main:tags/t"], &child),
+        &run_libra_command(&["tag", "v1"], &parent),
+        "seed tag v1 on parent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin", "v1:tags/t"], &child),
         "AC5: tag destinations are supported",
     );
     let after_tags = show(&child);

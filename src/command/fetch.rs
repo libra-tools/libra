@@ -6561,19 +6561,96 @@ async fn update_references(
                 let (storage_name, remote_scope) =
                     fetch_destination_storage(&plan.destination, &remote_config.name).await?;
                 let tag_destination = plan.destination.starts_with("refs/tags/");
-                let key = if tag_destination {
-                    RefKey::Tag {
+                let (key, existing) = if tag_destination {
+                    let key = RefKey::Tag {
                         name: storage_name.clone(),
-                    }
+                    };
+                    let existing = if let Some(staged) = staged_targets.get(&key) {
+                        staged.clone()
+                    } else {
+                        git_store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
+                    (key, existing)
                 } else if let Some(remote) = remote_scope.as_deref() {
-                    RefKey::RemoteBranch {
+                    let (short, full) =
+                        crate::internal::branch::remote_branch_name_variants(&storage_name, remote)
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?;
+                    let short_key = RefKey::RemoteBranch {
                         remote: remote.to_string(),
-                        name: storage_name.clone(),
+                        name: short,
+                    };
+                    let short_val = if let Some(staged) = staged_targets.get(&short_key) {
+                        staged.clone()
+                    } else {
+                        git_store.get_ref(&short_key).await.map_err(|error| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            }
+                        })?
+                    };
+                    let full_key = RefKey::RemoteBranch {
+                        remote: remote.to_string(),
+                        name: full,
+                    };
+                    let full_val = if let Some(staged) = staged_targets.get(&full_key) {
+                        staged.clone()
+                    } else {
+                        git_store.get_ref(&full_key).await.map_err(|error| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            }
+                        })?
+                    };
+                    match (short_val, full_val) {
+                        (Some(_), Some(_)) => {
+                            return Err(FetchError::UpdateRefs {
+                                message: format!(
+                                    "corrupt reference store: duplicate short and full remote branch rows for '{}'",
+                                    plan.destination
+                                ),
+                            });
+                        }
+                        (Some(val), None) => (short_key, Some(val)),
+                        (None, Some(val)) => (full_key, Some(val)),
+                        (None, None) => (short_key, None),
                     }
                 } else {
-                    RefKey::LocalBranch {
+                    let key = RefKey::LocalBranch {
                         name: storage_name.clone(),
-                    }
+                    };
+                    let existing = if let Some(staged) = staged_targets.get(&key) {
+                        staged.clone()
+                    } else {
+                        git_store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
+                    (key, existing)
                 };
                 if !tag_destination {
                     reject_checked_out_destination(
@@ -6583,19 +6660,6 @@ async fn update_references(
                         update_head_ok,
                     )?;
                 }
-                let existing = if let Some(staged) = staged_targets.get(&key) {
-                    staged.clone()
-                } else {
-                    git_store
-                        .get_ref(&key)
-                        .await
-                        .map_err(|error| FetchError::UpdateRefs {
-                            message: format!(
-                                "failed to inspect fetch destination '{}': {error}",
-                                plan.destination
-                            ),
-                        })?
-                };
                 let old_oid = existing.as_ref().map(|t| match t {
                     RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
                 });

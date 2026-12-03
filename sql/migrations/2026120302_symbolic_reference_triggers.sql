@@ -29,32 +29,102 @@ WHERE `kind` = 'Tag' AND `remote` IS NULL;
 CREATE TRIGGER IF NOT EXISTS `trg_reference_after_insert_canonical_guard`
 AFTER INSERT ON `reference`
 BEGIN
-    -- Reject non-canonical local Branch rows (`refs/heads/...` or `refs/tags/...`).
+    -- Reject non-canonical or Git-invalid local Branch rows (`refs/heads/...`,
+    -- `refs/tags/...`, empty/slash/dot/lock/control/forbidden-char violations).
     SELECT RAISE(
         ABORT,
         'SY-14 guard: non-canonical Branch refname is forbidden in reference'
     )
     WHERE NEW.`kind` = 'Branch'
       AND NEW.`remote` IS NULL
-      AND NEW.`name` IS NOT NULL
       AND (
-          substr(NEW.`name`, 1, 11) = 'refs/heads/'
+          NEW.`name` IS NULL
+          OR length(NEW.`name`) = 0
+          OR substr(NEW.`name`, 1, 11) = 'refs/heads/'
           OR substr(NEW.`name`, 1, 10) = 'refs/tags/'
+          OR EXISTS (
+              SELECT 1
+              FROM (
+                  SELECT CASE
+                      WHEN substr(NEW.`name`, 1, 5) = 'refs/' THEN substr(NEW.`name`, 6)
+                      ELSE NEW.`name`
+                  END AS `s`
+              )
+              WHERE length(`s`) = 0
+                 OR substr(`s`, 1, 1) = '/'
+                 OR substr(`s`, length(`s`), 1) = '/'
+                 OR substr(`s`, 1, 1) = '.'
+                 OR substr(`s`, length(`s`), 1) = '.'
+                 OR instr(`s`, '//') > 0
+                 OR instr(`s`, '..') > 0
+                 OR instr(`s`, '/.') > 0
+                 OR instr(`s`, '@{') > 0
+                 OR (length(`s`) >= 5 AND substr(`s`, length(`s`) - 4) = '.lock')
+                 OR instr(`s`, '.lock/') > 0
+                 OR instr(`s`, ' ') > 0
+                 OR instr(`s`, ':') > 0
+                 OR instr(`s`, '\') > 0
+                 OR instr(`s`, '~') > 0
+                 OR instr(`s`, '^') > 0
+                 OR instr(`s`, '?') > 0
+                 OR instr(`s`, '*') > 0
+                 OR instr(`s`, '[') > 0
+                 OR instr(`s`, char(0)) > 0
+                 OR `s` GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')
+          )
       );
 
-    -- Reject non-canonical remote Branch rows whose `refs/` name does not match
-    -- `'refs/remotes/' || NEW.remote || '/<non-empty>'`.
+    -- Reject non-canonical or Git-invalid remote Branch rows (mismatched `refs/`
+    -- prefix, nested `refs/` suffix, or Git check-ref-format violations in the
+    -- branch suffix while permitting URL characters inside `NEW.remote`).
     SELECT RAISE(
         ABORT,
         'SY-14 guard: non-canonical Branch refname is forbidden in reference'
     )
     WHERE NEW.`kind` = 'Branch'
       AND NEW.`remote` IS NOT NULL
-      AND NEW.`name` IS NOT NULL
-      AND substr(NEW.`name`, 1, 5) = 'refs/'
-      AND NOT (
-          substr(NEW.`name`, 1, 14 + length(NEW.`remote`)) = ('refs/remotes/' || NEW.`remote` || '/')
-          AND length(NEW.`name`) > 14 + length(NEW.`remote`)
+      AND (
+          NEW.`name` IS NULL
+          OR length(NEW.`name`) = 0
+          OR (
+              substr(NEW.`name`, 1, 5) = 'refs/'
+              AND NOT (
+                  substr(NEW.`name`, 1, 14 + length(NEW.`remote`)) = ('refs/remotes/' || NEW.`remote` || '/')
+                  AND length(NEW.`name`) > 14 + length(NEW.`remote`)
+                  AND substr(NEW.`name`, 15 + length(NEW.`remote`), 5) <> 'refs/'
+              )
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM (
+                  SELECT CASE
+                      WHEN substr(NEW.`name`, 1, 5) = 'refs/'
+                          THEN substr(NEW.`name`, 15 + length(NEW.`remote`))
+                      ELSE NEW.`name`
+                  END AS `s`
+              )
+              WHERE length(`s`) = 0
+                 OR substr(`s`, 1, 1) = '/'
+                 OR substr(`s`, length(`s`), 1) = '/'
+                 OR substr(`s`, 1, 1) = '.'
+                 OR substr(`s`, length(`s`), 1) = '.'
+                 OR instr(`s`, '//') > 0
+                 OR instr(`s`, '..') > 0
+                 OR instr(`s`, '/.') > 0
+                 OR instr(`s`, '@{') > 0
+                 OR (length(`s`) >= 5 AND substr(`s`, length(`s`) - 4) = '.lock')
+                 OR instr(`s`, '.lock/') > 0
+                 OR instr(`s`, ' ') > 0
+                 OR instr(`s`, ':') > 0
+                 OR instr(`s`, '\') > 0
+                 OR instr(`s`, '~') > 0
+                 OR instr(`s`, '^') > 0
+                 OR instr(`s`, '?') > 0
+                 OR instr(`s`, '*') > 0
+                 OR instr(`s`, '[') > 0
+                 OR instr(`s`, char(0)) > 0
+                 OR `s` GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')
+          )
       );
 
     -- Reject duplicate short + full remote Branch rows for the same `(remote, short)`.
@@ -210,31 +280,100 @@ END;
 CREATE TRIGGER IF NOT EXISTS `trg_reference_after_update_canonical_guard`
 AFTER UPDATE ON `reference`
 BEGIN
-    -- Reject updating a local Branch row to `refs/heads/...` or `refs/tags/...`.
+    -- Reject updating a local Branch row to a non-canonical or Git-invalid name.
     SELECT RAISE(
         ABORT,
         'SY-14 guard: non-canonical Branch refname is forbidden in reference'
     )
     WHERE NEW.`kind` = 'Branch'
       AND NEW.`remote` IS NULL
-      AND NEW.`name` IS NOT NULL
       AND (
-          substr(NEW.`name`, 1, 11) = 'refs/heads/'
+          NEW.`name` IS NULL
+          OR length(NEW.`name`) = 0
+          OR substr(NEW.`name`, 1, 11) = 'refs/heads/'
           OR substr(NEW.`name`, 1, 10) = 'refs/tags/'
+          OR EXISTS (
+              SELECT 1
+              FROM (
+                  SELECT CASE
+                      WHEN substr(NEW.`name`, 1, 5) = 'refs/' THEN substr(NEW.`name`, 6)
+                      ELSE NEW.`name`
+                  END AS `s`
+              )
+              WHERE length(`s`) = 0
+                 OR substr(`s`, 1, 1) = '/'
+                 OR substr(`s`, length(`s`), 1) = '/'
+                 OR substr(`s`, 1, 1) = '.'
+                 OR substr(`s`, length(`s`), 1) = '.'
+                 OR instr(`s`, '//') > 0
+                 OR instr(`s`, '..') > 0
+                 OR instr(`s`, '/.') > 0
+                 OR instr(`s`, '@{') > 0
+                 OR (length(`s`) >= 5 AND substr(`s`, length(`s`) - 4) = '.lock')
+                 OR instr(`s`, '.lock/') > 0
+                 OR instr(`s`, ' ') > 0
+                 OR instr(`s`, ':') > 0
+                 OR instr(`s`, '\') > 0
+                 OR instr(`s`, '~') > 0
+                 OR instr(`s`, '^') > 0
+                 OR instr(`s`, '?') > 0
+                 OR instr(`s`, '*') > 0
+                 OR instr(`s`, '[') > 0
+                 OR instr(`s`, char(0)) > 0
+                 OR `s` GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')
+          )
       );
 
-    -- Reject updating a remote Branch row to a mismatched `refs/` name.
+    -- Reject updating a remote Branch row to a malformed, mismatched, or
+    -- Git-invalid branch refname.
     SELECT RAISE(
         ABORT,
         'SY-14 guard: non-canonical Branch refname is forbidden in reference'
     )
     WHERE NEW.`kind` = 'Branch'
       AND NEW.`remote` IS NOT NULL
-      AND NEW.`name` IS NOT NULL
-      AND substr(NEW.`name`, 1, 5) = 'refs/'
-      AND NOT (
-          substr(NEW.`name`, 1, 14 + length(NEW.`remote`)) = ('refs/remotes/' || NEW.`remote` || '/')
-          AND length(NEW.`name`) > 14 + length(NEW.`remote`)
+      AND (
+          NEW.`name` IS NULL
+          OR length(NEW.`name`) = 0
+          OR (
+              substr(NEW.`name`, 1, 5) = 'refs/'
+              AND NOT (
+                  substr(NEW.`name`, 1, 14 + length(NEW.`remote`)) = ('refs/remotes/' || NEW.`remote` || '/')
+                  AND length(NEW.`name`) > 14 + length(NEW.`remote`)
+                  AND substr(NEW.`name`, 15 + length(NEW.`remote`), 5) <> 'refs/'
+              )
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM (
+                  SELECT CASE
+                      WHEN substr(NEW.`name`, 1, 5) = 'refs/'
+                          THEN substr(NEW.`name`, 15 + length(NEW.`remote`))
+                      ELSE NEW.`name`
+                  END AS `s`
+              )
+              WHERE length(`s`) = 0
+                 OR substr(`s`, 1, 1) = '/'
+                 OR substr(`s`, length(`s`), 1) = '/'
+                 OR substr(`s`, 1, 1) = '.'
+                 OR substr(`s`, length(`s`), 1) = '.'
+                 OR instr(`s`, '//') > 0
+                 OR instr(`s`, '..') > 0
+                 OR instr(`s`, '/.') > 0
+                 OR instr(`s`, '@{') > 0
+                 OR (length(`s`) >= 5 AND substr(`s`, length(`s`) - 4) = '.lock')
+                 OR instr(`s`, '.lock/') > 0
+                 OR instr(`s`, ' ') > 0
+                 OR instr(`s`, ':') > 0
+                 OR instr(`s`, '\') > 0
+                 OR instr(`s`, '~') > 0
+                 OR instr(`s`, '^') > 0
+                 OR instr(`s`, '?') > 0
+                 OR instr(`s`, '*') > 0
+                 OR instr(`s`, '[') > 0
+                 OR instr(`s`, char(0)) > 0
+                 OR `s` GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')
+          )
       );
 
     -- Reject duplicate short + full remote Branch rows for the same `(remote, short)`.

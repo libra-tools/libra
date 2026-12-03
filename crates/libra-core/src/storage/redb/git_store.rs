@@ -42,9 +42,10 @@ use crate::{
             FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
             NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
             ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
-            REFLOG_HEAD_REF_NAME, RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry,
-            ReflogWrite, RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
-            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp, RefCasOutcome, RefKey,
+            RefRecord, RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome,
+            RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
+            UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
             UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
             metadata_flag_truthy_fail_closed, missing_local_head_detail,
@@ -1791,6 +1792,31 @@ impl RedbGitStore {
             }
         }
 
+        // Enforce SY-14 duplicate short/full remote Branch exclusivity inside
+        // the same WriteTransaction (non-canonical/Git-invalid Branch names are
+        // already rejected up front by `validate_ref_key` before lookup/delete).
+        if let (RefKey::RemoteBranch { remote, name }, Some(_)) = (key, new_target) {
+            let (short, full) = crate::internal::branch::remote_branch_name_variants(name, remote)
+                .map_err(|detail| StorageBackendError::BackendInternal { detail })?;
+            let alt = if name == &short {
+                full.as_str()
+            } else {
+                short.as_str()
+            };
+            if ref_table
+                .get((REF_TAG_REMOTE_BRANCH, remote.as_str(), alt))
+                .map_err(|err| {
+                    map_redb_storage_err(err, "check duplicate short/full remote branch conflict")
+                })?
+                .is_some()
+            {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "SY-14 guard: duplicate short and full remote Branch rows are forbidden in reference"
+                        .to_string(),
+                });
+            }
+        }
+
         // Enforce SY-14 cross-table occupancy & `/` hierarchy exclusivity
         // against `SYMBOLIC_REFERENCE_TABLE` inside the same WriteTransaction.
         if new_target.is_some() {
@@ -2518,6 +2544,47 @@ impl GitStore for RedbGitStore {
     ) -> StorageResult<RefCasOutcome> {
         self.update_ref_cas_inner(key, expected, new_target, reflogs, None, false)
             .await
+    }
+
+    async fn update_refs_cas_batch_atomic(
+        &self,
+        ops: &[RefCasBatchOp],
+    ) -> StorageResult<RefBatchCasOutcome> {
+        if ops.is_empty() {
+            return Ok(RefBatchCasOutcome::Applied);
+        }
+        for op in ops {
+            validate_ref_key(&op.key)?;
+            if let Some(exp) = op.expected.as_ref() {
+                validate_ref_target(&op.key, exp)?;
+            }
+            if let Some(new_t) = op.new_target.as_ref() {
+                validate_ref_target(&op.key, new_t)?;
+            }
+            validate_reflog_writes_for_key(&op.key, &op.reflogs)?;
+        }
+        let ops_owned = ops.to_vec();
+        self.run_write_conditional(move |wtx| {
+            for (index, op) in ops_owned.iter().enumerate() {
+                let (applied, outcome) = Self::apply_ref_cas_in_wtx(
+                    wtx,
+                    &op.key,
+                    op.expected.as_ref(),
+                    op.new_target.as_ref(),
+                    &op.reflogs,
+                    None,
+                )?;
+                if !applied {
+                    let actual = match outcome {
+                        RefCasOutcome::CasConflict { actual } => actual,
+                        RefCasOutcome::Applied { current, .. } => current,
+                    };
+                    return Ok((false, RefBatchCasOutcome::CasConflict { index, actual }));
+                }
+            }
+            Ok((true, RefBatchCasOutcome::Applied))
+        })
+        .await
     }
 
     async fn update_ref_cas_with_reflog_ops(

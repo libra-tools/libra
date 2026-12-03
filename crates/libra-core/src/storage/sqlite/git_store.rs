@@ -42,9 +42,10 @@ use crate::{
             FencedCommitRequest, FencedExpectedHeadRef, FencedExpectedParent, GitStore,
             NoteBatchOutcome, NoteCasOp, NoteRecord, NoteWriteOutcome, ObjectHashKind,
             ObjectIndexRecord, ObjectObliterationRecord, ObliterationRequest, ObliterationState,
-            REFLOG_HEAD_REF_NAME, RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry,
-            ReflogWrite, RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
-            RevisionOrdinalMeta, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+            REFLOG_HEAD_REF_NAME, RefBatchCasOutcome, RefCasBatchOp, RefCasOutcome, RefKey,
+            RefRecord, RefTarget, ReflogEntry, ReflogWrite, RenameBranchOutcome,
+            RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
+            UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
             UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefBatchTarget,
             UpdateRefCommandOutcome, UpdateRefExpected, is_valid_bridge_operation_id,
             missing_local_head_detail, obliteration_fenced_read_error,
@@ -308,20 +309,54 @@ impl SqliteGitStore {
             )
         })?;
 
-        let existing_model = find_ref_model_in_conn(&txn, key).await?;
+        let (outcome, written_reflog_ids) = Self::apply_ref_cas_in_txn(
+            &txn,
+            key,
+            expected,
+            new_target,
+            delete_reflogs,
+            reflogs,
+            publication,
+        )
+        .await?;
+        if matches!(outcome, RefCasOutcome::CasConflict { .. }) {
+            drop(txn);
+            return Ok((outcome, Vec::new(), None));
+        }
+
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit git ref cas transaction",
+                err,
+            )
+        })?;
+
+        Ok((outcome, written_reflog_ids, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_ref_cas_in_txn<C: ConnectionTrait>(
+        txn: &C,
+        key: &RefKey,
+        expected: Option<&RefTarget>,
+        new_target: Option<&RefTarget>,
+        delete_reflogs: Option<(&str, Option<&str>, &[i64])>,
+        reflogs: &[ReflogWrite],
+        publication: Option<&BridgePublicationRecord>,
+    ) -> StorageResult<(RefCasOutcome, Vec<i64>)> {
+        let existing_model = find_ref_model_in_conn(txn, key).await?;
         let actual_target = match &existing_model {
             Some(model) => Some(decode_target_from_model(key, model)?),
             None => None,
         };
 
         if actual_target.as_ref() != expected {
-            drop(txn);
             return Ok((
                 RefCasOutcome::CasConflict {
                     actual: actual_target,
                 },
                 Vec::new(),
-                None,
             ));
         }
 
@@ -334,7 +369,7 @@ impl SqliteGitStore {
             let branch_key = RefKey::LocalBranch {
                 name: sym_branch.clone(),
             };
-            if let Some(branch_model) = find_ref_model_in_conn(&txn, &branch_key).await?
+            if let Some(branch_model) = find_ref_model_in_conn(txn, &branch_key).await?
                 && let RefTarget::Direct(resolved_oid) =
                     decode_target_from_model(&branch_key, &branch_model)?
                 && resolved_oid == pub_rec.commit_oid
@@ -356,7 +391,7 @@ impl SqliteGitStore {
                     let head_key = RefKey::LocalHead {
                         worktree_id: entry.worktree_id.clone(),
                     };
-                    let head_model = find_ref_model_in_conn(&txn, &head_key).await?;
+                    let head_model = find_ref_model_in_conn(txn, &head_key).await?;
                     let head_target = match &head_model {
                         Some(m) => Some(decode_target_from_model(&head_key, m)?),
                         None => None,
@@ -374,7 +409,7 @@ impl SqliteGitStore {
                     .filter(reference::Column::Kind.eq(ConfigKind::Head))
                     .filter(reference::Column::Remote.is_null())
                     .filter(reference::Column::Name.eq(branch_name.as_str()))
-                    .all(&txn)
+                    .all(txn)
                     .await
                     .map_err(|err| {
                         map_sqlite_db_err(
@@ -406,7 +441,7 @@ impl SqliteGitStore {
                 .filter(reference::Column::Kind.eq(ConfigKind::Head))
                 .filter(reference::Column::Remote.is_null())
                 .filter(reference::Column::Name.eq(branch_name.as_str()))
-                .all(&txn)
+                .all(txn)
                 .await
                 .map_err(|err| {
                     map_sqlite_db_err(
@@ -437,18 +472,18 @@ impl SqliteGitStore {
                     let mut active: reference::ActiveModel = model.into();
                     active.name = Set(name_col);
                     active.commit = Set(commit_col);
-                    active.update(&txn).await.map_err(|err| {
+                    active.update(txn).await.map_err(|err| {
                         map_sqlite_db_err(DatabaseRole::Repository, "update reference row", err)
                     })?;
                 }
                 (None, Some(target)) => {
                     let active = build_insert_model(key, target);
-                    active.insert(&txn).await.map_err(|err| {
+                    active.insert(txn).await.map_err(|err| {
                         map_sqlite_db_err(DatabaseRole::Repository, "insert reference row", err)
                     })?;
                 }
                 (Some(model), None) => {
-                    model.delete(&txn).await.map_err(|err| {
+                    model.delete(txn).await.map_err(|err| {
                         map_sqlite_db_err(DatabaseRole::Repository, "delete reference row", err)
                     })?;
                 }
@@ -467,7 +502,7 @@ impl SqliteGitStore {
                 Some(wt) => del.filter(reflog::Column::WorktreeId.eq(wt)),
                 None => del.filter(reflog::Column::WorktreeId.is_null()),
             };
-            del.exec(&txn).await.map_err(|err| {
+            del.exec(txn).await.map_err(|err| {
                 map_sqlite_db_err(DatabaseRole::Repository, "delete reflog rows in cas", err)
             })?;
         }
@@ -487,7 +522,7 @@ impl SqliteGitStore {
                 worktree_id: Set(entry.worktree_id.clone()),
                 ..Default::default()
             };
-            let inserted = active.insert(&txn).await.map_err(|err| {
+            let inserted = active.insert(txn).await.map_err(|err| {
                 map_sqlite_db_err(DatabaseRole::Repository, "insert reflog row", err)
             })?;
             written_reflog_ids.push(inserted.id);
@@ -496,8 +531,7 @@ impl SqliteGitStore {
         // Bind `agent_bridge_publication` atomically in the same transaction.
         if let Some(pub_rec) = publication {
             let backend = txn.get_database_backend();
-            let existing_pub =
-                query_bridge_publication_in_conn(&txn, &pub_rec.operation_id).await?;
+            let existing_pub = query_bridge_publication_in_conn(txn, &pub_rec.operation_id).await?;
             match existing_pub {
                 Some(prev) if prev.commit_oid == pub_rec.commit_oid => {
                     txn.execute_raw(Statement::from_sql_and_values(
@@ -546,21 +580,12 @@ impl SqliteGitStore {
             }
         }
 
-        txn.commit().await.map_err(|err| {
-            map_sqlite_db_err(
-                DatabaseRole::Repository,
-                "commit git ref cas transaction",
-                err,
-            )
-        })?;
-
         Ok((
             RefCasOutcome::Applied {
                 previous: actual_target,
                 current: new_target.cloned(),
             },
             written_reflog_ids,
-            None,
         ))
     }
 }
@@ -1079,6 +1104,57 @@ impl GitStore for SqliteGitStore {
             .update_ref_cas_inner(key, expected, None, new_target, None, reflogs, None)
             .await?;
         Ok(outcome)
+    }
+
+    async fn update_refs_cas_batch_atomic(
+        &self,
+        ops: &[RefCasBatchOp],
+    ) -> StorageResult<RefBatchCasOutcome> {
+        if ops.is_empty() {
+            return Ok(RefBatchCasOutcome::Applied);
+        }
+        self.ensure_writable()?;
+        for op in ops {
+            validate_ref_key(&op.key)?;
+            if let Some(exp) = op.expected.as_ref() {
+                validate_ref_target(&op.key, exp)?;
+            }
+            if let Some(new_t) = op.new_target.as_ref() {
+                validate_ref_target(&op.key, new_t)?;
+            }
+            validate_reflog_writes_for_key(&op.key, &op.reflogs)?;
+        }
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin git ref cas batch transaction",
+                err,
+            )
+        })?;
+        for (index, op) in ops.iter().enumerate() {
+            let (outcome, _) = Self::apply_ref_cas_in_txn(
+                &txn,
+                &op.key,
+                op.expected.as_ref(),
+                op.new_target.as_ref(),
+                None,
+                &op.reflogs,
+                None,
+            )
+            .await?;
+            if let RefCasOutcome::CasConflict { actual } = outcome {
+                drop(txn);
+                return Ok(RefBatchCasOutcome::CasConflict { index, actual });
+            }
+        }
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit git ref cas batch transaction",
+                err,
+            )
+        })?;
+        Ok(RefBatchCasOutcome::Applied)
     }
 
     async fn update_ref_cas_with_reflog_ops(

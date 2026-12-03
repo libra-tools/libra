@@ -3588,16 +3588,47 @@ async fn update_remote_tracking(
                     ))
                     .with_stable_code(StableErrorCode::IoWriteFailed)
                 })?;
-            let key = RefKey::RemoteBranch {
+            let (short, full) = crate::internal::branch::remote_branch_name_variants(
+                &remote_tracking_branch,
+                &remote_name,
+            )
+            .map_err(|source| {
+                CliError::fatal(format!(
+                    "failed to update remote tracking branch '{remote_tracking_branch_for_error}': {source}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            let short_key = RefKey::RemoteBranch {
                 remote: remote_name.clone(),
-                name: remote_tracking_branch.clone(),
+                name: short,
             };
-            let existing = git_store.get_ref(&key).await.map_err(|source| {
+            let short_existing = git_store.get_ref(&short_key).await.map_err(|source| {
                 CliError::fatal(format!(
                     "failed to update remote tracking branch '{remote_tracking_branch_for_error}': {source}"
                 ))
                 .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
+            let full_key = RefKey::RemoteBranch {
+                remote: remote_name.clone(),
+                name: full,
+            };
+            let full_existing = git_store.get_ref(&full_key).await.map_err(|source| {
+                CliError::fatal(format!(
+                    "failed to update remote tracking branch '{remote_tracking_branch_for_error}': {source}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let (key, existing) = match (short_existing, full_existing) {
+                (Some(_), Some(_)) => {
+                    return Err(CliError::fatal(format!(
+                        "corrupt reference store: duplicate short and full remote branch rows for '{remote_tracking_branch_for_error}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                (Some(val), None) => (short_key, Some(val)),
+                (None, Some(val)) => (full_key, Some(val)),
+                (None, None) => (short_key, None),
+            };
             let old_oid = match &existing {
                 Some(RefTarget::Direct(oid) | RefTarget::Symbolic(oid)) => oid.clone(),
                 None => ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
@@ -5400,12 +5431,12 @@ mod test {
         assert_eq!(hashes, HashSet::from([commit.id, tree.id, blob.id]));
     }
 
-    /// Regression (#464 follow-up): `collect_lease_tracking_oids` must prefer
-    /// the fully-qualified `refs/remotes/<remote>/<branch>` row over a legacy
-    /// short row. The lease expectation gating `--force-with-lease` is read
-    /// from this collector, so a reversed probe would let a stale legacy row
-    /// (== server tip) silently accept a push that the fresh full row (== the
-    /// expected OID) must reject.
+    /// Regression (#464 follow-up + SY-09/SY-14): updating a remote-tracking
+    /// branch via its fully-qualified `refs/remotes/<remote>/<branch>` name
+    /// after a legacy short row exists must update the single canonical row in
+    /// place (never creating duplicate short + full rows rejected by SY-14),
+    /// and `collect_lease_tracking_oids` must read the fresh OID so
+    /// `--force-with-lease` never sees a stale legacy OID.
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn collect_lease_tracking_oids_prefers_fully_qualified_row() {
@@ -5414,14 +5445,23 @@ mod test {
         let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
         let db_path = repo.path().join(".libra").join("libra.db");
 
-        let full_oid = "aaaa000000000000000000000000000000000001";
         let short_oid = "bbbb000000000000000000000000000000000002";
-        Branch::update_branch("refs/remotes/origin/main", full_oid, Some("origin"))
-            .await
-            .expect("create fully-qualified tracking row");
+        let full_oid = "aaaa000000000000000000000000000000000001";
         Branch::update_branch("main", short_oid, Some("origin"))
             .await
             .expect("create legacy short tracking row");
+        Branch::update_branch("refs/remotes/origin/main", full_oid, Some("origin"))
+            .await
+            .expect("update tracking row via fully-qualified name without SY-14 duplicate");
+
+        let origin_branches = Branch::list_branches_result(Some("origin"))
+            .await
+            .expect("list origin tracking branches");
+        assert_eq!(
+            origin_branches.len(),
+            1,
+            "SY-14: must keep a single canonical tracking row, got {origin_branches:?}"
+        );
 
         let plan = RefUpdatePlan {
             update: PushRefUpdate {
@@ -5447,7 +5487,7 @@ mod test {
         assert_eq!(
             tracking.get("refs/heads/main").map(Option::as_deref),
             Some(Some(full_oid)),
-            "lease expectation must come from the fully-qualified row, not the legacy short row"
+            "lease expectation must observe the fresh OID after full-ref update of a legacy short row"
         );
 
         crate::internal::db::reset_db_conn_instance_for_path(&db_path).await;
