@@ -759,12 +759,26 @@ fn extract_git_dir_and_work_tree_overrides(
         work_tree = Some(std::path::PathBuf::from(value));
     }
     if let Some(git_dir) = git_dir {
+        let git_dir = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&git_dir))
+                .unwrap_or(git_dir)
+        };
         if !git_dir.is_dir() {
             return Err(CliError::repo_not_found());
         }
         crate::utils::util::set_global_git_dir_override(git_dir);
     }
     if let Some(work_tree) = work_tree {
+        let work_tree = if work_tree.is_absolute() {
+            work_tree
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&work_tree))
+                .unwrap_or(work_tree)
+        };
         if !work_tree.is_dir() {
             return Err(CliError::fatal(format!(
                 "cannot use '{}' as a work tree: not a directory",
@@ -2064,22 +2078,30 @@ fn maybe_run_cli_override_lifecycle_hook(
 /// The CANONICAL subcommand name for telemetry: the raw argv token resolved
 /// through clap's own metadata (aliases like `br` canonicalize to `branch`).
 /// Never derived from user argv content beyond the subcommand token itself.
+fn canonical_command_name_from_argv(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<String> {
+    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    if after_double_dash {
+        return None;
+    }
+    let token = argv.get(index)?.to_str()?;
+    root_cmd
+        .get_subcommands()
+        .find(|candidate| {
+            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
+        })
+        .map(|candidate| candidate.get_name().to_string())
+}
+
 fn canonical_command_name(args: Option<&[&str]>) -> Option<String> {
     let argv: Vec<std::ffi::OsString> = match args {
         Some(args) => args.iter().map(std::ffi::OsString::from).collect(),
         None => env::args_os().collect(),
     };
-    let (index, after_double_dash) = find_subcommand_index(&argv)?;
-    if after_double_dash {
-        return None;
-    }
-    let token = argv.get(index)?.to_str()?;
     let cli = <Cli as clap::CommandFactory>::command();
-    cli.get_subcommands()
-        .find(|candidate| {
-            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
-        })
-        .map(|candidate| candidate.get_name().to_string())
+    canonical_command_name_from_argv(&argv, &cli)
 }
 
 /// Rewrite Git-style `-<n>` shortcuts into the long-form `-n <n>` flag, but only when
@@ -5341,17 +5363,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         docs_anchor: "D15",
     },
     DeclinedInteractiveFlag {
-        command: "commit",
-        nested: None,
-        flags: &["-p", "--patch", "--interactive"],
-        message: "interactive commit is not supported",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "stage paths with 'libra add <pathspec>' then commit",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
         command: "stash",
         nested: None,
         flags: &["-p", "--patch"],
@@ -6691,6 +6702,26 @@ async fn maybe_execute_in_scope_cli_override_hook() -> CliResult<bool> {
 }
 
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
+    let trace2_session = std::sync::Arc::new(utils::trace2::Trace2Session::from_env());
+    trace2_session.emit_version();
+    trace2_session.emit_start(&argv);
+    let result = utils::trace2::with_session(
+        trace2_session.clone(),
+        Box::pin(parse_async_scoped_inner(argv, trace2_session.clone())),
+    )
+    .await;
+    let exit_code = match &result {
+        Ok(()) => 0,
+        Err(err) => err.exit_code(),
+    };
+    trace2_session.emit_exit(exit_code);
+    result
+}
+
+async fn parse_async_scoped_inner(
+    argv: Vec<std::ffi::OsString>,
+    trace2_session: std::sync::Arc<utils::trace2::Trace2Session>,
+) -> CliResult<()> {
     // Reset per-invocation warnings before early rejection so stale warnings
     // from prior in-process calls can never surface on protected-key errors
     // (ADR-CFG-05, CO-15).
@@ -6762,6 +6793,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
+    if let Some(cmd_name) = canonical_command_name_from_argv(&argv, &root_cmd) {
+        trace2_session.emit_cmd_name(&cmd_name);
+    }
     if matches!(args.command, Commands::Ui(_)) && !args.config_overrides.is_empty() {
         return Err(ui_config_override_error());
     }
@@ -9871,6 +9905,16 @@ mod tests {
                     && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
             }),
             "checkout -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_commit_interactive_and_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS
+                .iter()
+                .any(|entry| entry.command == "commit"),
+            "commit -p/--patch/--interactive must no longer appear in DECLINED_INTERACTIVE_FLAGS"
         );
     }
 

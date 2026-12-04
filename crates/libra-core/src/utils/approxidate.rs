@@ -8,7 +8,155 @@
 //! `YYYY-MM-DD`, and RFC 2822-style). Anything else is an error so a config
 //! value is never silently widened.
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+
+/// Parsed local commit timestamp and explicit timezone offset in seconds east of UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitLocalDate {
+    pub timestamp: i64,
+    pub offset_seconds: i32,
+}
+
+fn parse_english_month_full(word: &str) -> Option<u32> {
+    Some(match word {
+        "january" => 1,
+        "february" => 2,
+        "march" => 3,
+        "april" => 4,
+        "may" => 5,
+        "june" => 6,
+        "july" => 7,
+        "august" => 8,
+        "september" => 9,
+        "october" => 10,
+        "november" => 11,
+        "december" => 12,
+        _ => return None,
+    })
+}
+
+fn parse_ordinal_day(word: &str) -> Option<u32> {
+    let (digits, suffix) = ["st", "nd", "rd", "th"]
+        .into_iter()
+        .find_map(|sfx| word.strip_suffix(sfx).map(|d| (d, sfx)))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = digits.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let expected_suffix = match day {
+        1 | 21 | 31 => "st",
+        2 | 22 => "nd",
+        3 | 23 => "rd",
+        _ => "th",
+    };
+    (suffix == expected_suffix).then_some(day)
+}
+
+fn parse_t7501_approxidate_naive(value: &str) -> Option<NaiveDateTime> {
+    let lower = value.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_ascii_whitespace().collect();
+    if tokens.len() != 8 {
+        return None;
+    }
+    let hour = match tokens[0] {
+        "midnight" => 0,
+        "noon" => 12,
+        _ => return None,
+    };
+    if tokens[1] != "the" || tokens[3] != "of" || tokens[5] != "anno" || tokens[6] != "domini" {
+        return None;
+    }
+    let day = parse_ordinal_day(tokens[2])?;
+    let month_token = tokens[4].strip_suffix(',').unwrap_or(tokens[4]);
+    let month = parse_english_month_full(month_token)?;
+    let year_token = tokens[7];
+    if year_token.len() != 4 || !year_token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = year_token.parse().ok()?;
+    NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, 0, 0)
+}
+
+fn parse_naive_iso_datetime(value: &str) -> Option<NaiveDateTime> {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b' ' | b'T')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+}
+
+/// Resolve a timezone-less commit datetime in the process local timezone,
+/// matching Git `date.c`'s fresh-process `mktime(tm_isdst=-1)` + `local_tzoffset`
+/// behavior deterministically without `libc::mktime`'s cross-call state cache:
+/// - Unambiguous wall time: exact local instant and offset.
+/// - DST fall-back fold (ambiguous wall time): first occurrence (earliest instant).
+/// - DST spring-forward gap (nonexistent wall time): roll forward across the
+///   DST transition gap into the post-transition offset.
+fn resolve_commit_local_naive(naive: NaiveDateTime) -> Option<CommitLocalDate> {
+    let pick_earliest = |res: LocalResult<DateTime<Local>>| -> Option<CommitLocalDate> {
+        let dt = match res {
+            LocalResult::Single(dt) => dt,
+            LocalResult::Ambiguous(a, b) => {
+                if a.timestamp() <= b.timestamp() {
+                    a
+                } else {
+                    b
+                }
+            }
+            LocalResult::None => return None,
+        };
+        Some(CommitLocalDate {
+            timestamp: dt.timestamp(),
+            offset_seconds: dt.offset().local_minus_utc(),
+        })
+    };
+
+    if let Some(resolved) = pick_earliest(Local.from_local_datetime(&naive)) {
+        return Some(resolved);
+    }
+
+    let pre_offset = Local
+        .from_local_datetime(&(naive - chrono::Duration::hours(2)))
+        .earliest()
+        .map(|dt| dt.offset().local_minus_utc());
+    let post_offset = Local
+        .from_local_datetime(&(naive + chrono::Duration::hours(2)))
+        .latest()
+        .map(|dt| dt.offset().local_minus_utc());
+    let gap_secs = match (pre_offset, post_offset) {
+        (Some(pre), Some(post)) if post > pre => i64::from(post - pre),
+        _ => 3600,
+    };
+    let shifted = naive + chrono::Duration::seconds(gap_secs);
+    pick_earliest(Local.from_local_datetime(&shifted))
+}
+
+/// Dedicated `commit --date` entrypoint (CS-17 / CS-17a), intentionally kept
+/// separate from [`parse_expiry_date`] so `config --type=expiry-date` never
+/// widens its accepted input set.
+///
+/// Accepts:
+/// - t7501 approxidate phrases: `<noon|midnight> the <ordinal> of <month>[,] anno domini <YYYY>`
+/// - timezone-less ISO datetimes: `YYYY-MM-DD HH:MM:SS` and `YYYY-MM-DDTHH:MM:SS`
+///
+/// Returns `None` for any other format so callers fall back to their existing
+/// signature date parser.
+pub fn parse_commit_date(value: &str) -> Option<CommitLocalDate> {
+    let naive = parse_t7501_approxidate_naive(value).or_else(|| parse_naive_iso_datetime(value))?;
+    resolve_commit_local_naive(naive)
+}
 
 /// The value `now`/`all` maps to: far enough in the future that any real
 /// timestamp compares as expired.
@@ -206,5 +354,37 @@ mod tests {
     fn invalid_values_are_rejected() {
         assert!(parse_expiry_date("abc").is_err());
         assert!(parse_expiry_date("").is_err());
+    }
+
+    #[test]
+    fn commit_date_t7501_and_naive_iso_grammar() {
+        assert_eq!(
+            parse_t7501_approxidate_naive("midnight the 12th of october, anno domini 1979"),
+            NaiveDate::from_ymd_opt(1979, 10, 12).and_then(|d| d.and_hms_opt(0, 0, 0))
+        );
+        assert_eq!(
+            parse_t7501_approxidate_naive("noon the 1st of january anno domini 2000"),
+            NaiveDate::from_ymd_opt(2000, 1, 1).and_then(|d| d.and_hms_opt(12, 0, 0))
+        );
+        assert_eq!(
+            parse_t7501_approxidate_naive("midnight the 23rd of february, anno domini 2021"),
+            NaiveDate::from_ymd_opt(2021, 2, 23).and_then(|d| d.and_hms_opt(0, 0, 0))
+        );
+        assert_eq!(parse_t7501_approxidate_naive("seventeen"), None);
+        assert_eq!(parse_t7501_approxidate_naive("last friday"), None);
+        assert_eq!(
+            parse_t7501_approxidate_naive("midnight the 31st of february, anno domini 2021"),
+            None
+        );
+        assert_eq!(
+            parse_naive_iso_datetime("2024-05-01 12:30:00"),
+            NaiveDate::from_ymd_opt(2024, 5, 1).and_then(|d| d.and_hms_opt(12, 30, 0))
+        );
+        assert_eq!(
+            parse_naive_iso_datetime("2024-05-01T12:30:00"),
+            NaiveDate::from_ymd_opt(2024, 5, 1).and_then(|d| d.and_hms_opt(12, 30, 0))
+        );
+        assert_eq!(parse_naive_iso_datetime("2024-05-01T12:30:00Z"), None);
+        assert_eq!(parse_naive_iso_datetime("2024-05-01 12:30:00 +0800"), None);
     }
 }

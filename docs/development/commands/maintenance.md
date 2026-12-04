@@ -51,7 +51,13 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/maintenance.md`。
 - Synopsis：`libra maintenance <subcommand> [options]`。
-- 公开参数/子命令包括：`run`、`--task <task>`、`--dry-run`、`-q, --quiet`、`register`、`--schedule <schedule>`、`unregister`、`status`、`start --schedule <schedule>`、`stop`。
+- 公开参数/子命令包括：`run`、`--task <task>`、`--auto`、`--dry-run`、`-q, --quiet`、`--no-quiet`、`--detach`、`--no-detach`、`register`、`--schedule <schedule>`、`unregister`、`status`、`start --schedule <schedule>`、`stop`。
+- `--auto` 与 `--[no-]quiet` / `--[no-]detach`（`CS-25`、`CS-25g`、`CS-25d`、`CS-25c`、`CS-25h`、`CS-25f`）：
+  - `--quiet`/`--no-quiet` 与 `--detach`/`--no-detach` 均遵循最后一个生效（Git `OPT_BOOL` 语义）；默认非 quiet、前台执行（`--no-detach`）。
+  - `--auto` 仅筛选定义了自动条件且条件成立的任务（未满足或未定义条件的任务不执行也不出现在 `--json` `tasks[]` 中）：`loose-objects`（loose 对象总数 ≥ 100，固定阈值、不读 `maintenance.loose-objects.auto`，仍只打包超过两周的对象）、`incremental-repack`（pack 文件数 ≥ 5，不依赖 multi-pack-index）、`gc`（沿用 `gc::gc_auto_threshold()` 读取 `gc.auto` 默认 6700，正阈值下 loose 总数 ≥ `gc.auto` 时执行，`<= 0` 仅关闭 `gc`）；`pack-refs`、`commit-graph`、`prefetch`、`cache-evict` 在 `--auto` 下不执行。无任务满足条件时立即以退出码 0 返回（不分离、不取锁、不写 `maintenance.last-run`）。
+  - `--detach`（带或不带 `--auto` 均生效；带 `--auto` 时在条件判定通过后触发）通过 `current_exe()` 派生 `--no-detach` 后台子进程（stdio 全部 `Stdio::null()`，Unix `setsid()`，Windows `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`，转发 `-c` 配置覆盖并移除 `GIT_TRACE2*`），父进程立即返回退出码 0。
+  - `--auto` 在执行任何写任务前以带界退避（默认总时长 ≤ 30 秒）尝试获取 `MaintenanceLock::exclusive`（`MaintenanceLock` 对同进程排他锁可重入，内层任务的 `shared`/`try_exclusive` 均平滑加入）；上界内取得则执行维护，超时则以退出码 0 返回且零写入。
+  - 仅在 `LIBRA_TEST=1` 时生效的测试钩子：`LIBRA_TEST_MAINTENANCE_PAUSE_FILE=<p>`（写 `<p>.pid` 并等待 `<p>` 删除）、`LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS`（缩短锁等待上界）、`LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK=<f>`（首次取锁失败时原子创建空文件 `<f>`）、`LIBRA_TEST_MAINTENANCE_FORCE_FAIL=1`（令 `--auto` 非零退出以供 commit 自动维护隔离测试）。
 - `start`：设置 enabled/schedule 配置并经 `write_scheduler_entry` 写入 OS 调度入口（`scheduler_agent_dir()`：`LIBRA_MAINTENANCE_AGENT_DIR` 覆盖 → macOS `~/Library/LaunchAgents`/其他 `~/.config/libra/scheduler`；label = `tools.libra.maintenance.<sha1(repo)[..12]>`；schedule `hourly`/`daily`/`weekly` → launchd `StartInterval` 秒或 cron 表达式，运行 `libra maintenance run`）。`stop`：置 enabled=false 并 `remove_scheduler_entry`。artifact 生成是纯函数，按目录参数化以便单测（不触碰真实 launchd/cron）。
 
 

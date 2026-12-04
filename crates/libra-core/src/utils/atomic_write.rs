@@ -85,15 +85,19 @@ pub(crate) fn write_atomic_with_post_replace_hook<F>(
 where
     F: FnOnce() -> io::Result<()>,
 {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "cannot atomically write a path with no parent: {}",
-                path.display()
-            ),
-        )
-    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot atomically write a path with no parent: {}",
+                    path.display()
+                ),
+            ));
+        }
+    };
     // Create (and, under fsync, durably persist) any missing ancestor
     // directories BEFORE writing into them. Under fsync this matters: a bare
     // `create_dir_all` records a new directory only in its own parent's

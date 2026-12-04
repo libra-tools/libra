@@ -53,6 +53,74 @@ pub enum PathspecError {
     InvalidPattern { spec: String, detail: String },
 }
 
+/// Errors produced while parsing a `--pathspec-from-file` byte stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathspecFileError {
+    #[error("pathspec list contains a non-UTF-8 entry")]
+    InvalidUtf8,
+    #[error("line is badly quoted: {detail}: {line}")]
+    BadlyQuoted { line: String, detail: String },
+}
+
+/// Parse a Git `--pathspec-from-file` byte stream into UTF-8 pathspec strings.
+///
+/// Mirrors Git's `parse_pathspec_file`:
+/// - When `nul` is `true`, entries are split on `\0` and kept verbatim (no
+///   CR stripping and no C-style unquoting).
+/// - When `nul` is `false`, entries are split on `\n` with a single preceding
+///   `\r` stripped (CRLF), without requiring a trailing delimiter; lines
+///   starting with `"` are C-style unquoted via [`crate::utils::text::decode_c_quoted`]
+///   (malformed quotes fail with `line is badly quoted`).
+/// - Empty entries (including `""` in non-NUL mode) are omitted.
+pub fn parse_pathspec_file(data: &[u8], nul: bool) -> Result<Vec<String>, PathspecFileError> {
+    let mut pathspecs = Vec::new();
+    if nul {
+        for entry in data.split(|byte| *byte == 0) {
+            if let Some(text) = parse_pathspec_file_entry(entry, false)? {
+                pathspecs.push(text);
+            }
+        }
+    } else {
+        for raw in data.split_inclusive(|byte| *byte == b'\n') {
+            let entry = match raw.strip_suffix(b"\n") {
+                Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+                None => raw,
+            };
+            if let Some(text) = parse_pathspec_file_entry(entry, true)? {
+                pathspecs.push(text);
+            }
+        }
+    }
+    Ok(pathspecs)
+}
+
+fn parse_pathspec_file_entry(
+    entry: &[u8],
+    decode_quotes: bool,
+) -> Result<Option<String>, PathspecFileError> {
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(entry).map_err(|_| PathspecFileError::InvalidUtf8)?;
+    if !decode_quotes {
+        return Ok(Some(text.to_string()));
+    }
+    match crate::utils::text::decode_c_quoted(text) {
+        Ok(Some(decoded)) => {
+            if decoded.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(decoded))
+            }
+        }
+        Ok(None) => Ok(Some(text.to_string())),
+        Err(detail) => Err(PathspecFileError::BadlyQuoted {
+            line: text.to_string(),
+            detail,
+        }),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PathspecSet {
     specs: Vec<Pathspec>,
@@ -1272,5 +1340,53 @@ mod tests {
         assert!(!is_path_outside_workdir(":/a.txt", workdir, workdir));
         assert!(!is_path_outside_workdir(":!a.txt", workdir, workdir));
         assert!(!is_path_outside_workdir(":^a.txt", workdir, workdir));
+    }
+
+    #[test]
+    fn parse_pathspec_file_forms() {
+        // AC1: LF input.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\nfileB.t\n", false).expect("LF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC2: CRLF input.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\r\nfileB.t\r\n", false).expect("CRLF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC3: no trailing delimiter.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\nfileB.t", false).expect("no trailing LF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC4: NUL mode with space and embedded newline.
+        assert_eq!(
+            parse_pathspec_file(b"file a.t\0file\nb.t\0", true).expect("NUL"),
+            vec!["file a.t", "file\nb.t"]
+        );
+        // AC5: non-NUL multi-byte octal escapes `"\303\251.txt"` -> `é.txt`.
+        let unquoted =
+            parse_pathspec_file(b"\"\\303\\251.txt\"", false).expect("octal UTF-8 unquote");
+        assert_eq!(unquoted, vec!["é.txt"]);
+        assert_eq!(
+            unquoted[0].as_bytes(),
+            &[0xC3, 0xA9, 0x2E, 0x74, 0x78, 0x74]
+        );
+        // AC6: NUL mode keeps quoted input literal without unquoting.
+        assert_eq!(
+            parse_pathspec_file(b"\"\\303\\251.txt\"", true).expect("NUL literal"),
+            vec!["\"\\303\\251.txt\""]
+        );
+        // AC7: non-NUL badly quoted line returns error containing `line is badly quoted`.
+        let err = parse_pathspec_file(b"\"abc", false).expect_err("badly quoted must fail");
+        assert!(
+            err.to_string().contains("line is badly quoted"),
+            "unexpected error: {err}"
+        );
+        // AC8: non-NUL escapes `\\`, `\"`, `\n`.
+        let escaped =
+            parse_pathspec_file(b"\"a\\\\b\\\"c\\nd\"", false).expect("backslash/quote/newline");
+        assert_eq!(escaped, vec!["a\\b\"c\nd"]);
+        assert_eq!(escaped[0].as_bytes(), b"a\\b\"c\nd");
     }
 }

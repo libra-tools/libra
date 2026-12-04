@@ -75,7 +75,7 @@ libra commit --no-agent-trailer -m <MESSAGE>
 预览始终保持 live index、`HEAD` 与工作树，包括用 `-a` 预览解决结果时。
 成功且非 `--dry-run` 的提交在更新 HEAD 后，会清除已停止的单提交 cherry-pick 或 revert 状态（或停在最后一项的序列）。多提交序列会保留剩余待办，并标记停止项已在序列外结束。`--dry-run` 与 `--porcelain` 不改该状态。
 
-merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` 与 `libra commit [OPTIONS] -i|--include -- <pathspec>...`）会构造隔离临时索引——`<pathspec>...`/`--only` 从 `HEAD` 树初始化，`-i`/`--include` 从主索引副本初始化——并写入所选跟踪路径的工作区内容（含工作区已删除的跟踪文件）。真实提交成功后仅将所选路径同步回主索引，保留未选路径的已暂存条目与元数据；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。部分提交预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不向 `.libra/objects` 或 `.libra/index` 写入任何数据。未匹配或未跟踪的 pathspec 以 `LBR-CLI-003` 失败；合并进行中的部分提交以 `cannot do a partial commit during a merge.`（`LBR-REPO-003`）拒绝。无路径的裸 `--only` 报 `No paths with --include/--only does not make sense.`，除非同时给出 `--allow-empty` 或 `--amend`（且未带普通 `--fixup`）；无路径的 `-i`/`--include` 始终拒绝。`--pathspec-from-file` 仍以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
+merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` 与 `libra commit [OPTIONS] -i|--include -- <pathspec>...`）会构造隔离临时索引——`<pathspec>...`/`--only` 从 `HEAD` 树初始化，`-i`/`--include` 从主索引副本初始化——并写入所选跟踪路径的工作区内容（含工作区已删除的跟踪文件）。真实提交成功后仅将所选路径同步回主索引，保留未选路径的已暂存条目与元数据；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。部分提交预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不向 `.libra/objects` 或 `.libra/index` 写入任何数据。未匹配或未跟踪的 pathspec 以 `LBR-CLI-003` 失败；合并进行中的部分提交以 `cannot do a partial commit during a merge.`（`LBR-REPO-003`）拒绝。无路径的裸 `--only` 报 `No paths with --include/--only does not make sense.`，除非同时给出 `--allow-empty` 或 `--amend`（且未带普通 `--fixup`）；无路径的 `-i`/`--include` 始终拒绝。`--pathspec-from-file <FILE>`（可配 `--pathspec-file-nul`）可从文件或 `-`（标准输入，上限 16 MiB）读入 pathspec 并进入相同的部分提交管线（默认按换行分隔、去 `\r\n`、忽略空行并支持 C 引号反转义；`--pathspec-file-nul` 按 NUL 原始分隔；与位置 pathspec、`-a`、`-p`/`--patch`/`--interactive` 互斥，`--pathspec-file-nul` 须与 `--pathspec-from-file` 同用，均报 `LBR-CLI-002`）。交互式暂存支持 `-p`/`--patch`（块级选择）与 `--interactive`（交互菜单：`1: status`、`2: update`、`3: revert`、`4: add untracked`、`5: patch`、`6: diff`、`7: quit`、`8: help`，支持管道 stdin 且 EOF 立即退出；`-i` 保持 `--include`），均在隔离临时索引上暂存并仅在提交成功后通过 `index_tx` 将净变更同步回主索引；与 `-a`/`-i`/`-o`/`--pathspec-from-file`/`--json`/`--machine` 及预览选项互斥（`LBR-CLI-002`），未选任何改动、EOF 或编辑器中止时主索引与 `HEAD` 保持不变。
 
 删除冲突文件后，仅当所有 tracked 变更都应进入本次提交时才用 `commit -a` 暂存。
 父目录被普通文件或符号链接替换时，其已跟踪子路径视为删除；`-a` 不会通过该
@@ -94,7 +94,7 @@ merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD
 - `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain`/`--long` 一样隐含 `--dry-run` 并按只读执行，不会创建提交或改变 HEAD/index；与 `--long`/`--porcelain` 同用时最后一个生效。
 - `-v, --verbose`：在编辑器模板的 `# ------------------------ >8 ------------------------` scissors 线下方附加暂存 diff（`--amend -v` 附加相对 `HEAD^` 或空树的 diff，与 `libra diff --cached HEAD^` 一致），保存后截断 scissors 线及以下内容且不引入多余尾部空行；`--cleanup=verbatim -v` 同样在 scissors 线截断并逐字节保留上方正文。
 - `-u[=<mode>]` / `--untracked-files[=<mode>]`：控制预览中的未跟踪路径：`no` 隐藏、`normal` 合并目录（默认）、`all` 列出每个文件；裸 `-u` 表示 `all`，无效模式会被拒绝。
-- `--fixup <COMMIT>` / `--squash <COMMIT>`：`--fixup` 与 `--squash` 互斥（`LBR-CLI-002`）。`--fixup` 支持搭配一个或多个 `-m` 或 `-F` 追加正文；`--squash` 支持搭配 `-m`（可重复）、`-F`、`-C`、`-c`（当 `-C`/`-c` 与 `--squash` 参数字符串完全相同时仅加 `squash! ` 前缀，否则写 `squash! <subject>\n\n`），无 `-m`/`-F`/`-C`/`--no-edit` 或带 `-c` 时打开编辑器并回写编辑结果。
+- `--fixup [(amend|reword):]<COMMIT>` / `--squash <COMMIT>`：`--fixup` 与 `--squash` 互斥（`LBR-CLI-002`）。普通 `--fixup <COMMIT>` 支持搭配一个或多个 `-m` 或 `-F` 追加正文；`--fixup=amend:<COMMIT>` 以 `amend! <目标主题>` 及目标正文预填（若目标主题已以 `amend! ` 开头则仅取正文避免重复）、默认打开编辑器（`--no-edit` 跳过）、隐含 `--allow-empty` 并提交已暂存更改，拒绝 `-m`/`-F`；`--fixup=reword:<COMMIT>` 额外隐含无路径 `--only`（不提交主索引中已暂存更改），并按 Git 顺序拒绝 `-m`/`-F`、合并进行中（`You are in the middle of a merge -- cannot reword.`）、位置路径（`reword option of '--fixup' and path '<path>' cannot be used together`）、`--pathspec-from-file` 及 `--patch`/`--interactive`/`--all`/`--include`/`--only`。`--squash` 支持搭配 `-m`（可重复）、`-F`、`-C`、`-c`（当 `-C`/`-c` 与 `--squash` 参数字符串完全相同时仅加 `squash! ` 前缀，否则写 `squash! <subject>\n\n`），无 `-m`/`-F`/`-C`/`--no-edit` 或带 `-c` 时打开编辑器并回写编辑结果。
 - `-i, --include <pathspec>...` / `-o, --only <pathspec>...`：`-i` 将所选跟踪路径的工作区内容加入主索引并与既有暂存内容一同提交，必须提供 pathspec 且与 `-o`/`-a` 互斥；`-o` 与位置 pathspec 基于 `HEAD` 树构造隔离索引（含工作区删除文件），支持预览模式与无路径 `--only --allow-empty`/`--amend --only`。
 
 ## 选项
@@ -122,7 +122,7 @@ libra commit -F message.txt
 
 ### `-t, --template <FILE>`
 
-以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"），但 `--cleanup=verbatim` 下非空的未改动模板会逐字节提交；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
+以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。`-t`/`--template` 与 `commit.template` 均支持 `:(optional)<路径>` 前缀（剥离前缀后仍展开 `~/`）：文件存在时正常读取，文件不存在（`NotFound`）时静默忽略而不报错。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"），但 `--cleanup=verbatim` 下非空的未改动模板会逐字节提交；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
 
 ```bash
 libra commit -t .libra/commit-template.txt
@@ -248,11 +248,17 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 
 ### `--date <DATE>`
 
-设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、无时区本地时间 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`、`2 days ago` 这类相对日期，以及 Unix timestamp。`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`/`--date` 按本地时区解析 `YYYY-MM-DD HH:MM[:SS]` 并写入本地 `+HHMM` 偏移；DST 回拨歧义（fold）确定性选择最早瞬间，DST 跳变空洞（gap）以 `LBR-CLI-002`（`local time does not exist`）fail-closed。`--date` 优先于 `GIT_AUTHOR_DATE`。
+设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、无时区本地 ISO 时间 `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS`、`YYYY-MM-DD`、`2 days ago` 这类相对日期、Git approxidate 短语（`<noon|midnight> the <ordinal> of <month>[,] anno domini <YYYY>`），以及 Unix timestamp。对于 `--date`，无时区本地 ISO 时间与 approxidate 短语在本地 `TZ` 下按 Git `date.c` 同构规则处理夏令时（DST 跳变空洞顺延至夏令时，DST 回拨歧义取首次出现时刻）；`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE` 保持 DST 空洞以 `LBR-CLI-002`（`local time does not exist`）fail-closed，`config --type=expiry-date` 接受集不变。`--date` 优先于 `GIT_AUTHOR_DATE`。
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
+libra commit --date "noon the 12th of october, anno domini 1979" -m "Approxidate"
+libra commit --date "2024-05-01T12:30:00" -m "Local ISO wall time"
 ```
+
+### `GIT_TRACE2_EVENT` 环境变量
+
+设置 `GIT_TRACE2_EVENT=<绝对路径>` 时，Libra 对所有 CLI 命令统一追加输出 Git 兼容的 JSONL trace2 事件（生命周期事件 `version`、`start`、`cmd_name`、`exit`，以及受控子进程的 `child_start`/`child_exit`）。未设置、为空、为 `0` 或 `false` 时零 I/O；目标不可写时静默禁用追踪且不影响命令执行结果。
 
 ### 身份与日期环境变量
 
@@ -558,7 +564,7 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 - 支持 `--cleanup=<mode>` 消息清理（`default` / `whitespace` / `strip` / `verbatim` / `scissors`），未给时回退到 `commit.cleanup` 配置，再回退到 `default`（打开编辑器时等同 `strip`，不经编辑器时等同 `whitespace`）。`whitespace` 去除行尾空白、首尾空行并合并连续空行为一行，同时保留全部注释行；`strip` 在此基础上按 `core.commentChar`（经 local → global → system 级联读取，默认 `#`）删除注释行（`core.commentChar=auto` 尚未实现）；`scissors` 在打开编辑器时插入以 `core.commentChar` 开头的 cut-line（`<commentChar> ------------------------ >8 ------------------------`），截断 cut-line 及其以下内容并保留其上注释行，不打开编辑器时（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `whitespace` 并保留 cut-line 及以下内容。`commit.verbose` 配置可使 `-v` 成为默认
 - `libra commit --amend` 成功后，若配置了 `notes.rewriteRef`（无默认值）且 `notes.rewrite.amend` 未设为 `false`（默认 `true`），会将原提交在该 notes ref 上的 note 复制到新提交；目标提交已有 note 时按 Git 默认 `concatenate` 合并；`refs/notes/` 之外的 ref 会输出警告 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 并拒绝复制。
 - Change identity 仅写入 sidecar 投影（`change_identity`/`change_revision`）；Libra 不向 Git commit 写入 `change-id` header。已有 header 只用于导入兼容。
-- 其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch`/`--interactive`，D15）。请先 `libra add <pathspec>` 再提交。
+- 支持 `-p`/`--patch` 与 `--interactive` 隔离临时索引交互暂存（`-i` 保持 `--include`）；其余仍延后的 D15 交互入口（`add -i`、`stash -p`）继续以 `LBR-UNSUPPORTED-001` 拒绝。
 
 ## Issue #477 notes
 

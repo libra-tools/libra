@@ -4767,3 +4767,137 @@ fn cf08_rest_empty_in_batch_command() {
     assert_cli_success(&out, "cf08_rest_empty_in_batch_command");
     assert_eq!(out.stdout, format!("[{head}/]\n").into_bytes());
 }
+
+/// CS-21a Verification (`V1`, covering AC1–AC5 and V-6 FAIL-ATOMIC):
+/// - AC1: `echo | libra cat-file --batch-check` -> ` missing\n`
+/// - AC2: `echo | libra cat-file --batch` -> ` missing\n`
+/// - AC3: `<B>\n\n<C>\n` on `--batch-check` -> `<B> blob <bs>\n missing\n<C> commit <cs>\n`
+/// - AC4: `echo "" | libra cat-file --batch-command` fails with `empty command in input`
+///   and leaves repository state strictly unchanged (V-6 SNAP-EQ)
+/// - AC5: `printf 'info <oid>\nflush\n' | libra cat-file --batch-command --buffer`
+///   size field equals `libra cat-file -s <oid>`
+#[tokio::test]
+async fn cat_file_batch_empty_line_missing() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+
+    std::fs::write(p.join("sample.txt"), b"hello blob\n").expect("write sample.txt");
+    assert_cli_success(&run_libra_command(&["add", "sample.txt"], p), "add sample");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add sample", "--no-verify"], p),
+        "commit sample",
+    );
+
+    let blob_rev = run_libra_command(&["rev-parse", "HEAD:sample.txt"], p);
+    assert_cli_success(&blob_rev, "rev-parse HEAD:sample.txt");
+    let blob_oid = String::from_utf8_lossy(&blob_rev.stdout).trim().to_string();
+
+    let blob_size_out = run_libra_command(&["cat-file", "-s", &blob_oid], p);
+    assert_cli_success(&blob_size_out, "cat-file -s <B>");
+    let blob_size = String::from_utf8_lossy(&blob_size_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(blob_size, "11", "sample.txt blob size");
+
+    let commit_rev = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&commit_rev, "rev-parse HEAD");
+    let commit_oid = String::from_utf8_lossy(&commit_rev.stdout)
+        .trim()
+        .to_string();
+
+    let commit_size_out = run_libra_command(&["cat-file", "-s", &commit_oid], p);
+    assert_cli_success(&commit_size_out, "cat-file -s <C>");
+    let commit_size = String::from_utf8_lossy(&commit_size_out.stdout)
+        .trim()
+        .to_string();
+
+    // AC1: `echo | libra cat-file --batch-check` stdout is byte-exact ` missing\n`.
+    let ac1 = run_libra_with_stdin_bytes(p, &["cat-file", "--batch-check"], b"\n");
+    assert_cli_success(&ac1, "AC1 --batch-check empty line");
+    assert_eq!(ac1.stdout, b" missing\n");
+
+    // AC2: `echo | libra cat-file --batch` stdout is byte-exact ` missing\n`.
+    let ac2 = run_libra_with_stdin_bytes(p, &["cat-file", "--batch"], b"\n");
+    assert_cli_success(&ac2, "AC2 --batch empty line");
+    assert_eq!(ac2.stdout, b" missing\n");
+
+    // AC3: `<B>\n\n<C>\n` -> `<B> blob <bs>\n missing\n<C> commit <cs>\n`.
+    let ac3_input = format!("{blob_oid}\n\n{commit_oid}\n");
+    let ac3 = run_libra_with_stdin_bytes(p, &["cat-file", "--batch-check"], ac3_input.as_bytes());
+    assert_cli_success(&ac3, "AC3 --batch-check blob + empty + commit");
+    assert_eq!(
+        ac3.stdout,
+        format!("{blob_oid} blob {blob_size}\n missing\n{commit_oid} commit {commit_size}\n")
+            .into_bytes()
+    );
+
+    // AC4: `echo "" | libra cat-file --batch-command` fails with Git's `empty command in input`
+    // and leaves repository state strictly unchanged (V-6 FAIL-ATOMIC).
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = if p.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(p)
+                .await
+                .expect("capture snapshot before AC4"),
+        )
+    } else {
+        None
+    };
+
+    let ac4 = run_libra_with_stdin_bytes(p, &["cat-file", "--batch-command"], b"\n");
+    assert!(
+        !ac4.status.success(),
+        "AC4 empty line in --batch-command must fail; stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&ac4.stdout),
+        String::from_utf8_lossy(&ac4.stderr)
+    );
+    let ac4_stderr = String::from_utf8_lossy(&ac4.stderr);
+    assert!(
+        ac4_stderr.contains("empty command in input"),
+        "AC4 stderr must contain 'empty command in input', got: {ac4_stderr:?}"
+    );
+    assert!(
+        ac4.stdout.is_empty(),
+        "AC4 stdout must be empty on failure, got: {:?}",
+        ac4.stdout
+    );
+
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before {
+        let after = super::snapshot::capture_snapshot(p)
+            .await
+            .expect("capture snapshot after AC4");
+        super::snapshot::assert_snap_eq(
+            &before,
+            &after,
+            &super::snapshot::SnapCompareOptions::strict(),
+        );
+    }
+
+    // AC5: `printf 'info <oid>\nflush\n' | libra cat-file --batch-command --buffer`
+    // reports the exact same size field as `libra cat-file -s <oid>`.
+    for (oid, expected_type, expected_size) in [
+        (&blob_oid, "blob", &blob_size),
+        (&commit_oid, "commit", &commit_size),
+    ] {
+        let ac5_input = format!("info {oid}\nflush\n");
+        let ac5 = run_libra_with_stdin_bytes(
+            p,
+            &["cat-file", "--batch-command", "--buffer"],
+            ac5_input.as_bytes(),
+        );
+        assert_cli_success(&ac5, "AC5 --batch-command --buffer info+flush");
+        let ac5_line = String::from_utf8(ac5.stdout.clone()).expect("UTF-8 batch-command output");
+        assert_eq!(
+            ac5_line,
+            format!("{oid} {expected_type} {expected_size}\n"),
+            "AC5 buffered info+flush output must match cat-file -s size"
+        );
+        let reported_size = ac5_line
+            .trim_end_matches('\n')
+            .split_whitespace()
+            .nth(2)
+            .expect("size field in batch-command info output");
+        assert_eq!(reported_size, expected_size.as_str());
+    }
+}

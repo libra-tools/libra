@@ -24,7 +24,8 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -69,11 +70,25 @@ const MAINTENANCE_LAST_RUN_KEY: &str = "maintenance.last-run";
 const DEFAULT_LOOSE_OBJECT_THRESHOLD: usize = 100;
 const DEFAULT_PACK_COUNT_THRESHOLD: usize = 5;
 const LOOSE_OBJECT_AGE_SECONDS: u64 = 14 * 24 * 60 * 60; // 2 weeks
+/// Default bounded wait duration when `maintenance run --auto` contends on
+/// `MaintenanceLock::exclusive` (ADR-CS-03 / CS-25f).
+const AUTO_LOCK_WAIT_DEFAULT: Duration = Duration::from_secs(30);
+const AUTO_LOCK_BACKOFF_INITIAL: Duration = Duration::from_millis(25);
+const AUTO_LOCK_BACKOFF_MAX: Duration = Duration::from_millis(250);
+const TEST_PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const TEST_PAUSE_SAFETY_LIMIT: Duration = Duration::from_secs(120);
+const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";
+const TEST_PAUSE_FILE_ENV: &str = "LIBRA_TEST_MAINTENANCE_PAUSE_FILE";
+const TEST_LOCK_WAIT_MS_ENV: &str = "LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS";
+const TEST_LOCK_WAIT_MARK_ENV: &str = "LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK";
+const TEST_FORCE_FAIL_ENV: &str = "LIBRA_TEST_MAINTENANCE_FORCE_FAIL";
 
 /// `--help` examples shown in `libra maintenance --help` output.
 pub const MAINTENANCE_EXAMPLES: &str = "\
  EXAMPLES:
      libra maintenance run                         Run all maintenance tasks
+     libra maintenance run --auto                  Run tasks whose automatic condition is met
+     libra maintenance run --auto --detach         Detach automatic maintenance into the background
      libra maintenance run --task gc               Run only the garbage-collection task
      libra maintenance run --task loose-objects    Pack old loose objects
      libra maintenance run --dry-run               Show what would be done, without changes
@@ -89,12 +104,24 @@ pub enum MaintenanceSubcommand {
         /// Task to run (may be given multiple times). Defaults to all tasks.
         #[arg(long, value_enum)]
         task: Vec<MaintenanceTask>,
+        /// Only run tasks whose automatic trigger condition is met.
+        #[arg(long)]
+        auto: bool,
         /// Report what would be done without making any changes.
         #[arg(long)]
         dry_run: bool,
-        /// Suppress progress output.
-        #[arg(short, long)]
+        /// Suppress progress output (overrides earlier --no-quiet).
+        #[arg(short, long, overrides_with_all = ["quiet", "no_quiet"])]
         quiet: bool,
+        /// Show progress output (overrides earlier -q/--quiet).
+        #[arg(long = "no-quiet", overrides_with_all = ["quiet", "no_quiet"])]
+        no_quiet: bool,
+        /// Run maintenance tasks in a detached background process (overrides earlier --no-detach).
+        #[arg(long, overrides_with_all = ["detach", "no_detach"])]
+        detach: bool,
+        /// Run maintenance tasks in the foreground (default; overrides earlier --detach).
+        #[arg(long = "no-detach", overrides_with_all = ["detach", "no_detach"])]
+        no_detach: bool,
     },
     /// Register the current repository for periodic maintenance.
     Register {
@@ -198,9 +225,27 @@ pub async fn execute_safe(args: MaintenanceArgs, output: &OutputConfig) -> CliRe
     match args.command {
         MaintenanceSubcommand::Run {
             task,
+            auto,
             dry_run,
             quiet,
-        } => run_tasks(&task, dry_run, quiet, output).await,
+            no_quiet,
+            detach,
+            no_detach,
+        } => {
+            run_tasks(
+                RunOptions {
+                    tasks: &task,
+                    auto,
+                    dry_run,
+                    quiet,
+                    no_quiet,
+                    detach,
+                    no_detach,
+                },
+                output,
+            )
+            .await
+        }
         MaintenanceSubcommand::Register { schedule } => register(&schedule, output).await,
         MaintenanceSubcommand::Unregister => unregister(output).await,
         MaintenanceSubcommand::Status => status(output).await,
@@ -213,16 +258,387 @@ pub async fn execute_safe(args: MaintenanceArgs, output: &OutputConfig) -> CliRe
 // Run tasks
 // ---------------------------------------------------------------------------
 
-async fn run_tasks(
-    tasks: &[MaintenanceTask],
+struct RunOptions<'a> {
+    tasks: &'a [MaintenanceTask],
+    auto: bool,
     dry_run: bool,
     quiet: bool,
-    output: &OutputConfig,
+    no_quiet: bool,
+    detach: bool,
+    no_detach: bool,
+}
+
+fn resolve_quiet(quiet: bool, no_quiet: bool, output_quiet: bool) -> bool {
+    if no_quiet {
+        false
+    } else if quiet {
+        true
+    } else {
+        output_quiet
+    }
+}
+
+fn resolve_detach(detach: bool, no_detach: bool) -> bool {
+    if no_detach { false } else { detach }
+}
+
+fn is_test_mode() -> bool {
+    std::env::var(TEST_ENV_SENTINEL).as_deref() == Ok("1")
+}
+
+fn is_test_force_fail_enabled() -> bool {
+    is_test_mode() && std::env::var(TEST_FORCE_FAIL_ENV).as_deref() == Ok("1")
+}
+
+fn resolve_auto_lock_wait_duration() -> Duration {
+    if is_test_mode()
+        && let Ok(raw) = std::env::var(TEST_LOCK_WAIT_MS_ENV)
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms);
+    }
+    AUTO_LOCK_WAIT_DEFAULT
+}
+
+fn write_test_lock_wait_mark() {
+    if !is_test_mode() {
+        return;
+    }
+    let Some(mark_os) = std::env::var_os(TEST_LOCK_WAIT_MARK_ENV) else {
+        return;
+    };
+    if mark_os.is_empty() {
+        return;
+    }
+    let mark_path = PathBuf::from(mark_os);
+    if let Some(parent) = mark_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = crate::utils::atomic_write::write_atomic(&mark_path, b"", false);
+}
+
+async fn maybe_wait_for_test_pause() -> CliResult<()> {
+    if !is_test_mode() {
+        return Ok(());
+    }
+    let Some(pause_os) = std::env::var_os(TEST_PAUSE_FILE_ENV) else {
+        return Ok(());
+    };
+    if pause_os.is_empty() {
+        return Ok(());
+    }
+    let pause_path = PathBuf::from(&pause_os);
+    let mut pid_os = pause_os;
+    pid_os.push(".pid");
+    let pid_path = PathBuf::from(pid_os);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid_text = format!("{}\n", std::process::id());
+    crate::utils::atomic_write::write_atomic(&pid_path, pid_text.as_bytes(), false).map_err(
+        |e| {
+            CliError::fatal(format!(
+                "failed to write maintenance pause pid file '{}': {e}",
+                pid_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        },
+    )?;
+
+    let deadline = Instant::now() + TEST_PAUSE_SAFETY_LIMIT;
+    while pause_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(TEST_PAUSE_POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+fn count_pack_files(repo_path: &Path) -> CliResult<usize> {
+    let pack_dir = repo_path.join("objects").join("pack");
+    if !pack_dir.exists() {
+        return Ok(0);
+    }
+    match fs::read_dir(&pack_dir) {
+        Ok(entries) => Ok(entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
+            .count()),
+        Err(e) => Err(CliError::fatal(format!(
+            "failed to read pack directory: {e}"
+        ))),
+    }
+}
+
+/// Evaluate Git-style `maybe_run_task` auto conditions (CS-25, CS-25c, CS-25h).
+///
+/// Only tasks that define an automatic condition and whose condition evaluates
+/// to `true` are retained:
+/// - `loose-objects`: total loose object count >= `DEFAULT_LOOSE_OBJECT_THRESHOLD` (100;
+///   fixed threshold, does not read `maintenance.loose-objects.auto`).
+/// - `incremental-repack`: pack file count >= `DEFAULT_PACK_COUNT_THRESHOLD` (5).
+/// - `gc`: `gc.auto` (default 6700) is positive and loose object count >= `gc.auto`
+///   (`gc.auto <= 0` disables only `gc`).
+/// - `pack-refs`, `commit-graph`, `prefetch`, `cache-evict`: no auto condition
+///   defined, never selected under `--auto`.
+async fn filter_auto_tasks(
+    candidates: &[MaintenanceTask],
+    repo_path: &Path,
+) -> CliResult<Vec<MaintenanceTask>> {
+    let mut loose_count_cache: Option<usize> = None;
+    let mut pack_count_cache: Option<usize> = None;
+    let mut selected = Vec::new();
+
+    for task in candidates {
+        let should_run = match task {
+            MaintenanceTask::LooseObjects => {
+                let loose_count = match loose_count_cache {
+                    Some(c) => c,
+                    None => {
+                        let c = list_loose_objects(repo_path)
+                            .map_err(|e| {
+                                CliError::fatal(format!("failed to list loose objects: {e}"))
+                            })?
+                            .len();
+                        loose_count_cache = Some(c);
+                        c
+                    }
+                };
+                loose_count >= DEFAULT_LOOSE_OBJECT_THRESHOLD
+            }
+            MaintenanceTask::IncrementalRepack => {
+                let pack_count = match pack_count_cache {
+                    Some(c) => c,
+                    None => {
+                        let c = count_pack_files(repo_path)?;
+                        pack_count_cache = Some(c);
+                        c
+                    }
+                };
+                pack_count >= DEFAULT_PACK_COUNT_THRESHOLD
+            }
+            MaintenanceTask::Gc => {
+                let threshold = crate::command::gc::gc_auto_threshold().await?;
+                if threshold <= 0 {
+                    false
+                } else {
+                    let loose_count = match loose_count_cache {
+                        Some(c) => c,
+                        None => {
+                            let c = list_loose_objects(repo_path)
+                                .map_err(|e| {
+                                    CliError::fatal(format!("failed to list loose objects: {e}"))
+                                })?
+                                .len();
+                            loose_count_cache = Some(c);
+                            c
+                        }
+                    };
+                    (loose_count as i64) >= threshold
+                }
+            }
+            MaintenanceTask::PackRefs
+            | MaintenanceTask::CommitGraph
+            | MaintenanceTask::Prefetch
+            | MaintenanceTask::CacheEvict => false,
+        };
+
+        if should_run {
+            selected.push(task.clone());
+        }
+    }
+
+    Ok(selected)
+}
+
+/// Acquire `MaintenanceLock::exclusive` for `maintenance run --auto` using a
+/// bounded backoff retry loop (CS-25f).
+///
+/// Returns `Ok(None)` when the lock remains contended at the deadline so the
+/// caller can exit cleanly (exit code 0) without running any tasks.
+async fn acquire_auto_maintenance_lock(
+    repo_path: &Path,
+) -> CliResult<Option<crate::internal::maintenance_lock::MaintenanceLock>> {
+    let max_wait = resolve_auto_lock_wait_duration();
+    let deadline = Instant::now() + max_wait;
+    let mut backoff = AUTO_LOCK_BACKOFF_INITIAL;
+    let mut marked_wait = false;
+
+    loop {
+        if let Some(lock) = crate::internal::maintenance_lock::MaintenanceLock::try_exclusive(
+            repo_path,
+            Duration::ZERO,
+        )? {
+            return Ok(Some(lock));
+        }
+
+        if !marked_wait {
+            marked_wait = true;
+            write_test_lock_wait_mark();
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(backoff.min(remaining)).await;
+        backoff = (backoff * 2).min(AUTO_LOCK_BACKOFF_MAX);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_detached_maintenance_args(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    bare: bool,
+    config_overrides: Option<&crate::internal::config::CliConfigOverrides>,
+    explicit_tasks: &[MaintenanceTask],
+    auto: bool,
+    dry_run: bool,
+    effective_quiet: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if let Some(git_dir) = git_dir {
+        args.push(std::ffi::OsString::from("--git-dir"));
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push(std::ffi::OsString::from("--work-tree"));
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    if bare {
+        args.push(std::ffi::OsString::from("--bare"));
+    }
+
+    if let Some(overrides) = config_overrides {
+        for entry in overrides.entries() {
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(std::ffi::OsString::from(format!(
+                "{}={}",
+                entry.raw_key, entry.value
+            )));
+        }
+    }
+
+    args.push(std::ffi::OsString::from("maintenance"));
+    args.push(std::ffi::OsString::from("run"));
+    for task in explicit_tasks {
+        args.push(std::ffi::OsString::from("--task"));
+        args.push(std::ffi::OsString::from(task.to_string()));
+    }
+    if auto {
+        args.push(std::ffi::OsString::from("--auto"));
+    }
+    if dry_run {
+        args.push(std::ffi::OsString::from("--dry-run"));
+    }
+    if effective_quiet {
+        args.push(std::ffi::OsString::from("--quiet"));
+    } else {
+        args.push(std::ffi::OsString::from("--no-quiet"));
+    }
+    args.push(std::ffi::OsString::from("--no-detach"));
+    args
+}
+
+/// Spawn a detached background `libra maintenance run --no-detach ...` worker
+/// with null stdio and a new session so parent pipes and signals never block or
+/// terminate the worker (CS-25d).
+fn spawn_detached_maintenance_run(
+    explicit_tasks: &[MaintenanceTask],
+    auto: bool,
+    dry_run: bool,
+    effective_quiet: bool,
 ) -> CliResult<()> {
+    let exe = std::env::current_exe().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to locate current libra executable for detached maintenance: {e}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let cwd = std::env::current_dir().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to determine working directory for detached maintenance: {e}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(&cwd);
+    // Do not leak caller's trace2 event file into the detached background worker.
+    cmd.env_remove("GIT_TRACE2_EVENT")
+        .env_remove("GIT_TRACE2")
+        .env_remove("GIT_TRACE2_PERF");
+
+    let overrides = crate::internal::config::current_cli_config_overrides();
+    cmd.args(build_detached_maintenance_args(
+        crate::utils::util::global_git_dir_override(),
+        crate::utils::util::global_work_tree_override(),
+        crate::utils::util::global_bare_context_active(),
+        overrides.as_deref(),
+        explicit_tasks,
+        auto,
+        dry_run,
+        effective_quiet,
+    ));
+
+    // Redirect all stdio to null so parent callers capturing stdout/stderr
+    // pipes observe immediate EOF when the parent exits.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid()` is async-signal-safe per POSIX.1-2008 and places
+        // the detached child into a fresh session/process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    let _child = cmd.spawn().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to spawn detached maintenance worker '{}': {e}",
+            exe.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+async fn run_tasks(opts: RunOptions<'_>, output: &OutputConfig) -> CliResult<()> {
     let repo_path = try_get_storage_path(None)
         .map_err(|e| CliError::repo_not_found().with_hint(e.to_string()))?;
 
-    let selected = if tasks.is_empty() {
+    let effective_quiet = resolve_quiet(opts.quiet, opts.no_quiet, output.quiet);
+    let effective_detach = resolve_detach(opts.detach, opts.no_detach);
+    let mut effective_output = output.clone();
+    effective_output.quiet = effective_quiet;
+
+    if opts.auto && is_test_force_fail_enabled() {
+        return Err(CliError::failure(
+            "maintenance run --auto forced failure (LIBRA_TEST_MAINTENANCE_FORCE_FAIL)",
+        )
+        .with_exit_code(1));
+    }
+
+    let candidates = if opts.tasks.is_empty() {
         vec![
             MaintenanceTask::Gc,
             MaintenanceTask::LooseObjects,
@@ -232,8 +648,58 @@ async fn run_tasks(
             MaintenanceTask::Prefetch,
         ]
     } else {
-        tasks.to_vec()
+        opts.tasks.to_vec()
     };
+
+    let selected = if opts.auto {
+        filter_auto_tasks(&candidates, &repo_path).await?
+    } else {
+        candidates
+    };
+
+    if opts.auto && selected.is_empty() {
+        if effective_output.is_json() {
+            let data = MaintenanceRunOutput {
+                dry_run: opts.dry_run,
+                tasks: Vec::new(),
+                overall_success: true,
+            };
+            return emit_json_data("maintenance.run", &data, &effective_output);
+        }
+        return Ok(());
+    }
+
+    if effective_detach {
+        spawn_detached_maintenance_run(opts.tasks, opts.auto, opts.dry_run, effective_quiet)?;
+        return Ok(());
+    }
+
+    if !opts.dry_run {
+        maybe_wait_for_test_pause().await?;
+    }
+
+    let _auto_exclusive_lock = if opts.auto && !opts.dry_run {
+        match acquire_auto_maintenance_lock(&repo_path).await? {
+            Some(lock) => Some(lock),
+            None => {
+                if effective_output.is_json() {
+                    let data = MaintenanceRunOutput {
+                        dry_run: opts.dry_run,
+                        tasks: Vec::new(),
+                        overall_success: true,
+                    };
+                    return emit_json_data("maintenance.run", &data, &effective_output);
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let dry_run = opts.dry_run;
+    let quiet = effective_quiet;
+    let output = &effective_output;
 
     let mut results = Vec::with_capacity(selected.len());
     let mut overall_success = true;
@@ -7172,6 +7638,138 @@ mod tests {
         assert_eq!(
             snapshot_before, snapshot_after,
             "strictly read-only commands must never mutate or upgrade git.redb on failure"
+        );
+    }
+
+    #[test]
+    fn maintenance_run_flag_parsing_last_one_wins() {
+        let parsed = MaintenanceArgs::try_parse_from(["maintenance", "run", "--auto"])
+            .expect("parse --auto");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                auto,
+                quiet,
+                no_quiet,
+                detach,
+                no_detach,
+                ..
+            } => {
+                assert!(auto);
+                assert!(!resolve_quiet(quiet, no_quiet, false));
+                assert!(resolve_quiet(quiet, no_quiet, true));
+                assert!(!resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--quiet",
+            "--no-quiet",
+        ])
+        .expect("parse --quiet --no-quiet");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                quiet, no_quiet, ..
+            } => {
+                assert!(!resolve_quiet(quiet, no_quiet, false));
+                assert!(!resolve_quiet(quiet, no_quiet, true));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--no-quiet",
+            "--quiet",
+        ])
+        .expect("parse --no-quiet --quiet");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                quiet, no_quiet, ..
+            } => {
+                assert!(resolve_quiet(quiet, no_quiet, false));
+                assert!(resolve_quiet(quiet, no_quiet, true));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--detach",
+            "--no-detach",
+        ])
+        .expect("parse --detach --no-detach");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                detach, no_detach, ..
+            } => {
+                assert!(!resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--no-detach",
+            "--detach",
+        ])
+        .expect("parse --no-detach --detach");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                detach, no_detach, ..
+            } => {
+                assert!(resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detached_maintenance_args_forward_repo_overrides_and_config() {
+        let overrides =
+            crate::internal::config::CliConfigOverrides::parse_all(&["gc.auto=256".to_string()])
+                .expect("parse cli config override");
+        let args = build_detached_maintenance_args(
+            Some(Path::new("/abs/repo/.libra")),
+            Some(Path::new("/abs/worktree")),
+            true,
+            Some(&overrides),
+            &[MaintenanceTask::LooseObjects],
+            true,
+            false,
+            true,
+        );
+        let strings: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            strings,
+            vec![
+                "--git-dir",
+                "/abs/repo/.libra",
+                "--work-tree",
+                "/abs/worktree",
+                "--bare",
+                "-c",
+                "gc.auto=256",
+                "maintenance",
+                "run",
+                "--task",
+                "loose-objects",
+                "--auto",
+                "--quiet",
+                "--no-detach",
+            ]
         );
     }
 }

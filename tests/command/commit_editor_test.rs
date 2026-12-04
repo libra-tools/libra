@@ -1956,3 +1956,268 @@ fn commit_verbose_template_and_trailing_lines() {
         "AC5: --cleanup=verbatim -v must persist exact bytes above the scissors line"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_optional_template_prefix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn run_isolated(
+        args: &[&str],
+        repo: &Path,
+        home: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        let config_home = home.join(".config");
+        fs::create_dir_all(&config_home).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
+        command
+            .args(args)
+            .current_dir(repo)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+            .env(
+                "LIBRA_CONFIG_SYSTEM_DB",
+                home.join(".libra/system-config.db"),
+            )
+            .env_remove("RUST_LOG")
+            .env_remove("LIBRA_LOG")
+            .env_remove("GIT_EDITOR")
+            .env_remove("VISUAL")
+            .env_remove("EDITOR");
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        command.output().unwrap()
+    }
+
+    fn head_msg_exact(repo: &Path, home: &Path) -> String {
+        let out = run_isolated(&["cat-file", "commit", "HEAD"], repo, home, &[]);
+        assert!(
+            out.status.success(),
+            "cat-file commit HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8(out.stdout).expect("utf8 commit object");
+        let (_, body) = raw
+            .split_once("\n\n")
+            .expect("commit object header/body separator");
+        body.strip_suffix('\n').unwrap_or(body).to_string()
+    }
+
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert!(
+        run_isolated(&["init", "--vault", "false"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated(&["config", "user.name", "Test User"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_isolated(
+            &["config", "user.email", "test@example.com"],
+            &repo,
+            &home,
+            &[],
+        )
+        .status
+        .success()
+    );
+
+    let tpl_dir = temp.path().join("tpl");
+    fs::create_dir_all(&tpl_dir).unwrap();
+    let existing_tpl = tpl_dir.join("present.txt");
+    fs::write(&existing_tpl, "template line\n").unwrap();
+    let missing_tpl = tpl_dir.join("absent.txt");
+    assert!(!missing_tpl.exists());
+
+    let capture_path = temp.path().join("editor-initial.txt");
+    let editor_path = temp.path().join("prepend-msg.sh");
+    fs::write(
+        &editor_path,
+        format!(
+            "#!/bin/sh\ncp \"$1\" \"{}\"\ntmp=\"$1.tmp\"\nprintf 'msg\\n' > \"$tmp\"\ncat \"$1\" >> \"$tmp\"\nmv \"$tmp\" \"$1\"\n",
+            capture_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&editor_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let editor_str = editor_path.to_string_lossy().into_owned();
+
+    let opt_missing = format!(":(optional){}", missing_tpl.display());
+    let opt_existing = format!(":(optional){}", existing_tpl.display());
+    let plain_missing = missing_tpl.to_string_lossy().into_owned();
+
+    // AC1: `--template ":(optional)<missing>"` -> MSG is `"msg"`.
+    fs::write(repo.join("f.txt"), "1\n").unwrap();
+    assert!(
+        run_isolated(&["add", "f.txt"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    let ac1 = run_isolated(
+        &["commit", "--no-verify", "--template", &opt_missing],
+        &repo,
+        &home,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        ac1.status.success(),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&ac1.stderr)
+    );
+    assert_eq!(head_msg_exact(&repo, &home), "msg", "AC1 MSG mismatch");
+
+    // AC2: `commit.template=":(optional)<missing>"` -> MSG is `"msg"`.
+    assert!(
+        run_isolated(
+            &["config", "set", "commit.template", &opt_missing],
+            &repo,
+            &home,
+            &[]
+        )
+        .status
+        .success()
+    );
+    fs::write(repo.join("f.txt"), "2\n").unwrap();
+    assert!(
+        run_isolated(&["add", "f.txt"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    let ac2 = run_isolated(
+        &["commit", "--no-verify"],
+        &repo,
+        &home,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        ac2.status.success(),
+        "AC2 failed: {}",
+        String::from_utf8_lossy(&ac2.stderr)
+    );
+    assert_eq!(head_msg_exact(&repo, &home), "msg", "AC2 MSG mismatch");
+
+    // Clear config template before CLI test.
+    let _ = run_isolated(&["config", "unset", "commit.template"], &repo, &home, &[]);
+
+    // AC3 & AC6: `--template ":(optional)<existing>"` -> editor initial starts with `template line`, MSG == `msg\ntemplate line`.
+    fs::write(repo.join("f.txt"), "3\n").unwrap();
+    assert!(
+        run_isolated(&["add", "f.txt"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    let ac3 = run_isolated(
+        &["commit", "--no-verify", "--template", &opt_existing],
+        &repo,
+        &home,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        ac3.status.success(),
+        "AC3/AC6 failed: {}",
+        String::from_utf8_lossy(&ac3.stderr)
+    );
+    let captured3 = fs::read_to_string(&capture_path).expect("read AC3 capture");
+    assert!(
+        captured3.starts_with("template line"),
+        "AC3 editor initial buffer must start with `template line`, got:\n{captured3}"
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &home),
+        "msg\ntemplate line",
+        "AC6 MSG mismatch"
+    );
+
+    // AC4 & AC7: `commit.template=":(optional)<existing>"` -> editor initial starts with `template line`, MSG == `msg\ntemplate line`.
+    assert!(
+        run_isolated(
+            &["config", "set", "commit.template", &opt_existing],
+            &repo,
+            &home,
+            &[]
+        )
+        .status
+        .success()
+    );
+    fs::write(repo.join("f.txt"), "4\n").unwrap();
+    assert!(
+        run_isolated(&["add", "f.txt"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    let ac4 = run_isolated(
+        &["commit", "--no-verify"],
+        &repo,
+        &home,
+        &[("GIT_EDITOR", &editor_str)],
+    );
+    assert!(
+        ac4.status.success(),
+        "AC4/AC7 failed: {}",
+        String::from_utf8_lossy(&ac4.stderr)
+    );
+    let captured4 = fs::read_to_string(&capture_path).expect("read AC4 capture");
+    assert!(
+        captured4.starts_with("template line"),
+        "AC4 editor initial buffer must start with `template line`, got:\n{captured4}"
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &home),
+        "msg\ntemplate line",
+        "AC7 MSG mismatch"
+    );
+
+    // AC5: missing template WITHOUT `:(optional)` fails with LBR-IO-001 + V-6 SNAP-EQ.
+    fs::write(repo.join("f.txt"), "5\n").unwrap();
+    assert!(
+        run_isolated(&["add", "f.txt"], &repo, &home, &[])
+            .status
+            .success()
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac5 = if repo.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("snap pre AC5"),
+        )
+    } else {
+        None
+    };
+    let ac5 = run_isolated(
+        &["commit", "--no-verify", "--template", &plain_missing],
+        &repo,
+        &home,
+        &[("GIT_EDITOR", &editor_str), ("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(
+        !ac5.status.success(),
+        "AC5 must fail on missing non-optional template"
+    );
+    let stderr5 = String::from_utf8_lossy(&ac5.stderr);
+    assert!(
+        stderr5.contains("LBR-IO-001"),
+        "AC5 expected LBR-IO-001, stderr:\n{stderr5}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_ac5 {
+        let after = super::snapshot::capture_snapshot(&repo)
+            .await
+            .expect("snap post AC5");
+        super::snapshot::assert_snap_eq(
+            &before,
+            &after,
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        );
+    }
+}

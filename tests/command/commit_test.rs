@@ -4050,9 +4050,9 @@ fn commit_untracked_files_flag_is_accepted() {
     assert!(!invalid.status.success(), "invalid mode must be rejected");
 }
 
-/// Remaining unsupported partial-commit option (`--pathspec-from-file`) is
-/// classified with `LBR-UNSUPPORTED-001`, while bare `--only` without paths
-/// emits Git's CLI error (`LBR-CLI-002`, CS-15f), and nothing is committed.
+/// Partial-commit option errors are classified cleanly (`LBR-CLI-002` for bare
+/// `--only` without paths per CS-15f; `LBR-IO-001` for a missing
+/// `--pathspec-from-file` target per CS-15g/CS-15e), and nothing is committed.
 #[test]
 fn commit_partial_commit_options_are_classified() {
     let repo = commit_fixture();
@@ -4079,14 +4079,14 @@ fn commit_partial_commit_options_are_classified() {
     assert_eq!(
         from_file_out.status.code(),
         Some(128),
-        "--pathspec-from-file must be classified: {}",
+        "--pathspec-from-file on missing file must return exit 128: {}",
         String::from_utf8_lossy(&from_file_out.stderr)
     );
     let from_file_stderr = String::from_utf8_lossy(&from_file_out.stderr);
     assert!(
-        from_file_stderr.contains("LBR-UNSUPPORTED-001")
-            && from_file_stderr.contains("partial commit"),
-        "--pathspec-from-file must name the missing feature: {from_file_stderr}"
+        from_file_stderr.contains("LBR-IO-001")
+            && from_file_stderr.contains("cannot read pathspec file 'list'"),
+        "--pathspec-from-file missing file stderr mismatch: {from_file_stderr}"
     );
 
     let after = run_libra_command(&["rev-parse", "--verify", "HEAD"], root);
@@ -9340,4 +9340,1581 @@ async fn commit_gpg_program_timeout_fails_closed() {
     );
     assert_eq!(report_ssh.error_code, "LBR-AUTH-001");
     assert_eq!(cs_head_oid(root), head_before);
+}
+
+#[tokio::test]
+async fn commit_patch_hunk_selection() {
+    use git_internal::internal::index::Index;
+
+    const A_BASE: &str =
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\n";
+    const A_TWO_HUNKS: &str =
+        "HUNK1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nHUNK2\n";
+    const A_FIRST_HUNK_ONLY: &str =
+        "HUNK1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\n";
+
+    fn setup_patch_repo(stage_b: bool) -> tempfile::TempDir {
+        let repo = cs_init_unsigned_repo();
+        let root = repo.path();
+        fs::write(root.join("a"), A_BASE).unwrap();
+        fs::write(root.join("b"), "B0\n").unwrap();
+        fs::write(root.join("c"), "C0\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a", "b", "c"], root), "add abc");
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+            "base commit",
+        );
+        fs::write(root.join("a"), A_TWO_HUNKS).unwrap();
+        if stage_b {
+            fs::write(root.join("b"), "B_STAGED\n").unwrap();
+            assert_cli_success(&run_libra_command(&["add", "b"], root), "stage b");
+        } else {
+            // Sync operation-log v2 with the fixture worktree without altering the index.
+            assert_cli_success(&run_libra_command(&["add", "c"], root), "sync worktree op");
+        }
+        repo
+    }
+
+    // AC1–AC3: piped `y\nn\n` commits hunk 1 of `a` + already-staged `b`, preserving `b`/`c` & worktree.
+    let repo1 = setup_patch_repo(true);
+    let root1 = repo1.path();
+    let idx_before = Index::load(root1.join(".libra/index")).expect("index before");
+    let b_before = format!("{}", idx_before.get("b", 0).expect("b before"));
+    let c_before = format!("{}", idx_before.get("c", 0).expect("c before"));
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root1).await;
+
+    let ac1 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-p", "-m", "patch commit"],
+        root1,
+        "y\nn\n",
+    );
+    assert_cli_success(&ac1, "AC1 commit -p -m 'patch commit'");
+
+    let head_a = run_libra_command(&["cat-file", "-p", "HEAD:a"], root1);
+    assert_cli_success(&head_a, "cat-file HEAD:a");
+    assert_eq!(
+        String::from_utf8_lossy(&head_a.stdout),
+        A_FIRST_HUNK_ONLY,
+        "AC1: HEAD:a must contain only the first hunk"
+    );
+
+    let head_b = run_libra_command(&["cat-file", "-p", "HEAD:b"], root1);
+    assert_cli_success(&head_b, "cat-file HEAD:b");
+    assert_eq!(
+        String::from_utf8_lossy(&head_b.stdout),
+        "B_STAGED\n",
+        "AC2: HEAD:b must equal its already-staged content"
+    );
+    assert_eq!(
+        fs::read_to_string(root1.join("a")).unwrap(),
+        A_TWO_HUNKS,
+        "AC3: worktree `a` must still contain both hunks"
+    );
+
+    let head_a_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a"], root1).stdout)
+            .trim()
+            .to_string();
+    let idx_after = Index::load(root1.join(".libra/index")).expect("index after");
+    assert_eq!(
+        idx_after.get("a", 0).expect("a after").hash.to_string(),
+        head_a_oid
+    );
+    assert_eq!(
+        format!("{}", idx_after.get("b", 0).expect("b after")),
+        b_before
+    );
+    assert_eq!(
+        format!("{}", idx_after.get("c", 0).expect("c after")),
+        c_before
+    );
+
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before {
+        let after = super::snapshot::capture_snapshot(root1)
+            .await
+            .expect("capture snap after AC1");
+        assert_eq!(after.worktree, before.worktree, "AC3 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.pack_files, before.pack_files);
+        let before_idx = before.index.as_ref().expect("idx before");
+        let after_idx = after.index.as_ref().expect("idx after");
+        assert_eq!(after_idx.extensions, before_idx.extensions);
+        let mut expected_entries = before_idx.entries.clone();
+        for entry in &mut expected_entries {
+            if entry.path == "a" {
+                entry.oid = head_a_oid.clone();
+            }
+        }
+        assert_eq!(
+            after_idx.entries, expected_entries,
+            "AC3 index delta must only update `a`'s OID"
+        );
+    }
+
+    // AC4: `n\nn\n` with no other staged changes fails with LBR-REPO-003 + SNAP-EQ.
+    let repo2 = setup_patch_repo(false);
+    let root2 = repo2.path();
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac4 = cs_capture_snap_if_sqlite(root2).await;
+    let ac4 = run_libra_command_with_stdin_and_env(
+        &["commit", "--no-verify", "-p", "-m", "none"],
+        root2,
+        "n\nn\n",
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(
+        !ac4.status.success(),
+        "AC4 must fail when nothing is staged"
+    );
+    let (stderr_ac4, report_ac4) = parse_cli_error_stderr(&ac4.stderr);
+    assert_eq!(
+        report_ac4.error_code, "LBR-REPO-003",
+        "AC4 expected LBR-REPO-003, stderr:\n{stderr_ac4}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root2,
+        snap_ac4.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC5: failing `pre-commit` fails with LBR-REPO-003 and leaves live index & HEAD unchanged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer3 = tempfile::tempdir().expect("create outer tempdir for AC5");
+        let home3 = outer3.path().join("home");
+        let config_home3 = home3.join(".config");
+        let root3 = outer3.path().join("repo");
+        fs::create_dir_all(&config_home3).unwrap();
+        fs::create_dir_all(&root3).unwrap();
+        let run3_stdin = |args: &[&str], stdin_bytes: &[u8], extra_env: &[(&str, &str)]| {
+            use std::io::Write;
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+            cmd.args(args)
+                .current_dir(&root3)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home3)
+                .env("USERPROFILE", &home3)
+                .env("XDG_CONFIG_HOME", &config_home3)
+                .env("LIBRA_CONFIG_GLOBAL_DB", home3.join(".libra/config.db"))
+                .env(
+                    "LIBRA_CONFIG_SYSTEM_DB",
+                    home3.join(".libra/system-config.db"),
+                )
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
+                .env("LIBRA_TEST", "1");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().expect("spawn libra in AC5");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(stdin_bytes).unwrap();
+            }
+            child.wait_with_output().expect("wait libra in AC5")
+        };
+        assert_cli_success(
+            &run3_stdin(&["init", "--vault", "false"], b"", &[]),
+            "AC5 init",
+        );
+        assert_cli_success(
+            &run3_stdin(&["config", "user.name", "Test User"], b"", &[]),
+            "AC5 name",
+        );
+        assert_cli_success(
+            &run3_stdin(&["config", "user.email", "test@example.com"], b"", &[]),
+            "AC5 email",
+        );
+        fs::write(root3.join("a"), A_BASE).unwrap();
+        fs::write(root3.join("b"), "B0\n").unwrap();
+        fs::write(root3.join("c"), "C0\n").unwrap();
+        assert_cli_success(&run3_stdin(&["add", "a", "b", "c"], b"", &[]), "AC5 add");
+        assert_cli_success(
+            &run3_stdin(&["commit", "--no-verify", "-m", "base"], b"", &[]),
+            "AC5 base commit",
+        );
+        fs::write(root3.join("a"), A_TWO_HUNKS).unwrap();
+        fs::write(root3.join("b"), "B_STAGED\n").unwrap();
+        assert_cli_success(&run3_stdin(&["add", "b"], b"", &[]), "AC5 stage b");
+
+        let hooks_dir = root3.join(".libra/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook = hooks_dir.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let head_pre =
+            String::from_utf8_lossy(&run3_stdin(&["rev-parse", "HEAD"], b"", &[]).stdout)
+                .trim()
+                .to_string();
+        let index_bytes_pre = fs::read(root3.join(".libra/index")).unwrap();
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(&root3).await;
+
+        let ac5 = run3_stdin(
+            &["commit", "-p", "-m", "x"],
+            b"y\nn\n",
+            &[("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!ac5.status.success(), "AC5 must fail on pre-commit exit 1");
+        let (stderr_ac5, report_ac5) = parse_cli_error_stderr(&ac5.stderr);
+        assert_eq!(
+            report_ac5.error_code, "LBR-REPO-003",
+            "AC5 expected LBR-REPO-003, stderr:\n{stderr_ac5}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run3_stdin(&["rev-parse", "HEAD"], b"", &[]).stdout).trim(),
+            head_pre
+        );
+        assert_eq!(
+            fs::read(root3.join(".libra/index")).unwrap(),
+            index_bytes_pre,
+            "AC5 live index must stay unchanged when pre-commit fails"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            &root3,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+
+    // AC6, AC7, AC8: `-p` mutual exclusions with `-a`, `-i`, `-o` -> LBR-CLI-002 + SNAP-EQ.
+    let repo4 = setup_patch_repo(true);
+    let root4 = repo4.path();
+    for (label, args) in [
+        ("AC6 -p -a", vec!["commit", "-p", "-a", "-m", "x"]),
+        (
+            "AC7 -p -i",
+            vec!["commit", "-p", "-i", "-m", "x", "--", "a"],
+        ),
+        (
+            "AC8 -p -o",
+            vec!["commit", "-p", "-o", "-m", "x", "--", "a"],
+        ),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(root4).await;
+        let out = run_libra_command_with_env(&args, root4, &[("LIBRA_ERROR_JSON", "1")]);
+        assert!(!out.status.success(), "{label} must fail");
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "{label} expected LBR-CLI-002, stderr:\n{stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root4,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn commit_pathspec_from_file_mode_dispatch() {
+    use git_internal::internal::index::Index;
+
+    fn setup_t7526_repo() -> tempfile::TempDir {
+        let repo = cs_init_unsigned_repo();
+        let root = repo.path();
+        for (name, content) in [
+            ("fileA.t", "A0\n"),
+            ("fileB.t", "B0\n"),
+            ("fileC.t", "C0\n"),
+            ("fileD.t", "D0\n"),
+            ("fileE.t", "E0\n"),
+        ] {
+            fs::write(root.join(name), content).unwrap();
+        }
+        assert_cli_success(
+            &run_libra_command(
+                &["add", "fileA.t", "fileB.t", "fileC.t", "fileD.t", "fileE.t"],
+                root,
+            ),
+            "add base files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+            "base commit",
+        );
+        fs::write(root.join("fileA.t"), "A1\n").unwrap();
+        fs::write(root.join("fileB.t"), "B1\n").unwrap();
+        fs::write(root.join("fileC.t"), "C1\n").unwrap();
+        fs::write(root.join("fileD.t"), "D1\n").unwrap();
+        fs::write(root.join("fileE.t"), "E_STAGED\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "fileE.t"], root), "stage fileE");
+        repo
+    }
+
+    let list_dir = tempfile::tempdir().expect("create list dir");
+    let list_path = list_dir.path().join("list");
+    // `"file\101.t"` decodes to `fileA.t` via C-style unquoting (t7526:100-112).
+    fs::write(&list_path, "\"file\\101.t\"\nfileB.t\n").unwrap();
+    let empty_list_path = list_dir.path().join("empty_list");
+    fs::write(&empty_list_path, "").unwrap();
+
+    // Compute expected tree E on an independent copy.
+    let ref_e = setup_t7526_repo();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "fileE.t"], ref_e.path()),
+        "unstage fileE for E",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "fileB.t"], ref_e.path()),
+        "add A B for E",
+    );
+    let tree_e = String::from_utf8_lossy(&run_libra_command(&["write-tree"], ref_e.path()).stdout)
+        .trim()
+        .to_string();
+
+    // Compute expected tree E' and expected post-commit main index on an independent copy.
+    let ref_ep = setup_t7526_repo();
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "fileB.t"], ref_ep.path()),
+        "add A B for E'",
+    );
+    let tree_e_prime =
+        String::from_utf8_lossy(&run_libra_command(&["write-tree"], ref_ep.path()).stdout)
+            .trim()
+            .to_string();
+    let expected_idx_ep = Index::load(ref_ep.path().join(".libra/index")).expect("expected idx");
+    #[cfg(feature = "storage-sqlite")]
+    let expected_snap_idx = cs_capture_snap_if_sqlite(ref_ep.path())
+        .await
+        .and_then(|s| s.index);
+
+    // Compute expected tree I (current index tree).
+    let ref_i = setup_t7526_repo();
+    let tree_i = String::from_utf8_lossy(&run_libra_command(&["write-tree"], ref_i.path()).stdout)
+        .trim()
+        .to_string();
+
+    let assert_index_matches = |root: &std::path::Path, label: &str| {
+        let actual = Index::load(root.join(".libra/index")).expect("actual idx");
+        let actual_entries: Vec<(String, String, u32)> = actual
+            .tracked_entries(0)
+            .iter()
+            .map(|e| (e.name.clone(), e.hash.to_string(), e.mode))
+            .collect();
+        let expected_entries: Vec<(String, String, u32)> = expected_idx_ep
+            .tracked_entries(0)
+            .iter()
+            .map(|e| (e.name.clone(), e.hash.to_string(), e.mode))
+            .collect();
+        assert_eq!(
+            actual_entries, expected_entries,
+            "{label}: stage-0 index mismatch"
+        );
+    };
+
+    let list_flag = format!("--pathspec-from-file={}", list_path.display());
+    let empty_flag = format!("--pathspec-from-file={}", empty_list_path.display());
+
+    // AC1 & AC6: default mode with `--pathspec-from-file=list`.
+    let repo1 = setup_t7526_repo();
+    let ac1 = run_libra_command(
+        &["commit", "--no-verify", &list_flag, "-m", "x"],
+        repo1.path(),
+    );
+    assert_cli_success(&ac1, "AC1 default --pathspec-from-file");
+    let ac1_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo1.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac1_tree, tree_e, "AC1 tree must equal E");
+    assert_index_matches(repo1.path(), "AC6");
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(expected_idx) = expected_snap_idx.as_ref() {
+        let actual_snap = super::snapshot::capture_snapshot(repo1.path())
+            .await
+            .expect("AC6 snap");
+        assert_eq!(
+            actual_snap.index.as_ref(),
+            Some(expected_idx),
+            "AC6 full SNAP index mismatch"
+        );
+    }
+
+    // AC2 & AC7: `--only --pathspec-from-file=list`.
+    let repo2 = setup_t7526_repo();
+    let ac2 = run_libra_command(
+        &["commit", "--no-verify", "--only", &list_flag, "-m", "x"],
+        repo2.path(),
+    );
+    assert_cli_success(&ac2, "AC2 --only --pathspec-from-file");
+    let ac2_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo2.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac2_tree, tree_e, "AC2 tree must equal E");
+    assert_index_matches(repo2.path(), "AC7");
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(expected_idx) = expected_snap_idx.as_ref() {
+        let actual_snap = super::snapshot::capture_snapshot(repo2.path())
+            .await
+            .expect("AC7 snap");
+        assert_eq!(
+            actual_snap.index.as_ref(),
+            Some(expected_idx),
+            "AC7 full SNAP index mismatch"
+        );
+    }
+
+    // AC3 & AC8: `--include --pathspec-from-file=list`.
+    let repo3 = setup_t7526_repo();
+    let ac3 = run_libra_command(
+        &["commit", "--no-verify", "--include", &list_flag, "-m", "x"],
+        repo3.path(),
+    );
+    assert_cli_success(&ac3, "AC3 --include --pathspec-from-file");
+    let ac3_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo3.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac3_tree, tree_e_prime, "AC3 tree must equal E'");
+    assert_index_matches(repo3.path(), "AC8");
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(expected_idx) = expected_snap_idx.as_ref() {
+        let actual_snap = super::snapshot::capture_snapshot(repo3.path())
+            .await
+            .expect("AC8 snap");
+        assert_eq!(
+            actual_snap.index.as_ref(),
+            Some(expected_idx),
+            "AC8 full SNAP index mismatch"
+        );
+    }
+
+    // AC4: `--pathspec-from-file=empty_list` (no `-i`/`-o`) commits current index I.
+    let repo4 = setup_t7526_repo();
+    let ac4 = run_libra_command(
+        &["commit", "--no-verify", &empty_flag, "-m", "x"],
+        repo4.path(),
+    );
+    assert_cli_success(&ac4, "AC4 empty list normal commit");
+    let ac4_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo4.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac4_tree, tree_i, "AC4 tree must equal I");
+
+    // AC5: `--pathspec-from-file=- --pathspec-file-nul` with NUL stdin commits E.
+    let repo5 = setup_t7526_repo();
+    let ac5 = run_libra_command_with_stdin(
+        &[
+            "commit",
+            "--no-verify",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            "-m",
+            "x",
+        ],
+        repo5.path(),
+        "fileA.t\0fileB.t\0",
+    );
+    assert_cli_success(&ac5, "AC5 stdin NUL pathspec");
+    let ac5_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo5.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac5_tree, tree_e, "AC5 tree must equal E");
+}
+
+#[tokio::test]
+async fn commit_pathspec_from_file_validation() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    for (name, content) in [
+        ("fileA.t", "A0\n"),
+        ("fileB.t", "B0\n"),
+        ("fileC.t", "C0\n"),
+        ("fileD.t", "D0\n"),
+        ("fileE.t", "E0\n"),
+    ] {
+        fs::write(root.join(name), content).unwrap();
+    }
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "fileA.t", "fileB.t", "fileC.t", "fileD.t", "fileE.t"],
+            root,
+        ),
+        "add base files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+    fs::write(root.join("fileA.t"), "A1\n").unwrap();
+    fs::write(root.join("fileB.t"), "B1\n").unwrap();
+    fs::write(root.join("fileC.t"), "C1\n").unwrap();
+    fs::write(root.join("fileD.t"), "D1\n").unwrap();
+    fs::write(root.join("fileE.t"), "E_STAGED\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "fileE.t"], root), "stage fileE");
+
+    let list_dir = tempfile::tempdir().expect("create list dir");
+    let list_path = list_dir.path().join("list");
+    let empty_path = list_dir.path().join("empty_list");
+    let q_path = list_dir.path().join("q");
+    let bad_path = list_dir.path().join("bad");
+    fs::write(&list_path, "fileA.t\n").unwrap();
+    fs::write(&empty_path, "").unwrap();
+    fs::write(&q_path, "\"file\\101.t\"").unwrap();
+    fs::write(&bad_path, "\"abc").unwrap();
+
+    let list_flag = format!("--pathspec-from-file={}", list_path.display());
+    let empty_flag = format!("--pathspec-from-file={}", empty_path.display());
+    let q_flag = format!("--pathspec-from-file={}", q_path.display());
+    let bad_flag = format!("--pathspec-from-file={}", bad_path.display());
+
+    // AC1–AC6, AC8: exact stderr diagnostics + V-6 SNAP-EQ.
+    for (label, args, expected_stderr) in [
+        (
+            "AC1 --pathspec-from-file --all",
+            vec!["commit", &list_flag, "--all", "-m", "x"],
+            "options '--pathspec-from-file' and '-a' cannot be used together",
+        ),
+        (
+            "AC2 --pathspec-from-file with positional pathspec",
+            vec!["commit", &list_flag, "-m", "x", "--", "fileA.t"],
+            "'--pathspec-from-file' and pathspec arguments cannot be used together",
+        ),
+        (
+            "AC3 --pathspec-file-nul without --pathspec-from-file",
+            vec!["commit", "--pathspec-file-nul", "-m", "x"],
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ),
+        (
+            "AC4 empty list with --include",
+            vec!["commit", &empty_flag, "--include", "-m", "x"],
+            "No paths with --include/--only does not make sense.",
+        ),
+        (
+            "AC5 empty list with --only",
+            vec!["commit", &empty_flag, "--only", "-m", "x"],
+            "No paths with --include/--only does not make sense.",
+        ),
+        (
+            "AC6 --pathspec-from-file --patch",
+            vec!["commit", &list_flag, "--patch", "-m", "x"],
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together",
+        ),
+        (
+            "AC8 badly quoted pathspec line",
+            vec!["commit", &bad_flag, "-m", "x"],
+            "line is badly quoted",
+        ),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(root).await;
+        let out = run_libra_command(&args, root);
+        assert!(!out.status.success(), "{label} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_stderr),
+            "{label}: expected stderr containing {expected_stderr:?}, got:\n{stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+
+    // AC7: NUL mode with quoted `"file\101.t"` fails with LBR-CLI-003 + V-6 SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac7 = cs_capture_snap_if_sqlite(root).await;
+    let ac7 = run_libra_command_with_env(
+        &["commit", &q_flag, "--pathspec-file-nul", "-m", "x"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac7.status.success(), "AC7 must fail");
+    let (stderr_ac7, report_ac7) = parse_cli_error_stderr(&ac7.stderr);
+    assert_eq!(
+        report_ac7.error_code, "LBR-CLI-003",
+        "AC7 expected LBR-CLI-003, stderr:\n{stderr_ac7}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac7.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn commit_interactive_cli_guards() {
+    use clap::Parser;
+    use libra::command::commit::CommitArgs;
+
+    // AC2: `CommitArgs::try_parse_from(["commit", "--interactive"])` -> `interactive == true`.
+    let parsed = CommitArgs::try_parse_from(["commit", "--interactive"])
+        .expect("AC2: --interactive must parse");
+    assert!(parsed.interactive, "AC2: interactive must be true");
+    assert!(!parsed.include, "AC2: --interactive must not set include");
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("a"), "A0\n").unwrap();
+    fs::write(root.join("b"), "B0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a", "b"], root), "add ab");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+    fs::write(root.join("a"), "A_WORKTREE\n").unwrap();
+
+    // AC1: `libra commit --interactive -m x` output does not contain `interactive commit is not supported`.
+    let ac1 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "--interactive", "-m", "x"],
+        root,
+        "7\n",
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ac1.stdout),
+        String::from_utf8_lossy(&ac1.stderr)
+    );
+    assert!(
+        !combined.contains("interactive commit is not supported"),
+        "AC1: --interactive must no longer be declined, got:\n{combined}"
+    );
+
+    // AC4: `--pathspec-from-file=list --interactive` fails with Git exact diagnostic + V-6 SNAP-EQ.
+    let list_dir = tempfile::tempdir().expect("list dir");
+    let list_path = list_dir.path().join("list");
+    fs::write(&list_path, "a\n").unwrap();
+    let list_flag = format!("--pathspec-from-file={}", list_path.display());
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac4 = cs_capture_snap_if_sqlite(root).await;
+    let ac4 = run_libra_command(&["commit", &list_flag, "--interactive", "-m", "x"], root);
+    assert!(!ac4.status.success(), "AC4 must fail");
+    let stderr_ac4 = String::from_utf8_lossy(&ac4.stderr);
+    assert!(
+        stderr_ac4.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
+        "AC4 unexpected stderr:\n{stderr_ac4}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac4.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC5: `libra commit --json --interactive -m x` fails with LBR-CLI-002 + V-6 SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac5 = cs_capture_snap_if_sqlite(root).await;
+    let ac5 = run_libra_command_with_env(
+        &["commit", "--json", "--interactive", "-m", "x"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac5.status.success(), "AC5 must fail");
+    let (stderr_ac5, report_ac5) = parse_cli_error_stderr(&ac5.stderr);
+    assert_eq!(
+        report_ac5.error_code, "LBR-CLI-002",
+        "AC5 expected LBR-CLI-002, stderr:\n{stderr_ac5}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac5.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC3: `libra commit -i -m x -- a` still commits `a`'s worktree content (`-i` remains `--include`).
+    let ac3 = run_libra_command(&["commit", "--no-verify", "-i", "-m", "x", "--", "a"], root);
+    assert_cli_success(&ac3, "AC3 commit -i -m x -- a");
+    let head_a = run_libra_command(&["cat-file", "-p", "HEAD:a"], root);
+    assert_cli_success(&head_a, "cat-file HEAD:a");
+    assert_eq!(
+        String::from_utf8_lossy(&head_a.stdout),
+        "A_WORKTREE\n",
+        "AC3: -i must remain --include"
+    );
+}
+
+#[tokio::test]
+async fn commit_interactive_mode_exclusivity() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("file"), "F1\n").unwrap();
+    fs::write(root.join("keep"), "K1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "file", "keep"], root),
+        "add file keep",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+    fs::write(root.join("file"), "F2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "keep"], root),
+        "sync worktree op",
+    );
+
+    for (label, args) in [
+        (
+            "AC1 --interactive -a",
+            vec!["commit", "--interactive", "-a", "-m", "x"],
+        ),
+        (
+            "AC2 --interactive --include",
+            vec![
+                "commit",
+                "--interactive",
+                "--include",
+                "-m",
+                "x",
+                "--",
+                "file",
+            ],
+        ),
+        (
+            "AC3 --interactive --only",
+            vec!["commit", "--interactive", "--only", "-m", "x", "--", "file"],
+        ),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(root).await;
+        let out = run_libra_command_with_env(&args, root, &[("LIBRA_ERROR_JSON", "1")]);
+        assert!(!out.status.success(), "{label} must fail");
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "{label} expected LBR-CLI-002, stderr:\n{stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn commit_interactive_piped_staging() {
+    const OTHER_BASE: &str = "o1\no2\no3\no4\no5\no6\no7\no8\no9\no10\no11\no12\n";
+    const OTHER_TWO_HUNKS: &str =
+        "OTHER_HUNK1\no2\no3\no4\no5\no6\no7\no8\no9\no10\no11\nOTHER_HUNK2\n";
+    const OTHER_FIRST_HUNK_ONLY: &str =
+        "OTHER_HUNK1\no2\no3\no4\no5\no6\no7\no8\no9\no10\no11\no12\n";
+
+    fn setup_interactive_repo() -> tempfile::TempDir {
+        let repo = cs_init_unsigned_repo();
+        let root = repo.path();
+        fs::write(root.join("file"), "F1\n").unwrap();
+        fs::write(root.join("other"), OTHER_BASE).unwrap();
+        fs::write(root.join("s"), "S0\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "file", "other", "s"], root),
+            "add tracked",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+            "base commit",
+        );
+        fs::write(root.join("file"), "F2\n").unwrap();
+        fs::write(root.join("other"), OTHER_TWO_HUNKS).unwrap();
+        fs::write(root.join("new"), "N1\n").unwrap();
+        fs::write(root.join("s"), "S1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "s"], root), "stage s");
+        repo
+    }
+
+    // Compute expected tree E_file on an independent copy (`libra add file` + `write-tree`).
+    let ref_repo = setup_interactive_repo();
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], ref_repo.path()),
+        "add file for E_file",
+    );
+    let tree_e_file =
+        String::from_utf8_lossy(&run_libra_command(&["write-tree"], ref_repo.path()).stdout)
+            .trim()
+            .to_string();
+
+    // AC1: `2\n*\n\n7\n` with pathspec `file` commits E_file (`other` excluded, pre-staged `s` kept).
+    let repo1 = setup_interactive_repo();
+    let ac1 = run_libra_command_with_stdin(
+        &[
+            "commit",
+            "--no-verify",
+            "-m",
+            "foo",
+            "--interactive",
+            "file",
+        ],
+        repo1.path(),
+        "2\n*\n\n7\n",
+    );
+    assert_cli_success(&ac1, "AC1 interactive update pathspec");
+    let ac1_tree = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD^{tree}"], repo1.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ac1_tree, tree_e_file, "AC1 tree must equal E_file");
+
+    // AC2: `5\n\n7\n` with pathspec `file` -> patch candidate list ONLY lists `file`.
+    let repo2 = setup_interactive_repo();
+    let ac2 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-m", "p", "--interactive", "file"],
+        repo2.path(),
+        "5\n\n7\n",
+    );
+    assert_cli_success(&ac2, "AC2 interactive patch candidate list");
+    let ac2_stdout = String::from_utf8_lossy(&ac2.stdout);
+    let patch_section = ac2_stdout
+        .split("Patch update>>")
+        .next()
+        .expect("Patch update prompt must appear")
+        .rsplit("staged     unstaged path")
+        .next()
+        .expect("patch candidate list header must appear");
+    assert!(
+        patch_section.contains("[f]ile"),
+        "AC2 patch candidate list must contain `[f]ile`:\n{patch_section}"
+    );
+    assert!(
+        !patch_section.contains("other") && !patch_section.contains("[o]ther"),
+        "AC2 patch candidate list must NOT list `other`:\n{patch_section}"
+    );
+
+    // AC3: `add untracked` (`4`) selects `new` then quit -> commit tree `new` blob == `N1\n`.
+    let repo3 = setup_interactive_repo();
+    let ac3 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-m", "u", "--interactive"],
+        repo3.path(),
+        "4\n1\n\n7\n",
+    );
+    assert_cli_success(&ac3, "AC3 interactive add untracked");
+    let head_new = run_libra_command(&["cat-file", "-p", "HEAD:new"], repo3.path());
+    assert_cli_success(&head_new, "cat-file HEAD:new");
+    assert_eq!(
+        String::from_utf8_lossy(&head_new.stdout),
+        "N1\n",
+        "AC3 HEAD:new mismatch"
+    );
+
+    // AC4: `patch` (`5`) selects `other` (item 2), picks first hunk (`y\nn\n`), quits.
+    let repo4 = setup_interactive_repo();
+    let ac4 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-m", "ph", "--interactive"],
+        repo4.path(),
+        "5\n2\n\ny\nn\n7\n",
+    );
+    assert_cli_success(&ac4, "AC4 interactive patch other hunk 1");
+    let head_other = run_libra_command(&["cat-file", "-p", "HEAD:other"], repo4.path());
+    assert_cli_success(&head_other, "cat-file HEAD:other");
+    assert_eq!(
+        String::from_utf8_lossy(&head_other.stdout),
+        OTHER_FIRST_HUNK_ONLY,
+        "AC4 HEAD:other must contain only first hunk"
+    );
+
+    // AC5 & AC6: `2\n1\n\n1\n6\n1\n7\n` -> status renders exact Git line AND diff renders `+F2`.
+    let repo5 = setup_interactive_repo();
+    let ac5 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-m", "s", "--interactive"],
+        repo5.path(),
+        "2\n1\n\n1\n6\n1\n7\n",
+    );
+    assert_cli_success(&ac5, "AC5/AC6 status and diff");
+    let ac5_stdout = String::from_utf8_lossy(&ac5.stdout);
+    assert!(
+        ac5_stdout
+            .lines()
+            .any(|line| line == "  1:        +1/-1      nothing file"),
+        "AC5 expected exact status line `  1:        +1/-1      nothing file`, got:\n{ac5_stdout}"
+    );
+    assert!(
+        ac5_stdout.lines().any(|line| line == "+F2"),
+        "AC6 expected exact staged diff line `+F2`, got:\n{ac5_stdout}"
+    );
+
+    // AC7 & AC8: `2\n*\n\n3\n2\n\n7\n` (update all -> revert `other` -> quit) -> E_file + SNAP-Δ.
+    let repo7 = setup_interactive_repo();
+    let root7 = repo7.path();
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before7 = cs_capture_snap_if_sqlite(root7).await;
+
+    let ac7 = run_libra_command_with_stdin(
+        &["commit", "--no-verify", "-m", "v", "--interactive"],
+        root7,
+        "2\n*\n\n3\n2\n\n7\n",
+    );
+    assert_cli_success(&ac7, "AC7 update all then revert other");
+    let ac7_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root7).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(ac7_tree, tree_e_file, "AC7 tree must equal E_file");
+
+    #[cfg(feature = "storage-sqlite")]
+    let head_file_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:file"], root7).stdout)
+            .trim()
+            .to_string();
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before7 {
+        let after = super::snapshot::capture_snapshot(root7)
+            .await
+            .expect("AC8 snap after");
+        assert_eq!(after.worktree, before.worktree, "AC8 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.pack_files, before.pack_files);
+        let before_idx = before.index.as_ref().expect("idx before");
+        let after_idx = after.index.as_ref().expect("idx after");
+        assert_eq!(after_idx.extensions, before_idx.extensions);
+        let mut expected_entries = before_idx.entries.clone();
+        for entry in &mut expected_entries {
+            if entry.path == "file" {
+                entry.oid = head_file_oid.clone();
+            }
+        }
+        assert_eq!(
+            after_idx.entries, expected_entries,
+            "AC8 index delta must only update `file`'s OID (restoring `other` and preserving `s`)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn commit_interactive_abort_without_staging() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    fn setup_abort_repo() -> tempfile::TempDir {
+        let repo = cs_init_unsigned_repo();
+        let root = repo.path();
+        fs::write(root.join("file"), "F1\n").unwrap();
+        fs::write(root.join("keep"), "K1\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "file", "keep"], root),
+            "add file keep",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+            "base commit",
+        );
+        fs::write(root.join("file"), "F2\n").unwrap();
+        // Sync operation-log v2 with the fixture worktree without altering `file` or index.
+        assert_cli_success(
+            &run_libra_command(&["add", "keep"], root),
+            "sync worktree op",
+        );
+        repo
+    }
+
+    fn run_with_timeout(
+        args: &[&str],
+        cwd: &std::path::Path,
+        stdin_bytes: &[u8],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        let home = cwd.join(".libra-test-home");
+        let config_home = home.join(".config");
+        fs::create_dir_all(&config_home).unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+            .env(
+                "LIBRA_CONFIG_SYSTEM_DB",
+                home.join(".libra/system-config.db"),
+            )
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_TEST", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn interactive commit");
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_bytes);
+        }
+        let start = Instant::now();
+        let limit = Duration::from_secs(30);
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                return child.wait_with_output().expect("wait_with_output");
+            }
+            if start.elapsed() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("interactive commit hung for >30s on args={args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // AC1: update `file` -> revert `file` -> quit -> LBR-REPO-003 + failed-command SNAP-EQ.
+    let repo1 = setup_abort_repo();
+    let root1 = repo1.path();
+    #[cfg(feature = "storage-sqlite")]
+    let snap1 = cs_capture_snap_if_sqlite(root1).await;
+    let ac1 = run_with_timeout(
+        &["commit", "--no-verify", "-m", "r", "--interactive"],
+        root1,
+        b"2\n1\n\n3\n1\n\n7\n",
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(
+        !ac1.status.success(),
+        "AC1 must fail without staged content"
+    );
+    let (stderr1, report1) = parse_cli_error_stderr(&ac1.stderr);
+    assert_eq!(
+        report1.error_code, "LBR-REPO-003",
+        "AC1 expected LBR-REPO-003, stderr:\n{stderr1}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root1,
+        snap1.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC2: immediate EOF -> LBR-REPO-003 + SNAP-EQ.
+    let repo2 = setup_abort_repo();
+    let root2 = repo2.path();
+    #[cfg(feature = "storage-sqlite")]
+    let snap2 = cs_capture_snap_if_sqlite(root2).await;
+    let ac2 = run_with_timeout(
+        &["commit", "--no-verify", "-m", "e", "--interactive"],
+        root2,
+        b"",
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac2.status.success(), "AC2 must fail on immediate EOF");
+    let (stderr2, report2) = parse_cli_error_stderr(&ac2.stderr);
+    assert_eq!(
+        report2.error_code, "LBR-REPO-003",
+        "AC2 expected LBR-REPO-003, stderr:\n{stderr2}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root2,
+        snap2.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC3: invalid menu choice `9` then EOF -> stderr contains `Huh (9)?` + SNAP-EQ.
+    let repo3 = setup_abort_repo();
+    let root3 = repo3.path();
+    #[cfg(feature = "storage-sqlite")]
+    let snap3 = cs_capture_snap_if_sqlite(root3).await;
+    let ac3 = run_with_timeout(
+        &["commit", "--no-verify", "-m", "h", "--interactive"],
+        root3,
+        b"9\n",
+        &[],
+    );
+    assert!(!ac3.status.success(), "AC3 must fail when nothing staged");
+    let stderr3 = String::from_utf8_lossy(&ac3.stderr);
+    assert!(
+        stderr3.contains("Huh (9)?"),
+        "AC3 expected stderr containing `Huh (9)?`, got:\n{stderr3}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root3,
+        snap3.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn commit_date_approxidate() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+
+    // AC1: TZ=UTC `midnight the 12th of october, anno domini 1979` -> `308534400 +0000`.
+    let ac1 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "midnight the 12th of october, anno domini 1979",
+        ],
+        root,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&ac1, "AC1 approxidate 1979");
+    let (ts1, tz1) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts1.as_str(), tz1.as_str()),
+        ("308534400", "+0000"),
+        "AC1 author date"
+    );
+
+    // AC2: TZ=UTC `noon the 1st of january anno domini 2000` (no comma) -> `946728000 +0000`.
+    let ac2 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "noon the 1st of january anno domini 2000",
+        ],
+        root,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&ac2, "AC2 approxidate 2000");
+    let (ts2, tz2) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts2.as_str(), tz2.as_str()),
+        ("946728000", "+0000"),
+        "AC2 author date"
+    );
+
+    // AC3: TZ=Asia/Shanghai `midnight the 23rd of february, anno domini 2021` -> `1614009600 +0800`.
+    let ac3 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "midnight the 23rd of february, anno domini 2021",
+        ],
+        root,
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&ac3, "AC3 approxidate 2021 Asia/Shanghai");
+    let (ts3, tz3) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts3.as_str(), tz3.as_str()),
+        ("1614009600", "+0800"),
+        "AC3 author date"
+    );
+
+    // AC4 & AC5: bogus date `seventeen` and unsupported `last friday` fail with LBR-CLI-002 + SNAP-EQ.
+    for (label, bad_date) in [
+        ("AC4 seventeen", "seventeen"),
+        ("AC5 last friday", "last friday"),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(root).await;
+        let out = run_libra_command_with_env(
+            &[
+                "commit",
+                "--no-verify",
+                "--amend",
+                "--no-edit",
+                "--date",
+                bad_date,
+            ],
+            root,
+            &[("TZ", "UTC"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!out.status.success(), "{label} must fail");
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "{label} expected LBR-CLI-002, stderr:\n{stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn commit_date_local_iso_and_dst() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+
+    // AC1: TZ=Asia/Shanghai `2024-05-01 12:30:00` -> `1714537800 +0800`.
+    let ac1 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "2024-05-01 12:30:00",
+        ],
+        root,
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&ac1, "AC1 space ISO Asia/Shanghai");
+    let (ts1, tz1) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts1.as_str(), tz1.as_str()),
+        ("1714537800", "+0800"),
+        "AC1 author date"
+    );
+
+    // AC2: TZ=Asia/Shanghai `2024-05-01T12:30:00` -> `1714537800 +0800`.
+    let ac2 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "2024-05-01T12:30:00",
+        ],
+        root,
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&ac2, "AC2 T-separated ISO Asia/Shanghai");
+    let (ts2, tz2) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts2.as_str(), tz2.as_str()),
+        ("1714537800", "+0800"),
+        "AC2 author date"
+    );
+
+    // AC3: TZ=America/New_York nonexistent local time `2024-03-10 02:30:00`
+    // (Git `date.c` `mktime` with `tm_isdst=-1` + `local_tzoffset`: `1710055800 -0400`).
+    let ac3 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "2024-03-10 02:30:00",
+        ],
+        root,
+        &[("TZ", "America/New_York")],
+    );
+    assert_cli_success(&ac3, "AC3 DST spring-forward gap");
+    let (ts3, tz3) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts3.as_str(), tz3.as_str()),
+        ("1710055800", "-0400"),
+        "AC3 DST gap author date"
+    );
+
+    // AC4: TZ=America/New_York repeated local time `2024-11-03 01:30:00`
+    // (fresh-process Git `date.c` / glibc `mktime(tm_isdst=-1)` picks the first
+    // occurrence: `1730611800 -0400`).
+    let ac4 = run_libra_command_with_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--amend",
+            "--no-edit",
+            "--date",
+            "2024-11-03 01:30:00",
+        ],
+        root,
+        &[("TZ", "America/New_York")],
+    );
+    assert_cli_success(&ac4, "AC4 DST fall-back fold");
+    let (ts4, tz4) = extract_sig_ts_and_offset(root, "author ");
+    assert_eq!(
+        (ts4.as_str(), tz4.as_str()),
+        ("1730611800", "-0400"),
+        "AC4 DST fold author date"
+    );
+}
+
+#[tokio::test]
+async fn trace2_event_emission() {
+    use serde_json::Value;
+
+    fn read_trace2_objects(path: &std::path::Path) -> Vec<Value> {
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("failed to read trace2 file {}: {err}", path.display()));
+        let mut out = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            let parsed: Value = serde_json::from_str(line).unwrap_or_else(|err| {
+                panic!(
+                    "line {} of {} is not valid JSON: {err}\nline={line:?}",
+                    idx + 1,
+                    path.display()
+                )
+            });
+            assert!(
+                parsed.is_object(),
+                "line {} of {} must be a JSON object, got: {parsed}",
+                idx + 1,
+                path.display()
+            );
+            out.push(parsed);
+        }
+        out
+    }
+
+    fn project_lifecycle_events(events: &[Value]) -> Vec<String> {
+        events
+            .iter()
+            .map(|obj| {
+                let ev = obj
+                    .get("event")
+                    .and_then(Value::as_str)
+                    .expect("event field must be a string");
+                if ev == "cmd_name" {
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .expect("cmd_name event must carry string `name`");
+                    format!("cmd_name:{name}")
+                } else {
+                    ev.to_string()
+                }
+            })
+            .collect()
+    }
+
+    fn sorted_dir_entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    let trace_dir = tempfile::tempdir().expect("exclusive trace2 dir");
+
+    // Stage a file for AC1/AC2.
+    fs::write(root.join("a.txt"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+
+    // AC1 & AC2: `GIT_TRACE2_EVENT=<path>` on `libra commit -m x` emits valid
+    // JSON objects whose projected sequence equals ["version","start","cmd_name:commit","exit"].
+    let commit_trace = trace_dir.path().join("commit.jsonl");
+    let ac12 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-m", "x"],
+        root,
+        &[("GIT_TRACE2_EVENT", commit_trace.to_str().unwrap())],
+    );
+    assert_cli_success(&ac12, "AC1/AC2 commit with GIT_TRACE2_EVENT");
+    let commit_events = read_trace2_objects(&commit_trace);
+    assert_eq!(
+        project_lifecycle_events(&commit_events),
+        vec!["version", "start", "cmd_name:commit", "exit"],
+        "AC2 projected lifecycle events for commit"
+    );
+
+    // AC3, AC4, AC5: spawning `true` and `false` through the `trace2` child API
+    // emits `child_start` with `argv[0] == "git"` and matching `child_exit` with
+    // `code == 0` (`true`) and `code == 1` (`false`).
+    let child_trace = trace_dir.path().join("child.jsonl");
+    let session = libra::utils::trace2::Trace2Session::for_path(&child_trace);
+
+    #[cfg(unix)]
+    let mut cmd_true = std::process::Command::new("true");
+    #[cfg(windows)]
+    let mut cmd_true = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "exit", "0"]);
+        c
+    };
+    let status_true = session
+        .run_git_child(&mut cmd_true, &["true"])
+        .expect("spawn true");
+    assert!(status_true.success(), "true subprocess must succeed");
+
+    #[cfg(unix)]
+    let mut cmd_false = std::process::Command::new("false");
+    #[cfg(windows)]
+    let mut cmd_false = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "exit", "1"]);
+        c
+    };
+    let status_false = session
+        .run_git_child(&mut cmd_false, &["false"])
+        .expect("spawn false");
+    assert_eq!(status_false.code(), Some(1), "false subprocess must exit 1");
+
+    let child_events = read_trace2_objects(&child_trace);
+    let child_starts: Vec<&Value> = child_events
+        .iter()
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some("child_start"))
+        .collect();
+    let child_exits: Vec<&Value> = child_events
+        .iter()
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some("child_exit"))
+        .collect();
+    assert_eq!(
+        child_starts.len(),
+        2,
+        "AC3 expected 2 child_start events, got: {child_events:?}"
+    );
+    for start in &child_starts {
+        let argv0 = start
+            .get("argv")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str);
+        assert_eq!(
+            argv0,
+            Some("git"),
+            "AC3 child_start argv[0] must be \"git\": {start}"
+        );
+    }
+
+    let true_start = child_starts
+        .iter()
+        .find(|e| {
+            e["argv"]
+                .as_array()
+                .and_then(|a| a.get(1))
+                .and_then(Value::as_str)
+                == Some("true")
+        })
+        .expect("AC4 true child_start event must exist");
+    let true_id = true_start["child_id"].as_u64().expect("true child_id");
+    let true_exit = child_exits
+        .iter()
+        .find(|e| e["child_id"].as_u64() == Some(true_id))
+        .expect("AC4 matching true child_exit event must exist");
+    assert_eq!(
+        true_exit["code"].as_i64(),
+        Some(0),
+        "AC4 true child_exit code must be 0: {true_exit}"
+    );
+
+    let false_start = child_starts
+        .iter()
+        .find(|e| {
+            e["argv"]
+                .as_array()
+                .and_then(|a| a.get(1))
+                .and_then(Value::as_str)
+                == Some("false")
+        })
+        .expect("AC5 false child_start event must exist");
+    let false_id = false_start["child_id"].as_u64().expect("false child_id");
+    let false_exit = child_exits
+        .iter()
+        .find(|e| e["child_id"].as_u64() == Some(false_id))
+        .expect("AC5 matching false child_exit event must exist");
+    assert_eq!(
+        false_exit["code"].as_i64(),
+        Some(1),
+        "AC5 false child_exit code must be 1: {false_exit}"
+    );
+
+    // AC6: without `GIT_TRACE2_EVENT`, running `libra commit` leaves the
+    // exclusive directory untouched.
+    let quiet_dir = tempfile::tempdir().expect("AC6 exclusive dir");
+    let entries_before = sorted_dir_entries(quiet_dir.path());
+    fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "stage two");
+    let mut no_trace_cmd = base_libra_command(&["commit", "--no-verify", "-m", "no-trace"], root);
+    no_trace_cmd.env_remove("GIT_TRACE2_EVENT");
+    let ac6 = no_trace_cmd.output().expect("run commit without trace2");
+    assert_cli_success(&ac6, "AC6 commit without GIT_TRACE2_EVENT");
+    let entries_after = sorted_dir_entries(quiet_dir.path());
+    assert_eq!(
+        entries_after, entries_before,
+        "AC6 exclusive trace directory must remain unchanged when GIT_TRACE2_EVENT is unset"
+    );
+
+    // AC7: unwritable `GIT_TRACE2_EVENT` path does not prevent `libra commit -m y`
+    // from creating a commit.
+    let head_before_ac7 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    fs::write(root.join("a.txt"), "three\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "stage three");
+    let unwritable_trace = trace_dir
+        .path()
+        .join("nonexistent-parent-dir")
+        .join("trace.jsonl");
+    let ac7 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-m", "y"],
+        root,
+        &[("GIT_TRACE2_EVENT", unwritable_trace.to_str().unwrap())],
+    );
+    assert_cli_success(&ac7, "AC7 commit with unwritable GIT_TRACE2_EVENT");
+    let head_after_ac7 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(
+        head_after_ac7, head_before_ac7,
+        "AC7 commit must advance HEAD even when GIT_TRACE2_EVENT target is unwritable"
+    );
+    let subject_ac7 =
+        String::from_utf8_lossy(&run_libra_command(&["log", "-1", "--format=%s"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(subject_ac7, "y", "AC7 commit message must be 'y'");
+
+    // AC8: `GIT_TRACE2_EVENT=<path>` on `libra status` emits lifecycle events
+    // globally from `src/cli.rs`: ["version","start","cmd_name:status","exit"].
+    let status_trace = trace_dir.path().join("status.jsonl");
+    let ac8 = run_libra_command_with_env(
+        &["status"],
+        root,
+        &[("GIT_TRACE2_EVENT", status_trace.to_str().unwrap())],
+    );
+    assert_cli_success(&ac8, "AC8 status with GIT_TRACE2_EVENT");
+    let status_events = read_trace2_objects(&status_trace);
+    assert_eq!(
+        project_lifecycle_events(&status_events),
+        vec!["version", "start", "cmd_name:status", "exit"],
+        "AC8 projected lifecycle events for status"
+    );
 }

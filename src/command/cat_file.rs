@@ -62,6 +62,8 @@ Modes:
   - Batch input is read and answered one line at a time: without --buffer each
     response is flushed before the next line is read. Input is raw bytes; a line
     that is not valid UTF-8 cannot name an object and is reported as missing.
+    An empty line prints ` missing` in --batch/--batch-check and fails with
+    `empty command in input` in --batch-command.
   - --batch-all-objects (with --batch/--batch-check): operate on every object in the
     store (loose + packed, in id order) instead of reading stdin.
   - AI lookup modes: use exactly one of --ai/--ai-type with an AI object ID or TYPE:ID.
@@ -2915,6 +2917,8 @@ mod tests {
         assert!(help.contains("persisted session objects such as ai_session"));
         assert!(help.contains("TYPE:ID"));
         assert!(help.contains("--ai-type <ID>"));
+        assert!(help.contains("` missing`"));
+        assert!(help.contains("`empty command in input`"));
     }
 
     #[test]
@@ -3008,6 +3012,7 @@ mod tests {
     #[test]
     fn test_batch_missing_line_echoes_input_bytes() {
         assert_eq!(batch_missing_line(b"\xffref", b'\n'), b"\xffref missing\n");
+        assert_eq!(batch_missing_line(b"", b'\n'), b" missing\n");
     }
 
     #[test]

@@ -21,14 +21,29 @@ libra maintenance <subcommand> [options]
 运行一个或多个维护任务。
 
 ```
-libra maintenance run [--task <task>] [--dry-run] [--quiet]
+libra maintenance run [--task <task>] [--auto] [--dry-run] [--[no-]quiet] [--[no-]detach]
 ```
 
 **选项**
 
 - `--task <task>` — 要运行的任务（可多次给出）。默认运行所有任务。
+- `--auto` — 仅运行自动条件成立的任务（见[自动条件（`--auto`）](#自动条件---auto)）。条件不成立或未定义自动条件的任务不会执行，也不出现在 `--json` 输出的 `tasks[]` 中；没有任何任务满足条件时立即以退出码 0 退出，不分离也不取锁。
 - `--dry-run` — 报告将要执行的操作，但不做任何更改。
-- `--quiet`, `-q` — 抑制进度输出。
+- `--quiet`, `-q` — 抑制进度输出（如 stdout 上的 `Running maintenance task: <task>` 行）。与 `--no-quiet` 同时出现时最后一个生效。
+- `--no-quiet` — 在 stdout 显示进度输出，覆盖先前出现的 `-q`/`--quiet`（最后一个生效）。
+- `--detach` — 派生分离的后台进程执行所选维护任务，父命令在维护工作完成前即以退出码 0 返回。无论是否携带 `--auto` 均生效（带 `--auto` 时在条件判定通过后再分离）。覆盖先前出现的 `--no-detach`（最后一个生效）。
+- `--no-detach` — 在前台同步执行维护任务（默认行为）。覆盖先前出现的 `--detach`（最后一个生效）。
+
+#### 自动条件（`--auto`）
+
+在 `--auto` 模式下，`libra maintenance run` 按各任务自身条件判定是否执行（与 `--detach` 组合时先判定再分离）：
+
+- `loose-objects` — loose 对象总数 ≥ `100` 时执行（固定阈值，不读取 `maintenance.loose-objects.auto`）；执行时仅打包超过两周的 loose 对象。
+- `incremental-repack` — pack 文件数 ≥ `5` 时执行（Git 默认阈值为 10 且要求 multi-pack-index）。
+- `gc` — 沿用 `gc.auto`（默认 `6700`）：`gc.auto > 0` 且 loose 对象总数 ≥ `gc.auto` 时执行；`gc.auto <= 0` 仅关闭 `gc` 任务，不影响 `loose-objects` 或 `incremental-repack`。
+- `pack-refs`、`commit-graph`、`prefetch`、`cache-evict` — 未定义自动条件，在 `--auto` 下不执行，也不出现在 `--json` 的 `tasks[]` 中。
+
+在 `--auto` 下执行满足条件的任务前，Libra 以带界退避等待（默认上界 30 秒）获取 `MaintenanceLock::exclusive`。上界内锁被释放则继续执行维护；超时仍被占用时以退出码 `0` 退出，不执行任何维护任务，也不改动仓库状态。
 
 **支持的任务**
 
@@ -75,6 +90,12 @@ libra maintenance status
 
 ```
 libra maintenance run
+```
+
+仅运行满足自动条件的任务并在后台分离执行：
+
+```
+libra maintenance run --auto --quiet --detach
 ```
 
 只运行垃圾回收：

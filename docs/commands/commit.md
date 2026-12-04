@@ -146,8 +146,12 @@ in-progress merge fail with `cannot do a partial commit during a merge.`
 (`LBR-REPO-003`). Bare `--only` without pathspecs is rejected with
 `No paths with --include/--only does not make sense.` unless `--allow-empty` or
 `--amend` (without plain `--fixup`) is given; bare `-i`/`--include` without
-pathspecs is always rejected. `--pathspec-from-file` remains refused with
-`LBR-UNSUPPORTED-001` (exit 128).
+pathspecs is always rejected. `--pathspec-from-file <FILE>` (with optional
+`--pathspec-file-nul`) feeds pathspecs from a file or `-` (stdin) into the same
+partial-commit pipeline. Interactive staging is supported via `-p`/`--patch`
+(hunk-level selection) and `--interactive` (full interactive menu), running on
+an isolated temporary index and publishing the staged delta into the main index
+only when the commit succeeds.
 
 For a deleted conflict, use `commit -a` only when all tracked changes belong in
 the commit. A parent replaced by a file or symlink makes its tracked children
@@ -201,7 +205,11 @@ still needs that flag). A `commit-msg` hook can still reject the empty file.
 Use the contents of `FILE` as the initial commit message. With the editor open (the default
 when no other message source is given), `FILE` seeds the editor buffer; with `--no-edit` it is
 used directly. When the `-t` flag is unset, the `commit.template` config (a file path, with a
-leading `~/` expanded to `$HOME`) is consulted. The template is **ignored** when a message
+leading `~/` expanded to `$HOME`) is consulted. Both `-t`/`--template` and `commit.template`
+accept the `:(optional)<path>` prefix (with `~/` expansion after stripping the prefix): if the
+referenced file does not exist (`NotFound`), the missing optional template is silently ignored
+and the commit proceeds without a template; if it exists, its contents are loaded normally.
+The template is **ignored** when a message
 source (`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`) is given — that source wins and the template
 file is not even read. As in Git, if the editor leaves the template unchanged the commit is
 aborted ("you did not edit the message") — except under `--cleanup=verbatim`,
@@ -211,6 +219,7 @@ instead. `--no-edit` bypasses the unedited-template check.
 
 ```bash
 libra commit -t .libra/commit-template.txt
+libra commit -t ":(optional)~/.gitmessage"
 ```
 
 ### `-v, --verbose`
@@ -362,8 +371,37 @@ files. A bare `-u` or `--untracked-files` means `all`; invalid modes fail.
   and conflicts with `-o`/`--only` and `-a`/`--all` (`LBR-CLI-002`).
 - **During a merge**: partial commits are refused with
   `cannot do a partial commit during a merge.` (`LBR-REPO-003`).
-- **`--pathspec-from-file`**: not yet implemented; refused with
-  `LBR-UNSUPPORTED-001`.
+- **`--pathspec-from-file <FILE>`** and **`--pathspec-file-nul`**: read
+  pathspecs from `<FILE>` (or `-` for standard input; bounded to 16 MiB). By
+  default entries are newline-separated (stripping `\r\n`), blank lines are
+  ignored, and double-quoted entries are C-unescaped (invalid quoting fails
+  with `line is badly quoted`, `LBR-CLI-002`). With `--pathspec-file-nul`,
+  entries are NUL-separated verbatim without C-unquoting (non-UTF-8 paths fail
+  cleanly as invalid pathspecs). Parsed paths feed into the same `--only` /
+  `--include` partial-commit dispatch (an empty list leaves the main index
+  commit path active unless `--only`/`--include` requires paths). Mutually
+  exclusive with positional pathspecs (`'--pathspec-from-file' and pathspec
+  arguments cannot be used together`), `-a`/`--all`, and `-p`/`--patch`/
+  `--interactive`; `--pathspec-file-nul` requires `--pathspec-from-file`
+  (`LBR-CLI-002`).
+
+### Interactive staging (`-p` / `--patch`, `--interactive`)
+
+- **`-p`, `--patch [<pathspec>...]`**: launch interactive hunk selection
+  (reusing Libra's shared `add -p` hunk engine) against an isolated copy of the
+  index, optionally filtered by positional pathspecs. Accepted hunks are
+  committed and mirrored into the main index via `index_tx` only when the
+  commit succeeds; if no hunks are selected or the editor/hook aborts, `HEAD`
+  and the main index remain untouched.
+- **`--interactive [<pathspec>...]`**: launch the interactive staging menu
+  (`1: status`, `2: update`, `3: revert`, `4: add untracked`, `5: patch`,
+  `6: diff`, `7: quit`, `8: help`) against an isolated copy of the index
+  (supports piped stdin and exits immediately on EOF without hanging). Note
+  that `-i` remains `--include`, matching Git.
+- **Exclusivity**: both `-p`/`--patch` and `--interactive` are mutually
+  exclusive with `-a`/`--all`, `-i`/`--include`, `-o`/`--only`,
+  `--pathspec-from-file`, `--json`/`--machine`, and preview modes
+  (`--dry-run`/`--porcelain`/`--short`/`--long`), failing with `LBR-CLI-002`.
 
 ### `--amend`
 
@@ -494,19 +532,24 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 Set the author date for the new commit. The committer date still uses the
 current time unless `GIT_COMMITTER_DATE` is set. Accepted formats include Git
 raw dates (`<unix> <+HHMM|-HHMM>`), RFC 3339, `YYYY-MM-DD HH:MM:SS +HHMM`,
-timezone-less local wall times `YYYY-MM-DD HH:MM[:SS]`, `YYYY-MM-DD`, relative
-dates such as `2 days ago`, and Unix timestamps.
-`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`/`--date` accept `YYYY-MM-DD HH:MM[:SS]`
-in local time (recording the local `+HHMM` offset); a DST fold picks the
-earliest instant, and a DST gap fails closed with `LBR-CLI-002`
-(`local time does not exist`). `--date` takes precedence over
-`GIT_AUTHOR_DATE`.
+timezone-less local ISO wall times (`YYYY-MM-DD HH:MM:SS` and
+`YYYY-MM-DDTHH:MM:SS`), `YYYY-MM-DD`, relative dates such as `2 days ago`,
+Git approxidate phrases (`<noon|midnight> the <ordinal> of <month>[,] anno
+domini <YYYY>`), and Unix timestamps. For `--date`, timezone-less ISO dates
+and approxidate phrases resolve in the local timezone (`TZ`) with Git
+`date.c`-compatible DST resolution (a spring-forward gap advances into DST
+and a fall-back fold selects the first occurrence);
+`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE` retain fail-closed DST gap rejection
+(`LBR-CLI-002`, `local time does not exist`), and `config --type=expiry-date`
+is unchanged. `--date` takes precedence over `GIT_AUTHOR_DATE`.
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
+libra commit --date "noon the 12th of october, anno domini 1979" -m "Approxidate"
+libra commit --date "2024-05-01T12:30:00" -m "Local ISO wall time"
 ```
 
-### Identity And Date Environment
+### Identity, Date, And Trace2 Environment
 
 `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, and `GIT_AUTHOR_DATE` set the author
 identity/date. `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, and
@@ -515,6 +558,12 @@ identity field is absent, Libra falls back through the matching author field,
 `EMAIL` for the email, then `LIBRA_COMMITTER_*`; config is used after those
 environment fallbacks. `user.useConfigOnly=true` disables all identity
 environment fallbacks, but explicit `--author` still applies.
+
+`GIT_TRACE2_EVENT=<absolute-path>` enables Git-compatible JSONL trace2 event
+appending across all CLI commands (`version`, `start`, `cmd_name`, `exit`, plus
+`child_start`/`child_exit` for traced subprocesses). When unset, empty, `0`, or
+`false`, zero I/O is performed; unwritable targets disable tracing silently
+without affecting the command result.
 
 ### `--cleanup <MODE>`
 
@@ -703,16 +752,36 @@ signing uses the imported signing key instead of the generated vault key; remova
 libra commit --no-gpg-sign -m "message"
 ```
 
-### `--fixup <COMMIT>`
+### `--fixup [(amend|reword):]<COMMIT>`
 
-Create a fixup commit whose message starts with `fixup! <target subject>`. May
-be combined with one or more `-m` flags or `-F <FILE>` to append body
-paragraphs after a blank line (`--fixup=amend:<c>` and `--fixup=reword:<c>`
-reject `-m`). Mutually exclusive with `--squash`, `-C`, and `-c` (`LBR-CLI-002`).
+Create a fixup commit for `rebase --autosquash`:
+
+- **`--fixup=<COMMIT>`**: creates a `fixup! <target subject>` commit. May be
+  combined with one or more `-m` flags or `-F <FILE>` to append body paragraphs
+  after a blank line; does not open the editor unless `-e`/`--edit` is passed.
+- **`--fixup=amend:<COMMIT>`**: creates an `amend! <target subject>` commit
+  seeded with the target commit's message (stripping an outer `amend! ` subject
+  line so nested amends do not duplicate it), opens the editor by default
+  (unless `--no-edit` is given), allows an empty tree, and commits any staged
+  changes. Rejects `-m` and `-F` (`LBR-CLI-002`).
+- **`--fixup=reword:<COMMIT>`**: creates a message-only `amend! <target subject>`
+  commit (implies `--only` with no paths, leaving staged index changes untouched
+  and allowing an empty tree) and opens the editor by default (unless
+  `--no-edit` is given). Rejects `-m`/`-F`, positional pathspecs
+  (`reword option of '--fixup' and path '<path>' cannot be used together`),
+  `--pathspec-from-file` (`reword option of '--fixup' and '--pathspec-from-file' cannot be used together`),
+  `--patch`/`--interactive`/`--all`/`--include`/`--only`
+  (`reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together`),
+  and in-progress merges (`You are in the middle of a merge -- cannot reword.`).
+
+Unknown `--fixup=<prefix>:<commit>` prefixes and combinations with `--squash`,
+`-C`, or `-c` fail with `LBR-CLI-002`.
 
 ```bash
 libra commit --fixup HEAD~1
 libra commit --fixup HEAD~1 -m "extra context"
+libra commit --fixup=amend:HEAD~1
+libra commit --fixup=reword:HEAD~1
 ```
 
 ### `--squash <COMMIT>`
@@ -989,7 +1058,9 @@ documented explicitly because post hooks are otherwise advisory.
 | Conventional check | External tool (commitlint) | N/A | `libra commit --conventional` |
 | Skip pre-commit only | N/A | N/A | `libra commit --disable-pre` |
 | Skip all hooks | `git commit --no-verify` | N/A | `libra commit --no-verify` |
-| Fixup commit | `git commit --fixup=<commit>` | N/A | `libra commit --fixup=<commit>` |
+| Fixup commit | `git commit --fixup=[(amend\|reword):]<commit>` | N/A | `libra commit --fixup=[(amend\|reword):]<commit>` |
+| Patch / interactive staging | `git commit -p` / `--interactive` | `jj split` / `jj commit -i` | `libra commit -p` / `--interactive` |
+| Pathspecs from file | `git commit --pathspec-from-file=<file> [--pathspec-file-nul]` | N/A | `libra commit --pathspec-from-file=<file> [--pathspec-file-nul]` |
 | Squash commit | `git commit --squash=<commit>` | `jj squash` | `libra commit --squash=<commit>` |
 | Reuse message + author | `git commit -C/-c <commit>` | N/A | `libra commit -C/-c <commit>` |
 | Interactive message | `git commit` (opens editor) | `jj commit` (opens editor) | `libra commit` / `libra commit -e` (opens editor) |
@@ -1075,7 +1146,7 @@ candidate OIDs while holding that fence through the prune transaction. With
 - `--fixup` and `--squash` are supported (autosquash markers); `--cleanup=<mode>` controls comment/scissors stripping
 - Vault signing replaces the external keyring; `commit.gpgSign` is honored while `user.signingkey` remains vault-managed
 - Change identity is stored in the sidecar projection (`change_identity`/`change_revision`); Libra does not write a `change-id` commit header. Existing headers are import-compatible metadata only.
-- Remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001` (`-p`/`--patch`/`--interactive`, D15). Stage paths with `libra add <pathspec>` then commit.
+- `-p`/`--patch` and `--interactive` are supported on an isolated temporary index (`-i` remains `--include`, matching Git); other deferred D15 interactive commands (`add -i`, `stash -p`) still fail with `LBR-UNSUPPORTED-001`.
 
 ## Issue #477 notes
 

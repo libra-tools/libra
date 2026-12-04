@@ -212,18 +212,6 @@ fn test_pull_cli_remote_not_found_returns_cli_exit_code() {
 }
 
 #[test]
-fn test_pull_ff_only_conflicts_with_rebase_at_parse_time() {
-    let repo = tempdir().expect("failed to create local repo");
-
-    let output = run_libra_command(&["pull", "--ff-only", "--rebase"], repo.path());
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-
-    // The pair is accepted at parse time; precedence is resolved after parse.
-    assert_eq!(output.status.code(), Some(128));
-    assert_eq!(report.error_code, "LBR-REPO-001", "{stderr}");
-}
-
-#[test]
 fn test_pull_no_rebase_countermands_rebase_at_parse_time() {
     let repo = tempdir().expect("failed to create local repo");
 
@@ -1169,6 +1157,11 @@ async fn test_pull_rebase_already_up_to_date_reports_noop() {
 
     let first_pull = run_libra_command(&["pull"], local_repo.path());
     assert_cli_success(&first_pull, "initial pull");
+    let head_before = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD"], local_repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
 
     let output = run_libra_command(&["--json", "pull", "--rebase"], local_repo.path());
     assert_cli_success(&output, "rebase pull (no-op)");
@@ -1178,43 +1171,18 @@ async fn test_pull_rebase_already_up_to_date_reports_noop() {
         .unwrap_or_else(|e| panic!("expected JSON on stdout, got: {stdout}\nerror: {e}"));
     let data = &parsed["data"];
 
-    assert_eq!(data["rebase"]["replay_count"], 0);
-    assert_eq!(data["rebase"]["up_to_date"], true);
-    let old = data["rebase"]["old_commit"]
-        .as_str()
-        .expect("old_commit string");
-    let new_commit = data["rebase"]["commit"].as_str().expect("commit string");
+    // ADR-PL-02 / PL-15: an already-up-to-date `--rebase` pull dispatches
+    // through fast-forward merge, reporting `data.merge.up_to_date == true`.
+    assert_eq!(data["merge"]["up_to_date"], true, "data: {data}");
+    assert!(data["rebase"].is_null(), "data: {data}");
+    let head_after = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD"], local_repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
     assert_eq!(
-        old, new_commit,
+        head_before, head_after,
         "HEAD must not move when there is nothing to rebase"
-    );
-}
-
-#[test]
-fn test_pull_ff_conflicts_with_no_ff_at_parse_time() {
-    // `--ff` and `--no-ff` are clap-conflicting and must be rejected before any
-    // repository / network work happens.
-    let repo = tempdir().expect("failed to create local repo");
-    let output = run_libra_command(&["pull", "--ff", "--no-ff"], repo.path());
-    let (stderr, _report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(129));
-    assert!(
-        stderr.contains("cannot be used with")
-            && stderr.contains("--ff")
-            && stderr.contains("--no-ff"),
-        "pull should reject --ff with --no-ff before preflight: {stderr}"
-    );
-}
-
-#[test]
-fn test_pull_no_ff_conflicts_with_ff_only_at_parse_time() {
-    let repo = tempdir().expect("failed to create local repo");
-    let output = run_libra_command(&["pull", "--no-ff", "--ff-only"], repo.path());
-    let (stderr, _report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(129));
-    assert!(
-        stderr.contains("cannot be used with"),
-        "pull should reject --no-ff with --ff-only before preflight: {stderr}"
     );
 }
 
@@ -2612,3 +2580,1131 @@ fn pull_rebase_explicit_repo_refspec() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #532 (GC-PL-04 / GC-PL-05) isolated harness, fixtures F1-F3, snapshot
+// helper, and refusal-gate macro.
+// ---------------------------------------------------------------------------
+
+struct PlEnv {
+    _root: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    xdg_config_home: PathBuf,
+    global_db: PathBuf,
+    system_db: PathBuf,
+}
+
+impl PlEnv {
+    fn new() -> Self {
+        let root_dir = tempdir().expect("create isolated pull test tempdir");
+        let root = root_dir.path().to_path_buf();
+        let home = root.join("_home");
+        let xdg_config_home = home.join(".config");
+        let global_db = home.join(".libra").join("config.db");
+        let system_db = home.join(".libra").join("system.db");
+        fs::create_dir_all(&xdg_config_home).expect("create isolated XDG_CONFIG_HOME");
+        Self {
+            _root: root_dir,
+            root,
+            home,
+            xdg_config_home,
+            global_db,
+            system_db,
+        }
+    }
+
+    fn run_with_env(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_TEST", "1");
+        if let Some(llvm_profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", llvm_profile_file);
+        }
+        if let Some(backend) = std::env::var_os("LIBRA_STORAGE_BACKEND") {
+            cmd.env("LIBRA_STORAGE_BACKEND", backend);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn isolated libra process")
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
+        self.run_with_env(cwd, args, &[])
+    }
+
+    fn ok(&self, cwd: &Path, args: &[&str]) -> String {
+        let output = self.run(cwd, args);
+        assert!(
+            output.status.success(),
+            "libra {:?} failed (code={:?})\nstdout:\n{}\nstderr:\n{}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn init_repo(&self, dir: &Path) {
+        fs::create_dir_all(dir).expect("create repo dir");
+        self.ok(dir, &["init", "--vault", "false"]);
+        self.ok(dir, &["config", "user.name", "PL Tester"]);
+        self.ok(dir, &["config", "user.email", "pl@example.test"]);
+    }
+
+    fn commit(&self, repo: &Path, file: &str, content: &str, message: &str) -> String {
+        let target = repo.join(file);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&target, content).expect("write commit file");
+        self.ok(repo, &["add", file]);
+        self.ok(repo, &["commit", "-m", message, "--no-verify"]);
+        self.ok(repo, &["rev-parse", "HEAD"])
+    }
+}
+
+struct PlFixtureF1 {
+    env: PlEnv,
+    repo: PathBuf,
+    c0: String,
+    c1: String,
+    c2: String,
+}
+
+impl PlFixtureF1 {
+    fn new() -> Self {
+        let env = PlEnv::new();
+        let repo = env.root.join("f1");
+        env.init_repo(&repo);
+        let c0 = env.commit(&repo, "c0.c", "c0\n", "c0");
+        env.ok(&repo, &["branch", "side"]);
+        env.ok(&repo, &["switch", "side"]);
+        let c1 = env.commit(&repo, "c1.c", "c1\n", "c1");
+        // Lightweight tag on pulled commit per GC-PL-05 (R/M snapshot coverage).
+        env.ok(&repo, &["tag", "t-up"]);
+        env.ok(&repo, &["switch", "main"]);
+        let c2 = env.commit(&repo, "c2.c", "c2\n", "c2");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            c2,
+        }
+    }
+
+    fn from_c0() -> Self {
+        let f1 = Self::new();
+        f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c0]);
+        f1
+    }
+
+    fn new_conflict() -> Self {
+        let env = PlEnv::new();
+        let repo = env.root.join("f1c");
+        env.init_repo(&repo);
+        let c0 = env.commit(&repo, "shared", "base\n", "c0");
+        env.ok(&repo, &["branch", "side"]);
+        env.ok(&repo, &["switch", "side"]);
+        let c1 = env.commit(&repo, "shared", "side\n", "c1");
+        env.ok(&repo, &["switch", "main"]);
+        let c2 = env.commit(&repo, "shared", "main\n", "c2");
+        Self {
+            env,
+            repo,
+            c0,
+            c1,
+            c2,
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct PlFixtureF2 {
+    env: PlEnv,
+    up: PathBuf,
+    d: PathBuf,
+    m1: String,
+    m2: String,
+    f1: String,
+}
+
+impl PlFixtureF2 {
+    fn new() -> Self {
+        let env = PlEnv::new();
+        let up = env.root.join("up");
+        env.init_repo(&up);
+        let m1 = env.commit(&up, "m1.txt", "m1\n", "m1");
+        env.ok(&up, &["branch", "feat"]);
+        env.ok(&up, &["switch", "feat"]);
+        let f1 = env.commit(&up, "f1.txt", "f1\n", "f1");
+        env.ok(&up, &["switch", "main"]);
+        let m2 = env.commit(&up, "m2.txt", "m2\n", "m2");
+
+        let d = env.root.join("d");
+        env.init_repo(&d);
+        env.ok(&d, &["pull", "--no-rebase", "../up", "main"]);
+        env.ok(&d, &["remote", "add", "origin", "../up"]);
+        env.ok(&d, &["fetch", "origin"]);
+        env.ok(&d, &["branch", "-u", "origin/main"]);
+
+        Self {
+            env,
+            up,
+            d,
+            m1,
+            m2,
+            f1,
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct PlFixtureF3 {
+    env: PlEnv,
+    parent: PathBuf,
+    child: PathBuf,
+    p1: String,
+}
+
+#[allow(dead_code)]
+impl PlFixtureF3 {
+    fn new() -> Self {
+        let env = PlEnv::new();
+        let parent = env.root.join("parent");
+        env.init_repo(&parent);
+        let p1 = env.commit(&parent, "file", "one\n", "initial");
+        let child = env.root.join("child");
+        env.init_repo(&child);
+        Self {
+            env,
+            parent,
+            child,
+            p1,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlStateSnapshot {
+    head_rev: (Option<i32>, Vec<u8>),
+    head_sym: (Option<i32>, Vec<u8>),
+    refs: Vec<u8>,
+    sentinel_ref: Option<(Option<i32>, Vec<u8>)>,
+    index_stage: Vec<u8>,
+    worktree_files: Vec<(String, String)>,
+}
+
+fn collect_worktree_hashes(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    use sha2::{Digest, Sha256};
+
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .expect("read worktree dir")
+        .map(|entry| entry.expect("worktree dir entry"))
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        if file_name == ".libra" {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path).expect("stat worktree entry");
+        if metadata.is_dir() {
+            collect_worktree_hashes(root, &path, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .expect("relative worktree path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&path).expect("read worktree file");
+            let digest = hex::encode(Sha256::digest(&bytes));
+            out.push((rel, digest));
+        }
+    }
+}
+
+fn pl_state_snapshot(
+    env: &PlEnv,
+    repo: &Path,
+    heads_only: bool,
+    sentinel_ref: Option<&str>,
+) -> PlStateSnapshot {
+    let head_rev_out = env.run(repo, &["rev-parse", "HEAD"]);
+    let head_sym_out = env.run(repo, &["symbolic-ref", "HEAD"]);
+    let refs_out = if heads_only {
+        env.run(repo, &["show-ref", "--heads"])
+    } else {
+        env.run(repo, &["show-ref"])
+    };
+    let sentinel_out = sentinel_ref.map(|r| {
+        let out = env.run(repo, &["rev-parse", "--verify", r]);
+        (out.status.code(), out.stdout)
+    });
+    let index_out = env.run(repo, &["ls-files", "--stage"]);
+    let mut worktree_files = Vec::new();
+    collect_worktree_hashes(repo, repo, &mut worktree_files);
+    worktree_files.sort();
+    PlStateSnapshot {
+        head_rev: (head_rev_out.status.code(), head_rev_out.stdout),
+        head_sym: (head_sym_out.status.code(), head_sym_out.stdout),
+        refs: refs_out.stdout,
+        sentinel_ref: sentinel_out,
+        index_stage: index_out.stdout,
+        worktree_files,
+    }
+}
+
+#[allow(unused_macros)]
+macro_rules! pull_refusal_gates {
+    (
+        r,
+        names = [$code_fn:ident, $exit_fn:ident, $stdout_fn:ident, $state_fn:ident],
+        setup = $setup:expr,
+        argv = $argv:expr,
+        code = $code:expr,
+        exit = $exit:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Error-Code: {}", $code);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one `{expected}` line in stderr:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some($exit),
+                "expected exit {}, stderr:\n{}",
+                $exit,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, true, None);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, true, None);
+            assert_eq!(
+                after, before,
+                "R-type refusal must leave repo state unchanged"
+            );
+        }
+    };
+    (
+        d,
+        names = [
+            $msg_fn:ident,
+            $code_fn:ident,
+            $exit_fn:ident,
+            $stdout_fn:ident,
+            $state_fn:ident,
+            $state_sentinel_fn:ident,
+            $json_fn:ident,
+            $machine_lines_fn:ident,
+            $machine_json_fn:ident,
+            $hint_fn:ident
+        ],
+        setup = $setup:expr,
+        setup_sentinel = $setup_sentinel:expr,
+        sentinel_ref = $sentinel_ref:expr,
+        argv = $argv:expr,
+        msg = $msg:expr,
+        hint = $hint:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(
+                first,
+                format!("error: {}", $msg),
+                "unexpected first stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second,
+                "Error-Code: LBR-REPO-003",
+                "unexpected second stderr line:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "expected exit 128, stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let (env, repo) = ($setup)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "D-type refusal must leave repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_sentinel_fn() {
+            let (env, repo) = ($setup_sentinel)();
+            let before = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            let _out = env.run(&repo, $argv);
+            let after = pl_state_snapshot(&env, &repo, false, $sentinel_ref);
+            assert_eq!(
+                after, before,
+                "D-type refusal must leave sentinel ref and repo state unchanged"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let (env, repo) = ($setup)();
+            let mut json_argv = vec!["--json"];
+            json_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &json_argv);
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid --json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected single-line --machine stderr, got:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let (env, repo) = ($setup)();
+            let mut machine_argv = vec!["--machine"];
+            machine_argv.extend_from_slice($argv);
+            let out = env.run(&repo, &machine_argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid --machine json ({e}): {stderr}"));
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-REPO-003",
+                "category": "repo",
+                "exit_code": 128,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(parsed, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let (env, repo) = ($setup)();
+            let out = env.run(&repo, $argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {}", $hint);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one `{expected}` line in stderr:\n{stderr}"
+            );
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// PL-01: explicit `<repository> <refspec>` rebase target
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl01_rebase_dot_refspec_replays_onto_fetched_tip() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl01_rebase_dot_commit_count() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-list", "--count", "HEAD"]), "3");
+}
+
+#[test]
+fn pl01_rebase_dot_no_merges() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(
+        f1.env
+            .ok(&f1.repo, &["rev-list", "--merges", "--count", "HEAD"]),
+        "0"
+    );
+}
+
+#[test]
+fn pl01_short_r_dot_refspec_replays() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["pull", "-r", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl01_rebase_path_refspec_replays() {
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.d, &["reset", "--hard", &f2.m1]);
+    f2.env.commit(&f2.d, "local.txt", "local\n", "L");
+    f2.env.ok(&f2.d, &["pull", "--rebase", "../up", "feat"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD~1"]), f2.f1);
+}
+
+#[test]
+fn pl01_rebase_configured_remote_refspec_replays() {
+    let f2 = PlFixtureF2::new();
+    f2.env.ok(&f2.d, &["reset", "--hard", &f2.m1]);
+    f2.env.commit(&f2.d, "local.txt", "local\n", "L");
+    f2.env.ok(&f2.d, &["pull", "--rebase", "origin", "feat"]);
+    assert_eq!(f2.env.ok(&f2.d, &["rev-parse", "HEAD~1"]), f2.f1);
+}
+
+#[test]
+fn pl01_rebase_dot_json_upstream_display() {
+    let f1 = PlFixtureF1::new();
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side");
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["data"]["upstream"], "./side");
+}
+
+#[test]
+fn pl01_rebase_dot_json_status_completed() {
+    let f1 = PlFixtureF1::new();
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side");
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["data"]["rebase"]["status"], "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn pl01_anonymous_rebase_hook_arg() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f1 = PlFixtureF1::new();
+    let hook_log = f1.repo.join("pre-rebase.log");
+    let hook_path = f1.repo.join(".libra/hooks/pre-rebase");
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\nset -e\nprintf '%s:%s\\n' \"$1\" \"$2\" >> \"$LIBRA_WORK_TREE/pre-rebase.log\"\n",
+    )
+    .expect("write pre-rebase hook");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod pre-rebase hook");
+
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    let log = fs::read_to_string(&hook_log).expect("read pre-rebase hook log");
+    assert_eq!(log, "refs/remotes/local/side:\n");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl01_rebase_conflict__code() {
+    let f1c = PlFixtureF1::new_conflict();
+    let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr
+        .lines()
+        .filter(|line| *line == "Error-Code: LBR-CONFLICT-001")
+        .count();
+    assert_eq!(matches, 1, "expected LBR-CONFLICT-001 in stderr:\n{stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl01_rebase_conflict__exit() {
+    let f1c = PlFixtureF1::new_conflict();
+    let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl01_rebase_conflict__abort_restores() {
+    let f1c = PlFixtureF1::new_conflict();
+    let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
+    assert!(!out.status.success(), "expected rebase conflict");
+    f1c.env.ok(&f1c.repo, &["rebase", "--abort"]);
+    assert_eq!(f1c.env.ok(&f1c.repo, &["rev-parse", "HEAD"]), f1c.c2);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn pl01_rebase_conflict__continue_completes() {
+    let f1c = PlFixtureF1::new_conflict();
+    let out = f1c.env.run(&f1c.repo, &["pull", "--rebase", ".", "side"]);
+    assert!(!out.status.success(), "expected rebase conflict");
+    fs::write(f1c.repo.join("shared"), "resolved\n").expect("write resolved shared");
+    f1c.env.ok(&f1c.repo, &["add", "shared"]);
+    f1c.env.ok(&f1c.repo, &["rebase", "--continue"]);
+    assert_eq!(f1c.env.ok(&f1c.repo, &["rev-parse", "HEAD~1"]), f1c.c1);
+}
+
+// ---------------------------------------------------------------------------
+// PL-02: CLI rebase and fast-forward flag precedence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl02_rebase_no_ff_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--no-ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl02_rebase_ff_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl02_rebase_ff_only_fast_forwards() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--ff-only", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl02_ff_only_rebase_fast_forwards() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--ff-only", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl02_ff_then_no_ff_merges() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--ff", "--no-ff", ".", "side"]);
+    let parents = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+}
+
+#[test]
+fn pl02_no_ff_then_ff_fast_forwards() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--no-ff", "--ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl02_no_ff_then_ff_only_fast_forwards() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--no-ff", "--ff-only", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl02_ff_only_then_no_ff_merges() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--ff-only", "--no-ff", ".", "side"]);
+    let parents = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl02_ff_only_rebase_diverged__code,
+        pl02_ff_only_rebase_diverged__exit,
+        pl02_ff_only_rebase_diverged__stdout,
+        pl02_ff_only_rebase_diverged__state
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", "--ff-only", "--rebase", ".", "side"],
+    code = "LBR-CONFLICT-002",
+    exit = 128
+);
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl02_rebase_ff_only_diverged__code,
+        pl02_rebase_ff_only_diverged__exit,
+        pl02_rebase_ff_only_diverged__stdout,
+        pl02_rebase_ff_only_diverged__state
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", "--rebase", "--ff-only", ".", "side"],
+    code = "LBR-CONFLICT-002",
+    exit = 128
+);
+
+// ---------------------------------------------------------------------------
+// PL-03: config and merge-only flags in mode selection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl03_cfg_rebase_beats_no_ff() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+    f1.env.ok(&f1.repo, &["pull", "--no-ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_cfg_rebase_beats_ff() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+    f1.env.ok(&f1.repo, &["pull", "--ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_branch_rebase_beats_no_ff() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["config", "branch.main.rebase", "true"]);
+    f1.env.ok(&f1.repo, &["pull", "--no-ff", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_no_rebase_beats_cfg_ff_only() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.ff", "only"]);
+    f1.env.ok(&f1.repo, &["pull", "--no-rebase", ".", "side"]);
+    let parents = f1
+        .env
+        .ok(&f1.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+}
+
+#[test]
+fn pl03_rebase_beats_cfg_ff_only() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.ff", "only"]);
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_cfg_rebase_ignores_squash() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+    f1.env.ok(&f1.repo, &["pull", "--squash", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_rebase_ignores_no_commit() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--no-commit", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl03_commit_then_rebase_rebases() {
+    let f1 = PlFixtureF1::new();
+    f1.env
+        .ok(&f1.repo, &["pull", "--commit", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+pull_refusal_gates!(
+    r,
+    names = [
+        pl03_cfg_rebase_and_ff_only_diverged__code,
+        pl03_cfg_rebase_and_ff_only_diverged__exit,
+        pl03_cfg_rebase_and_ff_only_diverged__stdout,
+        pl03_cfg_rebase_and_ff_only_diverged__state
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::new();
+        f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+        f1.env.ok(&f1.repo, &["config", "pull.ff", "only"]);
+        (f1.env, f1.repo)
+    },
+    argv = &["pull", ".", "side"],
+    code = "LBR-CONFLICT-002",
+    exit = 128
+);
+
+// ---------------------------------------------------------------------------
+// PL-15: pre-fetch clean check on requested rebase & fast-forward dispatch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pl15_rebase_ff_possible_merge_object() {
+    let f1 = PlFixtureF1::from_c0();
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side (ff)");
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["data"]["merge"]["strategy"], "fast-forward");
+}
+
+#[test]
+fn pl15_rebase_ff_possible_no_rebase_object() {
+    let f1 = PlFixtureF1::from_c0();
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side (ff)");
+    let parsed = parse_json_stdout(&out);
+    assert!(
+        parsed["data"]
+            .as_object()
+            .expect("data object")
+            .get("rebase")
+            .is_none(),
+        "data must not contain rebase key: {parsed}"
+    );
+}
+
+#[test]
+fn pl15_rebase_up_to_date_merge_object() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c1]);
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side (up to date)");
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["data"]["merge"]["up_to_date"], true);
+}
+
+#[test]
+fn pl15_rebase_ff_squash_keeps_head() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--squash", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c0);
+}
+
+#[test]
+fn pl15_rebase_ff_squash_stages_target() {
+    let f1 = PlFixtureF1::from_c0();
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--squash", ".", "side"]);
+    let ls = f1.env.ok(&f1.repo, &["ls-files"]);
+    assert!(
+        ls.lines().any(|line| line == "c1.c"),
+        "expected c1.c in ls-files output:\n{ls}"
+    );
+}
+
+#[test]
+fn pl15_rebase_ff_autostash_dirty() {
+    let f1 = PlFixtureF1::from_c0();
+    fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+    f1.env
+        .ok(&f1.repo, &["pull", "--rebase", "--autostash", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), f1.c1);
+}
+
+#[test]
+fn pl15_untracked_does_not_block() {
+    let f1 = PlFixtureF1::new();
+    fs::write(f1.repo.join("u.txt"), "untracked\n").expect("write untracked file");
+    f1.env.ok(&f1.repo, &["pull", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD~1"]), f1.c1);
+}
+
+#[test]
+fn pl15_local_ahead_status() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c1]);
+    let _local = f1.env.commit(&f1.repo, "local.txt", "ahead\n", "L");
+    let out = f1
+        .env
+        .run(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_cli_success(&out, "json pull --rebase . side (local ahead)");
+    let parsed = parse_json_stdout(&out);
+    assert_eq!(parsed["data"]["rebase"]["status"], "already-up-to-date");
+}
+
+#[test]
+fn pl15_local_ahead_keeps_head() {
+    let f1 = PlFixtureF1::new();
+    f1.env.ok(&f1.repo, &["reset", "--hard", &f1.c1]);
+    let local = f1.env.commit(&f1.repo, "local.txt", "ahead\n", "L");
+    f1.env
+        .ok(&f1.repo, &["--json", "pull", "--rebase", ".", "side"]);
+    assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), local);
+}
+
+fn pl15_setup_f1_c0_sentinel() -> PlFixtureF1 {
+    let f1 = PlFixtureF1::from_c0();
+    // Seed `refs/remotes/local/side` at `c0` (not `c1`) so any premature fetch
+    // would advance it and trip `__state_sentinel`.
+    f1.env.ok(
+        &f1.repo,
+        &["fetch", ".", "refs/heads/main:refs/remotes/local/side"],
+    );
+    assert_eq!(
+        f1.env.ok(
+            &f1.repo,
+            &["rev-parse", "--verify", "refs/remotes/local/side"]
+        ),
+        f1.c0
+    );
+    f1
+}
+
+pull_refusal_gates!(
+    d,
+    names = [
+        pl15_dirty_unstaged__msg,
+        pl15_dirty_unstaged__code,
+        pl15_dirty_unstaged__exit,
+        pl15_dirty_unstaged__stdout,
+        pl15_dirty_unstaged__state,
+        pl15_dirty_unstaged__state_sentinel,
+        pl15_dirty_unstaged__json,
+        pl15_dirty_unstaged__machine_lines,
+        pl15_dirty_unstaged__machine_json,
+        pl15_dirty_unstaged__hint
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::from_c0();
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = || {
+        let f1 = pl15_setup_f1_c0_sentinel();
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--rebase", ".", "side"],
+    msg = "cannot pull with rebase: You have unstaged changes.",
+    hint = "Please commit or stash them."
+);
+
+pull_refusal_gates!(
+    d,
+    names = [
+        pl15_dirty_index__msg,
+        pl15_dirty_index__code,
+        pl15_dirty_index__exit,
+        pl15_dirty_index__stdout,
+        pl15_dirty_index__state,
+        pl15_dirty_index__state_sentinel,
+        pl15_dirty_index__json,
+        pl15_dirty_index__machine_lines,
+        pl15_dirty_index__machine_json,
+        pl15_dirty_index__hint
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::from_c0();
+        fs::write(f1.repo.join("n.txt"), "staged\n").expect("write n.txt");
+        f1.env.ok(&f1.repo, &["add", "n.txt"]);
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = || {
+        let f1 = pl15_setup_f1_c0_sentinel();
+        fs::write(f1.repo.join("n.txt"), "staged\n").expect("write n.txt");
+        f1.env.ok(&f1.repo, &["add", "n.txt"]);
+        (f1.env, f1.repo)
+    },
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--rebase", ".", "side"],
+    msg = "cannot pull with rebase: Your index contains uncommitted changes.",
+    hint = "Please commit or stash them."
+);
+
+pull_refusal_gates!(
+    d,
+    names = [
+        pl15_dirty_unstaged_ff_only__msg,
+        pl15_dirty_unstaged_ff_only__code,
+        pl15_dirty_unstaged_ff_only__exit,
+        pl15_dirty_unstaged_ff_only__stdout,
+        pl15_dirty_unstaged_ff_only__state,
+        pl15_dirty_unstaged_ff_only__state_sentinel,
+        pl15_dirty_unstaged_ff_only__json,
+        pl15_dirty_unstaged_ff_only__machine_lines,
+        pl15_dirty_unstaged_ff_only__machine_json,
+        pl15_dirty_unstaged_ff_only__hint
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::from_c0();
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = || {
+        let f1 = pl15_setup_f1_c0_sentinel();
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", "--rebase", "--ff-only", ".", "side"],
+    msg = "cannot pull with rebase: You have unstaged changes.",
+    hint = "Please commit or stash them."
+);
+
+pull_refusal_gates!(
+    d,
+    names = [
+        pl15_dirty_cfg_rebase__msg,
+        pl15_dirty_cfg_rebase__code,
+        pl15_dirty_cfg_rebase__exit,
+        pl15_dirty_cfg_rebase__stdout,
+        pl15_dirty_cfg_rebase__state,
+        pl15_dirty_cfg_rebase__state_sentinel,
+        pl15_dirty_cfg_rebase__json,
+        pl15_dirty_cfg_rebase__machine_lines,
+        pl15_dirty_cfg_rebase__machine_json,
+        pl15_dirty_cfg_rebase__hint
+    ],
+    setup = || {
+        let f1 = PlFixtureF1::from_c0();
+        f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    setup_sentinel = || {
+        let f1 = pl15_setup_f1_c0_sentinel();
+        f1.env.ok(&f1.repo, &["config", "pull.rebase", "true"]);
+        fs::write(f1.repo.join("c0.c"), "c0\ndirty\n").expect("modify c0.c");
+        (f1.env, f1.repo)
+    },
+    sentinel_ref = Some("refs/remotes/local/side"),
+    argv = &["pull", ".", "side"],
+    msg = "cannot pull with rebase: You have unstaged changes.",
+    hint = "Please commit or stash them."
+);

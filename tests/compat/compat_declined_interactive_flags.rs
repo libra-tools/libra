@@ -164,6 +164,7 @@ fn help_does_not_advertise_declined_flags() {
         }
         if command != "stash"
             && command != "add"
+            && command != "commit"
             && command != "reset"
             && command != "restore"
             && command != "checkout"
@@ -184,12 +185,16 @@ fn help_does_not_advertise_declined_flags() {
             );
         } else if command == "commit" {
             assert!(
-                !text.contains("--interactive"),
-                "commit --help must not advertise --interactive"
+                text.contains("--interactive") && !text.contains("-i, --interactive"),
+                "commit --help must advertise --interactive without stealing -i after CS-09"
             );
             assert!(
                 text.contains("-i, --include"),
                 "commit --help must advertise -i, --include after CS-15a"
+            );
+            assert!(
+                text.contains("-p, --patch"),
+                "commit --help must advertise -p, --patch after CS-15b"
             );
         } else {
             assert!(

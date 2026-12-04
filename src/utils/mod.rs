@@ -24,6 +24,7 @@ pub mod index_tx;
 pub(crate) mod pack_install_lock;
 pub mod test;
 pub mod trace;
+pub mod trace2;
 pub(crate) mod versioncmp;
 
 #[cfg(test)]

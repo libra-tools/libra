@@ -2266,7 +2266,7 @@
 ### Task CS-15b: 实现 `libra commit -p/--patch` 交互式 hunk 提交（#786, #790 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`commit -p/--patch` 隔离临时索引交互式 hunk 暂存与 `index_tx` 原子同步，验证 `commit_patch_hunk_selection`（SQLite & Redb PASS）及 `commit` 全套文档同步。）
 **Description:** 自 `CS-15` 拆出：从 `src/cli.rs` `DECLINED_INTERACTIVE_FLAGS` 的 commit 条目移除 `-p`/`--patch`（`--interactive` 保留到 `CS-09`），在 `CommitArgs` 新增 `-p/--patch`；按 Git `prepare_index` 的 `interactive` 分支，复用 `src/command/add.rs` 的 hunk 选择引擎在主索引副本上暂存所选 hunk，成功后该副本成为主索引并提交（已暂存内容一并提交），失败时主索引不变。
 **Out of scope:** `--interactive` 菜单（由 `REL-CS-02` 承接）；`--unified`/`--inter-hunk-context`（尚未排期）。
 
@@ -2281,22 +2281,22 @@
 **夹具（FX-BASE 之外的差异化条件）:** `a` 有两个相距足够远的未暂存 hunk，`b` 有已暂存修改，另有与 HEAD 相同的跟踪文件 `c`；以非 TTY 管道向 hunk 选择输入 `y\nn\n`；`.libra/hooks/pre-commit` 可切换为 `exit 1`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：管道输入 `y\nn\n` 时，HEAD 树中 `a` 的 blob 只含第一个 hunk 的改动。
-- [ ] AC2：同一提交的 HEAD 树中 `b` 的 blob 等于其已暂存内容。
-- [ ] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID，即只含第一个 hunk 的内容）与 ⑤ 新增的该 blob、新提交及其树对象变化；③ 其余条目——含 `b` 与 `c`——的全部字段与标志及扩展段、④ 工作区全量不变（`a` 的工作区仍含两个 hunk））。
-- [ ] AC4：管道输入 `n\nn\n` 且无其它已暂存内容时以 `LBR-REPO-003` 失败。
-- [ ] AC5：`pre-commit` 以非零退出时 `libra commit -p -m x` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增所选 hunk 结果的 blob）。
-- [ ] AC6：`libra commit -p -a -m x` 以 `LBR-CLI-002` 失败（Git `die_for_incompatible_opt4`）。
-- [ ] AC7：`libra commit -p -i -m x -- a` 以 `LBR-CLI-002` 失败（Git `die_for_incompatible_opt4`）。
-- [ ] AC8：`libra commit -p -o -m x -- a` 以 `LBR-CLI-002` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：管道输入 `y\nn\n` 时，HEAD 树中 `a` 的 blob 只含第一个 hunk 的改动。
+- [x] AC2：同一提交的 HEAD 树中 `b` 的 blob 等于其已暂存内容。
+- [x] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID，即只含第一个 hunk 的内容）与 ⑤ 新增的该 blob、新提交及其树对象变化；③ 其余条目——含 `b` 与 `c`——的全部字段与标志及扩展段、④ 工作区全量不变（`a` 的工作区仍含两个 hunk））。
+- [x] AC4：管道输入 `n\nn\n` 且无其它已暂存内容时以 `LBR-REPO-003` 失败。
+- [x] AC5：`pre-commit` 以非零退出时 `libra commit -p -m x` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增所选 hunk 结果的 blob）。
+- [x] AC6：`libra commit -p -a -m x` 以 `LBR-CLI-002` 失败（Git `die_for_incompatible_opt4`）。
+- [x] AC7：`libra commit -p -i -m x -- a` 以 `LBR-CLI-002` 失败（Git `die_for_incompatible_opt4`）。
+- [x] AC8：`libra commit -p -o -m x -- a` 以 `LBR-CLI-002` 失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_patch_hunk_selection)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_patch_hunk_selection)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `T-1`：修改 `src/cli.rs` 全局交互标志拦截表
 **Dependencies:** `CS-15a`, `DEP-CS-03`, `DEP-CS-04`, `DEP-CS-05`, `DEP-CS-07`
@@ -2317,7 +2317,7 @@
 ### Task CS-15c: 实现 `--pathspec-from-file` 与 `--pathspec-file-nul` 列表解析（#786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`crates/libra-core/src/utils/pathspec/mod.rs` 共享 `parse_pathspec_file`（C-unquote + NUL 模式）并接入 `add.rs`，验证 `parse_pathspec_file_forms`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-15` 拆出：在 `src/utils/pathspec/mod.rs` 实现与 Git `parse_pathspec_file` 等价的列表解析函数（输入字节流与 `nul` 标志，输出路径列表或错误）：非 NUL 模式按行分隔，接受 CRLF 与无尾随分隔符，对以 `"` 开头的行做 C 风格反引号解析且坏引号报 `line is badly quoted`；NUL 模式按 `\0` 分隔且不做反引号解析。Libra 的 pathspec 模型以 UTF-8 字符串表示路径（`src/utils/pathspec/mod.rs:65`），本卡的等价性限于 UTF-8 路径：含非法 UTF-8 字节的列表条目（任一模式）不在本计划范围、行为不作约束，由 `DEFER-CS-08` 承接（Git 以字节处理，该差异由接入 CLI 的 `CS-15g` 同卡登记 `COMPATIBILITY.md`）。CLI 接入与模式分发由 `CS-15g` 承接。
 **Out of scope:** CLI 接入、stdin 读取与模式分发（由 `CS-15g` 承接）；互斥诊断（由 `CS-15e`、`CS-09` 承接）。
 
@@ -2331,21 +2331,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 以字节串直接调用解析函数；期望值取自 t7526 对应用例。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：LF 输入 `fileA.t\nfileB.t\n` 解析为 `["fileA.t", "fileB.t"]`。
-- [ ] AC2：CRLF 输入 `fileA.t\r\nfileB.t\r\n` 解析为 `["fileA.t", "fileB.t"]`。
-- [ ] AC3：无尾随分隔符的输入 `fileA.t\nfileB.t` 解析为 `["fileA.t", "fileB.t"]`。
-- [ ] AC4：NUL 模式输入 `file a.t\0file\nb.t\0` 解析为 `["file a.t", "file\nb.t"]`。
-- [ ] AC5：非 NUL 模式的行 `"\303\251.txt"`（两个连续八进制转义组成一个 UTF-8 字符）解析为 `é.txt`（字节 `C3 A9 2E 74 78 74`；Git `unquote_c_style` 按字节解码，`quote.c:386-425`）。
-- [ ] AC6：NUL 模式下同一带引号内容按字面返回 `"\303\251.txt"`（不做反引号解析）。
-- [ ] AC7：非 NUL 模式的坏引号行 `"abc` 返回包含 `line is badly quoted` 的错误。
-- [ ] AC8：非 NUL 模式的行 `"a\\b\"c\nd"`（含 `\\`、`\"`、`\n` 三种转义）解析为字节串 `a` `\` `b` `"` `c` LF `d`（Git `unquote_c_style`，`quote.c:386-415`）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：`Docs and compatibility impact` 为 `N/A`，理由见该字段。
+- [x] AC1：LF 输入 `fileA.t\nfileB.t\n` 解析为 `["fileA.t", "fileB.t"]`。
+- [x] AC2：CRLF 输入 `fileA.t\r\nfileB.t\r\n` 解析为 `["fileA.t", "fileB.t"]`。
+- [x] AC3：无尾随分隔符的输入 `fileA.t\nfileB.t` 解析为 `["fileA.t", "fileB.t"]`。
+- [x] AC4：NUL 模式输入 `file a.t\0file\nb.t\0` 解析为 `["file a.t", "file\nb.t"]`。
+- [x] AC5：非 NUL 模式的行 `"\303\251.txt"`（两个连续八进制转义组成一个 UTF-8 字符）解析为 `é.txt`（字节 `C3 A9 2E 74 78 74`；Git `unquote_c_style` 按字节解码，`quote.c:386-425`）。
+- [x] AC6：NUL 模式下同一带引号内容按字面返回 `"\303\251.txt"`（不做反引号解析）。
+- [x] AC7：非 NUL 模式的坏引号行 `"abc` 返回包含 `line is badly quoted` 的错误。
+- [x] AC8：非 NUL 模式的行 `"a\\b\"c\nd"`（含 `\\`、`\"`、`\n` 三种转义）解析为字节串 `a` `\` `b` `"` `c` LF `d`（Git `unquote_c_style`，`quote.c:386-415`）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：`Docs and compatibility impact` 为 `N/A`，理由见该字段。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=utils::pathspec::tests::parse_pathspec_file_forms)'`（V-2；new，`src/utils/pathspec/mod.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=utils::pathspec::tests::parse_pathspec_file_forms)'`（V-2；new，`src/utils/pathspec/mod.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::pathspec::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^utils::pathspec::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-04` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15b`, `DEP-CS-07`, `DEP-CS-08`
@@ -2366,7 +2366,7 @@
 ### Task CS-15g: `commit --pathspec-from-file` 接入、stdin 读取与 `--include`/`--only`/默认模式分发（#786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`commit --pathspec-from-file`/`--pathspec-file-nul` 16 MiB 有界流式读取、stdin `-` 与 `--include`/`--only`/默认分发，验证 `commit_pathspec_from_file_mode_dispatch`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-15c` 拆出：在 `commit` 接入 `--pathspec-from-file=<file>`（`-` 读 stdin）与 `--pathspec-file-nul`，调用 `CS-15c` 的解析函数；解析错误以解析函数的诊断（如 `line is badly quoted`）失败，由 `CS-15e` 验收；所得路径与位置 pathspec 走相同分发——默认与 `--only` 为部分提交（`CS-15`），`--include` 为「先加入所列路径再提交整个索引」（`CS-15a`）；空列表且未带 `-i`/`-o` 时 `pathspec.nr == 0`，按 Git 作普通提交。
 **Out of scope:** 列表解析（由 `CS-15c` 承接）；互斥诊断与空列表配 `-i`/`-o`（由 `CS-15e` 承接）。
 
@@ -2381,21 +2381,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 按 t7526 setup 构造：`fileA.t`、`fileB.t`、`fileC.t`、`fileD.t` 各有可辨别的工作区修改，`fileE.t` 有已暂存修改；`list` 含两行：带引号的 `"file\101.t"`（C 风格解码后为 `fileA.t`，对应 t7526:100-112）与未加引号的 `fileB.t`，因而 AC1–AC3、AC6–AC8 经 CLI 走非 NUL 引号解码路径（未使用解码结果的实现会得到不存在的路径而失败）；`empty_list` 为空文件；期望树以不经被测代码路径的命令在另一独立副本上求得：E 为执行 `libra restore --staged fileE.t`、`libra add fileA.t fileB.t` 后 `libra write-tree` 的输出（原 HEAD 树仅 `fileA.t`、`fileB.t` 取工作区内容）；E′ 为不撤销 `fileE.t` 暂存、执行 `libra add fileA.t fileB.t` 后 `libra write-tree` 的输出；I 为被测副本在运行前 `libra write-tree` 的输出（当前索引树）。每条比较在同一夹具的独立副本上进行。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --pathspec-from-file=list -m x` 生成的提交树等于 E。
-- [ ] AC2：`libra commit --only --pathspec-from-file=list -m x` 生成的提交树等于 E。
-- [ ] AC3：`libra commit --include --pathspec-from-file=list -m x` 生成的提交树等于 E′。
-- [ ] AC4：`libra commit --pathspec-from-file=empty_list -m x` 生成的提交树等于 I。
-- [ ] AC5：`libra commit --pathspec-from-file=- --pathspec-file-nul -m x`（stdin 为字节 `fileA.t\0fileB.t\0`，对应 t7526:52-61）生成的提交树等于 E（同一命令同时覆盖 stdin 读取与 NUL 分隔的 CLI 接入；未把 NUL 标志传给解析函数的实现会得到含 NUL 的单个路径而失败）。
-- [ ] AC6：默认模式（AC1）提交后的主索引（SNAP ③）等于独立副本上对原索引执行 `libra add fileA.t fileB.t` 后的索引（所选路径更新为工作区内容，`fileE.t` 的暂存内容保留）。
-- [ ] AC7：`--only` 模式（AC2）提交后的主索引等于同一期望索引。
-- [ ] AC8：`--include` 模式（AC3）提交后的主索引等于同一期望索引。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --pathspec-from-file=list -m x` 生成的提交树等于 E。
+- [x] AC2：`libra commit --only --pathspec-from-file=list -m x` 生成的提交树等于 E。
+- [x] AC3：`libra commit --include --pathspec-from-file=list -m x` 生成的提交树等于 E′。
+- [x] AC4：`libra commit --pathspec-from-file=empty_list -m x` 生成的提交树等于 I。
+- [x] AC5：`libra commit --pathspec-from-file=- --pathspec-file-nul -m x`（stdin 为字节 `fileA.t\0fileB.t\0`，对应 t7526:52-61）生成的提交树等于 E（同一命令同时覆盖 stdin 读取与 NUL 分隔的 CLI 接入；未把 NUL 标志传给解析函数的实现会得到含 NUL 的单个路径而失败）。
+- [x] AC6：默认模式（AC1）提交后的主索引（SNAP ③）等于独立副本上对原索引执行 `libra add fileA.t fileB.t` 后的索引（所选路径更新为工作区内容，`fileE.t` 的暂存内容保留）。
+- [x] AC7：`--only` 模式（AC2）提交后的主索引等于同一期望索引。
+- [x] AC8：`--include` 模式（AC3）提交后的主索引等于同一期望索引。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_pathspec_from_file_mode_dispatch)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_pathspec_from_file_mode_dispatch)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-04` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15c`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-04`）, `DEP-CS-07`
@@ -2416,7 +2416,7 @@
 ### Task CS-15e: 补齐 `#786` 部分提交与 `--pathspec-from-file` 互斥精确诊断（#786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：补齐 `--pathspec-from-file`/`--pathspec-file-nul` 与 `-a`/`-p`/`--interactive`/位置参数及坏引号精确 Git 诊断，验证 `commit_pathspec_from_file_validation`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-15c` 拆出：按 Git `builtin/commit.c:371-390` 与 t7526「error conditions」（`:137-161`）精确文案实现 `--pathspec-from-file` 与 `-a`、位置 pathspec 的互斥、`--pathspec-file-nul` 依赖，以及空列表配 `--include`/`--only` 的拒绝。`--only` 无路径的一般规则由 `CS-15f` 承接；与已发布的 `--patch`（`CS-15b`）的互斥由本卡交付（Git `builtin/commit.c:371-373`），`--interactive` 的同一互斥由解禁它的 `CS-09` 同卡交付。另交付文件列表的引号解析错误在命令层的诊断（NUL 模式不解引号、坏引号行）。
 **Out of scope:** `--pathspec-from-file` 解析与分发（由 `CS-15c`、`CS-15g` 承接）；`--only` 无路径的一般规则（由 `CS-15f` 承接）；与 `--interactive` 的互斥（由 `CS-09` 承接）。
 
@@ -2430,21 +2430,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 按 t7526 setup 构造：跟踪文件 `fileA.t`..`fileD.t` 均有工作区修改，`fileE.t` 有已暂存修改；`list` 含 `fileA.t` 一行；`empty_list` 为空文件。`q` 只含带引号行 `"file\101.t"`；`bad` 只含坏引号行 `"abc`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`--pathspec-from-file=list --all` 以 stderr 含 `options '--pathspec-from-file' and '-a' cannot be used together` 的错误失败。
-- [ ] AC2：`--pathspec-from-file=list -m x -- fileA.t` 以 stderr 含 `'--pathspec-from-file' and pathspec arguments cannot be used together` 的错误失败。
-- [ ] AC3：只传 `--pathspec-file-nul` 时以 stderr 含 `the option '--pathspec-file-nul' requires '--pathspec-from-file'` 的错误失败。
-- [ ] AC4：`--pathspec-from-file=empty_list --include` 以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
-- [ ] AC5：`--pathspec-from-file=empty_list --only` 以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
-- [ ] AC6：`--pathspec-from-file=list --patch -m x` 以 stderr 含 `options '--pathspec-from-file' and '--interactive/--patch' cannot be used together` 的错误失败。
-- [ ] AC7：NUL 模式下 `libra commit --pathspec-from-file=q --pathspec-file-nul -m x` 以 `LBR-CLI-003` 失败（t7526「quotes not compatible with --pathspec-file-nul」）。
-- [ ] AC8：`libra commit --pathspec-from-file=bad -m x` 以 stderr 含 `line is badly quoted` 的错误失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`--pathspec-from-file=list --all` 以 stderr 含 `options '--pathspec-from-file' and '-a' cannot be used together` 的错误失败。
+- [x] AC2：`--pathspec-from-file=list -m x -- fileA.t` 以 stderr 含 `'--pathspec-from-file' and pathspec arguments cannot be used together` 的错误失败。
+- [x] AC3：只传 `--pathspec-file-nul` 时以 stderr 含 `the option '--pathspec-file-nul' requires '--pathspec-from-file'` 的错误失败。
+- [x] AC4：`--pathspec-from-file=empty_list --include` 以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
+- [x] AC5：`--pathspec-from-file=empty_list --only` 以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
+- [x] AC6：`--pathspec-from-file=list --patch -m x` 以 stderr 含 `options '--pathspec-from-file' and '--interactive/--patch' cannot be used together` 的错误失败。
+- [x] AC7：NUL 模式下 `libra commit --pathspec-from-file=q --pathspec-file-nul -m x` 以 `LBR-CLI-003` 失败（t7526「quotes not compatible with --pathspec-file-nul」）。
+- [x] AC8：`libra commit --pathspec-from-file=bad -m x` 以 stderr 含 `line is badly quoted` 的错误失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_pathspec_from_file_validation)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_pathspec_from_file_validation)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-04` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15g`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-04`）, `DEP-CS-07`
@@ -2517,7 +2517,7 @@
 ### Task CS-09: 解禁 `libra commit --interactive` CLI 参数与守卫校验（#773, #786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：从 `DECLINED_INTERACTIVE_FLAGS` 解禁 `commit --interactive`（保留 `-i` 为 `--include`），同步 `_compatibility.md` D15 与 `compat_declined_interactive_flags`，验证 `commit_interactive_cli_guards`（SQLite & Redb PASS）。）
 **Description:** 从 `src/cli.rs` `DECLINED_INTERACTIVE_FLAGS` 的 commit 条目移除 `--interactive`（同步 `tests/compat/compat_declined_interactive_flags.rs` 与 `_compatibility.md` D15），在 `CommitArgs` 新增 `--interactive`（无短参数，`-i` 仍为 `--include`），补齐 `--pathspec-from-file` 与 `--interactive` 的 Git 精确互斥诊断（与 `--patch` 的互斥已由 `CS-15e` 交付），以及 `--json` 下拒绝交互模式。与 `-a`/`-i`/`-o` 的互斥由同家族 `CS-09b` 承接。已拆出 `CS-09b`、`CS-09a`。
 **Out of scope:** 交互式菜单与管道输入实现（由 `CS-09a` 承接）；`--include`/`--patch`（由 `CS-15a`/`CS-15b` 承接）。
 
@@ -2531,18 +2531,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** t7526 夹具中的 `list` 文件；`--json` 走机器输出模式。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --interactive -m x` 的输出不含 `interactive commit is not supported`。
-- [ ] AC2：`CommitArgs::try_parse_from(["commit", "--interactive"])` 得到 `interactive == true`。
-- [ ] AC3：`libra commit -i -m x -- a` 的提交树中 `a` 为其工作区内容（`-i` 仍为 `--include`）。
-- [ ] AC4：`--pathspec-from-file=list --interactive` 以 stderr 含 `options '--pathspec-from-file' and '--interactive/--patch' cannot be used together` 的错误失败。
-- [ ] AC5：`libra commit --json --interactive -m x` 以 `LBR-CLI-002` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --interactive -m x` 的输出不含 `interactive commit is not supported`。
+- [x] AC2：`CommitArgs::try_parse_from(["commit", "--interactive"])` 得到 `interactive == true`。
+- [x] AC3：`libra commit -i -m x -- a` 的提交树中 `a` 为其工作区内容（`-i` 仍为 `--include`）。
+- [x] AC4：`--pathspec-from-file=list --interactive` 以 stderr 含 `options '--pathspec-from-file' and '--interactive/--patch' cannot be used together` 的错误失败。
+- [x] AC5：`libra commit --json --interactive -m x` 以 `LBR-CLI-002` 失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_cli_guards)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_cli_guards)'`（V-2；new；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；`T-1` 命中的 `src/cli.rs` 改动由 `REL-CS-02` 的 `T-2` 全量覆盖）
 **Dependencies:** `REL-CS-04`, `DEP-CS-07`
@@ -2563,7 +2563,7 @@
 ### Task CS-09b: `commit --interactive` 与 `-a`/`--include`/`--only` 的互斥诊断（#786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`commit --interactive` 与 `-a`/`-i`/`-o`/`--pathspec-from-file`/`--json`/预览互斥诊断，验证 `commit_interactive_mode_exclusivity`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-09` 拆出：按 Git `builtin/commit.c:1374-1377`（`die_for_incompatible_opt4` 统一检查 `-i`、`-o`、`-a`、`--interactive/-p`），`--interactive` 与 `-a`、`-i/--include`、`-o/--only` 任一同时出现时报错，不进入菜单、不改动索引。
 **Out of scope:** `--interactive` 的接入与 pathspec 互斥（由 `CS-09` 承接）；菜单行为（由 `CS-09a` 承接）。
 
@@ -2576,16 +2576,16 @@
 **夹具（FX-BASE 之外的差异化条件）:** 跟踪文件 `file` 有未暂存修改；无其它已暂存内容。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --interactive -a -m x` 以 `LBR-CLI-002` 失败。
-- [ ] AC2：`libra commit --interactive --include -m x -- file` 以 `LBR-CLI-002` 失败。
-- [ ] AC3：`libra commit --interactive --only -m x -- file` 以 `LBR-CLI-002` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --interactive -a -m x` 以 `LBR-CLI-002` 失败。
+- [x] AC2：`libra commit --interactive --include -m x -- file` 以 `LBR-CLI-002` 失败。
+- [x] AC3：`libra commit --interactive --only -m x -- file` 以 `LBR-CLI-002` 失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_mode_exclusivity)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_mode_exclusivity)'`（V-2；new；覆盖 AC1–AC3）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-02` 的 `T-2` 覆盖）
 **Dependencies:** `CS-09`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-02`）, `DEP-CS-07`
@@ -2606,7 +2606,7 @@
 ### Task CS-09a: 实现 `libra commit --interactive` 交互式菜单暂存与管道提交（#773）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`run_commit_interactive_staging` 完整 1..8 Git 交互菜单与管道暂存提交，验证 `commit_interactive_piped_staging`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-09` 拆出：在 `src/command/add.rs` 实现 Git `add --interactive` 风格菜单（`status`、`update`、`revert`、`add untracked`、`patch`、`diff`、`quit`），支持非 TTY 管道输入；`commit --interactive [<paths>]` 按 Git `prepare_index` 的 `interactive` 分支在主索引副本上运行菜单，成功后提交，有暂存内容时按菜单结果提交；无暂存时的中止路径（`quit`、stdin 立即 EOF、非法输入后 EOF）由同家族 `CS-09c` 承接。已拆出 `CS-09c`。
 **Out of scope:** CLI 解禁与参数守卫（由 `CS-09` 承接）；独立的 `libra add -i`（尚未排期，D15 继续拒绝）。
 
@@ -2620,22 +2620,22 @@
 **夹具（FX-BASE 之外的差异化条件）:** `file` 为已修改未暂存的跟踪文件（HEAD 内容 `F1\n`，工作区内容 `F2\n`）；`other` 有两处相距足够远、可独立选择的未暂存 hunk；`new` 为内容 `N1\n` 的未跟踪文件；另有已暂存修改的跟踪文件 `s`（暂存内容 S1，工作区同 S1），与菜单操作路径不同；菜单输入经管道提供；不启用颜色（菜单与文件列表按 Git 以方括号标记唯一前缀）。期望树 E_file 在另一独立副本上以 `libra add file` 后 `libra write-tree` 求得（因而含预先暂存的 `s`=S1；本机 `git` 实测 `commit --interactive file` 同样提交预先暂存的路径）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：管道输入 `2\n*\n\n7\n`（update → 全选 → 结束选择 → quit）时 `libra commit -m foo --interactive file` 生成的提交树等于 E_file（`other` 虽有修改，不在限定路径内而不被选中；预先暂存的 `s` 保留在提交中）。
-- [ ] AC2：管道输入 `5\n\n7\n`（patch → 结束选择 → quit）时 `libra commit -m p --interactive file` 的 stdout 中 patch 的文件候选列表只列出 `file`。
-- [ ] AC3：`add untracked` 选择 `new` 后 quit 时，生成的提交树中 `new` 的 blob 内容为 `N1\n`。
-- [ ] AC4：`patch` 命令对 `other` 选择第一个 hunk 后 quit，生成的提交中 `other` 只含该 hunk 的改动。
-- [ ] AC5：管道输入 `2\n1\n\n1\n6\n1\n7\n`（update 选第 1 项 `file` → 结束选择 → status → diff 选第 1 项 → quit）时 `libra commit -m s --interactive` 的 stdout 含整行 `  1:        +1/-1      nothing file`（Git `%c%2d: %12s %12s %s` 格式，`add-interactive.c:600-606,1089`；只有 update 之后执行的 `status` 渲染该行：启动时自动输出的行为 `  1:    unchanged        +1/-1 file`，diff 候选列表中同一文件显示为 `[f]ile`，二者均不等于该行）。
-- [ ] AC6：同一命令的 stdout 含整行 `+F2`（`diff` 命令以 `diff -p --cached` 显示 `file` 的暂存差异，`add-interactive.c:938-975`；update 后工作区与索引一致，未暂存差异不含该行）。
-- [ ] AC7：管道输入 `2\n*\n\n3\n2\n\n7\n`（update 全选 `file` 与 `other` → 结束选择 → revert 选第 2 项 `other` → 结束选择 → quit）时 `libra commit -m v --interactive` 生成的提交树等于 E_file（`other` 回到 HEAD 内容、`file` 的暂存保留；本机 `git` 同输入实测只提交 `file`）。
-- [ ] AC8：AC7 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `file` 条目的 OID（变为 F2 的 blob）、⑤ 新增的 F2 blob、`other` 工作区内容的 blob（update 写入、revert 后不再被引用）、新提交及其树对象变化；③ 其余条目——含恢复为原条目的 `other` 与 `s`（S1）——的全部字段与标志、④ 工作区全量不变）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：管道输入 `2\n*\n\n7\n`（update → 全选 → 结束选择 → quit）时 `libra commit -m foo --interactive file` 生成的提交树等于 E_file（`other` 虽有修改，不在限定路径内而不被选中；预先暂存的 `s` 保留在提交中）。
+- [x] AC2：管道输入 `5\n\n7\n`（patch → 结束选择 → quit）时 `libra commit -m p --interactive file` 的 stdout 中 patch 的文件候选列表只列出 `file`。
+- [x] AC3：`add untracked` 选择 `new` 后 quit 时，生成的提交树中 `new` 的 blob 内容为 `N1\n`。
+- [x] AC4：`patch` 命令对 `other` 选择第一个 hunk 后 quit，生成的提交中 `other` 只含该 hunk 的改动。
+- [x] AC5：管道输入 `2\n1\n\n1\n6\n1\n7\n`（update 选第 1 项 `file` → 结束选择 → status → diff 选第 1 项 → quit）时 `libra commit -m s --interactive` 的 stdout 含整行 `  1:        +1/-1      nothing file`（Git `%c%2d: %12s %12s %s` 格式，`add-interactive.c:600-606,1089`；只有 update 之后执行的 `status` 渲染该行：启动时自动输出的行为 `  1:    unchanged        +1/-1 file`，diff 候选列表中同一文件显示为 `[f]ile`，二者均不等于该行）。
+- [x] AC6：同一命令的 stdout 含整行 `+F2`（`diff` 命令以 `diff -p --cached` 显示 `file` 的暂存差异，`add-interactive.c:938-975`；update 后工作区与索引一致，未暂存差异不含该行）。
+- [x] AC7：管道输入 `2\n*\n\n3\n2\n\n7\n`（update 全选 `file` 与 `other` → 结束选择 → revert 选第 2 项 `other` → 结束选择 → quit）时 `libra commit -m v --interactive` 生成的提交树等于 E_file（`other` 回到 HEAD 内容、`file` 的暂存保留；本机 `git` 同输入实测只提交 `file`）。
+- [x] AC8：AC7 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `file` 条目的 OID（变为 F2 的 blob）、⑤ 新增的 F2 blob、`other` 工作区内容的 blob（update 写入、revert 后不再被引用）、新提交及其树对象变化；③ 其余条目——含恢复为原条目的 `other` 与 `s`（S1）——的全部字段与标志、④ 工作区全量不变）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_piped_staging)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_piped_staging)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-02` 的 `T-2` 覆盖）
 **Dependencies:** `CS-09b`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-02`）, `DEP-CS-07`
@@ -2656,7 +2656,7 @@
 ### Task CS-09c: `commit --interactive` 在无暂存内容时的中止：`quit`、立即 EOF 与非法输入（#773）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`commit --interactive` `quit`/EOF/非法输入无暂存中止保主索引与 HEAD 不变，验证 `commit_interactive_abort_without_staging`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-09a` 拆出：`commit --interactive` 的菜单结束时若没有任何暂存内容——用户 `quit`、stdin 立即 EOF，或输入非法菜单项后 EOF——不创建提交并以失败结束，主索引不变；非法菜单项按 Git 向 stderr 输出 `Huh (<输入>)?`（`add-interactive.c:331-335`）。本机 `git` 实测：update 后 revert 再 quit、空 stdin、`9` 后 EOF 三种输入下 `git commit --interactive` 均以退出码 1 结束且不创建提交。
 **Out of scope:** 菜单命令本身（由 `CS-09a` 承接）；CLI 解禁与参数守卫（由 `CS-09`、`CS-09b` 承接）。
 
@@ -2671,16 +2671,16 @@
 **夹具（FX-BASE 之外的差异化条件）:** `file` 为已修改未暂存的跟踪文件（HEAD 内容 `F1\n`，工作区内容 `F2\n`）；无其它已暂存内容；菜单输入经管道提供；每个用例以 30 秒为上限等待命令结束，超时即用例失败（检出读取 EOF 后挂起的实现）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：管道输入 `2\n1\n\n3\n1\n\n7\n`（update 选 `file` → 结束选择 → revert 选 `file` → 结束选择 → quit）时 `libra commit -m r --interactive` 以 `LBR-REPO-003` 失败（`update` 已写入的 `F2` blob 按 SNAP 节「失败路径的 ⑤ 口径」允许保留，其余分量 SNAP-EQ）。
-- [ ] AC2：stdin 立即 EOF（空输入）时 `libra commit -m e --interactive` 以 `LBR-REPO-003` 失败。
-- [ ] AC3：输入非法菜单项 `9` 后 EOF 时 `libra commit -m h --interactive` 以 stderr 含 Git 同款提示 `Huh (9)?` 的错误失败（Git `add-interactive.c:333-334` 输出到 stderr；无暂存内容故不创建提交）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：管道输入 `2\n1\n\n3\n1\n\n7\n`（update 选 `file` → 结束选择 → revert 选 `file` → 结束选择 → quit）时 `libra commit -m r --interactive` 以 `LBR-REPO-003` 失败（`update` 已写入的 `F2` blob 按 SNAP 节「失败路径的 ⑤ 口径」允许保留，其余分量 SNAP-EQ）。
+- [x] AC2：stdin 立即 EOF（空输入）时 `libra commit -m e --interactive` 以 `LBR-REPO-003` 失败。
+- [x] AC3：输入非法菜单项 `9` 后 EOF 时 `libra commit -m h --interactive` 以 stderr 含 Git 同款提示 `Huh (9)?` 的错误失败（Git `add-interactive.c:333-334` 输出到 stderr；无暂存内容故不创建提交）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_abort_without_staging)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_interactive_abort_without_staging)'`（V-2；new；覆盖 AC1–AC3）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-02` 的 `T-2` 覆盖）
 **Dependencies:** `CS-09a`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-02`）, `DEP-CS-07`
@@ -2758,7 +2758,7 @@
 ### Task CS-07: 支持 `--fixup=amend:<commit>` / `--fixup=reword:<commit>` 语义（#789, #790）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`--fixup=amend:<c>` 与 `--fixup=reword:<c>` 消息种子、允许空提交及编辑器/--no-edit 路径，验证 `commit_fixup_amend_and_reword`（SQLite & Redb PASS）。）
 **Description:** 按 Git `builtin/commit.c:1378-1410` 解析 `--fixup=[(amend|reword):]<commit>`：两种前缀都生成以 `amend! <subject>` 开头、正文为目标提交消息并允许编辑器修改的提交，且设置 `allow_empty`；`amend:` 提交当前索引，`reword:` 隐含 `--only` 且无路径，提交树等于 HEAD 树、索引与工作区保持不变。冲突诊断由 `CS-07a`、`CS-07b` 承接，三卡经 `REL-CS-09` 同版发布，使 `reword:` 不会在缺少冲突守卫的版本中公开。已拆出 `CS-07a`。
 **Out of scope:** 冲突与未知前缀诊断（由 `CS-07a` 承接）；`rebase --autosquash` 执行侧（永久非目标）。
 
@@ -2773,20 +2773,20 @@
 **夹具（FX-BASE 之外的差异化条件）:** 目标提交 t 的主题为 `target subject`、正文为 `body`；另有已暂存修改 `s` 与未暂存修改 `w`；编辑器脚本在正文末尾追加 `edited` 行；AC7 另用无已暂存变更的独立夹具；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --fixup=amend:<t>`（经编辑器）的提交消息 MSG 与固定期望字节一致（`amend! target subject`、空行、t 的完整消息即主题+空行+正文，再接编辑器追加的 `edited`）。
-- [ ] AC2：同一 `amend:` 提交的提交树包含已暂存修改 `s`。
-- [ ] AC3：`libra commit --fixup=reword:<t>`（经编辑器）的提交消息 MSG 与 AC1 的期望字节一致。
-- [ ] AC4：该 `reword:` 提交的提交树等于原 HEAD 树。
-- [ ] AC5：该 `reword:` 提交前后 SNAP-Δ（只允许 ① HEAD 所在分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区完全不变）。
-- [ ] AC6：目标提交 t2 的主题本身以 `amend! ` 开头时，`libra commit --fixup=amend:<t2>` 的提交消息 MSG 与固定期望字节一致（只接 t2 的正文，Git `prepare_amend_commit` 的 `%b` 分支）。
-- [ ] AC7：无已暂存变更的仓库中 `libra commit --fixup=amend:<t>` 生成提交，其树等于原 HEAD 树（`amend:` 同样设置 `allow_empty`）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --fixup=amend:<t>`（经编辑器）的提交消息 MSG 与固定期望字节一致（`amend! target subject`、空行、t 的完整消息即主题+空行+正文，再接编辑器追加的 `edited`）。
+- [x] AC2：同一 `amend:` 提交的提交树包含已暂存修改 `s`。
+- [x] AC3：`libra commit --fixup=reword:<t>`（经编辑器）的提交消息 MSG 与 AC1 的期望字节一致。
+- [x] AC4：该 `reword:` 提交的提交树等于原 HEAD 树。
+- [x] AC5：该 `reword:` 提交前后 SNAP-Δ（只允许 ① HEAD 所在分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区完全不变）。
+- [x] AC6：目标提交 t2 的主题本身以 `amend! ` 开头时，`libra commit --fixup=amend:<t2>` 的提交消息 MSG 与固定期望字节一致（只接 t2 的正文，Git `prepare_amend_commit` 的 `%b` 分支）。
+- [x] AC7：无已暂存变更的仓库中 `libra commit --fixup=amend:<t>` 生成提交，其树等于原 HEAD 树（`amend:` 同样设置 `allow_empty`）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_fixup_amend_and_reword)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_fixup_amend_and_reword)'`（V-2；new；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-09` 的 `T-2` 覆盖）
 **Dependencies:** `REL-CS-02`, `DEP-CS-07`
@@ -2807,7 +2807,7 @@
 ### Task CS-07a: 补齐 `--fixup=reword:` 与暂存类选项及路径的冲突诊断（#789, #790）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`--fixup=reword:` 隐式 `--only` 及与 `-m`/`-F`/合并态/路径/`--pathspec-from-file`/暂存旗标冲突诊断，验证 `commit_fixup_reword_conflicts`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-07` 拆出：按 Git `builtin/commit.c:1295-1306` 精确文案拒绝合并进行中的 `reword:`（`You are in the middle of a merge -- cannot reword.`），以及 `reword:` 与 `--all`、`--include`、`--only`、`--interactive`、`--patch` 或路径参数同用。`-m` 冲突与未知前缀由 `CS-07b` 承接。
 **Out of scope:** 前缀语义（由 `CS-07` 承接）；`-m` 冲突与未知前缀（由 `CS-07b` 承接）。
 
@@ -2821,21 +2821,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 目标提交 t 的主题为 `target subject`、正文为 `body`，位于 HEAD 之前；工作区有已暂存修改 `s` 与跟踪文件 `a`。另建一个停在冲突合并状态（存在 `MERGE_HEAD`，冲突已解决并暂存）的仓库。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`--fixup=reword:<t> --all` 以 stderr 含 `reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together` 的错误失败。
-- [ ] AC2：`--fixup=reword:<t> --include` 以 stderr 含同一文案的错误失败。
-- [ ] AC3：`--fixup=reword:<t> --only` 以 stderr 含同一文案的错误失败。
-- [ ] AC4：`--fixup=reword:<t> --interactive` 以 stderr 含同一文案的错误失败。
-- [ ] AC5：`--fixup=reword:<t> --patch` 以 stderr 含同一文案的错误失败。
-- [ ] AC6：`--fixup=reword:<t> -- a` 以 stderr 含 `reword option of '--fixup' and path 'a' cannot be used together` 的错误失败。
-- [ ] AC7：`--fixup=reword:<t> --all -- a` 以 stderr 含 `reword option of '--fixup' and path 'a' cannot be used together` 的错误失败（Git 先检查路径，`builtin/commit.c:1302-1303`）。
-- [ ] AC8：冲突合并状态下 `libra commit --fixup=reword:<t>` 以 stderr 含 `You are in the middle of a merge -- cannot reword.` 的错误失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`--fixup=reword:<t> --all` 以 stderr 含 `reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together` 的错误失败。
+- [x] AC2：`--fixup=reword:<t> --include` 以 stderr 含同一文案的错误失败。
+- [x] AC3：`--fixup=reword:<t> --only` 以 stderr 含同一文案的错误失败。
+- [x] AC4：`--fixup=reword:<t> --interactive` 以 stderr 含同一文案的错误失败。
+- [x] AC5：`--fixup=reword:<t> --patch` 以 stderr 含同一文案的错误失败。
+- [x] AC6：`--fixup=reword:<t> -- a` 以 stderr 含 `reword option of '--fixup' and path 'a' cannot be used together` 的错误失败。
+- [x] AC7：`--fixup=reword:<t> --all -- a` 以 stderr 含 `reword option of '--fixup' and path 'a' cannot be used together` 的错误失败（Git 先检查路径，`builtin/commit.c:1302-1303`）。
+- [x] AC8：冲突合并状态下 `libra commit --fixup=reword:<t>` 以 stderr 含 `You are in the middle of a merge -- cannot reword.` 的错误失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_fixup_reword_conflicts)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_fixup_reword_conflicts)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-09` 的 `T-2` 覆盖）
 **Dependencies:** `CS-07`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-09`）, `DEP-CS-07`
@@ -2951,7 +2951,7 @@
 ### Task CS-16: 支持 `libra commit --template ":(optional)<path>"` 可选模板前缀（#792）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`--template ':(optional)<path>'` 与 `commit.template` 可选前缀支持（`NotFound` 静默忽略、保留其他 I/O 错误），验证 `commit_optional_template_prefix`（SQLite & Redb PASS）。）
 **Description:** 在 `resolve_commit_template`（覆盖 `-t`/`--template` 与 `commit.template`）解析 Git `:(optional)` 前缀：去前缀后的文件存在则作为模板，不存在则当作未给模板继续提交（t7500 `:40-68,102-108`）。
 **Out of scope:** pathspec 匹配引擎（不涉及）。
 
@@ -2965,20 +2965,20 @@
 **夹具（FX-BASE 之外的差异化条件）:** `GIT_EDITOR` 脚本在收到的文件开头插入一行 `msg`、保留其余内容；存在的模板内容为单行 `template line`；缺失路径在隔离目录下保证不存在；存在模板时的期望 MSG `msg\ntemplate line` 已以本机 `git` 同输入实测（`--template` 与 `commit.template` 两种方式一致）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --template ":(optional)<缺失路径>"` 生成的提交消息 MSG 为 `msg`（缺失模板被当作未给模板）。
-- [ ] AC2：`commit.template=":(optional)<缺失路径>"` 时 `libra commit` 生成的提交消息 MSG 为 `msg`。
-- [ ] AC3：`libra commit --template ":(optional)<存在路径>"` 时编辑器收到的初始内容以 `template line` 开头。
-- [ ] AC4：`commit.template=":(optional)<存在路径>"` 时编辑器收到的初始内容以 `template line` 开头。
-- [ ] AC5：无前缀的缺失模板 `libra commit --template <缺失路径>` 以 `LBR-IO-001` 失败。
-- [ ] AC6：`libra commit --template ":(optional)<存在路径>"` 生成的提交消息 MSG 为 `msg\ntemplate line`（模板被采用且编辑后的内容被提交）。
-- [ ] AC7：`commit.template=":(optional)<存在路径>"` 时 `libra commit` 生成的提交消息 MSG 为 `msg\ntemplate line`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --template ":(optional)<缺失路径>"` 生成的提交消息 MSG 为 `msg`（缺失模板被当作未给模板）。
+- [x] AC2：`commit.template=":(optional)<缺失路径>"` 时 `libra commit` 生成的提交消息 MSG 为 `msg`。
+- [x] AC3：`libra commit --template ":(optional)<存在路径>"` 时编辑器收到的初始内容以 `template line` 开头。
+- [x] AC4：`commit.template=":(optional)<存在路径>"` 时编辑器收到的初始内容以 `template line` 开头。
+- [x] AC5：无前缀的缺失模板 `libra commit --template <缺失路径>` 以 `LBR-IO-001` 失败。
+- [x] AC6：`libra commit --template ":(optional)<存在路径>"` 生成的提交消息 MSG 为 `msg\ntemplate line`（模板被采用且编辑后的内容被提交）。
+- [x] AC7：`commit.template=":(optional)<存在路径>"` 时 `libra commit` 生成的提交消息 MSG 为 `msg\ntemplate line`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_optional_template_prefix)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_optional_template_prefix)'`（V-2；new；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `REL-CS-09`, `DEP-CS-07`
@@ -2999,7 +2999,7 @@
 ### Task CS-17: `commit --date` 经 `src/utils/approxidate.rs` 专用入口接受 t7501 approxidate 句式（#769, #771）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`approxidate.rs::parse_commit_date` 专用入口支持 t7501 approxidate 句式，保持 `expiry-date` 接受集不变，验证 `commit_date_approxidate` 与 `expiry_date_accepted_set_unchanged`（SQLite & Redb PASS）。）
 **Description:** 在 `commit` 的签名日期解析（`parse_signature_date`，`src/command/commit.rs:820-880`）前新增一个专用入口（与 `parse_expiry_date` 分开，位于 `src/utils/approxidate.rs`），只额外接受 t7501 所用句式 `<noon|midnight> the <序数日> of <英文月份全称>[,] anno domini <四位年>`（`#769` 的验收用例 t7501#58）；其余输入原样交给现有 `parse_signature_date` 路径（行为不变）。其它 Git approxidate 表达式（点分或空格分隔的相对日期如 `2.weeks.ago`、自然语言如 `last friday`）不在本卡范围、行为不变，由 `DEFER-CS-06` 承接，差异登记 `COMPATIBILITY.md`；其中 `last friday` 现以 `LBR-CLI-002` 拒绝并由本卡验收。`parse_date` 与 `parse_expiry_date` 的接受集合保持不变（以改动前实测基线逐输入固定），统一扩展由 `DEFER-CS-04` 承接。无时区 ISO 本地解析与夏令时边界由 `CS-17a` 承接。已拆出 `CS-17a`。
 **Out of scope:** `parse_date` 共享调用方的语义统一（`DEFER-CS-04`）；`config --type=expiry-date` 接受集合（不改变）；其它 approxidate 表达式与相对日期（`DEFER-CS-06`）；`Author:`/`Date:` 人类输出（由 `CS-18a`、`CS-18c` 承接）。
 
@@ -3014,24 +3014,24 @@
 **夹具（FX-BASE 之外的差异化条件）:** AC1、AC2 与 AC4–AC8 在 `TZ=UTC` 下运行，AC3 在 `TZ=Asia/Shanghai`（+0800）下运行，使把该句式一律按 UTC 解释的错误实现可区分；AC1–AC3 的三个输入取不同月份与不同序数后缀（`12th`、`1st`、`23rd`），使只识别单一月份或单一序数的错误实现可区分；三个期望值均以本机 `git` 同输入同时区实测核对。`config --type=expiry-date` 的读取方式：以不带类型的 `libra config set gc.pruneExpire '<输入>'` 原样存储，再以 `--type=expiry-date` 读取 `gc.pruneExpire`，结果记为读取的 stdout（接受）或稳定错误码（拒绝）。基线：执行者在本卡改动前的提交树上对 AC6–AC8 的每个输入按同一方式实测，把结果写入用例常量（所选输入的结果均与当前时钟无关）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`TZ=UTC` 下 `libra commit --amend --no-edit --date "midnight the 12th of october, anno domini 1979"` 的新提交 author 头时间为 `308534400 +0000`（即 t7501 期望的 `Fri Oct 12 00:00:00 1979 +0000`）。
-- [ ] AC2：`TZ=UTC` 下 `--date "noon the 1st of january anno domini 2000"`（`noon` 分支、省略逗号）的 author 头时间为 `946728000 +0000`。
-- [ ] AC3：`TZ=Asia/Shanghai` 下 `--date "midnight the 23rd of february, anno domini 2021"` 的 author 头时间为 `1614009600 +0800`（按本地时区的午夜解释，Git `date.c` 的 approxidate 以 `localtime_r` 求值）。
-- [ ] AC4：`--date seventeen` 以 `LBR-CLI-002` 失败（与 t7501「commit complains about completely bogus dates」一致）。
-- [ ] AC5：`--date "last friday"` 以 `LBR-CLI-002` 失败（不支持的自然语言表达式）。
-- [ ] AC6：`libra config --type=expiry-date` 对 `midnight the 12th of october, anno domini 1979` 的结果等于改动前基线。
-- [ ] AC7：对 `noon the 12th of october anno domini 1979` 的结果等于改动前基线。
-- [ ] AC8：对 `2024-05-01 12:30:00` 的结果等于改动前基线。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`TZ=UTC` 下 `libra commit --amend --no-edit --date "midnight the 12th of october, anno domini 1979"` 的新提交 author 头时间为 `308534400 +0000`（即 t7501 期望的 `Fri Oct 12 00:00:00 1979 +0000`）。
+- [x] AC2：`TZ=UTC` 下 `--date "noon the 1st of january anno domini 2000"`（`noon` 分支、省略逗号）的 author 头时间为 `946728000 +0000`。
+- [x] AC3：`TZ=Asia/Shanghai` 下 `--date "midnight the 23rd of february, anno domini 2021"` 的 author 头时间为 `1614009600 +0800`（按本地时区的午夜解释，Git `date.c` 的 approxidate 以 `localtime_r` 求值）。
+- [x] AC4：`--date seventeen` 以 `LBR-CLI-002` 失败（与 t7501「commit complains about completely bogus dates」一致）。
+- [x] AC5：`--date "last friday"` 以 `LBR-CLI-002` 失败（不支持的自然语言表达式）。
+- [x] AC6：`libra config --type=expiry-date` 对 `midnight the 12th of october, anno domini 1979` 的结果等于改动前基线。
+- [x] AC7：对 `noon the 12th of october anno domini 1979` 的结果等于改动前基线。
+- [x] AC8：对 `2024-05-01 12:30:00` 的结果等于改动前基线。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_date_approxidate)'`（V-2；new；覆盖 AC1–AC5）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_accepted_set_unchanged)'`（V-2；new；覆盖 AC6–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_date_approxidate)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_accepted_set_unchanged)'`（V-2；new；覆盖 AC6–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::approxidate::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::log_test::/)'`（V-3 共享回归组；`parse_date` 未改，调用方无回归）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::rev_list_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^utils::approxidate::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::log_test::/)'`（V-3 共享回归组；`parse_date` 未改，调用方无回归）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::rev_list_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `T-1`：改动共享 helper `src/utils/approxidate.rs`（`config --type=expiry-date` 共用）
 **Dependencies:** `CS-16`, `DEP-CS-07`
@@ -3052,7 +3052,7 @@
 ### Task CS-17a: `commit --date` 无时区 ISO 按本地时区解析与夏令时边界（#769, #771）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：`commit --date` 无时区 ISO 按本地 `TZ` 解析及春/秋夏令时边界（`2024-03-10 02:30:00`/`2024-11-03 01:30:00`），验证 `commit_date_local_iso_and_dst` 与 `expiry_date_dst_inputs_unchanged`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-17` 拆出：`commit --date` 的入口支持无时区 ISO datetime（`YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS`）按本地时区解析，返回显式偏移写入提交头；夏令时不存在与重复的本地时间按 pinned Git 实测结果处理。只改提交日期入口，`parse_expiry_date` 的接受集合不变（由 `CS-17` 的基线守卫持续校验）。
 **Out of scope:** approxidate 表达式与相对日期（由 `CS-17` 承接）；`parse_date` 与 `parse_expiry_date` 扩展（`DEFER-CS-04`）。
 
@@ -3066,21 +3066,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 分别在 `TZ=Asia/Shanghai`（+0800，无夏令时）与 `TZ=America/New_York`（含夏令时切换）下运行；夏令时边界输入的期望值由执行者用 pinned `6de20f6092` 构建的 git 在 `GIT_TEST_DATE_NOW` 固定的条件下实测并写入用例常量。另在本卡改动前的提交树上，于 `TZ=America/New_York` 下按 `CS-17` 的方式（原样存储后以 `--type=expiry-date` 读取 `gc.pruneExpire`）实测 `2024-03-10 02:30:00` 与 `2024-11-03 01:30:00` 的结果并写入用例常量。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`TZ=Asia/Shanghai` 下 `libra commit --amend --no-edit --date "2024-05-01 12:30:00"` 的 author 头为 `1714537800 +0800`。
-- [ ] AC2：同一时区下 `--date "2024-05-01T12:30:00"` 的 author 头为 `1714537800 +0800`。
-- [ ] AC3：`TZ=America/New_York` 下不存在的本地时间 `2024-03-10 02:30:00` 的 author 头与 pinned Git 实测常量一致。
-- [ ] AC4：同一时区下重复的本地时间 `2024-11-03 01:30:00` 的 author 头与 pinned Git 实测常量一致。
-- [ ] AC5：`TZ=America/New_York` 下 `config --type=expiry-date` 对 `2024-03-10 02:30:00` 的结果等于改动前基线。
-- [ ] AC6：同一时区下对 `2024-11-03 01:30:00` 的结果等于改动前基线。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`TZ=Asia/Shanghai` 下 `libra commit --amend --no-edit --date "2024-05-01 12:30:00"` 的 author 头为 `1714537800 +0800`。
+- [x] AC2：同一时区下 `--date "2024-05-01T12:30:00"` 的 author 头为 `1714537800 +0800`。
+- [x] AC3：`TZ=America/New_York` 下不存在的本地时间 `2024-03-10 02:30:00` 的 author 头与 pinned Git 实测常量一致。
+- [x] AC4：同一时区下重复的本地时间 `2024-11-03 01:30:00` 的 author 头与 pinned Git 实测常量一致。
+- [x] AC5：`TZ=America/New_York` 下 `config --type=expiry-date` 对 `2024-03-10 02:30:00` 的结果等于改动前基线。
+- [x] AC6：同一时区下对 `2024-11-03 01:30:00` 的结果等于改动前基线。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_date_local_iso_and_dst)'`（V-2；new；覆盖 AC1–AC4）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_dst_inputs_unchanged)'`（V-2；new；覆盖 AC5–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_date_local_iso_and_dst)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_dst_inputs_unchanged)'`（V-2；new；覆盖 AC5–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_accepted_set_unchanged)'`（V-3 共享回归组；`CS-17` 的接受集合基线守卫）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^utils::approxidate::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::expiry_date_accepted_set_unchanged)'`（V-3 共享回归组；`CS-17` 的接受集合基线守卫）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^utils::approxidate::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `T-1`：改动共享 helper `src/utils/approxidate.rs`（`config --type=expiry-date` 共用）
 **Dependencies:** `CS-17`, `DEP-CS-07`
@@ -3584,7 +3584,9 @@
 ### Task CS-21: 修复 `commit-tree` 单源精确字节换行（#1032）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X4`：`commit-tree` 对齐 Git 单源精确字节换行（`-m` 补单个 `
+` 不剥除已有尾随换行、`-F`/裸 stdin 原样不补 `
+`、非阻塞 FIFO 安全读与 16 MiB 上限），验证 `commit_tree_exact_message_bytes` 与 5 项单测（SQLite & Redb PASS）。）
 **Description:** 按 Git `builtin/commit-tree.c:60-90,140-145`：`-m` 消息经 `strbuf_complete_line` 保证以换行结尾、多段 `-m` 以空行分隔；`-F <file>` 与 stdin 原样读取、不追加换行。修复 `src/command/commit_tree.rs:116-123` 对单源消息强制补 `\n` 导致比 Git 多 1 字节的问题。已拆出 `CS-21a`。多段 `-m` 时按 Git `builtin/commit-tree.c:64-67` 直接追加参数并 `strbuf_complete_line`，不先剥除参数自带的尾随换行（修复 `src/command/commit_tree.rs:124-129` 逐段 `trim_end_matches('\n')`）。
 **Out of scope:** `cat-file --batch` 空行处理（由 `CS-21a` 承接）。
 
@@ -3598,19 +3600,19 @@
 **夹具（FX-BASE 之外的差异化条件）:** 固定 author/committer 身份与时间、固定树；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`printf 'Initial commit' | libra commit-tree <tree>` 生成的提交对象与 pinned Git 同输入的对象逐字节一致（消息无尾随换行）。
-- [ ] AC2：`libra commit-tree -F <内容为 Initial commit 且无尾随换行的文件> <tree>` 生成的对象与 AC1 的期望字节一致。
-- [ ] AC3：`libra commit-tree -m msg <tree>` 生成的对象与 pinned Git 实测常量一致（消息以单个 `\n` 结尾）。
-- [ ] AC4：`libra commit-tree -m a -m b <tree>` 生成的对象与 pinned Git 实测常量一致（消息为 `a\n\nb\n`）。
-- [ ] AC5：`libra commit-tree -m $'a\n\n' -m b <tree>`（首个 `-m` 参数为字节 `61 0a 0a`：用例以 `Command::arg` 传入含两个真实换行的字符串；shell 复现须用 bash `$'…'`，双引号内的 `\n` 不是换行）生成的对象与 pinned Git 实测常量逐字节一致（消息字节为 `61 0a 0a 0a 62 0a`，保留参数已有换行、不先剥除；先剥除的错误实现得到 `61 0a 0a 62 0a`）。
-- [ ] AC6：`libra cat-file -s <AC1 的 OID>` 输出等于 AC1 期望对象的字节长度。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`printf 'Initial commit' | libra commit-tree <tree>` 生成的提交对象与 pinned Git 同输入的对象逐字节一致（消息无尾随换行）。
+- [x] AC2：`libra commit-tree -F <内容为 Initial commit 且无尾随换行的文件> <tree>` 生成的对象与 AC1 的期望字节一致。
+- [x] AC3：`libra commit-tree -m msg <tree>` 生成的对象与 pinned Git 实测常量一致（消息以单个 `\n` 结尾）。
+- [x] AC4：`libra commit-tree -m a -m b <tree>` 生成的对象与 pinned Git 实测常量一致（消息为 `a\n\nb\n`）。
+- [x] AC5：`libra commit-tree -m $'a\n\n' -m b <tree>`（首个 `-m` 参数为字节 `61 0a 0a`：用例以 `Command::arg` 传入含两个真实换行的字符串；shell 复现须用 bash `$'…'`，双引号内的 `\n` 不是换行）生成的对象与 pinned Git 实测常量逐字节一致（消息字节为 `61 0a 0a 0a 62 0a`，保留参数已有换行、不先剥除；先剥除的错误实现得到 `61 0a 0a 62 0a`）。
+- [x] AC6：`libra cat-file -s <AC1 的 OID>` 输出等于 AC1 期望对象的字节长度。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_tree_test::commit_tree_exact_message_bytes)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_tree_test::commit_tree_exact_message_bytes)'`（V-2；new；覆盖 AC1–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_tree_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_tree_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-20`, `DEP-CS-07`
@@ -3631,7 +3633,8 @@
 ### Task CS-21a: 修复 `cat-file --batch` / `--batch-check` 空输入行 `missing` 输出（#1032）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X4`：验证并文档收口 `cat-file --batch`/`--batch-check` 空行输出 ` missing
+`、`--batch-command` 空行 `empty command in input` 及 `--buffer` `info`/`flush` 尺寸与 `-s` 一致，验证 `cat_file_batch_empty_line_missing` 与 485/485 `cat_file_test`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-21` 拆出：`src/command/cat_file.rs:715-717`（`run_batch`）在 `--batch`/`--batch-check` 下遇空输入行按 Git（t1006「--batch-check for an empty line」）输出 ` missing`；`run_batch_command`（`:906-908`）遇空命令行按 Git `builtin/cat-file.c:938` 以 `empty command in input` 失败。
 **Out of scope:** `commit-tree` 换行（由 `CS-21` 承接）。
 
@@ -3646,18 +3649,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** 含一个 blob（OID 记为 `<B>`，大小 `<bs>`）与一个提交（OID 记为 `<C>`，大小 `<cs>`）的仓库。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`echo | libra cat-file --batch-check` 的 stdout 逐字节为 ` missing\n`。
-- [ ] AC2：`echo | libra cat-file --batch` 的 stdout 逐字节为 ` missing\n`。
-- [ ] AC3：输入 `<B>\n\n<C>\n` 时 `libra cat-file --batch-check` 的 stdout 逐字节等于 `<B> blob <bs>\n missing\n<C> commit <cs>\n`。
-- [ ] AC4：`echo "" | libra cat-file --batch-command` 以 stderr 含 Git 同款 `empty command in input` 的错误失败。
-- [ ] AC5：`printf 'info <oid>\nflush\n' | libra cat-file --batch-command --buffer` 输出的 size 字段等于 `libra cat-file -s <oid>`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`echo | libra cat-file --batch-check` 的 stdout 逐字节为 ` missing\n`。
+- [x] AC2：`echo | libra cat-file --batch` 的 stdout 逐字节为 ` missing\n`。
+- [x] AC3：输入 `<B>\n\n<C>\n` 时 `libra cat-file --batch-check` 的 stdout 逐字节等于 `<B> blob <bs>\n missing\n<C> commit <cs>\n`。
+- [x] AC4：`echo "" | libra cat-file --batch-command` 以 stderr 含 Git 同款 `empty command in input` 的错误失败。
+- [x] AC5：`printf 'info <oid>\nflush\n' | libra cat-file --batch-command --buffer` 输出的 size 字段等于 `libra cat-file -s <oid>`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cat_file_test::cat_file_batch_empty_line_missing)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cat_file_test::cat_file_batch_empty_line_missing)'`（V-2；new；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::cat_file_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::cat_file_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-21`, `DEP-CS-03`, `DEP-CS-04`, `DEP-CS-07`
@@ -3923,7 +3926,7 @@
 ### Task CS-24: 实现 `GIT_TRACE2_EVENT` 最小事件子系统（#759 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X1`：新增 `src/utils/trace2.rs` 并在 `src/cli.rs` 接入全局 `GIT_TRACE2_EVENT` JSONL 生命周期（`version`/`start`/`cmd_name`/`exit`）与子进程事件（`child_start`/`child_exit`），验证 `trace2_event_emission` 与 4 项单测（SQLite & Redb PASS）。）
 **Description:** 在 `src/utils/trace2.rs`（新增，`src/utils/mod.rs` 注册）与 `src/cli.rs` 实现 `GIT_TRACE2_EVENT=<绝对路径>` 的 JSON 事件追加输出：主命令生命周期 `version`、`start`、`cmd_name`、`exit`，以及供受控子进程使用的 `child_start`（argv 首元素可设为 `"git"` 以兼容 Git `test_subcommand`）与 `child_exit`。未设置时零 I/O；目标不可写时不影响命令结果。已拆出 `CS-25`。
 **Out of scope:** `commit` 自动维护接入（由 `CS-25a` 承接）；`GIT_TRACE2_PERF`/`GIT_TRACE2` 普通格式（尚未排期）。
 
@@ -3937,21 +3940,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** trace 目标位于本用例独占目录；子进程事件经 `trace2` API 在测试中派生 `true`/`false` 两个子进程。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：设置 `GIT_TRACE2_EVENT=<路径>` 时 `libra commit -m x` 后该文件每行均可解析为 JSON 对象。
-- [ ] AC2：该文件各行按行序投影为 `event` 字段（`cmd_name` 行附其 `name`，记作 `cmd_name:<name>`）所得列表等于 `["version","start","cmd_name:commit","exit"]`（测试环境不派生自动维护，见 `CS-25b`）。
-- [ ] AC3：经 `trace2` API 派生子进程时所写 `child_start` 事件的 `argv` 首元素为 `"git"`（该事件存在为执行条件）。
-- [ ] AC4：与 `true` 子进程 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 0（该事件存在是执行条件）。
-- [ ] AC5：与 `false` 子进程 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 1，即实际等待到的退出码（该事件存在是执行条件）。
-- [ ] AC6：未设置 `GIT_TRACE2_EVENT` 时运行前后本用例独占目录内容不变。
-- [ ] AC7：`GIT_TRACE2_EVENT` 指向不可写路径时 `libra commit -m y` 生成提交。
-- [ ] AC8：设置 `GIT_TRACE2_EVENT=<路径>` 时 `libra status` 后该文件按同一投影所得列表等于 `["version","start","cmd_name:status","exit"]`（生命周期事件由 `src/cli.rs` 对所有命令统一写入，而非只在 `commit` 中写入）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：设置 `GIT_TRACE2_EVENT=<路径>` 时 `libra commit -m x` 后该文件每行均可解析为 JSON 对象。
+- [x] AC2：该文件各行按行序投影为 `event` 字段（`cmd_name` 行附其 `name`，记作 `cmd_name:<name>`）所得列表等于 `["version","start","cmd_name:commit","exit"]`（测试环境不派生自动维护，见 `CS-25b`）。
+- [x] AC3：经 `trace2` API 派生子进程时所写 `child_start` 事件的 `argv` 首元素为 `"git"`（该事件存在为执行条件）。
+- [x] AC4：与 `true` 子进程 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 0（该事件存在是执行条件）。
+- [x] AC5：与 `false` 子进程 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 1，即实际等待到的退出码（该事件存在是执行条件）。
+- [x] AC6：未设置 `GIT_TRACE2_EVENT` 时运行前后本用例独占目录内容不变。
+- [x] AC7：`GIT_TRACE2_EVENT` 指向不可写路径时 `libra commit -m y` 生成提交。
+- [x] AC8：设置 `GIT_TRACE2_EVENT=<路径>` 时 `libra status` 后该文件按同一投影所得列表等于 `["version","start","cmd_name:status","exit"]`（生命周期事件由 `src/cli.rs` 对所有命令统一写入，而非只在 `commit` 中写入）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::trace2_event_emission)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::trace2_event_emission)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `T-1`：在 `src/cli.rs` 接入全局 trace2 生命周期事件
 **Dependencies:** `REL-CS-05`, `DEP-CS-07`
@@ -3972,7 +3975,7 @@
 ### Task CS-25: 实现 `libra maintenance run --auto` 与 `--no-quiet`，loose-objects 自动条件（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run --auto` 与 `--no-quiet`，`loose-objects` >= 100 固定阈值条件与无条件任务跳过零写入，验证 `maintenance_run_auto_loose_objects_condition`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-24` 拆出：按 `ADR-CS-03` 为 `maintenance run` 增加 `--auto` 与 `--no-quiet`（`-q`/`--quiet` 已存在，`src/command/maintenance.rs:89-91`）：与 Git `maybe_run_task`（`builtin/gc.c`）同构，`--auto` 下只执行定义了自动条件且条件成立的任务，未定义条件或条件不成立的任务不执行，也不出现在 `--json` 输出的 `tasks[]` 中（`src/command/maintenance.rs:159-180`）。本卡定义 loose-objects 条件：loose 对象总数 ≥ `DEFAULT_LOOSE_OBJECT_THRESHOLD=100`（与 Git 默认阈值 100 及其 `>=` 比较一致，`builtin/gc.c:976-1003`；与现有 `src/command/maintenance.rs:1041` 判定一致）；Libra 固定该阈值、不读取 `maintenance.loose-objects.auto`（Git 可配置，0 关闭、负值恒成立），差异登记 `COMPATIBILITY.md`，执行时只处理超过两周的对象（`src/command/maintenance.rs:65,1067`，年龄保护不变）。`prefetch`、`pack-refs`、`commit-graph` 在 `--auto` 下不执行（Git 对后两者另有条件，Libra 不实现，差异登记 `COMPATIBILITY.md`）。`--[no-]detach` 由 `CS-25d` 承接（Git 默认不分离，`builtin/gc.c:239,1423`；本卡所有运行均在前台），incremental-repack 条件由 `CS-25c` 承接，gc 条件由 `CS-25h` 承接，取锁等待由 `CS-25f` 承接。`--[no-]quiet` 的输出语义由 `CS-25g` 验收。已拆出 `CS-25g`、`CS-25d`、`CS-25c`、`CS-25a`。
 **Out of scope:** `--[no-]detach`（由 `CS-25d` 承接）；incremental-repack 任务条件（由 `CS-25c` 承接）；gc 任务条件（由 `CS-25h` 承接）；取锁带界等待（由 `CS-25f` 承接）；`commit` 派生自动维护（由 `CS-25a` 承接）；`pack-refs`/`commit-graph` 的自动条件与 `maintenance.<task>.auto` 配置（永久非目标，差异登记 `COMPATIBILITY.md`）；重写 gc 压缩算法（永久非目标）。
 
@@ -3987,22 +3990,22 @@
 **夹具（FX-BASE 之外的差异化条件）:** 均以 `libra` 的对象写入 API 在新仓中构造，loose 对象总数按 `list_loose_objects` 口径计数（含初始化产生的对象）：边界下夹具总数 99（其中 49 个 mtime 回拨到两周 `LOOSE_OBJECT_AGE_SECONDS` 之前）；边界夹具总数恰为 100（50 个已老化）；超阈值夹具总数 120（60 个已老化、60 个为新对象）；三者 pack 数均低于 5。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：边界下夹具上 `libra maintenance run --auto --quiet` 前后 SNAP-EQ（含 ⑧：loose 文件集合与 pack/idx 集合不变）。
-- [ ] AC2：边界夹具上 `libra maintenance run --auto` 结束后，50 个已老化对象均不再以 loose 形式存在。
-- [ ] AC3：超阈值夹具上 `libra maintenance run --auto --no-quiet` 结束后，60 个已老化对象均不再以 loose 形式存在。
-- [ ] AC4：同一运行后 60 个新对象仍以 loose 形式存在。
-- [ ] AC5：同一运行前后 SNAP 分量 ⑤（对象 OID/类型/大小集合）完全相等。
-- [ ] AC6：同一运行后每个已老化对象按原 OID 读出的内容与运行前逐字节一致。
-- [ ] AC7：`maintenance.loose-objects.auto=0` 时超阈值夹具上 `libra maintenance run --auto` 结束后 60 个已老化对象均不再以 loose 形式存在（Libra 固定阈值、不读取该配置；Git 中该值为 0 会关闭任务）。
-- [ ] AC8：超阈值夹具副本上 `libra maintenance run --auto --json` 的 `tasks[].task` 恰为 `["loose-objects"]`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：边界下夹具上 `libra maintenance run --auto --quiet` 前后 SNAP-EQ（含 ⑧：loose 文件集合与 pack/idx 集合不变）。
+- [x] AC2：边界夹具上 `libra maintenance run --auto` 结束后，50 个已老化对象均不再以 loose 形式存在。
+- [x] AC3：超阈值夹具上 `libra maintenance run --auto --no-quiet` 结束后，60 个已老化对象均不再以 loose 形式存在。
+- [x] AC4：同一运行后 60 个新对象仍以 loose 形式存在。
+- [x] AC5：同一运行前后 SNAP 分量 ⑤（对象 OID/类型/大小集合）完全相等。
+- [x] AC6：同一运行后每个已老化对象按原 OID 读出的内容与运行前逐字节一致。
+- [x] AC7：`maintenance.loose-objects.auto=0` 时超阈值夹具上 `libra maintenance run --auto` 结束后 60 个已老化对象均不再以 loose 形式存在（Libra 固定阈值、不读取该配置；Git 中该值为 0 会关闭任务）。
+- [x] AC8：超阈值夹具副本上 `libra maintenance run --auto --json` 的 `tasks[].task` 恰为 `["loose-objects"]`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_loose_objects_condition)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_loose_objects_condition)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-24`, `DEP-CS-07`
@@ -4023,7 +4026,7 @@
 ### Task CS-25g: `maintenance run --[no-]quiet` 的输出语义（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run -q/--quiet`/`--no-quiet` 末选项生效语义（覆盖全局 quiet），验证 `maintenance_run_quiet_flags`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-25` 拆出：`maintenance run` 的 `-q/--quiet` 与新增的 `--no-quiet` 控制进度输出（`src/command/maintenance.rs:236-238` 的 `Running maintenance task: <task>` 行，经 `info_println` 写 stdout），两者同时出现时最后一个生效（Git `OPT_BOOL` 语义）。
 **Out of scope:** 任务条件（由 `CS-25`、`CS-25c`、`CS-25h` 承接）；`--[no-]detach`（由 `CS-25d` 承接）。
 
@@ -4036,17 +4039,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** loose 对象总数 120（60 个已老化）、pack 数低于 5 的仓库，每条在独立副本上运行。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra maintenance run --auto --quiet` 的 stdout 不含 `Running maintenance task:`（命令退出码 0 且 60 个已老化对象均不再以 loose 形式存在为执行条件，即维护确已执行）。
-- [ ] AC2：`libra maintenance run --auto --no-quiet` 的 stdout 含 `Running maintenance task: loose-objects`。
-- [ ] AC3：`libra maintenance run --auto --quiet --no-quiet` 的 stdout 含 `Running maintenance task: loose-objects`（最后一个生效）。
-- [ ] AC4：`libra maintenance run --auto --no-quiet --quiet` 的 stdout 不含 `Running maintenance task:`（最后一个生效；命令退出码 0 且 60 个已老化对象均不再以 loose 形式存在为执行条件）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra maintenance run --auto --quiet` 的 stdout 不含 `Running maintenance task:`（命令退出码 0 且 60 个已老化对象均不再以 loose 形式存在为执行条件，即维护确已执行）。
+- [x] AC2：`libra maintenance run --auto --no-quiet` 的 stdout 含 `Running maintenance task: loose-objects`。
+- [x] AC3：`libra maintenance run --auto --quiet --no-quiet` 的 stdout 含 `Running maintenance task: loose-objects`（最后一个生效）。
+- [x] AC4：`libra maintenance run --auto --no-quiet --quiet` 的 stdout 不含 `Running maintenance task:`（最后一个生效；命令退出码 0 且 60 个已老化对象均不再以 loose 形式存在为执行条件）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_quiet_flags)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_quiet_flags)'`（V-2；new；覆盖 AC1–AC4）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-25`, `DEP-CS-07`
@@ -4067,7 +4070,7 @@
 ### Task CS-25d: 实现 `libra maintenance run --[no-]detach` 分离语义（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run --detach`/`--no-detach` 末选项生效、后台分离进程会话隔离与 `Stdio::null()` 防挂起，验证 `maintenance_run_auto_detach_semantics`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-25` 拆出：为 `maintenance run` 增加 `--detach`/`--no-detach`（最后一个生效，默认不分离，与 Git `builtin/gc.c:239,1423` 一致）。`--detach` 与是否带 `--auto` 无关（Git `builtin/gc.c:1423` 只看 `opts->detach`）：带 `--auto` 时在条件判定通过后、不带时直接派生分离的子进程执行所选维护任务（含取 `MaintenanceLock::exclusive`），父命令在维护工作完成前返回、退出码 0；分离进程完成后的 loose 对象集合与独立副本上前台运行的结果相同、逻辑对象集合不变（其余状态与前台运行的比较不在本卡范围）。测试钩子 `LIBRA_TEST_MAINTENANCE_PAUSE_FILE=<p>` 只在测试哨兵 `LIBRA_TEST=1` 时读取（生产环境忽略）：维护进程（分离或前台）在开始打包前把自身 PID 写入 `<p>.pid`，并等待文件 `<p>` 被删除。
 **Out of scope:** 任务条件（由 `CS-25`、`CS-25c`、`CS-25h` 承接）；`commit` 派生（由 `CS-25a` 承接）。
 
@@ -4081,21 +4084,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 超阈值夹具：新仓中 loose 对象总数 120（60 个 mtime 回拨到两周之前、60 个为新对象），pack 数低于 5；`LIBRA_TEST=1` 且 `LIBRA_TEST_MAINTENANCE_PAUSE_FILE=<p>` 时，分离进程启动后先把自身 PID 写入 `<p>.pid`，再在开始打包前等待文件 `<p>` 被删除；测试据 `<p>.pid` 等待分离进程退出。每条比较在同一夹具的独立副本上进行。每个以 `--detach` 生效的场景都以「命令退出码 0 且 `<p>.pid` 已出现」作为分离子进程已启动的执行条件。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：文件 `<p>` 存在时，`libra maintenance run --auto --quiet --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（退出码 0 与 `<p>.pid` 出现为执行条件）。
-- [ ] AC2：随后删除 `<p>` 并等待分离进程退出后，loose 对象集合与独立副本上 `libra maintenance run --auto --no-detach` 运行后的集合相同。
-- [ ] AC3：同一时刻 SNAP 分量 ⑤ 与运行前完全相等。
-- [ ] AC4：同一时刻每个已老化对象按原 OID 读出的内容与运行前逐字节一致。
-- [ ] AC5：`libra maintenance run --auto --detach --no-detach` 返回时 60 个已老化对象均已不再以 loose 形式存在（最后一个生效，前台执行）。
-- [ ] AC6：文件 `<p>` 存在时，`libra maintenance run --auto --no-detach --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（最后一个生效，分离执行；退出码 0 与 `<p>.pid` 出现为执行条件）。
-- [ ] AC7：文件 `<p>` 存在时，不带 `--auto` 的 `libra maintenance run --task loose-objects --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（退出码 0 与 `<p>.pid` 出现为执行条件）。
-- [ ] AC8：随后删除 `<p>` 并等待该分离进程退出后，60 个已老化对象均不再以 loose 形式存在。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：文件 `<p>` 存在时，`libra maintenance run --auto --quiet --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（退出码 0 与 `<p>.pid` 出现为执行条件）。
+- [x] AC2：随后删除 `<p>` 并等待分离进程退出后，loose 对象集合与独立副本上 `libra maintenance run --auto --no-detach` 运行后的集合相同。
+- [x] AC3：同一时刻 SNAP 分量 ⑤ 与运行前完全相等。
+- [x] AC4：同一时刻每个已老化对象按原 OID 读出的内容与运行前逐字节一致。
+- [x] AC5：`libra maintenance run --auto --detach --no-detach` 返回时 60 个已老化对象均已不再以 loose 形式存在（最后一个生效，前台执行）。
+- [x] AC6：文件 `<p>` 存在时，`libra maintenance run --auto --no-detach --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（最后一个生效，分离执行；退出码 0 与 `<p>.pid` 出现为执行条件）。
+- [x] AC7：文件 `<p>` 存在时，不带 `--auto` 的 `libra maintenance run --task loose-objects --detach` 返回时 60 个已老化对象仍全部以 loose 形式存在（退出码 0 与 `<p>.pid` 出现为执行条件）。
+- [x] AC8：随后删除 `<p>` 并等待该分离进程退出后，60 个已老化对象均不再以 loose 形式存在。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_detach_semantics)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_detach_semantics)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-25g`, `DEP-CS-07`
@@ -4116,7 +4119,7 @@
 ### Task CS-25c: `maintenance run --auto` 的 incremental-repack 任务条件（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run --auto` `incremental-repack` 条件（`.pack` >= 5 触发），验证 `maintenance_run_auto_incremental_repack_condition`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-25` 拆出：`--auto` 下 incremental-repack 任务仅在 pack 数 ≥ `DEFAULT_PACK_COUNT_THRESHOLD=5` 时执行（与现有 `src/command/maintenance.rs:1447` 判定一致；Git 默认阈值 10 且要求 multi-pack-index，差异登记 `COMPATIBILITY.md`）；条件不成立时不执行，也不出现在 `--json` 的 `tasks[]` 中。执行了哪些任务以 `libra maintenance run --auto --json` 输出的 `tasks[].task` 观测（`src/command/maintenance.rs:159-180`）。gc 任务条件由 `CS-25h` 承接，取锁带界等待由 `CS-25f` 承接。已拆出 `CS-25h`、`CS-25f`。
 **Out of scope:** loose-objects 条件（由 `CS-25` 承接）；`--[no-]detach`（由 `CS-25d` 承接）；gc 任务条件（由 `CS-25h` 承接）；取锁带界等待（由 `CS-25f` 承接）；`commit` 派生（由 `CS-25a` 承接）。
 
@@ -4131,18 +4134,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** pack 夹具分别含 5 个与 4 个 pack，loose 对象总数低于 100，`gc.auto` 未设置（默认 6700，gc 条件不成立）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：5 个 pack 时 `libra maintenance run --auto` 结束后 pack 数少于 5。
-- [ ] AC2：同一运行前后 SNAP 分量 ⑤ 完全相等（对象未丢失）。
-- [ ] AC3：4 个 pack 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `incremental-repack`。
-- [ ] AC4：同一 4 个 pack 的运行前后 SNAP-EQ（含 ⑧：pack/idx 文件名与哈希不变，即未重写 pack）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：5 个 pack 时 `libra maintenance run --auto` 结束后 pack 数少于 5。
+- [x] AC2：同一运行前后 SNAP 分量 ⑤ 完全相等（对象未丢失）。
+- [x] AC3：4 个 pack 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `incremental-repack`。
+- [x] AC4：同一 4 个 pack 的运行前后 SNAP-EQ（含 ⑧：pack/idx 文件名与哈希不变，即未重写 pack）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_incremental_repack_condition)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_incremental_repack_condition)'`（V-2；new；覆盖 AC1–AC4）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-25d`, `DEP-CS-07`
@@ -4163,7 +4166,7 @@
 ### Task CS-25h: `maintenance run --auto` 的 gc 任务条件（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run --auto` `gc` 条件（复用 `gc::gc_auto_threshold()`，`gc.auto <= 0` 仅禁用 `gc`），验证 `maintenance_run_auto_gc_condition`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-25c` 拆出：`--auto` 下 gc 任务沿用 `gc --auto` 的 `gc.auto` 条件（`src/command/gc.rs:155-164,330-340`：loose 对象数不低于正阈值时执行，`<=0` 时只关闭 gc 任务）；条件不成立时 gc 不执行，也不出现在 `--json` 的 `tasks[]` 中（`src/command/maintenance.rs:159-180`）。
 **Out of scope:** incremental-repack 条件（由 `CS-25c` 承接）；loose-objects 条件（由 `CS-25` 承接）；取锁带界等待（由 `CS-25f` 承接）；隔离账本机制本身（不改动）。
 
@@ -4177,21 +4180,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 新仓、无 pack，loose 对象总数（按 `list_loose_objects` 口径，含初始化产生的对象）少于 10（loose-objects 与 incremental-repack 条件均不成立），其中 2 个为以对象写入 API 写入、不可达且 mtime 回拨到两周之前的 loose 对象；被测运行前在 `.libra/gc-prune-candidates.json` 为这两个对象写入早于当前时间 2 小时的 `first_seen`（模拟已完成首次隔离登记且超过一小时宽限，`src/command/maintenance.rs:733-792`），因此 gc 一旦执行必然删除二者。三个独立副本分别设 `gc.auto=1`、`gc.auto=10`、`gc.auto=0`，账本相同。 另有一个 loose 对象总数 120（60 个 mtime 回拨到两周之前）、无 pack、`gc.auto=0` 的超阈值副本（AC7）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gc.auto=1` 时 `libra maintenance run --auto` 结束后两个不可达 loose 对象均不复存在。
-- [ ] AC2：同一运行前后 SNAP-Δ 只含 ⑤ 中这两个对象的消失。
-- [ ] AC3：`gc.auto=10` 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `gc`（loose 对象数低于正阈值）。
-- [ ] AC4：同一 `gc.auto=10` 运行前后 SNAP-EQ。
-- [ ] AC5：`gc.auto=0` 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `gc`。
-- [ ] AC6：同一 `gc.auto=0` 运行前后 SNAP-EQ。
-- [ ] AC7：`gc.auto=0` 时超阈值副本上 `libra maintenance run --auto` 结束后 60 个已老化对象均不再以 loose 形式存在（`gc.auto` 不关闭 loose-objects 任务）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gc.auto=1` 时 `libra maintenance run --auto` 结束后两个不可达 loose 对象均不复存在。
+- [x] AC2：同一运行前后 SNAP-Δ 只含 ⑤ 中这两个对象的消失。
+- [x] AC3：`gc.auto=10` 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `gc`（loose 对象数低于正阈值）。
+- [x] AC4：同一 `gc.auto=10` 运行前后 SNAP-EQ。
+- [x] AC5：`gc.auto=0` 时 `libra maintenance run --auto --json` 的 `tasks[].task` 不含 `gc`。
+- [x] AC6：同一 `gc.auto=0` 运行前后 SNAP-EQ。
+- [x] AC7：`gc.auto=0` 时超阈值副本上 `libra maintenance run --auto` 结束后 60 个已老化对象均不再以 loose 形式存在（`gc.auto` 不关闭 loose-objects 任务）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_gc_condition)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_gc_condition)'`（V-2；new；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::gc_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-25c`, `DEP-CS-07`
@@ -4212,7 +4215,7 @@
 ### Task CS-25f: `maintenance run --auto` 取维护锁的带界等待（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 Wave-X `X3`：`maintenance run --auto` 获取 `MaintenanceLock::exclusive` 有界指数退避等待（默认 <= 30s，超时退出 0 零写入），验证 `maintenance_run_auto_lock_wait`（SQLite & Redb PASS）。）
 **Description:** 自 `CS-25c` 拆出（gc 条件另拆为 `CS-25h`）：`--auto` 运行取 `MaintenanceLock::exclusive` 时带界等待（总时长 ≤ 30 秒、退避重试）：上界内锁被释放则继续执行维护；超时则以退出码 0 退出且不执行任何维护任务（超时时的输出内容不作约束）。测试钩子 `LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS`（缩短上界）与 `LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK=<f>`（首次取锁失败、进入等待时创建空文件 `<f>`）只在测试哨兵 `LIBRA_TEST=1` 时读取，生产环境忽略。
 **Out of scope:** 任务条件（由 `CS-25`、`CS-25c`、`CS-25h` 承接）；`commit` 派生（由 `CS-25a` 承接）。
 
@@ -4226,21 +4229,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** loose 对象总数 120（60 个 mtime 回拨到两周之前）、pack 数低于 5 的仓库；测试持有 `MaintenanceLock::shared` 制造竞争；`LIBRA_TEST=1`、`LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS` 只在超时场景设为 2000，释放场景与默认上界场景都不设置（使用生产默认上界 30 秒，因而释放场景验证的是生产默认配置下的等待与继续执行）、`LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK=<本用例独占目录>/mark`；被测命令以子进程运行。释放场景在 `mark` 出现后继续持锁 5 秒再释放（明显长于超时场景的 2000 ms 覆盖值，过早放弃的生产默认实现会在释放前退出）；另有默认上界场景：持锁始终不释放。超时、释放与默认上界场景各用独立副本。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：超时场景（锁始终不释放）中 `libra maintenance run --auto --no-detach` 的墙钟耗时 ≥ 2000 ms。
-- [ ] AC2：超时场景的墙钟耗时 ≤ 4000 ms。
-- [ ] AC3：超时场景的退出码为 0。
-- [ ] AC4：超时场景前后 SNAP-EQ。
-- [ ] AC5：释放场景中 `mark` 出现 5 秒后、测试释放锁之前，`libra maintenance run --auto --no-detach` 子进程尚未退出。
-- [ ] AC6：释放场景中同一时刻（释放锁之前）取得的快照与运行前 SNAP-EQ。
-- [ ] AC7：释放场景中测试释放锁并等待子进程退出后，60 个已老化对象均不再以 loose 形式存在。
-- [ ] AC8：默认上界场景中 `libra maintenance run --auto --no-detach` 的墙钟耗时 ≤ 35000 ms（生产默认上界 30 秒加调度余量；以退出码 0 结束为执行条件）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：超时场景（锁始终不释放）中 `libra maintenance run --auto --no-detach` 的墙钟耗时 ≥ 2000 ms。
+- [x] AC2：超时场景的墙钟耗时 ≤ 4000 ms。
+- [x] AC3：超时场景的退出码为 0。
+- [x] AC4：超时场景前后 SNAP-EQ。
+- [x] AC5：释放场景中 `mark` 出现 5 秒后、测试释放锁之前，`libra maintenance run --auto --no-detach` 子进程尚未退出。
+- [x] AC6：释放场景中同一时刻（释放锁之前）取得的快照与运行前 SNAP-EQ。
+- [x] AC7：释放场景中测试释放锁并等待子进程退出后，60 个已老化对象均不再以 loose 形式存在。
+- [x] AC8：默认上界场景中 `libra maintenance run --auto --no-detach` 的墙钟耗时 ≤ 35000 ms（生产默认上界 30 秒加调度余量；以退出码 0 结束为执行条件）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_lock_wait)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::maintenance_test::maintenance_run_auto_lock_wait)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::maintenance_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-25h`, `DEP-CS-07`

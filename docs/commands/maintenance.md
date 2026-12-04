@@ -24,14 +24,29 @@ available to preview what would be changed without performing any writes.
 Run one or more maintenance tasks.
 
 ```
-libra maintenance run [--task <task>] [--dry-run] [--quiet]
+libra maintenance run [--task <task>] [--auto] [--dry-run] [--[no-]quiet] [--[no-]detach]
 ```
 
 **Options**
 
 - `--task <task>` — Task to run (may be given multiple times). Defaults to all tasks.
+- `--auto` — Only run tasks whose automatic trigger condition is met (see [Automatic conditions (`--auto`)](#automatic-conditions---auto)). Tasks whose condition is unmet or undefined are not run and are omitted from `--json` `tasks[]`. When no task qualifies, exits 0 immediately without detaching or taking locks.
 - `--dry-run` — Report what would be done without making any changes.
-- `--quiet`, `-q` — Suppress progress output.
+- `--quiet`, `-q` — Suppress progress output (such as `Running maintenance task: <task>` on stdout). When combined with `--no-quiet`, the last flag wins.
+- `--no-quiet` — Show progress output on stdout. Overrides an earlier `-q`/`--quiet` (last flag wins).
+- `--detach` — Spawn a detached background worker to execute the selected maintenance tasks and return exit 0 before the maintenance work finishes. Works both with and without `--auto` (with `--auto`, detaches only after auto-condition evaluation passes). Overrides an earlier `--no-detach` (last flag wins).
+- `--no-detach` — Run maintenance tasks synchronously in the foreground (default). Overrides an earlier `--detach` (last flag wins).
+
+#### Automatic conditions (`--auto`)
+
+Under `--auto`, `libra maintenance run` mirrors Git's `maybe_run_task` gating and evaluates each task's condition before running (and before detaching under `--detach`):
+
+- `loose-objects` — Runs when total loose objects >= `100` (fixed threshold; `maintenance.loose-objects.auto` is intentionally not read). When triggered, only packs loose objects older than 2 weeks.
+- `incremental-repack` — Runs when pack file count >= `5` (differs from Git's default of 10 with multi-pack-index).
+- `gc` — Reuses `gc.auto` (default `6700`): runs when `gc.auto > 0` and total loose objects >= `gc.auto`. Setting `gc.auto <= 0` disables only the `gc` task and does not disable `loose-objects` or `incremental-repack`.
+- `pack-refs`, `commit-graph`, `prefetch`, `cache-evict` — No automatic condition is defined; they do not run under `--auto` and are omitted from `--json` `tasks[]`.
+
+Before executing qualifying tasks under `--auto`, Libra acquires `MaintenanceLock::exclusive` with bounded backoff waiting (default upper bound: 30 seconds). If another process releases the lock within the bound, maintenance proceeds; if the lock remains contended at the deadline, `maintenance run --auto` exits with status `0` without running any tasks or mutating the repository.
 
 **Supported tasks**
 
@@ -78,6 +93,12 @@ Run all maintenance tasks:
 
 ```
 libra maintenance run
+```
+
+Run only tasks whose automatic trigger condition is met:
+
+```
+libra maintenance run --auto --quiet --detach
 ```
 
 Run only garbage collection:

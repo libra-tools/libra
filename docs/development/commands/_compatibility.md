@@ -187,9 +187,9 @@ unsupported 子面。
 
 ### D15：跨命令 patch mode
 
-- 状态：部分重开。`add -p`/`reset -p`/`restore -p`/`checkout -p` 已实现（`reset -p` 见 HF-20；`restore -p/--patch` 见 CSR-01；`checkout -p/--patch` 见 CSR-02，复用同一 hunk 交互引擎并支持 `[<tree-ish>] [-- <pathspec>...]`，与分支/创建/orphan 选项及 `--json`/`--machine` 互斥；`checkout --[no-]auto-advance` 见 CSR-27，配合 `-p`/`--patch` 覆盖 `interactive.singleKey` 等自动推进）；其余入口（`add -i`、`commit -p/--interactive`、`stash -p`、`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add --pathspec-from-file` 与 `-i`/`--interactive` 或 `-e`/`--edit` 组合时先返回 Git 选项互斥诊断（`LBR-CLI-002`/129），而独立 `add -i`/`--interactive` 保持 D15 拒绝（`I669-01`）。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
-- 原因：#477 与 CSR-01 交付可测试的 hunk 编辑模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
-- 重启条件：`checkout`/`stash -p` 与 `add -i` 另立计划后再开放。
+- 状态：部分重开。`add -p`/`reset -p`/`restore -p`/`checkout -p`/`commit -p`/`commit --interactive` 已实现（`reset -p` 见 HF-20；`restore -p/--patch` 见 CSR-01；`checkout -p/--patch` 见 CSR-02，复用同一 hunk 交互引擎并支持 `[<tree-ish>] [-- <pathspec>...]`，与分支/创建/orphan 选项及 `--json`/`--machine` 互斥；`checkout --[no-]auto-advance` 见 CSR-27，配合 `-p`/`--patch` 覆盖 `interactive.singleKey` 等自动推进；`commit -p/--patch` 见 CS-15b、`commit --interactive` 见 CS-09/CS-09a/CS-09b/CS-09c，在隔离临时索引上暂存并仅在提交成功前通过 `index_tx` 同步净变更，`-i` 保持 `--include`，与 `-a`/`-i`/`-o`/`--pathspec-from-file`/`--json`/`--machine`/预览模式互斥报 `LBR-CLI-002`）；其余入口（`add -i`、`stash -p`、`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add --pathspec-from-file` 与 `-i`/`--interactive` 或 `-e`/`--edit` 组合时先返回 Git 选项互斥诊断（`LBR-CLI-002`/129），而独立 `add -i`/`--interactive` 保持 D15 拒绝（`I669-01`）。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
+- 原因：#477、CSR-01 与 CS-15b/CS-09 交付可测试的 hunk 编辑与交互暂存会话模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
+- 重启条件：`stash -p` 与 `add -i` 另立计划后再开放。
 
 ### D16：交互式 rebase 和 todo 编辑
 

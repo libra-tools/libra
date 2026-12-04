@@ -280,6 +280,16 @@ pub struct CommitArgs {
     #[arg(short = 'u', long = "untracked-files", value_name = "MODE", num_args = 0..=1, default_missing_value = "all")]
     pub untracked_files: Option<status::UntrackedFiles>,
 
+    /// Interactively select hunks from tracked working-tree changes to stage
+    /// before committing (Git's `-p`/`--patch`).
+    #[arg(short = 'p', long = "patch")]
+    pub patch: bool,
+
+    /// Interactively stage changes via a menu before committing (Git's
+    /// `--interactive`; `-i` remains `--include`).
+    #[arg(long = "interactive")]
+    pub interactive: bool,
+
     /// Before making a commit out of staged contents so far, stage the
     /// contents of paths given on the command line as well (Git's `-i`/`--include`).
     #[arg(short = 'i', long = "include")]
@@ -290,10 +300,16 @@ pub struct CommitArgs {
     #[arg(short = 'o', long = "only")]
     pub only: bool,
 
-    /// Recognised Git partial-commit option (`--pathspec-from-file`), refused
-    /// with the partial-commit diagnostic until implemented.
+    /// Read pathspecs from `<FILE>` (or standard input when `<FILE>` is `-`).
+    /// Entries are separated by newlines (with C-style unquoting) unless
+    /// `--pathspec-file-nul` is also given.
     #[arg(long = "pathspec-from-file", value_name = "FILE")]
     pub pathspec_from_file: Option<String>,
+
+    /// Separate pathspec entries in `--pathspec-from-file` with NUL bytes
+    /// instead of newlines and disable C-style unquoting.
+    #[arg(long = "pathspec-file-nul")]
+    pub pathspec_file_nul: bool,
 
     /// Optional pathspecs to commit only the selected tracked paths from the
     /// working tree without committing other staged changes.
@@ -602,7 +618,7 @@ fn rewrite_commit_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::ffi::
             let mut prefix_end = 0;
             let mut rewritten = false;
             for (idx, ch) in short_body.char_indices() {
-                if matches!(ch, 'a' | 's' | 'e' | 'v' | 'o' | 'i' | 'q') {
+                if matches!(ch, 'a' | 's' | 'e' | 'v' | 'o' | 'i' | 'q' | 'p') {
                     prefix_end = idx + ch.len_utf8();
                     continue;
                 }
@@ -779,6 +795,11 @@ pub enum CommitError {
     #[error("{0}")]
     StatusTemplate(crate::utils::error::CliError),
 
+    /// An interactive staging (`-p`/`--patch` or `--interactive`) error whose
+    /// stable code and hints must be preserved verbatim.
+    #[error("{0}")]
+    InteractiveStaging(crate::utils::error::CliError),
+
     #[error("{0}")]
     EditorFailed(String),
 
@@ -813,6 +834,7 @@ impl From<CommitError> for CliError {
             CommitError::LockPolicy(inner) => inner.clone(),
             CommitError::VerboseDiff(inner) => inner.clone(),
             CommitError::StatusTemplate(inner) => inner.clone(),
+            CommitError::InteractiveStaging(inner) => inner.clone(),
             CommitError::IndexLoad(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::RepoCorrupt)
                 .with_hint("the index file may be corrupted; try 'libra status' to verify"),
@@ -1387,6 +1409,15 @@ fn resolve_local_datetime<Tz: TimeZone>(
 fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDate, CommitError> {
     let trimmed = value.trim();
 
+    if source == "--date"
+        && let Some(parsed) = crate::utils::approxidate::parse_commit_date(trimmed)
+    {
+        return Ok(SignatureDate {
+            timestamp: timestamp_from_i64(source, value, parsed.timestamp)?,
+            timezone: Some(timezone_from_offset_seconds(parsed.offset_seconds)),
+        });
+    }
+
     if let Some((timestamp, timezone)) = trimmed.rsplit_once(' ')
         && let Some(timezone) = parse_timezone(timezone)
         && let Ok(timestamp) = timestamp.parse::<i64>()
@@ -1551,19 +1582,43 @@ async fn resolve_comment_char() -> char {
     parse_comment_char(raw.as_deref())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixupKind {
+    Plain,
+    Amend,
+    Reword,
+}
+
+fn parse_fixup_spec(raw: &str) -> Result<(FixupKind, &str), String> {
+    if let Some((prefix, target)) = raw.split_once(':') {
+        match prefix {
+            "amend" => Ok((FixupKind::Amend, target)),
+            "reword" => Ok((FixupKind::Reword, target)),
+            _ => Err(format!("unknown option: --fixup={raw}")),
+        }
+    } else {
+        Ok((FixupKind::Plain, raw))
+    }
+}
+
+fn fixup_kind_from_args(args: &CommitArgs) -> Option<FixupKind> {
+    args.fixup
+        .as_deref()
+        .and_then(|raw| parse_fixup_spec(raw).ok().map(|(kind, _)| kind))
+}
+
 async fn resolve_commit_message_settings(
     args: &CommitArgs,
     output: &OutputConfig,
     dry_run: bool,
 ) -> Result<CommitMessageSettings, CommitError> {
-    // `--squash <c>` without an accompanying `-m`/`-F`/`-C` opens the editor
-    // by default (like Git) when an editor is configured or stdin is a TTY;
-    // when neither is available, `editor_cmd` stays `None` and the generated
-    // `squash! <subject>` message commits directly.
-    let has_noninteractive_message_source = args.fixup.is_some()
-        || args.reuse_message.is_some()
-        || args.has_message()
-        || args.file.is_some();
+    // `--squash <c>` without an accompanying `-m`/`-F`/`-C`, and
+    // `--fixup=amend:<c>` / `--fixup=reword:<c>`, open the editor by default
+    // (like Git) when an editor is configured or stdin is a TTY; plain
+    // `--fixup=<c>` is non-interactive unless `-e` is given.
+    let fixup_is_plain = matches!(fixup_kind_from_args(args), Some(FixupKind::Plain));
+    let has_noninteractive_message_source =
+        fixup_is_plain || args.reuse_message.is_some() || args.has_message() || args.file.is_some();
     let needs_editor = args.edit
         || args.reedit_message.is_some()
         || (!has_noninteractive_message_source && !args.no_edit);
@@ -1642,12 +1697,33 @@ enum PartialCommitMode {
 /// output — returns [`CommitOutcome`] (wrapping [`CommitOutput`] plus the
 /// `post-commit` advisory hook outcome) on success for the caller to render.
 pub async fn run_commit(
-    args: CommitArgs,
+    mut args: CommitArgs,
     output: &OutputConfig,
 ) -> Result<CommitOutcome, CommitError> {
+    if let Some(kind) = fixup_kind_from_args(&args) {
+        match kind {
+            FixupKind::Amend => {
+                args.allow_empty = true;
+            }
+            FixupKind::Reword => {
+                args.allow_empty = true;
+                args.only = true;
+            }
+            FixupKind::Plain => {}
+        }
+    }
     let dry_run = args.is_preview();
     let message_settings = resolve_commit_message_settings(&args, output, dry_run).await?;
     let verbose_preview = dry_run && message_settings.verbose;
+    if args.patch || args.interactive {
+        return Box::pin(run_commit_interactive(
+            args,
+            output,
+            dry_run,
+            message_settings,
+        ))
+        .await;
+    }
     let partial_mode = if args.include {
         Some(PartialCommitMode::Include)
     } else if args.only || !args.paths.is_empty() {
@@ -1840,20 +1916,56 @@ fn populate_partial_index_from_tree(
     Ok(())
 }
 
+/// Snapshot of the stage-0 metadata captured before an interactive or partial
+/// commit modifies a path in its isolated temporary index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stage0Expectation {
+    hash: ObjectHash,
+    mode: u32,
+    assume_valid: bool,
+    skip_worktree: bool,
+    intent_to_add: bool,
+}
+
+impl Stage0Expectation {
+    fn from_entry(entry: &IndexEntry) -> Self {
+        Self {
+            hash: entry.hash,
+            mode: entry.mode,
+            assume_valid: entry.flags.assume_valid,
+            skip_worktree: entry.flags.skip_worktree,
+            intent_to_add: entry.flags.intent_to_add,
+        }
+    }
+
+    fn from_index(index: &Index, rel_path: &str) -> Option<Self> {
+        index.get(rel_path, 0).map(Self::from_entry)
+    }
+}
+
+struct PartialLiveIndexUpdate {
+    path: String,
+    expected_prior: Option<Stage0Expectation>,
+    replacement: Option<IndexEntry>,
+}
+
 /// Pending selected-path updates to mirror onto the live main index during a
-/// partial commit (`<pathspec>...` / `--only` / `-i`/`--include`).
+/// partial commit (`<pathspec>...` / `--only` / `-i`/`--include` / `-p` / `--interactive`).
 ///
 /// Published under `index_tx::IndexTxLock` BEFORE `update_head_and_reflog` runs
 /// so that:
-/// 1. A live-index publish failure aborts cleanly while `HEAD` is untouched
+/// 1. Any concurrent modification to a selected path in the live index between
+///    snapshot and publish is detected under the lock and aborts cleanly while
+///    leaving both the live index and `HEAD` untouched.
+/// 2. A live-index publish failure aborts cleanly while `HEAD` is untouched
 ///    (eliminating the post-HEAD-advance failure window that could invite
 ///    duplicate commits on retry).
-/// 2. If `update_head_and_reflog` fails after the live index is published, the
+/// 3. If `update_head_and_reflog` fails after the live index is published, the
 ///    held `IndexTxLock` rolls the live index back to its exact pre-publish
 ///    state before releasing the lock.
 struct PartialLiveIndexSync {
     live_index_path: PathBuf,
-    updates: Vec<(String, Option<IndexEntry>)>,
+    updates: Vec<PartialLiveIndexUpdate>,
     file_mode: bool,
 }
 
@@ -2020,8 +2132,20 @@ fn publish_partial_live_index(
         .map_err(|error| CommitError::IndexLoad(error.to_string()))?;
     let prev_resolve_undo = snapshot_resolve_undo_records(&lock, &sync.live_index_path);
 
-    for (rel_str, maybe_entry) in sync.updates {
-        match maybe_entry {
+    for update in &sync.updates {
+        let current_prior = Stage0Expectation::from_index(&original_live_index, &update.path);
+        let has_conflict_stage =
+            (1u8..=3).any(|stage| original_live_index.get(&update.path, stage).is_some());
+        if current_prior != update.expected_prior || has_conflict_stage {
+            return Err(CommitError::IndexSave(format!(
+                "concurrent index update detected for '{}' before partial commit publication; retry commit",
+                update.path
+            )));
+        }
+    }
+
+    for update in sync.updates {
+        match update.replacement {
             Some(entry) => {
                 crate::utils::index_ext::update_preserving_file_mode_except_intent(
                     &mut target_live_index,
@@ -2030,7 +2154,7 @@ fn publish_partial_live_index(
                 );
             }
             None => {
-                target_live_index.remove(&rel_str, 0);
+                target_live_index.remove(&update.path, 0);
             }
         }
     }
@@ -2086,6 +2210,123 @@ impl PublishedPartialLiveIndex {
             &self.prev_resolve_undo,
         )
     }
+}
+
+fn diff_index_stage0(original: &Index, updated: &Index) -> Vec<PartialLiveIndexUpdate> {
+    let mut updates = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in updated.tracked_entries(0) {
+        seen.insert(entry.name.clone());
+        let expected_prior = Stage0Expectation::from_index(original, &entry.name);
+        let next_state = Some(Stage0Expectation::from_entry(entry));
+        if expected_prior != next_state {
+            updates.push(PartialLiveIndexUpdate {
+                path: entry.name.clone(),
+                expected_prior,
+                replacement: Some(clone_index_entry_for_commit(entry)),
+            });
+        }
+    }
+    for entry in original.tracked_entries(0) {
+        if !seen.contains(&entry.name) {
+            updates.push(PartialLiveIndexUpdate {
+                path: entry.name.clone(),
+                expected_prior: Some(Stage0Expectation::from_entry(entry)),
+                replacement: None,
+            });
+        }
+    }
+    updates
+}
+
+/// Execute Git's `prepare_index` interactive branch (`-p`/`--patch` and
+/// `--interactive`): copy the live main index into an isolated temporary index,
+/// run interactive staging against that copy, and mirror only the net stage-0
+/// delta back to the live index under `index_tx::IndexTxLock` right before
+/// advancing `HEAD` so aborted/failed commits leave the live index untouched.
+async fn run_commit_interactive(
+    args: CommitArgs,
+    output: &OutputConfig,
+    dry_run: bool,
+    message_settings: CommitMessageSettings,
+) -> Result<CommitOutcome, CommitError> {
+    let live_index_path = path::index();
+    let parent_dir = live_index_path.parent().ok_or_else(|| {
+        CommitError::IndexLoad(format!(
+            "index path '{}' has no parent directory",
+            live_index_path.display()
+        ))
+    })?;
+    let original_index =
+        Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
+    let unresolved = crate::command::merge::unresolved_conflicted_paths(&original_index, &[]);
+    if !dry_run && !unresolved.is_empty() {
+        return Err(CommitError::UnresolvedConflicts(unresolved.join(", ")));
+    }
+    tree_plumbing::validate_index_objects(&original_index)
+        .map_err(|error| CommitError::IndexObjectInvalid(error.to_string()))?;
+
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+
+    let mut working_index =
+        Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
+    let tmp = tempfile::NamedTempFile::new_in(parent_dir)
+        .map_err(|error| CommitError::IndexSave(error.to_string()))?;
+    let isolated_index = tmp.into_temp_path();
+    crate::utils::index_tx::write_external_index(
+        &working_index,
+        &isolated_index,
+        #[cfg(unix)]
+        None,
+    )
+    .map_err(|error| {
+        CommitError::IndexSave(format!("failed to save interactive index: {error}"))
+    })?;
+    let isolated_path = isolated_index.to_path_buf();
+
+    path::with_index_override(isolated_path.clone(), async move {
+        if args.patch {
+            crate::command::add::run_commit_patch_staging(&args.paths, &mut working_index)
+                .await
+                .map_err(CommitError::InteractiveStaging)?;
+        } else {
+            crate::command::add::run_commit_interactive_staging(
+                &args.paths,
+                &mut working_index,
+                &isolated_path,
+            )
+            .await
+            .map_err(CommitError::InteractiveStaging)?;
+        }
+        crate::utils::index_tx::write_external_index(
+            &working_index,
+            &isolated_path,
+            #[cfg(unix)]
+            None,
+        )
+        .map_err(|error| {
+            CommitError::IndexSave(format!("failed to save interactive index: {error}"))
+        })?;
+        let main_index_updates = diff_index_stage0(&original_index, &working_index);
+        let partial_live_index_sync =
+            (!dry_run && !main_index_updates.is_empty()).then_some(PartialLiveIndexSync {
+                live_index_path,
+                updates: main_index_updates,
+                file_mode,
+            });
+        Box::pin(run_commit_with_index(
+            args,
+            output,
+            dry_run,
+            message_settings,
+            false,
+            partial_live_index_sync,
+        ))
+        .await
+    })
+    .await
 }
 
 /// Execute Git's partial-commit paths (`COMMIT_PARTIAL` for `<pathspec>...` /
@@ -2186,7 +2427,7 @@ async fn run_commit_partial(
         }
     };
 
-    let mut main_index_updates: Vec<(String, Option<IndexEntry>)> = Vec::new();
+    let mut main_index_updates: Vec<PartialLiveIndexUpdate> = Vec::new();
     let mut has_ephemeral_preview_blobs = false;
 
     if !args.paths.is_empty() {
@@ -2279,7 +2520,12 @@ async fn run_commit_partial(
                         partial_entry,
                         file_mode,
                     );
-                    main_index_updates.push((rel_str, Some(main_entry)));
+                    let expected_prior = Stage0Expectation::from_index(&original_index, &rel_str);
+                    main_index_updates.push(PartialLiveIndexUpdate {
+                        path: rel_str,
+                        expected_prior,
+                        replacement: Some(main_entry),
+                    });
                 }
                 Err(error)
                     if matches!(
@@ -2288,7 +2534,12 @@ async fn run_commit_partial(
                     ) =>
                 {
                     working_index.remove(&rel_str, 0);
-                    main_index_updates.push((rel_str, None));
+                    let expected_prior = Stage0Expectation::from_index(&original_index, &rel_str);
+                    main_index_updates.push(PartialLiveIndexUpdate {
+                        path: rel_str,
+                        expected_prior,
+                        replacement: None,
+                    });
                 }
                 Ok(_) => {
                     return Err(CommitError::AutoStageRead {
@@ -3285,11 +3536,28 @@ async fn resolve_final_message(
         None
     };
 
-    let base: Option<String> = if let Some(spec) = &args.fixup {
-        let subject = commit_subject(&load_commit_message(spec).await?).to_string();
-        match explicit_body {
-            Some(body) => Some(format!("fixup! {subject}\n\n{body}")),
-            None => Some(format!("fixup! {subject}")),
+    let base: Option<String> = if let Some(raw_spec) = &args.fixup {
+        let (fixup_kind, target_spec) =
+            parse_fixup_spec(raw_spec).map_err(CommitError::InvalidConfig)?;
+        let target_msg = load_commit_message(target_spec).await?;
+        let subject = commit_subject(&target_msg).to_string();
+        match fixup_kind {
+            FixupKind::Plain => match explicit_body {
+                Some(body) => Some(format!("fixup! {subject}\n\n{body}")),
+                None => Some(format!("fixup! {subject}")),
+            },
+            FixupKind::Amend | FixupKind::Reword => {
+                // Git `builtin/commit.c:739-751, 825-855` (`prepare_amend_commit`):
+                // header is `amend! <subject>\n\n`, followed by `%b` (body only)
+                // when the target subject already starts with `amend! `, or `%B`
+                // (full message) otherwise.
+                let body = if subject.starts_with("amend! ") {
+                    commit_body(&target_msg)
+                } else {
+                    target_msg.as_str()
+                };
+                Some(format!("amend! {subject}\n\n{body}"))
+            }
         }
     } else if let Some(spec) = &args.squash {
         match (reuse_spec, explicit_body) {
@@ -3371,7 +3639,11 @@ async fn resolve_final_message(
                 mode,
                 comment_char,
             );
-            if args.squash.is_some()
+            if (args.squash.is_some()
+                || matches!(
+                    fixup_kind_from_args(args),
+                    Some(FixupKind::Amend | FixupKind::Reword)
+                ))
                 && mode != CleanupMode::Verbatim
                 && !buf.is_empty()
                 && !buf.ends_with('\n')
@@ -3518,20 +3790,27 @@ async fn resolve_commit_template(args: &CommitArgs) -> Result<Option<String>, Co
     let Some(path) = path else {
         return Ok(None);
     };
-    let expanded = match path.strip_prefix("~/") {
+    let (optional, raw_target) = match path.strip_prefix(":(optional)") {
+        Some(rest) => (true, rest),
+        None => (false, path.as_str()),
+    };
+    let expanded = match raw_target.strip_prefix("~/") {
         Some(rest) => match std::env::var("HOME") {
             Ok(home) => format!("{home}/{rest}"),
-            Err(_) => path.clone(),
+            Err(_) => raw_target.to_string(),
         },
-        None => path.clone(),
+        None => raw_target.to_string(),
     };
-    let content =
-        tokio::fs::read_to_string(&expanded)
-            .await
-            .map_err(|e| CommitError::TemplateRead {
+    let content = match tokio::fs::read_to_string(&expanded).await {
+        Ok(content) => content,
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CommitError::TemplateRead {
                 path,
                 detail: e.to_string(),
-            })?;
+            });
+        }
+    };
     Ok(Some(content))
 }
 
@@ -3738,6 +4017,51 @@ async fn load_commit_for_message_source(spec: &str) -> Result<Commit, CommitErro
 /// Extract the subject (first line) of a commit message.
 fn commit_subject(message: &str) -> &str {
     message.lines().next().unwrap_or(message).trim()
+}
+
+/// Extract the body (`%b`) of a commit message: everything after the subject
+/// paragraph and its separating blank line(s). Returns `""` when no body exists.
+fn commit_body(message: &str) -> &str {
+    let bytes = message.as_bytes();
+    let mut offset = 0usize;
+    // Skip any leading blank lines.
+    while offset < bytes.len() {
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p + 1)
+            .unwrap_or(bytes.len());
+        if !message[offset..line_end].trim().is_empty() {
+            break;
+        }
+        offset = line_end;
+    }
+    // Skip the subject paragraph.
+    while offset < bytes.len() {
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p + 1)
+            .unwrap_or(bytes.len());
+        let is_blank = message[offset..line_end].trim().is_empty();
+        offset = line_end;
+        if is_blank {
+            break;
+        }
+    }
+    // Skip blank lines between subject and body.
+    while offset < bytes.len() {
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p + 1)
+            .unwrap_or(bytes.len());
+        if !message[offset..line_end].trim().is_empty() {
+            break;
+        }
+        offset = line_end;
+    }
+    &message[offset..]
 }
 
 /// Parse a `commit.cleanup` config value into a [`CleanupMode`], case-insensitively
@@ -4814,11 +5138,50 @@ fn classify_nothing_to_commit() -> Result<CommitError, CommitError> {
     }
 }
 
+const COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_commit_pathspec_from_file(file: &str) -> CliResult<Vec<u8>> {
+    let mut data = Vec::new();
+    let limit = COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES.saturating_add(1);
+    if file == "-" {
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_end(&mut data)
+            .map_err(|error| {
+                CliError::fatal(format!("cannot read pathspec list from stdin: {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        if data.len() as u64 > COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES {
+            return Err(CliError::fatal(format!(
+                "pathspec list from stdin exceeds {COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES} bytes"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    } else {
+        let f = std::fs::File::open(file).map_err(|error| {
+            CliError::fatal(format!("cannot read pathspec file '{file}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        f.take(limit).read_to_end(&mut data).map_err(|error| {
+            CliError::fatal(format!("cannot read pathspec file '{file}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if data.len() as u64 > COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES {
+            return Err(CliError::fatal(format!(
+                "pathspec file '{file}' exceeds {COMMIT_PATHSPEC_FROM_FILE_MAX_BYTES} bytes"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+    Ok(data)
+}
+
 /// # Errors
 /// Returns [`CliError`] when the repository is missing or corrupt, there is
 /// nothing to commit, identity/signing setup fails, object writes fail, or HEAD
 /// cannot be updated.
-pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<()> {
+pub async fn execute_safe(mut args: CommitArgs, output: &OutputConfig) -> CliResult<()> {
     if args.reset_author {
         if args.author.is_some() {
             return Err(CliError::failure(
@@ -4839,28 +5202,98 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     }
-    if let Some(spec) = args.fixup.as_deref()
-        && let Some((prefix, _)) = spec.split_once(':')
-    {
-        if matches!(prefix, "amend" | "reword") {
-            if args.has_message() || args.file.is_some() {
-                return Err(CliError::failure(format!(
-                    "options '-m' and '--fixup:{prefix}' cannot be used together"
-                ))
-                .with_stable_code(StableErrorCode::CliInvalidArguments));
+    let fixup_kind = if let Some(spec) = args.fixup.as_deref() {
+        let (kind, _) = parse_fixup_spec(spec).map_err(|msg| {
+            CliError::failure(msg).with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        match kind {
+            FixupKind::Amend => {
+                if args.has_message() || args.file.is_some() {
+                    return Err(CliError::failure(
+                        "options '-m' and '--fixup:amend' cannot be used together",
+                    )
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
             }
-        } else {
-            return Err(CliError::failure(format!("unknown option: --fixup={spec}"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            FixupKind::Reword => {
+                if args.has_message() || args.file.is_some() {
+                    return Err(CliError::failure(
+                        "options '-m' and '--fixup:reword' cannot be used together",
+                    )
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                let merge_state = crate::command::merge::MergeState::load_optional_sync()
+                    .map_err(|detail| CliError::from(CommitError::IndexLoad(detail)))?;
+                let in_merge = merge_state.is_some()
+                    || util::try_get_worktree_gitdir(None)
+                        .is_ok_and(|dir| dir.join("MERGE_HEAD").exists());
+                if in_merge {
+                    return Err(CliError::failure(
+                        "You are in the middle of a merge -- cannot reword.",
+                    )
+                    .with_stable_code(StableErrorCode::RepoStateInvalid));
+                }
+                // Git `builtin/commit.c:1302-1306`: check pathspecs BEFORE
+                // `--patch/--interactive/--all/--include/--only`.
+                if let Some(first_path) = args.paths.first() {
+                    return Err(CliError::command_usage(format!(
+                        "reword option of '--fixup' and path '{first_path}' cannot be used together"
+                    )));
+                }
+                if args.pathspec_from_file.is_some() {
+                    return Err(CliError::command_usage(
+                        "reword option of '--fixup' and '--pathspec-from-file' cannot be used together",
+                    ));
+                }
+                if args.patch || args.interactive || args.all || args.include || args.only {
+                    return Err(CliError::command_usage(
+                        "reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together",
+                    ));
+                }
+            }
+            FixupKind::Plain => {}
+        }
+        Some(kind)
+    } else {
+        None
+    };
+    if matches!(fixup_kind, Some(FixupKind::Amend)) {
+        args.allow_empty = true;
+    } else if matches!(fixup_kind, Some(FixupKind::Reword)) {
+        args.allow_empty = true;
+        args.only = true;
+    }
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        ));
+    }
+    let interactive_mode = args.patch || args.interactive;
+    if args.pathspec_from_file.is_some() {
+        if interactive_mode {
+            return Err(CliError::command_usage(
+                "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together",
+            ));
+        }
+        if args.all {
+            return Err(CliError::command_usage(
+                "options '--pathspec-from-file' and '-a' cannot be used together",
+            ));
+        }
+        if !args.paths.is_empty() {
+            return Err(CliError::command_usage(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together",
+            ));
         }
     }
-    if args.pathspec_from_file.is_some() {
-        return Err(CliError::fatal(
-            "partial commit (--pathspec-from-file) is not implemented",
-        )
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint(
-            "pass explicit pathspecs (e.g. 'libra commit -o -m <msg> -- <path>') or stage paths with 'libra add'",
+    if interactive_mode && output.is_json() {
+        return Err(CliError::command_usage(
+            "options '--json'/'--machine' and '--interactive/--patch' cannot be used together",
+        ));
+    }
+    if interactive_mode && args.is_preview() {
+        return Err(CliError::command_usage(
+            "options '--dry-run'/'--short'/'--porcelain'/'--long' and '--interactive/--patch' cannot be used together",
         ));
     }
     if args.include && args.only {
@@ -4880,6 +5313,30 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
             "options '-o/--only' and '-a/--all' cannot be used together",
         )
         .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if interactive_mode && args.all {
+        return Err(CliError::failure(
+            "options '-a/--all' and '--interactive/--patch' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if interactive_mode && args.include {
+        return Err(CliError::failure(
+            "options '-i/--include' and '--interactive/--patch' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if interactive_mode && args.only {
+        return Err(CliError::failure(
+            "options '-o/--only' and '--interactive/--patch' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if let Some(file) = args.pathspec_from_file.take() {
+        let data = read_commit_pathspec_from_file(&file)?;
+        let parsed = crate::utils::pathspec::parse_pathspec_file(&data, args.pathspec_file_nul)
+            .map_err(|err| CliError::command_usage(err.to_string()))?;
+        args.paths.extend(parsed);
     }
     if !args.paths.is_empty() && args.all {
         return Err(CliError::failure("paths with -a does not make sense")
@@ -4901,7 +5358,7 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
             );
         }
     }
-    if args.include || args.only || !args.paths.is_empty() {
+    if !interactive_mode && (args.include || args.only || !args.paths.is_empty()) {
         let merge_state = crate::command::merge::MergeState::load_optional_sync()
             .map_err(|detail| CliError::from(CommitError::IndexLoad(detail)))?;
         let in_merge = merge_state.is_some()
@@ -9354,12 +9811,15 @@ mod tests {
         crate::utils::index_tx::publish(&make_original_index(), &live_index1)
             .expect("publish original live index 1");
 
+        let original_a_expectation = Stage0Expectation::from_index(&make_original_index(), "a.txt");
+
         let published = publish_partial_live_index(PartialLiveIndexSync {
             live_index_path: live_index1.clone(),
-            updates: vec![(
-                "a.txt".to_string(),
-                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
-            )],
+            updates: vec![PartialLiveIndexUpdate {
+                path: "a.txt".to_string(),
+                expected_prior: original_a_expectation.clone(),
+                replacement: Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            }],
             file_mode: true,
         })
         .expect("initial partial live index publish must succeed");
@@ -9447,10 +9907,11 @@ mod tests {
 
         let err2 = match publish_partial_live_index(PartialLiveIndexSync {
             live_index_path: live_index2.clone(),
-            updates: vec![(
-                "a.txt".to_string(),
-                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
-            )],
+            updates: vec![PartialLiveIndexUpdate {
+                path: "a.txt".to_string(),
+                expected_prior: original_a_expectation.clone(),
+                replacement: Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            }],
             file_mode: true,
         }) {
             Ok(_) => panic!("publish_partial_live_index must fail when epoch file is blocked"),
@@ -9476,10 +9937,11 @@ mod tests {
             .expect("publish original live index 3");
         let published3 = publish_partial_live_index(PartialLiveIndexSync {
             live_index_path: live_index3.clone(),
-            updates: vec![(
-                "a.txt".to_string(),
-                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
-            )],
+            updates: vec![PartialLiveIndexUpdate {
+                path: "a.txt".to_string(),
+                expected_prior: original_a_expectation,
+                replacement: Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            }],
             file_mode: true,
         })
         .expect("initial partial publish 3");
@@ -9493,6 +9955,184 @@ mod tests {
             .expect_err("restore must fail when both rollback and backup dir fail");
         assert!(rollback_detail3.contains("live index rollback failed"));
         assert!(rollback_detail3.contains("failed to write pre-commit index recovery snapshot"));
+    }
+
+    #[test]
+    fn publish_partial_live_index_rejects_concurrent_stage0_change() {
+        let hash_a1 = Blob::from_content("A_STAGED\n").id;
+        let hash_a_concurrent = Blob::from_content("A_CONCURRENT\n").id;
+        let hash_a_commit = Blob::from_content("A_COMMIT\n").id;
+        let hash_b1 = Blob::from_content("B_STAGED\n").id;
+        let hash_b2 = Blob::from_content("B_CONCURRENT\n").id;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let live_index = tmp.path().join(".libra/index");
+
+        let mut snapshot = Index::new();
+        snapshot.add(IndexEntry::new_from_blob("a.txt".to_string(), hash_a1, 9));
+        snapshot.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+
+        // Simulate a concurrent process modifying `a.txt` AND `b.txt` in the live
+        // index after snapshot capture.
+        let mut live = Index::new();
+        live.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            hash_a_concurrent,
+            13,
+        ));
+        live.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b2, 13));
+        crate::utils::index_tx::publish(&live, &live_index).expect("publish live index");
+
+        let mut working = Index::new();
+        working.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            hash_a_commit,
+            9,
+        ));
+        working.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+        let updates = diff_index_stage0(&snapshot, &working);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].path, "a.txt");
+
+        // Must reject because selected path `a.txt` changed concurrently.
+        let err = match publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index.clone(),
+            updates,
+            file_mode: true,
+        }) {
+            Ok(_) => panic!("publish_partial_live_index must reject concurrent selected-path edit"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CommitError::IndexSave(ref msg) if msg.contains("concurrent index update detected for 'a.txt'")),
+            "unexpected concurrent-update error: {err}"
+        );
+        // Live index must remain completely untouched.
+        let after = Index::load(&live_index).expect("reload live index");
+        assert_eq!(
+            after.get("a.txt", 0).map(|e| e.hash),
+            Some(hash_a_concurrent)
+        );
+        assert_eq!(after.get("b.txt", 0).map(|e| e.hash), Some(hash_b2));
+
+        // By contrast, a concurrent change to an UNSELECTED path (`b.txt`) does
+        // not block publishing an update to `a.txt` when `a.txt` is unchanged.
+        let mut live_unselected_only = Index::new();
+        live_unselected_only.add(IndexEntry::new_from_blob("a.txt".to_string(), hash_a1, 9));
+        live_unselected_only.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b2, 13));
+        crate::utils::index_tx::publish(&live_unselected_only, &live_index)
+            .expect("publish live index with only unselected path changed");
+
+        let published = publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index.clone(),
+            updates: diff_index_stage0(&snapshot, &working),
+            file_mode: true,
+        })
+        .expect("unselected-path concurrent update must not block selected-path publish");
+        drop(published);
+        let merged = Index::load(&live_index).expect("reload merged live index");
+        assert_eq!(merged.get("a.txt", 0).map(|e| e.hash), Some(hash_a_commit));
+        assert_eq!(merged.get("b.txt", 0).map(|e| e.hash), Some(hash_b2));
+    }
+
+    #[test]
+    fn publish_partial_live_index_rejects_concurrent_conflict_stages() {
+        let hash_a_base = Blob::from_content("A_BASE\n").id;
+        let hash_a_ours = Blob::from_content("A_OURS\n").id;
+        let hash_a_theirs = Blob::from_content("A_THEIRS\n").id;
+        let hash_a_commit = Blob::from_content("A_COMMIT\n").id;
+        let hash_b1 = Blob::from_content("B_STAGED\n").id;
+
+        let make_stage_entry = |name: &str, hash: ObjectHash, size: u32, stage: u8| {
+            let mut entry = IndexEntry::new_from_blob(name.to_string(), hash, size);
+            entry.flags.stage = stage;
+            entry
+        };
+
+        let mut snapshot = Index::new();
+        snapshot.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            hash_a_base,
+            7,
+        ));
+        snapshot.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+
+        let mut working = Index::new();
+        working.add(IndexEntry::new_from_blob(
+            "a.txt".to_string(),
+            hash_a_commit,
+            9,
+        ));
+        working.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+
+        // 1. Live index replaces stage 0 of `a.txt` with conflict stages 1, 2, 3.
+        let tmp1 = tempfile::tempdir().expect("tempdir 1");
+        let live_index1 = tmp1.path().join(".libra/index");
+        let mut live_conflict = Index::new();
+        live_conflict.add(make_stage_entry("a.txt", hash_a_base, 7, 1));
+        live_conflict.add(make_stage_entry("a.txt", hash_a_ours, 7, 2));
+        live_conflict.add(make_stage_entry("a.txt", hash_a_theirs, 9, 3));
+        live_conflict.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+        crate::utils::index_tx::publish(&live_conflict, &live_index1)
+            .expect("publish live index with conflict stages");
+
+        let err1 = match publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index1.clone(),
+            updates: diff_index_stage0(&snapshot, &working),
+            file_mode: true,
+        }) {
+            Ok(_) => panic!("publish_partial_live_index must reject concurrent conflict stages"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err1, CommitError::IndexSave(ref msg) if msg.contains("concurrent index update detected for 'a.txt'")),
+            "unexpected conflict-stage error: {err1}"
+        );
+        let after1 = Index::load(&live_index1).expect("reload live index 1");
+        assert!(after1.get("a.txt", 0).is_none());
+        assert_eq!(after1.get("a.txt", 1).map(|e| e.hash), Some(hash_a_base));
+        assert_eq!(after1.get("a.txt", 2).map(|e| e.hash), Some(hash_a_ours));
+        assert_eq!(after1.get("a.txt", 3).map(|e| e.hash), Some(hash_a_theirs));
+        assert_eq!(after1.get("b.txt", 0).map(|e| e.hash), Some(hash_b1));
+
+        // 2. Even if stage 0 still matches `expected_prior`, any higher conflict
+        //    stage (1, 2, or 3) on the selected path must still abort cleanly.
+        for stage in [1u8, 2, 3] {
+            let tmp2 = tempfile::tempdir().expect("tempdir 2");
+            let live_index2 = tmp2.path().join(".libra/index");
+            let mut live_mixed = Index::new();
+            live_mixed.add(IndexEntry::new_from_blob(
+                "a.txt".to_string(),
+                hash_a_base,
+                7,
+            ));
+            live_mixed.add(make_stage_entry("a.txt", hash_a_theirs, 9, stage));
+            live_mixed.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+            crate::utils::index_tx::publish(&live_mixed, &live_index2)
+                .expect("publish live index with matching stage 0 + higher conflict stage");
+
+            let err2 = match publish_partial_live_index(PartialLiveIndexSync {
+                live_index_path: live_index2.clone(),
+                updates: diff_index_stage0(&snapshot, &working),
+                file_mode: true,
+            }) {
+                Ok(_) => panic!(
+                    "publish_partial_live_index must reject concurrent conflict stage {stage}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err2, CommitError::IndexSave(ref msg) if msg.contains("concurrent index update detected for 'a.txt'")),
+                "unexpected stage-{stage} error: {err2}"
+            );
+            let after2 = Index::load(&live_index2).expect("reload live index 2");
+            assert_eq!(after2.get("a.txt", 0).map(|e| e.hash), Some(hash_a_base));
+            assert_eq!(
+                after2.get("a.txt", stage).map(|e| e.hash),
+                Some(hash_a_theirs)
+            );
+            assert_eq!(after2.get("b.txt", 0).map(|e| e.hash), Some(hash_b1));
+        }
     }
 
     fn require_tool_for_signing_test(tool: &str) {

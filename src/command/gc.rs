@@ -438,7 +438,7 @@ fn count_packs_without_keep(repo_path: &std::path::Path) -> std::io::Result<usiz
 
 /// Resolve `gc.auto` (default 6700). A non-positive value disables auto-gc
 /// (the caller skips without writing), matching Git.
-async fn gc_auto_threshold() -> CliResult<i64> {
+pub(crate) async fn gc_auto_threshold() -> CliResult<i64> {
     match ConfigKv::get("gc.auto").await {
         Ok(Some(entry)) => Ok(entry.value.trim().parse::<i64>().unwrap_or(DEFAULT_GC_AUTO)),
         Ok(None) => Ok(DEFAULT_GC_AUTO),

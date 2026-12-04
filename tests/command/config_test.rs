@@ -14955,3 +14955,115 @@ fn gpg_import_uses_default_program_when_unset() {
         "expected default `gpg --with-colons --list-secret-keys` invocation, got:\n{invocations}"
     );
 }
+
+/// CS-17 V2 (AC6–AC8): `libra config --type=expiry-date` must preserve its
+/// exact pre-CS-17 acceptance set (measured before modifying `approxidate.rs`):
+/// - `midnight the 12th of october, anno domini 1979` -> rejected `LBR-CLI-002`
+/// - `noon the 12th of october anno domini 1979` -> rejected `LBR-CLI-002`
+/// - `2024-05-01 12:30:00` (TZ=UTC) -> accepted `1714566600`
+#[test]
+fn expiry_date_accepted_set_unchanged() {
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], &repo, &[("TZ", "UTC")]),
+        "init repo",
+    );
+
+    // AC6 & AC7: t7501 approxidate phrases remain rejected by expiry-date with LBR-CLI-002.
+    for (label, raw) in [
+        (
+            "AC6 midnight t7501",
+            "midnight the 12th of october, anno domini 1979",
+        ),
+        (
+            "AC7 noon t7501",
+            "noon the 12th of october anno domini 1979",
+        ),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "set", "gc.pruneExpire", raw],
+                &repo,
+                &[("TZ", "UTC")],
+            ),
+            &format!("{label} store raw"),
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+            &repo,
+            &[("TZ", "UTC"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!out.status.success(), "{label} must remain rejected");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{label} expected LBR-CLI-002, got:\n{stderr}"
+        );
+    }
+
+    // AC8: `2024-05-01 12:30:00` in TZ=UTC remains accepted as `1714566600`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "gc.pruneExpire", "2024-05-01 12:30:00"],
+            &repo,
+            &[("TZ", "UTC")],
+        ),
+        "AC8 store raw",
+    );
+    let ac8 = run_libra_command_with_env(
+        &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+        &repo,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&ac8, "AC8 read expiry-date");
+    assert_eq!(
+        String::from_utf8_lossy(&ac8.stdout).trim(),
+        "1714566600",
+        "AC8 baseline stdout mismatch"
+    );
+}
+
+/// CS-17a V2 (AC5–AC6): under `TZ=America/New_York`, `libra config --type=expiry-date`
+/// must preserve its exact pre-CS-17a rejection (`LBR-CLI-002`) for both DST boundary
+/// inputs (`2024-03-10 02:30:00` gap and `2024-11-03 01:30:00` fold).
+#[test]
+fn expiry_date_dst_inputs_unchanged() {
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--vault=false"],
+            &repo,
+            &[("TZ", "America/New_York")],
+        ),
+        "init repo",
+    );
+
+    for (label, raw) in [
+        ("AC5 DST gap", "2024-03-10 02:30:00"),
+        ("AC6 DST fold", "2024-11-03 01:30:00"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "set", "gc.pruneExpire", raw],
+                &repo,
+                &[("TZ", "America/New_York")],
+            ),
+            &format!("{label} store raw"),
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+            &repo,
+            &[("TZ", "America/New_York"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!out.status.success(), "{label} must remain rejected");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{label} expected LBR-CLI-002, got:\n{stderr}"
+        );
+    }
+}

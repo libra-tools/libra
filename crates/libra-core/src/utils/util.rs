@@ -77,8 +77,20 @@ pub fn set_global_git_dir_override(path: std::path::PathBuf) {
     let _ = GLOBAL_GIT_DIR_OVERRIDE.set(path);
 }
 
+pub fn global_git_dir_override() -> Option<&'static std::path::Path> {
+    GLOBAL_GIT_DIR_OVERRIDE
+        .get()
+        .map(std::path::PathBuf::as_path)
+}
+
 pub fn set_global_work_tree_override(path: std::path::PathBuf) {
     let _ = GLOBAL_WORK_TREE_OVERRIDE.set(path);
+}
+
+pub fn global_work_tree_override() -> Option<&'static std::path::Path> {
+    GLOBAL_WORK_TREE_OVERRIDE
+        .get()
+        .map(std::path::PathBuf::as_path)
 }
 
 pub const GIT_DIR: &str = ".git";
