@@ -186,6 +186,8 @@ pub struct FaultInjection {
     pub slow_drip_error_on_put_ms: Option<u64>,
     pub page_size_cap: Option<usize>,
     pub tamper_open_response: Option<serde_json::Value>,
+    /// Answer every `open` with this `(HTTP status, JSON body)` refusal before creating any state.
+    pub open_refusal_override: Option<(u16, serde_json::Value)>,
     pub tamper_inspect_response: Option<serde_json::Value>,
     pub return_202_on_publish: bool,
     pub tamper_publish_result_override: Option<serde_json::Value>,
@@ -1013,6 +1015,10 @@ fn handle_post_sessions<S: Write>(
                     &serde_json::json!({ "error": "CAPACITY_BUSY", "scope": "retry" }),
                     &[("Retry-After", "0".to_string())],
                 );
+                return true;
+            }
+            if let Some((status, ref refusal)) = st.faults.open_refusal_override {
+                write_json(stream, status, refusal);
                 return true;
             }
             let subject_id = val["subject_id"].as_str().unwrap_or("").to_string();
