@@ -1,0 +1,68 @@
+name: Cancel stale pull request runs
+
+# pull_request_target is blocked by the default policy for public repositories.
+# This scheduled workflow runs from the trusted default branch instead and only
+# calls the Actions API; it never checks out or executes PR code.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: cancel-stale-pr-runs
+  cancel-in-progress: true
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  cancel-stale:
+    name: cancel-stale-runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Cancel queued and in-progress runs for closed pull requests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SELF_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mapfile -t open_pr_heads < <(
+            gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+              --jq '.[].head.sha' | sort -u
+          )
+          mapfile -t run_rows < <(
+            gh api --paginate "repos/${REPO}/actions/runs?per_page=100" \
+              --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress") | [.id, .head_sha, .head_branch, .event] | @tsv'
+          )
+          failed=0
+          for row in "${run_rows[@]}"; do
+            IFS=$'\t' read -r run_id head_sha head_branch event <<< "${row}"
+            if [[ "${run_id}" == "${SELF_RUN_ID}" ]]; then
+              echo "Skipping the current cleanup run ${run_id}"
+              continue
+            fi
+            if [[ "${event}" != "pull_request" && "${event}" != "pull_request_target" ]]; then
+              continue
+            fi
+            if [[ "${head_branch}" == "main" || "${head_branch}" == release/* ]]; then
+              continue
+            fi
+            if printf '%s\n' "${open_pr_heads[@]}" | grep -Fxq "${head_sha}"; then
+              echo "Keeping run ${run_id}: its PR head is still open"
+              continue
+            fi
+            echo "Cancelling stale run ${run_id} for closed PR head ${head_sha}"
+            if ! gh api --method POST "repos/${REPO}/actions/runs/${run_id}/cancel"; then
+              echo "::error::Failed to cancel run ${run_id}" >&2
+              failed=1
+            fi
+          done
+          if ((failed != 0)); then
+            exit 1
+          fi
