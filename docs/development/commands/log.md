@@ -186,3 +186,5 @@ log --graph draws Git-style connector rows for merges and forks
 - 2026-12-01（I1040-07 / #1040）：将 `graph_topo_order` 前移至 `select_log_commits` 之前运行（`--skip`/`-n` 按拓扑序列截断，而非按提交者日期序列），并在显式多 tip 输入（`!args.all && ranges.len() > 1`）时按 CLI 顺序将初始 tip 压入 LIFO 栈，保证交错日期合并历史、多 tip 顺序、`--skip` 与 `-n` 全部对齐拓扑顺序。
 log --graph keeps topological order across interleaved dates
 回归：`log_test::log_issue1040_graph_{interleaved_dates,multi_tip_lifo,skip,limit}`（4 门）。
+
+- 2026-12-04（#545 AR-06 / ADR-AR-06-date）：共享 `crates/libra-core/src/internal/log/date_parser.rs::parse_date` 在保留既有日期格式与 RFC 3339 解析分支不变的前提下新增 `%Y-%m-%dT%H:%M:%S%z` 分支，使 `log --since`/`--until` 与 `archive --mtime` 共同支持 ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）并继续拒绝非法偏移（如 `-2500`）。回归：`internal::log::date_parser::tests::ar06_date_parser_*`（4 门）与 `ar06_log_since_t_basic_offset`。

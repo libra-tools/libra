@@ -174,7 +174,7 @@ where
                     break;
                 };
                 let line = next?;
-                if session.initialized && super::exec::line_starts_read_tool(&line) {
+                if session.is_epoch_decided() && super::exec::line_starts_read_tool(&line) {
                     let admitted = super::rate::try_acquire_tool_call();
                     let mut local = session.duplicate();
                     if admitted {
@@ -190,7 +190,7 @@ where
                     while !inflight.is_empty() {
                         write_finished(&mut writer, &mut inflight).await?;
                     }
-                    let response = if session.initialized && session.allow_write() {
+                    let response = if session.allow_write() {
                         // Run serial non-read requests (including write tools)
                         // on a dedicated thread with an explicit stack budget so
                         // deep VCS/operation futures never overflow Tokio's 2 MiB

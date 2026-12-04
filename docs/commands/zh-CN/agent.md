@@ -206,6 +206,7 @@ libra agent push [--remote <name>] [--force-rewrite]
 libra agent rpc <subcommand>
 libra agent bridge --stdio
 libra agent mcp --stdio [--allow-write --actor <id>]
+libra agent mcp --transport http --token-out <path> [--listen <loopback:port>] [--allowed-host <host>]... [--allowed-origin <origin>]... [--allow-write --actor <id>]
 ```
 
 ## 说明
@@ -397,7 +398,8 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 | `rpc untrust <slug>` | 撤销 binary trust；OpenCode 同时原子吊销 native issuer，详见下方轮换与撤销章节（始终可用，不受开关限制） |
 | `rpc invoke` | 在**已信任**的 `libra-agent-*` 二进制上调用一个 JSON-RPC 方法 |
 | `bridge --stdio` | 在 stdin/stdout 上运行仓库级 DeepSeek Harness 桥接（JSON-RPC 2.0 NDJSON）。这是 Harness 的**唯一**标准入站写入传输；它不是 `libra code --control`。stdout 每条只承载一个协议帧；诊断只写 stderr。协议 v1：对端得到原来的 20 个 method；实验性 `vcs.*` 方法在安全修复前停用、256 KiB 帧上限、64 个 in-flight 请求、默认 30 秒 deadline。原有 method 全部已实现：`initialize` 握手；session/event ingress `session.open`、`event.append`（batch ack / 幂等 / digest conflict / 服务端脱敏）、`session.flush`、`session.close`、`evidence.append`、`provenance.append`；只读方法 `context.get`、`status.get`（bridge telemetry，不是工作区 status）、`history.search`、`checkpoint.list`、`checkpoint.show`、`diff.get`；实验性 `vcs.*` 方法已停用，等待安全修复；mutation `checkpoint.create`、`commit.create`、`checkpoint.restore` 与 `review.run`（均带 `operation_id` 幂等、actor binding 与 approval 门禁）；以及 workspace lease `workspace.claim` / `workspace.renew` / `workspace.release`（owner 从已认证的 bridge session 派生）。`diff.get` 只接受封闭的 `mode`（`worktree` / `staged` / `checkpoint`）加上经校验的仓库相对 `paths`——绝不接受自由形式的 revision 或 pathspec——并强制 `--no-ext-diff` / `--no-textconv`，使仓库配置无法转化为进程执行。`commit.create` 只提交当前 index（无 `-a`、无 pathspec、无 amend、无 author 覆盖），关联图写入 `agent_bridge_link` 而不是拼进 commit message。`checkpoint.restore` 必须携带显式 `expected_head` fence 且要求 index/worktree 干净，并且绝不移动 HEAD。`review.run` 启动只读 review 并返回 `run_id`；用同一个 `operation_id` 重放会返回该 run 的当前状态，而不会启动第二个 run。HEAD 漂移或 worktree 脏在任何写入之前以 `LBR-AGENT-038` 拒绝。ack 只表示脱敏 projection 已 durable，不代表 Harness 原始 transcript 已迁移到 Libra。不是 Git 命令。 |
-| `mcp --stdio` | 在 stdin/stdout 上提供仓库 MCP 服务（JSON-RPC 2.0，每行一条）。legacy 协议版本 `2025-11-25` 与 `2025-06-18` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 与 `tools/call`。协议失败是 JSON-RPC 错误；参数不符合工具输入 schema 时返回工具错误 `LBR-AGENT-027`（`isError: true`）。stdout 只写 JSON-RPC 消息。这不是 `libra agent bridge`，也不是已删除的 `libra code` MCP。 |
+| `mcp --stdio` | 在 stdin/stdout 上提供仓库 MCP 服务（JSON-RPC 2.0，每行一条）。同时支持 legacy 握手协议（`2025-11-25`、`2025-06-18`）与无状态 modern 协议（`2026-07-28`，含 `server/discover` 与每请求 `_meta`）。协议失败是 JSON-RPC 错误（`-32700`、`-32600`、`-32601`、`-32602`、`-32022`）；参数不符合工具输入 schema 时返回工具错误 `LBR-AGENT-027`（`isError: true`）。stdout 只写 JSON-RPC 消息。这不是 `libra agent bridge`，也不是已删除的 `libra code` MCP。 |
+| `mcp --transport http` | 仅在 Unix 上通过 loopback Streamable HTTP（`POST /mcp`）提供仓库 MCP 服务（Windows 以 `LBR-CLI-002` 拒绝）。必填 `--token-out <路径>`，可选 `--listen <loopback:port>`（缺省 `127.0.0.1:0`）、可重复的 `--allowed-host <主机>` 与 `--allowed-origin <来源>`。每次启动由 OS CSPRNG 生成 256 bit Bearer 令牌（`Authorization: Bearer <token>`，权限 `0600`，重启自动原子轮换；不支持外部令牌导入）。同时支持 legacy（`2025-11-25`、`2025-06-18`）与 modern（`2026-07-28`，要求 `MCP-Protocol-Version`、`Mcp-Method` 与 `Mcp-Name`）无状态请求。 |
 
 ## 已删除的 dry-run prompt 输出
 
@@ -423,7 +425,26 @@ libra agent mcp --stdio --allow-write --actor workbuddy
 
 仓库中全部 actor 的 MCP 写入共用仓库级写记录上限：至多 `10000` 个 operation 组，记录载荷（`request_json`/`result_json`，含失败与 `quarantined` 组以及预留结果/结算额度；不含 SQLite 页、索引、WAL 与对象库）至多 `512 MiB`。超限时返回工具错误 `LBR-AGENT-035`（`structuredContent.reason = "write_quota"`）且不写任何行；对已存在操作的重放仍可返回原结果。达到上限时不做自动删除（清理见 DEFER-MC-10）。
 
-服务端使用 legacy MCP `2025-11-25` 与 `2025-06-18`。无法识别的 `protocolVersion` 按 `2025-11-25` 应答。`capabilities` 只有 `tools`（`listChanged: false`）。JSON-RPC batch 会被拒绝。不符合工具 schema 的输入返回工具错误 `LBR-AGENT-027`。
+服务端同时支持无状态 modern MCP `2026-07-28` 与 legacy MCP `2025-11-25` / `2025-06-18`（`server/discover` 返回 `supportedVersions: ["2026-07-28", "2025-11-25", "2025-06-18"]`、`resultType: "complete"`、`ttlMs: 0`、`cacheScope: "private"` 以及 `capabilities: {"tools": {"listChanged": false}}`）。stdio 连接上 `server/discover` 不锁定纪元，支持双纪元客户端先探测再回退到 legacy `initialize`；未握手时发出的非 `server/discover` 请求按 modern 规则校验 `_meta["io.modelcontextprotocol/protocolVersion"]` 与 `_meta["io.modelcontextprotocol/clientCapabilities"]`（缺失返回 `-32602`，不支持版本返回 `-32022` 并带 `data.supported`/`data.requested`）。modern 结果均带 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`，`tools/list` 带 `ttlMs` 与 `cacheScope: "private"`，且 modern 不提供 `ping` 与 `initialize`（`-32601`，HTTP 返回 `404`）。legacy `initialize` 原样回显 `2025-11-25` 或 `2025-06-18`（未知值回退 `2025-11-25`），legacy 结果不含 `resultType` 与 `ttlMs`。JSON-RPC batch 一律拒绝（`-32600`）。不符合工具 schema 的输入返回工具错误 `LBR-AGENT-027`。
+
+### Streamable HTTP 传输（`--transport http`）
+
+在 Unix 上，`libra agent mcp --transport http` 仅在 loopback 上暴露单一 Streamable HTTP 端点（`POST /mcp`；`GET` 与 `DELETE` 返回 `405 Method Not Allowed`）。Windows 不支持 `--transport http`（以 `LBR-CLI-002` 拒绝；Windows 仅支持只读 `--stdio`）。
+
+```sh
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token --allowed-host mcp.example.com --allow-write --actor grok
+```
+
+- **仅绑 loopback 与 DNS 重绑定防护：** `--listen` 缺省 `127.0.0.1:0`，仅接受字面 loopback IP 与端口（`127.0.0.0/8` 或 `[::1]`；`localhost:0`、`0.0.0.0:0` 等以 `LBR-CLI-002` 拒绝）。每个连接再次校验 loopback peer。`Host` 不在 loopback 形式与 `--allowed-host` 集合中，或携带的 `Origin` 不在 `--allowed-origin` 集合中，均返回 `403 Forbidden`。
+- **启动自动生成 256 bit 令牌与崩溃安全轮换（`--token-out`）：** 每次启动先在令牌父目录取得私有独占锁并绑定监听套接字，再用 OS CSPRNG 生成 256 bit（64 位小写十六进制字符）并以 `0600` 权限发布到 `--token-out`。不支持外部导入令牌（无 `--token-file`）；符号链接、非 `0600` 文件、组/其他用户可写的父目录、无关私有文件、`.libra-mcp-token-*` 保留文件名及仓库存储目录内的路径都会被拒绝且不改动原文件。以相同命令行重启会原子轮换令牌并使旧令牌失效（`401 Unauthorized` + `WWW-Authenticate: Bearer`；URL query 中的令牌一律忽略）。
+- **远程 HTTPS 部署与服务管理器交接：** Libra 不内置 TLS 也不监听公网接口。远程客户端（如 Grok Bot）应通过同机 HTTPS 终端（TLS 反向代理）转发到 `http://127.0.0.1:<port>/mcp`，并配置 `--allowed-host <公网主机名>`。当服务在 stderr 打印 `libra agent mcp: listening on http://<addr>/mcp` 后，由服务管理器触发 TLS 终端重载，从 `--token-out` 读取新令牌并注入上游 `Authorization: Bearer <token>`（本机客户端每次连接前重读该文件）。通用远程 MCP 客户端配置形状：
+
+```json
+{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer <proxy-credential>"}}
+```
+
+- **双纪元协议路由头（legacy 与 `2026-07-28`）：** HTTP 完全无状态（不签发 `Mcp-Session-Id`）。legacy 非 `initialize` 请求要求 `MCP-Protocol-Version: 2025-11-25` 或 `2025-06-18`（通知返回 `202 Accepted` 空响应体）。modern 请求要求 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method` 与请求 `method` 一致，且 `tools/call` 要求 `Mcp-Name` 与 `params.name` 一致（支持 `=?base64?...?=` 哨兵编码）。缺失或不匹配返回 `400` + `-32020`，不支持版本返回 `400` + `-32022`，modern 下未知方法（含 `ping` 与 `initialize`）返回 `404` + `-32601`。
+- **有界准入、过载、限流与优雅停机：** 仅服务 HTTP/1.1（HTTP/2 连接前言直接拒绝并关闭）。最多 `64` 个连接同时读取头部/请求体（头部 10 秒超时；请求体自头部读完起算 10 秒绝对期限返回 `408`；请求体上限 256 KiB 返回 `413`；超出连接上限返回 `503` + `Retry-After: 1`）。收齐请求体后进入执行准入：最多 `16` 个并发读执行与 `64` 个等待队列（总计 `80`，超出立即返回 `503` + `Retry-After: 1` 且不消耗限流令牌）。写工具在进程内串行并沿用跨进程仓库写锁 `mcp/repo.write.lock`。工具调用在获得执行槽位时消耗限流令牌（10 次/秒、突发 20，超限返回 `429` + `Retry-After: 1`；`initialize`、`tools/list`、`ping`、`server/discover` 豁免）。收到 `SIGTERM` 时停止接收新连接，等待在途请求完成后以退出码 `0` 退出。
 
 工具结果在写出前会 redact：服务端对 `structuredContent` 脱敏，清洗除换行和制表符以外的控制字符，再据此重建文本副本。已知密钥模式被去掉。若 redact 后的结果无法再次解析，服务端返回工具错误 `LBR-AGENT-034`，不会回退到原始结果。完整 JSON-RPC 响应超过 256 KiB 时返回工具错误 `LBR-AGENT-028`。读工具超过 30 秒返回工具错误 `LBR-AGENT-036`，且 `retryable` 为 true。读工具最多在 4 个并发读子进程中执行，每个有 512 MiB 常驻内存预算；检测到超限时会终止子进程，并返回 `LBR-AGENT-028`，原因是 `worker_memory_limit`。在 Windows 上，由操作系统内存限制终止的子进程也可能返回 `LBR-AGENT-037`。超时后服务端先回复再强制终止该子进程，回收完成后才把名额交给下一次读取。
 
@@ -991,9 +1012,10 @@ libra agent rpc invoke <slug> <method> --params '<json>'
 # 喂入一个 fixture，stdout 每条响应恰好一帧
 libra agent bridge --stdio < bridge-initialize.ndjson
 
-# 在 stdio 上提供 legacy MCP（默认只读；写入需显式开启并指定 actor）。stdout 只含 JSON-RPC。
+# 在 stdio 或 loopback Streamable HTTP 上提供 MCP 服务（默认只读；写入需显式开启并指定 actor）。
 libra agent mcp --stdio
 libra agent mcp --stdio --allow-write --actor workbuddy
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token
 
 # 面向代理的结构化 JSON 信封
 libra agent --json status

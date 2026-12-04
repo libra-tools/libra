@@ -466,7 +466,22 @@ pub fn remove_regular_file_beneath(root: &fs::File, rel: &Path) -> io::Result<()
         ));
     }
     reject_dotdot(rel)?;
-    remove_regular_file_beneath_platform(root, rel)
+    remove_regular_file_beneath_platform(root, rel, false)
+}
+
+/// Remove a regular file or symlink beneath an already-pinned `root` without
+/// following symlinks or reparse points along any ancestor (or the leaf itself).
+///
+/// Rejects non-symlink directories with [`io::ErrorKind::IsADirectory`].
+pub fn remove_file_or_symlink_beneath(root: &fs::File, rel: &Path) -> io::Result<()> {
+    if rel.is_absolute() || is_root_rel(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path must be a non-empty relative path",
+        ));
+    }
+    reject_dotdot(rel)?;
+    remove_regular_file_beneath_platform(root, rel, true)
 }
 
 /// Exclusively create a new regular file beneath an already-pinned `root` without
@@ -538,6 +553,20 @@ pub fn remove_empty_dir_beneath(root: &fs::File, rel: &Path) -> io::Result<()> {
     remove_empty_dir_beneath_platform(root, rel)
 }
 
+/// Create directory `rel` (and any missing parent directories) strictly beneath
+/// an already-pinned `root` without following symlinks or reparse points at any
+/// component.
+///
+/// On Unix, when `unix_mode` is `Some(mode)`, `mode & 0o7777` is passed
+/// directly to `mkdirat` so directory creation and permission assignment happen
+/// atomically in one kernel syscall (subject to the process umask) without a
+/// post-create `fchmod` race. Existing directories are verified via no-follow
+/// `open_beneath` and their permissions are never modified.
+pub fn ensure_dir_beneath(root: &fs::File, rel: &Path, unix_mode: Option<u32>) -> io::Result<()> {
+    let (parents, leaf) = split_beneath_components(rel)?;
+    ensure_dir_beneath_platform(root, &parents, &leaf, unix_mode)
+}
+
 /// Atomically create or replace a regular file beneath an already-pinned `root`
 /// without following symlinks or reparse points at any path component.
 ///
@@ -553,7 +582,27 @@ pub fn write_regular_file_atomic_beneath(
     unix_mode: Option<u32>,
 ) -> io::Result<()> {
     let (parents, leaf) = split_beneath_components(rel)?;
-    write_regular_file_atomic_beneath_platform(root, &parents, &leaf, bytes, unix_mode)
+    write_regular_file_atomic_beneath_platform(root, &parents, &leaf, unix_mode, |file| {
+        io::Write::write_all(file, bytes)
+    })
+}
+
+/// Atomically create or replace a regular file beneath an already-pinned `root`
+/// by streaming bytes from `reader`, without following symlinks or reparse
+/// points at any path component.
+///
+/// Semantics match [`write_regular_file_atomic_beneath`], avoiding full-file
+/// in-memory buffering when restoring or materializing large files from disk.
+pub fn write_regular_file_atomic_beneath_from_reader(
+    root: &fs::File,
+    rel: &Path,
+    reader: &mut dyn io::Read,
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let (parents, leaf) = split_beneath_components(rel)?;
+    write_regular_file_atomic_beneath_platform(root, &parents, &leaf, unix_mode, |file| {
+        io::copy(reader, file).map(|_| ())
+    })
 }
 
 /// Atomically create or replace a symbolic link beneath an already-pinned
@@ -805,7 +854,11 @@ fn write_regular_file_beneath_platform(
 }
 
 #[cfg(unix)]
-fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<()> {
+fn remove_regular_file_beneath_platform(
+    root: &fs::File,
+    rel: &Path,
+    allow_symlink: bool,
+) -> io::Result<()> {
     use std::{
         ffi::CString,
         os::unix::{ffi::OsStrExt, io::AsRawFd},
@@ -823,7 +876,20 @@ fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Resu
         None => dup_file(root)?,
     };
     let lstat = lstat_beneath(&directory, Path::new(name))?;
-    if lstat.is_symlink || !lstat.is_file {
+    if allow_symlink {
+        if lstat.is_dir && !lstat.is_symlink {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "beneath path is a directory",
+            ));
+        }
+        if !lstat.is_file && !lstat.is_symlink {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath path is neither a regular file nor a symlink",
+            ));
+        }
+    } else if lstat.is_symlink || !lstat.is_file {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "beneath file path is not a regular file",
@@ -1148,6 +1214,33 @@ fn ensure_parent_dir_beneath_unix(
 }
 
 #[cfg(unix)]
+fn ensure_dir_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let parent_dir = ensure_parent_dir_beneath_unix(root, parents)?;
+    let c_leaf = component_cstring(leaf)?;
+    let create_mode: libc::mode_t = unix_mode.map_or(0o777, |m| (m & 0o7777) as libc::mode_t);
+    // SAFETY: `parent_dir` is a valid pinned directory fd beneath `root` and
+    // `c_leaf` is a single NUL-terminated component name. Passing `create_mode`
+    // directly to `mkdirat` assigns permissions atomically on creation without
+    // any follow-up `fchmod` race and never alters an existing entry on EEXIST.
+    let rc = unsafe { libc::mkdirat(parent_dir.as_raw_fd(), c_leaf.as_ptr(), create_mode) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let _dir = open_beneath(&parent_dir, Path::new(leaf))?;
+    Ok(())
+}
+
+#[cfg(unix)]
 struct TempEntryInDirGuard {
     dir_fd: std::os::fd::RawFd,
     name: std::ffi::CString,
@@ -1172,8 +1265,8 @@ fn write_regular_file_atomic_beneath_platform(
     root: &fs::File,
     parents: &[std::ffi::OsString],
     leaf: &std::ffi::OsStr,
-    bytes: &[u8],
     unix_mode: Option<u32>,
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::{
         ffi::CString,
@@ -1251,7 +1344,7 @@ fn write_regular_file_atomic_beneath_platform(
         armed: true,
     };
 
-    tmp_file.write_all(bytes)?;
+    write_content(&mut tmp_file)?;
     tmp_file.flush()?;
     if let Some(mode) = unix_mode {
         // SAFETY: `tmp_file` is our exclusively owned staging descriptor.
@@ -1377,8 +1470,8 @@ fn write_regular_file_atomic_beneath_platform(
     root: &fs::File,
     parents: &[std::ffi::OsString],
     leaf: &std::ffi::OsStr,
-    bytes: &[u8],
     unix_mode: Option<u32>,
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let _ = unix_mode;
     let mut rel = PathBuf::new();
@@ -1402,7 +1495,7 @@ fn write_regular_file_atomic_beneath_platform(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    write_regular_file_atomic_beneath_windows(root, parents, leaf, bytes)
+    write_regular_file_atomic_beneath_windows_with(root, parents, leaf, write_content)
 }
 
 #[cfg(not(unix))]
@@ -1419,15 +1512,62 @@ fn create_symlink_beneath_platform(
     ))
 }
 
+#[cfg(windows)]
+fn ensure_dir_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    let _ = unix_mode;
+    let root_path = final_path_name(root.as_raw_handle() as HANDLE)?;
+    let mut current = dup_file(root)?;
+    for component in parents
+        .iter()
+        .map(std::ffi::OsString::as_os_str)
+        .chain(std::iter::once(leaf))
+    {
+        let current_path = final_path_name(current.as_raw_handle() as HANDLE)?;
+        let next_path = current_path.join(component);
+        match fs::create_dir(&next_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let next_dir = open_windows_dir_nofollow(&next_path)?;
+        assert_handle_beneath(&next_dir, &root_path)?;
+        current = next_dir;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ensure_dir_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    let _ = (root, parents, leaf, unix_mode);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "beneath directory creation unsupported on this platform",
+    ))
+}
+
 #[cfg(not(any(unix, windows)))]
 fn write_regular_file_atomic_beneath_platform(
     root: &fs::File,
     parents: &[std::ffi::OsString],
     leaf: &std::ffi::OsStr,
-    bytes: &[u8],
     unix_mode: Option<u32>,
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let _ = (root, parents, leaf, bytes, unix_mode);
+    let _ = (root, parents, leaf, unix_mode, write_content);
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "beneath atomic file write unsupported on this platform",
@@ -2560,7 +2700,11 @@ fn write_regular_file_beneath_platform(
 }
 
 #[cfg(windows)]
-fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<()> {
+fn remove_regular_file_beneath_platform(
+    root: &fs::File,
+    rel: &Path,
+    allow_symlink: bool,
+) -> io::Result<()> {
     use std::{
         mem::size_of,
         os::windows::io::{AsRawHandle, FromRawHandle},
@@ -2614,9 +2758,16 @@ fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Resu
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || info.dwFileAttributes & 0x10 != 0
-    {
+    let is_reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let is_dir = info.dwFileAttributes & 0x10 != 0;
+    if allow_symlink {
+        if is_dir && !is_reparse {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "beneath path is a directory",
+            ));
+        }
+    } else if is_reparse || is_dir {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "beneath file path is not a regular file",
@@ -2898,6 +3049,18 @@ pub fn write_regular_file_atomic_beneath_windows(
     parents: &[std::ffi::OsString],
     leaf: &std::ffi::OsStr,
     content: &[u8],
+) -> io::Result<()> {
+    write_regular_file_atomic_beneath_windows_with(root, parents, leaf, |file| {
+        io::Write::write_all(file, content)
+    })
+}
+
+#[cfg(windows)]
+fn write_regular_file_atomic_beneath_windows_with(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    write_content: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::{
         io::Write as _,
@@ -3362,7 +3525,7 @@ pub fn write_regular_file_atomic_beneath_windows(
         published: false,
     };
 
-    guard.file.write_all(content)?;
+    write_content(&mut guard.file)?;
     guard.file.flush()?;
 
     // A directory junction or directory symlink cannot be overwritten directly
@@ -4151,5 +4314,42 @@ mod tests {
             .expect_err("file larger than limit must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds maximum allowed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_beneath_only_chmods_newly_created_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_dir = tempfile::tempdir().expect("root");
+        let existing = root_dir.path().join("existing");
+        fs::create_dir(&existing).expect("create existing");
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+        let root = open_root(root_dir.path()).expect("open root");
+
+        // Pre-existing directory must NEVER have its permissions widened.
+        ensure_dir_beneath(&root, Path::new("existing"), Some(0o755))
+            .expect("existing directory succeeds without chmod");
+        assert_eq!(
+            fs::symlink_metadata(&existing)
+                .expect("stat existing")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Newly created directory receives the requested restrictive mode atomically.
+        ensure_dir_beneath(&root, Path::new("nested/fresh"), Some(0o700))
+            .expect("create nested fresh directory");
+        assert_eq!(
+            fs::symlink_metadata(root_dir.path().join("nested/fresh"))
+                .expect("stat fresh")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

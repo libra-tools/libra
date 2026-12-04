@@ -87,25 +87,42 @@ pub(crate) async fn merge_verify_signatures() -> Result<Option<bool>, HistoryCon
     read_bool("merge.verifySignatures").await
 }
 
-/// Validate `gpg.minTrustLevel` when signature verification is requested.
-/// Libra's vault key always verifies at `ultimate`, so every Git-defined
-/// threshold admits it; only the spelling can fail. Like the other history
-/// knobs this is checked on demand, not on every command.
-pub(crate) async fn validate_gpg_min_trust_level() -> Result<(), HistoryConfigError> {
-    if let Some(value) = read_value("gpg.minTrustLevel").await? {
-        let valid = matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "undefined" | "never" | "marginal" | "fully" | "ultimate"
-        );
-        if !valid {
+/// Trust level reported by OpenPGP / SSH signature verification, ordered from
+/// least trusted to most trusted to match Git's `enum signature_trust_level`
+/// (`gpg-interface.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SignatureTrustLevel {
+    Undefined,
+    Never,
+    Marginal,
+    Fully,
+    Ultimate,
+}
+
+/// Read and parse `gpg.minTrustLevel` (case-insensitive per Git
+/// `gpg-interface.c:765-775`). Returns `Ok(None)` when unset, `Ok(Some(level))`
+/// when valid, `Err(HistoryConfigError::Invalid)` on invalid values, and
+/// `Err(HistoryConfigError::Read)` on config read failures.
+pub(crate) async fn gpg_min_trust_level() -> Result<Option<SignatureTrustLevel>, HistoryConfigError>
+{
+    let Some(value) = read_value("gpg.minTrustLevel").await? else {
+        return Ok(None);
+    };
+    let parsed = match value.trim().to_ascii_uppercase().as_str() {
+        "UNDEFINED" => SignatureTrustLevel::Undefined,
+        "NEVER" => SignatureTrustLevel::Never,
+        "MARGINAL" => SignatureTrustLevel::Marginal,
+        "FULLY" => SignatureTrustLevel::Fully,
+        "ULTIMATE" => SignatureTrustLevel::Ultimate,
+        _ => {
             return Err(invalid(
                 "gpg.minTrustLevel",
                 value,
                 "undefined, never, marginal, fully, or ultimate",
             ));
         }
-    }
-    Ok(())
+    };
+    Ok(Some(parsed))
 }
 
 pub(crate) async fn commit_signing_policy(
@@ -156,7 +173,24 @@ pub(crate) async fn gpg_ssh_program() -> Result<Option<String>, HistoryConfigErr
     Ok(read_value("gpg.ssh.program")
         .await?
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty()))
+        .filter(|v| !v.is_empty())
+        .map(|v| crate::command::config::expand_home_tilde(&v)))
+}
+
+pub(crate) async fn gpg_ssh_allowed_signers_file() -> Result<Option<String>, HistoryConfigError> {
+    Ok(read_value("gpg.ssh.allowedSignersFile")
+        .await?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| crate::command::config::expand_home_tilde(&v)))
+}
+
+pub(crate) async fn gpg_ssh_revocation_file() -> Result<Option<String>, HistoryConfigError> {
+    Ok(read_value("gpg.ssh.revocationFile")
+        .await?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| crate::command::config::expand_home_tilde(&v)))
 }
 
 /// Split a `branch.<name>.mergeOptions` string into CLI option tokens using

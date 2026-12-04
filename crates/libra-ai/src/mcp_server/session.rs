@@ -13,8 +13,13 @@
 //! with identical transactional semantics.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -313,13 +318,142 @@ impl McpWriteSession {
     pub fn bridge_session_id(&self) -> &str {
         &self.bridge_session_id
     }
+}
 
+/// Atomic point-of-no-return cancellation gate shared between an HTTP request
+/// handler and its write worker thread.
+///
+/// Invariant:
+/// - `PENDING -> CANCELLED`: the write is guaranteed never to mutate the
+///   repository and the handler may return `-32800 Request cancelled`.
+/// - `PENDING -> COMMITTING`: the write crossed its mutation boundary; any
+///   subsequent cancellation attempt returns `false` so the server never
+///   acknowledges cancellation while a write commits.
+pub(crate) struct WriteCancelGate(AtomicU8);
+
+const WRITE_GATE_PENDING: u8 = 0;
+const WRITE_GATE_COMMITTING: u8 = 1;
+const WRITE_GATE_CANCELLED: u8 = 2;
+
+impl WriteCancelGate {
+    pub(crate) fn new() -> Self {
+        Self(AtomicU8::new(WRITE_GATE_PENDING))
+    }
+
+    /// Attempt to cancel this write before it crosses its commit boundary.
+    /// Returns `true` iff cancellation took effect (or was already cancelled)
+    /// and the write is guaranteed not to mutate the repository.
+    pub(crate) fn try_cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            WRITE_GATE_PENDING,
+            WRITE_GATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(WRITE_GATE_CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Cross the point-of-no-return before mutating the repository or ledger.
+    /// Returns `false` if this write was already cancelled.
+    pub(crate) fn try_enter_commit(&self) -> bool {
+        match self.0.compare_exchange(
+            WRITE_GATE_PENDING,
+            WRITE_GATE_COMMITTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(WRITE_GATE_COMMITTING) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == WRITE_GATE_CANCELLED
+    }
+}
+
+thread_local! {
+    static ACTIVE_WRITE_CANCEL_GATE: RefCell<Option<Arc<WriteCancelGate>>> = const { RefCell::new(None) };
+}
+
+struct WriteCancelGateScopeGuard(Option<Arc<WriteCancelGate>>);
+
+impl Drop for WriteCancelGateScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITE_CANCEL_GATE.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Bind `gate` to the current thread for the duration of `f`.
+pub(crate) fn with_write_cancel_gate<R>(gate: Arc<WriteCancelGate>, f: impl FnOnce() -> R) -> R {
+    let prev = ACTIVE_WRITE_CANCEL_GATE.with(|slot| slot.borrow_mut().replace(gate));
+    let _guard = WriteCancelGateScopeGuard(prev);
+    f()
+}
+
+fn current_write_cancel_gate() -> Option<Arc<WriteCancelGate>> {
+    ACTIVE_WRITE_CANCEL_GATE.with(|slot| slot.borrow().clone())
+}
+
+fn is_current_write_cancelled() -> bool {
+    current_write_cancel_gate().is_some_and(|gate| gate.is_cancelled())
+}
+
+fn enter_current_write_commit() -> bool {
+    current_write_cancel_gate().is_none_or(|gate| gate.try_enter_commit())
+}
+
+fn ensure_write_not_cancelled() -> Result<(), ToolInvokeError> {
+    if is_current_write_cancelled() {
+        return Err(ToolInvokeError::denied(
+            "MCP write request was cancelled before mutation",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_write_not_cancelled_and_enter_commit() -> Result<(), ToolInvokeError> {
+    if !enter_current_write_commit() {
+        return Err(ToolInvokeError::denied(
+            "MCP write request was cancelled before mutation",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn maybe_wait_debug_write_barrier() {
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {
+        if let Ok(ready_path) = std::env::var("LIBRA_MCP_TEST_WRITE_READY_FILE") {
+            let _ = std::fs::write(&ready_path, b"ready");
+        }
+        if let Ok(go_path) = std::env::var("LIBRA_MCP_TEST_WRITE_GO_FILE") {
+            let go = std::path::PathBuf::from(go_path);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !go.exists()
+                && !is_current_write_cancelled()
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    }
+}
+
+impl McpWriteSession {
     /// Execute one write tool call under the hard write deadline watchdog.
     pub fn run_write_tool(
         &self,
         tool_name: &str,
         arguments: &Value,
     ) -> Result<Value, ToolInvokeError> {
+        ensure_write_not_cancelled()?;
         let _watchdog = WriteDeadlineGuard::start(write_deadline());
         self.pinned_storage.verify_still_matches().map_err(|err| {
             ToolInvokeError::internal(format!("MCP storage root verification failed: {err}"))
@@ -330,75 +464,84 @@ impl McpWriteSession {
         let bridge_session_id = self.bridge_session_id.clone();
         let args = arguments.clone();
         let name = tool_name.to_string();
+        let cancel_gate = current_write_cancel_gate();
 
-        run_async_in_write_context(move || async move {
-            match name.as_str() {
-                "libra_checkpoint_create" => {
-                    execute_checkpoint_create(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
+        run_async_in_write_context(move || {
+            let _gate_guard = cancel_gate.map(|gate| {
+                let prev = ACTIVE_WRITE_CANCEL_GATE.with(|slot| slot.borrow_mut().replace(gate));
+                WriteCancelGateScopeGuard(prev)
+            });
+            async move {
+                let _keep_gate = _gate_guard;
+                ensure_write_not_cancelled()?;
+                match name.as_str() {
+                    "libra_checkpoint_create" => {
+                        execute_checkpoint_create(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    "libra_commit" => {
+                        execute_commit(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    "libra_workspace_claim" => {
+                        execute_workspace_claim(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    "libra_workspace_renew" => {
+                        execute_workspace_renew(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    "libra_workspace_release" => {
+                        execute_workspace_release(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    #[cfg(debug_assertions)]
+                    "libra_test_repo_write"
+                        if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") =>
+                    {
+                        execute_test_repo_write(
+                            &pinned_storage,
+                            &repository_id,
+                            &actor,
+                            &bridge_session_id,
+                            &args,
+                        )
+                        .await
+                    }
+                    other => Err(ToolInvokeError::invalid_params(format!(
+                        "unsupported MCP write tool '{other}'"
+                    ))),
                 }
-                "libra_commit" => {
-                    execute_commit(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
-                }
-                "libra_workspace_claim" => {
-                    execute_workspace_claim(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
-                }
-                "libra_workspace_renew" => {
-                    execute_workspace_renew(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
-                }
-                "libra_workspace_release" => {
-                    execute_workspace_release(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
-                }
-                #[cfg(debug_assertions)]
-                "libra_test_repo_write"
-                    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") =>
-                {
-                    execute_test_repo_write(
-                        &pinned_storage,
-                        &repository_id,
-                        &actor,
-                        &bridge_session_id,
-                        &args,
-                    )
-                    .await
-                }
-                other => Err(ToolInvokeError::invalid_params(format!(
-                    "unsupported MCP write tool '{other}'"
-                ))),
             }
         })
     }
@@ -691,6 +834,9 @@ async fn execute_checkpoint_create(
             // Re-execute deterministic checkpoint creation using stored intent
             // without incrementing quota groups a second time (AC-36).
             let _repo_lock = acquire_repo_lock_for_storage(pinned_storage)?;
+            #[cfg(debug_assertions)]
+            maybe_wait_debug_write_barrier().await;
+            ensure_write_not_cancelled_and_enter_commit()?;
             let target_oid = intent_value["bridge_params"]["target_oid"]
                 .as_str()
                 .ok_or_else(|| {
@@ -771,6 +917,7 @@ async fn execute_checkpoint_create(
     let bridge_params_str = serde_json::to_string(&bridge_params)
         .map_err(|_| ToolInvokeError::internal("failed to serialize bridge params for digest"))?;
     let params_digest = sha256_hex(bridge_params_str.as_bytes());
+    ensure_write_not_cancelled_and_enter_commit()?;
 
     admit_fresh_write_operation(
         storage,
@@ -987,6 +1134,7 @@ async fn execute_commit(
     if let Err(err) = vcs::precheck_mcp_commit_hooks() {
         return Err(ToolInvokeError::denied_reason("hooks_present", err.message));
     }
+    ensure_write_not_cancelled_and_enter_commit()?;
 
     admit_fresh_write_operation(
         storage,
@@ -1141,6 +1289,7 @@ async fn execute_test_repo_write(
     }
 
     let params_digest = sha256_hex(request_json.as_bytes());
+    ensure_write_not_cancelled()?;
     admit_fresh_write_operation(
         storage,
         &AdmitWriteInput {
@@ -1162,6 +1311,14 @@ async fn execute_test_repo_write(
         // Hold the repository write lock until the hard deadline watchdog
         // terminates the process.
         tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+    #[cfg(debug_assertions)]
+    maybe_wait_debug_write_barrier().await;
+    if !enter_current_write_commit() {
+        finalize_operation_failed(storage, &durable_op_id).await?;
+        return Err(ToolInvokeError::denied(
+            "MCP write request was cancelled before commit",
+        ));
     }
 
     let actual_head = Head::current_commit_result()
@@ -1486,6 +1643,7 @@ async fn execute_workspace_claim(
             &root_sha256,
         );
     }
+    ensure_write_not_cancelled_and_enter_commit()?;
 
     match backend_kind {
         StorageBackendKind::Redb => {
@@ -2044,6 +2202,7 @@ async fn execute_workspace_renew(
             &root_sha256,
         );
     }
+    ensure_write_not_cancelled_and_enter_commit()?;
 
     match backend_kind {
         StorageBackendKind::Redb => {
@@ -2622,6 +2781,7 @@ async fn execute_workspace_release(
             &root_sha256,
         );
     }
+    ensure_write_not_cancelled_and_enter_commit()?;
 
     match backend_kind {
         StorageBackendKind::Redb => {

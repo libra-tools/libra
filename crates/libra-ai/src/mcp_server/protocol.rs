@@ -371,12 +371,25 @@ const KNOWN_METHODS: &[&str] = &[
     "notifications/initialized",
     "notifications/cancelled",
     "ping",
+    "server/discover",
     "tools/list",
     "tools/call",
 ];
 
+/// Protocol era bound to a stateful connection (stdio).
+///
+/// `server/discover` does not commit the connection to `Modern`, so a client can
+/// probe with `server/discover` and fall back to legacy `initialize` (ADR-MC-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionEpoch {
+    Undecided,
+    Legacy,
+    Modern,
+}
+
 pub struct Session {
     pub initialized: bool,
+    pub epoch: ConnectionEpoch,
     repository_id: String,
     actor: String,
     write_session: Option<Arc<McpWriteSession>>,
@@ -386,6 +399,7 @@ impl Session {
     pub fn new() -> Self {
         Self {
             initialized: false,
+            epoch: ConnectionEpoch::Undecided,
             repository_id: "unavailable".to_string(),
             actor: DEFAULT_READONLY_ACTOR.to_string(),
             write_session: None,
@@ -396,6 +410,7 @@ impl Session {
     pub fn with_repository_id(repository_id: impl Into<String>) -> Self {
         Self {
             initialized: false,
+            epoch: ConnectionEpoch::Undecided,
             repository_id: repository_id.into(),
             actor: DEFAULT_READONLY_ACTOR.to_string(),
             write_session: None,
@@ -410,10 +425,23 @@ impl Session {
     ) -> Self {
         Self {
             initialized: false,
+            epoch: ConnectionEpoch::Undecided,
             repository_id: repository_id.into(),
             actor: actor.into(),
             write_session,
         }
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.initialized || self.epoch == ConnectionEpoch::Legacy
+    }
+
+    pub fn is_epoch_decided(&self) -> bool {
+        self.initialized || self.epoch != ConnectionEpoch::Undecided
+    }
+
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
     }
 
     pub fn actor(&self) -> &str {
@@ -431,6 +459,7 @@ impl Session {
     pub fn duplicate(&self) -> Self {
         Self {
             initialized: self.initialized,
+            epoch: self.epoch,
             repository_id: self.repository_id.clone(),
             actor: self.actor.clone(),
             write_session: self.write_session.clone(),
@@ -490,6 +519,27 @@ struct SpanFields {
     tool: Option<&'static str>,
 }
 
+/// Build the sanitized `agent.mcp.request` tracing span for raw JSON-RPC bytes
+/// received over HTTP or stdio (MC-22).
+pub(crate) fn request_span_for_bytes(
+    bytes: &[u8],
+    repository_id: &str,
+    allow_write: bool,
+) -> tracing::Span {
+    let fields = span_fields_from_bytes(bytes, allow_write);
+    let span = tracing::info_span!(
+        "agent.mcp.request",
+        method = fields.method,
+        id_hash = %fields.id_hash,
+        repository_id = %repository_id,
+        tool = tracing::field::Empty,
+    );
+    if let Some(tool) = fields.tool {
+        span.record("tool", tool);
+    }
+    span
+}
+
 /// Fields safe to put on `agent.mcp.request`. Client-controlled strings are
 /// either replaced with `unknown` or reduced to a hash prefix.
 fn span_fields(line: &InboundLine, allow_write: bool) -> SpanFields {
@@ -500,6 +550,10 @@ fn span_fields(line: &InboundLine, allow_write: bool) -> SpanFields {
             tool: None,
         };
     };
+    span_fields_from_bytes(bytes, allow_write)
+}
+
+fn span_fields_from_bytes(bytes: &[u8], allow_write: bool) -> SpanFields {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return SpanFields {
             method: "unknown",
@@ -634,32 +688,103 @@ fn handle_bytes(session: &mut Session, bytes: &[u8], rate_admitted: Option<bool>
             "MCP request is missing a method string",
         ));
     };
-    if method != "initialize" && !session.initialized {
-        return Some(jsonrpc_error(
-            id,
-            JSONRPC_INVALID_REQUEST,
-            "MCP client must call initialize before other methods",
-        ));
-    }
-    match method {
-        "initialize" => Some(handle_initialize(session, id, message.get("params"))),
-        "ping" => Some(jsonrpc_result(id, serde_json::json!({}))),
-        "tools/list" => Some(handle_tools_list(
-            session.allow_write(),
-            id,
-            message.get("params"),
-        )),
-        "tools/call" => Some(handle_tools_call(
+    let params = message.get("params");
+
+    if session.is_legacy() {
+        return Some(dispatch_legacy_method(
             session,
             id,
-            message.get("params"),
+            method,
+            params,
             rate_admitted,
-        )),
-        _ => Some(jsonrpc_error(
+        ));
+    }
+
+    if session.epoch == ConnectionEpoch::Undecided
+        && method == "initialize"
+        && super::modern::extract_meta_protocol_version(params).is_none()
+    {
+        return Some(handle_initialize(session, id, params));
+    }
+
+    // Modern (2026-07-28) path: both committed Modern connections and
+    // Undecided connections receiving any non-legacy-initialize request.
+    if let Err(error_response) = super::modern::validate_modern_meta(&id, params) {
+        return Some(error_response);
+    }
+    let response = dispatch_modern_method(session, id, method, params, rate_admitted);
+    if session.epoch == ConnectionEpoch::Undecided
+        && method != "server/discover"
+        && response.get("result").is_some()
+    {
+        session.epoch = ConnectionEpoch::Modern;
+    }
+    Some(response)
+}
+
+/// Dispatch one stateless legacy HTTP request without requiring a prior
+/// `initialize` handshake (ADR-MC-04).
+pub(crate) fn handle_stateless_legacy(
+    session: &Session,
+    id: Value,
+    method: &str,
+    params: Option<&Value>,
+    rate_admitted: Option<bool>,
+) -> Value {
+    let mut ephemeral = session.duplicate();
+    ephemeral.initialized = true;
+    ephemeral.epoch = ConnectionEpoch::Legacy;
+    dispatch_legacy_method(&mut ephemeral, id, method, params, rate_admitted)
+}
+
+/// Dispatch one stateless modern (`2026-07-28`) HTTP request after HTTP
+/// routing headers and `_meta` have been validated (ADR-MC-04, MC-14).
+pub(crate) fn handle_stateless_modern(
+    session: &Session,
+    id: Value,
+    method: &str,
+    params: Option<&Value>,
+    rate_admitted: Option<bool>,
+) -> Value {
+    dispatch_modern_method(session, id, method, params, rate_admitted)
+}
+
+fn dispatch_legacy_method(
+    session: &mut Session,
+    id: Value,
+    method: &str,
+    params: Option<&Value>,
+    rate_admitted: Option<bool>,
+) -> Value {
+    match method {
+        "initialize" => handle_initialize(session, id, params),
+        "ping" => jsonrpc_result(id, serde_json::json!({})),
+        "tools/list" => handle_tools_list(session.allow_write(), id, params, false),
+        "tools/call" => handle_tools_call(session, id, params, rate_admitted, false),
+        _ => jsonrpc_error(
             id,
             JSONRPC_METHOD_NOT_FOUND,
             "MCP method is not implemented by libra agent mcp",
-        )),
+        ),
+    }
+}
+
+fn dispatch_modern_method(
+    session: &Session,
+    id: Value,
+    method: &str,
+    params: Option<&Value>,
+    rate_admitted: Option<bool>,
+) -> Value {
+    match method {
+        "server/discover" => jsonrpc_result(id, super::modern::discover_result()),
+        "tools/list" => handle_tools_list(session.allow_write(), id, params, true),
+        "tools/call" => handle_tools_call(session, id, params, rate_admitted, true),
+        _ => jsonrpc_error(
+            id,
+            JSONRPC_METHOD_NOT_FOUND,
+            "MCP method is not implemented by libra agent mcp",
+        ),
     }
 }
 
@@ -675,10 +800,16 @@ fn handle_initialize(session: &mut Session, id: Value, params: Option<&Value>) -
         );
     }
     session.initialized = true;
+    session.epoch = ConnectionEpoch::Legacy;
     jsonrpc_result(id, initialize_result(negotiate_legacy_version(requested)))
 }
 
-fn handle_tools_list(allow_write: bool, id: Value, params: Option<&Value>) -> Value {
+fn handle_tools_list(
+    allow_write: bool,
+    id: Value,
+    params: Option<&Value>,
+    is_modern: bool,
+) -> Value {
     if params.is_some_and(|value| !value.is_object()) {
         return jsonrpc_error(
             id,
@@ -686,12 +817,13 @@ fn handle_tools_list(allow_write: bool, id: Value, params: Option<&Value>) -> Va
             "tools/list params must be a JSON object",
         );
     }
-    jsonrpc_result(
-        id,
-        serde_json::json!({
-            "tools": crate::internal::ai::mcp_server::tools::tools_list_wire_for_mode(allow_write)
-        }),
-    )
+    let tools = crate::internal::ai::mcp_server::tools::tools_list_wire_for_mode(allow_write);
+    let result = if is_modern {
+        super::modern::modern_tools_list_result(tools)
+    } else {
+        serde_json::json!({ "tools": tools })
+    };
+    jsonrpc_result(id, result)
 }
 
 fn handle_tools_call(
@@ -699,6 +831,7 @@ fn handle_tools_call(
     id: Value,
     params: Option<&Value>,
     rate_admitted: Option<bool>,
+    is_modern: bool,
 ) -> Value {
     let Some(params) = params.and_then(Value::as_object) else {
         return jsonrpc_error(
@@ -727,14 +860,17 @@ fn handle_tools_call(
     };
     let allowed = rate_admitted.unwrap_or_else(super::rate::try_acquire_tool_call);
     if !allowed {
-        return jsonrpc_result(
-            id,
-            tool_error_result(
-                "LBR-AGENT-029",
-                "MCP tool call rate limit exceeded (10 calls/s, burst 20); retry shortly",
-                true,
-            ),
+        let err_result = tool_error_result(
+            "LBR-AGENT-029",
+            "MCP tool call rate limit exceeded (10 calls/s, burst 20); retry shortly",
+            true,
         );
+        let decorated = if is_modern {
+            super::modern::decorate_modern_result(err_result)
+        } else {
+            err_result
+        };
+        return jsonrpc_result(id, decorated);
     }
     match crate::internal::ai::mcp_server::tools::call_tool_with_context(
         name,
@@ -743,7 +879,12 @@ fn handle_tools_call(
         session.write_session().map(Arc::as_ref),
     ) {
         Ok(outcome) => {
-            let response = jsonrpc_result(id, outcome);
+            let decorated = if is_modern {
+                super::modern::decorate_modern_result(outcome)
+            } else {
+                outcome
+            };
+            let response = jsonrpc_result(id, decorated);
             if let Some(finalize_fn) = crate::internal::ai::mcp_server::tools::finalize_fn_for_tool(
                 name,
                 session.allow_write(),
@@ -752,18 +893,18 @@ fn handle_tools_call(
                     finalize_fn(env_outcome, structured, &arguments);
                 })
             } else {
-                response
+                super::output::finalize_tool_result(response)
             }
         }
         Err(message) => jsonrpc_error(id, JSONRPC_INVALID_PARAMS, &message),
     }
 }
 
-fn request_id(message: &Map<String, Value>) -> Value {
+pub(crate) fn request_id(message: &Map<String, Value>) -> Value {
     message.get("id").cloned().unwrap_or(Value::Null)
 }
 
-fn request_id_checked(message: &Map<String, Value>) -> Result<Value, Value> {
+pub(crate) fn request_id_checked(message: &Map<String, Value>) -> Result<Value, Value> {
     match message.get("id") {
         Some(id @ (Value::Null | Value::String(_) | Value::Number(_))) => Ok(id.clone()),
         Some(_) => Err(jsonrpc_error(

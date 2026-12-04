@@ -264,17 +264,14 @@ printf 'Subject\n' | libra commit -F -
 
 ### `-S[<keyid>]` / `--gpg-sign[=<keyid>]`
 
-Force signing with the configured signing source (the generated repository
-vault key, an imported OpenPGP key, or SSH signing when `gpg.format=ssh`), even
-when `commit.gpgSign=false` or `vault.signing=false`. Signing fails closed if
-that key cannot be unlocked or configured. Attached `-S<keyid>` and
+Force signing with the configured signing backend (`gpg.format=ssh` via
+`gpg.ssh.program`, external OpenPGP via `gpg.program`, or the repository vault
+PGP key when `gpg.program` is unset), even when `commit.gpgSign=false` or
+`vault.signing=false`. Signing fails closed if that key or signing program
+cannot be unlocked, configured, or executed. Attached `-S<keyid>` and
 `--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and `--gpg-sign` do not
 consume a following separated argument (so `-S <path>` leaves `<path>` as a
-positional pathspec). When `<keyid>` is given under `openpgp`, Libra selects
-among the repository's existing signing keys (vault-generated key and ADR-VG-12
-imported key) by full fingerprint or 16-hex long key id (case-insensitive); an
-unknown `<keyid>` fails closed with `LBR-AUTH-001` instead of falling back to
-the default key.
+positional pathspec). If combined with `--no-gpg-sign`, the last flag wins.
 
 `gpg.format` (read lazily via the strict `-c` → local → global → system cascade
 only when signing is active) is **case-sensitive** (matching Git): only exact
@@ -282,8 +279,47 @@ lowercase `openpgp`, `ssh`, and `x509` are recognized. `x509` is refused with
 `LBR-UNSUPPORTED-001`, invalid casing (such as `OpEnPgP`) or unknown values
 fail closed with `LBR-CLI-002` (`invalid value for 'gpg.format': '<value>'`),
 and `ssh` routes to SSH signing without ever falling back to vault OpenPGP.
-When signing is not active, `gpg.format` is not read. If combined with
-`--no-gpg-sign`, the last flag wins.
+When signing is not active, `gpg.format` is not read.
+
+- **OpenPGP with `gpg.program`:** When `gpg.format` is unset or `openpgp` and
+  `gpg.program` is configured (resolved via the strict `-c` → local → global →
+  system cascade with leading `~/` expanded against `$HOME`), Libra signs by
+  invoking `<prog> --status-fd=2 -bsau <key>` with the exact unsigned commit
+  payload on stdin. `<key>` follows Git's precedence: `-S<keyid>` >
+  `user.signingkey` > committer identity (`Name <email>`). Signing succeeds
+  only when the program exits `0`, emits a standalone `[GNUPG:] SIG_CREATED `
+  status line on stderr (at line start), and writes a non-empty valid UTF-8
+  `-----BEGIN PGP SIGNATURE-----` block to stdout (rejecting empty or non-PGP
+  stdout is an intentional Libra fail-closed hardening beyond Git). Any failure
+  aborts with `LBR-AUTH-001` including the program's stderr and leaves `HEAD`,
+  index, and refs unchanged. Verification (`verify_commit_signature` and
+  `merge --verify-signatures`) invokes `<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`,
+  requires exit `0` and a single `[GNUPG:] GOODSIG` status line, extracts
+  `TRUST_*`, and removes all temporary signature files on both success and
+  failure.
+- **OpenPGP vault fallback:** When `gpg.program` is unset, Libra signs with the
+  repository's vault PGP keys (vault-generated key or ADR-VG-12 imported key).
+  When `<keyid>` is given, Libra selects among existing repository signing keys
+  by full fingerprint or 16-hex long key id (case-insensitive) and fails closed
+  with `LBR-AUTH-001` if no key matches.
+- **SSH signing (`gpg.format=ssh`):** Invokes `gpg.ssh.program` (default
+  `ssh-keygen`, `~/` expanded) with `-Y sign -n git` and writes a
+  `-----BEGIN SSH SIGNATURE-----` block into `gpgsig`, removing all private
+  staging files in `TMPDIR` on both success and failure. Signing accepts
+  `-S"key::<pubkey>"` or `-S"ssh-... <pubkey>"` (routed through `ssh-agent`
+  with `-U`) or a private key file path in `user.signingkey` (no agent
+  required). If neither `-S<key>` nor `user.signingkey` is configured, commit
+  fails closed with `LBR-AUTH-001` naming `user.signingkey`; if a literal/public
+  key is used without `SSH_AUTH_SOCK`, commit fails closed with `LBR-AUTH-001`
+  naming `ssh-agent` without falling back to vault PGP. Non-zero exit from
+  `gpg.ssh.program` fails closed with `LBR-AUTH-001` even if a `.sig` file was
+  created. SSH signature verification dispatches on `-----BEGIN SSH SIGNATURE-----`
+  headers via `gpg.ssh.allowedSignersFile` (`-Y find-principals` + `-Y verify -n git`
+  → `fully`; unknown signer or nonexistent configured allowed-signers file →
+  `-Y check-novalidate` → `undefined`; unset `gpg.ssh.allowedSignersFile` fails
+  closed without invoking `ssh-keygen`), passing `-Overify-time=%Y%m%d%H%M%S`
+  formatted from the committer timestamp in the local timezone so
+  `valid-before`/`valid-after` evaluate at commit time.
 
 ### `--long`
 
@@ -947,7 +983,7 @@ documented explicitly because post hooks are otherwise advisory.
 | Auto-stage tracked | `git commit -a` | N/A (automatic tracking) | `libra commit -a` |
 | Allow empty commit | `git commit --allow-empty` | `jj commit --allow-empty` | `libra commit --allow-empty` |
 | Signoff trailer | `git commit -s` / `--signoff` | N/A | `libra commit -s` / `--signoff` |
-| GPG sign commit | `git commit -S` (manual GPG) | N/A (no signing) | Automatic with the configured source; `-S` forces signing |
+| GPG / SSH sign commit | `git commit -S` (`gpg.program` / `gpg.format=ssh`) | N/A (no signing) | Opt-in (`-S`, `commit.gpgSign=true`, or `vault.signing=true`); supports vault PGP, external `gpg.program`, and `gpg.format=ssh` |
 | Override author | `git commit --author="..."` | N/A | `libra commit --author="..."` |
 | Author date | `git commit --date=<date>` | N/A | `libra commit --date <date>` |
 | Conventional check | External tool (commitlint) | N/A | `libra commit --conventional` |

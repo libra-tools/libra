@@ -32,9 +32,18 @@ impl CliFixture {
         }
     }
 
+    fn global_db(&self) -> PathBuf {
+        self.home.join(".libra").join("config.db")
+    }
+
+    fn system_db(&self) -> PathBuf {
+        self.home.join(".libra").join("system-config.db")
+    }
+
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let config_home = self.home.join(".config");
-        let global_db = self.home.join(".libra").join("config.db");
+        let global_db = self.global_db();
+        let system_db = self.system_db();
         fs::create_dir_all(&config_home).expect("create isolated config dir");
         let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
         command
@@ -46,6 +55,7 @@ impl CliFixture {
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LIBRA_TEST", "1")
             .env("LANG", "C")
             .env("LC_ALL", "C");
@@ -1569,6 +1579,135 @@ fn applypatch_msg_hook_edits_message_and_gates() {
     let _ = tip;
 }
 
+/// Regression: `am --signoff` must keep the requested `Signed-off-by` trailer
+/// even when `applypatch-msg` rewrites the commit message (including if the
+/// hook strips the trailer), without duplicating an intact trailing signoff.
+#[cfg(unix)]
+#[test]
+fn applypatch_msg_hook_edit_preserves_am_signoff_without_duplication() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = one_patch_series(&fixture);
+    let path = patch.to_str().expect("utf8 patch");
+    let base = fixture.rev_parse("HEAD");
+
+    // 1. Hook rewrites the message and strips the pre-populated signoff line:
+    // commit creation must still ensure the requested `Signed-off-by` trailer.
+    install_hook(
+        &fixture,
+        "applypatch-msg",
+        "#!/bin/sh\nprintf 'Rewritten subject\\n\\nRewritten body without trailer\\n' > \"$1\"\n",
+    );
+    let out = fixture.run(&fixture.repo, &["am", "--signoff", path]);
+    assert_success(&["am", "--signoff", "strip-hook"], &out);
+    let log = fixture.success(&fixture.repo, &["log", "-1", "--format=%B"]);
+    let msg = String::from_utf8_lossy(&log.stdout);
+    assert!(msg.contains("Rewritten subject"), "hook edit kept: {msg}");
+    assert_eq!(
+        msg.matches("Signed-off-by:").count(),
+        1,
+        "requested --signoff must be present exactly once after hook rewrite: {msg}"
+    );
+
+    // 2. Hook edits the subject while keeping the trailing `Signed-off-by`
+    // intact: commit creation must NOT duplicate the trailer.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    install_hook(
+        &fixture,
+        "applypatch-msg",
+        "#!/bin/sh\nbody=$(cat \"$1\")\nprintf 'Prefix: %s\\n' \"$body\" > \"$1\"\n",
+    );
+    let out2 = fixture.run(&fixture.repo, &["am", "--signoff", path]);
+    assert_success(&["am", "--signoff", "keep-hook"], &out2);
+    let log2 = fixture.success(&fixture.repo, &["log", "-1", "--format=%B"]);
+    let msg2 = String::from_utf8_lossy(&log2.stdout);
+    assert!(msg2.contains("Prefix: "), "hook subject edit kept: {msg2}");
+    assert_eq!(
+        msg2.matches("Signed-off-by:").count(),
+        1,
+        "intact trailing signoff must not be duplicated: {msg2}"
+    );
+}
+
+/// Regression: when `am -3` hits a content conflict on a patch that also
+/// changes the file's mode (`100644` -> `100755`), stage 1/2 keep `100644`
+/// while stage 3 preserves the incoming `100755` mode in the unmerged index.
+#[test]
+fn am_3way_conflict_preserves_incoming_mode_in_stage_3() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file(
+        "script.sh",
+        "line1\nline2\nline3\nline4\nline5\n",
+        "base script",
+    );
+
+    // Create a genuine patch that changes BOTH content and mode (100644 -> 100755).
+    fs::write(
+        fixture.repo.join("script.sh"),
+        "line1\nline2\ntheirs-line3\nline4\nline5\n",
+    )
+    .expect("write theirs");
+    fixture.success(&fixture.repo, &["add", "script.sh"]);
+    fixture.success(&fixture.repo, &["update-index", "--chmod=+x", "script.sh"]);
+    fixture.success(&fixture.repo, &["commit", "-m", "chmod and edit"]);
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 1);
+    let patch_text = fs::read_to_string(&patches[0]).expect("read formatted patch");
+    assert!(
+        patch_text.contains("old mode 100644") && patch_text.contains("new mode 100755"),
+        "formatted patch must carry mode change headers:\n{patch_text}"
+    );
+
+    // Reset to base and make a conflicting local edit while keeping mode 100644.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file(
+        "script.sh",
+        "line1\nline2\nours-line3\nline4\nline5\n",
+        "ours conflict",
+    );
+
+    let out = fixture.run(
+        &fixture.repo,
+        &["am", "-3", patches[0].to_str().expect("utf8 patch")],
+    );
+    assert!(
+        !out.status.success(),
+        "conflicting chmod patch must pause on 3-way conflict"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("three-way merge left conflicts"),
+        "expected 3-way conflict pause, got stderr:\n{stderr}"
+    );
+
+    let stages = String::from_utf8_lossy(
+        &fixture
+            .success(&fixture.repo, &["ls-files", "--stage", "script.sh"])
+            .stdout,
+    )
+    .into_owned();
+    let stage_modes: Vec<(u8, String)> = stages
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let mode = parts.next()?.to_string();
+            let _oid = parts.next()?;
+            let stage: u8 = parts.next()?.parse().ok()?;
+            Some((stage, mode))
+        })
+        .collect();
+    assert_eq!(
+        stage_modes,
+        vec![
+            (1, "100644".to_string()),
+            (2, "100644".to_string()),
+            (3, "100755".to_string()),
+        ],
+        "expected stage 1=100644, stage 2=100644, stage 3=100755; got:\n{stages}"
+    );
+}
+
 /// `pre-applypatch` gates the commit AFTER the worktree write; removing
 /// the hook lets `--continue` finish the paused mail.
 #[test]
@@ -1788,8 +1927,10 @@ fn conflict_continue_with_nothing_staged_errors_instead_of_reclobbering() {
     let out = fixture.run(&fixture.repo, &["am", "-3", path]);
     assert!(!out.status.success(), "conflicting mail pauses");
 
-    // "Resolve" by restoring the exact HEAD content (nothing to stage).
-    fixture.success(&fixture.repo, &["restore", "file.txt"]);
+    // "Resolve" by taking our exact HEAD content and staging it (clearing
+    // the unmerged conflict stages so nothing differs from HEAD).
+    fixture.success(&fixture.repo, &["restore", "--ours", "file.txt"]);
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
     let retry = fixture.run(&fixture.repo, &["am", "--continue"]);
     assert!(!retry.status.success(), "nothing staged is an error");
     let stderr = String::from_utf8_lossy(&retry.stderr);
@@ -2442,4 +2583,2871 @@ fn failed_apply_exits_128_consistently() {
         dirty_stderr.contains("LBR-CONFLICT-002"),
         "dirty worktree must report LBR-CONFLICT-002, got:\n{dirty_stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #547 Phase-1 Core Cards (AM-01, AM-03, AM-04, AM-05, AM-06, AM-07,
+// AM-09, AM-10)
+// ---------------------------------------------------------------------------
+
+impl CliFixture {
+    /// Run `libra` with `input` piped to stdin, tolerating `BrokenPipe` when
+    /// the child closes stdin early (e.g. after hitting the 64 MiB cap).
+    fn run_stdin_allow_broken_pipe(&self, cwd: &Path, args: &[&str], input: &[u8]) -> Output {
+        use std::{
+            io::{ErrorKind, Write},
+            process::Stdio,
+        };
+
+        let mut command = self.command(cwd, args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn libra with stdin");
+        if let Some(mut stdin) = child.stdin.take()
+            && let Err(err) = stdin.write_all(input)
+        {
+            assert_eq!(
+                err.kind(),
+                ErrorKind::BrokenPipe,
+                "unexpected stdin write error: {err}"
+            );
+        }
+        child.wait_with_output().expect("wait for libra")
+    }
+
+    /// Run `libra` while holding the write end of a piped stdin OPEN (never
+    /// writing EOF) until the child exits. Proves resume verbs never block
+    /// waiting on stdin.
+    fn run_with_open_stdin_pipe(&self, cwd: &Path, args: &[&str]) -> Output {
+        use std::{
+            io::Read,
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+
+        let mut command = self.command(cwd, args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn libra with open stdin pipe");
+        // Keep `_open_stdin` alive until the child has exited so any read from
+        // stdin would deadlock until timeout.
+        let _open_stdin = child.stdin.take().expect("stdin piped");
+        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "command `{}` hung waiting on open stdin pipe",
+                    args.join(" ")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(_open_stdin);
+        let stdout = stdout_thread.join().expect("join stdout");
+        let stderr = stderr_thread.join().expect("join stderr");
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn exec_sqlite_sql(db_path: &Path, sql: &str) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime");
+    rt.block_on(async {
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let conn = Database::connect(&url).await.expect("connect sqlite");
+        conn.execute_raw(Statement::from_string(conn.get_database_backend(), sql))
+            .await
+            .expect("execute sqlite sql");
+        conn.close().await.expect("close sqlite");
+    });
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn query_sqlite_single_string(db_path: &Path, sql: &str) -> String {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime");
+    rt.block_on(async {
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let conn = Database::connect(&url).await.expect("connect sqlite");
+        let row = conn
+            .query_one_raw(Statement::from_string(conn.get_database_backend(), sql))
+            .await
+            .expect("query sqlite")
+            .expect("expected row");
+        let value: String = row.try_get_by_index(0).expect("string column");
+        conn.close().await.expect("close sqlite");
+        value
+    })
+}
+
+fn format_mail(subject: &str, body: &str, diff: &str) -> String {
+    let mut out = format!(
+        "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n\
+From: Mail Author <mail-author@example.com>\n\
+Date: Tue, 14 Jul 2026 10:00:00 +0800\n\
+Subject: [PATCH] {subject}\n\
+Content-Type: text/plain; charset=UTF-8\n\
+\n"
+    );
+    if !body.is_empty() {
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str("---\n");
+    out.push_str(diff);
+    if !diff.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn assert_no_am_state(fixture: &CliFixture) {
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--abort"]),
+        "no am operation",
+    );
+}
+
+fn setup_disjoint_three_way() -> (CliFixture, PathBuf) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = three_way_fixture(
+        &fixture,
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+    );
+    (fixture, patch)
+}
+
+// ===========================================================================
+// AM-01: am.threeWay config cascade & -3/--3way/--no-3way
+// ===========================================================================
+
+#[test]
+fn am01_no3way_config_effective() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "true"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "--no-3way", path]);
+    assert_failure(&out, "does not apply");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read file"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "--no-3way must suppress am.threeWay=true"
+    );
+}
+
+#[test]
+fn am01_no3way_config_override() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "true"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "--no-3way", path]);
+    assert_failure(&out, "does not apply");
+    let status = stdout_trim(&fixture.success(&fixture.repo, &["status"]));
+    assert!(
+        status.contains("middle of an am operation"),
+        "failed apply must leave a resumable session: {status}"
+    );
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am01_last_positive_wins() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "--no-3way", "--3way", path]);
+    assert_success(&["am", "--no-3way", "--3way"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am01_last_negative_wins() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "--3way", "--no-3way", path]);
+    assert_failure(&out, "does not apply");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read untouched"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n"
+    );
+}
+
+#[test]
+fn am01_config_true_enables() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "true"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", path]);
+    assert_success(&["am"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am01_default_off() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", path]);
+    assert_failure(&out, "does not apply");
+}
+
+#[test]
+fn am01_saved_value_survives_reload() {
+    // Part 1: started with am.threeWay=true, paused on mail 1, flipped config to false,
+    // mail 2 still uses saved three_way=true.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        "base",
+    );
+    fixture.commit_file("stop.txt", "mail1\n", "mail 1");
+    fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nEIGHT\nnine\n",
+        "mail 2",
+    );
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 2);
+
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("stop.txt", "diverged\n", "diverge stop");
+    fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "diverge file",
+    );
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "true"]);
+
+    let p1 = patches[0].to_str().expect("p1");
+    let p2 = patches[1].to_str().expect("p2");
+    let paused = fixture.run(&fixture.repo, &["am", p1, p2]);
+    assert!(!paused.status.success(), "mail 1 must pause");
+
+    // Mutate config while paused; saved series state must win.
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "false"]);
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n",
+        "saved three_way=true must survive reload despite config flip to false"
+    );
+
+    // Part 2: started with --no-3way, paused on mail 1, flipped config to true,
+    // mail 2 still uses saved three_way=false.
+    let fixture2 = CliFixture::new();
+    fixture2.init_repo();
+    let base2 = fixture2.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        "base",
+    );
+    fixture2.commit_file("stop.txt", "mail1\n", "mail 1");
+    fixture2.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nEIGHT\nnine\n",
+        "mail 2",
+    );
+    let patches2 = fixture2.format_series(&base2);
+    fixture2.success(&fixture2.repo, &["reset", "--hard", &base2]);
+    fixture2.commit_file("stop.txt", "diverged\n", "diverge stop");
+    fixture2.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "diverge file",
+    );
+    let p1_2 = patches2[0].to_str().expect("p1");
+    let p2_2 = patches2[1].to_str().expect("p2");
+    assert!(
+        !fixture2
+            .run(&fixture2.repo, &["am", "--no-3way", p1_2, p2_2])
+            .status
+            .success()
+    );
+
+    fixture2.success(&fixture2.repo, &["config", "set", "am.threeWay", "true"]);
+    let skipped = fixture2.run(&fixture2.repo, &["am", "--skip"]);
+    assert_failure(&skipped, "does not apply");
+}
+
+#[test]
+fn am01_invalid_config_rejected() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "maybe"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", path]);
+    assert_failure(&out, "invalid boolean config value");
+}
+
+#[test]
+fn am01_invalid_config_no_state() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "maybe"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", path]);
+    assert_failure(&out, "invalid boolean config value");
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am01_no3way_patch_fails() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = three_way_fixture(
+        &fixture,
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nCHANGED-EIGHT\nnine\n",
+    );
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", "true"]);
+    let path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "--no-3way", path]);
+    assert_failure(&out, "does not apply");
+    let content = fs::read_to_string(fixture.repo.join("file.txt")).expect("read file");
+    assert!(
+        !content.contains("<<<<<<<"),
+        "--no-3way must not write three-way conflict markers: {content}"
+    );
+}
+
+#[test]
+fn am01_config_three_tier_precedence() {
+    // 1. System=true only -> fallback to system enables three-way.
+    let (f_sys, p_sys) = setup_disjoint_three_way();
+    f_sys.success(
+        &f_sys.repo,
+        &["config", "set", "--system", "am.threeWay", "true"],
+    );
+    f_sys.success(&f_sys.repo, &["am", p_sys.to_str().expect("p")]);
+
+    // 2. Global=false overrides System=true.
+    let (f_glb, p_glb) = setup_disjoint_three_way();
+    f_glb.success(
+        &f_glb.repo,
+        &["config", "set", "--system", "am.threeWay", "true"],
+    );
+    f_glb.success(
+        &f_glb.repo,
+        &["config", "set", "--global", "am.threeWay", "false"],
+    );
+    assert_failure(
+        &f_glb.run(&f_glb.repo, &["am", p_glb.to_str().expect("p")]),
+        "does not apply",
+    );
+
+    // 3. Local=true overrides Global=false and System=false.
+    let (f_loc, p_loc) = setup_disjoint_three_way();
+    f_loc.success(
+        &f_loc.repo,
+        &["config", "set", "--system", "am.threeWay", "false"],
+    );
+    f_loc.success(
+        &f_loc.repo,
+        &["config", "set", "--global", "am.threeWay", "false"],
+    );
+    f_loc.success(&f_loc.repo, &["config", "set", "am.threeWay", "true"]);
+    f_loc.success(&f_loc.repo, &["am", p_loc.to_str().expect("p")]);
+
+    // 4. Local=false overrides Global=true and System=true.
+    let (f_loc_off, p_loc_off) = setup_disjoint_three_way();
+    f_loc_off.success(
+        &f_loc_off.repo,
+        &["config", "set", "--system", "am.threeWay", "true"],
+    );
+    f_loc_off.success(
+        &f_loc_off.repo,
+        &["config", "set", "--global", "am.threeWay", "true"],
+    );
+    f_loc_off.success(&f_loc_off.repo, &["config", "set", "am.threeWay", "false"]);
+    assert_failure(
+        &f_loc_off.run(&f_loc_off.repo, &["am", p_loc_off.to_str().expect("p")]),
+        "does not apply",
+    );
+}
+
+#[test]
+fn am01_config_case_insensitive() {
+    for key in ["am.threeway", "AM.THREEWAY", "Am.ThReEwAy"] {
+        let (fixture, patch) = setup_disjoint_three_way();
+        fixture.success(&fixture.repo, &["config", "set", key, "true"]);
+        let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+        assert_success(&["am", key], &out);
+    }
+}
+
+#[test]
+fn am01_config_local_global_error_propagates() {
+    // 1. Corrupt global config DB must propagate error and claim no state.
+    let (fixture, patch) = setup_disjoint_three_way();
+    let global_db = fixture.global_db();
+    fs::create_dir_all(global_db.parent().expect("global parent")).expect("mkdir");
+    fs::write(&global_db, b"not a valid sqlite database file").expect("corrupt global db");
+
+    let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+    assert!(
+        !out.status.success(),
+        "corrupt global config DB must fail am startup"
+    );
+    assert_no_am_state(&fixture);
+
+    // 2. Undecryptable local encrypted am.threeWay entry must propagate error and claim no state.
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let (fixture2, patch2) = setup_disjoint_three_way();
+        exec_sqlite_sql(
+            &fixture2.repo.join(".libra/libra.db"),
+            "INSERT INTO config_kv (key, value, encrypted) VALUES ('am.threeWay', 'not-valid-ciphertext', 1)",
+        );
+        let out2 = fixture2.run(&fixture2.repo, &["am", patch2.to_str().expect("p")]);
+        assert!(
+            !out2.status.success(),
+            "undecryptable local config entry must fail am startup"
+        );
+        assert_no_am_state(&fixture2);
+    }
+}
+
+#[test]
+fn am01_config_unreadable_system_skipped() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let system_db = fixture.system_db();
+    fs::create_dir_all(system_db.parent().expect("system parent")).expect("mkdir");
+    fs::write(&system_db, b"corrupt system sqlite bytes").expect("corrupt system db");
+
+    let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+    assert_success(&["am"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read file"),
+        "from mail\n"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn am01_config_future_global_schema_skipped() {
+    // Future global schema DB with am.threeWay=false is skipped with warning,
+    // falling back to system am.threeWay=true so three-way succeeds!
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "--system", "am.threeWay", "true"],
+    );
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "--global", "am.threeWay", "false"],
+    );
+    exec_sqlite_sql(
+        &fixture.global_db(),
+        "INSERT INTO configuration_schema_versions (version, name, applied_at) VALUES (9999999999, 'future', 'fixture')",
+    );
+
+    let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+    assert_success(&["am"], &out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ignoring global config") || stderr.contains("schema"),
+        "expected future-schema warning on stderr, got:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am01_config_bool_aliases_and_numeric() {
+    for truthy in ["yes", "YES", "on", "ON", "1"] {
+        let (fixture, patch) = setup_disjoint_three_way();
+        fixture.success(&fixture.repo, &["config", "set", "am.threeWay", truthy]);
+        let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+        assert_success(&["am", truthy], &out);
+    }
+    for falsy in ["no", "NO", "off", "OFF", "0"] {
+        let (fixture, patch) = setup_disjoint_three_way();
+        fixture.success(&fixture.repo, &["config", "set", "am.threeWay", falsy]);
+        let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+        assert_failure(&out, "does not apply");
+    }
+}
+
+#[test]
+fn am01_config_empty_value_rejected() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    fixture.success(&fixture.repo, &["config", "set", "am.threeWay", ""]);
+    let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+    assert_failure(&out, "invalid boolean config value");
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am01_config_int_suffixes_and_whitespace() {
+    for truthy in ["2", "-1", "1k", "1m", "  YeS  ", "  1K  "] {
+        let (fixture, patch) = setup_disjoint_three_way();
+        fixture.success(
+            &fixture.repo,
+            &["config", "set", "am.threeWay", "--", truthy],
+        );
+        let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+        assert_success(&["am", truthy], &out);
+    }
+    for falsy in ["0k", "  0K  ", "  oFf  "] {
+        let (fixture, patch) = setup_disjoint_three_way();
+        fixture.success(&fixture.repo, &["config", "set", "am.threeWay", falsy]);
+        let out = fixture.run(&fixture.repo, &["am", patch.to_str().expect("p")]);
+        assert_failure(&out, "does not apply");
+    }
+    let (fixture_bad, patch_bad) = setup_disjoint_three_way();
+    fixture_bad.success(&fixture_bad.repo, &["config", "set", "am.threeWay", "1x"]);
+    let out_bad = fixture_bad.run(&fixture_bad.repo, &["am", patch_bad.to_str().expect("p")]);
+    assert_failure(&out_bad, "invalid boolean config value");
+    assert_no_am_state(&fixture_bad);
+}
+
+// ===========================================================================
+// AM-03 (incl. merged AM-13): implicit stdin & resume never re-reads stdin
+// ===========================================================================
+
+#[test]
+fn am03_implicit_stdin_threeway() {
+    let (fixture, patch) = setup_disjoint_three_way();
+    let bytes = fs::read(&patch).expect("read patch");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am", "-3"], &bytes);
+    assert_success(&["am", "-3"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am03_implicit_stdin_default() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let bytes = fs::read(&patch).expect("read patch");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], &bytes);
+    assert_success(&["am"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read applied"),
+        "from mail\n"
+    );
+}
+
+#[test]
+fn am03_explicit_dash_regression() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let bytes = fs::read(&patch).expect("read patch");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am", "-"], &bytes);
+    assert_success(&["am", "-"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read applied"),
+        "from mail\n"
+    );
+}
+
+#[test]
+fn am03_explicit_file_regression() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+
+    let out = fixture.am(&[patch]);
+    assert_success(&["am"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read applied"),
+        "from mail\n"
+    );
+}
+
+#[test]
+fn am03_empty_stdin_rejected() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], b"");
+    assert!(!out.status.success(), "empty stdin must fail");
+}
+
+#[test]
+fn am03_stdin_limit_rejected() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let oversized = vec![b'a'; 64 * 1024 * 1024 + 1024];
+    let out = fixture.run_stdin_allow_broken_pipe(&fixture.repo, &["am"], &oversized);
+    assert_failure(&out, "exceeds the 64 MiB limit");
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am03_resume_does_not_read_stdin() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("file.txt", "local\n", "local divergence");
+    assert_failure(&fixture.am(&[patch]), "patch failed");
+
+    // With stdin pipe held OPEN and never closed, --abort must complete promptly.
+    let out = fixture.run_with_open_stdin_pipe(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &out);
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am03_stdin_mbox_order() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let (mbox, _base) = fixture.two_message_mbox();
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], mbox.as_bytes());
+    assert_success(&["am"], &out);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read result"),
+        "base\nfirst\nsecond\n"
+    );
+    let log = stdout_trim(&fixture.success(&fixture.repo, &["log", "-2", "--pretty=%s"]));
+    let subjects: Vec<&str> = log.lines().collect();
+    assert_eq!(subjects, vec!["mbox second change", "mbox first change"]);
+}
+
+#[test]
+fn am13_stdin_non_utf8_rejected() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], &[0xff, 0xfe, 0x80, b'\n']);
+    assert_failure(&out, "not valid UTF-8");
+}
+
+#[test]
+fn am13_stdin_malformed_rejected() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let out = fixture.run_stdin(
+        &fixture.repo,
+        &["am"],
+        b"From: A <a@b>\nDate: Tue, 14 Jul 2026 10:00:00 +0800\nSubject: bad\n\nno diff\n",
+    );
+    assert!(!out.status.success(), "malformed stdin mail must fail");
+}
+
+#[test]
+fn am13_stdin_continue_no_reread() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("file.txt", "local\n", "local divergence");
+    let bytes = fs::read(&patch).expect("read patch");
+
+    assert_failure(
+        &fixture.run_stdin(&fixture.repo, &["am"], &bytes),
+        "patch failed",
+    );
+    fs::write(fixture.repo.join("file.txt"), "resolved\n").expect("write resolved");
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
+
+    let cont = fixture.run_with_open_stdin_pipe(&fixture.repo, &["am", "--continue"]);
+    assert_success(&["am", "--continue"], &cont);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read resolved"),
+        "resolved\n"
+    );
+}
+
+#[test]
+fn am13_stdin_skip_no_reread() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("file.txt", "base\n", "base");
+    fixture.commit_file("file.txt", "mail1\n", "mail 1");
+    fixture.commit_file("other.txt", "mail2\n", "mail 2");
+    let patches = fixture.format_series(&base);
+    let mbox: String = patches
+        .iter()
+        .map(|p| fs::read_to_string(p).expect("read mail"))
+        .collect();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("file.txt", "local\n", "local");
+
+    assert_failure(
+        &fixture.run_stdin(&fixture.repo, &["am"], mbox.as_bytes()),
+        "patch failed",
+    );
+    let skip = fixture.run_with_open_stdin_pipe(&fixture.repo, &["am", "--skip"]);
+    assert_success(&["am", "--skip"], &skip);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("other.txt")).expect("read other"),
+        "mail2\n"
+    );
+}
+
+#[test]
+fn am13_stdin_abort_no_reread() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let local = fixture.commit_file("file.txt", "local\n", "local divergence");
+    let bytes = fs::read(&patch).expect("read patch");
+
+    assert_failure(
+        &fixture.run_stdin(&fixture.repo, &["am"], &bytes),
+        "patch failed",
+    );
+    let abort = fixture.run_with_open_stdin_pipe(&fixture.repo, &["am", "--abort"]);
+    assert_success(&["am", "--abort"], &abort);
+    assert_eq!(fixture.rev_parse("HEAD"), local);
+}
+
+#[test]
+fn am13_stdin_non_utf8_no_state() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    assert_failure(
+        &fixture.run_stdin(&fixture.repo, &["am"], &[0xff, 0xfe]),
+        "not valid UTF-8",
+    );
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am13_stdin_malformed_no_state() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], b"not a valid mail at all\n");
+    assert!(!out.status.success(), "malformed stdin must fail");
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am13_stdin_empty_no_state() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let out = fixture.run_stdin(&fixture.repo, &["am"], b"");
+    assert!(!out.status.success(), "empty stdin must fail");
+    assert_no_am_state(&fixture);
+}
+
+// ===========================================================================
+// AM-04 (incl. merged AM-14): detached HEAD lifecycle & conflict index stages
+// ===========================================================================
+
+fn setup_no_dir_rename_detached() -> CliFixture {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fs::create_dir_all(fixture.repo.join("y")).expect("mkdir y");
+    fs::write(fixture.repo.join("y/a"), "alpha\n").expect("write y/a");
+    fs::write(fixture.repo.join("y/b"), "beta\n").expect("write y/b");
+    fixture.success(&fixture.repo, &["add", "y/a", "y/b"]);
+    fixture.success(&fixture.repo, &["commit", "-m", "base y/a y/b"]);
+    let base = fixture.rev_parse("HEAD");
+
+    // Side 1 (patch): adds y/c onto base.
+    fixture.commit_file("y/c", "gamma\n", "add y/c");
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 1);
+
+    // Side 2 (HEAD, detached): renames y/a -> x/a and y/b -> x/b.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fs::create_dir_all(fixture.repo.join("x")).expect("mkdir x");
+    fixture.success(&fixture.repo, &["mv", "y/a", "x/a"]);
+    fixture.success(&fixture.repo, &["mv", "y/b", "x/b"]);
+    fixture.success(&fixture.repo, &["commit", "-m", "rename y to x"]);
+    let renamed_tip = fixture.rev_parse("HEAD");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &renamed_tip]);
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "-3", patches[0].to_str().expect("utf8 patch")],
+    );
+    fixture
+}
+
+#[test]
+fn am04_detached_conflict_index() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = three_way_fixture(
+        &fixture,
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nCHANGED-EIGHT\nnine\n",
+    );
+    let main_tip = fixture.rev_parse("HEAD");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &main_tip]);
+
+    let out = fixture.run(
+        &fixture.repo,
+        &["am", "-3", patch.to_str().expect("utf8 patch")],
+    );
+    assert_failure(&out, "three-way merge left conflicts");
+
+    let unmerged = stdout_trim(&fixture.success(&fixture.repo, &["ls-files", "-u"]));
+    let stages: Vec<&str> = unmerged
+        .lines()
+        .filter(|line| line.ends_with("\tfile.txt"))
+        .map(|line| {
+            line.split_whitespace()
+                .nth(2)
+                .expect("stage column in ls-files -u")
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        vec!["1", "2", "3"],
+        "detached -3 conflict must populate index stages 1/2/3:\n{unmerged}"
+    );
+}
+
+#[test]
+fn am04_detached_continue_head() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = three_way_fixture(
+        &fixture,
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nCHANGED-EIGHT\nnine\n",
+    );
+    let start_tip = fixture.rev_parse("HEAD");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &start_tip]);
+
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &["am", "-3", patch.to_str().expect("utf8 patch")],
+        ),
+        "three-way merge left conflicts",
+    );
+    fs::write(
+        fixture.repo.join("file.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nRESOLVED\nnine\n",
+    )
+    .expect("resolve");
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+
+    let new_head = fixture.rev_parse("HEAD");
+    assert_ne!(new_head, start_tip, "detached continue must advance HEAD");
+    assert_eq!(fixture.rev_parse("HEAD^"), start_tip);
+    assert!(
+        stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"])).is_empty(),
+        "HEAD must stay detached"
+    );
+}
+
+#[test]
+fn am04_detached_skip() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "p1\n", "mail 1");
+    fixture.commit_file("b.txt", "p2\n", "mail 2");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+
+    assert_eq!(fixture.rev_parse("HEAD^"), diverged);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("b.txt")).expect("b.txt"),
+        "p2\n"
+    );
+    assert!(
+        stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"])).is_empty(),
+        "HEAD must stay detached after skip"
+    );
+}
+
+#[test]
+fn am04_detached_abort() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("first.txt", "first\n", "mail 1");
+    fixture.commit_file("a.txt", "second\n", "mail 2");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let orig = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &orig]);
+
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+            ],
+        ),
+        "patch failed",
+    );
+    assert_ne!(fixture.rev_parse("HEAD"), orig);
+
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+    assert_eq!(fixture.rev_parse("HEAD"), orig);
+    assert!(!fixture.repo.join("first.txt").exists());
+    assert!(
+        stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"])).is_empty(),
+        "HEAD must stay detached after abort"
+    );
+}
+
+#[test]
+fn am04_detached_refs_unchanged() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("b.txt", "mail\n", "add b");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let main_tip = fixture.commit_file("main.txt", "main\n", "main tip");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &base]);
+
+    let refs_before = stdout_trim(&fixture.success(&fixture.repo, &["show-ref", "--heads"]));
+    fixture.success(&fixture.repo, &["am", patches[0].to_str().expect("p1")]);
+    let refs_after = stdout_trim(&fixture.success(&fixture.repo, &["show-ref", "--heads"]));
+
+    assert_eq!(refs_after, refs_before, "branch refs must not change");
+    assert_eq!(fixture.rev_parse("refs/heads/main"), main_tip);
+}
+
+#[test]
+fn am04_detached_head_drift() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "mail\n", "mail 1");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", patches[0].to_str().expect("p1")]),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["checkout", "--detach", &base]);
+
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--continue"]),
+        "moved during am",
+    );
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--skip"]),
+        "moved during am",
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn am04_old_payload_branch_compatible() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("file.txt", "local\n", "local divergence");
+    assert_failure(&fixture.am(&[patch]), "patch failed");
+
+    // Strip all newly added optional fields from the persisted JSON payload to
+    // simulate a legacy branch payload created by an older Libra release.
+    let db_path = fixture.repo.join(".libra/libra.db");
+    let raw_payload = query_sqlite_single_string(
+        &db_path,
+        "SELECT payload FROM sequence_state WHERE kind = 'am'",
+    );
+    let mut json: Value = serde_json::from_str(&raw_payload).expect("parse saved payload");
+    let obj = json.as_object_mut().expect("payload json object");
+    for key in [
+        "head_kind",
+        "strip",
+        "context",
+        "directory",
+        "signoff",
+        "whitespace",
+    ] {
+        obj.remove(key);
+    }
+    let legacy_escaped = json.to_string().replace('\'', "''");
+    exec_sqlite_sql(
+        &db_path,
+        &format!("UPDATE sequence_state SET payload = '{legacy_escaped}' WHERE kind = 'am'"),
+    );
+
+    fs::write(fixture.repo.join("file.txt"), "resolved-legacy\n").expect("write resolved");
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read file"),
+        "resolved-legacy\n"
+    );
+}
+
+#[test]
+fn am14_linked_detached_head_isolated() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("b.txt", "linked\n", "add b");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let main_tip = fixture.commit_file("main.txt", "main\n", "main tip");
+
+    let linked = fixture.root.join("linked-det");
+    fixture.success(
+        &fixture.repo,
+        &[
+            "worktree",
+            "add",
+            "linked-det",
+            "--path",
+            linked.to_str().expect("utf8 linked"),
+            "--detach",
+            &base,
+        ],
+    );
+    fixture.success(&linked, &["am", patches[0].to_str().expect("p1")]);
+
+    let linked_head = stdout_trim(&fixture.success(&linked, &["rev-parse", "HEAD"]));
+    assert_ne!(linked_head, base);
+    assert_eq!(fixture.rev_parse("HEAD"), main_tip);
+    assert_eq!(fixture.rev_parse("refs/heads/main"), main_tip);
+}
+
+#[test]
+fn am14_linked_state_isolated() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "mail\n", "mail change");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+
+    let linked = fixture.root.join("linked-state");
+    fixture.success(
+        &fixture.repo,
+        &[
+            "worktree",
+            "add",
+            "linked-state",
+            "--path",
+            linked.to_str().expect("utf8 linked"),
+            "--detach",
+            &diverged,
+        ],
+    );
+    assert_failure(
+        &fixture.run(&linked, &["am", patches[0].to_str().expect("p1")]),
+        "patch failed",
+    );
+
+    // Main worktree must not see or resume the linked worktree's active am state.
+    for verb in ["--continue", "--skip", "--abort"] {
+        assert_failure(
+            &fixture.run(&fixture.repo, &["am", verb]),
+            "no am operation",
+        );
+    }
+    // Linked worktree still owns and cleans its own state.
+    fixture.success(&linked, &["am", "--abort"]);
+}
+
+#[test]
+fn am14_detached_abort_preserves_new_commit() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "mail\n", "mail 1");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", patches[0].to_str().expect("p1")]),
+        "patch failed",
+    );
+    let extra = fixture.commit_file("extra.txt", "keep me\n", "post-pause commit");
+
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--abort"]),
+        "refusing to discard",
+    );
+    assert_eq!(fixture.rev_parse("HEAD"), extra);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("extra.txt")).expect("read extra"),
+        "keep me\n"
+    );
+}
+
+#[test]
+fn am14_detached_identity_mismatch() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "mail\n", "mail 1");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", patches[0].to_str().expect("p1")]),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["checkout", "main"]);
+    for verb in ["--continue", "--skip", "--abort"] {
+        assert_failure(
+            &fixture.run(&fixture.repo, &["am", verb]),
+            "am started on a detached HEAD",
+        );
+    }
+
+    let fixture2 = CliFixture::new();
+    fixture2.init_repo();
+    let base2 = fixture2.commit_file("a.txt", "base\n", "base");
+    fixture2.commit_file("a.txt", "mail\n", "mail 1");
+    let patches2 = fixture2.format_series(&base2);
+    fixture2.success(&fixture2.repo, &["reset", "--hard", &base2]);
+    let diverged2 = fixture2.commit_file("a.txt", "diverged\n", "diverge");
+    assert_failure(
+        &fixture2.run(&fixture2.repo, &["am", patches2[0].to_str().expect("p1")]),
+        "patch failed",
+    );
+    fixture2.success(&fixture2.repo, &["checkout", "--detach", &diverged2]);
+    for verb in ["--continue", "--skip", "--abort"] {
+        assert_failure(
+            &fixture2.run(&fixture2.repo, &["am", verb]),
+            "HEAD is now detached",
+        );
+    }
+}
+
+#[test]
+fn am14_detached_x_a_exists() {
+    let fixture = setup_no_dir_rename_detached();
+    assert!(fixture.repo.join("x/a").is_file(), "x/a must exist");
+}
+
+#[test]
+fn am14_detached_x_b_exists() {
+    let fixture = setup_no_dir_rename_detached();
+    assert!(fixture.repo.join("x/b").is_file(), "x/b must exist");
+}
+
+#[test]
+fn am14_detached_x_c_missing() {
+    let fixture = setup_no_dir_rename_detached();
+    assert!(!fixture.repo.join("x/c").exists(), "x/c must not exist");
+    assert!(
+        fixture.repo.join("y/c").is_file(),
+        "y/c must stay in y/ without directory rename"
+    );
+}
+
+// ===========================================================================
+// AM-05 (incl. merged AM-15): -p<n> / -p <n> strip projection
+// ===========================================================================
+
+fn setup_no_prefix_mail(fixture: &CliFixture) -> PathBuf {
+    let base = fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        "base",
+    );
+    let base_oid = stdout_trim(&fixture.success(&fixture.repo, &["hash-object", "file.txt"]));
+    fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "diverge line 5",
+    );
+    let _ = base;
+    let mail = format_mail(
+        "no-prefix edit",
+        "Apply with -p0.",
+        &format!(
+            concat!(
+                "diff --git file.txt file.txt\n",
+                "index {base_oid}..1111111111111111111111111111111111111111 100644\n",
+                "--- file.txt\n",
+                "+++ file.txt\n",
+                "@@ -5,5 +5,5 @@\n",
+                " five\n",
+                " six\n",
+                " seven\n",
+                "-eight\n",
+                "+EIGHT\n",
+                " nine\n",
+            ),
+            base_oid = base_oid
+        ),
+    );
+    let patch_path = fixture.root.join("no-prefix.patch");
+    fs::write(&patch_path, mail).expect("write no-prefix mail");
+    patch_path
+}
+
+fn setup_p2_series_fixture() -> (CliFixture, Vec<PathBuf>) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file-1", "1\n2\n", "base file-1");
+    fixture.commit_file("file-2", "One\nTwo\n", "base file-2");
+
+    let p1 = fixture.root.join("0001-p2.patch");
+    fs::write(
+        &p1,
+        format_mail(
+            "first p2 mail",
+            "",
+            concat!(
+                "diff --git a/sub/file-1 b/sub/file-1\n",
+                "--- a/sub/file-1\n",
+                "+++ b/sub/file-1\n",
+                "@@ -1,2 +1,3 @@\n",
+                " 1\n",
+                " 2\n",
+                "+3\n",
+            ),
+        ),
+    )
+    .expect("write p1");
+
+    let p2 = fixture.root.join("0002-p2-conflict.patch");
+    fs::write(
+        &p2,
+        format_mail(
+            "second p2 conflict",
+            "",
+            concat!(
+                "diff --git a/sub/file-1 b/sub/file-1\n",
+                "--- a/sub/file-1\n",
+                "+++ b/sub/file-1\n",
+                "@@ -1,3 +1,3 @@\n",
+                " 1\n",
+                "-WRONG\n",
+                "+4\n",
+                " 3\n",
+            ),
+        ),
+    )
+    .expect("write p2");
+
+    let p3 = fixture.root.join("0003-p2-file2.patch");
+    fs::write(
+        &p3,
+        format_mail(
+            "third p2 mail",
+            "",
+            concat!(
+                "diff --git a/sub/file-2 b/sub/file-2\n",
+                "--- a/sub/file-2\n",
+                "+++ b/sub/file-2\n",
+                "@@ -1,2 +1,3 @@\n",
+                " One\n",
+                " Two\n",
+                "+Three\n",
+            ),
+        ),
+    )
+    .expect("write p3");
+
+    (fixture, vec![p1, p2, p3])
+}
+
+#[test]
+fn am05_strip_zero_no_prefix() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = setup_no_prefix_mail(&fixture);
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "-3", "-p0", patch.to_str().expect("utf8 patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am05_strip_zero_separate() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = setup_no_prefix_mail(&fixture);
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "-3", "-p", "0", patch.to_str().expect("utf8 patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am05_strip_two_target() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    fixture.success(
+        &fixture.repo,
+        &["am", "-p2", patches[0].to_str().expect("p1")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+    assert!(!fixture.repo.join("sub").exists());
+}
+
+#[test]
+fn am05_strip_two_state_reload() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    let paused = fixture.run(
+        &fixture.repo,
+        &["am", "-p2", patches[1].to_str().expect("p2")],
+    );
+    assert_failure(&paused, "patch failed");
+
+    // Resolve the stripped target `file-1` and reload state via --continue.
+    fs::write(fixture.repo.join("file-1"), "1\n4\n").expect("write resolved");
+    fixture.success(&fixture.repo, &["add", "file-1"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n4\n"
+    );
+}
+
+#[test]
+fn am05_strip_prepare_same_target() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    fixture.success(
+        &fixture.repo,
+        &["am", "-p2", patches[0].to_str().expect("p1")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+    assert!(
+        !fixture.repo.join("sub/file-1").exists(),
+        "prepare must use the exact -p2 stripped target"
+    );
+}
+
+#[test]
+fn am05_strip_threeway_old_ids() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        "base",
+    );
+    let base_oid = stdout_trim(&fixture.success(&fixture.repo, &["hash-object", "file.txt"]));
+    fixture.commit_file(
+        "file.txt",
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "diverge",
+    );
+
+    let patch_path = fixture.root.join("p2-threeway.patch");
+    fs::write(
+        &patch_path,
+        format_mail(
+            "p2 threeway",
+            "",
+            &format!(
+                concat!(
+                    "diff --git a/sub/file.txt b/sub/file.txt\n",
+                    "index {base_oid}..1111111111111111111111111111111111111111 100644\n",
+                    "--- a/sub/file.txt\n",
+                    "+++ b/sub/file.txt\n",
+                    "@@ -5,5 +5,5 @@\n",
+                    " five\n",
+                    " six\n",
+                    " seven\n",
+                    "-eight\n",
+                    "+EIGHT\n",
+                    " nine\n",
+                ),
+                base_oid = base_oid
+            ),
+        ),
+    )
+    .expect("write p2 threeway");
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "-3", "-p2", patch_path.to_str().expect("patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+}
+
+#[test]
+fn am05_strip_resume_preserved() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    let paused = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "-p2",
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&paused, "patch failed");
+
+    fs::write(fixture.repo.join("file-1"), "1\n4\n").expect("resolve p2");
+    fixture.success(&fixture.repo, &["add", "file-1"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2"),
+        "One\nTwo\nThree\n",
+        "subsequent mail after --continue must keep saved -p2 strip"
+    );
+    assert!(!fixture.repo.join("sub").exists());
+}
+
+#[test]
+fn am05_strip_invalid_rejected() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-p", "abc", p1])
+            .status
+            .success(),
+        "non-numeric -p must fail"
+    );
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-p-1", p1])
+            .status
+            .success(),
+        "negative -p must fail"
+    );
+}
+
+#[test]
+fn am05_strip_invalid_no_state() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-p", "abc", p1])
+            .status
+            .success()
+    );
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am15_strip_series_interrupts() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "-p2",
+            patches[0].to_str().expect("p1"),
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&out, "0002-p2-conflict.patch");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("file-1 after mail 1"),
+        "1\n2\n3\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-2")).expect("file-2 not applied yet"),
+        "One\nTwo\n"
+    );
+}
+
+#[test]
+fn am15_strip_skip_file_one() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-p2",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let file_one = fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1");
+    assert!(file_one.contains('3'), "file-1 must contain 3: {file_one}");
+}
+
+#[test]
+fn am15_strip_skip_file_two() {
+    let (fixture, patches) = setup_p2_series_fixture();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-p2",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let file_two = fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2");
+    assert!(
+        file_two.contains("Three"),
+        "file-2 must contain Three: {file_two}"
+    );
+}
+
+#[test]
+fn am15_strip_default_regression() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.success(&fixture.repo, &["am", patch.to_str().expect("patch")]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read file.txt"),
+        "from mail\n"
+    );
+}
+
+#[test]
+fn am15_strip_retry_unapplied_preserved() {
+    // 1. Patch does not apply (nothing written, paused_in_conflict=false):
+    //    pristine `--continue` retries using the saved -p2 strip (reporting
+    //    `file-1`, not `sub/file-1`).
+    let (fixture, patches) = setup_p2_series_fixture();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &["am", "-p2", patches[1].to_str().expect("p2")],
+        ),
+        "file-1",
+    );
+    let retried = fixture.run(&fixture.repo, &["am", "--continue"]);
+    assert_failure(&retried, "patch does not apply to 'file-1'");
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+
+    // 2. Interruption right after state save (unapplied, paused_in_conflict=false):
+    //    pristine `--continue` retries using saved -p2 and applies to `file-1`.
+    let interrupted = fixture.run_env(
+        &fixture.repo,
+        &["am", "-p2", patches[0].to_str().expect("p1")],
+        &[("LIBRA_TEST_AM_FAIL_AFTER_STATE", "1")],
+    );
+    assert_failure(&interrupted, "interruption after saving initial state");
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+    assert!(!fixture.repo.join("sub").exists());
+}
+
+// ===========================================================================
+// AM-06: -C<n> context lines & -p2 -C1 combination
+// ===========================================================================
+
+fn setup_context_one_series(prefix: &str) -> (CliFixture, Vec<PathBuf>) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    // Outer context lines drifted (X/Y instead of a/b) while 1 immediate
+    // context line (`c1` / `c2`) still matches -> fails default context,
+    // succeeds under `-C1`.
+    fixture.commit_file("file-1", "X\nY\nc1\n2\nc2\nP\nQ\n", "base file-1");
+    fixture.commit_file("file-2", "U\nV\nk1\nTwo\nk2\nM\nN\n", "base file-2");
+
+    let p1 = fixture.root.join("0001-ctx.patch");
+    fs::write(
+        &p1,
+        format_mail(
+            "ctx mail 1",
+            "",
+            &format!(
+                concat!(
+                    "diff --git a/{prefix}file-1 b/{prefix}file-1\n",
+                    "--- a/{prefix}file-1\n",
+                    "+++ b/{prefix}file-1\n",
+                    "@@ -1,7 +1,7 @@\n",
+                    " a\n",
+                    " b\n",
+                    " c1\n",
+                    "-2\n",
+                    "+3\n",
+                    " c2\n",
+                    " d\n",
+                    " e\n",
+                ),
+                prefix = prefix
+            ),
+        ),
+    )
+    .expect("write p1");
+
+    let p2 = fixture.root.join("0002-ctx-conflict.patch");
+    fs::write(
+        &p2,
+        format_mail(
+            "ctx mail 2 conflict",
+            "",
+            &format!(
+                concat!(
+                    "diff --git a/{prefix}file-1 b/{prefix}file-1\n",
+                    "--- a/{prefix}file-1\n",
+                    "+++ b/{prefix}file-1\n",
+                    "@@ -1,7 +1,7 @@\n",
+                    " a\n",
+                    " b\n",
+                    " NO_MATCH_BEFORE\n",
+                    "-3\n",
+                    "+4\n",
+                    " c2\n",
+                    " d\n",
+                    " e\n",
+                ),
+                prefix = prefix
+            ),
+        ),
+    )
+    .expect("write p2");
+
+    let p3 = fixture.root.join("0003-ctx-file2.patch");
+    fs::write(
+        &p3,
+        format_mail(
+            "ctx mail 3",
+            "",
+            &format!(
+                concat!(
+                    "diff --git a/{prefix}file-2 b/{prefix}file-2\n",
+                    "--- a/{prefix}file-2\n",
+                    "+++ b/{prefix}file-2\n",
+                    "@@ -1,7 +1,7 @@\n",
+                    " r\n",
+                    " s\n",
+                    " k1\n",
+                    "-Two\n",
+                    "+Three\n",
+                    " k2\n",
+                    " t\n",
+                    " u\n",
+                ),
+                prefix = prefix
+            ),
+        ),
+    )
+    .expect("write p3");
+
+    (fixture, vec![p1, p2, p3])
+}
+
+#[test]
+fn am06_context_one_interrupts() {
+    let (fixture, patches) = setup_context_one_series("");
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "-C1",
+            patches[0].to_str().expect("p1"),
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&out, "0002-ctx-conflict.patch");
+    assert!(
+        fs::read_to_string(fixture.repo.join("file-1"))
+            .expect("read file-1")
+            .contains("\n3\n"),
+        "mail 1 must have applied with -C1 before mail 2 interrupted"
+    );
+}
+
+#[test]
+fn am06_context_one_file_one() {
+    let (fixture, patches) = setup_context_one_series("");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-C1",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let content = fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1");
+    assert!(content.contains('3'), "file-1 must contain 3: {content}");
+}
+
+#[test]
+fn am06_context_one_file_two() {
+    let (fixture, patches) = setup_context_one_series("");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-C1",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let content = fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2");
+    assert!(
+        content.contains("Three"),
+        "file-2 must contain Three: {content}"
+    );
+}
+
+#[test]
+fn am06_context_strip_combined() {
+    let (fixture, patches) = setup_context_one_series("sub/");
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "-p2",
+            "-C1",
+            patches[0].to_str().expect("p1"),
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&out, "0002-ctx-conflict.patch");
+    assert!(!fixture.repo.join("sub").exists());
+    assert!(
+        fs::read_to_string(fixture.repo.join("file-1"))
+            .expect("read file-1")
+            .contains("\n3\n")
+    );
+}
+
+#[test]
+fn am06_context_strip_file_one() {
+    let (fixture, patches) = setup_context_one_series("sub/");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-p2",
+                "-C1",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let content = fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1");
+    assert!(content.contains('3'), "file-1 must contain 3: {content}");
+}
+
+#[test]
+fn am06_context_strip_file_two() {
+    let (fixture, patches) = setup_context_one_series("sub/");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-p2",
+                "-C1",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let content = fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2");
+    assert!(
+        content.contains("Three"),
+        "file-2 must contain Three: {content}"
+    );
+}
+
+#[test]
+fn am06_context_resume_preserved() {
+    let (fixture, patches) = setup_context_one_series("");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "-C1",
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    // Resolve mail 2 manually and continue; mail 3 requires saved -C1 to apply.
+    fs::write(fixture.repo.join("file-1"), "X\nY\nc1\n4\nc2\nP\nQ\n").expect("resolve");
+    fixture.success(&fixture.repo, &["add", "file-1"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert!(
+        fs::read_to_string(fixture.repo.join("file-2"))
+            .expect("read file-2")
+            .contains("\nThree\n"),
+        "mail 3 must apply using persisted -C1 after --continue"
+    );
+}
+
+#[test]
+fn am06_context_invalid_rejected() {
+    let (fixture, patches) = setup_context_one_series("");
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-C", "abc", p1])
+            .status
+            .success(),
+        "non-integer -C must fail"
+    );
+}
+
+#[test]
+fn am06_context_invalid_no_state() {
+    let (fixture, patches) = setup_context_one_series("");
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-C", "abc", p1])
+            .status
+            .success()
+    );
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am06_context_zero_bounded_match() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("f.txt", "X\nY\nZ\nOLD\nA\nB\nC\n", "base");
+
+    // 1. Completely drifted outer context + matching deleted line succeeds with -C0.
+    let ok_del = fixture.root.join("c0-ok-del.patch");
+    fs::write(
+        &ok_del,
+        format_mail(
+            "c0 match delete",
+            "",
+            concat!(
+                "diff --git a/f.txt b/f.txt\n",
+                "--- a/f.txt\n",
+                "+++ b/f.txt\n",
+                "@@ -1,7 +1,7 @@\n",
+                " 1\n",
+                " 2\n",
+                " 3\n",
+                "-OLD\n",
+                "+NEW\n",
+                " 5\n",
+                " 6\n",
+                " 7\n",
+            ),
+        ),
+    )
+    .expect("write ok_del");
+    fixture.success(
+        &fixture.repo,
+        &["am", "-C0", ok_del.to_str().expect("ok_del")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("f.txt")).expect("read f.txt"),
+        "X\nY\nZ\nNEW\nA\nB\nC\n"
+    );
+
+    // 2. Mismatched deleted line MUST fail even with -C0.
+    let bad_del = fixture.root.join("c0-bad-del.patch");
+    fs::write(
+        &bad_del,
+        format_mail(
+            "c0 bad delete",
+            "",
+            concat!(
+                "diff --git a/f.txt b/f.txt\n",
+                "--- a/f.txt\n",
+                "+++ b/f.txt\n",
+                "@@ -1,3 +1,3 @@\n",
+                " 1\n",
+                "-DOES_NOT_EXIST\n",
+                "+REPL\n",
+                " 3\n",
+            ),
+        ),
+    )
+    .expect("write bad_del");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &["am", "-C0", bad_del.to_str().expect("bad_del")],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+
+    // 3. Out-of-bounds pure insertion MUST fail even with -C0.
+    let oob_ins = fixture.root.join("c0-oob-ins.patch");
+    fs::write(
+        &oob_ins,
+        format_mail(
+            "c0 oob insert",
+            "",
+            concat!(
+                "diff --git a/f.txt b/f.txt\n",
+                "--- a/f.txt\n",
+                "+++ b/f.txt\n",
+                "@@ -50,2 +50,3 @@\n",
+                " u\n",
+                "+OOB\n",
+                " v\n",
+            ),
+        ),
+    )
+    .expect("write oob_ins");
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &["am", "-C0", oob_ins.to_str().expect("oob_ins")],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+}
+
+#[test]
+fn am06_context_negative_rejected() {
+    let (fixture, patches) = setup_context_one_series("");
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-C-1", p1])
+            .status
+            .success(),
+        "-C-1 must fail at startup"
+    );
+    assert_no_am_state(&fixture);
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["am", "-C", "-1", p1])
+            .status
+            .success(),
+        "-C -1 must fail at startup"
+    );
+    assert_no_am_state(&fixture);
+}
+
+// ===========================================================================
+// AM-07: am --directory=<dir>
+// ===========================================================================
+
+fn setup_space_directory_series() -> (CliFixture, Vec<PathBuf>) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fs::create_dir_all(fixture.repo.join("some dir")).expect("mkdir space dir");
+    fixture.commit_file("some dir/file-1", "1\n2\n", "base file-1");
+
+    let p1 = fixture.root.join("0001-dir.patch");
+    fs::write(
+        &p1,
+        format_mail(
+            "dir mail 1",
+            "",
+            concat!(
+                "diff --git a/file-1 b/file-1\n",
+                "--- a/file-1\n",
+                "+++ b/file-1\n",
+                "@@ -1,2 +1,3 @@\n",
+                " 1\n",
+                " 2\n",
+                "+3\n",
+            ),
+        ),
+    )
+    .expect("write p1");
+
+    let p2 = fixture.root.join("0002-dir-conflict.patch");
+    fs::write(
+        &p2,
+        format_mail(
+            "dir mail 2 conflict",
+            "",
+            concat!(
+                "diff --git a/file-1 b/file-1\n",
+                "--- a/file-1\n",
+                "+++ b/file-1\n",
+                "@@ -1,3 +1,3 @@\n",
+                " 1\n",
+                "-MISMATCH\n",
+                "+4\n",
+                " 3\n",
+            ),
+        ),
+    )
+    .expect("write p2");
+
+    let p3 = fixture.root.join("0003-dir-file5.patch");
+    fs::write(
+        &p3,
+        format_mail(
+            "dir mail 3 file-5",
+            "",
+            "diff --git a/file-5 b/file-5\n\
+new file mode 100644\n\
+--- /dev/null\n\
++++ b/file-5\n\
+@@ -0,0 +1 @@\n\
++One\n",
+        ),
+    )
+    .expect("write p3");
+
+    (fixture, vec![p1, p2, p3])
+}
+
+#[test]
+fn am07_directory_space_interrupts() {
+    let (fixture, patches) = setup_space_directory_series();
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "--directory=some dir",
+            patches[0].to_str().expect("p1"),
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&out, "0002-dir-conflict.patch");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("some dir/file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+    assert!(!fixture.repo.join("some dir/file-5").exists());
+}
+
+#[test]
+fn am07_directory_skip_file_five() {
+    let (fixture, patches) = setup_space_directory_series();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--directory",
+                "some dir",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    let content = fs::read_to_string(fixture.repo.join("some dir/file-5")).expect("read file-5");
+    assert!(
+        content.contains("One"),
+        "some dir/file-5 must contain One: {content}"
+    );
+    assert!(!fixture.repo.join("file-5").exists());
+}
+
+#[test]
+fn am07_directory_strip_projection() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("base.txt", "base\n", "base");
+
+    let patch = fixture.root.join("dir-strip.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "dir + p2",
+            "",
+            "diff --git a/extra/target.txt b/extra/target.txt\n\
+new file mode 100644\n\
+--- /dev/null\n\
++++ b/extra/target.txt\n\
+@@ -0,0 +1 @@\n\
++projected\n",
+        ),
+    )
+    .expect("write patch");
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "-p2",
+            "--directory=./nested/sub/",
+            patch.to_str().expect("patch"),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("nested/sub/target.txt")).expect("read projected"),
+        "projected\n"
+    );
+    assert!(!fixture.repo.join("extra").exists());
+    assert!(!fixture.repo.join("target.txt").exists());
+}
+
+#[test]
+fn am07_directory_reload() {
+    let (fixture, patches) = setup_space_directory_series();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--directory=some dir",
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fs::write(fixture.repo.join("some dir/file-1"), "1\n4\n").expect("resolve");
+    fixture.success(&fixture.repo, &["add", "some dir/file-1"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("some dir/file-5")).expect("read file-5"),
+        "One\n",
+        "saved directory must persist across reload"
+    );
+    assert!(!fixture.repo.join("file-5").exists());
+}
+
+#[test]
+fn am07_directory_threeway_lookup() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fs::create_dir_all(fixture.repo.join("nested")).expect("mkdir nested");
+    fixture.commit_file(
+        "nested/file.txt",
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n",
+        "base",
+    );
+    let base_oid =
+        stdout_trim(&fixture.success(&fixture.repo, &["hash-object", "nested/file.txt"]));
+    fixture.commit_file(
+        "nested/file.txt",
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\neight\nnine\n",
+        "diverge",
+    );
+
+    let patch = fixture.root.join("dir-3way.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "dir three-way",
+            "",
+            &format!(
+                concat!(
+                    "diff --git a/file.txt b/file.txt\n",
+                    "index {base_oid}..1111111111111111111111111111111111111111 100644\n",
+                    "--- a/file.txt\n",
+                    "+++ b/file.txt\n",
+                    "@@ -5,5 +5,5 @@\n",
+                    " five\n",
+                    " six\n",
+                    " seven\n",
+                    "-eight\n",
+                    "+EIGHT\n",
+                    " nine\n",
+                ),
+                base_oid = base_oid
+            ),
+        ),
+    )
+    .expect("write patch");
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "-3",
+            "--directory=nested",
+            patch.to_str().expect("patch"),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("nested/file.txt")).expect("read merged"),
+        "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\nEIGHT\nnine\n"
+    );
+    assert!(!fixture.repo.join("file.txt").exists());
+}
+
+#[test]
+fn am07_directory_escape_rejected() {
+    let (fixture, patches) = setup_space_directory_series();
+    let p1 = patches[0].to_str().expect("p1");
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--directory=../escape", p1]),
+        "unable to normalize directory",
+    );
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--directory=/abs/escape", p1]),
+        "unable to normalize directory",
+    );
+}
+
+#[test]
+fn am07_directory_escape_no_state() {
+    let (fixture, patches) = setup_space_directory_series();
+    let p1 = patches[0].to_str().expect("p1");
+    assert_failure(
+        &fixture.run(&fixture.repo, &["am", "--directory=../escape", p1]),
+        "unable to normalize directory",
+    );
+    assert_no_am_state(&fixture);
+}
+
+#[test]
+fn am07_directory_abort_outside_unchanged() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("base.txt", "base\n", "base");
+    // Pre-existing untracked file outside `--directory` sharing the same basename.
+    fs::write(fixture.repo.join("new.txt"), "keep outside\n").expect("write outside");
+
+    let patch = fixture.root.join("dir-new.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "add new.txt",
+            "",
+            "diff --git a/new.txt b/new.txt\n\
+new file mode 100644\n\
+--- /dev/null\n\
++++ b/new.txt\n\
+@@ -0,0 +1 @@\n\
++inside dir\n",
+        ),
+    )
+    .expect("write patch");
+
+    let interrupted = fixture.run_env(
+        &fixture.repo,
+        &["am", "--directory=nested", patch.to_str().expect("patch")],
+        &[("LIBRA_TEST_AM_FAIL_AFTER_WRITE", "1")],
+    );
+    assert_failure(&interrupted, "interruption after worktree write");
+    assert!(fixture.repo.join("nested/new.txt").is_file());
+
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+    assert!(!fixture.repo.join("nested/new.txt").exists());
+    assert!(!fixture.repo.join("nested").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("new.txt")).expect("outside must survive"),
+        "keep outside\n"
+    );
+}
+
+// ===========================================================================
+// AM-09: --signoff / --no-signoff & one-shot resume override
+// ===========================================================================
+
+fn setup_signoff_two_mail_conflict() -> (CliFixture, Vec<PathBuf>) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("side1.txt", "base\n", "base");
+    fixture.commit_file("side1.txt", "side1 mail\n", "side1");
+    fixture.commit_file("side2.txt", "side2 mail\n", "side2");
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 2);
+
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    fixture.commit_file("side1.txt", "local conflict\n", "diverge side1");
+    (fixture, patches)
+}
+
+#[test]
+fn am09_no_signoff_start() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "--no-signoff", patch.to_str().expect("patch")],
+    );
+    let body = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(
+        !body.contains("Signed-off-by:"),
+        "--no-signoff must not add trailer:\n{body}"
+    );
+}
+
+#[test]
+fn am09_signoff_continue_side1() {
+    let (fixture, patches) = setup_signoff_two_mail_conflict();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--no-signoff",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+            ],
+        ),
+        "patch failed",
+    );
+    fs::write(fixture.repo.join("side1.txt"), "resolved side1\n").expect("resolve");
+    fixture.success(&fixture.repo, &["add", "side1.txt"]);
+    fixture.success(&fixture.repo, &["am", "--signoff", "--continue"]);
+
+    let side1_commit = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD^"])
+            .stdout,
+    )
+    .expect("utf8 side1 commit");
+    assert!(
+        side1_commit.contains("Signed-off-by: Am Tester <am-tester@example.com>"),
+        "side1 must carry Signed-off-by from --signoff --continue:\n{side1_commit}"
+    );
+}
+
+#[test]
+fn am09_signoff_continue_side2_unsigned() {
+    let (fixture, patches) = setup_signoff_two_mail_conflict();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--no-signoff",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+            ],
+        ),
+        "patch failed",
+    );
+    fs::write(fixture.repo.join("side1.txt"), "resolved side1\n").expect("resolve");
+    fixture.success(&fixture.repo, &["add", "side1.txt"]);
+    fixture.success(&fixture.repo, &["am", "--signoff", "--continue"]);
+
+    let side2_commit = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 side2 commit");
+    assert!(
+        !side2_commit.contains("Signed-off-by:"),
+        "one-shot --signoff --continue must NOT automatically sign side2:\n{side2_commit}"
+    );
+}
+
+#[test]
+fn am09_signoff_last_wins() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "--no-signoff",
+            "--signoff",
+            patch.to_str().expect("patch"),
+        ],
+    );
+    let body = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(
+        body.contains("Signed-off-by: Am Tester <am-tester@example.com>"),
+        "--signoff after --no-signoff must win:\n{body}"
+    );
+}
+
+#[test]
+fn am09_no_signoff_last_wins() {
+    let (fixture, base, patch) = setup_single_patch();
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "am",
+            "--signoff",
+            "--no-signoff",
+            patch.to_str().expect("patch"),
+        ],
+    );
+    let body = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert!(
+        !body.contains("Signed-off-by:"),
+        "--no-signoff after --signoff must win:\n{body}"
+    );
+}
+
+#[test]
+fn am09_signoff_no_duplicate() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file.txt", "base\n", "base");
+
+    let patch = fixture.root.join("already-signed.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "already signed",
+            "Body text.\n\nSigned-off-by: Am Tester <am-tester@example.com>",
+            "diff --git a/file.txt b/file.txt\n\
+--- a/file.txt\n\
++++ b/file.txt\n\
+@@ -1 +1 @@\n\
+-base\n\
++updated\n",
+        ),
+    )
+    .expect("write patch");
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "--signoff", patch.to_str().expect("patch")],
+    );
+    let body = String::from_utf8(
+        fixture
+            .success(&fixture.repo, &["cat-file", "-p", "HEAD"])
+            .stdout,
+    )
+    .expect("utf8 commit");
+    assert_eq!(
+        body.matches("Signed-off-by: Am Tester <am-tester@example.com>")
+            .count(),
+        1,
+        "identical trailing Signed-off-by must not be duplicated:\n{body}"
+    );
+}
+
+#[test]
+fn am09_signoff_initial_apply() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let (mbox, _base) = fixture.two_message_mbox();
+
+    let out = fixture.run_stdin(&fixture.repo, &["am", "--signoff"], mbox.as_bytes());
+    assert_success(&["am", "--signoff"], &out);
+
+    for rev in ["HEAD^", "HEAD"] {
+        let body = String::from_utf8(
+            fixture
+                .success(&fixture.repo, &["cat-file", "-p", rev])
+                .stdout,
+        )
+        .expect("utf8 commit");
+        assert_eq!(
+            body.matches("Signed-off-by: Am Tester <am-tester@example.com>")
+                .count(),
+            1,
+            "commit {rev} must have exactly one Signed-off-by trailer:\n{body}"
+        );
+    }
+}
+
+// ===========================================================================
+// AM-10: --whitespace=fix & shared ADR-AP-03 pipeline
+// ===========================================================================
+
+fn setup_whitespace_series() -> (CliFixture, Vec<PathBuf>) {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("file-1", "1\n2\n", "base file-1");
+    fixture.commit_file("file-2", "Four\nFive\n", "base file-2");
+
+    let p1 = fixture.root.join("0001-ws.patch");
+    fs::write(
+        &p1,
+        format_mail(
+            "ws mail 1",
+            "",
+            concat!(
+                "diff --git a/file-1 b/file-1\n",
+                "--- a/file-1\n",
+                "+++ b/file-1\n",
+                "@@ -1,2 +1,3 @@\n",
+                " 1\n",
+                " 2\n",
+                "+3   \t\n",
+            ),
+        ),
+    )
+    .expect("write p1");
+
+    let p2 = fixture.root.join("0002-ws-conflict.patch");
+    fs::write(
+        &p2,
+        format_mail(
+            "ws mail 2 conflict",
+            "",
+            concat!(
+                "diff --git a/file-1 b/file-1\n",
+                "--- a/file-1\n",
+                "+++ b/file-1\n",
+                "@@ -1,3 +1,3 @@\n",
+                " 1\n",
+                "-MISMATCH\n",
+                "+4   \n",
+                " 3\n",
+            ),
+        ),
+    )
+    .expect("write p2");
+
+    let p3 = fixture.root.join("0003-ws-file2.patch");
+    fs::write(
+        &p3,
+        format_mail(
+            "ws mail 3",
+            "",
+            concat!(
+                "diff --git a/file-2 b/file-2\n",
+                "--- a/file-2\n",
+                "+++ b/file-2\n",
+                "@@ -1,2 +1,3 @@\n",
+                " Four\n",
+                " Five\n",
+                "+Six   \n",
+            ),
+        ),
+    )
+    .expect("write p3");
+
+    (fixture, vec![p1, p2, p3])
+}
+
+#[test]
+fn am10_whitespace_interrupts() {
+    let (fixture, patches) = setup_whitespace_series();
+    let out = fixture.run(
+        &fixture.repo,
+        &[
+            "am",
+            "--whitespace=fix",
+            patches[0].to_str().expect("p1"),
+            patches[1].to_str().expect("p2"),
+            patches[2].to_str().expect("p3"),
+        ],
+    );
+    assert_failure(&out, "0002-ws-conflict.patch");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+}
+
+#[test]
+fn am10_whitespace_skip_file_one() {
+    let (fixture, patches) = setup_whitespace_series();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--whitespace=fix",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-1")).expect("read file-1"),
+        "1\n2\n3\n"
+    );
+}
+
+#[test]
+fn am10_whitespace_skip_file_two() {
+    let (fixture, patches) = setup_whitespace_series();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--whitespace=fix",
+                patches[0].to_str().expect("p1"),
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2"),
+        "Four\nFive\nSix\n"
+    );
+}
+
+#[test]
+fn am10_whitespace_fixes_added_line() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.commit_file("f.txt", "ctx   \nold\n", "base");
+
+    let patch = fixture.root.join("ws-added.patch");
+    fs::write(
+        &patch,
+        format_mail(
+            "fix added ws",
+            "",
+            concat!(
+                "diff --git a/f.txt b/f.txt\n",
+                "--- a/f.txt\n",
+                "+++ b/f.txt\n",
+                "@@ -1,2 +1,4 @@\n",
+                " ctx   \n",
+                "-old\n",
+                "+new   \t\n",
+                "+ \tindented  \n",
+                "+   \n",
+            ),
+        ),
+    )
+    .expect("write patch");
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "--whitespace=fix", patch.to_str().expect("patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("f.txt")).expect("read fixed"),
+        "ctx   \nnew\n\tindented\n",
+        "context trailing whitespace stays intact while added trailing whitespace, space-before-tab, and blank-at-eof are fixed"
+    );
+}
+
+#[test]
+fn am10_whitespace_resume() {
+    let (fixture, patches) = setup_whitespace_series();
+    assert_failure(
+        &fixture.run(
+            &fixture.repo,
+            &[
+                "am",
+                "--whitespace=fix",
+                patches[1].to_str().expect("p2"),
+                patches[2].to_str().expect("p3"),
+            ],
+        ),
+        "patch failed",
+    );
+    fs::write(fixture.repo.join("file-1"), "1\n4\n").expect("resolve");
+    fixture.success(&fixture.repo, &["add", "file-1"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file-2")).expect("read file-2"),
+        "Four\nFive\nSix\n",
+        "persisted --whitespace=fix must still fix added lines on resumed mails"
+    );
+}
+
+#[test]
+fn am10_whitespace_shared_pipeline() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fs::create_dir_all(fixture.repo.join("sub")).expect("mkdir sub");
+    fixture.commit_file("sub/file1", "ctx   \nold\n", "base file1");
+    fixture.commit_file("sub/empty.txt", "", "base empty");
+
+    // Part 1: `am --whitespace=fix` executes quoted-prefix -> SVN empty-delete
+    // metadata -> hunk validation -> whitespace fix -> target/safety -> prepare.
+    let am_patch = fixture.root.join("shared-pipeline-am.patch");
+    fs::write(
+        &am_patch,
+        format_mail(
+            "shared pipeline",
+            "",
+            concat!(
+                "diff --git \"a/\"sub/file1 \"b/\"sub/file1\n",
+                "--- \"a/\"sub/file1\n",
+                "+++ \"b/\"sub/file1\n",
+                "@@ -1,2 +1,2 @@\n",
+                " ctx   \n",
+                "-old\n",
+                "+fixed   \n",
+                "diff --git \"a/\"sub/empty.txt \"b/\"sub/empty.txt\n",
+                "deleted file mode 100644\n",
+                "--- \"a/\"sub/empty.txt\n",
+                "+++ /dev/null\n",
+                "@@ +1 0,0 @@\n",
+            ),
+        ),
+    )
+    .expect("write am patch");
+
+    fixture.success(
+        &fixture.repo,
+        &["am", "--whitespace=fix", am_patch.to_str().expect("patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("sub/file1")).expect("read file1"),
+        "ctx   \nfixed\n"
+    );
+    assert!(!fixture.repo.join("sub/empty.txt").exists());
+
+    // Part 2: `apply --recount` on the same shared pipeline handles quoted-prefix
+    // + SVN empty-delete + wrong hunk counts -> exact expected final targets.
+    fixture.commit_file("sub/empty2.txt", "", "add empty2");
+    let recount_patch = fixture.root.join("shared-pipeline-recount.patch");
+    fs::write(
+        &recount_patch,
+        concat!(
+            "diff --git \"a/\"sub/file1 \"b/\"sub/file1\n",
+            "--- \"a/\"sub/file1\n",
+            "+++ \"b/\"sub/file1\n",
+            "@@ -1,99 +1,99 @@\n",
+            " ctx   \n",
+            "-fixed\n",
+            "+recounted\n",
+            "diff --git \"a/\"sub/empty2.txt \"b/\"sub/empty2.txt\n",
+            "deleted file mode 100644\n",
+            "--- \"a/\"sub/empty2.txt\n",
+            "+++ /dev/null\n",
+            "@@ +1 0,0 @@\n",
+        ),
+    )
+    .expect("write recount patch");
+
+    fixture.success(
+        &fixture.repo,
+        &["apply", "--recount", recount_patch.to_str().expect("patch")],
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("sub/file1")).expect("read recounted"),
+        "ctx   \nrecounted\n"
+    );
+    assert!(!fixture.repo.join("sub/empty2.txt").exists());
+}
+
+#[test]
+fn am10_whitespace_unsupported_rejected() {
+    let (fixture, patches) = setup_whitespace_series();
+    let p1 = patches[0].to_str().expect("p1");
+    for unsupported in ["nowarn", "warn", "error", "error-all", "bogus"] {
+        let out = fixture.run(
+            &fixture.repo,
+            &["am", &format!("--whitespace={unsupported}"), p1],
+        );
+        assert_failure(&out, "unsupported --whitespace action");
+        assert_no_am_state(&fixture);
+    }
 }

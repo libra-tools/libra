@@ -479,15 +479,17 @@ pub struct MergeArgs {
     #[arg(long = "no-progress")]
     pub no_progress: bool,
 
-    /// Verify that every tip commit being merged carries a valid PGP signature,
-    /// aborting the merge if any tip is unsigned or has a bad signature.
-    /// Like `tag -v`, only signatures made by this repository's vault PGP key can
-    /// be validated (Libra has no external GPG keyring), so a commit signed
-    /// elsewhere — or with an SSH signature — is treated as not verifiable.
+    /// Verify that every tip commit being merged carries a valid OpenPGP or SSH
+    /// signature meeting the required trust floor (`max(gpg.minTrustLevel, marginal)`),
+    /// aborting the merge if any tip is unsigned, bad, or insufficiently trusted.
+    /// OpenPGP signatures are verified via `gpg.program` when configured or the
+    /// repository vault PGP key otherwise; SSH signatures are verified via
+    /// `gpg.ssh.program` (default `ssh-keygen`) against `gpg.ssh.allowedSignersFile`
+    /// (honoring committer timestamp `-Overify-time` and `gpg.ssh.revocationFile`).
     #[arg(long = "verify-signatures", overrides_with = "no_verify_signatures", conflicts_with_all = ["continue_merge", "abort"])]
     pub verify_signatures: bool,
 
-    /// Do not verify that the merged commits carry a valid GPG signature (the
+    /// Do not verify that the merged commits carry a valid signature (the
     /// default). The inverse of `--verify-signatures`; last one wins.
     #[arg(long = "no-verify-signatures", overrides_with = "verify_signatures")]
     pub no_verify_signatures: bool,
@@ -502,11 +504,12 @@ pub struct MergeArgs {
     #[arg(long = "no-rerere-autoupdate", overrides_with = "rerere_autoupdate")]
     pub no_rerere_autoupdate: bool,
 
-    /// Force vault-signing of the merge commit.
+    /// Force cryptographic signing of the merge commit (using `gpg.program`,
+    /// `gpg.format=ssh`, or the repository vault PGP key).
     #[arg(short = 'S', long = "gpg-sign", overrides_with = "no_gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub gpg_sign: bool,
 
-    /// Do not vault-sign the merge commit. This takes precedence over
+    /// Do not sign the merge commit. This takes precedence over
     /// `commit.gpgSign` and explicit `vault.signing=true`.
     #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub no_gpg_sign: bool,
@@ -1076,7 +1079,7 @@ impl From<PullMergeError> for CliError {
             PullMergeError::UnsignedMergeCommit { .. }
             | PullMergeError::BadMergeSignature { .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint("the tip commit could not be verified against the vault PGP key")
+                .with_hint("the tip commit signature could not be verified or did not meet the required trust level")
                 .with_hint("re-run without --verify-signatures to merge without verification"),
             PullMergeError::SignatureCheck(..) => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -1383,16 +1386,6 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
     let branch_args = args.branch.clone();
     match (branch_args.as_slice(), args.continue_merge, args.abort) {
         (branches, false, false) if !branches.is_empty() => {
-            if let Some(name) = crate::cli::take_external_strategy() {
-                return run_external_merge_strategy(
-                    &name,
-                    branches,
-                    &args,
-                    explicit_signing_policy,
-                    output,
-                )
-                .await;
-            }
             let current_branch = match Head::current_result()
                 .await
                 .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
@@ -1404,6 +1397,23 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                 apply_branch_merge_options(&mut args, branch).await?;
             } else {
                 validate_effective_merge_args(&args)?;
+            }
+            if let Some(name) = crate::cli::take_external_strategy() {
+                let explicit_signing_policy = match explicit_signing_policy {
+                    Some(policy) => Some(policy),
+                    None if args.gpg_sign || args.no_gpg_sign => Some(
+                        signing::resolve_signing_policy(args.gpg_sign, args.no_gpg_sign).await?,
+                    ),
+                    None => None,
+                };
+                return run_external_merge_strategy(
+                    &name,
+                    branches,
+                    &args,
+                    explicit_signing_policy,
+                    output,
+                )
+                .await;
             }
             if let Some(cleanup) = &args.cleanup
                 && parse_cleanup_mode(cleanup).is_none()
@@ -1573,6 +1583,34 @@ async fn run_external_merge_strategy(
 ) -> Result<MergeOutput, MergeError> {
     let target_ref = branches.first().ok_or(MergeError::MissingAction)?;
     let target_id = resolve_merge_target(target_ref).await?.oid;
+    let verify_signatures = if args.verify_signatures {
+        true
+    } else if args.no_verify_signatures {
+        false
+    } else {
+        crate::command::history_config::merge_verify_signatures()
+            .await?
+            .unwrap_or(false)
+    };
+    if verify_signatures {
+        let target_commit: Commit =
+            load_object(&target_id).map_err(|error| MergeError::TargetLoad {
+                commit_id: target_id.to_string(),
+                detail: error.to_string(),
+            })?;
+        let signer = verify_merge_commit_signature(&target_commit).await?;
+        if !output.quiet && !output.is_json() {
+            println!(
+                "Commit {} has a good GPG signature by {signer}",
+                target_commit
+                    .id
+                    .to_string()
+                    .chars()
+                    .take(7)
+                    .collect::<String>()
+            );
+        }
+    }
     let current_id = Head::current_commit()
         .await
         .ok_or(MergeError::HeadResolve("HEAD is unborn".to_string()))?;
@@ -2156,25 +2194,47 @@ async fn run_merge_message_hooks(
     Ok(message)
 }
 
-/// Verify `commit`'s PGP signature for a `--verify-signatures` merge, returning
-/// a typed abort error when it is unsigned or the signature does not validate
-/// against the vault PGP key. Run on the already-loaded tip commit (before any
-/// state mutation) so the verified object is exactly the one being merged.
+/// Verify `commit`'s OpenPGP or SSH signature for a `--verify-signatures`
+/// merge, enforcing both `gpg.minTrustLevel` and merge's built-in `marginal`
+/// floor (whichever is stricter). Run on the already-loaded tip commit (before
+/// any state mutation) so the verified object is exactly the one being merged.
 async fn verify_merge_commit_signature(commit: &Commit) -> Result<String, MergeError> {
-    use crate::command::commit::{CommitSignatureStatus, verify_commit_signature};
+    use crate::command::{
+        commit::{CommitSignatureStatus, SignatureTrustLevel, verify_commit_signature_detailed},
+        history_config::{HistoryConfigError, gpg_min_trust_level},
+    };
 
-    crate::command::history_config::validate_gpg_min_trust_level().await?;
-    match verify_commit_signature(commit).await {
-        Ok(CommitSignatureStatus::Good) => crate::internal::vault::configured_signing_user_id()
-            .await
-            .map_err(|error| MergeError::SignatureCheck(error.to_string())),
-        Ok(CommitSignatureStatus::Unsigned) => Err(MergeError::UnsignedMergeCommit {
+    let configured_min_trust = match gpg_min_trust_level().await {
+        Ok(level) => level,
+        Err(HistoryConfigError::Invalid { value, .. }) => {
+            return Err(MergeError::InvalidOptions(format!(
+                "invalid value for 'gpg.mintrustlevel': '{value}'"
+            )));
+        }
+        Err(err) => return Err(MergeError::HistoryConfig(err)),
+    };
+    let required_min_trust = configured_min_trust
+        .unwrap_or(SignatureTrustLevel::Undefined)
+        .max(SignatureTrustLevel::Marginal);
+
+    let verification = verify_commit_signature_detailed(commit)
+        .await
+        .map_err(|error| MergeError::SignatureCheck(error.to_string()))?;
+    for warning in verification.warnings {
+        eprintln!("warning: {warning}");
+    }
+    match verification.status {
+        CommitSignatureStatus::Good { trust } if trust >= required_min_trust => Ok(verification
+            .signer
+            .unwrap_or_else(|| "unknown signer".to_string())),
+        CommitSignatureStatus::Good { .. } | CommitSignatureStatus::Bad => {
+            Err(MergeError::BadMergeSignature {
+                commit: commit.id.to_string(),
+            })
+        }
+        CommitSignatureStatus::Unsigned => Err(MergeError::UnsignedMergeCommit {
             commit: commit.id.to_string(),
         }),
-        Ok(CommitSignatureStatus::Bad) => Err(MergeError::BadMergeSignature {
-            commit: commit.id.to_string(),
-        }),
-        Err(error) => Err(MergeError::SignatureCheck(error.to_string())),
     }
 }
 
@@ -13564,6 +13624,154 @@ mod tests {
     #[test]
     fn no_squash_conflicts_with_signoff() {
         assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--signoff", "left"]).is_err());
+    }
+
+    /// CS-03d AC8 (#783): `verify_merge_commit_signature` rejects a commit
+    /// signed by an imported but untrusted GPG key (ownertrust undefined) with
+    /// `MergeError::BadMergeSignature`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_merge_signature_rejects_untrusted_gpg_program() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+
+        use git_internal::internal::object::{ObjectTrait, types::ObjectType};
+
+        let has_gpg = std::process::Command::new("sh")
+            .args(["-c", "command -v gpg >/dev/null 2>&1"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(has_gpg, "required host tool 'gpg' is not installed");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        let global_db = home_dir.join(".libra").join("config.db");
+        let system_db = home_dir.join(".libra").join("system-config.db");
+
+        let _home_guard = crate::utils::test::ScopedEnvVar::set("HOME", &home_dir);
+        let _global_guard =
+            crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let _system_guard =
+            crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+
+        crate::command::init::execute_safe(
+            crate::command::init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("init repo");
+        let _cwd_guard = crate::utils::test::ChangeDirGuard::new(&repo_dir);
+
+        let gnupg_home = tmp.path().join("gnupg");
+        std::fs::create_dir_all(&gnupg_home).expect("mkdir gnupg");
+        std::fs::set_permissions(&gnupg_home, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod gnupg");
+        std::fs::write(gnupg_home.join("gpg.conf"), "trust-model direct\n")
+            .expect("write gpg.conf");
+        let _gnupg_guard = crate::utils::test::ScopedEnvVar::set("GNUPGHOME", &gnupg_home);
+
+        let gen_out = std::process::Command::new("gpg")
+            .args([
+                "--batch",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Untrusted U <u@example.com>",
+                "default",
+                "default",
+                "never",
+            ])
+            .env("GNUPGHOME", &gnupg_home)
+            .output()
+            .expect("gpg keygen U");
+        assert!(gen_out.status.success(), "gpg keygen U failed");
+
+        let fpr_out = std::process::Command::new("gpg")
+            .args(["--with-colons", "--fingerprint", "u@example.com"])
+            .env("GNUPGHOME", &gnupg_home)
+            .output()
+            .expect("gpg fingerprint U");
+        assert!(fpr_out.status.success(), "gpg fingerprint U failed");
+        let fpr = String::from_utf8_lossy(&fpr_out.stdout)
+            .lines()
+            .find_map(|line| {
+                let cols: Vec<&str> = line.split(':').collect();
+                (cols.first() == Some(&"fpr") && cols.len() > 9).then(|| cols[9].to_string())
+            })
+            .expect("parse fingerprint U");
+
+        // Set ownertrust to 2 (undefined / untrusted).
+        let mut trust_child = std::process::Command::new("gpg")
+            .args(["--import-ownertrust"])
+            .env("GNUPGHOME", &gnupg_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn gpg import-ownertrust");
+        if let Some(mut stdin) = trust_child.stdin.take() {
+            stdin
+                .write_all(format!("{fpr}:2:\n").as_bytes())
+                .expect("write ownertrust 2");
+        }
+        let trust_out = trust_child.wait_with_output().expect("wait ownertrust");
+        assert!(trust_out.status.success(), "gpg import-ownertrust failed");
+
+        let empty_tree = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let payload = format!(
+            "tree {empty_tree}\nauthor U <u@example.com> 1700000000 +0000\ncommitter U <u@example.com> 1700000000 +0000\n\nuntrusted commit\n"
+        );
+        let mut sign_child = std::process::Command::new("gpg")
+            .args(["--status-fd=2", "-bsau", &fpr])
+            .env("GNUPGHOME", &gnupg_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn gpg sign");
+        if let Some(mut stdin) = sign_child.stdin.take() {
+            stdin.write_all(payload.as_bytes()).expect("write payload");
+        }
+        let sign_out = sign_child.wait_with_output().expect("wait gpg sign");
+        assert!(sign_out.status.success(), "gpg sign failed");
+        let sig_str = String::from_utf8(sign_out.stdout).expect("utf8 sig");
+        let mut gpgsig = String::from("gpgsig ");
+        for (i, line) in sig_str.trim_end_matches(['\r', '\n']).lines().enumerate() {
+            if i > 0 {
+                gpgsig.push_str("\n ");
+            }
+            gpgsig.push_str(line);
+        }
+        let raw = format!(
+            "tree {empty_tree}\nauthor U <u@example.com> 1700000000 +0000\ncommitter U <u@example.com> 1700000000 +0000\n{gpgsig}\n\nuntrusted commit\n"
+        )
+        .into_bytes();
+        let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &raw);
+        let commit_z = Commit::from_bytes(&raw, oid).expect("parse untrusted commit Z");
+
+        crate::internal::config::ConfigKv::set("gpg.program", "gpg", false)
+            .await
+            .expect("set gpg.program=gpg");
+
+        let err = verify_merge_commit_signature(&commit_z)
+            .await
+            .expect_err("untrusted GPG commit Z must be rejected");
+        assert!(
+            matches!(err, MergeError::BadMergeSignature { .. }),
+            "expected BadMergeSignature for untrusted commit Z, got {err:?}"
+        );
     }
 }
 

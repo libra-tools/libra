@@ -6615,6 +6615,7 @@ version = "0.30.806"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -6625,6 +6626,8 @@ dependencies = [
  "futures",
  "git-internal",
  "hex",
+ "hyper",
+ "hyper-util",
  "ignore",
  "libc",
  "libra-core",

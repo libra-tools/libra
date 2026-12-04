@@ -258,13 +258,12 @@ pub struct CommitArgs {
     #[arg(long = "no-status", overrides_with = "status")]
     pub no_status: bool,
 
-    /// Force signing with the repository vault key, even when configuration
-    /// disables signing. Accepts attached `-S<keyid>` or `--gpg-sign=<keyid>`
-    /// (bare `-S`/`--gpg-sign` leaves following arguments as pathspecs); when
-    /// `<keyid>` is given, selects among the repository's vault-generated and
-    /// imported GPG keys by full fingerprint or 16-hex long key id
-    /// (case-insensitive) and fails closed if no key matches. With
-    /// `--no-gpg-sign`, the last flag wins.
+    /// Force signing the commit, even when configuration disables signing.
+    /// Uses `gpg.format=ssh` (`gpg.ssh.program`, default `ssh-keygen`) when
+    /// configured, `gpg.program` for external OpenPGP signing when configured,
+    /// or the repository vault PGP key otherwise. Accepts attached `-S<keyid>`
+    /// or `--gpg-sign=<keyid>` (bare `-S`/`--gpg-sign` leaves following
+    /// arguments as pathspecs). With `--no-gpg-sign`, the last flag wins.
     #[arg(short = 'S', long = "gpg-sign", value_name = "KEYID", num_args = 0..=1, require_equals = true, overrides_with = "no_gpg_sign")]
     pub gpg_sign: Option<Option<String>>,
 
@@ -4996,8 +4995,19 @@ pub(crate) async fn vault_sign_commit(
     vault_sign_commit_with_key(tree_id, parent_ids, author, committer, message, force, None).await
 }
 
+const MAX_SIGNING_PROCESS_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SIGNATURE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_ALLOWED_SIGNERS_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSH_VERIFY_PRINCIPALS: usize = 64;
+const DEFAULT_SIGNING_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const SIGNING_PROCESS_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MIN_TEST_SIGNING_PROCESS_TIMEOUT_MS: u64 = 50;
+const MAX_TEST_SIGNING_PROCESS_TIMEOUT_MS: u64 = 600_000;
+
+pub(crate) use crate::command::history_config::SignatureTrustLevel;
+
 fn format_armored_gpgsig(armored: &str) -> Result<String, CommitError> {
-    let trimmed = armored.trim();
+    let trimmed = armored.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Err(CommitError::VaultSign(
             "signing program produced an empty signature".to_string(),
@@ -5013,6 +5023,340 @@ fn format_armored_gpgsig(armored: &str) -> Result<String, CommitError> {
     Ok(gpgsig)
 }
 
+fn write_private_new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn read_regular_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> Result<Vec<u8>, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if reject_symlink {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    if reject_symlink && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("'{}' is a symbolic link", path.display()));
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "'{}' exceeded maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+struct BoundedProcessOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn parse_signing_process_timeout(
+    libra_test: Option<&str>,
+    timeout_ms: Option<&str>,
+) -> std::time::Duration {
+    if libra_test == Some("1")
+        && let Some(raw) = timeout_ms
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms > 0
+    {
+        return std::time::Duration::from_millis(ms.clamp(
+            MIN_TEST_SIGNING_PROCESS_TIMEOUT_MS,
+            MAX_TEST_SIGNING_PROCESS_TIMEOUT_MS,
+        ));
+    }
+    DEFAULT_SIGNING_PROCESS_TIMEOUT
+}
+
+fn signing_process_timeout() -> std::time::Duration {
+    let libra_test = std::env::var("LIBRA_TEST").ok();
+    let timeout_ms = std::env::var("LIBRA_TEST_SIGNING_TIMEOUT_MS").ok();
+    parse_signing_process_timeout(libra_test.as_deref(), timeout_ms.as_deref())
+}
+
+#[cfg(unix)]
+fn signal_signing_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid
+        && pid > 1
+        && pid <= i32::MAX as u32
+    {
+        // SAFETY: `pid` is the fresh process-group leader created by
+        // `Command::process_group(0)` and `pid > 1` (so `-(pid as pid_t) < -1`,
+        // never 0 or -1), targeting only that dedicated signing process group.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+struct SigningProcessTreeGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<crate::utils::windows_process::CaptureJob>,
+}
+
+impl SigningProcessTreeGuard {
+    #[cfg(unix)]
+    fn new_unix(pid: Option<u32>) -> Self {
+        Self { pgid: pid }
+    }
+
+    #[cfg(windows)]
+    fn new_windows(job: crate::utils::windows_process::CaptureJob) -> Self {
+        Self { job: Some(job) }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn new_other() -> Self {
+        Self {}
+    }
+
+    /// Terminate the entire signing process tree immediately:
+    /// - Unix: `SIGKILL` to the dedicated process group `-pgid`.
+    /// - Windows: close the `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object,
+    ///   terminating the leader and every descendant it spawned.
+    fn terminate_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            signal_signing_process_group(Some(pgid));
+        }
+        #[cfg(windows)]
+        drop(self.job.take());
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        {
+            // Close the kill-on-close Job Object handle once the child has exited
+            // cleanly, cleaning up any stray un-detached descendant in the job.
+            drop(self.job.take());
+        }
+    }
+}
+
+impl Drop for SigningProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            signal_signing_process_group(Some(pgid));
+        }
+        // On Windows, dropping `self.job` closes the kill-on-close Job Object
+        // handle, terminating the leader and all descendants on cancellation.
+    }
+}
+
+async fn terminate_signing_process_tree(
+    child: &mut tokio::process::Child,
+    tree_guard: &mut SigningProcessTreeGuard,
+) {
+    tree_guard.terminate_now();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(SIGNING_PROCESS_REAP_TIMEOUT, child.wait()).await;
+}
+
+async fn run_signing_subprocess(
+    program: &str,
+    args: &[std::ffi::OsString],
+    stdin_bytes: Option<&[u8]>,
+    max_output_bytes: usize,
+) -> Result<BoundedProcessOutput, CommitError> {
+    run_signing_subprocess_with_timeout(
+        program,
+        args,
+        stdin_bytes,
+        max_output_bytes,
+        signing_process_timeout(),
+    )
+    .await
+}
+
+async fn run_signing_subprocess_with_timeout(
+    program: &str,
+    args: &[std::ffi::OsString],
+    stdin_bytes: Option<&[u8]>,
+    max_output_bytes: usize,
+    deadline: std::time::Duration,
+) -> Result<BoundedProcessOutput, CommitError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd.stdin(if stdin_bytes.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    });
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::utils::windows_process::CREATE_SUSPENDED_NO_WINDOW);
+    cmd.kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        CommitError::VaultSign(format!("failed to run signing program '{program}': {e}"))
+    })?;
+
+    #[cfg(unix)]
+    let mut tree_guard = SigningProcessTreeGuard::new_unix(child.id());
+
+    #[cfg(windows)]
+    let mut tree_guard = {
+        let attach_result = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("signing program has no process id"))
+            .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume);
+        match attach_result {
+            Ok(job) => SigningProcessTreeGuard::new_windows(job),
+            Err(e) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(SIGNING_PROCESS_REAP_TIMEOUT, child.wait()).await;
+                return Err(CommitError::VaultSign(format!(
+                    "failed to attach signing program '{program}' to Windows job object: {e}"
+                )));
+            }
+        }
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let mut tree_guard = SigningProcessTreeGuard::new_other();
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let write_stdin = async move {
+        if let (Some(mut stdin), Some(bytes)) = (child_stdin, stdin_bytes) {
+            match stdin.write_all(bytes).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to write payload to signing program '{program}': {e}"
+                    ));
+                }
+            }
+            match stdin.shutdown().await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to close stdin of signing program '{program}': {e}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        if let Some(stdout) = child_stdout {
+            stdout
+                .take((max_output_bytes + 1) as u64)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("failed to read stdout from '{program}': {e}"))?;
+            if buf.len() > max_output_bytes {
+                return Err(format!(
+                    "signing program '{program}' stdout exceeded {max_output_bytes} byte limit"
+                ));
+            }
+        }
+        Ok(buf)
+    };
+
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        if let Some(stderr) = child_stderr {
+            stderr
+                .take((max_output_bytes + 1) as u64)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("failed to read stderr from '{program}': {e}"))?;
+            if buf.len() > max_output_bytes {
+                return Err(format!(
+                    "signing program '{program}' stderr exceeded {max_output_bytes} byte limit"
+                ));
+            }
+        }
+        Ok(buf)
+    };
+
+    let io_and_wait = async {
+        let ((), stdout, stderr) = tokio::try_join!(write_stdin, read_stdout, read_stderr)
+            .map_err(CommitError::VaultSign)?;
+        let status = child.wait().await.map_err(|e| {
+            CommitError::VaultSign(format!(
+                "failed to wait for signing program '{program}': {e}"
+            ))
+        })?;
+        Ok::<_, CommitError>(BoundedProcessOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(deadline, io_and_wait).await {
+        Ok(Ok(output)) => {
+            tree_guard.disarm();
+            Ok(output)
+        }
+        Ok(Err(err)) => {
+            terminate_signing_process_tree(&mut child, &mut tree_guard).await;
+            Err(err)
+        }
+        Err(_) => {
+            terminate_signing_process_tree(&mut child, &mut tree_guard).await;
+            Err(CommitError::VaultSign(format!(
+                "signing program '{program}' timed out after {}ms",
+                deadline.as_millis()
+            )))
+        }
+    }
+}
+
 fn is_literal_ssh_public_key(key: &str) -> bool {
     key.starts_with("ssh-")
         || key.starts_with("ecdsa-sha2-")
@@ -5020,12 +5364,137 @@ fn is_literal_ssh_public_key(key: &str) -> bool {
         || key.starts_with("sk-ecdsa-")
 }
 
+fn ssh_key_file_is_public(path: &std::path::Path) -> bool {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
+    {
+        return true;
+    }
+    // Safely peek at the start of a regular file without blocking on FIFOs so
+    // a public key file without a `.pub` suffix still routes through ssh-agent.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut head = Vec::new();
+    if file.take(128).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    std::str::from_utf8(&head)
+        .ok()
+        .map(str::trim_start)
+        .is_some_and(is_literal_ssh_public_key)
+}
+
+async fn external_gpg_sign_commit_payload(
+    program: &str,
+    content: &[u8],
+    keyid: Option<&str>,
+    committer: &Signature,
+) -> Result<String, CommitError> {
+    let signing_key = match keyid.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => k.to_string(),
+        None => match crate::command::history_config::user_signing_key().await? {
+            Some(k) => k,
+            None => format!("{} <{}>", committer.name, committer.email),
+        },
+    };
+
+    let args = [
+        std::ffi::OsString::from("--status-fd=2"),
+        std::ffi::OsString::from("-bsau"),
+        std::ffi::OsString::from(&signing_key),
+    ];
+    let output = run_signing_subprocess(
+        program,
+        &args,
+        Some(content),
+        MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+    )
+    .await?;
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data (program '{program}' exited with {})",
+                output.status
+            )
+        } else {
+            format!("gpg failed to sign the data:\n{stderr_text}")
+        };
+        return Err(CommitError::VaultSign(detail));
+    }
+
+    // Git `gpg-interface.c:1029-1046`: require a standalone `[GNUPG:] SIG_CREATED `
+    // line at the beginning of a line in status output.
+    let has_sig_created = output.stderr.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.starts_with(b"[GNUPG:] SIG_CREATED ")
+    });
+    if !has_sig_created {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data: program '{program}' did not report [GNUPG:] SIG_CREATED"
+            )
+        } else {
+            format!("gpg failed to sign the data: missing [GNUPG:] SIG_CREATED:\n{stderr_text}")
+        };
+        return Err(CommitError::VaultSign(detail));
+    }
+
+    // Libra fail-closed hardening (CS-03j): stdout must be a non-empty valid
+    // UTF-8 armored OpenPGP signature block.
+    let stdout_text = String::from_utf8(output.stdout).map_err(|_| {
+        CommitError::VaultSign(format!(
+            "gpg failed to sign the data: program '{program}' produced non-UTF-8 signature output"
+        ))
+    })?;
+    let trimmed = stdout_text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        let detail = if stderr_text.is_empty() {
+            format!("gpg failed to sign the data: program '{program}' produced an empty signature")
+        } else {
+            format!("gpg failed to sign the data: empty signature output:\n{stderr_text}")
+        };
+        return Err(CommitError::VaultSign(detail));
+    }
+    if !trimmed.starts_with("-----BEGIN PGP SIGNATURE-----")
+        || !trimmed.ends_with("-----END PGP SIGNATURE-----")
+    {
+        let detail = if stderr_text.is_empty() {
+            format!(
+                "gpg failed to sign the data: program '{program}' did not produce a PGP signature block"
+            )
+        } else {
+            format!("gpg failed to sign the data: invalid PGP signature output:\n{stderr_text}")
+        };
+        return Err(CommitError::VaultSign(detail));
+    }
+
+    format_armored_gpgsig(trimmed)
+}
+
 async fn ssh_sign_commit_payload(
     content: &[u8],
     keyid: Option<&str>,
 ) -> Result<String, CommitError> {
-    let raw_key = match keyid.filter(|k| !k.trim().is_empty()) {
-        Some(k) => k.trim().to_string(),
+    let raw_key = match keyid.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => k.to_string(),
         None => crate::command::history_config::user_signing_key()
             .await?
             .ok_or_else(|| {
@@ -5038,74 +5507,129 @@ async fn ssh_sign_commit_payload(
         .await?
         .unwrap_or_else(|| "ssh-keygen".to_string());
 
+    enum SshKeySource {
+        LiteralPublicKey(String),
+        FilePath { path: PathBuf, use_agent: bool },
+    }
+
+    let key_source = if let Some(literal) = raw_key.strip_prefix("key::") {
+        let literal = literal.trim();
+        if literal.is_empty() {
+            return Err(CommitError::VaultSign(
+                "gpg.format=ssh literal public key after 'key::' is empty".to_string(),
+            ));
+        }
+        SshKeySource::LiteralPublicKey(literal.to_string())
+    } else if is_literal_ssh_public_key(&raw_key) {
+        SshKeySource::LiteralPublicKey(raw_key.clone())
+    } else {
+        let expanded = PathBuf::from(crate::command::config::expand_home_tilde(&raw_key));
+        if let Ok(meta) = std::fs::metadata(&expanded)
+            && !meta.is_file()
+        {
+            return Err(CommitError::VaultSign(format!(
+                "SSH signing key '{}' is not a regular file",
+                expanded.display()
+            )));
+        }
+        let use_agent = ssh_key_file_is_public(&expanded);
+        SshKeySource::FilePath {
+            path: expanded,
+            use_agent,
+        }
+    };
+
+    let use_agent = match &key_source {
+        SshKeySource::LiteralPublicKey(_) => true,
+        SshKeySource::FilePath { use_agent, .. } => *use_agent,
+    };
+    if use_agent
+        && std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return Err(CommitError::VaultSign(
+            "SSH signing with a public key requires ssh-agent (SSH_AUTH_SOCK is not set)"
+                .to_string(),
+        ));
+    }
+
     let temp_dir = tempfile::tempdir().map_err(|e| {
         CommitError::VaultSign(format!(
             "failed to create temporary directory for SSH signing: {e}"
         ))
     })?;
     let payload_path = temp_dir.path().join("payload");
-    std::fs::write(&payload_path, content)
+    write_private_new_file(&payload_path, content)
         .map_err(|e| CommitError::VaultSign(format!("failed to write SSH signing payload: {e}")))?;
 
-    let (key_path, use_agent) = if let Some(literal) = raw_key.strip_prefix("key::") {
-        let pub_path = temp_dir.path().join("signing.pub");
-        std::fs::write(&pub_path, format!("{}\n", literal.trim())).map_err(|e| {
-            CommitError::VaultSign(format!("failed to write literal SSH public key: {e}"))
-        })?;
-        (pub_path, true)
-    } else if is_literal_ssh_public_key(&raw_key) {
-        let pub_path = temp_dir.path().join("signing.pub");
-        std::fs::write(&pub_path, format!("{raw_key}\n")).map_err(|e| {
-            CommitError::VaultSign(format!("failed to write literal SSH public key: {e}"))
-        })?;
-        (pub_path, true)
-    } else {
-        let expanded = if let Some(rest) = raw_key.strip_prefix("~/")
-            && let Some(home) = dirs::home_dir()
-        {
-            home.join(rest)
-        } else {
-            std::path::PathBuf::from(&raw_key)
-        };
-        let use_agent = expanded
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"));
-        (expanded, use_agent)
+    let key_path = match key_source {
+        SshKeySource::LiteralPublicKey(literal) => {
+            let pub_path = temp_dir.path().join("signing.pub");
+            write_private_new_file(&pub_path, format!("{literal}\n").as_bytes()).map_err(|e| {
+                CommitError::VaultSign(format!("failed to write literal SSH public key: {e}"))
+            })?;
+            pub_path
+        }
+        SshKeySource::FilePath { path, .. } => path,
     };
 
-    let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(["-Y", "sign", "-n", "git", "-f"]).arg(&key_path);
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-Y".into(),
+        "sign".into(),
+        "-n".into(),
+        "git".into(),
+        "-f".into(),
+        key_path.into_os_string(),
+    ];
     if use_agent {
-        cmd.arg("-U");
+        args.push("-U".into());
     }
-    cmd.arg(&payload_path);
+    args.push(payload_path.into_os_string());
 
-    let output = cmd.output().await.map_err(|e| {
-        CommitError::VaultSign(format!(
-            "failed to run SSH signing program '{program}': {e}"
-        ))
-    })?;
+    let output =
+        run_signing_subprocess(&program, &args, None, MAX_SIGNING_PROCESS_OUTPUT_BYTES).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        drop(temp_dir);
+        let agent_note = if use_agent {
+            " (verify ssh-agent / SSH_AUTH_SOCK)"
+        } else {
+            ""
+        };
         return Err(CommitError::VaultSign(if stderr.is_empty() {
             format!(
-                "SSH signing program '{program}' failed with status {}",
+                "SSH signing program '{program}' failed with status {}{agent_note}",
                 output.status
             )
         } else {
-            format!("SSH signing program '{program}' failed: {stderr}")
+            format!("SSH signing program '{program}' failed{agent_note}: {stderr}")
         }));
     }
 
     let sig_path = temp_dir.path().join("payload.sig");
-    let sig_text = std::fs::read_to_string(&sig_path)
+    let sig_bytes = read_regular_file_bounded(&sig_path, MAX_SIGNATURE_FILE_BYTES, true)
         .map_err(|e| CommitError::VaultSign(format!("failed to read SSH signature output: {e}")))?;
-    format_armored_gpgsig(&sig_text)
+    drop(temp_dir);
+
+    let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+        CommitError::VaultSign(format!(
+            "SSH signing program '{program}' produced non-UTF-8 signature output"
+        ))
+    })?;
+    let trimmed = sig_text.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with("-----BEGIN SSH SIGNATURE-----")
+        || !trimmed.ends_with("-----END SSH SIGNATURE-----")
+    {
+        return Err(CommitError::VaultSign(format!(
+            "SSH signing program '{program}' did not produce an SSH signature block"
+        )));
+    }
+    format_armored_gpgsig(trimmed)
 }
 
-/// Sign a commit using the repository's vault PGP key (or configured
-/// `gpg.format=ssh` key), optionally selecting a specific key id.
+/// Sign a commit using `gpg.format=ssh`, external `gpg.program`, or the
+/// repository's vault PGP key, optionally selecting a specific key id.
 pub(crate) async fn vault_sign_commit_with_key(
     tree_id: &ObjectHash,
     parent_ids: &[ObjectHash],
@@ -5185,6 +5709,22 @@ pub(crate) async fn vault_sign_commit_with_key(
         }
     }
 
+    // CS-03a / CS-03j (#783): when `gpg.program` is configured for OpenPGP,
+    // delegate signing to the external program; when unset, fall back to the
+    // repository vault PGP key. Config read failures fail closed.
+    let gpg_program = crate::command::config::resolve_gpg_program()
+        .await
+        .map_err(|error| {
+            CommitError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+                key: "gpg.program".to_string(),
+                detail: format!("{error:#}"),
+            })
+        })?;
+    if let Some(program) = gpg_program {
+        let gpgsig = external_gpg_sign_commit_payload(&program, &content, keyid, committer).await?;
+        return Ok(Some(gpgsig));
+    }
+
     // Load unseal key
     let unseal_key = vault::load_unseal_key().await.ok_or_else(|| {
         CommitError::VaultSign("vault signing enabled but no unseal key found".to_string())
@@ -5201,92 +5741,694 @@ pub(crate) async fn vault_sign_commit_with_key(
     Ok(Some(gpgsig))
 }
 
-/// Result of checking a commit's embedded PGP signature (for
+/// Result of checking a commit's embedded OpenPGP or SSH signature (for
 /// `merge --verify-signatures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitSignatureStatus {
     /// The commit carries no `gpgsig` header.
     Unsigned,
-    /// The signature validates against the local vault PGP key.
-    Good,
+    /// The signature validated with the reported trust level.
+    Good { trust: SignatureTrustLevel },
     /// A signature is present but does not validate.
     Bad,
 }
 
-/// Verify the PGP signature embedded in `commit`'s `gpgsig` header against the
-/// local vault key. Reconstructs the exact bytes that were signed (the commit
-/// content minus the signature — the same serialization [`vault_sign_commit`]
-/// produces) and checks them via the vault.
-///
-/// Like `tag -v`, this can only validate signatures made by THIS repository's
-/// vault key — Libra has no external GPG keyring, so a commit signed elsewhere
-/// (or with an SSH signature) cannot be verified and reports [`CommitSignatureStatus::Bad`].
-pub(crate) async fn verify_commit_signature(
+/// Detailed result of commit signature verification including signer identity
+/// and non-fatal diagnostics (such as a missing `gpg.ssh.revocationFile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitSignatureVerification {
+    pub(crate) status: CommitSignatureStatus,
+    pub(crate) signer: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+enum ExtractedCommitSignature {
+    Unsigned,
+    Malformed,
+    Present { armored: String, payload: Vec<u8> },
+}
+
+/// Extract a commit's `gpgsig` / `gpgsig-sha256` header and reconstruct the
+/// exact signed payload bytes (preserving any other extra headers and exact
+/// message whitespace).
+fn extract_commit_signature_and_payload(
     commit: &Commit,
-) -> Result<CommitSignatureStatus, CommitError> {
-    use crate::{common_utils::parse_commit_msg, internal::vault};
+) -> Result<ExtractedCommitSignature, CommitError> {
+    let raw = commit.message.as_str();
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut signed_suffix = String::new();
+    let mut found_sig: Option<String> = None;
+    let mut duplicate_sig = false;
 
-    let (_, signature) = parse_commit_msg(&commit.message);
-    let Some(sig_block) = signature else {
-        return Ok(CommitSignatureStatus::Unsigned);
+    while pos < bytes.len() {
+        // Blank line terminates the header section; everything from this '\n'
+        // onward is the separator + verbatim commit message body.
+        if bytes[pos] == b'\n' {
+            break;
+        }
+        // Continuation line with no preceding header cannot be a valid header
+        // block — stop scanning headers so we treat the rest as body.
+        if bytes[pos] == b' ' {
+            break;
+        }
+
+        let header_start = pos;
+        let line_end = match raw[pos..].find('\n') {
+            Some(rel) => pos + rel + 1,
+            None => bytes.len(),
+        };
+        let first_line = raw[pos..line_end].trim_end_matches('\n');
+        pos = line_end;
+
+        // Collect space-prefixed continuation lines belonging to this header.
+        let mut continuation_lines: Vec<&str> = Vec::new();
+        while pos < bytes.len() && bytes[pos] == b' ' {
+            let cont_end = match raw[pos..].find('\n') {
+                Some(rel) => pos + rel + 1,
+                None => bytes.len(),
+            };
+            let cont_line = raw[pos..cont_end].trim_end_matches('\n');
+            continuation_lines.push(cont_line.strip_prefix(' ').unwrap_or(cont_line));
+            pos = cont_end;
+        }
+
+        let sig_first_line = first_line
+            .strip_prefix("gpgsig ")
+            .or_else(|| first_line.strip_prefix("gpgsig-sha256 "));
+        if let Some(first_sig) = sig_first_line {
+            if found_sig.is_some() {
+                duplicate_sig = true;
+            } else {
+                let mut armored = String::from(first_sig);
+                for cont in continuation_lines {
+                    armored.push('\n');
+                    armored.push_str(cont);
+                }
+                if !armored.ends_with('\n') {
+                    armored.push('\n');
+                }
+                found_sig = Some(armored);
+            }
+        } else {
+            signed_suffix.push_str(&raw[header_start..pos]);
+        }
+    }
+
+    if duplicate_sig {
+        return Ok(ExtractedCommitSignature::Malformed);
+    }
+    let Some(armored) = found_sig else {
+        return Ok(ExtractedCommitSignature::Unsigned);
     };
 
-    // Recover the EXACT signed message body. `vault_sign_commit` signs the raw
-    // message, and `format_commit_msg` stores it as `"{gpgsig}\n\n{message}"`, so
-    // the message is the bytes immediately after the signature block and the single
-    // blank-line separator — taken VERBATIM (NOT via `parse_commit_msg`, whose
-    // `trim_start()` would drop leading whitespace and break verification of a
-    // commit whose message starts with blanks/spaces).
-    //
-    // `sig_block` is a subslice of `commit.message`, so locate the body by the
-    // block's END OFFSET rather than searching for marker text — the message body
-    // itself may legitimately contain `-----END … SIGNATURE-----`, which a text
-    // search could mis-select.
-    let base = commit.message.as_ptr() as usize;
-    let sig_end = (sig_block.as_ptr() as usize - base) + sig_block.len();
-    debug_assert!(sig_end <= commit.message.len());
-    let after_signature = &commit.message[sig_end..];
-    let message = after_signature
-        .strip_prefix("\n\n")
-        .unwrap_or(after_signature);
+    signed_suffix.push_str(&raw[pos..]);
 
-    // Git prefixes each `gpgsig` continuation line with a single space; strip it
-    // to recover the clean armored block `armored_to_signature_hex` expects.
-    let armored: String = sig_block
-        .lines()
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let sig_hex = match vault::armored_to_signature_hex(&armored) {
-        Ok(hex) => hex,
-        // A malformed / non-PGP (e.g. SSH) signature block cannot be validated
-        // against the vault PGP key — treat it as a bad signature, not an error.
-        Err(_) => return Ok(CommitSignatureStatus::Bad),
-    };
-
-    // Reconstruct the signed content byte-for-byte, matching `vault_sign_commit`.
-    let mut content: Vec<u8> = Vec::new();
-    content.extend(b"tree ");
-    content.extend(commit.tree_id.to_string().as_bytes());
-    content.extend(b"\n");
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend(b"tree ");
+    payload.extend(commit.tree_id.to_string().as_bytes());
+    payload.extend(b"\n");
     for parent in &commit.parent_commit_ids {
-        content.extend(b"parent ");
-        content.extend(parent.to_string().as_bytes());
-        content.extend(b"\n");
+        payload.extend(b"parent ");
+        payload.extend(parent.to_string().as_bytes());
+        payload.extend(b"\n");
     }
     let author_data = commit
         .author
         .to_data()
         .map_err(|e| CommitError::VaultSign(format!("failed to serialize author: {e}")))?;
-    content.extend(author_data);
-    content.extend(b"\n");
+    payload.extend(author_data);
+    payload.extend(b"\n");
     let committer_data = commit
         .committer
         .to_data()
         .map_err(|e| CommitError::VaultSign(format!("failed to serialize committer: {e}")))?;
-    content.extend(committer_data);
-    content.extend(b"\n\n");
-    content.extend(message.as_bytes());
+    payload.extend(committer_data);
+    payload.extend(b"\n");
+    payload.extend(signed_suffix.as_bytes());
+
+    Ok(ExtractedCommitSignature::Present { armored, payload })
+}
+
+fn parse_gpg_verify_status(status_bytes: &[u8]) -> (CommitSignatureStatus, Option<String>) {
+    let mut sig_result_count = 0usize;
+    let mut saw_non_good = false;
+    let mut good_signer: Option<String> = None;
+    let mut trust: Option<SignatureTrustLevel> = None;
+
+    for raw_line in status_bytes.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, ' ');
+        let Some(token) = parts.next() else {
+            continue;
+        };
+        let tail = parts.next().unwrap_or("");
+        match token {
+            "GOODSIG" => {
+                sig_result_count += 1;
+                let mut fields = tail.splitn(2, ' ');
+                let keyid = fields.next().unwrap_or("").trim();
+                let uid = fields.next().unwrap_or("").trim();
+                let signer = if !uid.is_empty() {
+                    uid.to_string()
+                } else {
+                    keyid.to_string()
+                };
+                good_signer = Some(signer);
+            }
+            "BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
+                sig_result_count += 1;
+                saw_non_good = true;
+            }
+            "TRUST_UNDEFINED" => {
+                trust = Some(
+                    trust
+                        .map(|t| t.min(SignatureTrustLevel::Undefined))
+                        .unwrap_or(SignatureTrustLevel::Undefined),
+                );
+            }
+            "TRUST_NEVER" => {
+                trust = Some(
+                    trust
+                        .map(|t| t.min(SignatureTrustLevel::Never))
+                        .unwrap_or(SignatureTrustLevel::Never),
+                );
+            }
+            "TRUST_MARGINAL" => {
+                trust = Some(
+                    trust
+                        .map(|t| t.min(SignatureTrustLevel::Marginal))
+                        .unwrap_or(SignatureTrustLevel::Marginal),
+                );
+            }
+            "TRUST_FULLY" => {
+                trust = Some(
+                    trust
+                        .map(|t| t.min(SignatureTrustLevel::Fully))
+                        .unwrap_or(SignatureTrustLevel::Fully),
+                );
+            }
+            "TRUST_ULTIMATE" => {
+                trust = Some(
+                    trust
+                        .map(|t| t.min(SignatureTrustLevel::Ultimate))
+                        .unwrap_or(SignatureTrustLevel::Ultimate),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if sig_result_count == 1 && !saw_non_good && good_signer.is_some() {
+        (
+            CommitSignatureStatus::Good {
+                trust: trust.unwrap_or(SignatureTrustLevel::Undefined),
+            },
+            good_signer,
+        )
+    } else {
+        (CommitSignatureStatus::Bad, None)
+    }
+}
+
+async fn verify_external_gpg_signature(
+    program: &str,
+    armored: &str,
+    payload: &[u8],
+) -> Result<CommitSignatureVerification, CommitError> {
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        CommitError::VaultSign(format!(
+            "failed to create temporary directory for GPG verification: {e}"
+        ))
+    })?;
+    let sig_path = temp_dir.path().join("signature.asc");
+    write_private_new_file(&sig_path, armored.as_bytes()).map_err(|e| {
+        CommitError::VaultSign(format!("failed to write temporary GPG signature file: {e}"))
+    })?;
+
+    let args: Vec<std::ffi::OsString> = vec![
+        "--keyid-format=long".into(),
+        "--status-fd=1".into(),
+        "--verify".into(),
+        sig_path.into_os_string(),
+        "-".into(),
+    ];
+    let output = run_signing_subprocess(
+        program,
+        &args,
+        Some(payload),
+        MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+    )
+    .await;
+    drop(temp_dir);
+    let output = output?;
+
+    if !output.status.success() {
+        return Ok(CommitSignatureVerification {
+            status: CommitSignatureStatus::Bad,
+            signer: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    let (status, signer) = parse_gpg_verify_status(&output.stdout);
+    Ok(CommitSignatureVerification {
+        status,
+        signer,
+        warnings: Vec::new(),
+    })
+}
+
+fn parse_committer_timestamp_from_payload(payload: &[u8]) -> Option<i64> {
+    for raw_line in payload.split(|&b| b == b'\n') {
+        if raw_line.is_empty() {
+            break;
+        }
+        let Some(rest) = raw_line.strip_prefix(b"committer ") else {
+            continue;
+        };
+        let gt_pos = rest.iter().rposition(|&b| b == b'>')?;
+        let after_email = std::str::from_utf8(&rest[gt_pos + 1..]).ok()?;
+        let ts_token = after_email.split_ascii_whitespace().next()?;
+        return ts_token.parse::<i64>().ok();
+    }
+    None
+}
+
+fn format_ssh_verify_time(
+    payload: &[u8],
+    fallback_timestamp: usize,
+) -> Result<String, CommitError> {
+    let ts = parse_committer_timestamp_from_payload(payload)
+        .or_else(|| i64::try_from(fallback_timestamp).ok())
+        .ok_or_else(|| {
+            CommitError::VaultSign(
+                "commit has unrepresentable committer timestamp for ssh signature verification"
+                    .to_string(),
+            )
+        })?;
+    let utc_dt = Utc.timestamp_opt(ts, 0).single().ok_or_else(|| {
+        CommitError::VaultSign(format!(
+            "commit committer timestamp {ts} is out of range for ssh signature verification"
+        ))
+    })?;
+    // Match Git `gpg-interface.c:476-480` (CS-03h AC4/AC7/AC8) by formatting
+    // local wall-clock `%Y%m%d%H%M%S` when that wall-clock value maps uniquely
+    // back to `ts`. During a DST fall-back fold two distinct instants share the
+    // same local wall-clock string, so emit an unambiguous UTC `YYYYMMDDHHMMSSZ`
+    // timestamp natively accepted by `ssh-keygen -Overify-time`.
+    if let Some(local_dt) = Local.timestamp_opt(ts, 0).single()
+        && matches!(
+            Local.from_local_datetime(&local_dt.naive_local()),
+            chrono::LocalResult::Single(_)
+        )
+    {
+        return Ok(local_dt.format("%Y%m%d%H%M%S").to_string());
+    }
+    Ok(utc_dt.format("%Y%m%d%H%M%SZ").to_string())
+}
+
+fn parse_ssh_find_principals_output(
+    stdout: &[u8],
+    max_principals: usize,
+) -> Result<Vec<String>, CommitError> {
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let mut principals = Vec::new();
+    let mut seen = HashSet::new();
+    for line in stdout_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            if principals.len() >= max_principals {
+                return Err(CommitError::VaultSign(format!(
+                    "ssh find-principals returned more than {max_principals} candidate principals"
+                )));
+            }
+            principals.push(trimmed.to_string());
+        }
+    }
+    Ok(principals)
+}
+
+fn remaining_ssh_verify_budget(
+    overall_deadline: std::time::Instant,
+    overall_budget: std::time::Duration,
+    program: &str,
+) -> Result<std::time::Duration, CommitError> {
+    overall_deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            CommitError::VaultSign(format!(
+                "SSH signature verification via '{program}' timed out after {}ms",
+                overall_budget.as_millis()
+            ))
+        })
+}
+
+fn extract_allowed_signers_principals(
+    bytes: &[u8],
+    already_tried: &HashSet<String>,
+    max_total_principals: usize,
+) -> Result<Vec<String>, CommitError> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = already_tried.clone();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(principals_field) = trimmed.split_ascii_whitespace().next() else {
+            continue;
+        };
+        for principal in principals_field.split(',') {
+            let p = principal.trim();
+            if p.is_empty() || p.starts_with('!') || p.contains('*') || p.contains('?') {
+                continue;
+            }
+            if seen.insert(p.to_string()) {
+                if already_tried.len().saturating_add(out.len()) >= max_total_principals {
+                    return Err(CommitError::VaultSign(format!(
+                        "gpg.ssh.allowedSignersFile fallback exceeded maximum {max_total_principals} candidate principals"
+                    )));
+                }
+                out.push(p.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn verify_ssh_commit_signature(
+    armored: &str,
+    payload: &[u8],
+    commit: &Commit,
+) -> Result<CommitSignatureVerification, CommitError> {
+    // Git `gpg-interface.c:483-486`: fail immediately before invoking
+    // `find-principals` or `check-novalidate` when `gpg.ssh.allowedSignersFile`
+    // is not configured.
+    let Some(allowed_signers) =
+        crate::command::history_config::gpg_ssh_allowed_signers_file().await?
+    else {
+        return Err(CommitError::VaultSign(
+            "gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification"
+                .to_string(),
+        ));
+    };
+    if let Ok(meta) = std::fs::metadata(&allowed_signers)
+        && !meta.is_file()
+    {
+        return Err(CommitError::VaultSign(format!(
+            "gpg.ssh.allowedSignersFile '{allowed_signers}' is not a regular file"
+        )));
+    }
+    let program = crate::command::history_config::gpg_ssh_program()
+        .await?
+        .unwrap_or_else(|| "ssh-keygen".to_string());
+    let verify_time_arg = format!(
+        "-Overify-time={}",
+        format_ssh_verify_time(payload, commit.committer.timestamp)?
+    );
+
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        CommitError::VaultSign(format!(
+            "failed to create temporary directory for SSH verification: {e}"
+        ))
+    })?;
+    let sig_path = temp_dir.path().join("signature.ssh");
+    write_private_new_file(&sig_path, armored.as_bytes()).map_err(|e| {
+        CommitError::VaultSign(format!("failed to write temporary SSH signature file: {e}"))
+    })?;
+
+    let overall_budget = signing_process_timeout();
+    let overall_deadline = std::time::Instant::now() + overall_budget;
+
+    // Step 1: `-Y find-principals -f <allowed> -s <sig> -Overify-time=<t>`
+    let fp_args: Vec<std::ffi::OsString> = vec![
+        "-Y".into(),
+        "find-principals".into(),
+        "-f".into(),
+        allowed_signers.clone().into(),
+        "-s".into(),
+        sig_path.clone().into_os_string(),
+        verify_time_arg.clone().into(),
+    ];
+    let fp_timeout = remaining_ssh_verify_budget(overall_deadline, overall_budget, &program)?;
+    let fp_out = run_signing_subprocess_with_timeout(
+        &program,
+        &fp_args,
+        None,
+        MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+        fp_timeout,
+    )
+    .await?;
+
+    let principals = if fp_out.status.success() {
+        parse_ssh_find_principals_output(&fp_out.stdout, MAX_SSH_VERIFY_PRINCIPALS)?
+    } else {
+        Vec::new()
+    };
+
+    // Step 2a: no principal matched (unknown key, outside validity window, or
+    // configured allowedSignersFile path does not exist) -> degrade to
+    // `-Y check-novalidate -n git -s <sig> [-Overify-time=<t>]`.
+    if principals.is_empty() {
+        let cnv_args: Vec<std::ffi::OsString> = vec![
+            "-Y".into(),
+            "check-novalidate".into(),
+            "-n".into(),
+            "git".into(),
+            "-s".into(),
+            sig_path.into_os_string(),
+            verify_time_arg.clone().into(),
+        ];
+        let cnv_timeout = remaining_ssh_verify_budget(overall_deadline, overall_budget, &program)?;
+        let cnv_out = run_signing_subprocess_with_timeout(
+            &program,
+            &cnv_args,
+            Some(payload),
+            MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+            cnv_timeout,
+        )
+        .await;
+        drop(temp_dir);
+        let cnv_out = cnv_out?;
+        return Ok(CommitSignatureVerification {
+            status: if cnv_out.status.success() {
+                CommitSignatureStatus::Good {
+                    trust: SignatureTrustLevel::Undefined,
+                }
+            } else {
+                CommitSignatureStatus::Bad
+            },
+            signer: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    // Step 2b: resolve `gpg.ssh.revocationFile` once before verifying
+    // candidate principals (CS-03i, Git `gpg-interface.c:579-587`).
+    let mut warnings = Vec::new();
+    let effective_revocation =
+        match crate::command::history_config::gpg_ssh_revocation_file().await? {
+            None => None,
+            Some(rev_path) => match std::fs::metadata(&rev_path) {
+                Ok(meta) if meta.is_file() => Some(rev_path),
+                Ok(_) => {
+                    drop(temp_dir);
+                    return Err(CommitError::VaultSign(format!(
+                        "gpg.ssh.revocationFile '{rev_path}' is not a regular file"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Intentional spec parity (CS-03i AC4/AC5, Git `gpg-interface.c:579-587`):
+                    // warn and continue without `-r` when a configured revocation file is missing.
+                    warnings.push(format!(
+                        "ssh signing revocation file configured but not found: {rev_path}"
+                    ));
+                    None
+                }
+                Err(e) => {
+                    drop(temp_dir);
+                    return Err(CommitError::VaultSign(format!(
+                        "failed to inspect gpg.ssh.revocationFile '{rev_path}': {e}"
+                    )));
+                }
+            },
+        };
+
+    let try_verify_principal = |principal: &str| {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-Y".into(),
+            "verify".into(),
+            "-n".into(),
+            "git".into(),
+            "-f".into(),
+            allowed_signers.clone().into(),
+            "-I".into(),
+            principal.into(),
+            "-s".into(),
+            sig_path.clone().into_os_string(),
+        ];
+        if let Some(ref rev) = effective_revocation {
+            args.push("-r".into());
+            args.push(rev.into());
+        }
+        args.push(verify_time_arg.clone().into());
+        args
+    };
+
+    let mut tried = HashSet::new();
+    for principal in &principals {
+        if !tried.insert(principal.clone()) {
+            continue;
+        }
+        let v_args = try_verify_principal(principal);
+        let v_timeout = remaining_ssh_verify_budget(overall_deadline, overall_budget, &program)?;
+        let v_out = run_signing_subprocess_with_timeout(
+            &program,
+            &v_args,
+            Some(payload),
+            MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+            v_timeout,
+        )
+        .await?;
+        if v_out.status.success() {
+            drop(temp_dir);
+            return Ok(CommitSignatureVerification {
+                status: CommitSignatureStatus::Good {
+                    trust: SignatureTrustLevel::Fully,
+                },
+                signer: Some(principal.clone()),
+                warnings,
+            });
+        }
+    }
+
+    // OpenSSH's `-Y find-principals` stops at the first matching key line even
+    // when a later line binds the same key to `namespaces="git"`. When every
+    // principal returned by `find-principals` fails `-Y verify`, try remaining
+    // literal principals listed in `allowedSignersFile` (bounded to the same
+    // combined cap and shared wall-clock verification budget); `ssh-keygen -Y verify`
+    // still cryptographically enforces the key, namespace, validity window, and
+    // revocation list.
+    if let Ok(allowed_bytes) = read_regular_file_bounded(
+        std::path::Path::new(&allowed_signers),
+        MAX_ALLOWED_SIGNERS_FILE_BYTES,
+        false,
+    ) {
+        let fallback_principals =
+            extract_allowed_signers_principals(&allowed_bytes, &tried, MAX_SSH_VERIFY_PRINCIPALS)?;
+        for principal in fallback_principals {
+            let v_args = try_verify_principal(&principal);
+            let v_timeout =
+                remaining_ssh_verify_budget(overall_deadline, overall_budget, &program)?;
+            let v_out = run_signing_subprocess_with_timeout(
+                &program,
+                &v_args,
+                Some(payload),
+                MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+                v_timeout,
+            )
+            .await?;
+            if v_out.status.success() {
+                drop(temp_dir);
+                return Ok(CommitSignatureVerification {
+                    status: CommitSignatureStatus::Good {
+                        trust: SignatureTrustLevel::Fully,
+                    },
+                    signer: Some(principal),
+                    warnings,
+                });
+            }
+        }
+    }
+
+    drop(temp_dir);
+    Ok(CommitSignatureVerification {
+        status: CommitSignatureStatus::Bad,
+        signer: None,
+        warnings,
+    })
+}
+
+/// Verify the OpenPGP or SSH signature embedded in `commit`'s `gpgsig` header.
+///
+/// Dispatches by armor type:
+/// - `-----BEGIN SSH SIGNATURE-----`: verifies via `gpg.ssh.program` (default
+///   `ssh-keygen`) against `gpg.ssh.allowedSignersFile` (with `-Overify-time`
+///   from the committer timestamp and optional `gpg.ssh.revocationFile`).
+/// - `-----BEGIN PGP SIGNATURE-----`: verifies via `gpg.program` when
+///   configured, or the repository vault PGP key when unset.
+pub(crate) async fn verify_commit_signature_detailed(
+    commit: &Commit,
+) -> Result<CommitSignatureVerification, CommitError> {
+    use crate::internal::vault;
+
+    let (armored, content) = match extract_commit_signature_and_payload(commit)? {
+        ExtractedCommitSignature::Unsigned => {
+            return Ok(CommitSignatureVerification {
+                status: CommitSignatureStatus::Unsigned,
+                signer: None,
+                warnings: Vec::new(),
+            });
+        }
+        ExtractedCommitSignature::Malformed => {
+            return Ok(CommitSignatureVerification {
+                status: CommitSignatureStatus::Bad,
+                signer: None,
+                warnings: Vec::new(),
+            });
+        }
+        ExtractedCommitSignature::Present { armored, payload } => (armored, payload),
+    };
+
+    if armored.starts_with("-----BEGIN SSH SIGNATURE-----") {
+        return verify_ssh_commit_signature(&armored, &content, commit).await;
+    }
+
+    if !armored.starts_with("-----BEGIN PGP SIGNATURE-----") {
+        return Ok(CommitSignatureVerification {
+            status: CommitSignatureStatus::Bad,
+            signer: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    let gpg_program = crate::command::config::resolve_gpg_program()
+        .await
+        .map_err(|error| {
+            CommitError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+                key: "gpg.program".to_string(),
+                detail: format!("{error:#}"),
+            })
+        })?;
+    if let Some(program) = gpg_program {
+        return verify_external_gpg_signature(&program, &armored, &content).await;
+    }
+
+    let sig_hex = match vault::armored_to_signature_hex(armored.trim_end_matches(['\r', '\n'])) {
+        Ok(hex) => hex,
+        Err(_) => {
+            return Ok(CommitSignatureVerification {
+                status: CommitSignatureStatus::Bad,
+                signer: None,
+                warnings: Vec::new(),
+            });
+        }
+    };
 
     let unseal_key = vault::load_unseal_key().await.ok_or_else(|| {
         CommitError::VaultSign("signature verification requires a vault unseal key".to_string())
@@ -5296,11 +6438,33 @@ pub(crate) async fn verify_commit_signature(
         .await
         .map_err(|e| CommitError::VaultSign(format!("vault PGP verification failed: {e}")))?;
 
-    Ok(if valid {
-        CommitSignatureStatus::Good
+    if valid {
+        let signer = vault::configured_signing_user_id().await.map_err(|e| {
+            CommitError::VaultSign(format!("failed to read vault signing user: {e}"))
+        })?;
+        Ok(CommitSignatureVerification {
+            status: CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Ultimate,
+            },
+            signer: Some(signer),
+            warnings: Vec::new(),
+        })
     } else {
-        CommitSignatureStatus::Bad
-    })
+        Ok(CommitSignatureVerification {
+            status: CommitSignatureStatus::Bad,
+            signer: None,
+            warnings: Vec::new(),
+        })
+    }
+}
+
+/// Verify the OpenPGP or SSH signature embedded in `commit`'s `gpgsig` header
+/// and return its status (including parsed trust level on `Good`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn verify_commit_signature(
+    commit: &Commit,
+) -> Result<CommitSignatureStatus, CommitError> {
+    Ok(verify_commit_signature_detailed(commit).await?.status)
 }
 
 /// recursively create tree from index's tracked entries
@@ -8329,5 +9493,1205 @@ mod tests {
             .expect_err("restore must fail when both rollback and backup dir fail");
         assert!(rollback_detail3.contains("live index rollback failed"));
         assert!(rollback_detail3.contains("failed to write pre-commit index recovery snapshot"));
+    }
+
+    fn require_tool_for_signing_test(tool: &str) {
+        let ok = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "required host tool '{tool}' is not installed");
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script_for_signing_test(
+        dir: &std::path::Path,
+        name: &str,
+        body: &str,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test script");
+        path
+    }
+
+    async fn init_isolated_signing_test_repo(
+        repo_dir: &std::path::Path,
+        home_dir: &std::path::Path,
+    ) -> (
+        ChangeDirGuard,
+        crate::utils::test::ScopedEnvVar,
+        crate::utils::test::ScopedEnvVar,
+        crate::utils::test::ScopedEnvVar,
+    ) {
+        use crate::utils::test::ScopedEnvVar;
+
+        std::fs::create_dir_all(repo_dir).expect("mkdir repo");
+        std::fs::create_dir_all(home_dir).expect("mkdir home");
+        let global_db = home_dir.join(".libra").join("config.db");
+        let system_db = home_dir.join(".libra").join("system-config.db");
+        let home_guard = ScopedEnvVar::set("HOME", home_dir);
+        let global_guard = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let system_guard = ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+        crate::command::init::execute_safe(
+            crate::command::init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("init repo");
+        let cwd_guard = ChangeDirGuard::new(repo_dir);
+        (cwd_guard, home_guard, global_guard, system_guard)
+    }
+
+    fn gpg_generate_key_with_ownertrust(
+        gnupg_home: &std::path::Path,
+        uid: &str,
+        ownertrust: Option<u8>,
+    ) -> String {
+        let gen_out = std::process::Command::new("gpg")
+            .args([
+                "--batch",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                uid,
+                "default",
+                "default",
+                "never",
+            ])
+            .env("GNUPGHOME", gnupg_home)
+            .output()
+            .expect("spawn gpg keygen");
+        assert!(
+            gen_out.status.success(),
+            "gpg keygen failed: {}",
+            String::from_utf8_lossy(&gen_out.stderr)
+        );
+        let fpr_out = std::process::Command::new("gpg")
+            .args(["--with-colons", "--fingerprint", uid])
+            .env("GNUPGHOME", gnupg_home)
+            .output()
+            .expect("gpg fingerprint");
+        assert!(fpr_out.status.success(), "gpg fingerprint failed");
+        let fpr = String::from_utf8_lossy(&fpr_out.stdout)
+            .lines()
+            .find_map(|line| {
+                let cols: Vec<&str> = line.split(':').collect();
+                (cols.first() == Some(&"fpr") && cols.len() > 9).then(|| cols[9].to_string())
+            })
+            .expect("parse gpg fingerprint");
+        if let Some(level) = ownertrust {
+            let mut child = std::process::Command::new("gpg")
+                .args(["--import-ownertrust"])
+                .env("GNUPGHOME", gnupg_home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn gpg import-ownertrust");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(format!("{fpr}:{level}:\n").as_bytes())
+                    .expect("write ownertrust");
+            }
+            let out = child.wait_with_output().expect("wait import-ownertrust");
+            assert!(
+                out.status.success(),
+                "gpg import-ownertrust failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        fpr
+    }
+
+    fn gpg_build_signed_commit(
+        gnupg_home: &std::path::Path,
+        fpr: &str,
+        message: &str,
+    ) -> (Commit, Vec<u8>) {
+        let empty_tree = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let payload = format!(
+            "tree {empty_tree}\nauthor Test Author <a@example.com> 1700000000 +0000\ncommitter Test Committer <c@example.com> 1700000000 +0000\n\n{message}"
+        );
+        let mut child = std::process::Command::new("gpg")
+            .args(["--status-fd=2", "-bsau", fpr])
+            .env("GNUPGHOME", gnupg_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn gpg sign");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload.as_bytes())
+                .expect("write gpg payload");
+        }
+        let out = child.wait_with_output().expect("wait gpg sign");
+        assert!(
+            out.status.success(),
+            "gpg sign failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sig_str = String::from_utf8(out.stdout).expect("utf8 gpg sig");
+        let gpgsig = format_armored_gpgsig(&sig_str).expect("format gpgsig");
+        let raw = format!(
+            "tree {empty_tree}\nauthor Test Author <a@example.com> 1700000000 +0000\ncommitter Test Committer <c@example.com> 1700000000 +0000\n{gpgsig}\n\n{message}"
+        );
+        let raw_bytes = raw.into_bytes();
+        let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &raw_bytes);
+        let commit = Commit::from_bytes(&raw_bytes, oid).expect("parse gpg-signed commit");
+        (commit, raw_bytes)
+    }
+
+    fn ssh_generate_ed25519_key(dir: &std::path::Path, name: &str) -> (PathBuf, String) {
+        let priv_path = dir.join(name);
+        let out = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                priv_path.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .expect("spawn ssh-keygen");
+        assert!(
+            out.status.success(),
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pub_text = std::fs::read_to_string(dir.join(format!("{name}.pub")))
+            .expect("read pubkey")
+            .trim()
+            .to_string();
+        (priv_path, pub_text)
+    }
+
+    fn git_create_ssh_signed_commit_object(
+        work_root: &std::path::Path,
+        name: &str,
+        priv_key: &std::path::Path,
+        author_date: &str,
+        committer_date: &str,
+        message: &str,
+    ) -> (Commit, Vec<u8>) {
+        let git_repo = work_root.join(format!("git-{name}"));
+        std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+        let git_home = work_root.join(format!("git-home-{name}"));
+        std::fs::create_dir_all(&git_home).expect("mkdir git home");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&git_repo)
+                .env("HOME", &git_home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Author Name")
+                .env("GIT_AUTHOR_EMAIL", "author@example.com")
+                .env("GIT_AUTHOR_DATE", author_date)
+                .env("GIT_COMMITTER_NAME", "Committer Name")
+                .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+                .env("GIT_COMMITTER_DATE", committer_date)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "gpg.format", "ssh"]);
+        run_git(&[
+            "config",
+            "user.signingkey",
+            priv_key.to_string_lossy().as_ref(),
+        ]);
+        std::fs::write(git_repo.join("file.txt"), format!("{message}\n")).expect("write file");
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-q", "-S", "-m", message]);
+        let raw = run_git(&["cat-file", "commit", "HEAD"]).stdout;
+        let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &raw);
+        let commit = Commit::from_bytes(&raw, oid).expect("parse git ssh-signed commit");
+        (commit, raw)
+    }
+
+    fn tamper_commit_message_bytes(raw: &[u8], from: &str, to: &str) -> Commit {
+        let text = String::from_utf8(raw.to_vec()).expect("utf8 commit");
+        let tampered = text.replacen(from, to, 1);
+        assert_ne!(tampered, text, "tamper must alter commit payload");
+        let bytes = tampered.into_bytes();
+        let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &bytes);
+        Commit::from_bytes(&bytes, oid).expect("parse tampered commit")
+    }
+
+    /// CS-03d AC1–AC7 (#783): external `gpg.program` verification, trust parsing,
+    /// conflicting status rejection, non-zero exit rejection, and TMPDIR cleanup
+    /// on both success and failure paths.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_commit_signature_uses_gpg_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        require_tool_for_signing_test("gpg");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_cwd, _home, _global, _system) =
+            init_isolated_signing_test_repo(&tmp.path().join("repo"), &tmp.path().join("home"))
+                .await;
+
+        let gnupg_home = tmp.path().join("gnupg");
+        std::fs::create_dir_all(&gnupg_home).expect("mkdir gnupg");
+        std::fs::set_permissions(&gnupg_home, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod gnupg");
+        std::fs::write(gnupg_home.join("gpg.conf"), "trust-model direct\n")
+            .expect("write gpg.conf");
+
+        let gnupg_other = tmp.path().join("gnupg-other");
+        std::fs::create_dir_all(&gnupg_other).expect("mkdir gnupg-other");
+        std::fs::set_permissions(&gnupg_other, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod gnupg-other");
+        std::fs::write(gnupg_other.join("gpg.conf"), "trust-model direct\n")
+            .expect("write gpg-other.conf");
+
+        let fpr_k = gpg_generate_key_with_ownertrust(&gnupg_home, "Key K <k@example.com>", Some(6));
+        let fpr_j =
+            gpg_generate_key_with_ownertrust(&gnupg_other, "Key J <j@example.com>", Some(6));
+
+        let (commit_x, raw_x) = gpg_build_signed_commit(&gnupg_home, &fpr_k, "signed by K\n");
+        let (commit_y, _) = gpg_build_signed_commit(&gnupg_other, &fpr_j, "signed by J\n");
+        let commit_x_tampered = tamper_commit_message_bytes(&raw_x, "signed by K", "tampered K");
+
+        let scripts_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+        let fail_gpg = write_exec_script_for_signing_test(
+            &scripts_dir,
+            "fail-gpg",
+            "#!/bin/sh\necho '[GNUPG:] GOODSIG 0123456789ABCDEF Fake <f@example.com>'\necho '[GNUPG:] TRUST_ULTIMATE 0 direct'\nexit 2\n",
+        );
+        let conflict_gpg = write_exec_script_for_signing_test(
+            &scripts_dir,
+            "conflict-gpg",
+            "#!/bin/sh\necho '[GNUPG:] GOODSIG 0123456789ABCDEF Fake <f@example.com>'\necho '[GNUPG:] BADSIG 0123456789ABCDEF Fake <f@example.com>'\necho '[GNUPG:] TRUST_ULTIMATE 0 direct'\nexit 0\n",
+        );
+
+        let isolated_tmpdir = tmp.path().join("isolated-tmp");
+        std::fs::create_dir_all(&isolated_tmpdir).expect("mkdir isolated-tmp");
+        let _gnupg_guard = crate::utils::test::ScopedEnvVar::set("GNUPGHOME", &gnupg_home);
+        let _tmpdir_guard = crate::utils::test::ScopedEnvVar::set("TMPDIR", &isolated_tmpdir);
+
+        crate::internal::config::ConfigKv::set("gpg.program", "gpg", false)
+            .await
+            .expect("set gpg.program=gpg");
+
+        // AC1: real gpg verifies X -> Good { trust: Ultimate }.
+        let ac1 = verify_commit_signature(&commit_x)
+            .await
+            .expect("verify X must succeed");
+        assert_eq!(
+            ac1,
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Ultimate,
+            },
+            "AC1: expected Good(Ultimate) for K-signed commit X"
+        );
+        // AC6: TMPDIR must be empty after successful verification.
+        assert_eq!(
+            std::fs::read_dir(&isolated_tmpdir)
+                .expect("read TMPDIR after AC1")
+                .count(),
+            0,
+            "AC6: TMPDIR must be empty after successful verification"
+        );
+
+        // AC2: tampered message on X must not verify as Good.
+        let ac2 = verify_commit_signature(&commit_x_tampered)
+            .await
+            .expect("verify tampered X");
+        assert!(
+            !matches!(ac2, CommitSignatureStatus::Good { .. }),
+            "AC2: tampered commit must not be Good, got {ac2:?}"
+        );
+
+        // AC3: unknown key J must not verify as Good.
+        let ac3 = verify_commit_signature(&commit_y).await.expect("verify Y");
+        assert!(
+            !matches!(ac3, CommitSignatureStatus::Good { .. }),
+            "AC3: commit signed by unknown key J must not be Good, got {ac3:?}"
+        );
+
+        // AC4: non-zero exit with GOODSIG must not verify as Good.
+        crate::internal::config::ConfigKv::set(
+            "gpg.program",
+            fail_gpg.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set gpg.program=fail-gpg");
+        let ac4 = verify_commit_signature(&commit_x)
+            .await
+            .expect("verify X with fail-gpg");
+        assert!(
+            !matches!(ac4, CommitSignatureStatus::Good { .. }),
+            "AC4: fail-gpg non-zero exit must not be Good, got {ac4:?}"
+        );
+        // AC7: TMPDIR must be empty after failed verification.
+        assert_eq!(
+            std::fs::read_dir(&isolated_tmpdir)
+                .expect("read TMPDIR after AC4")
+                .count(),
+            0,
+            "AC7: TMPDIR must be empty after failed verification"
+        );
+
+        // AC5: conflicting GOODSIG + BADSIG with exit 0 must not verify as Good.
+        crate::internal::config::ConfigKv::set(
+            "gpg.program",
+            conflict_gpg.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set gpg.program=conflict-gpg");
+        let ac5 = verify_commit_signature(&commit_x)
+            .await
+            .expect("verify X with conflict-gpg");
+        assert!(
+            !matches!(ac5, CommitSignatureStatus::Good { .. }),
+            "AC5: conflict-gpg must not be Good, got {ac5:?}"
+        );
+    }
+
+    /// CS-03c AC1–AC5 (#787): SSH signature verification with allowed signers,
+    /// tampered rejection, unknown key -> Good(Undefined), nonexistent allowed
+    /// signers -> Good(Undefined), and unset allowed signers -> fail-closed
+    /// without invoking `find-principals`/`check-novalidate`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_commit_signature_ssh_cases() {
+        require_tool_for_signing_test("git");
+        require_tool_for_signing_test("ssh-keygen");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_cwd, _home, _global, _system) =
+            init_isolated_signing_test_repo(&tmp.path().join("repo"), &tmp.path().join("home"))
+                .await;
+
+        let keys_dir = tmp.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).expect("mkdir keys");
+        let (key_a, pub_a) = ssh_generate_ed25519_key(&keys_dir, "key_a");
+        let (key_b, _pub_b) = ssh_generate_ed25519_key(&keys_dir, "key_b");
+
+        let (commit_a, raw_a) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "a",
+            &key_a,
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:00:00Z",
+            "ssh signed by A",
+        );
+        let commit_a_tampered = tamper_commit_message_bytes(&raw_a, "ssh signed by A", "tampered");
+        let (commit_b, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "b",
+            &key_b,
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:00:00Z",
+            "ssh signed by B",
+        );
+
+        let allowed = tmp.path().join("allowed_signers");
+        std::fs::write(&allowed, format!("a@example.com {pub_a}\n")).expect("write allowed");
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set allowedSignersFile");
+
+        // AC1: A in allowed signers -> Good { trust: Fully }.
+        assert_eq!(
+            verify_commit_signature(&commit_a)
+                .await
+                .expect("verify commit A"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Fully,
+            },
+            "AC1: allowed signer A must verify as Good(Fully)"
+        );
+
+        // AC2: tampered commit A -> not Good.
+        let ac2 = verify_commit_signature(&commit_a_tampered)
+            .await
+            .expect("verify tampered commit A");
+        assert!(
+            !matches!(ac2, CommitSignatureStatus::Good { .. }),
+            "AC2: tampered SSH commit must not be Good, got {ac2:?}"
+        );
+
+        // AC3: unknown signer B -> Good { trust: Undefined }.
+        assert_eq!(
+            verify_commit_signature(&commit_b)
+                .await
+                .expect("verify commit B"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Undefined,
+            },
+            "AC3: unknown SSH signer B must verify as Good(Undefined)"
+        );
+
+        // AC4: configured but missing allowedSignersFile -> Good { trust: Undefined }.
+        let missing = tmp.path().join("does-not-exist-allowed");
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.allowedSignersFile",
+            missing.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set missing allowedSignersFile");
+        assert_eq!(
+            verify_commit_signature(&commit_a)
+                .await
+                .expect("verify commit A with missing allowed file"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Undefined,
+            },
+            "AC4: nonexistent allowedSignersFile must degrade to Good(Undefined)"
+        );
+
+        // AC5: unset allowedSignersFile -> not Good and must not invoke ssh-keygen.
+        let scripts_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+        let invoked_marker = tmp.path().join("ssh-invoked");
+        let sentinel_ssh = write_exec_script_for_signing_test(
+            &scripts_dir,
+            "sentinel-ssh",
+            &format!(
+                "#!/bin/sh\necho invoked > '{}'\nexit 0\n",
+                invoked_marker.display()
+            ),
+        );
+        crate::internal::config::ConfigKv::unset_all("gpg.ssh.allowedSignersFile")
+            .await
+            .expect("unset allowedSignersFile");
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.program",
+            sentinel_ssh.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set sentinel gpg.ssh.program");
+        let ac5 = verify_commit_signature(&commit_a).await;
+        assert!(
+            !matches!(ac5, Ok(CommitSignatureStatus::Good { .. })),
+            "AC5: unset allowedSignersFile must not be Good, got {ac5:?}"
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "AC5: unset allowedSignersFile must not invoke find-principals/check-novalidate"
+        );
+    }
+
+    /// CS-03h AC1–AC4, AC7–AC8 (#787): SSH verification passes `-Overify-time`
+    /// formatted from the committer timestamp in local timezone (`TZ=Asia/Shanghai`)
+    /// to `find-principals`, `check-novalidate`, and `verify`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_commit_signature_ssh_verify_time() {
+        require_tool_for_signing_test("git");
+        require_tool_for_signing_test("ssh-keygen");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_cwd, _home, _global, _system) =
+            init_isolated_signing_test_repo(&tmp.path().join("repo"), &tmp.path().join("home"))
+                .await;
+        let _tz_guard = crate::utils::test::ScopedEnvVar::set("TZ", "Asia/Shanghai");
+
+        let keys_dir = tmp.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).expect("mkdir keys");
+        let (key_c, pub_c) = ssh_generate_ed25519_key(&keys_dir, "key_c");
+        let (key_d, pub_d) = ssh_generate_ed25519_key(&keys_dir, "key_d");
+
+        let allowed = tmp.path().join("allowed_signers");
+        std::fs::write(
+            &allowed,
+            format!(
+                "c@example.com valid-before=\"20200101\" {pub_c}\n\
+                 d@example.com valid-after=\"20300101\" {pub_d}\n"
+            ),
+        )
+        .expect("write allowed");
+
+        // Author timestamps deliberately fall on the opposite side of each
+        // validity boundary so using author time yields the opposite outcome.
+        let (x1, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "x1",
+            &key_c,
+            "2020-06-01T12:00:00Z",
+            "2019-06-01T12:00:00Z",
+            "x1 commit",
+        );
+        let (x2, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "x2",
+            &key_d,
+            "2031-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+            "x2 commit",
+        );
+        let (x3, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "x3",
+            &key_d,
+            "2026-01-01T00:00:00Z",
+            "2031-01-01T00:00:00Z",
+            "x3 commit",
+        );
+
+        let log_file = tmp.path().join("ssh-argv.log");
+        let scripts_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+        let wrapper = write_exec_script_for_signing_test(
+            &scripts_dir,
+            "ssh-keygen-wrapper",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec ssh-keygen \"$@\"\n",
+                log_file.display()
+            ),
+        );
+
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set allowedSignersFile");
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.program",
+            wrapper.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set gpg.ssh.program");
+
+        // AC1, AC4, AC8: X1 (2019-06-01T12:00:00Z -> 20190601200000 in +0800).
+        assert_eq!(
+            verify_commit_signature(&x1).await.expect("verify X1"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Fully,
+            },
+            "AC1: X1 must verify as Good(Fully)"
+        );
+        let x1_log = std::fs::read_to_string(&log_file).expect("read X1 argv log");
+        assert!(
+            x1_log.lines().any(|l| {
+                l.contains("-Y find-principals") && l.contains("-Overify-time=20190601200000")
+            }),
+            "AC4: find-principals must pass -Overify-time=20190601200000, log:\n{x1_log}"
+        );
+        assert!(
+            x1_log
+                .lines()
+                .any(|l| l.contains("-Y verify") && l.contains("-Overify-time=20190601200000")),
+            "AC8: verify must pass -Overify-time=20190601200000, log:\n{x1_log}"
+        );
+
+        // AC2, AC7: X2 (2026-01-01T00:00:00Z -> 20260101080000 in +0800).
+        std::fs::write(&log_file, "").expect("clear argv log");
+        assert_eq!(
+            verify_commit_signature(&x2).await.expect("verify X2"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Undefined,
+            },
+            "AC2: X2 (before valid-after) must verify as Good(Undefined)"
+        );
+        let x2_log = std::fs::read_to_string(&log_file).expect("read X2 argv log");
+        assert!(
+            x2_log.lines().any(|l| {
+                l.contains("-Y check-novalidate") && l.contains("-Overify-time=20260101080000")
+            }),
+            "AC7: check-novalidate must pass -Overify-time=20260101080000, log:\n{x2_log}"
+        );
+
+        // AC3: X3 (2031-01-01T00:00:00Z -> valid-after satisfied).
+        assert_eq!(
+            verify_commit_signature(&x3).await.expect("verify X3"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Fully,
+            },
+            "AC3: X3 (after valid-after) must verify as Good(Fully)"
+        );
+    }
+
+    /// CS-03i AC1–AC2 (#787): `gpg.ssh.revocationFile` rejects revoked keys and
+    /// admits non-revoked keys.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_commit_signature_ssh_revocation() {
+        require_tool_for_signing_test("git");
+        require_tool_for_signing_test("ssh-keygen");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_cwd, _home, _global, _system) =
+            init_isolated_signing_test_repo(&tmp.path().join("repo"), &tmp.path().join("home"))
+                .await;
+
+        let keys_dir = tmp.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).expect("mkdir keys");
+        let (key_r, pub_r) = ssh_generate_ed25519_key(&keys_dir, "key_r");
+        let (_key_o, pub_o) = ssh_generate_ed25519_key(&keys_dir, "key_o");
+
+        let allowed = tmp.path().join("allowed_signers");
+        std::fs::write(&allowed, format!("r@example.com {pub_r}\n")).expect("write allowed");
+        let rev_with_r = tmp.path().join("rev-with-r");
+        std::fs::write(&rev_with_r, format!("{pub_r}\n")).expect("write rev-with-r");
+        let rev_without_r = tmp.path().join("rev-without-r");
+        std::fs::write(&rev_without_r, format!("{pub_o}\n")).expect("write rev-without-r");
+
+        let (x4, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "x4",
+            &key_r,
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:00:00Z",
+            "x4 revoked test",
+        );
+
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set allowedSignersFile");
+
+        // AC1: rev-with-r rejects X4.
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.revocationFile",
+            rev_with_r.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set rev-with-r");
+        let ac1 = verify_commit_signature(&x4)
+            .await
+            .expect("verify X4 with rev-with-r");
+        assert!(
+            !matches!(ac1, CommitSignatureStatus::Good { .. }),
+            "AC1: revoked key R must not verify as Good, got {ac1:?}"
+        );
+
+        // AC2: rev-without-r accepts X4 as Good(Fully).
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.revocationFile",
+            rev_without_r.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set rev-without-r");
+        assert_eq!(
+            verify_commit_signature(&x4)
+                .await
+                .expect("verify X4 with rev-without-r"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Fully,
+            },
+            "AC2: non-revoked key R must verify as Good(Fully)"
+        );
+    }
+
+    /// CS-03k AC1 (#787): when an SSH key appears under multiple principals in
+    /// `allowedSignersFile` (`p1 namespaces="other"` before `p2 namespaces="git"`),
+    /// verification tries subsequent principals and succeeds on `p2`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_commit_signature_ssh_multi_principal() {
+        require_tool_for_signing_test("git");
+        require_tool_for_signing_test("ssh-keygen");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_cwd, _home, _global, _system) =
+            init_isolated_signing_test_repo(&tmp.path().join("repo"), &tmp.path().join("home"))
+                .await;
+
+        let keys_dir = tmp.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).expect("mkdir keys");
+        let (key_p, pub_p) = ssh_generate_ed25519_key(&keys_dir, "key_p");
+
+        let allowed = tmp.path().join("allowed_signers");
+        std::fs::write(
+            &allowed,
+            format!(
+                "p1 namespaces=\"other\" {pub_p}\n\
+                 p2 namespaces=\"git\" {pub_p}\n"
+            ),
+        )
+        .expect("write allowed");
+
+        let (x5, _) = git_create_ssh_signed_commit_object(
+            tmp.path(),
+            "x5",
+            &key_p,
+            "2025-01-01T00:00:00Z",
+            "2025-01-01T00:00:00Z",
+            "x5 multi principal",
+        );
+
+        crate::internal::config::ConfigKv::set(
+            "gpg.ssh.allowedSignersFile",
+            allowed.to_string_lossy().as_ref(),
+            false,
+        )
+        .await
+        .expect("set allowedSignersFile");
+
+        assert_eq!(
+            verify_commit_signature(&x5).await.expect("verify X5"),
+            CommitSignatureStatus::Good {
+                trust: SignatureTrustLevel::Fully,
+            },
+            "AC1: multi-principal SSH key must verify via second principal p2 as Good(Fully)"
+        );
+    }
+
+    #[test]
+    fn signing_process_timeout_override_parsing() {
+        assert_eq!(
+            parse_signing_process_timeout(None, Some("200")),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("0"), Some("200")),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), None),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some("0")),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some("-5")),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some("not-a-number")),
+            DEFAULT_SIGNING_PROCESS_TIMEOUT
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some("10")),
+            std::time::Duration::from_millis(MIN_TEST_SIGNING_PROCESS_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some("9999999")),
+            std::time::Duration::from_millis(MAX_TEST_SIGNING_PROCESS_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_signing_process_timeout(Some("1"), Some(" 200 ")),
+            std::time::Duration::from_millis(200)
+        );
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_esrch(pid: libc::pid_t) -> bool {
+        for _ in 0..100 {
+            // SAFETY: signal 0 only probes whether `pid` exists and never alters it.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_signing_subprocess_times_out_on_stalled_helper() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = write_exec_script_for_signing_test(
+            tmp.path(),
+            "stalled-helper",
+            "#!/bin/sh\nsleep 30\n",
+        );
+
+        let start = std::time::Instant::now();
+        let err = run_signing_subprocess_with_timeout(
+            script.to_string_lossy().as_ref(),
+            &[],
+            Some(b"payload\n"),
+            MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("stalled signing helper must time out");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "timeout took too long: {elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out") && msg.contains("200ms"),
+            "unexpected timeout error: {msg}"
+        );
+        let cli_err: CliError = err.into();
+        assert_eq!(cli_err.stable_code().as_str(), "LBR-AUTH-001");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_signing_subprocess_kills_grandchild_holding_pipes_open() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = write_exec_script_for_signing_test(
+            tmp.path(),
+            "grandchild-helper",
+            "#!/bin/sh\n\
+             sleep 30 &\n\
+             gpid=$!\n\
+             printf '%s\\n' \"$gpid\" > \"$1.tmp\"\n\
+             mv \"$1.tmp\" \"$1\"\n\
+             exit 0\n",
+        );
+
+        let start = std::time::Instant::now();
+        let err = run_signing_subprocess_with_timeout(
+            script.to_string_lossy().as_ref(),
+            &[pid_file.clone().into_os_string()],
+            Some(b"payload\n"),
+            MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .err()
+        .expect("grandchild holding pipes open must time out");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "grandchild timeout took too long: {elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "unexpected timeout error: {msg}");
+        let cli_err: CliError = err.into();
+        assert_eq!(cli_err.stable_code().as_str(), "LBR-AUTH-001");
+
+        let gpid_raw = std::fs::read_to_string(&pid_file)
+            .expect("grandchild helper must record grandchild PID");
+        let gpid: libc::pid_t = gpid_raw
+            .trim()
+            .parse()
+            .expect("grandchild PID must parse as pid_t");
+        assert!(gpid > 1, "expected valid grandchild pid, got {gpid}");
+        assert!(
+            wait_for_pid_esrch(gpid).await,
+            "grandchild process {gpid} survived signing process-group termination"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_signing_subprocess_times_out_when_pipes_closed_but_child_stalls() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = write_exec_script_for_signing_test(
+            tmp.path(),
+            "closed-pipes-stalled",
+            "#!/bin/sh\nexec >/dev/null 2>&1\nsleep 30\n",
+        );
+
+        let start = std::time::Instant::now();
+        let err = run_signing_subprocess_with_timeout(
+            script.to_string_lossy().as_ref(),
+            &[],
+            Some(b"payload\n"),
+            MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("child stalling after closing pipes must time out");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "closed-pipe wait timeout took too long: {elapsed:?}"
+        );
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_signing_subprocess_cancellation_kills_process_group() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("group.pids");
+        let script = write_exec_script_for_signing_test(
+            tmp.path(),
+            "cancel-group-helper",
+            "#!/bin/sh\n\
+             sleep 30 &\n\
+             gpid=$!\n\
+             printf '%s %s\\n' \"$$\" \"$gpid\" > \"$1.tmp\"\n\
+             mv \"$1.tmp\" \"$1\"\n\
+             sleep 30\n",
+        );
+
+        let script_str = script.to_string_lossy().into_owned();
+        let pid_arg = pid_file.clone().into_os_string();
+        let handle = tokio::spawn(async move {
+            let _ = run_signing_subprocess_with_timeout(
+                &script_str,
+                &[pid_arg],
+                None,
+                MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        });
+
+        let mut pids = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let parsed: Vec<libc::pid_t> = raw
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if parsed.len() == 2 {
+                    pids = Some((parsed[0], parsed[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (leader_pid, grandchild_pid) =
+            pids.expect("helper must publish leader and grandchild PIDs before cancellation");
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            wait_for_pid_esrch(leader_pid).await,
+            "leader process {leader_pid} survived future cancellation"
+        );
+        assert!(
+            wait_for_pid_esrch(grandchild_pid).await,
+            "grandchild process {grandchild_pid} survived future cancellation"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_signing_subprocess_windows_kills_descendant_on_timeout() {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_TIMEOUT},
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        };
+
+        let dir = tempdir().expect("create tempdir");
+        let tmp_pid_file = dir.path().join("descendant.pid.tmp");
+        let pid_file = dir.path().join("descendant.pid");
+        let tmp_pid_path = tmp_pid_file.to_string_lossy().replace('\'', "''");
+        let pid_path = pid_file.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "$p = Start-Process -WindowStyle Hidden powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -PassThru; \
+             Set-Content -Path '{tmp_pid_path}' -Value $p.Id -NoNewline; \
+             Move-Item -Force -Path '{tmp_pid_path}' -Destination '{pid_path}'; \
+             Start-Sleep 60"
+        );
+        let args = vec![
+            std::ffi::OsString::from("-NoProfile"),
+            std::ffi::OsString::from("-Command"),
+            std::ffi::OsString::from(ps_cmd),
+        ];
+
+        let task = tokio::spawn(async move {
+            run_signing_subprocess_with_timeout(
+                "powershell.exe",
+                &args,
+                None,
+                MAX_SIGNING_PROCESS_OUTPUT_BYTES,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+        });
+
+        // Wait until the helper publishes its live descendant PID so this test
+        // always exercises real descendant termination (never silently skipping).
+        let mut descendant_pid = None;
+        for _ in 0..450 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+            {
+                descendant_pid = Some(parsed);
+                break;
+            }
+            if task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let descendant = descendant_pid
+            .expect("Windows signing helper must publish descendant PID before timeout");
+
+        // Pin the descendant kernel handle while it is still alive to prevent
+        // PID reuse races before checking termination after timeout.
+        // SAFETY: OpenProcess returns an owned handle checked for null below.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                descendant,
+            )
+        };
+        assert!(
+            !handle.is_null(),
+            "failed to open live signing descendant {descendant} before timeout"
+        );
+
+        let err = task
+            .await
+            .expect("signing subprocess task join")
+            .expect_err("stalled Windows signing subprocess must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+
+        // SAFETY: `handle` is live until `CloseHandle` below.
+        let status = unsafe { WaitForSingleObject(handle, 5000) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert_ne!(
+            status, WAIT_TIMEOUT,
+            "Windows Job Object left signing descendant {descendant} alive after timeout"
+        );
+    }
+
+    #[test]
+    fn ssh_find_principals_deduplicates_and_fails_closed_on_overflow() {
+        // Duplicates collapse without counting toward the cap.
+        let mut with_dups = String::new();
+        for i in 0..MAX_SSH_VERIFY_PRINCIPALS {
+            with_dups.push_str(&format!("user{i}@example.com\nuser{i}@example.com\n"));
+        }
+        let parsed =
+            parse_ssh_find_principals_output(with_dups.as_bytes(), MAX_SSH_VERIFY_PRINCIPALS)
+                .expect("exact cap with duplicates must succeed");
+        assert_eq!(parsed.len(), MAX_SSH_VERIFY_PRINCIPALS);
+
+        // One more unique principal fails closed.
+        with_dups.push_str("overflow@example.com\n");
+        let err = parse_ssh_find_principals_output(with_dups.as_bytes(), MAX_SSH_VERIFY_PRINCIPALS)
+            .expect_err("exceeding candidate principal cap must fail closed");
+        assert!(
+            err.to_string()
+                .contains("more than 64 candidate principals"),
+            "unexpected overflow error: {err}"
+        );
+    }
+
+    #[test]
+    fn ssh_allowed_signers_fallback_fails_closed_on_overflow() {
+        let mut already_tried = HashSet::new();
+        already_tried.insert("p0@example.com".to_string());
+        already_tried.insert("p1@example.com".to_string());
+
+        let allowed = b"p0@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n\
+                        p2@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n\
+                        p3@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n";
+        let ok = extract_allowed_signers_principals(allowed, &already_tried, 4)
+            .expect("2 tried + 2 fallback == 4 cap must succeed");
+        assert_eq!(ok, vec!["p2@example.com", "p3@example.com"]);
+
+        let err = extract_allowed_signers_principals(allowed, &already_tried, 3)
+            .expect_err("2 tried + 2 fallback > 3 cap must fail closed");
+        assert!(
+            err.to_string()
+                .contains("exceeded maximum 3 candidate principals"),
+            "unexpected fallback overflow error: {err}"
+        );
+    }
+
+    #[test]
+    fn ssh_verify_overall_deadline_rejects_expired_budget() {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(10))
+            .unwrap_or_else(std::time::Instant::now);
+        let err =
+            remaining_ssh_verify_budget(past, std::time::Duration::from_secs(60), "ssh-keygen")
+                .expect_err("expired overall verification deadline must fail closed");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected deadline error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn format_ssh_verify_time_uses_utc_suffix_during_dst_fallback_fold() {
+        // 2024-11-03 01:30 occurs twice in US Eastern (05:30Z EDT and 06:30Z EST).
+        let _tz_ny = crate::utils::test::ScopedEnvVar::set("TZ", "America/New_York");
+        let first_instant_payload =
+            b"tree 0000000000000000000000000000000000000000\ncommitter A <a@b> 1730611800 -0400\n\nmsg\n";
+        let second_instant_payload =
+            b"tree 0000000000000000000000000000000000000000\ncommitter A <a@b> 1730615400 -0500\n\nmsg\n";
+
+        let first = format_ssh_verify_time(first_instant_payload, 0)
+            .expect("first DST-fold instant must format unambiguously");
+        let second = format_ssh_verify_time(second_instant_payload, 0)
+            .expect("second DST-fold instant must format unambiguously");
+        assert_eq!(first, "20241103053000Z");
+        assert_eq!(second, "20241103063000Z");
+        assert_ne!(first, second);
+
+        // Unambiguous non-fold timestamp in the same timezone keeps local
+        // `%Y%m%d%H%M%S` (matching Git `gpg-interface.c:476-480` / CS-03h AC4).
+        let unambiguous_payload =
+            b"tree 0000000000000000000000000000000000000000\ncommitter A <a@b> 1559390400 +0000\n\nmsg\n";
+        assert_eq!(
+            format_ssh_verify_time(unambiguous_payload, 0).expect("unambiguous local timestamp"),
+            "20190601080000"
+        );
+
+        // Out-of-range timestamp fails closed instead of omitting `-Overify-time`.
+        let bad_payload =
+            b"tree 0000000000000000000000000000000000000000\ncommitter A <a@b> 9223372036854775807 +0000\n\nmsg\n";
+        assert!(
+            format_ssh_verify_time(bad_payload, 0).is_err(),
+            "out-of-range committer timestamp must fail closed"
+        );
     }
 }

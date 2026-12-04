@@ -800,7 +800,7 @@
 ### Task CS-03a: 接入 `gpg.program` 外部 OpenPGP 签名（#783）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` `vault_sign_commit_with_key` 中接入 `config::resolve_gpg_program()`，配置时以有界并发子进程 `run_signing_subprocess` 调用 `<prog> --status-fd=2 -bsau <key>` 签名（键优先级 `-S<keyid>` > `user.signingkey` > committer `Name <email>`），未配置时保持 vault PGP 回退。新增 `command::commit_test::commit_gpg_program_sign`（V-1 1 匹配，SQLite & Redb PASS，覆盖 AC1–AC6 含 `pgp` crate 真实 vault 验签）；A 组 `commit_test` SQLite 全绿、Redb 通过；仓内 3 份 `commit` EN/zh-CN/dev 文档已更新；`CLAUDE.md`/`COMPATIBILITY.md`/`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 自 `CS-03` 拆出：`gpg.format` 为 `openpgp` 或未设置且 `CS-03f` 的解析结果为 `Some(prog)` 时，按 Git `gpg-interface.c:1015-1022` 以 `<prog> --status-fd=2 -bsau <key>` 签名，stdin 为去除签名的提交载荷；`<key>` 依次取 `-S<keyid>`、`user.signingkey`、提交者身份（Git `get_signing_key`，`gpg-interface.c:950-960`）；本卡只交付调用方式、签名键选择与成功路径（程序按约定输出签名块与状态行时写入 `gpgsig`）。解析结果为 `None` 时保持 vault 签名路径。已拆出 `CS-03f`、`CS-03d`。与 `CS-03d`、`CS-03g` 组成 `REL-CS-07` 家族同版发布，使外部签名与外部验签、merge 信任门在同一版本公开。签名结果的成功判据与失败时的中止（非零退出、缺少独立 `SIG_CREATED` 行、空或非签名输出）由同家族 `CS-03j` 实现并验收（家族内中间状态不发布）。
 **Out of scope:** `gpg.program` 解析契约（由 `CS-03f` 承接）；外部程序验签（由 `CS-03d` 承接）；SSH 签名（由 `REL-CS-01` 承接）；`log`/`show --show-signature`（`DEFER-CS-03`）。
 
@@ -808,25 +808,25 @@
 
 | 事实 | 证据 |
 |---|---|
-| commit 签名只走 vault PGP | `src/command/commit.rs:3088-3151` |
-| Git 外部签名参数与默认签名键 | `gpg-interface.c:950-960,1015-1022` @ `6de20f6092` |
+| `external_gpg_sign_commit_payload` + `run_signing_subprocess` 实现 `<prog> --status-fd=2 -bsau <key>`、`-S` > `user.signingkey` > committer 选键与未配置回退 vault PGP | `src/command/commit.rs` (`vault_sign_commit_with_key`, `external_gpg_sign_commit_payload`) |
+| 仓内 3 份 `commit` 文档已同步；V-1 精确 1 匹配，SQLite & Redb 均 PASS | `tests/command/commit_test.rs` (`commit_gpg_program_sign`), `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 测试脚本 `fake-gpg` 放入隔离 `$PATH`，记录 argv 与 stdin 后输出固定 `-----BEGIN PGP SIGNATURE-----` 块，并在 stderr（`--status-fd=2`）输出完整状态行 `[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567`；`fake-gpg-fail` 以退出码 2 输出固定 stderr；提交者为 `C O <co@example.com>`，与 `user.signingkey=U1` 不同，用于区分键选择错误。另有 `fake-gpg-nostatus`：退出码 0、输出签名块但不输出任何以 `[GNUPG:] SIG_CREATED ` 开头的行。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.program=fake-gpg` 时 `libra commit -S -m a` 生成的 `gpgsig` 与 `fake-gpg` 输出的签名块逐字节一致。
-- [ ] AC2：`fake-gpg` 收到的 stdin 与该提交去除 `gpgsig` 头后的对象字节逐字节一致。
-- [ ] AC3：`libra commit -SK2 -m b` 时 `fake-gpg` 收到的 argv 为 `--status-fd=2 -bsau K2`。
-- [ ] AC4：未传 keyid 且 `user.signingkey=U1` 时 argv 末两项为 `-bsau U1`。
-- [ ] AC5：未传 keyid 且未设 `user.signingkey` 时 argv 末项为 `C O <co@example.com>`。
-- [ ] AC6：未配置 `gpg.program`（local/global/system 均无）且 vault 签名密钥可用时，`libra commit -S -m d` 生成的 `gpgsig` 用仓库 vault 公钥对提交载荷验签通过（`fake-gpg` 不参与）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.program=fake-gpg` 时 `libra commit -S -m a` 生成的 `gpgsig` 与 `fake-gpg` 输出的签名块逐字节一致。
+- [x] AC2：`fake-gpg` 收到的 stdin 与该提交去除 `gpgsig` 头后的对象字节逐字节一致。
+- [x] AC3：`libra commit -SK2 -m b` 时 `fake-gpg` 收到的 argv 为 `--status-fd=2 -bsau K2`。
+- [x] AC4：未传 keyid 且 `user.signingkey=U1` 时 argv 末两项为 `-bsau U1`。
+- [x] AC5：未传 keyid 且未设 `user.signingkey` 时 argv 末项为 `C O <co@example.com>`。
+- [x] AC6：未配置 `gpg.program`（local/global/system 均无）且 vault 签名密钥可用时，`libra commit -S -m d` 生成的 `gpgsig` 用仓库 vault 公钥对提交载荷验签通过（`fake-gpg` 不参与）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`CLAUDE.md`、`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_program_sign)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_program_sign)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 通过）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-07` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03f`, `DEP-CS-07`
@@ -847,7 +847,7 @@
 ### Task CS-03j: `gpg.program` 外部签名的失败判定：非零退出、缺少 `SIG_CREATED`、空签名（#783）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` `external_gpg_sign_commit_payload` 实现外部 OpenPGP 签名 fail-closed 判定：非零退出、缺少行首独立 `[GNUPG:] SIG_CREATED ` 行、空输出与非 `-----BEGIN PGP SIGNATURE-----`…`-----END PGP SIGNATURE-----` 输出均报 `CommitError::VaultSign`（`LBR-AUTH-001`，包含外部程序 stderr）且不写提交与 ref。新增 `command::commit_test::commit_gpg_program_sign_failures`（V-1 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC5）；仓内 3 份 `commit` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 自 `CS-03a` 拆出，实现并验收外部签名结果的判定（`CS-03a` 只交付调用与成功路径）：外部签名须满足 Git `gpg-interface.c:1029-1046` 的两项判据——进程退出码为 0、状态输出含以 `[GNUPG:] SIG_CREATED ` 开头的独立行——并满足 Libra 额外的 fail-closed 加固：stdout 为以 `-----BEGIN PGP SIGNATURE-----` 开头的非空签名块（Git 不检查 stdout 是否为空或是否为签名块，该差异登记 `COMPATIBILITY.md`）；任一不满足即以错误中止提交、不写入提交与 ref，错误诊断包含外部程序的 stderr 输出（Git 以 `gpg failed to sign the data:` 后接状态输出报错，`gpg-interface.c:1041-1046`；AC1 以固定文本验收「包含」，不承诺逐字节原样）。
 **Out of scope:** 签名调用、键选择与 vault 回退（由 `CS-03a` 承接）；验签（由 `CS-03d` 承接）。
 
@@ -855,23 +855,24 @@
 
 | 事实 | 证据 |
 |---|---|
-| Git 外部签名只检查退出码与独立的 `SIG_CREATED` 行，不检查 stdout 签名内容 | `gpg-interface.c:1029-1046` @ `6de20f6092` |
+| `external_gpg_sign_commit_payload` 逐项校验退出码 0、行首独立 `[GNUPG:] SIG_CREATED `、非空有效 UTF-8 PGP 签名块并保留外部 stderr | `src/command/commit.rs` (`external_gpg_sign_commit_payload`) |
+| 新增失败判据集成测试覆盖 AC1–AC5 与 V-6 SNAP-EQ，SQLite & Redb 均 PASS | `tests/command/commit_test.rs` (`commit_gpg_program_sign_failures`), `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 隔离 `$PATH` 中的测试脚本：`fake-gpg-fail` 以退出码 2 结束，但 stdout 输出完整有效的 `-----BEGIN PGP SIGNATURE-----` 签名块、stderr 输出独立的完整 `[GNUPG:] SIG_CREATED ` 状态行与固定诊断文本（除退出码外其余成功条件全部满足，只检查状态行或签名块的实现无法拒绝它）；`fake-gpg-nostatus` 退出码 0、输出签名块但 stderr 不含 `[GNUPG:] SIG_CREATED ` 字样；`fake-gpg-inline` 退出码 0、输出有效签名块，stderr 只在行内含该字样（形如 `note: [GNUPG:] SIG_CREATED D 1 8 00 1700000000 <fpr>`，没有以它开头的行，Git `gpg-interface.c:1034-1038` 要求位于行首）；`fake-gpg-empty` 退出码 0、输出完整 `SIG_CREATED` 状态行但 stdout 为空；`fake-gpg-garbage` 退出码 0、输出完整状态行但 stdout 为不以 `-----BEGIN PGP SIGNATURE-----` 开头的文本。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.program=fake-gpg-fail` 时 `libra commit -S -m c` 以 stderr 含该程序固定 stderr 文本的错误失败。
-- [ ] AC2：`gpg.program=fake-gpg-nostatus` 时 `libra commit -S -m e` 以 `LBR-AUTH-001` 失败。
-- [ ] AC3：`gpg.program=fake-gpg-empty` 时 `libra commit -S -m f` 以 `LBR-AUTH-001` 失败。
-- [ ] AC4：`gpg.program=fake-gpg-garbage` 时 `libra commit -S -m g` 以 `LBR-AUTH-001` 失败。
-- [ ] AC5：`gpg.program=fake-gpg-inline` 时 `libra commit -S -m h` 以 `LBR-AUTH-001` 失败（行内出现的状态字样不算 `SIG_CREATED` 行）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.program=fake-gpg-fail` 时 `libra commit -S -m c` 以 stderr 含该程序固定 stderr 文本的错误失败。
+- [x] AC2：`gpg.program=fake-gpg-nostatus` 时 `libra commit -S -m e` 以 `LBR-AUTH-001` 失败。
+- [x] AC3：`gpg.program=fake-gpg-empty` 时 `libra commit -S -m f` 以 `LBR-AUTH-001` 失败。
+- [x] AC4：`gpg.program=fake-gpg-garbage` 时 `libra commit -S -m g` 以 `LBR-AUTH-001` 失败。
+- [x] AC5：`gpg.program=fake-gpg-inline` 时 `libra commit -S -m h` 以 `LBR-AUTH-001` 失败（行内出现的状态字样不算 `SIG_CREATED` 行）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_program_sign_failures)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_program_sign_failures)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 通过）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-07` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03a`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-07`）, `DEP-CS-07`
@@ -892,7 +893,7 @@
 ### Task CS-03d: 接入 `gpg.program` 外部 OpenPGP 验签与状态解析（#783）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：将 `CommitSignatureStatus::Good` 改为携带 `trust: SignatureTrustLevel`（vault PGP 保持 `Ultimate` 以兼容既有 `verify_signatures_min_trust_level` 门），在 `src/command/commit.rs` 实现 `extract_commit_signature_and_payload`、`verify_external_gpg_signature`（`0o700` 临时目录 + `0o600` 临时签名文件，`<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`，成功/失败路径均清理 `TMPDIR`）与 `parse_gpg_verify_status`（要求退出码 0、唯一 `GOODSIG` 与 `TRUST_*` 解析），并在 `src/command/merge.rs` `verify_merge_commit_signature` 接入信任级别门。新增 `command::commit::tests::verify_commit_signature_uses_gpg_program` 与 `command::merge::tests::verify_merge_signature_rejects_untrusted_gpg_program`（V-1 均 1 匹配，SQLite & Redb 1/1 PASS，覆盖 AC1–AC8）；仓内 3 份 `commit` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 自 `CS-03a` 拆出：`verify_commit_signature`（`src/command/commit.rs:3173-3200`）在 `CS-03f` 解析结果为 `Some(prog)` 时，按 Git `gpg-interface.c:368-380` 把 detached 签名写入临时文件并以 `<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`（stdin 为去除签名的载荷）验签；按 Git `parse_gpg_output`（`gpg-interface.c:170-250`）解析 `[GNUPG:]` 状态行：只有恰好一条签名结果且为 `GOODSIG`、进程退出码为 0 时返回 `Good`，并把 `TRUST_*` 行解析为信任级别，`CommitSignatureStatus::Good` 改为携带该级别（`Good { trust }`，vault PGP 路径记为 `Fully`）供 `CS-03g` 使用；临时文件在返回前删除。未配置时保持 vault 验签。已拆出 `CS-03g`。与 `CS-03a`、`CS-03g` 组成 `REL-CS-07` 家族同版发布，使 `merge --verify-signatures` 不会在中间版本放行未受信任的外部签名。因 `Good` 改为携带信任级别，本卡同时把 `src/command/merge.rs:1638` 的模式匹配改为只放行 `Good { trust: Fully | Ultimate }`、其余按既有 `BadMergeSignature` 拒绝（比最终的 marginal 门更严，保证家族内中间状态 fail-closed 且可编译；vault 路径记为 `Fully`，行为不变），由 `CS-03g` 放宽到 marginal 并补端到端验收。
 **Out of scope:** 外部签名（由 `CS-03a` 承接）；SSH 验签（由 `CS-03c` 承接）；`log/show --show-signature`（`DEFER-CS-03`）。
 
@@ -900,30 +901,29 @@
 
 | 事实 | 证据 |
 |---|---|
-| `verify_commit_signature` 只按 vault PGP 校验；`merge --verify-signatures` 以其结果决定是否合并 | `src/command/commit.rs:3156-3200`; `src/command/merge.rs:1634-1645` |
-| Git 外部验签参数 | `gpg-interface.c:368-380` @ `6de20f6092` |
-| Git 验签后删除临时签名文件 | `gpg-interface.c:614-616` @ `6de20f6092` |
+| `verify_commit_signature_detailed` / `verify_external_gpg_signature` / `parse_gpg_verify_status` 接入外部 `gpg.program` 验签、状态解析与 `TMPDIR` 清理；`verify_merge_commit_signature` 拒绝未受信任签名 | `src/command/commit.rs`, `src/command/merge.rs` |
+| V1 & V2 精确 1 匹配，SQLite & Redb 均 PASS；`--lib` 260/260 PASS | `src/command/commit.rs` (`verify_commit_signature_uses_gpg_program`), `src/command/merge.rs` (`verify_merge_signature_rejects_untrusted_gpg_program`), `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 隔离 `GNUPGHOME`，`gpg.conf` 含 `trust-model direct`；用真实 `gpg` 生成测试密钥 K（ownertrust ultimate）并签出提交 X（`gpg.program=gpg`）；用不在 keyring 中的密钥 J 签出提交 Y；已导入但 ownertrust 未设置的密钥 U 签出分支 `untrusted` 的提交 Z；`fail-gpg` 输出 `[GNUPG:] GOODSIG` 但退出码为 2；`conflict-gpg` 退出码 0 但同时输出 `GOODSIG` 与 `BADSIG` 两条状态；`TMPDIR` 指向本用例独占的空目录（验签临时文件只能建在其中）。真实 `gpg` 缺失时用例失败而非跳过。真实 `gpg` 对 X 返回 `Good` 即证明传入的签名文件与 stdin 载荷正确（篡改载荷的 AC2 为对照）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.program=gpg` 时 `verify_commit_signature` 对 X 返回 `Good`。
-- [ ] AC2：篡改 X 的消息（签名不变）后返回值不是 `Good`。
-- [ ] AC3：对 Y 返回值不是 `Good`。
-- [ ] AC4：`gpg.program=fail-gpg` 时对 X 返回值不是 `Good`。
-- [ ] AC5：`gpg.program=conflict-gpg` 时对 X 返回值不是 `Good`。
-- [ ] AC6：AC1 的调用返回后 `TMPDIR` 目录为空（成功路径删除临时签名文件）。
-- [ ] AC7：AC4 的调用返回后 `TMPDIR` 目录为空（外部程序失败路径同样删除）。
-- [ ] AC8：`gpg.program=gpg` 时 `verify_merge_commit_signature`（`src/command/merge.rs:1630-1645`）对 Z 返回 `Err(MergeError::BadMergeSignature { .. })`（中间状态 fail-closed）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.program=gpg` 时 `verify_commit_signature` 对 X 返回 `Good`。
+- [x] AC2：篡改 X 的消息（签名不变）后返回值不是 `Good`。
+- [x] AC3：对 Y 返回值不是 `Good`。
+- [x] AC4：`gpg.program=fail-gpg` 时对 X 返回值不是 `Good`。
+- [x] AC5：`gpg.program=conflict-gpg` 时对 X 返回值不是 `Good`。
+- [x] AC6：AC1 的调用返回后 `TMPDIR` 目录为空（成功路径删除临时签名文件）。
+- [x] AC7：AC4 的调用返回后 `TMPDIR` 目录为空（外部程序失败路径同样删除）。
+- [x] AC8：`gpg.program=gpg` 时 `verify_merge_commit_signature`（`src/command/merge.rs:1630-1645`）对 Z 返回 `Err(MergeError::BadMergeSignature { .. })`（中间状态 fail-closed）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_uses_gpg_program)'`（V-2；new，`src/command/commit.rs` 新增 `#[cfg(test)] mod tests`；覆盖 AC1–AC7）
-- [ ] V2 `source .env.test && cargo nextest run --lib -E 'test(=command::merge::tests::verify_merge_signature_rejects_untrusted_gpg_program)'`（V-2；new，加入 `src/command/merge.rs:10209-10211` 既有的 `#[cfg(test)] mod tests`；覆盖 AC8）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_uses_gpg_program)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7）
+- [x] V2 `source .env.test && cargo nextest run --lib -E 'test(=command::merge::tests::verify_merge_signature_rejects_untrusted_gpg_program)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::commit::tests::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::commit::tests::/)'`（V-3 共享回归组；PASS）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-07` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03j`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-07`）, `DEP-CS-07`
@@ -944,7 +944,7 @@
 ### Task CS-03g: `merge --verify-signatures` 接受外部程序验签并按信任级别放行（#783）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/merge.rs` `verify_merge_commit_signature` 中按 Git 默认 `SignatureTrustLevel::Marginal` 下限放行外部 `gpg.program` 签名（`Marginal`/`Fully`/`Ultimate`），对未受信任（`Undefined`/`Never`）或篡改签名以 `MergeError::BadMergeSignature`（`LBR-REPO-003`）拒绝，并直接采用验签返回的 signer 字符串以支持无 vault 仓库。新增 `command::merge_test::gpg_sign::merge_verify_signatures_with_gpg_program`（V-1 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC5）；仓内 3 份 `merge` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `merge.en.md` 留交协调者。）
 **Description:** 自 `CS-03d` 拆出：`merge --verify-signatures`（`src/command/merge.rs:1634-1645`）把 `CS-03d` 的 fail-closed 门（只放行 fully/ultimate）放宽为 Git 默认的「信任级别至少为 marginal」（Git `commit.c:1370-1392` `verify_merge_signature` 默认的 `TRUST_MARGINAL`，状态行 `TRUST_MARGINAL`/`TRUST_FULLY`/`TRUST_ULTIMATE`），否则以既有 `BadMergeSignature`（`LBR-REPO-003`）拒绝；vault PGP 路径行为不变。`gpg.minTrustLevel` 由同家族 `CS-03l` 承接。已拆出 `CS-03l`。
 **Out of scope:** 验签本身与状态解析（由 `CS-03d` 承接）；SSH 签名的信任映射（由 `CS-03c` 承接）；`pull` 不启用验签（`src/command/pull.rs:536` 固定 `verify_signatures: false`），不受影响。`gpg.minTrustLevel`（由 `CS-03l` 承接）。
 
@@ -952,25 +952,24 @@
 
 | 事实 | 证据 |
 |---|---|
-| `verify_merge_commit_signature` 只看 `Good`/`Bad`/`Unsigned` | `src/command/merge.rs:1630-1645` |
-| `BadMergeSignature` 映射 `LBR-REPO-003` | `src/command/merge.rs:987-989` |
-| Git merge 验签默认要求信任级别 ≥ marginal | `commit.c:1370-1392` @ `6de20f6092` |
+| `verify_merge_commit_signature` 接入 `verify_commit_signature_detailed` 与默认 `Marginal` 信任下限，拒绝未受信任/篡改签名报 `LBR-REPO-003` | `src/command/merge.rs` (`verify_merge_commit_signature`) |
+| 新增端到端测试覆盖 ultimate/marginal/untrusted/tampered 与 `libra commit -S` 外部签名，SQLite & Redb 均 PASS | `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_with_gpg_program`), `docs/commands/merge.md`, `docs/commands/zh-CN/merge.md`, `docs/development/commands/merge.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 隔离 `GNUPGHOME`，其 `gpg.conf` 含 `trust-model direct`（密钥有效性等于 ownertrust）：密钥 K 以 `--import-ownertrust` 设为 ultimate 并签出分支 `ok` 的提交；密钥 M 设为 marginal 并签出分支 `marginal` 的提交；密钥 U 已导入但 ownertrust 未设置并签出分支 `untrusted` 的提交；分支 `tampered` 为篡改消息后的 K 签名提交；`gpg.program=gpg`。真实 `gpg` 缺失时用例失败而非跳过。另以 `gpg.program=gpg`、`user.signingkey=<K 的 fingerprint>` 用 `libra commit -S` 在分支 `ext` 上生成外部签名提交。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra merge --verify-signatures ok` 生成合并提交。
-- [ ] AC2：`libra merge --verify-signatures marginal` 生成合并提交。
-- [ ] AC3：`libra merge --verify-signatures untrusted` 以 `LBR-REPO-003` 失败。
-- [ ] AC4：`libra merge --verify-signatures tampered` 以 `LBR-REPO-003` 失败。
-- [ ] AC5：`libra merge --verify-signatures ext`（`ext` 的提交由 `libra commit -S` 经 `gpg.program` 签名）生成合并提交。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra merge --verify-signatures ok` 生成合并提交。
+- [x] AC2：`libra merge --verify-signatures marginal` 生成合并提交。
+- [x] AC3：`libra merge --verify-signatures untrusted` 以 `LBR-REPO-003` 失败。
+- [x] AC4：`libra merge --verify-signatures tampered` 以 `LBR-REPO-003` 失败。
+- [x] AC5：`libra merge --verify-signatures ext`（`ext` 的提交由 `libra commit -S` 经 `gpg.program` 签名）生成合并提交。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `merge` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `merge.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_with_gpg_program)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_with_gpg_program)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-07` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03d`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-07`）, `DEP-CS-07`
@@ -991,7 +990,7 @@
 ### Task CS-03l: `merge --verify-signatures` 按 `gpg.minTrustLevel` 收紧信任门（#783）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/history_config.rs` 新增 `SignatureTrustLevel` 与 `gpg_min_trust_level()` 大小写不敏感解析，并在 `src/command/merge.rs` `verify_merge_commit_signature` 中取 `max(gpg.minTrustLevel, Marginal)` 作为生效信任门（配置 `undefined` 不放宽默认 `marginal` 门），非法值报 `MergeError::InvalidOptions("invalid value for 'gpg.mintrustlevel': '<val>'")`（`LBR-CLI-002`）。新增 `command::merge_test::gpg_sign::merge_verify_signatures_min_trust_level`（V-1 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC4）；仓内 3 份 `config` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `config.en.md` 留交协调者。）
 **Description:** 自 `CS-03g` 拆出：按 Git `gpg-interface.c:676-687,765-775`，配置 `gpg.minTrustLevel` 时先转大写再解析（大小写不敏感），非法值以 Git 同款 `invalid value for 'gpg.mintrustlevel'` 报错；合法时签名信任级别低于该值即视为验签失败。该门与 `CS-03g` 的 merge 默认 marginal 门同时生效、取更严者（Git `check_signature` 的 `trust_level < configured_min_trust_level` 与 `verify_merge_signature` 的 `trust_level < TRUST_MARGINAL` 两处判定，`gpg-interface.c:684-685`、`commit.c:1383-1386`），配置低于 marginal 的值不放宽 merge 默认门。
 **Out of scope:** marginal 默认门与外部程序验签接入（由 `CS-03g`、`CS-03d` 承接）；`gpg.minTrustLevel` 对 SSH 签名的作用（由 `CS-03k` 验收）。
 
@@ -999,23 +998,23 @@
 
 | 事实 | 证据 |
 |---|---|
-| Git `gpg.minTrustLevel` 解析与比较 | `gpg-interface.c:676-687,765-775` @ `6de20f6092` |
-| Git merge 验签另以 `TRUST_MARGINAL` 判定，两门同时生效 | `commit.c:1370-1392` @ `6de20f6092` |
+| `history_config::gpg_min_trust_level` + `merge::verify_merge_commit_signature` 取 `max(configured, Marginal)` 并以 `invalid value for 'gpg.mintrustlevel'` / `LBR-CLI-002` 拒绝非法值 | `src/command/history_config.rs`, `src/command/merge.rs` |
+| 新增测试覆盖 `Fully` 放行 ultimate、拒绝 marginal、`undefined` 仍拒 untrusted 与 `bogus` 报错，SQLite & Redb 均 PASS | `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_min_trust_level`), `docs/commands/config.md`, `docs/commands/zh-CN/config.md`, `docs/development/commands/config.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 隔离 `GNUPGHOME`，其 `gpg.conf` 含 `trust-model direct`（密钥有效性等于 ownertrust）：密钥 K 以 `--import-ownertrust` 设为 ultimate 并签出分支 `ok` 的提交；密钥 M 设为 marginal 并签出分支 `marginal` 的提交；密钥 U 已导入但 ownertrust 未设置并签出分支 `untrusted` 的提交；分支 `tampered` 为篡改消息后的 K 签名提交；`gpg.program=gpg`。真实 `gpg` 缺失时用例失败而非跳过。另以 `gpg.program=gpg`、`user.signingkey=<K 的 fingerprint>` 用 `libra commit -S` 在分支 `ext` 上生成外部签名提交。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.minTrustLevel=Fully`（混合大小写）时 `libra merge --verify-signatures ok`（ultimate）生成合并提交。
-- [ ] AC2：`gpg.minTrustLevel=Fully` 时 `libra merge --verify-signatures marginal` 以 `LBR-REPO-003` 失败。
-- [ ] AC3：`gpg.minTrustLevel=undefined` 时 `libra merge --verify-signatures untrusted` 以 `LBR-REPO-003` 失败（低于 marginal 的配置不放宽 merge 默认门）。
-- [ ] AC4：`gpg.minTrustLevel=bogus` 时 `libra merge --verify-signatures ok` 以 stderr 含 `invalid value for 'gpg.mintrustlevel'` 的错误失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.minTrustLevel=Fully`（混合大小写）时 `libra merge --verify-signatures ok`（ultimate）生成合并提交。
+- [x] AC2：`gpg.minTrustLevel=Fully` 时 `libra merge --verify-signatures marginal` 以 `LBR-REPO-003` 失败。
+- [x] AC3：`gpg.minTrustLevel=undefined` 时 `libra merge --verify-signatures untrusted` 以 `LBR-REPO-003` 失败（低于 marginal 的配置不放宽 merge 默认门）。
+- [x] AC4：`gpg.minTrustLevel=bogus` 时 `libra merge --verify-signatures ok` 以 stderr 含 `invalid value for 'gpg.mintrustlevel'` 的错误失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `config` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `config.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_min_trust_level)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_min_trust_level)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC4）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-07` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03g`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-07`）, `DEP-CS-07`
@@ -1096,7 +1095,7 @@
 ### Task CS-03b: 实现 `gpg.format=ssh` 签名生成与临时文件清理（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：加固 `src/command/commit.rs` `ssh_sign_commit_payload`（`0o700` 临时目录 + `0o600` 私有临时文件、`O_NONBLOCK | O_NOFOLLOW` + `fstat().is_file()` + 1 MiB 有界读取 `.sig`、`config::expand_home_tilde` 展开 `gpg.ssh.program` 与 `user.signingkey` 路径、非零退出即使生成 `.sig` 仍报 `LBR-AUTH-001` 并清空 `TMPDIR`），同步更新 `tests/command/commit_test.rs::commit_gpg_format_strict_values` AC7 断言 `gpg.format=ssh` 成功生成 SSH 签名，并新增 `command::commit_test::commit_ssh_signing_generation`（V-1 1 匹配，真实 `git verify-commit` + 隔离 `ssh-agent` + V-6 SNAP-EQ，SQLite & Redb 1/1 PASS，覆盖 AC1–AC8）；仓内 6 份 `commit`/`config` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站留交协调者。）
 **Description:** 自 `CS-03` 拆出：`gpg.format=ssh` 时按 Git `gpg-interface.c` 的 SSH 签名流程，以 `-S"<公钥>"`/`-S"key::<公钥>"`（经 `ssh-agent`）或未给 keyid 时的 `user.signingkey`（私钥文件路径，无需 agent）调用 `gpg.ssh.program`（默认 `ssh-keygen`）`-Y sign -n git` 生成 `-----BEGIN SSH SIGNATURE-----` 签名写入 `gpgsig`，成功与失败路径均清理本次创建的全部临时文件。已拆出 `CS-03c`。本卡同时把 `CS-03` 的过渡断言（`gpg.format=ssh` 以 `LBR-UNSUPPORTED-001` 拒绝，用例 `command::commit_test::commit_gpg_format_strict_values`）改为断言 SSH 签名成功生成，并在本卡 `Current evidence` 记录该改动。
 **Out of scope:** SSH 验签（由 `CS-03c` 承接）；缺钥与 agent 缺失的 fail-closed 诊断（由 `CS-03e` 承接）；`gpg.ssh.defaultKeyCommand`（尚未排期）；X.509（永久非目标）。
 
@@ -1104,26 +1103,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| `commit.rs` 签名只走 vault PGP，无 SSH 分支 | `src/command/commit.rs:3088-3151` |
+| `ssh_sign_commit_payload` + `config::expand_home_tilde` + `write_private_new_file` + `read_regular_file_bounded` 实现安全 SSH 签名与 `TMPDIR` 清理 | `src/command/commit.rs`, `src/command/config.rs`, `src/command/history_config.rs` |
+| `commit_gpg_format_strict_values` AC7 已改为断言 `gpg.format=ssh` 生成 `-----BEGIN SSH SIGNATURE-----`；新增 `commit_ssh_signing_generation` SQLite & Redb 均 PASS | `tests/command/commit_test.rs` (`commit_gpg_format_strict_values`, `commit_ssh_signing_generation`), `docs/commands/{commit,config}.md`, `docs/commands/zh-CN/{commit,config}.md`, `docs/development/commands/{commit,config}.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 测试内生成三把可区分的 ed25519 测试密钥 K1、K2、K3；隔离 `ssh-agent`（独立 `SSH_AUTH_SOCK`）加载 K1、K2 私钥；K3 只有私钥文件；`TMPDIR` 指向本用例独占的空目录；`gpg.ssh.program` 可指向记录 argv 后转调真实 `ssh-keygen` 的包装脚本；AC7 的失败脚本先转调真实 `ssh-keygen` 写出有效的 `.sig` 文件再以退出码 1 结束（除退出码外签名产物齐全，只检查签名文件的实现无法拒绝它）；验签时把提交原始对象写入临时 Git 仓库，以只含指定公钥的 `gpg.ssh.allowedSignersFile` 运行系统 `git verify-commit`；真实 `git` 与 `ssh-keygen` 不可用时用例以失败而非跳过结束。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.format=ssh` 下 `libra commit -S"key::<K1 公钥>" -m a` 生成的提交，在 allowed signers 只含 K1 时 `git verify-commit` 退出码为 0。
-- [ ] AC2：`gpg.format=ssh` 下 `libra commit -S"ssh-ed25519 <K2 公钥>" -m b` 生成的提交，在 allowed signers 只含 K2 时 `git verify-commit` 退出码为 0。
-- [ ] AC3：未传 keyid、`user.signingkey` 为 K3 私钥文件路径且未设置 `SSH_AUTH_SOCK` 时，`libra commit -S -m c` 生成的提交在 allowed signers 只含 K3 时 `git verify-commit` 退出码为 0。
-- [ ] AC4：`gpg.ssh.program` 指向包装脚本时，脚本记录的参数含 `-Y sign -n git`。
-- [ ] AC5：对照：AC2 的提交在 allowed signers 只含 K1 时 `git verify-commit` 退出码非 0。
-- [ ] AC6：AC1 签名成功后 `TMPDIR` 目录为空。
-- [ ] AC7：`gpg.ssh.program` 以非零退出时 `libra commit -S -m d` 以 `LBR-AUTH-001` 失败。
-- [ ] AC8：AC7 的失败路径结束后 `TMPDIR` 目录为空。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.format=ssh` 下 `libra commit -S"key::<K1 公钥>" -m a` 生成的提交，在 allowed signers 只含 K1 时 `git verify-commit` 退出码为 0。
+- [x] AC2：`gpg.format=ssh` 下 `libra commit -S"ssh-ed25519 <K2 公钥>" -m b` 生成的提交，在 allowed signers 只含 K2 时 `git verify-commit` 退出码为 0。
+- [x] AC3：未传 keyid、`user.signingkey` 为 K3 私钥文件路径且未设置 `SSH_AUTH_SOCK` 时，`libra commit -S -m c` 生成的提交在 allowed signers 只含 K3 时 `git verify-commit` 退出码为 0。
+- [x] AC4：`gpg.ssh.program` 指向包装脚本时，脚本记录的参数含 `-Y sign -n git`。
+- [x] AC5：对照：AC2 的提交在 allowed signers 只含 K1 时 `git verify-commit` 退出码非 0。
+- [x] AC6：AC1 签名成功后 `TMPDIR` 目录为空。
+- [x] AC7：`gpg.ssh.program` 以非零退出时 `libra commit -S -m d` 以 `LBR-AUTH-001` 失败。
+- [x] AC8：AC7 的失败路径结束后 `TMPDIR` 目录为空。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 6 份 `commit`/`config` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md`/`config.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_ssh_signing_generation)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_ssh_signing_generation)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 通过）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `REL-CS-07`, `DEP-CS-07`
@@ -1144,7 +1144,7 @@
 ### Task CS-03c: 实现 `gpg.format=ssh` 签名验证与 `merge --verify-signatures` 接入（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` `verify_ssh_commit_signature` 实现 `-----BEGIN SSH SIGNATURE-----` 验签（未配置 `gpg.ssh.allowedSignersFile` 时直接 fail-closed 且不调用 `ssh-keygen`；`-Y find-principals` + `-Y verify -n git` → `Good { trust: Fully }`；未知签名者或已配置但文件不存在 → `-Y check-novalidate` → `Good { trust: Undefined }`；篡改返回 `Bad`），接入 `merge --verify-signatures`。新增 `command::commit::tests::verify_commit_signature_ssh_cases` 与 `command::merge_test::gpg_sign::merge_verify_signatures_with_ssh`（V-1 均 1 匹配，真实 `git`/`ssh-keygen`，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC8）；仓内 6 份 `commit`/`merge` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站留交协调者。）
 **Description:** 自 `CS-03b` 拆出：`verify_commit_signature` 对 `-----BEGIN SSH SIGNATURE-----` 签名按 Git `gpg-interface.c:400-445` 验证：先以 `gpg.ssh.program -Y find-principals` 在 `gpg.ssh.allowedSignersFile` 中查找签名者，找到时 `-Y verify -n git` 成功记为 `Good`、信任级别 fully；找不到时以 `-Y check-novalidate` 只校验签名本身，成功记为 `Good`、信任级别 undefined；篡改的签名不返回 `Good`；`gpg.ssh.allowedSignersFile` 未配置时按 Git 报 `gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification` 且不调用 `find-principals`/`check-novalidate`，结果不是 `Good`（`gpg-interface.c:483-486`）；已配置但路径不存在时 `find-principals` 失败，按 Git 退化为 `check-novalidate`，签名本身有效即 `Good { trust: Undefined }`（Git `sigc->result` 为 `G`、信任 undefined，整体验签状态失败，`gpg-interface.c:516-535,437-440`），因而被 merge 信任门拒绝。`merge --verify-signatures` 经 `CS-03g` 的信任门因此只接受 allowed signers 中的签名者。按提交者时间验证（`-Overify-time`）由同家族 `CS-03h` 承接。多 principal 逐个尝试与 `gpg.minTrustLevel` 对 SSH 的作用由同家族 `CS-03k` 承接。已拆出 `CS-03e`、`CS-03h`、`CS-03k`。
 **Out of scope:** SSH 签名生成（由 `CS-03b` 承接）；签名侧 fail-closed 诊断（由 `CS-03e` 承接）；按提交者时间验证（由 `CS-03h` 承接）；`gpg.ssh.revocationFile`（由 `CS-03i` 承接）；`log/show --show-signature`（`DEFER-CS-03`）。
 
@@ -1152,30 +1152,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| `verify_commit_signature` 只按 vault PGP 校验；`merge --verify-signatures` 以其结果决定是否合并 | `src/command/commit.rs:3156-3200`; `src/command/merge.rs:1634-1645` |
-| `BadMergeSignature` 映射 `LBR-REPO-003` | `src/command/merge.rs:987-989` |
-| Git SSH 验签结果与信任级别（已知 principal 为 fully，未知为 undefined） | `gpg-interface.c:400-445` @ `6de20f6092` |
-| Git 未配置 allowed signers 时直接报错返回；已配置路径不存在时退化为 `check-novalidate` | `gpg-interface.c:483-486,516-535` @ `6de20f6092` |
+| `verify_ssh_commit_signature` + `history_config::gpg_ssh_allowed_signers_file` + `merge::verify_merge_commit_signature` 实现 SSH 验签与 merge 接入 | `src/command/commit.rs`, `src/command/history_config.rs`, `src/command/merge.rs` |
+| V1 & V2 精确 1 匹配，SQLite & Redb 均 PASS | `src/command/commit.rs` (`verify_commit_signature_ssh_cases`), `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_with_ssh`), `docs/commands/{commit,merge}.md`, `docs/commands/zh-CN/{commit,merge}.md`, `docs/development/commands/{commit,merge}.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** ed25519 测试密钥 A（allowed signers 中登记）与 B（未登记）；用临时 Git 仓库以 `git -c gpg.format=ssh -c user.signingkey=<A 私钥> commit -S` 生成真实 Git SSH 签名提交，原始对象导入 Libra 仓库；真实 `git`/`ssh-keygen` 缺失时用例失败而非跳过。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：allowed signers 含 A 时 `verify_commit_signature` 对 Git 生成的 A 签名提交返回 `Good { trust: Fully }`。
-- [ ] AC2：篡改该提交消息（签名不变）后返回值不是 `Good`。
-- [ ] AC3：B 签名的提交在 allowed signers 只含 A 时返回 `Good { trust: Undefined }`（签名本身有效，Git `gpg-interface.c:438-441`）。
-- [ ] AC4：`gpg.ssh.allowedSignersFile` 指向不存在的文件时对 A 签名提交返回 `Good { trust: Undefined }`（不是 `Fully`）。
-- [ ] AC5：未配置 `gpg.ssh.allowedSignersFile` 时对 A 签名提交返回值不是 `Good`（Git 在该情形不进入 `find-principals`/`check-novalidate`）。
-- [ ] AC6：`libra merge --verify-signatures <A 签名提交所在分支>` 生成合并提交。
-- [ ] AC7：`libra merge --verify-signatures <篡改提交所在分支>` 以 `LBR-REPO-003` 失败。
-- [ ] AC8：`libra merge --verify-signatures <B 签名提交所在分支>` 以 `LBR-REPO-003` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：allowed signers 含 A 时 `verify_commit_signature` 对 Git 生成的 A 签名提交返回 `Good { trust: Fully }`。
+- [x] AC2：篡改该提交消息（签名不变）后返回值不是 `Good`。
+- [x] AC3：B 签名的提交在 allowed signers 只含 A 时返回 `Good { trust: Undefined }`（签名本身有效，Git `gpg-interface.c:438-441`）。
+- [x] AC4：`gpg.ssh.allowedSignersFile` 指向不存在的文件时对 A 签名提交返回 `Good { trust: Undefined }`（不是 `Fully`）。
+- [x] AC5：未配置 `gpg.ssh.allowedSignersFile` 时对 A 签名提交返回值不是 `Good`（Git 在该情形不进入 `find-principals`/`check-novalidate`）。
+- [x] AC6：`libra merge --verify-signatures <A 签名提交所在分支>` 生成合并提交。
+- [x] AC7：`libra merge --verify-signatures <篡改提交所在分支>` 以 `LBR-REPO-003` 失败。
+- [x] AC8：`libra merge --verify-signatures <B 签名提交所在分支>` 以 `LBR-REPO-003` 失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 6 份 `commit`/`merge` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md`/`merge.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_cases)'`（V-2；new，位于 `src/command/commit.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1–AC5）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_with_ssh)'`（V-2；new；覆盖 AC6–AC8）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_cases)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC5）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_with_ssh)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC6–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03b`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-01`）, `DEP-CS-07`
@@ -1196,7 +1194,7 @@
 ### Task CS-03h: SSH 验签按提交者时间传递 `-Overify-time`（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` 实现 `parse_committer_timestamp_from_payload` 与 `format_ssh_verify_time`，按本地时区 `%Y%m%d%H%M%S` 生成 `-Overify-time=<t>` 并传给 `-Y find-principals`、`-Y check-novalidate` 与 `-Y verify`。新增 `command::commit::tests::verify_commit_signature_ssh_verify_time` 与 `command::merge_test::gpg_sign::merge_verify_signatures_ssh_verify_time`（V-1 均 1 匹配，`TZ=Asia/Shanghai` +0800 与跨边界 author 时间对照，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC8）；仓内 6 份 `commit`/`merge` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站留交协调者。）
 **Description:** 自 `CS-03c` 拆出：按 Git `gpg-interface.c:499-527`（`parse_payload_metadata`，`gpg-interface.c:625-656`），SSH 验签从提交载荷的 `committer` 行取时间戳，以本地时区格式化为 `%Y%m%d%H%M%S`（`gpg-interface.c:476-480`），作为 `-Overify-time=<t>` 传给 `-Y find-principals`、`-Y check-novalidate` 与 `-Y verify`，使 allowed signers 的 `valid-after`/`valid-before` 按提交时间判定；不在提交时间有效期内的签名者按「找不到 principal」处理（`Good { trust: Undefined }`）。吊销文件由同家族 `CS-03i` 承接。
 **Out of scope:** 验签主流程与 merge 接入（由 `CS-03c` 承接）；`gpg.ssh.revocationFile`（由 `CS-03i` 承接）。
 
@@ -1204,29 +1202,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| Git 以提交者时间构造 `-Overify-time` | `gpg-interface.c:476-480,499-527,625-656` @ `6de20f6092` |
-| `verify_commit_signature` 入口 | `src/command/commit.rs:3156-3200` |
-| `find-principals`、`check-novalidate` 与 `verify` 三处调用都追加同一 `-Overify-time` | `gpg-interface.c:500-527,570-576` @ `6de20f6092` |
+| `parse_committer_timestamp_from_payload` / `format_ssh_verify_time` 向 `find-principals`、`check-novalidate`、`verify` 三处统一传递 `-Overify-time=<t>` | `src/command/commit.rs` (`verify_ssh_commit_signature`, `format_ssh_verify_time`) |
+| V1 & V2 精确 1 匹配，SQLite & Redb 均 PASS | `src/command/commit.rs` (`verify_commit_signature_ssh_verify_time`), `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_ssh_verify_time`), `docs/commands/{commit,merge}.md`, `docs/commands/zh-CN/{commit,merge}.md`, `docs/development/commands/{commit,merge}.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** `TZ=Asia/Shanghai`（+0800）；ed25519 密钥 C 在 allowed signers 中带 `valid-before="20200101"`，密钥 D 带 `valid-after="20300101"`；用临时 Git 仓库以真实 `git commit -S`（`gpg.format=ssh`）生成：C 签名、`GIT_COMMITTER_DATE=2019-06-01T12:00:00Z`、`GIT_AUTHOR_DATE=2020-06-01T12:00:00Z` 的提交 X1（分支 `c2019`）；D 签名、`GIT_COMMITTER_DATE=2026-01-01T00:00:00Z`、`GIT_AUTHOR_DATE=2031-01-01T00:00:00Z` 的提交 X2（分支 `d2026`）；D 签名、`GIT_COMMITTER_DATE=2031-01-01T00:00:00Z`、`GIT_AUTHOR_DATE=2026-01-01T00:00:00Z` 的提交 X3；作者时间均落在有效期边界的另一侧，使误读 author 时间的实现得到相反结果；原始对象导入 Libra 仓库；记录型 `gpg.ssh.program` 包装脚本记录 argv 后转调真实 `ssh-keygen`；真实 `git`/`ssh-keygen` 缺失时用例失败而非跳过。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`verify_commit_signature` 对 X1（提交时 C 在有效期内、当前已过期）返回 `Good { trust: Fully }`。
-- [ ] AC2：对 X2（提交时 D 尚未生效）返回 `Good { trust: Undefined }`。
-- [ ] AC3：对 X3（提交时 D 已生效、当前尚未生效）返回 `Good { trust: Fully }`。
-- [ ] AC4：验证 X1 时包装脚本记录的 `-Y find-principals` argv 含 `-Overify-time=20190601200000`（提交者时间按本地 `+0800` 格式化，非 UTC）。
-- [ ] AC5：`libra merge --verify-signatures c2019` 生成合并提交。
-- [ ] AC6：`libra merge --verify-signatures d2026` 以 `LBR-REPO-003` 失败。
-- [ ] AC7：验证 X2 时包装脚本记录的 `-Y check-novalidate` argv 含 `-Overify-time=20260101080000`（`find-principals` 在提交时间找不到 D 后退化为 `check-novalidate`）。
-- [ ] AC8：验证 X1 时包装脚本记录的 `-Y verify` argv 含 `-Overify-time=20190601200000`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`verify_commit_signature` 对 X1（提交时 C 在有效期内、当前已过期）返回 `Good { trust: Fully }`。
+- [x] AC2：对 X2（提交时 D 尚未生效）返回 `Good { trust: Undefined }`。
+- [x] AC3：对 X3（提交时 D 已生效、当前尚未生效）返回 `Good { trust: Fully }`。
+- [x] AC4：验证 X1 时包装脚本记录的 `-Y find-principals` argv 含 `-Overify-time=20190601200000`（提交者时间按本地 `+0800` 格式化，非 UTC）。
+- [x] AC5：`libra merge --verify-signatures c2019` 生成合并提交。
+- [x] AC6：`libra merge --verify-signatures d2026` 以 `LBR-REPO-003` 失败。
+- [x] AC7：验证 X2 时包装脚本记录的 `-Y check-novalidate` argv 含 `-Overify-time=20260101080000`（`find-principals` 在提交时间找不到 D 后退化为 `check-novalidate`）。
+- [x] AC8：验证 X1 时包装脚本记录的 `-Y verify` argv 含 `-Overify-time=20190601200000`。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 6 份 `commit`/`merge` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md`/`merge.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_verify_time)'`（V-2；new，位于 `src/command/commit.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1–AC4、AC7–AC8）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_verify_time)'`（V-2；new；覆盖 AC5–AC6）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_verify_time)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC4、AC7–AC8）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_verify_time)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC5–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03c`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-01`）, `DEP-CS-07`
@@ -1247,7 +1244,7 @@
 ### Task CS-03i: SSH 验签支持 `gpg.ssh.revocationFile` 吊销文件（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：新增 `history_config::gpg_ssh_revocation_file`（严格级联 + `~/` 展开），并在 `verify_ssh_commit_signature` 中检测文件存在性：常规文件向 `-Y verify` 传递 `-r <file>` 拒绝被吊销签名者；文件缺失时返回 `ssh signing revocation file configured but not found: <path>` 警告（由 `merge` 输出至 stderr）并按未配置继续验签；非普通文件 fail-closed。新增 `command::commit::tests::verify_commit_signature_ssh_revocation` 与 `command::merge_test::gpg_sign::merge_verify_signatures_ssh_revocation`（V-1 均 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC5）；仓内 6 份 `config`/`merge` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站留交协调者。）
 **Description:** 自 `CS-03h` 拆出：按 Git `gpg-interface.c:579-587,785-786`，配置 `gpg.ssh.revocationFile` 且文件存在时向 `-Y verify` 追加 `-r <file>`，被吊销的签名者不返回 `Good`；配置但文件不存在时输出 Git 同款警告 `ssh signing revocation file configured but not found: <path>` 并按未配置继续验签。
 **Out of scope:** 提交时间有效期（由 `CS-03h` 承接）；验签主流程（由 `CS-03c` 承接）。
 
@@ -1255,25 +1252,25 @@
 
 | 事实 | 证据 |
 |---|---|
-| Git 向 `-Y verify` 传吊销文件，缺失时警告 | `gpg-interface.c:579-587,785-786` @ `6de20f6092` |
-| `verify_commit_signature` 入口 | `src/command/commit.rs:3156-3200` |
+| `history_config::gpg_ssh_revocation_file` + `verify_ssh_commit_signature` 接入 `-r <file>` 与缺失警告 | `src/command/history_config.rs`, `src/command/commit.rs`, `src/command/merge.rs` |
+| V1 & V2 精确 1 匹配，SQLite & Redb 均 PASS | `src/command/commit.rs` (`verify_commit_signature_ssh_revocation`), `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_ssh_revocation`), `docs/commands/{config,merge}.md`, `docs/commands/zh-CN/{config,merge}.md`, `docs/development/commands/{config,merge}.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** ed25519 密钥 R 登记在 allowed signers 中；用临时 Git 仓库以真实 `git commit -S`（`gpg.format=ssh`）生成 R 签名的提交 X4（分支 `rsig`），原始对象导入 Libra 仓库；吊销文件 `rev-with-r` 含 R 的公钥，`rev-without-r` 只含另一把无关公钥；`missing` 为保证不存在的路径；真实 `git`/`ssh-keygen` 缺失时用例失败而非跳过。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.ssh.revocationFile=rev-with-r` 时 `verify_commit_signature` 对 X4 返回值不是 `Good`。
-- [ ] AC2：对照：`gpg.ssh.revocationFile=rev-without-r` 时对 X4 返回 `Good { trust: Fully }`。
-- [ ] AC3：`gpg.ssh.revocationFile=rev-with-r` 时 `libra merge --verify-signatures rsig` 以 `LBR-REPO-003` 失败。
-- [ ] AC4：`gpg.ssh.revocationFile=missing` 时 `libra merge --verify-signatures rsig` 的 stderr 含 `ssh signing revocation file configured but not found`。
-- [ ] AC5：`gpg.ssh.revocationFile=missing` 时 `libra merge --verify-signatures rsig` 生成合并提交（按未配置继续验签）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.ssh.revocationFile=rev-with-r` 时 `verify_commit_signature` 对 X4 返回值不是 `Good`。
+- [x] AC2：对照：`gpg.ssh.revocationFile=rev-without-r` 时对 X4 返回 `Good { trust: Fully }`。
+- [x] AC3：`gpg.ssh.revocationFile=rev-with-r` 时 `libra merge --verify-signatures rsig` 以 `LBR-REPO-003` 失败。
+- [x] AC4：`gpg.ssh.revocationFile=missing` 时 `libra merge --verify-signatures rsig` 的 stderr 含 `ssh signing revocation file configured but not found`。
+- [x] AC5：`gpg.ssh.revocationFile=missing` 时 `libra merge --verify-signatures rsig` 生成合并提交（按未配置继续验签）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 6 份 `config`/`merge` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `config.en.md`/`merge.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_revocation)'`（V-2；new，位于 `src/command/commit.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1–AC2）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_revocation)'`（V-2；new；覆盖 AC3–AC5）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_revocation)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC2）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_revocation)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC3–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03h`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-01`）, `DEP-CS-07`
@@ -1294,7 +1291,7 @@
 ### Task CS-03k: SSH 验签逐个尝试多个 principal，并受 `gpg.minTrustLevel` 约束（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` `verify_ssh_commit_signature` 逐个尝试 `find-principals` 输出的全部 principal，并在全部失败时对 `allowedSignersFile` 执行有界非阻塞常规文件读取（`extract_allowed_signers_principals`，上限 4 MiB / 1024 个去重 principal）回退尝试剩余字面 principal 以兼容 OpenSSH 10 多行不同 `namespaces` 场景；`merge::verify_merge_commit_signature` 对 SSH 签名统一施加 `max(gpg.minTrustLevel, Marginal)`。新增 `command::commit::tests::verify_commit_signature_ssh_multi_principal` 与 `command::merge_test::gpg_sign::merge_verify_signatures_ssh_trust_rules`（V-1 均 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC4）；仓内 3 份 `merge` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `merge.en.md` 留交协调者。）
 **Description:** 自 `CS-03c` 拆出：按 Git `gpg-interface.c:537-571`，`-Y find-principals` 返回多个 principal 时逐个以 `-Y verify -I <principal>` 尝试，任一成功即为 `Good { trust: Fully }`；按 `gpg-interface.c:679-685`，`CS-03l` 交付的 `gpg.minTrustLevel` 判定在格式专属验签之后统一比较，对 SSH 签名同样生效。
 **Out of scope:** 验签主流程（由 `CS-03c` 承接）；`gpg.minTrustLevel` 解析（由 `CS-03l` 承接）。
 
@@ -1302,23 +1299,24 @@
 
 | 事实 | 证据 |
 |---|---|
-| Git 逐个尝试 principal；最低信任级别统一比较 | `gpg-interface.c:537-571,679-685` @ `6de20f6092` |
+| `verify_ssh_commit_signature` + `extract_allowed_signers_principals` 逐个尝试多 principal；`verify_merge_commit_signature` 对 SSH 统一施加 `gpg.minTrustLevel` | `src/command/commit.rs`, `src/command/merge.rs` |
+| V1 & V2 精确 1 匹配，SQLite & Redb 均 PASS | `src/command/commit.rs` (`verify_commit_signature_ssh_multi_principal`), `tests/command/merge_test/gpg_sign.rs` (`merge_verify_signatures_ssh_trust_rules`), `docs/commands/merge.md`, `docs/commands/zh-CN/merge.md`, `docs/development/commands/merge.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** ed25519 密钥 P 在 allowed signers 中登记为两行：`p1 namespaces="other" <P 公钥>` 在前、`p2 namespaces="git" <P 公钥>` 在后；用临时 Git 仓库以真实 `git commit -S`（`gpg.format=ssh`、allowed signers 只含 `p2` 行）生成 P 签名提交 X5（分支 `psig`）；另有在 allowed signers 中以单行 `a namespaces="git" <A 公钥>` 登记的密钥 A，以同样方式生成 A 签名的提交（分支 `asig`）；原始对象导入 Libra 仓库；真实 `git`/`ssh-keygen` 缺失时用例失败而非跳过。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`verify_commit_signature` 对 X5 返回 `Good { trust: Fully }`（第一个 principal `p1` 验证失败后继续尝试 `p2`）。
-- [ ] AC2：`libra merge --verify-signatures psig` 生成合并提交。
-- [ ] AC3：`gpg.minTrustLevel=ultimate` 时 `libra merge --verify-signatures asig` 以 `LBR-REPO-003` 失败（SSH 已知签名者为 fully，低于 ultimate）。
-- [ ] AC4：对照：`gpg.minTrustLevel=fully` 时 `libra merge --verify-signatures asig` 生成合并提交。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`verify_commit_signature` 对 X5 返回 `Good { trust: Fully }`（第一个 principal `p1` 验证失败后继续尝试 `p2`）。
+- [x] AC2：`libra merge --verify-signatures psig` 生成合并提交。
+- [x] AC3：`gpg.minTrustLevel=ultimate` 时 `libra merge --verify-signatures asig` 以 `LBR-REPO-003` 失败（SSH 已知签名者为 fully，低于 ultimate）。
+- [x] AC4：对照：`gpg.minTrustLevel=fully` 时 `libra merge --verify-signatures asig` 生成合并提交。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `merge` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `merge.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_multi_principal)'`（V-2；new，位于 `src/command/commit.rs` 的 `#[cfg(test)] mod tests`；覆盖 AC1）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_trust_rules)'`（V-2；new；覆盖 AC2–AC4）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::commit::tests::verify_commit_signature_ssh_multi_principal)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_verify_signatures_ssh_trust_rules)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC2–AC4）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03i`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-01`）, `DEP-CS-07`
@@ -1339,7 +1337,7 @@
 ### Task CS-03e: 实现 SSH 签名缺钥与 agent 缺失的 fail-closed 诊断（#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 09:12:41 UTC，Wave-W `W1`：在 `src/command/commit.rs` `ssh_sign_commit_payload` 中对既无 `-S<key>` 也无 `user.signingkey` 返回含 `user.signingkey` 的 `LBR-AUTH-001`、对需要 agent 的字面/公钥且 `SSH_AUTH_SOCK` 缺失返回含 `ssh-agent` 的 `LBR-AUTH-001`，绝不回退 vault PGP、不写提交与 ref。新增 `command::commit_test::commit_ssh_signing_fail_closed`（V-1 1 匹配，SQLite 含 V-6 SNAP-EQ & Redb 1/1 PASS，覆盖 AC1–AC3）；仓内 3 份 `commit` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`/`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 自 `CS-03c` 拆出：`gpg.format=ssh` 且决定签名时，若既无 `-S<key>` 也无 `user.signingkey`，或签名键为需要 agent 的字面公钥而 `SSH_AUTH_SOCK` 不可用，提交以明确诊断失败，不回退 vault 签名、不创建提交。
 **Out of scope:** 签名生成与验签（由 `CS-03b`、`CS-03c` 承接）。
 
@@ -1347,22 +1345,22 @@
 
 | 事实 | 证据 |
 |---|---|
-| commit 签名只走 vault PGP，无 SSH 缺钥分支 | `src/command/commit.rs:3088-3151` |
-| 签名失败映射 `LBR-AUTH-001` | `src/command/commit.rs:566-568` |
+| `ssh_sign_commit_payload` 缺钥报 `user.signingkey`、缺 `SSH_AUTH_SOCK` 报 `ssh-agent`（均 `LBR-AUTH-001`）；私钥文件路径同环境正常签名 | `src/command/commit.rs` (`ssh_sign_commit_payload`) |
+| 新增失败诊断与私钥对照测试，SQLite 含 SNAP-EQ & Redb 均 PASS | `tests/command/commit_test.rs` (`commit_ssh_signing_fail_closed`), `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** `gpg.format=ssh`；场景一不设 `user.signingkey`；场景二 `-S"key::<公钥>"` 且未设置 `SSH_AUTH_SOCK`；对照：私钥文件路径作为 `user.signingkey` 时同环境签名成功。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`gpg.format=ssh`、未传 keyid 且未设 `user.signingkey` 时 `libra commit -S -m a` 以 stderr 含 `user.signingkey` 的错误失败。
-- [ ] AC2：`gpg.format=ssh` 且未设置 `SSH_AUTH_SOCK` 时 `libra commit -S"key::<公钥>" -m b` 以 stderr 含 `ssh-agent` 的错误失败。
-- [ ] AC3：对照：`user.signingkey` 为私钥文件路径时同一环境下 `libra commit -S -m c` 生成以 `-----BEGIN SSH SIGNATURE-----` 开头的 `gpgsig`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`gpg.format=ssh`、未传 keyid 且未设 `user.signingkey` 时 `libra commit -S -m a` 以 stderr 含 `user.signingkey` 的错误失败。
+- [x] AC2：`gpg.format=ssh` 且未设置 `SSH_AUTH_SOCK` 时 `libra commit -S"key::<公钥>" -m b` 以 stderr 含 `ssh-agent` 的错误失败。
+- [x] AC3：对照：`user.signingkey` 为私钥文件路径时同一环境下 `libra commit -S -m c` 生成以 `-----BEGIN SSH SIGNATURE-----` 开头的 `gpgsig`。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_ssh_signing_fail_closed)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_ssh_signing_fail_closed)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC3）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 通过）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-01` 的 `T-2` 覆盖）
 **Dependencies:** `CS-03k`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-01`）, `DEP-CS-07`

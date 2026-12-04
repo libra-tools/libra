@@ -591,16 +591,20 @@ In `--json` output every commit carries an additive `trailers` array
 
 ### `--since <DATE>`
 
-Show commits more recent than the specified date.
+Show commits more recent than the specified date. Accepts `YYYY-MM-DD`,
+`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, ISO 8601 basic numeric offsets
+(`YYYY-MM-DDTHH:MM:SS±HHMM`), Unix timestamps, and relative expressions.
 
 ```bash
 libra log --since 2026-01-01
+libra log --since 2026-01-01T12:00:00+0530
 libra log --since "2 weeks ago"
 ```
 
 ### `--until <DATE>`
 
-Show commits older than the specified date.
+Show commits older than the specified date. Accepts the same date formats as
+`--since`, including `YYYY-MM-DDTHH:MM:SS±HHMM`.
 
 ```bash
 libra log --until 2026-03-01

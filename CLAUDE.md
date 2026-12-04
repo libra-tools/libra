@@ -234,7 +234,7 @@ docs(readme): update provider table
 - Keep changes small and cohesive
 - Update README/CLI docs when adding flags or altering behavior
 - Version bumps must update all three version faces together — `Cargo.toml`, `install.sh` `DEFAULT_VERSION`, `install.ps1` `$DefaultVersion` — or `compat_version_surface_sync` fails; never hand-edit `Cargo.lock`. Releases are cut by pushing a `v<version>` tag (`release.yml`)
-- Commit with `libra commit -s` (DCO `Signed-off-by` trailer). New repositories leave `vault.signing` unset (unsigned by default, matching Git; enable opt-in signing via `commit.gpgSign`, `vault.signing`, or `-S`); `libra commit` accepts `-S[<keyid>]` / `--gpg-sign[=<keyid>]` to force signing (selecting between the repository's existing vault-generated and imported GPG keys by full fingerprint or 16-hex long key id and failing closed with `LBR-AUTH-001` on unknown keyid; the last explicit `-S` / `--no-gpg-sign` flag wins)
+- Commit with `libra commit -s` (DCO `Signed-off-by` trailer). New repositories leave `vault.signing` unset (unsigned by default, matching Git; enable opt-in signing via `commit.gpgSign`, `vault.signing`, or `-S`); `libra commit` accepts `-S[<keyid>]` / `--gpg-sign[=<keyid>]` to force signing (delegating to `gpg.program` for OpenPGP or `gpg.ssh.program` when `gpg.format=ssh`, and falling back to the repository's vault-generated/imported OpenPGP keys when unset — selecting by full fingerprint or 16-hex long key id and failing closed with `LBR-AUTH-001` on unknown keyid or missing SSH key/`ssh-agent`; the last explicit `-S` / `--no-gpg-sign` flag wins)
 
 ## Database Schema
 

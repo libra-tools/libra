@@ -471,7 +471,16 @@ libra config get vault.gpg.pubkey
 
 **`libra init` 已经生成了一把活动 vault GPG 密钥**（`source: generated`，`vault.signing` 保持未设置，默认不自动签名提交），因此在默认仓库里导入自己的 key **必须带 `--replace`**；否则导入会 fail-closed 报 `LBR-CONFLICT-002`（`an active GPG key already exists; pass --replace`）。被替换的 key 的公钥会先归档，使它此前签出的签名仍可验证。
 
-GnuPG home 发现路径（`import-gpg-key --list` 与 `--key`）按严格 `-c` → local → global → system 级联读取 `gpg.program`：未配置或空值默认使用 `"gpg"`（按 `$PATH` 查找），前导 `~/` 按 `$HOME` 展开，local 或 global 配置库不可读时以 `LBR-IO-001` fail-closed，绝不静默回退到 `"gpg"`。提交签名触发时还会对 `gpg.format` 执行严格区分大小写的校验（仅接受精确小写 `openpgp`、`ssh`、`x509`，其中 `x509` 报 `LBR-UNSUPPORTED-001`，非法大小写或未知值以 `LBR-CLI-002` fail-closed）。
+GnuPG home 发现路径（`import-gpg-key --list` 与 `--key`）及提交 OpenPGP 签名/验签按严格 `-c` → local → global → system 级联读取 `gpg.program`：未配置或空值在 `import-gpg-key` 中默认使用 `"gpg"`（按 `$PATH` 查找），在提交签名/验签中回退内置 vault 密钥；前导 `~/` 按 `$HOME` 展开；local 或 global 配置库不可读时以 `LBR-IO-001` fail-closed，绝不静默回退。
+
+相关签名与验签配置键（均按严格 `-c` → local → global → system 级联读取，路径/程序值展开前导 `~/`）：
+
+- `gpg.format`：严格区分大小写，仅接受精确小写 `openpgp`（默认）、`ssh`、`x509`（`x509` 报 `LBR-UNSUPPORTED-001`，非法大小写或未知值在触发签名时以 `LBR-CLI-002` fail-closed）。
+- `user.signingkey`：省略 `-S<keyid>` 时的默认签名键——外部 `gpg.program` 下为密钥 ID/指纹；`gpg.format=ssh` 下支持字面公钥（`key::<pubkey>` / `ssh-...`，经 `ssh-agent`）、`.pub` 公钥路径（经 `ssh-agent`）或私钥文件路径（无需 agent）。
+- `gpg.ssh.program`：SSH 签名/验签外部程序（默认 `ssh-keygen`）。
+- `gpg.ssh.allowedSignersFile`：OpenSSH allowed-signers 文件，用于 `-----BEGIN SSH SIGNATURE-----` 验签（支持 `namespaces="git"`、`valid-before`/`valid-after` 与多 principal）。
+- `gpg.ssh.revocationFile`：可选 OpenSSH 吊销列表，存在时向 `ssh-keygen -Y verify` 传递 `-r <file>` 拒绝被吊销签名者；配置但文件不存在时在 stderr 输出 `warning: ssh signing revocation file configured but not found: <path>` 并按未配置继续验签。
+- `gpg.minTrustLevel`：大小写不敏感的最低信任级别（`undefined`、`never`、`marginal`、`fully`、`ultimate`），非法值报 `LBR-CLI-002`（`invalid value for 'gpg.mintrustlevel'`）；对 OpenPGP 与 SSH 签名统一生效，并与 `merge --verify-signatures` 默认的 `marginal` 门取更严者。
 
 ```bash
 libra config import-gpg-key --list

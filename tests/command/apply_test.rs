@@ -8,7 +8,8 @@ use serial_test::serial;
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    assert_cli_success, parse_json_stdout, run_libra_command, run_libra_command_with_stdin,
+    assert_cli_success, parse_json_stdout, run_libra_command, run_libra_command_with_env,
+    run_libra_command_with_stdin,
 };
 
 fn init_repo() -> TempDir {
@@ -3621,5 +3622,182 @@ fn apply_three_way_resolves_abbreviated_packed_base_after_repack() {
     assert_eq!(
         fs::read_to_string(p.join("story.txt")).expect("read merged story.txt"),
         expected
+    );
+}
+
+#[test]
+fn apply_index_before_replace_failure_rolls_back_worktree_and_preserves_index() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    fs::write(p.join("keep.txt"), "orig\n").expect("write keep.txt");
+    fs::write(p.join("del.txt"), "gone\n").expect("write del.txt");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "keep.txt", "del.txt"], p),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], p),
+        "commit",
+    );
+
+    let index_path = p.join(".libra/index");
+    let index_before = fs::read(&index_path).expect("read index before apply");
+
+    let patch = concat!(
+        "diff --git a/del.txt b/del.txt\n",
+        "deleted file mode 100644\n",
+        "--- a/del.txt\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-gone\n",
+        "diff --git a/keep.txt b/keep.txt\n",
+        "--- a/keep.txt\n",
+        "+++ b/keep.txt\n",
+        "@@ -1 +1 @@\n",
+        "-orig\n",
+        "+patched\n",
+        "diff --git a/newdir/added.txt b/newdir/added.txt\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/newdir/added.txt\n",
+        "@@ -0,0 +1 @@\n",
+        "+added\n",
+    );
+    let patch_file = p.join("multi.patch");
+    fs::write(&patch_file, patch).expect("write multi.patch");
+
+    let failed = run_libra_command_with_env(
+        &["apply", "--index", patch_file.to_str().expect("utf8")],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "before-replace"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "apply --index with before-replace failpoint must fail"
+    );
+
+    // Pre-replace failure must preserve the on-disk index verbatim AND roll
+    // back every worktree mutation (deleted, modified, and created paths).
+    assert_eq!(
+        fs::read(&index_path).expect("read index after failure"),
+        index_before,
+        "pre-replace failure must leave index bytes untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("keep.txt")).expect("keep.txt restored"),
+        "orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("del.txt")).expect("del.txt restored"),
+        "gone\n"
+    );
+    assert!(
+        !p.join("newdir/added.txt").exists() && !p.join("newdir").exists(),
+        "newly created file and parent directory must be removed on rollback"
+    );
+}
+
+#[test]
+fn apply_index_epoch_file_failure_keeps_worktree_synced_with_committed_index() {
+    let repo = init_repo();
+    let p = repo.path();
+
+    fs::write(p.join("keep.txt"), "orig\n").expect("write keep.txt");
+    fs::write(p.join("del.txt"), "gone\n").expect("write del.txt");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "keep.txt", "del.txt"], p),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], p),
+        "commit",
+    );
+
+    let index_path = p.join(".libra/index");
+    let patch = concat!(
+        "diff --git a/del.txt b/del.txt\n",
+        "deleted file mode 100644\n",
+        "--- a/del.txt\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-gone\n",
+        "diff --git a/keep.txt b/keep.txt\n",
+        "--- a/keep.txt\n",
+        "+++ b/keep.txt\n",
+        "@@ -1 +1 @@\n",
+        "-orig\n",
+        "+patched\n",
+        "diff --git a/newdir/added.txt b/newdir/added.txt\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/newdir/added.txt\n",
+        "@@ -0,0 +1 @@\n",
+        "+added\n",
+    );
+    let patch_file = p.join("multi.patch");
+    fs::write(&patch_file, patch).expect("write multi.patch");
+
+    let failed = run_libra_command_with_env(
+        &["apply", "--index", patch_file.to_str().expect("utf8")],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "epoch-file"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "apply --index with epoch-file failpoint must fail"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("epoch sidecar"),
+        "expected epoch-sidecar hint in stderr, got: {stderr}"
+    );
+
+    // Post-replace epoch-sidecar failure means `.libra/index` was already
+    // atomically replaced; worktree MUST remain synchronized with it instead
+    // of rolling back to pre-patch contents.
+    let updated_index =
+        git_internal::internal::index::Index::load(&index_path).expect("load replaced index");
+    assert!(
+        !updated_index.tracked("del.txt", 0),
+        "committed index must reflect del.txt removal"
+    );
+    assert!(
+        updated_index.tracked("newdir/added.txt", 0),
+        "committed index must track newdir/added.txt"
+    );
+    assert!(
+        !p.join("del.txt").exists(),
+        "worktree del.txt must stay removed to match committed index"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("keep.txt")).expect("keep.txt stays patched"),
+        "patched\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("newdir/added.txt")).expect("newdir/added.txt stays added"),
+        "added\n"
     );
 }

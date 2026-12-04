@@ -749,6 +749,15 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
         &run_sqlite(&["update-ref", "refs/heads/main", &root], target.path()),
         "move branch back",
     );
+    let stage_before = run_sqlite(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&stage_before, "index before refusal");
+    assert!(
+        !stage_before.stdout.is_empty(),
+        "expected tracked index entries before abort"
+    );
+    let worktree_before =
+        fs::read_to_string(target.path().join("a.txt")).expect("read a.txt before refusal");
+
     let abort = run_libra_command_with_env(
         &["am", "--abort"],
         target.path(),
@@ -765,6 +774,17 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     assert_eq!(
         String::from_utf8_lossy(&symbolic.stdout).trim(),
         "refs/heads/main"
+    );
+    let stage_after = run_sqlite(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&stage_after, "index after refusal");
+    assert_eq!(
+        stage_after.stdout, stage_before.stdout,
+        "refused unborn am --abort must leave the index intact"
+    );
+    assert_eq!(
+        fs::read_to_string(target.path().join("a.txt")).expect("read a.txt after refusal"),
+        worktree_before,
+        "refused unborn am --abort must leave tracked worktree files intact"
     );
     let again = run_libra_command_with_env(
         &["am", "--abort"],
@@ -947,6 +967,13 @@ index {full_pre}..{full_post} 100644\n\
             skip: false,
             abort: false,
             three_way: true,
+            no_three_way: false,
+            strip: None,
+            context: None,
+            directory: None,
+            signoff: false,
+            no_signoff: false,
+            whitespace: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -961,5 +988,239 @@ index {full_pre}..{full_post} 100644\n\
     assert!(
         msg.contains("cannot apply") && msg.contains("cannot list pack indexes"),
         "expected pack-index scan error propagated via Invalid in am error, got: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn am_rejects_fifo_patch_input_nonblocking() {
+    use std::ffi::CString;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false", "."], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+    fs::write(p.join("f.txt"), "base\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit",
+    );
+
+    let fifo_dir = tempdir().expect("fifo dir");
+    let fifo_path = fifo_dir.path().join("patch.fifo");
+    let c_path = CString::new(fifo_path.to_str().expect("utf8 fifo path")).expect("cstring");
+    // SAFETY: `c_path` is a valid NUL-terminated path passed to mkfifo(3).
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+
+    let out = run_libra_command(&["am", fifo_path.to_str().expect("utf8")], p);
+    assert!(
+        !out.status.success(),
+        "FIFO patch input must be rejected fail-closed without blocking"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not a regular file"),
+        "expected regular-file rejection, got:\n{stderr}"
+    );
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert!(!abort.status.success(), "no am state should be claimed");
+}
+
+#[test]
+fn am_core_options_work_across_storage_backends() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false", "."], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Backend Tester"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "bt@example.com"], p),
+        "email",
+    );
+    fs::create_dir_all(p.join("nested")).expect("mkdir nested");
+    fs::write(p.join("nested/f.txt"), "X\nY\nc1\nold\nc2\nP\nQ\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "nested/f.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", &base], p),
+        "detach HEAD",
+    );
+
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_path = patch_dir.path().join("combo.patch");
+    fs::write(
+        &patch_path,
+        concat!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+            "From: Mail Author <mail@example.com>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] combined am options\n\n",
+            "---\n",
+            "diff --git a/extra/f.txt b/extra/f.txt\n",
+            "--- a/extra/f.txt\n",
+            "+++ b/extra/f.txt\n",
+            "@@ -1,7 +1,7 @@\n",
+            " a\n",
+            " b\n",
+            " c1\n",
+            "-old\n",
+            "+new   \n",
+            " c2\n",
+            " d\n",
+            " e\n",
+        ),
+    )
+    .expect("write patch");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "am.threeWay", "true"], p),
+        "set am.threeWay",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "am",
+                "--no-3way",
+                "-p2",
+                "-C1",
+                "--directory=nested",
+                "--signoff",
+                "--whitespace=fix",
+                patch_path.to_str().expect("utf8"),
+            ],
+            p,
+        ),
+        "am combined options",
+    );
+
+    assert_eq!(
+        fs::read_to_string(p.join("nested/f.txt")).expect("read f.txt"),
+        "X\nY\nc1\nnew\nc2\nP\nQ\n"
+    );
+    let commit = String::from_utf8_lossy(&run_libra_command(&["cat-file", "-p", "HEAD"], p).stdout)
+        .into_owned();
+    assert!(
+        commit.contains("Signed-off-by: Backend Tester <bt@example.com>"),
+        "expected Signed-off-by trailer:\n{commit}"
+    );
+    let cur_branch =
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], p).stdout)
+            .trim()
+            .to_string();
+    assert!(cur_branch.is_empty(), "HEAD must stay detached");
+}
+
+#[test]
+fn am_abort_refuses_reset_when_ancestry_check_fails() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false", "."], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Abort Tester"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "abort@example.com"], p),
+        "email",
+    );
+    fs::write(p.join("f.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Pause `am` on a patch that fails to apply cleanly.
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_path = patch_dir.path().join("conflict.patch");
+    fs::write(
+        &patch_path,
+        concat!(
+            "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n",
+            "From: Mail Author <mail@example.com>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] conflicting change\n\n",
+            "---\n",
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1 +1 @@\n",
+            "-nonexistent\n",
+            "+patched\n",
+        ),
+    )
+    .expect("write conflict patch");
+    let am_out = run_libra_command(&["am", patch_path.to_str().expect("utf8")], p);
+    assert!(!am_out.status.success(), "conflicting patch must pause am");
+
+    // Make two manual commits while am is paused, then remove the intermediate
+    // commit object so `is_ancestor(expected_head, current_head)` fails.
+    fs::write(p.join("f.txt"), "manual-1\n").expect("write manual-1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add manual-1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "manual-1", "--no-verify"], p),
+        "commit manual-1",
+    );
+    let mid_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("f.txt"), "manual-2\n").expect("write manual-2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add manual-2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "manual-2", "--no-verify"], p),
+        "commit manual-2",
+    );
+    let tip_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let mid_obj = p
+        .join(".libra/objects")
+        .join(&mid_oid[..2])
+        .join(&mid_oid[2..]);
+    fs::remove_file(&mid_obj).expect("remove intermediate commit object");
+
+    let abort_out = run_libra_command(&["am", "--abort"], p);
+    assert!(
+        !abort_out.status.success(),
+        "am --abort must fail closed when commit ancestry cannot be verified"
+    );
+    let stderr = String::from_utf8_lossy(&abort_out.stderr);
+    assert!(
+        stderr.contains("failed to verify commit ancestry"),
+        "expected ancestry verification error, got:\n{stderr}"
+    );
+    let head_after = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        head_after, tip_oid,
+        "am --abort must not hard-reset away commits when ancestry check fails"
     );
 }

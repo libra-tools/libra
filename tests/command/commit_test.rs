@@ -6803,40 +6803,61 @@ async fn commit_gpg_format_strict_values() {
     )
     .await;
 
-    // AC7: gpg.format=ssh + signing NEVER falls back to vault PGP (with SA-08g
-    // SSH signing already active in commit.rs, missing user.signingkey fails
-    // closed with LBR-AUTH-001 + SNAP-EQ rather than falling back to PGP).
+    // AC7 (updated by CS-03b / REL-CS-01): gpg.format=ssh + signing generates
+    // a real SSH signature (`-----BEGIN SSH SIGNATURE-----`) and never falls
+    // back to vault PGP.
+    let ssh_key_dir = tempdir().expect("ssh key dir for AC7");
+    let ssh_key_path = ssh_key_dir.path().join("id_ed25519");
+    let keygen_out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            ssh_key_path.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("spawn ssh-keygen for AC7");
+    assert!(
+        keygen_out.status.success(),
+        "ssh-keygen for AC7 failed: {}",
+        String::from_utf8_lossy(&keygen_out.stderr)
+    );
     assert_cli_success(
         &run_libra_command(&["config", "set", "gpg.format", "ssh"], root),
         "set gpg.format=ssh",
     );
-    #[cfg(feature = "storage-sqlite")]
-    let snap_ac7 = cs_capture_snap_if_sqlite(root).await;
-    let ac7 = run_libra_command_with_env(
-        &["commit", "--no-verify", "-S", "-m", "e"],
-        root,
-        &[("LIBRA_ERROR_JSON", "1")],
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "user.signingkey",
+                ssh_key_path.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set user.signingkey for AC7",
+    );
+    let ac7 = run_libra_command(&["commit", "--no-verify", "-S", "-m", "e"], root);
+    assert_cli_success(&ac7, "AC7 gpg.format=ssh signing");
+    let raw_ac7 = String::from_utf8_lossy(&cs_head_raw_commit_bytes(root)).into_owned();
+    assert!(
+        raw_ac7.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+        "AC7 expected SSH gpgsig header (no vault PGP fallback):\n{raw_ac7}"
     );
     assert!(
-        !ac7.status.success(),
-        "AC7 must fail closed without ssh key"
+        !raw_ac7.contains("-----BEGIN PGP SIGNATURE-----"),
+        "AC7 must not produce PGP signature:\n{raw_ac7}"
     );
-    let (stderr_ac7, report_ac7) = parse_cli_error_stderr(&ac7.stderr);
-    assert_eq!(
-        report_ac7.error_code, "LBR-AUTH-001",
-        "AC7 expected LBR-AUTH-001, got:\n{stderr_ac7}"
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "user.signingkey"], root),
+        "unset user.signingkey after AC7",
     );
-    assert!(
-        stderr_ac7.contains("user.signingkey"),
-        "AC7 stderr should mention user.signingkey:\n{stderr_ac7}"
-    );
-    #[cfg(feature = "storage-sqlite")]
-    cs_assert_snap_eq_if_sqlite(
-        root,
-        snap_ac7.as_ref(),
-        &super::snapshot::SnapCompareOptions::failed_command("commit"),
-    )
-    .await;
+    fs::write(root.join("f.txt"), "v1b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v1b");
 
     // AC5: gpg.format=openpgp + signing -> succeeds with gpgsig header.
     assert_cli_success(
@@ -8297,4 +8318,1026 @@ async fn commit_partial_head_update_failure_rolls_back_live_index() {
         Some(b_staged_hash),
         "live index b.txt must remain intact after rollback"
     );
+}
+
+#[cfg(unix)]
+fn cs_write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write executable test script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("chmod executable test script");
+    path
+}
+
+fn cs_require_host_tool(tool: &str) {
+    let ok = std::process::Command::new("sh")
+        .args(["-c", &format!("command -v {tool} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "required host tool '{tool}' is not installed");
+}
+
+fn cs_extract_gpgsig_and_unsigned_payload(raw_commit: &[u8]) -> (String, Vec<u8>) {
+    let raw_str = String::from_utf8(raw_commit.to_vec()).expect("utf8 raw commit");
+    let (headers, body) = raw_str
+        .split_once("\n\n")
+        .expect("commit object must have headers and body");
+    let mut unsigned_headers: Vec<&str> = Vec::new();
+    let mut sig_lines: Vec<&str> = Vec::new();
+    let mut in_gpgsig = false;
+    for line in headers.lines() {
+        if let Some(first) = line.strip_prefix("gpgsig ") {
+            in_gpgsig = true;
+            sig_lines.push(first);
+        } else if in_gpgsig {
+            if let Some(cont) = line.strip_prefix(' ') {
+                sig_lines.push(cont);
+            } else {
+                in_gpgsig = false;
+                unsigned_headers.push(line);
+            }
+        } else {
+            unsigned_headers.push(line);
+        }
+    }
+    assert!(
+        !sig_lines.is_empty(),
+        "expected gpgsig header in commit:\n{raw_str}"
+    );
+    let sig_block = format!("{}\n", sig_lines.join("\n"));
+    let unsigned = format!("{}\n\n{body}", unsigned_headers.join("\n")).into_bytes();
+    (sig_block, unsigned)
+}
+
+/// CS-03a AC1–AC6 (#783): external `gpg.program` OpenPGP signing uses
+/// `--status-fd=2 -bsau <key>`, passes the exact unsigned commit payload on
+/// stdin, writes the exact signature block into `gpgsig`, follows Git key
+/// precedence (`-S<keyid>` > `user.signingkey` > committer identity), and
+/// falls back to the repository vault PGP key when `gpg.program` is unset.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_gpg_program_sign() {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+
+    let repo = tempdir().expect("create repo tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "default libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "C O"], root),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "co@example.com"], root),
+        "set user.email",
+    );
+
+    let ext_dir = tempdir().expect("create external script tempdir");
+    let bin_dir = ext_dir.path().join("bin");
+    let log_dir = ext_dir.path().join("logs");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&log_dir).expect("mkdir logs");
+
+    let expected_sig = "-----BEGIN PGP SIGNATURE-----\n\niQEzFAKEPGPSIGNATUREBLOCK0123456789\n=ABCD\n-----END PGP SIGNATURE-----\n";
+    let argv_log = log_dir.join("argv.txt");
+    let stdin_log = log_dir.join("stdin.bin");
+    let invoked_flag = log_dir.join("invoked.flag");
+
+    let fake_gpg_body = format!(
+        "#!/bin/sh\n\
+         : > '{invoked}'\n\
+         : > '{argv}'\n\
+         for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{argv}'; done\n\
+         cat > '{stdin}'\n\
+         printf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\n\
+         printf '%s' '{sig}'\n\
+         exit 0\n",
+        invoked = invoked_flag.display(),
+        argv = argv_log.display(),
+        stdin = stdin_log.display(),
+        sig = expected_sig,
+    );
+    cs_write_exec_script(&bin_dir, "fake-gpg", &fake_gpg_body);
+
+    let custom_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin_dir.display());
+    let base_env: Vec<(&str, &str)> = vec![
+        ("PATH", &custom_path),
+        ("GIT_COMMITTER_NAME", "C O"),
+        ("GIT_COMMITTER_EMAIL", "co@example.com"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+        ("GIT_AUTHOR_NAME", "A U"),
+        ("GIT_AUTHOR_EMAIL", "au@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+    ];
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.program", "fake-gpg"], root),
+        "set gpg.program=fake-gpg",
+    );
+
+    // AC1 & AC2: `gpg.program=fake-gpg` writes exact signature block & passes exact unsigned commit bytes on stdin.
+    fs::write(root.join("f.txt"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage a");
+    let ac1 =
+        run_libra_command_with_env(&["commit", "--no-verify", "-S", "-m", "a"], root, &base_env);
+    assert_cli_success(&ac1, "AC1 commit -S -m a");
+    let raw_a = cs_head_raw_commit_bytes(root);
+    let (sig_a, unsigned_a) = cs_extract_gpgsig_and_unsigned_payload(&raw_a);
+    assert_eq!(
+        sig_a, expected_sig,
+        "AC1: gpgsig block must match fake-gpg output byte-for-byte"
+    );
+    let captured_stdin = fs::read(&stdin_log).expect("read captured stdin");
+    assert_eq!(
+        captured_stdin, unsigned_a,
+        "AC2: fake-gpg stdin must match unsigned commit payload byte-for-byte"
+    );
+
+    // AC5 (also verified right away): without keyid or user.signingkey, last argv is committer identity `C O <co@example.com>`.
+    let argv_a: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("read argv log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv_a,
+        vec![
+            "--status-fd=2".to_string(),
+            "-bsau".to_string(),
+            "C O <co@example.com>".to_string(),
+        ],
+        "AC5: default signing key must fall back to committer identity"
+    );
+
+    // AC4: `user.signingkey=U1` when no `-S<keyid>` is passed.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.signingkey", "U1"], root),
+        "set user.signingkey=U1",
+    );
+    fs::write(root.join("f.txt"), "u1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage u1");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-S", "-m", "u1"],
+            root,
+            &base_env,
+        ),
+        "AC4 commit with user.signingkey=U1",
+    );
+    let argv_u1: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("read argv log for U1")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv_u1.as_slice(),
+        &["--status-fd=2", "-bsau", "U1"],
+        "AC4: argv last two items must be -bsau U1"
+    );
+
+    // AC3: `-SK2` overrides `user.signingkey=U1`.
+    fs::write(root.join("f.txt"), "b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage b");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-SK2", "-m", "b"],
+            root,
+            &base_env,
+        ),
+        "AC3 commit -SK2 -m b",
+    );
+    let argv_k2: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("read argv log for K2")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv_k2.as_slice(),
+        &["--status-fd=2", "-bsau", "K2"],
+        "AC3: argv must be --status-fd=2 -bsau K2"
+    );
+
+    // AC6: unset `gpg.program` -> falls back to repository vault key and verifies with vault pubkey via `pgp` crate (fake-gpg untouched).
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "gpg.program"], root),
+        "unset gpg.program",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "user.signingkey"], root),
+        "unset user.signingkey",
+    );
+    let _ = fs::remove_file(&invoked_flag);
+    fs::write(root.join("f.txt"), "d\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage d");
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "--no-verify", "-S", "-m", "d"], root, &base_env),
+        "AC6 vault fallback commit -S -m d",
+    );
+    assert!(
+        !invoked_flag.exists(),
+        "AC6: fake-gpg must not run when gpg.program is unset"
+    );
+    let pub_out = run_libra_command(&["config", "get", "vault.gpg.pubkey"], root);
+    assert_cli_success(&pub_out, "read vault.gpg.pubkey");
+    let (pubkey, _) = SignedPublicKey::from_armor_single(pub_out.stdout.as_slice())
+        .expect("parse vault.gpg.pubkey");
+    let raw_d = cs_head_raw_commit_bytes(root);
+    let (sig_d, unsigned_d) = cs_extract_gpgsig_and_unsigned_payload(&raw_d);
+    let (detached, _) =
+        DetachedSignature::from_armor_single(sig_d.as_bytes()).expect("parse vault gpgsig");
+    let verified = detached.verify(&pubkey, &unsigned_d).is_ok()
+        || pubkey
+            .public_subkeys
+            .iter()
+            .any(|sub| detached.verify(sub, &unsigned_d).is_ok());
+    assert!(
+        verified,
+        "AC6: vault fallback signature must verify against repository vault public key"
+    );
+}
+
+/// CS-03j AC1–AC5 (#783): external `gpg.program` signing fails closed (with
+/// V-6 SNAP-EQ) on non-zero exit (even with valid sig + SIG_CREATED), missing
+/// SIG_CREATED, empty stdout, non-PGP garbage stdout, and inline SIG_CREATED.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_gpg_program_sign_failures() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("f.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "commit base",
+    );
+    fs::write(root.join("f.txt"), "next\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage next");
+
+    let ext_dir = tempdir().expect("create failure scripts tempdir");
+    let bin_dir = ext_dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+    let valid_sig =
+        "-----BEGIN PGP SIGNATURE-----\n\niQEzVALIDBLOCK\n=AAAA\n-----END PGP SIGNATURE-----\n";
+    let fixed_err = "FAKE_GPG_FIXED_DIAGNOSTIC_ERR_42";
+
+    // AC1: exit 2 even though stdout has valid PGP signature and stderr has standalone SIG_CREATED + fixed stderr text.
+    cs_write_exec_script(
+        &bin_dir,
+        "fake-gpg-fail",
+        &format!(
+            "#!/bin/sh\n\
+             cat >/dev/null\n\
+             printf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\n\
+             printf '%s\\n' '{fixed_err}' >&2\n\
+             printf '%s' '{valid_sig}'\n\
+             exit 2\n"
+        ),
+    );
+    // AC2: exit 0, valid sig, no SIG_CREATED line.
+    cs_write_exec_script(
+        &bin_dir,
+        "fake-gpg-nostatus",
+        &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{valid_sig}'\nexit 0\n"),
+    );
+    // AC3: exit 0, valid SIG_CREATED line, empty stdout.
+    cs_write_exec_script(
+        &bin_dir,
+        "fake-gpg-empty",
+        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\nexit 0\n",
+    );
+    // AC4: exit 0, valid SIG_CREATED line, garbage stdout.
+    cs_write_exec_script(
+        &bin_dir,
+        "fake-gpg-garbage",
+        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\nprintf 'not a pgp signature\\n'\nexit 0\n",
+    );
+    // AC5: exit 0, valid sig, inline SIG_CREATED (not at line start).
+    cs_write_exec_script(
+        &bin_dir,
+        "fake-gpg-inline",
+        &format!(
+            "#!/bin/sh\n\
+             cat >/dev/null\n\
+             printf 'note: [GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567\\n' >&2\n\
+             printf '%s' '{valid_sig}'\n\
+             exit 0\n"
+        ),
+    );
+
+    let custom_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin_dir.display());
+    let env_vars = [("PATH", custom_path.as_str()), ("LIBRA_ERROR_JSON", "1")];
+    let head_before = cs_head_oid(root);
+
+    // AC1: fake-gpg-fail -> stderr contains fixed stderr text + SNAP-EQ.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.program", "fake-gpg-fail"], root),
+        "set fake-gpg-fail",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac1 = cs_capture_snap_if_sqlite(root).await;
+    let ac1 =
+        run_libra_command_with_env(&["commit", "--no-verify", "-S", "-m", "c"], root, &env_vars);
+    assert!(!ac1.status.success(), "AC1 must fail");
+    let (stderr_ac1, report_ac1) = parse_cli_error_stderr(&ac1.stderr);
+    assert!(
+        stderr_ac1.contains(fixed_err),
+        "AC1: stderr must contain fake-gpg-fail diagnostic '{fixed_err}', got:\n{stderr_ac1}"
+    );
+    assert_eq!(report_ac1.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac1.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC2–AC5: each fails closed with LBR-AUTH-001 + SNAP-EQ.
+    for (label, prog, msg) in [
+        ("AC2", "fake-gpg-nostatus", "e"),
+        ("AC3", "fake-gpg-empty", "f"),
+        ("AC4", "fake-gpg-garbage", "g"),
+        ("AC5", "fake-gpg-inline", "h"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "gpg.program", prog], root),
+            &format!("set {prog}"),
+        );
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = cs_capture_snap_if_sqlite(root).await;
+        let out = run_libra_command_with_env(
+            &["commit", "--no-verify", "-S", "-m", msg],
+            root,
+            &env_vars,
+        );
+        assert!(!out.status.success(), "{label} ({prog}) must fail");
+        let (stderr_text, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-AUTH-001",
+            "{label} ({prog}) expected LBR-AUTH-001, got:\n{stderr_text}"
+        );
+        assert_eq!(cs_head_oid(root), head_before);
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_before.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+struct TestSshAgentGuard {
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Drop for TestSshAgentGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn cs_start_isolated_ssh_agent(sock_path: &std::path::Path) -> TestSshAgentGuard {
+    let child = std::process::Command::new("ssh-agent")
+        .args(["-D", "-a", sock_path.to_string_lossy().as_ref()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn isolated ssh-agent");
+    let guard = TestSshAgentGuard { child };
+    for _ in 0..100 {
+        if sock_path.exists() {
+            return guard;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!(
+        "isolated ssh-agent did not create socket at {}",
+        sock_path.display()
+    );
+}
+
+fn cs_ssh_keygen_ed25519(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, String) {
+    let priv_path = dir.join(name);
+    let out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            priv_path.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .expect("spawn ssh-keygen");
+    assert!(
+        out.status.success(),
+        "ssh-keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pub_text = fs::read_to_string(dir.join(format!("{name}.pub")))
+        .expect("read pubkey")
+        .trim()
+        .to_string();
+    (priv_path, pub_text)
+}
+
+fn cs_git_verify_commit_ssh(raw_commit: &[u8], allowed_pub: &str) -> std::process::Output {
+    let td = tempdir().expect("temp git verify dir");
+    let git_repo = td.path().join("repo");
+    fs::create_dir_all(&git_repo).expect("mkdir git verify repo");
+    let git_home = td.path().join("home");
+    fs::create_dir_all(&git_home).expect("mkdir git verify home");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&git_repo)
+        .env("HOME", &git_home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git init");
+    assert!(init.status.success(), "git init failed");
+
+    let mut hash_child = std::process::Command::new("git")
+        .args(["hash-object", "-w", "-t", "commit", "--stdin"])
+        .current_dir(&git_repo)
+        .env("HOME", &git_home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn git hash-object");
+    if let Some(mut stdin) = hash_child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(raw_commit).expect("write raw commit");
+    }
+    let hash_out = hash_child.wait_with_output().expect("wait git hash-object");
+    assert!(
+        hash_out.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&hash_out.stderr)
+    );
+    let oid = String::from_utf8(hash_out.stdout)
+        .expect("utf8 oid")
+        .trim()
+        .to_string();
+
+    let allowed = td.path().join("allowed_signers");
+    fs::write(&allowed, format!("signer@example.com {allowed_pub}\n")).expect("write allowed");
+    let allowed_cfg = format!("gpg.ssh.allowedSignersFile={}", allowed.display());
+    std::process::Command::new("git")
+        .args(["-c", &allowed_cfg, "verify-commit", &oid])
+        .current_dir(&git_repo)
+        .env("HOME", &git_home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git verify-commit")
+}
+
+/// CS-03b AC1–AC8 (#787): `gpg.format=ssh` signs via `-S"key::<K1>"` (agent),
+/// `-S"ssh-ed25519 <K2>"` (agent), and `user.signingkey=<K3 priv>` (no agent),
+/// verifies with real `git verify-commit`, honors `gpg.ssh.program`, rejects
+/// non-zero exit even when `.sig` exists (`LBR-AUTH-001` + SNAP-EQ), and cleans
+/// up `TMPDIR` on both success and failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_ssh_signing_generation() {
+    cs_require_host_tool("git");
+    cs_require_host_tool("ssh-keygen");
+    cs_require_host_tool("ssh-agent");
+    cs_require_host_tool("ssh-add");
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "ssh"], root),
+        "set gpg.format=ssh",
+    );
+
+    let ext = tempdir().expect("external ssh fixture dir");
+    let keys_dir = ext.path().join("keys");
+    let tmp_dir = ext.path().join("tmpdir");
+    let scripts_dir = ext.path().join("scripts");
+    fs::create_dir_all(&keys_dir).expect("mkdir keys");
+    fs::create_dir_all(&tmp_dir).expect("mkdir tmpdir");
+    fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+
+    let (k1_priv, k1_pub) = cs_ssh_keygen_ed25519(&keys_dir, "k1");
+    let (k2_priv, k2_pub) = cs_ssh_keygen_ed25519(&keys_dir, "k2");
+    let (k3_priv, k3_pub) = cs_ssh_keygen_ed25519(&keys_dir, "k3");
+
+    let agent_sock = ext.path().join("agent.sock");
+    let _agent_guard = cs_start_isolated_ssh_agent(&agent_sock);
+    for key in [&k1_priv, &k2_priv] {
+        let add = std::process::Command::new("ssh-add")
+            .arg(key)
+            .env("SSH_AUTH_SOCK", &agent_sock)
+            .output()
+            .expect("spawn ssh-add");
+        assert!(
+            add.status.success(),
+            "ssh-add failed: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+    }
+
+    let sock_str = agent_sock.to_string_lossy().into_owned();
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+
+    // AC1 & AC6: `-S"key::<K1 pub>"` via ssh-agent -> git verify-commit with K1 exits 0; TMPDIR empty.
+    fs::write(root.join("f.txt"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage a");
+    let flag_k1 = format!("-Skey::{k1_pub}");
+    let ac1 = run_libra_command_with_env(
+        &["commit", "--no-verify", &flag_k1, "-m", "a"],
+        root,
+        &[("SSH_AUTH_SOCK", &sock_str), ("TMPDIR", &tmp_str)],
+    );
+    assert_cli_success(&ac1, "AC1 commit -Skey::<K1>");
+    let raw_a = cs_head_raw_commit_bytes(root);
+    let verify_a = cs_git_verify_commit_ssh(&raw_a, &k1_pub);
+    assert!(
+        verify_a.status.success(),
+        "AC1: git verify-commit with K1 must succeed: {}",
+        String::from_utf8_lossy(&verify_a.stderr)
+    );
+    assert_eq!(
+        fs::read_dir(&tmp_dir)
+            .expect("read TMPDIR after AC1")
+            .count(),
+        0,
+        "AC6: TMPDIR must be empty after AC1"
+    );
+
+    // AC2 & AC5: `-S"<K2 pub>"` via ssh-agent -> verifies with K2, fails with K1.
+    fs::write(root.join("f.txt"), "b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage b");
+    let flag_k2 = format!("-S{k2_pub}");
+    let ac2 = run_libra_command_with_env(
+        &["commit", "--no-verify", &flag_k2, "-m", "b"],
+        root,
+        &[("SSH_AUTH_SOCK", &sock_str), ("TMPDIR", &tmp_str)],
+    );
+    assert_cli_success(&ac2, "AC2 commit -S<K2>");
+    let raw_b = cs_head_raw_commit_bytes(root);
+    let verify_b_k2 = cs_git_verify_commit_ssh(&raw_b, &k2_pub);
+    assert!(
+        verify_b_k2.status.success(),
+        "AC2: git verify-commit with K2 must succeed: {}",
+        String::from_utf8_lossy(&verify_b_k2.stderr)
+    );
+    let verify_b_k1 = cs_git_verify_commit_ssh(&raw_b, &k1_pub);
+    assert!(
+        !verify_b_k1.status.success(),
+        "AC5: control — K2-signed commit must fail verification against K1-only allowed signers"
+    );
+
+    // AC3: no keyid, `user.signingkey=<K3 priv>`, no SSH_AUTH_SOCK -> verifies with K3.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "user.signingkey",
+                k3_priv.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set user.signingkey=K3",
+    );
+    fs::write(root.join("f.txt"), "c\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage c");
+    let ac3 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "c"],
+        root,
+        &[("TMPDIR", &tmp_str)],
+    );
+    assert_cli_success(&ac3, "AC3 commit -S with K3 private key file");
+    let raw_c = cs_head_raw_commit_bytes(root);
+    let verify_c = cs_git_verify_commit_ssh(&raw_c, &k3_pub);
+    assert!(
+        verify_c.status.success(),
+        "AC3: git verify-commit with K3 must succeed: {}",
+        String::from_utf8_lossy(&verify_c.stderr)
+    );
+
+    // AC4: `gpg.ssh.program` wrapper records `-Y sign -n git`.
+    let argv_log = ext.path().join("ssh-program-argv.txt");
+    let wrapper = cs_write_exec_script(
+        &scripts_dir,
+        "ssh-wrapper",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexec ssh-keygen \"$@\"\n",
+            argv_log.display()
+        ),
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.ssh.program",
+                wrapper.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set gpg.ssh.program wrapper",
+    );
+    fs::write(root.join("f.txt"), "w\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage w");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "--no-verify", "-S", "-m", "w"],
+            root,
+            &[("TMPDIR", &tmp_str)],
+        ),
+        "AC4 commit via gpg.ssh.program wrapper",
+    );
+    let recorded_argv = fs::read_to_string(&argv_log).expect("read ssh-wrapper argv");
+    assert!(
+        recorded_argv.contains("-Y sign -n git"),
+        "AC4: wrapper argv must contain '-Y sign -n git', got: {recorded_argv}"
+    );
+
+    // AC7 & AC8: failing script writes valid `.sig` via real ssh-keygen then exits 1 -> LBR-AUTH-001 + SNAP-EQ + TMPDIR empty.
+    let failing_wrapper = cs_write_exec_script(
+        &scripts_dir,
+        "ssh-failing-wrapper",
+        "#!/bin/sh\nssh-keygen \"$@\"\nexit 1\n",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.ssh.program",
+                failing_wrapper.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set failing gpg.ssh.program",
+    );
+    fs::write(root.join("f.txt"), "d\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage d");
+    let head_before = cs_head_oid(root);
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac7 = cs_capture_snap_if_sqlite(root).await;
+    let ac7 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "d"],
+        root,
+        &[("TMPDIR", &tmp_str), ("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac7.status.success(), "AC7 must fail on non-zero exit");
+    let (stderr_ac7, report_ac7) = parse_cli_error_stderr(&ac7.stderr);
+    assert_eq!(
+        report_ac7.error_code, "LBR-AUTH-001",
+        "AC7 expected LBR-AUTH-001, got:\n{stderr_ac7}"
+    );
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac7.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+    assert_eq!(
+        fs::read_dir(&tmp_dir)
+            .expect("read TMPDIR after AC7")
+            .count(),
+        0,
+        "AC8: TMPDIR must be empty after AC7 failure"
+    );
+}
+
+/// CS-03e AC1–AC3 (#787): `gpg.format=ssh` fails closed (with V-6 SNAP-EQ)
+/// when neither `-S<key>` nor `user.signingkey` is set (stderr names
+/// `user.signingkey`), or when a literal public key is passed without
+/// `SSH_AUTH_SOCK` (stderr names `ssh-agent`), while a private key file path
+/// in `user.signingkey` succeeds in the same agent-less environment.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_ssh_signing_fail_closed() {
+    cs_require_host_tool("ssh-keygen");
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("f.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "ssh"], root),
+        "set gpg.format=ssh",
+    );
+
+    let keys_dir = tempdir().expect("keys tempdir");
+    let (priv_key, pub_key) = cs_ssh_keygen_ed25519(keys_dir.path(), "id_ed25519");
+
+    fs::write(root.join("f.txt"), "next\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage next");
+    let head_before = cs_head_oid(root);
+
+    // AC1: no keyid and no user.signingkey -> stderr contains `user.signingkey` + LBR-AUTH-001 + SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac1 = cs_capture_snap_if_sqlite(root).await;
+    let ac1 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "a"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac1.status.success(), "AC1 must fail without signing key");
+    let (stderr_ac1, report_ac1) = parse_cli_error_stderr(&ac1.stderr);
+    assert!(
+        stderr_ac1.contains("user.signingkey"),
+        "AC1 stderr must mention user.signingkey:\n{stderr_ac1}"
+    );
+    assert_eq!(report_ac1.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac1.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC2: `-S"key::<pub>"` with SSH_AUTH_SOCK unset -> stderr contains `ssh-agent` + LBR-AUTH-001 + SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac2 = cs_capture_snap_if_sqlite(root).await;
+    let literal_flag = format!("-Skey::{pub_key}");
+    let ac2 = run_libra_command_with_env(
+        &["commit", "--no-verify", &literal_flag, "-m", "b"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac2.status.success(), "AC2 must fail without ssh-agent");
+    let (stderr_ac2, report_ac2) = parse_cli_error_stderr(&ac2.stderr);
+    assert!(
+        stderr_ac2.contains("ssh-agent"),
+        "AC2 stderr must mention ssh-agent:\n{stderr_ac2}"
+    );
+    assert_eq!(report_ac2.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac2.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC3: control — private key path in `user.signingkey` succeeds without SSH_AUTH_SOCK.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "user.signingkey",
+                priv_key.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set user.signingkey to private key file",
+    );
+    let ac3 = run_libra_command(&["commit", "--no-verify", "-S", "-m", "c"], root);
+    assert_cli_success(&ac3, "AC3 private key signing without SSH_AUTH_SOCK");
+    let raw_c = String::from_utf8_lossy(&cs_head_raw_commit_bytes(root)).into_owned();
+    assert!(
+        raw_c.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+        "AC3 expected SSH gpgsig header:\n{raw_c}"
+    );
+}
+
+/// External `gpg.program` and `gpg.ssh.program` helpers must honor the shared
+/// subprocess deadline, terminate their entire process group (including
+/// pipe-holding descendants), and fail closed with `LBR-AUTH-001` + SNAP-EQ.
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_gpg_program_timeout_fails_closed() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+    fs::write(root.join("f.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "commit base",
+    );
+    fs::write(root.join("f.txt"), "next\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "stage next");
+
+    let ext_dir = tempdir().expect("create timeout scripts tempdir");
+    let bin_dir = ext_dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+    let stalled_gpg = cs_write_exec_script(&bin_dir, "stalled-gpg", "#!/bin/sh\nsleep 30\n");
+    let grandchild_gpg = cs_write_exec_script(
+        &bin_dir,
+        "grandchild-gpg",
+        "#!/bin/sh\n\
+         sleep 30 &\n\
+         gpid=$!\n\
+         printf '%s\\n' \"$gpid\" > \"$LIBRA_TEST_GPID_FILE.tmp\"\n\
+         mv \"$LIBRA_TEST_GPID_FILE.tmp\" \"$LIBRA_TEST_GPID_FILE\"\n\
+         exit 0\n",
+    );
+    let stalled_ssh = cs_write_exec_script(&bin_dir, "stalled-ssh", "#!/bin/sh\nsleep 30\n");
+
+    let head_before = cs_head_oid(root);
+
+    // 1. Stalled `gpg.program` (`sleep 30`) fails promptly with `timed out` / `LBR-AUTH-001`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.program",
+                stalled_gpg.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set stalled gpg.program",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_stalled = cs_capture_snap_if_sqlite(root).await;
+    let start_stalled = std::time::Instant::now();
+    let out_stalled = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "stalled"],
+        root,
+        &[
+            ("LIBRA_ERROR_JSON", "1"),
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_SIGNING_TIMEOUT_MS", "200"),
+        ],
+    );
+    let elapsed_stalled = start_stalled.elapsed();
+    assert!(
+        elapsed_stalled < std::time::Duration::from_secs(3),
+        "stalled gpg.program took too long: {elapsed_stalled:?}"
+    );
+    assert!(
+        !out_stalled.status.success(),
+        "stalled gpg.program must fail"
+    );
+    let (stderr_stalled, report_stalled) = parse_cli_error_stderr(&out_stalled.stderr);
+    assert!(
+        stderr_stalled.contains("timed out"),
+        "expected 'timed out' in stderr, got:\n{stderr_stalled}"
+    );
+    assert_eq!(report_stalled.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_stalled.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // 2. Helper that spawns a pipe-holding grandchild and exits 0 times out and
+    // terminates the entire process group (verifying `kill(gpid, 0) == ESRCH`).
+    let gpid_file = ext_dir.path().join("grandchild.pid");
+    let gpid_file_str = gpid_file.to_string_lossy().into_owned();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.program",
+                grandchild_gpg.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set grandchild gpg.program",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_grandchild = cs_capture_snap_if_sqlite(root).await;
+    let start_grandchild = std::time::Instant::now();
+    let out_grandchild = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "grandchild"],
+        root,
+        &[
+            ("LIBRA_ERROR_JSON", "1"),
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_SIGNING_TIMEOUT_MS", "250"),
+            ("LIBRA_TEST_GPID_FILE", gpid_file_str.as_str()),
+        ],
+    );
+    let elapsed_grandchild = start_grandchild.elapsed();
+    assert!(
+        elapsed_grandchild < std::time::Duration::from_secs(3),
+        "grandchild gpg.program took too long: {elapsed_grandchild:?}"
+    );
+    assert!(
+        !out_grandchild.status.success(),
+        "grandchild gpg.program must fail"
+    );
+    let (stderr_grandchild, report_grandchild) = parse_cli_error_stderr(&out_grandchild.stderr);
+    assert!(
+        stderr_grandchild.contains("timed out"),
+        "expected 'timed out' in stderr, got:\n{stderr_grandchild}"
+    );
+    assert_eq!(report_grandchild.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_grandchild.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    let gpid: libc::pid_t = fs::read_to_string(&gpid_file)
+        .expect("grandchild helper must record grandchild PID")
+        .trim()
+        .parse()
+        .expect("grandchild PID must parse as pid_t");
+    assert!(gpid > 1, "expected valid grandchild pid, got {gpid}");
+    let mut reaped = false;
+    for _ in 0..100 {
+        // SAFETY: signal 0 only probes whether `gpid` exists and never alters it.
+        if unsafe { libc::kill(gpid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            reaped = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        reaped,
+        "grandchild process {gpid} survived commit signing timeout"
+    );
+
+    // 3. Stalled `gpg.ssh.program` (`gpg.format=ssh`) fails promptly with `timed out` / `LBR-AUTH-001`.
+    let dummy_key = ext_dir.path().join("id_ed25519");
+    fs::write(
+        &dummy_key,
+        "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .expect("write dummy ssh private key");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "ssh"], root),
+        "set gpg.format=ssh",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "user.signingkey",
+                dummy_key.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set dummy user.signingkey",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.ssh.program",
+                stalled_ssh.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "set stalled gpg.ssh.program",
+    );
+    let start_ssh = std::time::Instant::now();
+    let out_ssh = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "stalled-ssh"],
+        root,
+        &[
+            ("LIBRA_ERROR_JSON", "1"),
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_SIGNING_TIMEOUT_MS", "200"),
+        ],
+    );
+    let elapsed_ssh = start_ssh.elapsed();
+    assert!(
+        elapsed_ssh < std::time::Duration::from_secs(3),
+        "stalled gpg.ssh.program took too long: {elapsed_ssh:?}"
+    );
+    assert!(
+        !out_ssh.status.success(),
+        "stalled gpg.ssh.program must fail"
+    );
+    let (stderr_ssh, report_ssh) = parse_cli_error_stderr(&out_ssh.stderr);
+    assert!(
+        stderr_ssh.contains("timed out"),
+        "expected 'timed out' in stderr, got:\n{stderr_ssh}"
+    );
+    assert_eq!(report_ssh.error_code, "LBR-AUTH-001");
+    assert_eq!(cs_head_oid(root), head_before);
 }

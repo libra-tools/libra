@@ -4999,7 +4999,9 @@ fn apply_global_runtime_flags(args: &Cli) -> CliResult<()> {
 }
 
 async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()> {
-    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty()) {
+    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty())
+        || matches!(command, Commands::Archive(args) if args.list)
+    {
         return Ok(());
     }
     let issues = utils::client_storage::inspect_configuration_schema_issues().await;
@@ -6724,7 +6726,12 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
     let grep_resolution =
         command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
-    let argv = rewrite_bare_stash_args(grep_resolution.argv.clone())?;
+    let archive_subcommand = find_subcommand_index(&grep_resolution.argv);
+    let archive_projection = command::archive::argv::project_archive_argv(
+        grep_resolution.argv.clone(),
+        archive_subcommand,
+    );
+    let argv = rewrite_bare_stash_args(archive_projection.argv.clone())?;
     let (argv, log_identity_filters) = normalize_log_identity_patterns(argv);
     // Same reasoning as above, for the consumers below that inspect argv.
     let utf8_argv = utf8_argv_view(&argv);
@@ -7418,7 +7425,12 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                     command::update_ref::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Archive(cmd_args) => {
-                    command::archive::execute_safe(cmd_args, &output).await?
+                    command::archive::execute_safe_with_projection(
+                        cmd_args,
+                        archive_projection.is_archive.then_some(&archive_projection),
+                        &output,
+                    )
+                    .await?
                 }
                 Commands::HashObject(cmd_args) => {
                     command::hash_object::execute_safe(cmd_args, &output).await?
@@ -11543,6 +11555,183 @@ mod tests {
                 crate::utils::error::StableErrorCode::CliInvalidArguments
             );
             assert_eq!(opens, 0);
+        }
+    }
+
+    fn project_archive_for_test(args: &[&str]) -> command::archive::argv::ArchiveArgvProjection {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        let sub = find_subcommand_index(&raw);
+        command::archive::argv::project_archive_argv(raw, sub)
+    }
+
+    #[test]
+    fn ar03_argv_projection_order() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix=one/",
+            "--add-file=untracked",
+            "--prefix=two/",
+            "--add-file=dir/untracked",
+            "--prefix=",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("dir/untracked"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+    }
+
+    #[test]
+    fn ar03_argv_projection_separate_values() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix",
+            "one/",
+            "--add-file",
+            "untracked",
+            "--prefix",
+            "two/",
+            "--add-virtual-file",
+            "hello:world",
+            "--prefix",
+            "",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddVirtualFile {
+                    spec: std::ffi::OsString::from("hello:world"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+        // Verify clap accepts the projected argv with separated values cleanly.
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should accept projected argv");
+        assert!(matches!(parsed.command, Commands::Archive(_)));
+    }
+
+    #[test]
+    fn ar18_cli_end_of_options_stops_numeric_rewrite() {
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--format=zip",
+            "HEAD",
+            "--end-of-options",
+            "-0",
+        ]);
+        assert!(proj.is_archive);
+        assert!(proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-marker -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_zero_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(0));
+        assert!(proj.has_compression_level_flag);
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -0");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_nine_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-9", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(9));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -9");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(9)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_last_numeric_wins() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "-9", "-3", "HEAD"]);
+        assert_eq!(proj.compression_level, Some(3));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse repeated -N");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(3)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+
+        let mixed =
+            project_archive_for_test(&["libra", "archive", "--compression-level=9", "-0", "HEAD"]);
+        assert_eq!(mixed.compression_level, Some(0));
+        let parsed_mixed = Cli::try_parse_from(&mixed.argv).expect("clap parses mixed levels");
+        match parsed_mixed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_double_dash_stops_numeric_rewrite() {
+        let proj =
+            project_archive_for_test(&["libra", "archive", "--format=zip", "HEAD", "--", "-0"]);
+        assert!(proj.is_archive);
+        assert!(!proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-dash -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
         }
     }
 }

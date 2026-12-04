@@ -15,6 +15,12 @@ use crate::utils::{
     grep_pattern::GrepMatcher,
 };
 
+/// Maximum total tokens allowed in a single boolean pattern expression.
+pub(crate) const MAX_EXPR_TOKENS: usize = 4096;
+
+/// Maximum nesting depth of parentheses and `--not` operators.
+pub(crate) const MAX_EXPR_DEPTH: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExprToken {
     Operand(usize),
@@ -33,14 +39,41 @@ pub(crate) enum Expr {
     Or(Box<Expr>, Box<Expr>),
 }
 
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn detach(node: &mut Expr, stack: &mut Vec<Expr>) {
+            match node {
+                Expr::Operand(_) => {}
+                Expr::Not(inner) => {
+                    stack.push(std::mem::replace(&mut **inner, Expr::Operand(0)));
+                }
+                Expr::And(left, right) | Expr::Or(left, right) => {
+                    stack.push(std::mem::replace(&mut **right, Expr::Operand(0)));
+                    stack.push(std::mem::replace(&mut **left, Expr::Operand(0)));
+                }
+            }
+        }
+        let mut stack: Vec<Expr> = Vec::new();
+        detach(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            detach(&mut node, &mut stack);
+        }
+    }
+}
+
 fn expr_usage_error(message: impl Into<String>) -> CliError {
     CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
 }
 
 /// Parse an ordered token slice into a Git-compatible boolean expression tree.
 pub(crate) fn parse_expression(tokens: &[ExprToken]) -> CliResult<Expr> {
+    if tokens.len() > MAX_EXPR_TOKENS {
+        return Err(expr_usage_error(format!(
+            "pattern expression exceeds maximum token limit ({MAX_EXPR_TOKENS})"
+        )));
+    }
     let mut pos = 0;
-    let expr = parse_or(tokens, &mut pos)?;
+    let expr = parse_or(tokens, &mut pos, 0)?;
     if pos < tokens.len() {
         return match tokens[pos] {
             ExprToken::RParen => Err(expr_usage_error("incomplete pattern expression group: )")),
@@ -59,64 +92,85 @@ fn skip_ors(tokens: &[ExprToken], pos: &mut usize) {
     }
 }
 
-fn parse_or(tokens: &[ExprToken], pos: &mut usize) -> CliResult<Expr> {
-    skip_ors(tokens, pos);
-    let left = parse_and(tokens, pos)?;
-    skip_ors(tokens, pos);
-    match tokens.get(*pos).copied() {
-        Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => {
-            let right = parse_or(tokens, pos)?;
-            Ok(Expr::Or(Box::new(left), Box::new(right)))
+fn parse_or(tokens: &[ExprToken], pos: &mut usize, depth: usize) -> CliResult<Expr> {
+    let mut terms: Vec<Expr> = Vec::new();
+    loop {
+        skip_ors(tokens, pos);
+        terms.push(parse_and(tokens, pos, depth)?);
+        skip_ors(tokens, pos);
+        match tokens.get(*pos).copied() {
+            Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => continue,
+            Some(ExprToken::And) => {
+                // Only reachable when an explicit `--or` separated `left` and `--and`.
+                return Err(expr_usage_error("--and not preceded by pattern expression"));
+            }
+            _ => break,
         }
-        Some(ExprToken::And) => {
-            // Only reachable when an explicit `--or` separated `left` and `--and`.
-            Err(expr_usage_error("--and not preceded by pattern expression"))
-        }
-        _ => Ok(left),
     }
+    // Right-associative fold: `[a, b, c]` -> `Or(a, Or(b, c))`.
+    terms
+        .into_iter()
+        .rev()
+        .reduce(|right, left| Expr::Or(Box::new(left), Box::new(right)))
+        .ok_or_else(|| expr_usage_error("at least one search pattern is required"))
 }
 
-fn parse_and(tokens: &[ExprToken], pos: &mut usize) -> CliResult<Expr> {
-    let left = parse_not(tokens, pos)?;
-    if matches!(tokens.get(*pos), Some(ExprToken::And)) {
+fn parse_and(tokens: &[ExprToken], pos: &mut usize, depth: usize) -> CliResult<Expr> {
+    let mut terms: Vec<Expr> = vec![parse_not(tokens, pos, depth)?];
+    while matches!(tokens.get(*pos), Some(ExprToken::And)) {
         *pos += 1;
         match tokens.get(*pos).copied() {
             Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => {
-                let right = parse_and(tokens, pos)?;
-                Ok(Expr::And(Box::new(left), Box::new(right)))
+                terms.push(parse_not(tokens, pos, depth)?);
             }
-            _ => Err(expr_usage_error("--and not followed by pattern expression")),
+            _ => return Err(expr_usage_error("--and not followed by pattern expression")),
         }
-    } else {
-        Ok(left)
     }
+    // Right-associative fold: `[a, b, c]` -> `And(a, And(b, c))`.
+    terms
+        .into_iter()
+        .rev()
+        .reduce(|right, left| Expr::And(Box::new(left), Box::new(right)))
+        .ok_or_else(|| expr_usage_error("at least one search pattern is required"))
 }
 
-fn parse_not(tokens: &[ExprToken], pos: &mut usize) -> CliResult<Expr> {
-    if matches!(tokens.get(*pos), Some(ExprToken::Not)) {
+fn parse_not(tokens: &[ExprToken], pos: &mut usize, depth: usize) -> CliResult<Expr> {
+    let mut not_count = 0usize;
+    while matches!(tokens.get(*pos), Some(ExprToken::Not)) {
+        not_count += 1;
+        if depth + not_count > MAX_EXPR_DEPTH {
+            return Err(expr_usage_error(format!(
+                "pattern expression nesting exceeds maximum depth ({MAX_EXPR_DEPTH})"
+            )));
+        }
         *pos += 1;
         match tokens.get(*pos).copied() {
-            None => Err(expr_usage_error("--not not followed by pattern expression")),
-            Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => {
-                let inner = parse_not(tokens, pos)?;
-                Ok(Expr::Not(Box::new(inner)))
-            }
+            None => return Err(expr_usage_error("--not not followed by pattern expression")),
+            Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => {}
             Some(ExprToken::And | ExprToken::Or | ExprToken::RParen) => {
-                Err(expr_usage_error("--not followed by non pattern expression"))
+                return Err(expr_usage_error("--not followed by non pattern expression"));
             }
         }
-    } else {
-        parse_atom(tokens, pos)
     }
+    let mut expr = parse_atom(tokens, pos, depth + not_count)?;
+    for _ in 0..not_count {
+        expr = Expr::Not(Box::new(expr));
+    }
+    Ok(expr)
 }
 
-fn parse_atom(tokens: &[ExprToken], pos: &mut usize) -> CliResult<Expr> {
+fn parse_atom(tokens: &[ExprToken], pos: &mut usize, depth: usize) -> CliResult<Expr> {
     match tokens.get(*pos).copied() {
         Some(ExprToken::Operand(index)) => {
             *pos += 1;
             Ok(Expr::Operand(index))
         }
         Some(ExprToken::LParen) => {
+            if depth + 1 > MAX_EXPR_DEPTH {
+                return Err(expr_usage_error(format!(
+                    "pattern expression nesting exceeds maximum depth ({MAX_EXPR_DEPTH})"
+                )));
+            }
             *pos += 1;
             if matches!(tokens.get(*pos), Some(ExprToken::RParen)) {
                 return Err(expr_usage_error("incomplete pattern expression group: )"));
@@ -124,7 +178,7 @@ fn parse_atom(tokens: &[ExprToken], pos: &mut usize) -> CliResult<Expr> {
             if tokens.get(*pos).is_none() {
                 return Err(expr_usage_error("unmatched ( for expression group"));
             }
-            let inner = parse_or(tokens, pos)?;
+            let inner = parse_or(tokens, pos, depth + 1)?;
             if !matches!(tokens.get(*pos), Some(ExprToken::RParen)) {
                 return Err(expr_usage_error("unmatched ( for expression group"));
             }
@@ -198,41 +252,87 @@ pub(crate) fn eval_expression_with_columns(
             }),
             None => Ok(ExprEvalResult::default()),
         },
-        Expr::Not(inner) => {
-            let inner_res = eval_expression_with_columns(inner, matchers, line, collect_columns)?;
-            Ok(ExprEvalResult {
-                matched: !inner_res.matched,
-                col: inner_res.icol,
-                icol: inner_res.col,
-            })
-        }
-        Expr::And(left, right) => {
-            let left_res = eval_expression_with_columns(left, matchers, line, collect_columns)?;
-            if !collect_columns && !left_res.matched {
-                return Ok(ExprEvalResult::default());
+        Expr::Not(_) => {
+            let mut invert = false;
+            let mut current = expr;
+            while let Expr::Not(inner) = current {
+                invert = !invert;
+                current = inner.as_ref();
             }
-            let right_res = eval_expression_with_columns(right, matchers, line, collect_columns)?;
-            Ok(ExprEvalResult {
-                matched: left_res.matched && right_res.matched,
-                col: min_opt(left_res.col, right_res.col),
-                icol: min_opt(left_res.icol, right_res.icol),
-            })
-        }
-        Expr::Or(left, right) => {
-            let left_res = eval_expression_with_columns(left, matchers, line, collect_columns)?;
-            if !collect_columns && left_res.matched {
-                return Ok(ExprEvalResult {
-                    matched: true,
-                    col: None,
-                    icol: None,
-                });
+            let inner_res = eval_expression_with_columns(current, matchers, line, collect_columns)?;
+            if invert {
+                Ok(ExprEvalResult {
+                    matched: !inner_res.matched,
+                    col: inner_res.icol,
+                    icol: inner_res.col,
+                })
+            } else {
+                Ok(inner_res)
             }
-            let right_res = eval_expression_with_columns(right, matchers, line, collect_columns)?;
-            Ok(ExprEvalResult {
-                matched: left_res.matched || right_res.matched,
-                col: min_opt(left_res.col, right_res.col),
-                icol: min_opt(left_res.icol, right_res.icol),
-            })
+        }
+        Expr::And(_, _) => {
+            let mut matched = true;
+            let mut col = None;
+            let mut icol = None;
+            let mut current = expr;
+            loop {
+                match current {
+                    Expr::And(left, right) => {
+                        let left_res =
+                            eval_expression_with_columns(left, matchers, line, collect_columns)?;
+                        matched = matched && left_res.matched;
+                        col = min_opt(col, left_res.col);
+                        icol = min_opt(icol, left_res.icol);
+                        if !collect_columns && !matched {
+                            return Ok(ExprEvalResult::default());
+                        }
+                        current = right.as_ref();
+                    }
+                    tail => {
+                        let tail_res =
+                            eval_expression_with_columns(tail, matchers, line, collect_columns)?;
+                        return Ok(ExprEvalResult {
+                            matched: matched && tail_res.matched,
+                            col: min_opt(col, tail_res.col),
+                            icol: min_opt(icol, tail_res.icol),
+                        });
+                    }
+                }
+            }
+        }
+        Expr::Or(_, _) => {
+            let mut matched = false;
+            let mut col = None;
+            let mut icol = None;
+            let mut current = expr;
+            loop {
+                match current {
+                    Expr::Or(left, right) => {
+                        let left_res =
+                            eval_expression_with_columns(left, matchers, line, collect_columns)?;
+                        matched = matched || left_res.matched;
+                        col = min_opt(col, left_res.col);
+                        icol = min_opt(icol, left_res.icol);
+                        if !collect_columns && matched {
+                            return Ok(ExprEvalResult {
+                                matched: true,
+                                col: None,
+                                icol: None,
+                            });
+                        }
+                        current = right.as_ref();
+                    }
+                    tail => {
+                        let tail_res =
+                            eval_expression_with_columns(tail, matchers, line, collect_columns)?;
+                        return Ok(ExprEvalResult {
+                            matched: matched || tail_res.matched,
+                            col: min_opt(col, tail_res.col),
+                            icol: min_opt(icol, tail_res.icol),
+                        });
+                    }
+                }
+            }
         }
     }
 }

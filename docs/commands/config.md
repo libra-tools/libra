@@ -560,7 +560,16 @@ Import an existing OpenPGP signing key from the local GnuPG home or an armored f
 
 **`libra init` already mints an active vault GPG key** (`source: generated`, with `vault.signing` left unset so commits are unsigned until opted in), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
 
-GnuPG home discovery (`import-gpg-key --list` and `--key`) resolves `gpg.program` via the strict `-c` → local → global → system cascade: an unset or blank value defaults to `"gpg"` (looked up on `$PATH`), a leading `~/` is expanded against `$HOME`, and an unreadable local or global config store fails closed with `LBR-IO-001` instead of silently falling back to `"gpg"`. Commit signing also validates `gpg.format` strictly and case-sensitively when signing is active (accepting exact lowercase `openpgp`, `ssh`, and `x509` where `x509` returns `LBR-UNSUPPORTED-001`; invalid casing or unknown values fail closed with `LBR-CLI-002`).
+GnuPG home discovery (`import-gpg-key --list` and `--key`) and commit OpenPGP signing/verification resolve `gpg.program` via the strict `-c` → local → global → system cascade: an unset or blank value defaults to `"gpg"` for `import-gpg-key` and to the built-in vault key for commit signing/verification, a leading `~/` is expanded against `$HOME`, and an unreadable local or global config store fails closed with `LBR-IO-001` instead of silently falling back.
+
+Related signing and verification keys (all read via the strict `-c` → local → global → system cascade with leading `~/` expanded for file/program paths):
+
+- `gpg.format`: strict case-sensitive lowercase `openpgp` (default), `ssh`, or `x509` (`x509` returns `LBR-UNSUPPORTED-001`; invalid casing or unknown values fail closed with `LBR-CLI-002` when signing is active).
+- `user.signingkey`: default signing key when `-S<keyid>` is omitted — key id/fingerprint for `gpg.program`, or a literal public key (`key::<pubkey>` / `ssh-...`, routed through `ssh-agent`), `.pub` path (routed through `ssh-agent`), or private key file path (no agent required) for `gpg.format=ssh`.
+- `gpg.ssh.program`: external SSH signing/verification executable (defaults to `ssh-keygen`).
+- `gpg.ssh.allowedSignersFile`: OpenSSH allowed-signers file used when verifying `-----BEGIN SSH SIGNATURE-----` commits (supports `namespaces="git"`, `valid-before`, `valid-after`, and multiple principals).
+- `gpg.ssh.revocationFile`: optional OpenSSH key revocation list passed via `-r <file>` to `ssh-keygen -Y verify`; revoked keys fail verification, while a configured path that does not exist emits `warning: ssh signing revocation file configured but not found: <path>` on stderr and continues verification as if unset.
+- `gpg.minTrustLevel`: case-insensitive minimum signature trust level (`undefined`, `never`, `marginal`, `fully`, `ultimate`); invalid values fail with `LBR-CLI-002` (`invalid value for 'gpg.mintrustlevel'`). Applies to both OpenPGP and SSH signatures and combines with `merge --verify-signatures`'s built-in `marginal` floor by taking the stricter of the two.
 
 ```bash
 libra config import-gpg-key --list                                   # discover candidates (no writes)

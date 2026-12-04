@@ -1695,7 +1695,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04：`crates/libra-ai/Cargo.toml`、`crates/libra-ai/src/mcp_server/{http,lock,mod,protocol}.rs`、`src/command/agent/mcp.rs`、`tests/agent_mcp_suite/{mod,http_test}.rs`、`docs/commands/{agent,zh-CN/agent}.md`、`docs/development/commands/agent.md` 落地；6/6 `mcp_server::http::tests`（含 AC-3/4/60/61）+ 67/67（SQLite）/ 68/68（`storage-redb`）`agent_mcp_suite::http_test` 全绿（AC-34..36 临时模式用例已按 MC-17 AC-8 移除）；共享文件 `COMPATIBILITY.md`、`plan-status.md`、`tests/INDEX.md` 及网站 `agent.en.md` 移交 Coordinator）
 
 **Description:** 请求接收有界：① **连接准入**——接受循环持有容量 64 的信号量，在读取任何头部之前为每个连接取得一个许可（连接关闭时归还）；许可耗尽时新连接立即收到 `503`（`Retry-After: 1`）并关闭，因此同时处于读取阶段的连接与其缓冲有界：每个连接除 ≤ 256 KiB 的请求体外，还有 Hyper HTTP/1 的连接读缓冲（本卡不收紧，取 Hyper 默认上限约 400 KiB；固定的 Hyper 1.8.1 在超长头部时可能多一次读分配，见 hyper#4081，因此不把它当作严格头部上限），预算按每连接 ≤ 1 MiB 估计，合计 ≤ 64 MiB（容量估计，非硬上限）；② **只服务 HTTP/1.1 与头部期限**——以 `hyper::server::conn::http1::Builder` 服务连接（不经 `axum::serve`，不启用 HTTP/2，因此每个连接同时至多一个请求、连接许可即请求读取并发的上界），设 `header_read_timeout(10 s)`（`hyper_util::rt::TokioTimer`），超时即关闭连接；HTTP/2 连接前言（`PRI * HTTP/2.0`）按非法 HTTP/1 请求处理并关闭连接；③ **请求体绝对期限**——处理器以 `tokio::time::timeout`（自头部读完起算 10 s 的绝对截止时间，不随帧到达重置）包住整段 `axum::body::to_bytes(body, 256 KiB)`，超时返回 `408`；准入槽位（本卡临时模式与 MC-17 的并发/队列）只在请求体完整收到之后才获取、在响应写出后释放。为此本卡把 `hyper = { version = "1.8.1", features = ["server", "http1"] }` 与 `hyper-util = { version = "0.1.20", features = ["tokio"] }`（只用其 `TokioIo`/`TokioTimer`，不启用 `server-auto`/HTTP/2） 加为直接依赖（与 `Cargo.lock` 现有版本一致，由工具链更新 lockfile）。新增 `--transport http` 及 `--listen`、`--token-out`、`--allowed-host`、`--allowed-origin`（仅 Unix）。令牌由服务进程在**每次启动时**用操作系统 CSPRNG 生成 32 字节，**先校验目录并取得令牌路径的独占所有权**：无论 `--token-out` 是否已存在，其所在目录都必须属于当前有效用户且不可被组/其他用户写（否则拒绝启动）；令牌哈希不写在被加锁的锁文件里，而是写在同目录的状态文件 `.libra-mcp-token-<hash>.state`（内容 `{current, pending}`），每次更新都以「写临时文件 → fsync → rename 覆盖 → fsync 目录」整体替换，因此任何时刻崩溃都只会留下完整的旧状态或完整的新状态（不会撕裂）；两阶段记录本服务写入的令牌哈希（**首次创建与轮换相同**）：先把新令牌的 SHA-256 写为状态中的 `pending`，首次创建时先在同目录以 `O_CREAT|O_EXCL`、0600 写完整的临时文件并 `fsync`，再以 `link(临时文件, --token-out)` 原子发布（目标已存在则 `link` 失败，因此绝不替换任何已存在文件）、`fsync` 目录、删除临时文件——令牌路径上永远只会出现完整且已落盘的令牌；轮换时写临时文件、`fsync` 临时文件、`rename` 替换令牌文件、`fsync` 目录，最后把 `pending` 提升为 `current` 并清空 `pending`（`fsync`）；`--token-out` 已存在时，除原有的普通文件/属主/0600/目录私有校验外，还要求其内容的 SHA-256 等于 `current` 或 `pending` 之一（因此任一步之间崩溃后都能识别自己的令牌文件）（即它是本服务先前发布且未被改动的令牌），否则拒绝启动且不改动该文件——因此误指的私钥或配置文件不会被覆盖。令牌锁与状态文件放在**令牌文件自己的父目录**（该目录已要求私有：属于当前有效用户、不可被组/其他用户写）中的保留文件名：`.libra-mcp-token-<sha256(最后路径分量)>.lock` 与同名 `.state`；因此所有权只取决于令牌所在的物理目录与文件名，与 `LIBRA_HOME`、仓库或进程环境无关——经符号链接别名的父目录解析到同一物理目录、得到同一把锁；`--token-out` 的最后路径分量不得以保留前缀 `.libra-mcp-token-` 开头（否则拒绝启动），且其 canonical 父目录落在当前仓库共享存储目录（含 `mcp/` 写锁目录）之内时拒绝启动，因此令牌文件的替换永远不会触及任何锁或状态文件。锁以 MC-06 的 `acquire_private_lock` 获取（`O_CREAT|O_NOFOLLOW`、0600、`fstat` 校验；不复用会跟随符号链接并写入 PID 的 `acquire_control_lock`），整个服务生命周期持有；锁已被存活进程持有即以非零退出码结束且不触碰 `--token-out`（无论端口是否相同，含 `127.0.0.1:0`）。然后**绑定监听套接字**（绑定失败同样不触碰 `--token-out`），二者都成功后才生成令牌并以 64 个小写十六进制字符写入 `--token-out`：路径不存在时按下述「临时文件 + `link`」序列发布（不直接创建目标路径）；路径已存在时只接受「非符号链接的普通文件、属主为当前有效用户、权限恰为 0600、所在目录不可被组/其他用户写」，并在同目录以 `O_EXCL`、0600 写临时文件、`fsync` 后 `rename` 原子替换（旧令牌随之失效），其余情形拒绝启动且不改动该路径；因此服务管理器可用同一命令行反复重启（正常退出、写入期限退出或崩溃之后）。服务从不读取外部提供的秘密，因此不存在弱令牌导入路径；每次启动轮换。客户端交接（文档化）：远程客户端只持有 TLS 终端自身的凭据，终端在服务就绪（stderr `listening on` 行）后由服务管理器触发重载，从 `--token-out` 读取令牌注入上游 `Authorization: Bearer`；本机客户端每次连接前重读该文件：用既有 `axum` 在 loopback 上提供 `/mcp`，按 ADR-MC-07 校验令牌、Origin、Host 与 peer；按 ADR-MC-04 对 legacy 请求校验 `MCP-Protocol-Version` 头；复用同一协议核心与工具注册表；SIGTERM 优雅停机。工具调用速率沿用 MC-21 的进程级令牌桶，HTTP 上把 `LBR-AGENT-029` 映射为 429 + `Retry-After: 1`。本卡的并发界限为**临时安全模式**：同一时刻只执行一个请求（信号量容量 1），槽位被占用时新请求立即返回 503 + `Retry-After: 1`（不排队）；MC-17 再提升为并发 16、等待队列 64，并在同卡移除本卡的三个临时模式用例（本卡 AC-34..36 只对 MC-13 至 MC-17 之间的版本有效）。唯一行为轴：「MCP 的本机 HTTP 传输与访问控制」。
 
@@ -1709,6 +1709,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 | 令牌权限校验在非 Unix 无条件成功 | `src/command/control_lock.rs:752-790` |
 | `axum` 已在依赖中 | `Cargo.toml:101` |
 | 规范 HTTP 与版本头 | 规范 `2025-11-25/basic/transports.mdx` 第 70-106 行与「Protocol Version Header」（pin `1155ca46`） |
+| MC-13 落地与双后端 VER（2026-12-04） | `crates/libra-ai/src/mcp_server/{http,lock}.rs`、`src/command/agent/mcp.rs`、`tests/agent_mcp_suite/http_test.rs`：6/6 `mcp_server::http::tests`（AC-3/4/60/61）+ 67/67（SQLite）/ 68/68（`storage-redb`）`http_test` + `compat_help_flag_descriptions`（2/2）+ `syn_ast_per_callsite_storage_wiring_completeness_guard`（1/1）+ `every_code_agent_table_and_cache_is_classified`（1/1）全绿；`docs/commands/{,zh-CN/}agent.md` 与 `docs/development/commands/agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
@@ -1913,7 +1914,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04：`crates/libra-ai/src/mcp_server/{modern,protocol,stdio,http,output,mod}.rs`、`tests/fixtures/mcp/schema-2026-07-28.json`（pin `1155ca460e5097019f32769b38dcba194432e2fb`）、`tests/agent_mcp_suite/modern_test.rs`、`docs/commands/{agent,zh-CN/agent}.md`、`docs/development/commands/agent.md` 落地；2/2 `mcp_server::modern::tests` + 49/49（SQLite）/ 50/50（`storage-redb`）`agent_mcp_suite::modern_test` + 8/8 `agent_mcp_span_test` 全绿；40/40 编码卡全部完成；共享文件 `COMPATIBILITY.md`、`plan-status.md`、`tests/INDEX.md` 及网站 `agent.en.md` 移交 Coordinator）
 
 **Description:** 增加 modern 纪元（ADR-MC-04）：实现 `server/discover`；stdio 上未经 legacy 握手的请求、HTTP 上 `MCP-Protocol-Version` 为 modern 值的请求，按 `_meta` 必需字段（`io.modelcontextprotocol/protocolVersion`、`io.modelcontextprotocol/clientCapabilities`）处理；modern 结果带 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`，`tools/list` 带 `ttlMs` 与 `cacheScope: "private"`；modern 纪元无 `ping`；HTTP 要求 `Mcp-Method`（所有请求）与 `Mcp-Name`（`tools/call`）存在且与请求体一致（`Mcp-Name` 为 Base64 哨兵格式时先解码再比较，解码失败为 400 + `-32020`），所有 modern 结果（含 `server/discover` 与工具错误结果）都带 `resultType: "complete"`，`MCP-Protocol-Version` 与 `_meta` 一致。stdio 的纪元判定改为：`server/discover` 不确定纪元，连接在第一次成功处理非 `server/discover` 的 modern 请求之前仍可用 `initialize` 进入 legacy（支持「先探测、后回退」的客户端）。未握手且缺少必需 `_meta` 的请求按 modern 规则以 `-32602` 拒绝（MC-01 的对应门只断言「是 JSON-RPC 错误」，不受影响）。唯一行为轴：「modern 纪元协议协商」。
 
@@ -1930,6 +1931,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 | `_meta` 必需字段与 `-32602`（HTTP 400） | 规范 `2026-07-28/basic/index.mdx`「Per-request protocol fields」 |
 | 版本协商与 `-32022` | 规范 `2026-07-28/basic/versioning.mdx` |
 | HTTP 头、`-32020`、未知方法 404 | 规范 `2026-07-28/basic/transports/streamable-http.mdx`「Protocol Version Header」「Standard Request Headers」 |
+| MC-14 落地与双后端 VER（2026-12-04） | `crates/libra-ai/src/mcp_server/{modern,protocol,stdio,http,output}.rs`、`tests/fixtures/mcp/schema-2026-07-28.json`、`tests/agent_mcp_suite/modern_test.rs`：2/2 `mcp_server::modern::tests` + 49/49（SQLite）/ 50/50（`storage-redb`）`modern_test` + 8/8 `agent_mcp_span_test` 全绿（全量 `agent_mcp_suite + agent_mcp_span_test` SQLite 401/401、`storage-redb` 416/416，pure-Redb `--no-default-features --features storage-redb,storage-queue` 编译通过）；`docs/commands/{,zh-CN/}agent.md` 与 `docs/development/commands/agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 
@@ -2316,7 +2318,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04：`crates/libra-ai/src/mcp_server/{http,rate}.rs`、`tests/agent_mcp_suite/{http_admission_test,http_test}.rs`、`docs/commands/{agent,zh-CN/agent}.md`、`docs/development/commands/agent.md` 落地；7/7（SQLite）/ 8/8（`storage-redb`）`agent_mcp_suite::http_admission_test` + AC-8 零 `fn interim_mode_` 守卫全绿；共享文件 `plan-status.md`、`tests/INDEX.md` 及网站 `agent.en.md` 移交 Coordinator）
 
 **Description:** 自 MC-13 拆出。连接先经 MC-13 的连接准入（≤ 64 个连接），请求体在其 10 s 绝对期限内完整收到之后才进入执行准入（停滞的请求体不占执行槽位）；准入与限流的顺序：请求先经并发/队列准入（超出即 503，不消耗令牌），**获得执行槽位时**才向 MC-21 的令牌桶取令牌（取不到即 429，不执行工具）。把 MC-13 的临时模式（并发 1、忙即 503）提升为（同卡从 `tests/agent_mcp_http_test.rs` 移除 `interim_mode_rejects_when_busy`、`interim_mode_rejects_without_waiting`、`interim_mode_busy_has_retry_after` 三个临时用例）：读请求并发上限 16、等待队列上限 64（超出立即返回 503 + `Retry-After: 1`），写工具在进程内串行（并沿用 MC-06 的 MCP 仓库写锁）。唯一行为轴：「HTTP 并发准入与过载」。
 
@@ -2329,6 +2331,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 | 现有 axum 服务的监听与路由先例 | `src/command/service.rs:678`（`TcpListener::bind`）、`:693`（`Router::new`）、`:733`（`axum::serve`） |
 | HTTP 传输与临时串行模式（MC-13 交付；开工时刷新行号） | `src/internal/ai/mcp_server/http.rs` |
 | 测试工具 `libra_test_sleep`（MC-19 交付） | `src/internal/ai/mcp_server/tools/mod.rs` |
+| MC-17 落地与双后端 VER（2026-12-04） | `crates/libra-ai/src/mcp_server/{http,rate}.rs`（16 并发读 + 64 等待队列 + 写串行 + `LIBRA_MCP_TEST_RATE_CAPACITY`）、`tests/agent_mcp_suite/http_admission_test.rs`：7/7（SQLite）/ 8/8（`storage-redb`）`http_admission_test` + AC-8 零命中守卫全绿；`docs/commands/{,zh-CN/}agent.md` 与 `docs/development/commands/agent.md` 文档门 PASS |
 
 **Acceptance criteria:**
 

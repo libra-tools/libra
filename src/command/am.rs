@@ -1,19 +1,22 @@
 //! Apply `format-patch` mail messages as commits.
 //!
-//! The PD-09 mail-flow surface: patch files or mbox series (a file — or
-//! stdin `-` — whose first line is an mbox `From ` envelope is split into
-//! its messages), `-3/--3way` fallback, plus `--continue`, `--skip`, and
-//! `--abort`. The shared mail parser accepts 7bit/8bit/binary,
-//! quoted-printable, and base64 transfer encodings and bounded MIME
-//! `multipart/*` nesting with `text/plain` leaf parts; the apply seam
-//! handles binary (literal/delta), rename/copy, and mode-only sections;
-//! and the `applypatch-msg` / `pre-applypatch` / `post-applypatch` hooks
-//! run via `repo_hooks`. Still explicitly refused: non-`text/plain` leaf
-//! parts, charsets other than UTF-8/us-ascii, other transfer encodings,
-//! NUL in decoded bodies, unsafe patch targets (absolute, `..`, `.libra`,
-//! symlink components, non-canonical paths), and the wider Git `am`
-//! option set (e.g. `--keep`, `--scissors`, `--whitespace`,
-//! `--interactive`).
+//! The `am` mail-flow surface: patch files or mbox series (files or standard
+//! input — implicit when no `PATCH` is given, or explicit `-` — whose first
+//! line is an mbox `From ` envelope is split into its messages), `-3`/`--3way`/
+//! `--no-3way` (with `am.threeWay` config), `-p<n>` strip, `-C<n>` context,
+//! `--directory=<dir>`, `-s`/`--signoff`/`--no-signoff`, `--whitespace=fix`,
+//! detached HEAD lifecycle, plus `--continue`, `--skip`, and `--abort`. The
+//! shared mail parser accepts 7bit/8bit/binary, quoted-printable, and base64
+//! transfer encodings and bounded MIME `multipart/*` nesting with `text/plain`
+//! leaf parts; the shared apply pipeline handles binary (literal/delta),
+//! rename/copy, mode-only, quoted-prefix, and verified SVN empty-deletion
+//! sections; and the `applypatch-msg` / `pre-applypatch` / `post-applypatch`
+//! hooks run via `repo_hooks`. Still explicitly refused: non-`text/plain` leaf
+//! parts, charsets other than UTF-8/us-ascii/ISO-8859-1, other transfer
+//! encodings, NUL in decoded bodies, unsafe patch targets (absolute, `..`,
+//! `.libra`, symlink components, non-canonical paths), unsupported
+//! `--whitespace` actions, and the wider Git `am` option set (e.g. `--keep`,
+//! `--scissors`, `--interactive`).
 
 use std::{collections::HashSet, fs};
 
@@ -32,10 +35,12 @@ use crate::{
     command::{
         add::{AddArgs, run_add},
         apply::{
-            MAX_PATCH_BYTES, PatchPreparationError, patch_targets, prepare_patch_opts,
-            resolve_local_base_blob, validate_patch_target,
+            BoundedFileReadError, MAX_PATCH_BYTES, PatchPreparationError, WhitespaceMode,
+            normalize_optional_directory, patch_targets_with_directory, prepare_patch_for_am,
+            read_regular_file_bounded, resolve_local_base_blob, stage_apply_deletions,
+            stage_conflict_sides, validate_patch_target,
         },
-        commit::create_commit_signatures,
+        commit::{append_trailers, create_commit_signatures},
         mailinfo::{invalid_mail, parse_mail, validate_author},
         restore::RestoreArgs,
         save_object, status,
@@ -43,6 +48,7 @@ use crate::{
     common_utils::format_commit_msg,
     internal::{
         branch::Branch,
+        config::{LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict},
         head::Head,
         reflog::{ReflogAction, ReflogContext, with_reflog},
         repo_hooks::{
@@ -67,8 +73,13 @@ EXAMPLES:
     libra am 0001-fix.patch              Apply one format-patch mail
     libra am 0001.patch 0002.patch       Apply a mail series in order
     libra am series.mbox                 Apply every message of an mbox in order
-    libra format-patch --stdout base.. | libra am -   Apply an mbox from stdin
+    libra format-patch --stdout base.. | libra am   Apply an mbox from stdin
     libra am -3 series.mbox              Fall back to three-way merge on conflicts
+    libra am --no-3way series.mbox       Disable three-way fallback even if am.threeWay=true
+    libra am -p2 -C1 series.mbox         Strip 2 path components and require 1 context line
+    libra am --directory=sub series.mbox Prepend 'sub/' after path stripping
+    libra am -s series.mbox              Append a Signed-off-by trailer to each commit
+    libra am --whitespace=fix series.mbox Fix whitespace errors in added lines
     libra am --continue                  Commit a staged conflict resolution
     libra am --skip                      Skip the current mail
     libra am --abort                     Restore the pre-am branch tip";
@@ -79,11 +90,9 @@ pub struct AmArgs {
     /// Plain-text format-patch mail files, applied in order. A file whose
     /// first line is an mbox `From ` envelope is split into its messages
     /// (body content preserved byte-for-byte); `-` reads one mail or mbox
-    /// from stdin (at most once).
-    #[clap(
-        value_name = "PATCH",
-        required_unless_present_any = ["continue_am", "skip", "abort"]
-    )]
+    /// from standard input (at most once). When omitted on start, reads from
+    /// standard input.
+    #[clap(value_name = "PATCH")]
     pub patches: Vec<String>,
 
     /// Commit the staged resolution and resume the mail series.
@@ -109,10 +118,77 @@ pub struct AmArgs {
 
     /// When a patch does not apply, fall back to a three-way merge using
     /// the blob baselines recorded in its `index` headers (PD-09 ③).
-    /// A conflicting merge writes conflict markers and pauses like any
-    /// other am conflict; the choice persists for the whole series.
-    #[clap(short = '3', long = "3way", conflicts_with_all = ["continue_am", "skip", "abort"])]
+    /// A conflicting merge writes conflict markers, records unmerged index
+    /// stages, and pauses; the choice persists for the whole series.
+    #[clap(
+        short = '3',
+        long = "3way",
+        overrides_with_all = ["three_way", "no_three_way"],
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
     pub three_way: bool,
+
+    /// Disable three-way merge fallback, overriding `am.threeWay` and any
+    /// earlier `-3`/`--3way`.
+    #[clap(
+        long = "no-3way",
+        overrides_with_all = ["three_way", "no_three_way"],
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
+    pub no_three_way: bool,
+
+    /// Remove `<n>` leading path components from each patched path (default 1).
+    #[clap(
+        short = 'p',
+        value_name = "N",
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
+    pub strip: Option<u32>,
+
+    /// Ensure at least `<n>` lines of surrounding context match before and
+    /// after each hunk change when applying patches.
+    #[clap(
+        short = 'C',
+        value_name = "N",
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
+    pub context: Option<usize>,
+
+    /// Prepend `<dir>` to all patched file paths after `-p<n>` stripping.
+    #[clap(
+        long = "directory",
+        value_name = "DIR",
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
+    pub directory: Option<String>,
+
+    /// Add a `Signed-off-by` trailer by the committer at the end of the commit
+    /// log message. On `--continue`, overrides sign-off for the current mail only.
+    #[clap(
+        short = 's',
+        long = "signoff",
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with = "abort"
+    )]
+    pub signoff: bool,
+
+    /// Do not add a `Signed-off-by` trailer, overriding an earlier `-s`/`--signoff`
+    /// or the series sign-off setting for the current mail on `--continue`.
+    #[clap(
+        long = "no-signoff",
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with = "abort"
+    )]
+    pub no_signoff: bool,
+
+    /// Control whitespace handling for added lines in patches (currently
+    /// supports `fix`).
+    #[clap(
+        long = "whitespace",
+        value_name = "ACTION",
+        conflicts_with_all = ["continue_am", "skip", "abort"]
+    )]
+    pub whitespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -139,12 +215,16 @@ enum AmHeadIdentity {
     Detached,
 }
 
+fn default_strip() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct AmPayload {
     patches: Vec<MailPatch>,
     current: usize,
-    /// PD-09 ③: the series was started with `-3/--3way`; resumes keep
-    /// the same fallback semantics.
+    /// PD-09 ③: the series was started with `-3/--3way` (or `am.threeWay`);
+    /// resumes keep the same fallback semantics.
     #[serde(default)]
     three_way: bool,
     /// The current mail paused with conflict markers written (#13): a
@@ -156,6 +236,22 @@ struct AmPayload {
     /// Defaults to `Branch` when absent so legacy branch payloads remain valid.
     #[serde(default)]
     head_kind: AmHeadKind,
+    /// Number of leading path components to strip (`-p<n>`, `AM-05`).
+    /// Defaults to 1 so legacy payloads remain valid.
+    #[serde(default = "default_strip")]
+    strip: u32,
+    /// Minimum context lines required before/after changes (`-C<n>`, `AM-06`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<usize>,
+    /// Normalized relative directory prepended after `-p<n>` stripping (`AM-07`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
+    /// Whether the series appends a `Signed-off-by` trailer (`AM-09`).
+    #[serde(default)]
+    signoff: bool,
+    /// Whitespace handling mode for added lines (`AM-10`).
+    #[serde(default)]
+    whitespace: WhitespaceMode,
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +338,13 @@ impl AmState {
                 }
             }
         }
+        let normalized_dir = normalize_optional_directory(payload.directory.as_deref())
+            .map_err(|error| am_state_error(format!("saved am directory is invalid: {error}")))?;
+        if normalized_dir != payload.directory {
+            return Err(am_state_error(
+                "saved am directory is not normalized".to_string(),
+            ));
+        }
         let mut total = 0usize;
         for mail in &payload.patches {
             total = total
@@ -256,8 +359,12 @@ impl AmState {
                     "saved am state contains invalid mail metadata".to_string(),
                 ));
             }
-            let targets = patch_targets(&mail.patch, 1)
-                .map_err(|error| am_state_error(format!("saved am patch is invalid: {error}")))?;
+            let targets = patch_targets_with_directory(
+                &mail.patch,
+                payload.strip,
+                payload.directory.as_deref(),
+            )
+            .map_err(|error| am_state_error(format!("saved am patch is invalid: {error}")))?;
             if targets.is_empty() || targets != mail.targets {
                 return Err(am_state_error(
                     "saved am patch target list does not match its patch".to_string(),
@@ -323,7 +430,7 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
     // `ensure_main_worktree` guard is lifted here, matching `cherry-pick`.
 
     let result = if args.continue_am {
-        continue_am(output).await?
+        continue_am(&args, output).await?
     } else if args.skip {
         skip_am(output).await?
     } else if args.abort {
@@ -334,14 +441,88 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
             return Err(CliError::conflict("an am operation is already in progress")
                 .with_hint("use 'libra am --continue', '--skip', or '--abort'"));
         }
-        start_am(&args.patches, args.three_way, output).await?
+        start_am(&args, output).await?
     };
 
     render_output(&result, output)
 }
 
-async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> CliResult<AmOutput> {
-    let patches = read_mail_patches(paths)?;
+async fn resolve_three_way(args: &AmArgs) -> CliResult<bool> {
+    if args.three_way {
+        return Ok(true);
+    }
+    if args.no_three_way {
+        return Ok(false);
+    }
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "am.threeWay").await {
+        Ok(Some(raw)) => parse_git_config_bool(&raw).ok_or_else(|| {
+            CliError::command_usage(format!(
+                "invalid boolean config value '{raw}' for 'am.threeWay'"
+            ))
+        }),
+        Ok(None) => Ok(false),
+        Err(error) => Err(CliError::fatal(format!(
+            "failed to read config 'am.threeWay': {error}"
+        ))),
+    }
+}
+
+fn parse_whitespace_option(raw: Option<&str>) -> CliResult<WhitespaceMode> {
+    match raw {
+        None => Ok(WhitespaceMode::Default),
+        Some("fix") => Ok(WhitespaceMode::Fix),
+        Some(other) => Err(CliError::command_usage(format!(
+            "unsupported --whitespace action '{other}' (only 'fix' is supported)"
+        ))),
+    }
+}
+
+fn resume_signoff_override(args: &AmArgs) -> Option<bool> {
+    if args.signoff {
+        Some(true)
+    } else if args.no_signoff {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn append_signoff(message: &str, line: &str) -> String {
+    let trimmed = message.trim_end();
+    if crate::internal::log::trailer::ends_with_trailer_block(trimmed)
+        && trimmed.rsplit('\n').next() == Some(line)
+    {
+        return message.to_string();
+    }
+    append_trailers(message, &[line.to_string()])
+}
+
+async fn resolve_signoff_line() -> CliResult<String> {
+    let (_, committer, _) = create_commit_signatures(None, None)
+        .await
+        .map_err(CliError::from)?;
+    Ok(format!(
+        "Signed-off-by: {} <{}>",
+        committer.name, committer.email
+    ))
+}
+
+async fn start_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
+    let three_way = resolve_three_way(args).await?;
+    let strip = args.strip.unwrap_or(1);
+    let context = args.context;
+    let directory =
+        normalize_optional_directory(args.directory.as_deref()).map_err(CliError::command_usage)?;
+    let whitespace = parse_whitespace_option(args.whitespace.as_deref())?;
+    let signoff = args.signoff;
+
+    let implicit_stdin = [String::from("-")];
+    let sources: &[String] = if args.patches.is_empty() {
+        &implicit_stdin
+    } else {
+        &args.patches
+    };
+    let patches = read_mail_patches(sources, strip, directory.as_deref())?;
     ensure_clean_start(&patches).await?;
     let head_identity = current_head_identity().await?;
     let head_orig = Head::current_commit_result()
@@ -368,6 +549,11 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
             three_way,
             paused_in_conflict: false,
             head_kind,
+            strip,
+            context,
+            directory,
+            signoff,
+            whitespace,
         },
     };
     // The first write of a STARTING series is a claim, not a replace (§C.4.4).
@@ -379,7 +565,7 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
         .with_hint("run 'libra am --continue' to resume the mail series")
         .with_hint("or run 'libra am --abort' to restore the original branch"));
     }
-    let applied = apply_remaining(&mut state, output).await?;
+    let applied = apply_remaining(&mut state, None, output).await?;
     Ok(AmOutput {
         action: "apply".to_string(),
         applied,
@@ -387,13 +573,14 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
     })
 }
 
-async fn continue_am(output: &OutputConfig) -> CliResult<AmOutput> {
+async fn continue_am(args: &AmArgs, output: &OutputConfig) -> CliResult<AmOutput> {
     let mut state = load_state_or_error().await?;
     ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
+    let one_shot_signoff = resume_signoff_override(args);
     let mail = state.payload.patches[state.payload.current].clone();
     if !state.payload.paused_in_conflict && recovery_state_is_pristine(&mail.targets).await? {
-        let applied = apply_remaining(&mut state, output).await?;
+        let applied = apply_remaining(&mut state, one_shot_signoff, output).await?;
         return Ok(AmOutput {
             action: "continue".to_string(),
             applied,
@@ -408,10 +595,11 @@ async fn continue_am(output: &OutputConfig) -> CliResult<AmOutput> {
     // the mail was first processed.
     run_pre_applypatch_hook(&mail, output).await?;
     state.payload.paused_in_conflict = false;
-    let first = commit_current(&mut state, mail).await?;
+    let effective_signoff = one_shot_signoff.unwrap_or(state.payload.signoff);
+    let first = commit_current(&mut state, mail, effective_signoff).await?;
     run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
     let mut applied = vec![first];
-    applied.extend(apply_remaining(&mut state, output).await?);
+    applied.extend(apply_remaining(&mut state, None, output).await?);
     Ok(AmOutput {
         action: "continue".to_string(),
         applied,
@@ -440,12 +628,296 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
         });
     }
     state.save().await?;
-    let applied = apply_remaining(&mut state, output).await?;
+    let applied = apply_remaining(&mut state, None, output).await?;
     Ok(AmOutput {
         action: "skip".to_string(),
         applied,
         restored_head: None,
     })
+}
+
+fn validate_snapshot_rel_path(rel: &std::path::Path) -> CliResult<()> {
+    let mut has_normal = false;
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                has_normal = true;
+                let lower = part.to_string_lossy().to_ascii_lowercase();
+                if lower == ".libra" || lower == ".git" {
+                    return Err(am_state_error(format!(
+                        "refusing to snapshot metadata path '{}' before unborn am --abort",
+                        rel.display()
+                    )));
+                }
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(am_state_error(format!(
+                    "refusing to snapshot unsafe path '{}' before unborn am --abort",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(am_state_error(format!(
+            "refusing to snapshot empty path '{}' before unborn am --abort",
+            rel.display()
+        )));
+    }
+    Ok(())
+}
+const MAX_UNBORN_SNAPSHOT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_UNBORN_SNAPSHOT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+enum SavedWorktreeEntry {
+    File {
+        backup_path: std::path::PathBuf,
+        unix_mode: Option<u32>,
+    },
+    #[cfg(unix)]
+    Symlink(Vec<u8>),
+    Skip,
+}
+
+/// Disk-backed snapshot of the index, tracked worktree files, and current patch
+/// targets captured before unborn `am --abort` mutates the workspace.
+///
+/// Every stat, read, symlink read, file restore, and symlink restore operates
+/// strictly relative to the pinned `root_fd` via no-follow `beneath`
+/// primitives so a symlink in any ancestor or leaf can never redirect I/O
+/// outside the working tree.
+struct UnbornWorkspaceSnapshot {
+    _backup_dir: tempfile::TempDir,
+    root_fd: fs::File,
+    index_path: std::path::PathBuf,
+    index: Option<Index>,
+    entries: Vec<(std::path::PathBuf, SavedWorktreeEntry)>,
+}
+
+impl UnbornWorkspaceSnapshot {
+    fn capture(extra_targets: &[String]) -> CliResult<Self> {
+        Self::capture_in(&util::working_dir(), &path::index(), extra_targets)
+    }
+
+    fn capture_in(
+        workdir: &std::path::Path,
+        index_path: &std::path::Path,
+        extra_targets: &[String],
+    ) -> CliResult<Self> {
+        use std::io::Read as _;
+
+        let backup_dir = tempfile::tempdir().map_err(|err| {
+            am_state_error(format!(
+                "failed to create backup directory before unborn am --abort: {err}"
+            ))
+        })?;
+        let root_fd = crate::utils::beneath::open_root(workdir).map_err(|err| {
+            am_state_error(format!(
+                "failed to pin working tree root before unborn am --abort: {err}"
+            ))
+        })?;
+        let index = if index_path.exists() {
+            Some(Index::load(index_path).map_err(|error| {
+                am_state_error(format!(
+                    "failed to snapshot index before unborn am --abort: {error}"
+                ))
+            })?)
+        } else {
+            None
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut candidate_paths = Vec::new();
+        if let Some(ref idx) = index {
+            for rel in idx.tracked_files() {
+                validate_snapshot_rel_path(&rel)?;
+                if seen.insert(rel.clone()) {
+                    candidate_paths.push(rel);
+                }
+            }
+        }
+        for target in extra_targets {
+            let rel = std::path::PathBuf::from(target);
+            validate_snapshot_rel_path(&rel)?;
+            if seen.insert(rel.clone()) {
+                candidate_paths.push(rel);
+            }
+        }
+
+        let mut entries = Vec::with_capacity(candidate_paths.len());
+        let mut file_seq = 0usize;
+        let mut total_backed_up = 0u64;
+        for rel in candidate_paths {
+            let saved = match crate::utils::beneath::lstat_beneath(&root_fd, &rel) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => SavedWorktreeEntry::Skip,
+                Err(err) => {
+                    return Err(am_state_error(format!(
+                        "failed to stat '{}' beneath working tree before unborn am --abort: {err}",
+                        rel.display()
+                    )));
+                }
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    let is_symlink = meta.is_symlink;
+                    #[cfg(not(unix))]
+                    let is_symlink = false;
+
+                    if is_symlink {
+                        #[cfg(unix)]
+                        {
+                            let target = crate::utils::beneath::read_symlink_beneath(
+                                &root_fd, &rel,
+                            )
+                            .map_err(|err| {
+                                am_state_error(format!(
+                                    "failed to read symlink '{}' before unborn am --abort: {err}",
+                                    rel.display()
+                                ))
+                            })?;
+                            SavedWorktreeEntry::Symlink(target)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            SavedWorktreeEntry::Skip
+                        }
+                    } else if meta.is_file {
+                        let src = crate::utils::beneath::open_file_beneath_blocking(&root_fd, &rel)
+                            .map_err(|err| {
+                                am_state_error(format!(
+                                    "failed to open '{}' beneath working tree before unborn am --abort: {err}",
+                                    rel.display()
+                                ))
+                            })?;
+                        let src_meta = src.metadata().map_err(|err| {
+                            am_state_error(format!(
+                                "failed to inspect '{}' before unborn am --abort: {err}",
+                                rel.display()
+                            ))
+                        })?;
+                        let remaining_total =
+                            MAX_UNBORN_SNAPSHOT_TOTAL_BYTES.saturating_sub(total_backed_up);
+                        let copy_limit = MAX_UNBORN_SNAPSHOT_FILE_BYTES.min(remaining_total);
+                        if src_meta.len() > copy_limit {
+                            return Err(am_state_error(format!(
+                                "cannot back up '{}' before unborn am --abort: file size ({} bytes) exceeds snapshot safety budget",
+                                rel.display(),
+                                src_meta.len()
+                            )));
+                        }
+                        #[cfg(unix)]
+                        let unix_mode = {
+                            use std::os::unix::fs::PermissionsExt;
+                            Some(src_meta.permissions().mode() & 0o7777)
+                        };
+                        #[cfg(not(unix))]
+                        let unix_mode = None;
+
+                        let backup_path = backup_dir.path().join(format!("f-{file_seq}"));
+                        file_seq += 1;
+                        let mut dst = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&backup_path)
+                            .map_err(|err| {
+                                am_state_error(format!(
+                                    "failed to create backup file for '{}' before unborn am --abort: {err}",
+                                    rel.display()
+                                ))
+                            })?;
+                        let mut limited = src.take(copy_limit.saturating_add(1));
+                        let copied = std::io::copy(&mut limited, &mut dst).map_err(|err| {
+                            am_state_error(format!(
+                                "failed to back up '{}' before unborn am --abort: {err}",
+                                rel.display()
+                            ))
+                        })?;
+                        if copied > copy_limit {
+                            return Err(am_state_error(format!(
+                                "cannot back up '{}' before unborn am --abort: file grew beyond snapshot safety budget",
+                                rel.display()
+                            )));
+                        }
+                        total_backed_up = total_backed_up.saturating_add(copied);
+                        SavedWorktreeEntry::File {
+                            backup_path,
+                            unix_mode,
+                        }
+                    } else {
+                        SavedWorktreeEntry::Skip
+                    }
+                }
+            };
+            entries.push((rel, saved));
+        }
+        Ok(Self {
+            _backup_dir: backup_dir,
+            root_fd,
+            index_path: index_path.to_path_buf(),
+            index,
+            entries,
+        })
+    }
+
+    fn restore(&self) -> CliResult<()> {
+        for (rel, saved) in &self.entries {
+            match saved {
+                SavedWorktreeEntry::File {
+                    backup_path,
+                    unix_mode,
+                } => {
+                    let mut backup_file = fs::File::open(backup_path).map_err(|err| {
+                        am_state_error(format!(
+                            "failed to open backup for '{}' during unborn am --abort rollback: {err}",
+                            rel.display()
+                        ))
+                    })?;
+                    crate::utils::beneath::write_regular_file_atomic_beneath_from_reader(
+                        &self.root_fd,
+                        rel,
+                        &mut backup_file,
+                        *unix_mode,
+                    )
+                    .map_err(|err| {
+                        am_state_error(format!(
+                            "failed to restore '{}' beneath working tree after failed/refused unborn am --abort: {err}",
+                            rel.display()
+                        ))
+                    })?;
+                }
+                #[cfg(unix)]
+                SavedWorktreeEntry::Symlink(target) => {
+                    crate::utils::beneath::create_symlink_beneath(&self.root_fd, rel, target)
+                        .map_err(|err| {
+                            am_state_error(format!(
+                                "failed to restore symlink '{}' beneath working tree after failed/refused unborn am --abort: {err}",
+                                rel.display()
+                            ))
+                        })?;
+                }
+                SavedWorktreeEntry::Skip => {}
+            }
+        }
+        if let Some(ref idx) = self.index {
+            crate::utils::index_tx::publish(idx, &self.index_path).map_err(|err| {
+                am_state_error(format!(
+                    "failed to restore index after failed/refused unborn am --abort: {err}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn restore_combining_error(&self, original: CliError) -> CliError {
+        match self.restore() {
+            Ok(()) => original,
+            Err(rollback_err) => original.with_hint(format!(
+                "workspace rollback after abort failure also failed: {}",
+                rollback_err.message()
+            )),
+        }
+    }
 }
 
 async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
@@ -495,107 +967,180 @@ async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
     })
 }
 
-async fn release_unborn_abort_state(state: &AmState) -> CliResult<()> {
-    match crate::storage::runtime::detect_current_repo_backend()
-        .map_err(|error| am_state_error(format!("failed to detect repository backend: {error}")))?
-    {
+enum UnbornAbortReleaseError {
+    /// Concurrent branch movement detected — workspace must be restored intact.
+    Refused(CliError),
+    /// Real transaction or backend failure — workspace must be restored intact.
+    Failed(CliError),
+    /// `SA-09h` test-only failpoint (`LIBRA_TEST_AM_FAIL_IN_ABORT_TXN`) proving
+    /// that the DB transaction rolls back after worktree restoration while
+    /// preserving the branch ref and sequencer session for retry.
+    TestInjectedAfterRestore(CliError),
+}
+
+async fn release_unborn_abort_state(state: &AmState) -> Result<(), UnbornAbortReleaseError> {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        UnbornAbortReleaseError::Failed(am_state_error(format!(
+            "failed to detect repository backend: {error}"
+        )))
+    })? {
         crate::storage::StorageBackendKind::Sqlite => {
             let db = crate::internal::worktree_scope::request_db()
                 .await
                 .map_err(|error| {
-                    am_state_error(format!(
+                    UnbornAbortReleaseError::Failed(am_state_error(format!(
                         "cannot open the repository database for am --abort: {error}"
-                    ))
+                    )))
                 })?;
             let txn = crate::internal::db::begin_write_transaction(&db)
                 .await
                 .map_err(|error| {
-                    am_state_error(format!("failed to begin am --abort transaction: {error}"))
+                    UnbornAbortReleaseError::Failed(am_state_error(format!(
+                        "failed to begin am --abort transaction: {error}"
+                    )))
                 })?;
             let branch = Branch::find_branch_result_with_conn(&txn, &state.head_name, None)
                 .await
                 .map_err(|error| {
-                    am_state_error(format!(
+                    UnbornAbortReleaseError::Failed(am_state_error(format!(
                         "failed to read branch '{}' during am --abort: {error}",
                         state.head_name
-                    ))
+                    )))
                 })?;
             let actual = branch.as_ref().map(|branch| branch.commit);
             if actual != state.expected_head {
                 let _ = txn.rollback().await;
-                return Err(unborn_abort_refusal());
+                return Err(UnbornAbortReleaseError::Refused(unborn_abort_refusal()));
             }
             if state.expected_head.is_some() {
                 Branch::delete_branch_result_with_conn(&txn, &state.head_name, None)
                     .await
                     .map_err(|error| {
-                        am_state_error(format!(
+                        UnbornAbortReleaseError::Failed(am_state_error(format!(
                             "failed to delete the branch created by am '{}': {error}",
                             state.head_name
-                        ))
+                        )))
                     })?;
             }
             if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
-                let branch =
-                    Branch::find_branch_result_with_conn(&txn, &state.head_name, None).await
-                        .map_err(|error| {
-                            am_state_error(format!(
-                                "failed to verify the deleted branch in the am --abort transaction: {error}"
-                            ))
-                        })?;
+                let branch = Branch::find_branch_result_with_conn(&txn, &state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        UnbornAbortReleaseError::Failed(am_state_error(format!(
+                            "failed to verify the deleted branch in the am --abort transaction: {error}"
+                        )))
+                    })?;
                 if branch.is_some() {
                     let _ = txn.rollback().await;
-                    return Err(am_state_error(
-                        "test-injected am abort failure: the branch ref still exists in the transaction"
-                            .to_string(),
+                    return Err(UnbornAbortReleaseError::TestInjectedAfterRestore(
+                        am_state_error(
+                            "test-injected am abort failure: the branch ref still exists in the transaction"
+                                .to_string(),
+                        ),
                     ));
                 }
                 let _ = txn.rollback().await;
-                return Err(am_state_error(
-                    "test-injected am abort failure after deleting the branch ref in the transaction"
-                        .to_string(),
+                return Err(UnbornAbortReleaseError::TestInjectedAfterRestore(
+                    am_state_error(
+                        "test-injected am abort failure after deleting the branch ref in the transaction"
+                            .to_string(),
+                    ),
                 ));
             }
             sequencer::clear_am_with_conn(&txn).await.map_err(|error| {
-                am_state_error(format!("failed to clear am sequence_state: {error}"))
+                UnbornAbortReleaseError::Failed(am_state_error(format!(
+                    "failed to clear am sequence_state: {error}"
+                )))
             })?;
             txn.commit().await.map_err(|error| {
-                am_state_error(format!("failed to commit am --abort transaction: {error}"))
+                UnbornAbortReleaseError::Failed(am_state_error(format!(
+                    "failed to commit am --abort transaction: {error}"
+                )))
             })?;
             Ok(())
         }
         crate::storage::StorageBackendKind::Redb => {
-            let branch = Branch::find_branch_result(&state.head_name, None)
-                .await
-                .map_err(|error| {
-                    am_state_error(format!(
-                        "failed to read branch '{}' during am --abort: {error}",
-                        state.head_name
-                    ))
-                })?;
-            let actual = branch.as_ref().map(|branch| branch.commit);
-            if actual != state.expected_head {
-                return Err(unborn_abort_refusal());
-            }
             if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
-                return Err(am_state_error(
-                    "test-injected am abort failure after deleting the branch ref in the transaction"
-                        .to_string(),
+                return Err(UnbornAbortReleaseError::TestInjectedAfterRestore(
+                    am_state_error(
+                        "test-injected am abort failure after deleting the branch ref in the transaction"
+                            .to_string(),
+                    ),
                 ));
             }
-            if state.expected_head.is_some() {
-                Branch::delete_branch_result(&state.head_name, None)
+            let mut deleted_expected_tip = None;
+            if let Some(expected) = state.expected_head {
+                // Atomic CAS against `expected` so a concurrent commit landing
+                // between check and delete is refused instead of deleted. If
+                // `NotFound` is observed, a prior interrupted Redb abort
+                // already deleted the branch ref before clearing `am` state, so
+                // retrying safely proceeds to clear the remaining state.
+                match Branch::delete_branch_if_tip_result(&state.head_name, &expected)
                     .await
                     .map_err(|error| {
-                        am_state_error(format!(
-                            "failed to delete the branch created by am '{}': {error}",
+                        UnbornAbortReleaseError::Failed(am_state_error(format!(
+                            "failed to conditionally delete the branch created by am '{}': {error}",
                             state.head_name
-                        ))
+                        )))
+                    })? {
+                    crate::internal::branch::ConditionalDeleteOutcome::Deleted => {
+                        deleted_expected_tip = Some(expected);
+                    }
+                    crate::internal::branch::ConditionalDeleteOutcome::NotFound => {}
+                    crate::internal::branch::ConditionalDeleteOutcome::TipMoved => {
+                        return Err(UnbornAbortReleaseError::Refused(unborn_abort_refusal()));
+                    }
+                }
+            } else {
+                let branch = Branch::find_branch_result(&state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        UnbornAbortReleaseError::Failed(am_state_error(format!(
+                            "failed to read branch '{}' during am --abort: {error}",
+                            state.head_name
+                        )))
                     })?;
+                if branch.is_some() {
+                    return Err(UnbornAbortReleaseError::Refused(unborn_abort_refusal()));
+                }
             }
-            sequencer::clear_am()
-                .await
-                .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+            if let Err(error) = sequencer::clear_am().await {
+                let mut cli_err = am_state_error(format!("failed to clear am state: {error}"));
+                if let Some(expected) = deleted_expected_tip {
+                    // Best-effort compensation: recreate the deleted branch ref
+                    // only if still absent so workspace rollback stays coherent.
+                    match crate::storage::runtime::open_current_git_store_read_write().await {
+                        Ok(store) => {
+                            let key = crate::storage::RefKey::LocalBranch {
+                                name: state.head_name.clone(),
+                            };
+                            let target = crate::storage::RefTarget::Direct(expected.to_string());
+                            match store.update_ref_cas(&key, None, Some(&target), &[]).await {
+                                Ok(crate::storage::RefCasOutcome::Applied { .. }) => {}
+                                Ok(crate::storage::RefCasOutcome::CasConflict { .. }) => {
+                                    cli_err = cli_err.with_hint(format!(
+                                        "branch '{}' was recreated concurrently before rollback could restore it after clear_am failure",
+                                        state.head_name
+                                    ));
+                                }
+                                Err(restore_err) => {
+                                    cli_err = cli_err.with_hint(format!(
+                                        "failed to restore branch '{}' after clear_am failure: {restore_err}",
+                                        state.head_name
+                                    ));
+                                }
+                            }
+                        }
+                        Err(open_err) => {
+                            cli_err = cli_err.with_hint(format!(
+                                "failed to reopen Redb git store to restore branch '{}' after clear_am failure: {open_err}",
+                                state.head_name
+                            ));
+                        }
+                    }
+                }
+                return Err(UnbornAbortReleaseError::Failed(cli_err));
+            }
             Ok(())
         }
     }
@@ -635,49 +1180,81 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
         let current_head =
             current_head.ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
         let expected_head = state.expected_head()?;
-        if current_head != expected_head
-            && crate::internal::merge_base::is_ancestor(&expected_head, &current_head)
-                .unwrap_or(false)
-        {
-            return Err(CliError::fatal(
-                "the branch gained commits since am paused; refusing to discard them with a \
-                 hard reset",
-            )
-            .with_stable_code(StableErrorCode::RepoStateInvalid)
-            .with_hint(format!(
-                "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
-                short_display_hash(&expected_head.to_string())
-            ))
-            .with_hint("the new commits stay reachable via the reflog either way"));
+        if current_head != expected_head {
+            let gained_commits =
+                crate::internal::merge_base::is_ancestor(&expected_head, &current_head).map_err(
+                    |error| {
+                        am_state_error(format!(
+                            "failed to verify commit ancestry before aborting am: {error}"
+                        ))
+                    },
+                )?;
+            if gained_commits {
+                return Err(CliError::fatal(
+                    "the branch gained commits since am paused; refusing to discard them with a \
+                     hard reset",
+                )
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_hint(format!(
+                    "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
+                    short_display_hash(&expected_head.to_string())
+                ))
+                .with_hint("the new commits stay reachable via the reflog either way"));
+            }
         }
     }
-    let current_targets = state.payload.patches[state.payload.current].targets.clone();
+    let current_targets = state
+        .payload
+        .patches
+        .get(state.payload.current)
+        .map(|patch| patch.targets.clone())
+        .unwrap_or_default();
     let restored_head = state.head_orig.map(|oid| oid.to_string());
     if let Some(restored) = state.head_orig {
         reset_hard(&restored.to_string(), output).await?;
+        cleanup_untracked_patch_targets(&current_targets)?;
+        sequencer::clear_am()
+            .await
+            .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
     } else {
         // #907: an unborn-start series has no pre-am commit to restore. Git's
         // `am_abort` cleans the index/worktree to the empty tree and deletes
         // the branch ref, leaving the symbolic HEAD pointing at the now-unborn
-        // branch. Restore from a synthetic empty-root commit so the branch ref
-        // itself does not move before the guarded delete/clear transaction.
-        restore_empty_worktree(output).await?;
+        // branch. Snapshot the current index, tracked worktree entries, and
+        // current patch targets via pinned no-follow `beneath` descriptors
+        // first, then perform ALL workspace cleanup while the `am` session
+        // claim is still held in `sequence_state`. Only as the final step does
+        // `release_unborn_abort_state` delete the branch ref and clear the
+        // `am` claim so no concurrent `am` can start before cleanup finishes
+        // or have its state clobbered by a trailing `clear_am`.
+        let workspace_snapshot = UnbornWorkspaceSnapshot::capture(&current_targets)?;
+        if let Err(err) = restore_empty_worktree(output).await {
+            return Err(workspace_snapshot.restore_combining_error(err));
+        }
+        if let Err(err) = cleanup_untracked_patch_targets(&current_targets) {
+            return Err(workspace_snapshot.restore_combining_error(err));
+        }
         if let Some(moved_to) = std::env::var_os("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO")
             .filter(|_| test_failpoint_enabled("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO"))
         {
             let moved_to = moved_to.to_string_lossy().into_owned();
-            Branch::update_branch(&state.head_name, &moved_to, None)
-                .await
-                .map_err(|error| {
-                    am_state_error(format!("test-injected branch move failed: {error}"))
-                })?;
+            if let Err(error) = Branch::update_branch(&state.head_name, &moved_to, None).await {
+                let err = am_state_error(format!("test-injected branch move failed: {error}"));
+                return Err(workspace_snapshot.restore_combining_error(err));
+            }
         }
-        release_unborn_abort_state(&state).await?;
+        if let Err(err) = release_unborn_abort_state(&state).await {
+            match err {
+                UnbornAbortReleaseError::Refused(cli_err)
+                | UnbornAbortReleaseError::Failed(cli_err) => {
+                    return Err(workspace_snapshot.restore_combining_error(cli_err));
+                }
+                UnbornAbortReleaseError::TestInjectedAfterRestore(cli_err) => {
+                    return Err(cli_err);
+                }
+            }
+        }
     }
-    cleanup_untracked_patch_targets(&current_targets)?;
-    sequencer::clear_am()
-        .await
-        .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
     Ok(AmOutput {
         action: "abort".to_string(),
         applied: Vec::new(),
@@ -687,25 +1264,37 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
 
 async fn apply_remaining(
     state: &mut AmState,
+    mut one_shot_signoff: Option<bool>,
     output: &OutputConfig,
 ) -> CliResult<Vec<AppliedMail>> {
     let mut applied = Vec::new();
     while state.payload.current < state.payload.patches.len() {
         ensure_expected_head(state).await?;
         let mut mail = state.payload.patches[state.payload.current].clone();
+        let effective_signoff = one_shot_signoff.take().unwrap_or(state.payload.signoff);
         // PD-09 ③ (#9): pre-resolve every `index` old-blob id through the
         // FULL object store (packs included, abbreviations expanded via
         // object search) so the three-way fallback also works in cloned /
         // repacked repos where nothing is loose.
         let resolved_bases = if state.payload.three_way {
-            resolve_three_way_bases(&mail.patch).await?
+            resolve_three_way_bases(&mail.patch, state.payload.strip).await?
         } else {
             std::collections::HashMap::new()
         };
         // PD-09 ⑤: `applypatch-msg` may edit the proposed commit message
         // and gates the mail BEFORE any worktree write; the state was
         // saved already, so a refusal leaves a resumable series.
-        if let Some(edited) = run_applypatch_msg_hook(&mail, output).await? {
+        // Present the signed message to the hook when signoff is active,
+        // persisting edits only when the hook actually changes the message.
+        let hook_input_message = if effective_signoff {
+            let signoff_line = resolve_signoff_line().await?;
+            append_signoff(&mail.message, &signoff_line)
+        } else {
+            mail.message.clone()
+        };
+        let mut hook_mail = mail.clone();
+        hook_mail.message = hook_input_message.clone();
+        if let Some(edited) = run_applypatch_msg_hook(&hook_mail, output).await? {
             if edited.trim().is_empty() {
                 return Err(am_hook_error(
                     RepoHook::ApplypatchMsg,
@@ -713,7 +1302,7 @@ async fn apply_remaining(
                     "the hook emptied the commit message".to_string(),
                 ));
             }
-            if edited != mail.message {
+            if edited != hook_input_message {
                 // Persist the hook's edit with the series so a later
                 // `--continue` (after a conflict pause) commits the SAME
                 // message instead of silently reverting the edit.
@@ -729,11 +1318,14 @@ async fn apply_remaining(
             resolve_local_base_blob(oid)
         };
         let resolver: crate::command::apply::BaseBlobResolver<'_> = &map_resolver;
-        let prepared = match prepare_patch_opts(
+        let prepared = match prepare_patch_for_am(
             &mail.patch,
-            1,
+            state.payload.strip,
             &util::working_dir(),
             state.payload.three_way.then_some(resolver),
+            state.payload.directory.as_deref(),
+            state.payload.context,
+            state.payload.whitespace,
         ) {
             Ok(prepared) => prepared,
             Err(PatchPreparationError::DoesNotApply(detail)) => {
@@ -746,22 +1338,33 @@ async fn apply_remaining(
                 );
             }
         };
+        let deleted_targets = prepared.deleted_targets();
+        let non_conflicted_surviving = prepared.non_conflicted_surviving_targets();
         let mode_overrides = prepared.mode_overrides();
         let conflicted = prepared.conflicted().to_vec();
+        let conflict_side_map = prepared.conflict_sides().clone();
         prepared.write().map_err(|detail| {
             am_state_error(format!("cannot apply '{}': {detail}", mail.source))
                 .with_hint("fix and stage the affected paths, then run 'libra am --continue'")
                 .with_hint("or run 'libra am --abort' to restore the original branch")
         })?;
         if !conflicted.is_empty() {
-            // PD-09 ③: the three-way fallback left conflict markers in the
-            // worktree. Stage the patch's mode overrides NOW (a chmod
-            // section must not be dropped from the eventual `--continue`
-            // commit), mark the pause so a resolution that happens to
-            // restore HEAD content is treated as "nothing staged" instead
-            // of silently re-applying the mail, then pause exactly like a
-            // plain conflict.
-            stage_mode_overrides(&mode_overrides)?;
+            // PD-09 ③ / AM-04: the three-way fallback left conflict markers
+            // in the worktree. Stage cleanly applied/deleted paths and mode
+            // overrides, record unmerged index stages 1/2/3 (base/ours/theirs)
+            // for conflicted paths, and mark the pause so a resolution that
+            // happens to restore HEAD content is treated as "nothing staged"
+            // instead of silently re-applying the mail.
+            stage_apply_deletions(&deleted_targets)?;
+            if !non_conflicted_surviving.is_empty() {
+                stage_targets(&non_conflicted_surviving).await?;
+            }
+            let non_conflicted_modes: Vec<(String, u32)> = mode_overrides
+                .into_iter()
+                .filter(|(target, _)| !conflict_side_map.contains_key(target))
+                .collect();
+            stage_mode_overrides(&non_conflicted_modes)?;
+            stage_conflict_sides(&conflict_side_map)?;
             state.payload.paused_in_conflict = true;
             state.save().await?;
             return Err(am_conflict(
@@ -785,7 +1388,7 @@ async fn apply_remaining(
         // gates the commit; `post-applypatch` is advisory like Git's.
         run_pre_applypatch_hook(&mail, output).await?;
         state.payload.paused_in_conflict = false;
-        applied.push(commit_current(state, mail).await?);
+        applied.push(commit_current(state, mail, effective_signoff).await?);
         run_advisory_repo_hook(RepoHook::PostApplypatch, &[], None, output).await;
         if state.payload.current < state.payload.patches.len()
             && test_failpoint_enabled("LIBRA_TEST_AM_FAIL_AFTER_COMMIT")
@@ -800,7 +1403,11 @@ async fn apply_remaining(
     Ok(applied)
 }
 
-async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<AppliedMail> {
+async fn commit_current(
+    state: &mut AmState,
+    mut mail: MailPatch,
+    apply_signoff: bool,
+) -> CliResult<AppliedMail> {
     let index = Index::load(path::index())
         .map_err(|error| am_state_error(format!("failed to load the index for am: {error}")))?;
     let tree_id = tree_plumbing::write_tree_from_index(&index)
@@ -815,6 +1422,10 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
         create_commit_signatures(Some(mail.author.as_str()), Some(mail.author_date.as_str()))
             .await
             .map_err(CliError::from)?;
+    if apply_signoff {
+        let signoff_line = format!("Signed-off-by: {} <{}>", committer.name, committer.email);
+        mail.message = append_signoff(&mail.message, &signoff_line);
+    }
     let commit = Commit::new(
         author,
         committer,
@@ -1175,12 +1786,13 @@ fn test_failpoint_enabled(name: &str) -> bool {
 /// absent from the map (the loose-scan fallback still runs).
 async fn resolve_three_way_bases(
     patch_text: &str,
+    strip: u32,
 ) -> CliResult<std::collections::HashMap<String, Vec<u8>>> {
     use crate::command::apply::patch_index_old_ids;
 
     let mut bases = std::collections::HashMap::new();
     let storage = util::objects_storage()?;
-    for oid_prefix in patch_index_old_ids(patch_text, 1) {
+    for oid_prefix in patch_index_old_ids(patch_text, strip) {
         let candidates = storage.search_checked(&oid_prefix).await.map_err(|error| {
             CliError::fatal(format!(
                 "failed to search object storage for '{oid_prefix}': {error}"
@@ -1375,7 +1987,7 @@ fn stage_mode_overrides(overrides: &[(String, u32)]) -> CliResult<()> {
             ))
         })?;
         updated.mode = wanted;
-        index.update(updated);
+        crate::utils::index_ext::update_preserving_flags(&mut index, updated);
         changed = true;
     }
     if changed {
@@ -1418,7 +2030,11 @@ async fn stage_targets(targets: &[String]) -> CliResult<()> {
     })
 }
 
-fn read_mail_patches(paths: &[String]) -> CliResult<Vec<MailPatch>> {
+fn read_mail_patches(
+    paths: &[String],
+    strip: u32,
+    directory: Option<&str>,
+) -> CliResult<Vec<MailPatch>> {
     if paths.len() > MAX_MAILS {
         return Err(CliError::command_usage(format!(
             "am accepts at most {MAX_MAILS} patch files"
@@ -1432,12 +2048,20 @@ fn read_mail_patches(paths: &[String]) -> CliResult<Vec<MailPatch>> {
     let mut total = 0usize;
     let mut patches = Vec::with_capacity(paths.len());
     for source in paths {
+        let remaining = MAX_PATCH_BYTES.saturating_sub(total);
         let bytes = if source == "-" {
-            read_mail_stdin()?
+            read_mail_stdin(remaining)?
         } else {
-            fs::read(source).map_err(|error| {
-                CliError::fatal(format!("cannot read mail patch '{source}': {error}"))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
+            read_regular_file_bounded(source, remaining).map_err(|error| match error {
+                BoundedFileReadError::Io(detail) | BoundedFileReadError::NotRegularFile(detail) => {
+                    CliError::fatal(format!("cannot read mail patch '{source}': {detail}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                }
+                BoundedFileReadError::TooLarge => CliError::fatal(format!(
+                    "mail patch series exceeds the {} MiB limit",
+                    MAX_PATCH_BYTES / (1024 * 1024)
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             })?
         };
         total = total.checked_add(bytes.len()).ok_or_else(|| {
@@ -1474,7 +2098,7 @@ fn read_mail_patches(paths: &[String]) -> CliResult<Vec<MailPatch>> {
             let parsed = parse_mail(&label, message)?;
             let author = parsed.author();
             let commit_message = parsed.commit_message();
-            let targets = patch_targets(&parsed.apply_patch, 1)
+            let targets = patch_targets_with_directory(&parsed.apply_patch, strip, directory)
                 .map_err(|detail| invalid_mail(&label, &detail))?;
             if targets.is_empty() {
                 return Err(invalid_mail(&label, "mail patch contains no file changes"));
@@ -1492,21 +2116,21 @@ fn read_mail_patches(paths: &[String]) -> CliResult<Vec<MailPatch>> {
     Ok(patches)
 }
 
-/// Read one mail (or mbox) from stdin, bounded by the shared patch-series
+/// Read one mail (or mbox) from stdin, bounded by the remaining patch-series
 /// byte cap so a hostile pipe cannot balloon memory.
-fn read_mail_stdin() -> CliResult<Vec<u8>> {
+fn read_mail_stdin(max_bytes: usize) -> CliResult<Vec<u8>> {
     use std::io::Read;
 
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
-        .take(MAX_PATCH_BYTES as u64 + 1)
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| {
             CliError::fatal(format!("cannot read mail patch from stdin: {error}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-    if bytes.len() > MAX_PATCH_BYTES {
+    if bytes.len() > max_bytes {
         return Err(CliError::fatal(format!(
             "mail patch series exceeds the {} MiB limit",
             MAX_PATCH_BYTES / (1024 * 1024)
@@ -1665,25 +2289,41 @@ fn cleanup_untracked_patch_targets(targets: &[String]) -> CliResult<()> {
     let index = Index::load(path::index())
         .map_err(|error| am_state_error(format!("failed to load the restored index: {error}")))?;
     let workdir = util::working_dir();
+    let root_fd = crate::utils::beneath::open_root(&workdir).map_err(|error| {
+        am_state_error(format!(
+            "failed to pin working tree root before cleaning patch targets: {error}"
+        ))
+    })?;
     for target in targets {
         if index.tracked(target, 0) {
             continue;
         }
-        let absolute = validate_patch_target(target, &workdir).map_err(|error| {
+        validate_patch_target(target, &workdir).map_err(|error| {
             am_state_error(format!(
                 "refusing to clean unsafe patch target '{target}': {error}"
             ))
         })?;
-        match fs::symlink_metadata(&absolute) {
-            Ok(metadata) if metadata.is_dir() => {
+        let rel = std::path::Path::new(target);
+        match crate::utils::beneath::lstat_beneath(&root_fd, rel) {
+            Ok(metadata) if metadata.is_dir && !metadata.is_symlink => {
                 return Err(am_state_error(format!(
-                    "cannot clean patch target '{}': it became a directory",
-                    target
+                    "cannot clean patch target '{target}': it became a directory"
                 )));
             }
-            Ok(_) => fs::remove_file(&absolute).map_err(|error| {
-                am_state_error(format!("failed to clean patch target '{target}': {error}"))
-            })?,
+            Ok(_) => match crate::utils::beneath::remove_file_or_symlink_beneath(&root_fd, rel) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
+                    return Err(am_state_error(format!(
+                        "cannot clean patch target '{target}': it became a directory"
+                    )));
+                }
+                Err(error) => {
+                    return Err(am_state_error(format!(
+                        "failed to clean patch target '{target}': {error}"
+                    )));
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(am_state_error(format!(
@@ -1692,21 +2332,21 @@ fn cleanup_untracked_patch_targets(targets: &[String]) -> CliResult<()> {
             }
         }
 
-        let mut parent = absolute.parent();
-        while let Some(directory) = parent {
-            if directory == workdir || !directory.starts_with(&workdir) {
+        let mut parent = rel.parent();
+        while let Some(dir_rel) = parent {
+            if dir_rel.as_os_str().is_empty() || dir_rel == std::path::Path::new(".") {
                 break;
             }
-            match fs::remove_dir(directory) {
-                Ok(()) => parent = directory.parent(),
+            match crate::utils::beneath::remove_empty_dir_beneath(&root_fd, dir_rel) {
+                Ok(()) => parent = dir_rel.parent(),
                 Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    parent = directory.parent();
+                    parent = dir_rel.parent();
                 }
                 Err(error) => {
                     return Err(am_state_error(format!(
                         "failed to remove empty patch directory '{}': {error}",
-                        directory.display()
+                        dir_rel.display()
                     )));
                 }
             }
@@ -1845,7 +2485,7 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
         setup_with_new_libra_in(repo.path()).await;
         let _guard = ChangeDirGuard::new(repo.path());
         let objects = repo.path().join(".libra/objects");
-        let readable = resolve_three_way_bases(PATCH)
+        let readable = resolve_three_way_bases(PATCH, 1)
             .await
             .expect("a readable store leaves an unmatched prefix unresolved");
         assert!(readable.is_empty(), "{readable:?}");
@@ -1861,7 +2501,7 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             mode: previous,
         };
 
-        let error = resolve_three_way_bases(PATCH)
+        let error = resolve_three_way_bases(PATCH, 1)
             .await
             .expect_err("an unreadable object directory is a read failure");
         let rendered = error.to_string();
@@ -1888,6 +2528,11 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             three_way: false,
             paused_in_conflict: false,
             head_kind: AmHeadKind::Branch,
+            strip: 1,
+            context: None,
+            directory: None,
+            signoff: false,
+            whitespace: WhitespaceMode::Default,
         };
         let unborn = AmState {
             head_name: "main".to_string(),
@@ -1952,5 +2597,90 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
         assert_eq!(decoded_detached.head_identity(), AmHeadIdentity::Detached);
         assert_eq!(decoded_detached.head_orig, Some(oid));
         assert_eq!(decoded_detached.expected_head, Some(oid));
+    }
+
+    #[test]
+    fn unborn_workspace_snapshot_rejects_symlinked_ancestor_on_capture_and_restore() {
+        let root = tempfile::tempdir().expect("tmp");
+        let workdir = root.path().join("repo");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&workdir).expect("workdir");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), b"do-not-touch\n").expect("outside secret");
+
+        let missing_index = workdir.join(".libra/index");
+
+        // 1. Capture fails closed when an ancestor component is a symlink outside workdir.
+        std::os::unix::fs::symlink(&outside, workdir.join("escape")).expect("symlink ancestor");
+        let err = UnbornWorkspaceSnapshot::capture_in(
+            &workdir,
+            &missing_index,
+            &["escape/secret.txt".to_string()],
+        )
+        .err()
+        .expect("capture must reject symlinked ancestor");
+        assert!(
+            err.message().contains("escape/secret.txt"),
+            "unexpected capture error: {}",
+            err.message()
+        );
+        fs::remove_file(workdir.join("escape")).expect("remove escape symlink");
+
+        // 2. Capture succeeds on real regular files + symlinks, preserves mode, and
+        //    restore fails closed if an ancestor is replaced with a symlink before rollback.
+        fs::create_dir_all(workdir.join("sub")).expect("sub dir");
+        let real_file = workdir.join("sub/script.sh");
+        fs::write(&real_file, b"#!/bin/sh\necho hi\n").expect("write script");
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        std::os::unix::fs::symlink("script.sh", workdir.join("sub/link.sh")).expect("link");
+
+        let snapshot = UnbornWorkspaceSnapshot::capture_in(
+            &workdir,
+            &missing_index,
+            &["sub/script.sh".to_string(), "sub/link.sh".to_string()],
+        )
+        .expect("capture valid entries");
+
+        // Swap `sub` for a symlink to `outside`; restore must refuse and leave `outside` intact.
+        fs::remove_dir_all(workdir.join("sub")).expect("remove real sub");
+        std::os::unix::fs::symlink(&outside, workdir.join("sub")).expect("swap sub to symlink");
+        let restore_err = snapshot
+            .restore()
+            .expect_err("restore must reject symlinked ancestor");
+        assert!(
+            restore_err.message().contains("sub/script.sh"),
+            "unexpected restore error: {}",
+            restore_err.message()
+        );
+        assert!(
+            !outside.join("script.sh").exists(),
+            "restore must never write outside the worktree"
+        );
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).expect("read secret"),
+            b"do-not-touch\n"
+        );
+
+        // 3. After removing the malicious symlink, restore recreates `sub`, file, mode, and symlink.
+        fs::remove_file(workdir.join("sub")).expect("remove malicious symlink");
+        snapshot
+            .restore()
+            .expect("restore succeeds into clean worktree");
+        assert_eq!(
+            fs::read(workdir.join("sub/script.sh")).expect("read restored script"),
+            b"#!/bin/sh\necho hi\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(workdir.join("sub/script.sh"))
+                .expect("stat restored script")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_link(workdir.join("sub/link.sh")).expect("read restored symlink"),
+            std::path::PathBuf::from("script.sh")
+        );
     }
 }

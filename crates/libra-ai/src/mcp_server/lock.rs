@@ -774,6 +774,76 @@ pub fn acquire_private_lock(
     Err(PrivateLockError::UnsupportedPlatform)
 }
 
+/// Verify that an already-canonicalized directory `dir` is owned by the current
+/// effective UID and is not writable by group or other users (`mode & 0o022 == 0`),
+/// then open and exclusively lock `file_name` relative to the pinned directory
+/// descriptor using `O_CREAT | O_NOFOLLOW` and `0600` regular-file verification.
+///
+/// Used by the HTTP transport for `--token-out` path ownership locks (MC-13,
+/// ADR-MC-07).
+#[cfg(unix)]
+pub fn acquire_private_lock_in_owned_dir(
+    dir: &Path,
+    file_name: &str,
+    wait: Option<Duration>,
+) -> Result<PrivateLockGuard, PrivateLockError> {
+    use std::os::fd::AsFd;
+
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\0')
+    {
+        return Err(PrivateLockError::InsecureFile {
+            path: dir.join(file_name),
+            detail: "lock file component must be a single regular filename".to_string(),
+        });
+    }
+    let dir_fd = open_base_dir_fd(dir)?;
+    let stat_buf = fstat_fd(dir_fd.as_fd(), dir)?;
+    if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(PrivateLockError::InsecureDir {
+            path: dir.to_path_buf(),
+            detail: "path exists and is not a directory".to_string(),
+        });
+    }
+    // SAFETY: `geteuid` has no preconditions and always returns the process euid.
+    let euid = unsafe { libc::geteuid() };
+    if stat_buf.st_uid != euid {
+        return Err(PrivateLockError::InsecureDir {
+            path: dir.to_path_buf(),
+            detail: format!(
+                "directory is owned by uid {}, expected {euid}",
+                stat_buf.st_uid
+            ),
+        });
+    }
+    let mode = stat_buf.st_mode & 0o777;
+    if (stat_buf.st_mode & 0o022) != 0 {
+        return Err(PrivateLockError::InsecureDir {
+            path: dir.to_path_buf(),
+            detail: format!(
+                "directory permissions 0o{mode:03o} allow group/other write access; remove group/other write bits"
+            ),
+        });
+    }
+    let lock_path = dir.join(file_name);
+    let file = open_lock_file_at(dir_fd.as_fd(), std::ffi::OsStr::new(file_name), &lock_path)?;
+    drop(dir_fd);
+    verify_and_flock_lock_file(file, &lock_path, wait)
+}
+
+/// Non-Unix stub for [`acquire_private_lock_in_owned_dir`].
+#[cfg(not(unix))]
+pub fn acquire_private_lock_in_owned_dir(
+    _dir: &Path,
+    _file_name: &str,
+    _wait: Option<Duration>,
+) -> Result<PrivateLockGuard, PrivateLockError> {
+    Err(PrivateLockError::UnsupportedPlatform)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::{

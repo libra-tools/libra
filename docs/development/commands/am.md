@@ -55,5 +55,15 @@
 调用现有共享状态入口并消费 `worktree_conversion` 的显式策略；保留原始快照/物化 API，未将其它命令的 raw blob 读取批量改成 clean。属性版本变化及读取失败不得复用旧的 clean 结论。回归位于既有 `command_test` 对应模块的 `i1062_` 用例（am 为 `worktree_isolation_test`）。
 
 - 2026-11-30（FIX-FP-AM / #529 承接 #547 AM-04 最小切片）：`AmPayload` 新增 `#[serde(default)] head_kind: AmHeadKind`（`branch` / `detached`，缺省为 `branch` 以兼容旧 payload）；`start_am`/`continue_am`/`skip_am`/`abort_am`/`commit_current` 现支持 detached HEAD，推进/回退仅作用于当前 worktree 的 `HEAD`（SQLite `Head::update_result_with_conn`、Redb `RefKey::LocalHead { worktree_id }`），不新建或改写无关 branch refs 或其它 worktree HEAD；保留外部 HEAD 漂移、abort 后续提交保护及 branch/detached 身份混用拒绝。回归：`compat_mail_am_basic::fix_fp_am_detached_*`（6 项）与 `command::am::tests::am_state_unborn_encoding_wiring`。
+- 2026-12-04（#547 Phase-1 核心 8 卡：`AM-01`/`AM-03`/`AM-04`/`AM-05`/`AM-06`/`AM-07`/`AM-09`/`AM-10`）：
+  - `AM-01`：引入 `--no-3way` 与 `-3`/`--3way` 最后值覆盖，未显式传参时通过 `read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "am.threeWay")` + `parse_git_config_bool` 严格遵循 local→global→system、大小写不敏感、未来 schema global 跳过、local/global 错误传播、不可读 system 跳过及非法/空值写前拒绝，解析结果持久化在 `AmPayload::three_way`。
+  - `AM-03`：移除 `AmArgs::patches` 的必填约束，启动无 `PATCH` 时默认走有界标准输入读取（64 MiB 上限）；`--continue`/`--skip`/`--abort` 优先分派且永不读 stdin；文件输入改为 `apply::read_regular_file_bounded`（`O_NONBLOCK` + `fstat` 拒绝目录/FIFO/设备并预检剩余字节额度）。
+  - `AM-04`：完善 detached HEAD 完整生命周期，`-3` 三方冲突同时暂存干净目标并通过 `apply::stage_conflict_sides` 写入未合并 index stages `1`/`2`/`3`（base/ours/theirs），保留旧 branch payload 向后兼容与 linked worktree 隔离。`stage_mode_overrides` 与 `apply::stage_apply_modes` 均改经 `index_ext::update_preserving_flags` 保留 v3 扩展标志。
+  - `AM-05`：新增 `-p<n>` / `-p <n>`（默认 `1`，`AmPayload::strip` 持久化），统一贯穿初始目标发现、`from_sequence` 目标重算、`prepare_patch_for_am` 与 `resolve_three_way_bases` 的 `patch_index_old_ids` 四处消费点；`parse_diff_git_sides` 同时支持 `--no-prefix`。
+  - `AM-06`：新增 `-C<n>`（非负 `usize`，`AmPayload::context` 持久化），在 `apply::apply_text_patch` 中实现有界对称上下文裁剪，`-C0` 仅允许目标行/BOF/EOF 有界匹配，继续拒绝不匹配删除行、越界插入与纯上下文空变更 hunk。
+  - `AM-07`：新增 `--directory=<dir>`（`AmPayload::directory` 持久化），复用 `apply::normalize_optional_directory` 与 `patch_targets_with_directory` 统一 `-p` 后目录投影、安全检查、`from_sequence` 规范性重检、3-way lookup 与 abort/skip 定向清理。
+  - `AM-09`：新增 `-s`/`--signoff`/`--no-signoff`（最后值优先，`AmPayload::signoff` 持久化），复用 committer 身份与 `commit::append_trailers` / `ends_with_trailer_block` 尾部去重，在 `applypatch-msg` 前呈现并在 `--continue` 上支持仅作用于当前邮件的一次性覆盖。
+  - `AM-10`：新增 `--whitespace=fix`（`AmPayload::whitespace` 持久化，其余值 fail-closed），通过共享 `apply::preprocess_patch_pipeline` 严格按 ADR-AP-03 顺序执行（quoted-prefix → SVN 空删除元数据投影 → hunk 校验/可选 recount → 新增行 whitespace fix → strip/directory/安全校验 → prepare/write，含 EOF 新增空行清理）。
+  - 延后至 Wave Z（需改动 `src/cli.rs` / `src/command/mailinfo.rs`）：`AM-02`（`--retry`）、`AM-08`（`--no-quiet`）、`AM-11`（`--quoted-cr`）。
 
 am applies mail series to an unborn branch.

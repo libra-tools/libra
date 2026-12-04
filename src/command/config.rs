@@ -5935,10 +5935,12 @@ pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    Ok(Some(expand_gpg_program_tilde(trimmed)))
+    Ok(Some(expand_home_tilde(trimmed)))
 }
 
-fn expand_gpg_program_tilde(value: &str) -> String {
+/// Expand a leading `~/` against `$HOME` (if set and non-empty), leaving bare
+/// names and other paths untouched.
+pub(crate) fn expand_home_tilde(value: &str) -> String {
     if let Some(rest) = value.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
         && !home.is_empty()

@@ -7,8 +7,9 @@ and `Date:` metadata while using the current Libra identity as committer.
 ## Synopsis
 
 ```text
-libra am [-3] <patch|mbox|-> ...
-libra am --continue
+libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
+         [-s | --signoff | --no-signoff] [--whitespace=fix] [<patch|mbox|->...]
+libra am [--signoff | --no-signoff] --continue
 libra am --skip
 libra am --abort
 ```
@@ -19,20 +20,34 @@ A new series starts from a local branch (including unborn) or a detached HEAD
 with no staged or tracked working-tree changes. Unrelated untracked files are
 preserved, but any existing non-index path that a mail would touch—including an
 ignored path—is rejected before sequencer state is saved. The aggregate mail
-input is limited to 64 MiB and 10,000 mails.
+input is limited to 64 MiB and 10,000 mails; file inputs must be regular files
+(directories, FIFOs, and special devices are rejected without blocking).
 
-Each input may be a single mail or an mbox: a file (or stdin) whose first
-line is an mbox `From ` envelope line is split into its messages and
+Each input may be a single mail or an mbox: a file (or standard input) whose
+first line is an mbox `From ` envelope line is split into its messages and
 applied in order. The envelope test is ctime-shaped (an `hh:mm:ss` time
 token followed by a 4-digit year, trailing timezone tokens allowed), so
 commit-message prose like `From my reading of RFC 9110` never splits a
 mail, and body content — including `>From ` quoting — is preserved
-byte-for-byte like git's default (mboxo) reading. `-` reads one mail
-or mbox from standard input (allowed at most once); the full mail content
-is persisted in the sequencer state, so `--continue` / `--skip` /
-`--abort` work for stdin-sourced series exactly like file-sourced ones.
+byte-for-byte like git's default (mboxo) reading. When no `<patch>` arguments
+are supplied on start (or when `-` is given, at most once), `am` reads one mail
+or mbox from standard input; the full mail content is persisted in the sequencer
+state, so `--continue` / `--skip` / `--abort` never re-read standard input and
+work identically to file-sourced series.
 Multi-message sources are position-labelled `<source>#<n>` in output and
 state.
+
+Before writing, patches pass through the shared `apply` preprocessing pipeline:
+quoted-prefix header normalization (`"a/"...`, `"b/"...`), verified SVN empty
+deletion metadata projection, hunk validation, optional `--whitespace=fix` on
+added lines (stripping trailing whitespace, fixing spaces before tabs in
+leading indentation, and dropping newly added blank lines at EOF while leaving
+context lines intact), `-p<n>` stripping (default `1`) followed by normalized
+`--directory=<dir>` projection, and path-safety checks. `-C<n>` configures the
+minimum number of surrounding context lines required before and after each hunk
+change (`-C0` allows bounded zero-outer-context matching while still rejecting
+mismatched deleted lines, out-of-bounds insertions, and empty-change hunks).
+These options persist in the sequencer state for the entire series.
 
 Beyond plain text diffs, mails may carry git extended sections: `GIT
 binary patch` payloads (both `literal` and `delta`, decoded from base85 +
@@ -93,18 +108,25 @@ sandboxed repository-hook runner (same contract as the commit hooks;
 
 ## Conflict recovery
 
-With `-3`/`--3way`, a text patch that does not apply falls back to a
-three-way merge: the base is the `index` header's old blob resolved from
-the local object store (abbreviated ids resolve only when unambiguous),
-theirs is the patch applied to that base, ours is the current content. A
-clean merge applies silently; a conflicting one writes `<<<<<<<` markers
-into the worktree and pauses the series (resolve, stage, `--continue`).
-A base that is not locally present keeps the plain refusal — the
-fallback never fabricates content. The `-3` choice persists in the saved
-series state, so resumes keep the same semantics.
+With `-3`/`--3way` (or `am.threeWay = true` when no explicit `--3way`/
+`--no-3way` is passed; last flag wins), a text patch that does not apply falls
+back to a three-way merge: the base is the `index` header's old blob resolved
+from the local object store (abbreviated ids resolve only when unambiguous),
+theirs is the patch applied to that base, ours is the current content. A clean
+merge applies silently; a conflicting one writes `<<<<<<<` markers into the
+worktree, records unmerged index stages `1`/`2`/`3` (base/ours/theirs) alongside
+any cleanly applied files, and pauses the series (resolve, stage, `--continue`).
+A base that is not locally present keeps the plain refusal — the three-way
+fallback never fabricates content. The resolved `am.threeWay` / `-3` /
+`--no-3way` choice persists in the saved series state, so subsequent config
+changes do not alter an in-progress series. `am.threeWay` follows the strict
+local -> global -> system configuration cascade with case-insensitive keys and
+Git boolean/integer parsing (rejecting invalid or empty values before claiming
+state, propagating local/global read errors, skipping future-schema global DBs
+with a warning, and skipping unreadable system DBs).
 
-Without `-3`, when a patch does not apply the command leaves the current
-branch tip unchanged and keeps the series resumable:
+Without `-3` (or with `--no-3way`), when a patch does not apply the command
+leaves the current HEAD unchanged and keeps the series resumable:
 
 1. resolve the affected paths manually;
 2. stage only paths named by the current patch with `libra add`;
@@ -123,9 +145,17 @@ The clean-worktree preflight honors explicit `text`/`eol` rules, so an equivalen
 
 | Option | Meaning |
 |---|---|
+| `-3`, `--3way` | Enable three-way fallback using `index` header base blobs (overrides `am.threeWay` and earlier `--no-3way`; persists for the series). |
+| `--no-3way` | Disable three-way fallback, overriding `am.threeWay = true` and earlier `-3`/`--3way`. |
+| `-p <n>` | Strip `<n>` leading path components (`strip path components`, default `1`); persisted across target discovery, state reload, prepare, and three-way lookup. |
+| `-C <n>` | Require at least `<n>` surrounding context lines before and after each hunk change (non-negative integer; `-C0` performs bounded matching and still rejects mismatched deletions or out-of-bounds insertions). |
+| `--directory=<dir>` | Prepend normalized relative `<dir>` to all targets after `-p<n>` stripping (rejects absolute paths and leading `../` escapes). |
+| `-s`, `--signoff` | Append a committer `Signed-off-by` sign-off trailer (deduplicating an identical trailing line). On `--continue`, applies as a one-shot override to the current mail only. |
+| `--no-signoff` | Do not append a `Signed-off-by` sign-off trailer (overrides earlier `-s`/`--signoff`, or disables sign-off for the current mail on `--continue`). |
+| `--whitespace=fix` | Fix trailing whitespace, space-before-tab indentation, and newly added blank lines at EOF in added lines through the shared `apply` pipeline. Other `--whitespace` actions are rejected fail-closed. |
 | `--continue` | Commit the fully staged resolution and continue. Unstaged current-patch paths, unrelated tracked changes, unresolved index entries, an empty resolution, or staged unrelated paths are rejected. A pristine recovery state retries the current mail. |
 | `--skip` | Reset the current patch and continue with the remaining mails. |
-| `--abort` | Restore the original branch tip, index, and tracked worktree and clear the sequencer. |
+| `--abort` | Restore the original HEAD tip, index, and tracked worktree and clear the sequencer. |
 | `--json` / `--machine` | Emit the action, applied source files/subjects/commit IDs, and optional restored HEAD in the standard envelope. |
 
 ## Examples
@@ -136,8 +166,11 @@ libra format-patch -o outgoing origin/main..HEAD
 libra switch target
 libra am outgoing/0001-*.patch outgoing/0002-*.patch
 
-# Pipe a whole series as one mbox
-libra format-patch --stdout origin/main..HEAD | libra am -
+# Pipe a whole series as one mbox via standard input
+libra format-patch --stdout origin/main..HEAD | libra am
+
+# Strip path components, limit context lines, target a directory, sign off, and fix whitespace
+libra am -p2 -C1 --directory=sub --signoff --whitespace=fix series.mbox
 
 # Resolve a stopped patch
 $EDITOR src/lib.rs
@@ -151,7 +184,9 @@ libra am --abort
 ## Current limitations
 
 This is not yet full Git `am` parity. It does not expose Git's wider
-flag set (`--signoff`, `--keep`, `--scissors`, and others). The shared parser is also
-available as the standalone [`libra mailinfo`](mailinfo.md) command.
+flag set (`--retry`, `--no-quiet`, `--quoted-cr`, `--keep`, `--scissors`,
+`--empty`, and others), and `--whitespace` currently accepts only `fix`.
+The shared parser is also available as the standalone
+[`libra mailinfo`](mailinfo.md) command.
 
 am applies mail series to an unborn branch.

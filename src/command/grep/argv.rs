@@ -52,6 +52,11 @@ pub(crate) struct GrepArgvResolution {
     /// First `-e`/`--regexp`/`-f`/`--file` option that appeared after a
     /// positional argument (ADR-GP-02 #6).
     pub(crate) first_expr_option_after_positional: Option<String>,
+    /// Effective numeric context shorthand (`-1`..`-9`, equivalent to `-C <n>`)
+    /// when it appeared after any explicit `-A`/`-B`/`-C` context flag and was
+    /// not consumed as the value of another option (such as `-m -1` or
+    /// `--max-depth -1`).
+    pub(crate) numeric_context: Option<usize>,
 }
 
 impl GrepArgvResolution {
@@ -62,6 +67,7 @@ impl GrepArgvResolution {
             expr_tokens: Vec::new(),
             raw_positionals: Vec::new(),
             first_expr_option_after_positional: None,
+            numeric_context: None,
         }
     }
 }
@@ -182,6 +188,8 @@ pub(crate) fn normalize_grep_argv(
     let mut raw_positionals: Vec<GrepRawPositional> = Vec::new();
     let mut seen_positional = false;
     let mut first_expr_option_after_positional: Option<String> = None;
+    let mut numeric_context: Option<(usize, usize)> = None;
+    let mut explicit_context: Option<usize> = None;
 
     let mut idx = i + 1;
     let mut after_first_dashdash = false;
@@ -285,6 +293,9 @@ pub(crate) fn normalize_grep_argv(
                     idx += 1;
                     continue;
                 }
+                if matches!(name, "after-context" | "before-context" | "context") {
+                    explicit_context = Some(idx);
+                }
                 out_argv.push(raw_argv[idx].clone());
                 idx += 1;
                 continue;
@@ -333,6 +344,9 @@ pub(crate) fn normalize_grep_argv(
                 continue;
             }
 
+            if matches!(long, "after-context" | "before-context" | "context") {
+                explicit_context = Some(idx);
+            }
             out_argv.push(raw_argv[idx].clone());
             if grep_longs.get(long) == Some(&true) {
                 if let Some(val_os) = raw_argv.get(idx + 1) {
@@ -435,6 +449,9 @@ pub(crate) fn normalize_grep_argv(
                 }
 
                 if grep_shorts.get(&ch) == Some(&true) {
+                    if matches!(ch, 'A' | 'B' | 'C') {
+                        explicit_context = Some(idx);
+                    }
                     // Other value-taking short option (e.g. `-A`, `-B`, `-C`, `-m`).
                     out_argv.push(raw_argv[idx].clone());
                     let rest_start = byte_idx + ch.len_utf8();
@@ -448,6 +465,10 @@ pub(crate) fn normalize_grep_argv(
                     }
                     handled = true;
                     break;
+                }
+
+                if ('1'..='9').contains(&ch) {
+                    numeric_context = Some((idx, usize::from(ch as u8 - b'0')));
                 }
 
                 prefix_flags.push(ch);
@@ -468,12 +489,19 @@ pub(crate) fn normalize_grep_argv(
         idx += 1;
     }
 
+    let numeric_context = numeric_context.and_then(|(pos, count)| {
+        explicit_context
+            .is_none_or(|exp| pos > exp)
+            .then_some(count)
+    });
+
     GrepArgvResolution {
         argv: out_argv,
         is_grep: true,
         expr_tokens,
         raw_positionals,
         first_expr_option_after_positional,
+        numeric_context,
     }
 }
 

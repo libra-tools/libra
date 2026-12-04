@@ -417,16 +417,17 @@ Git 无此二 flag（最近等价：过滤用脆弱的 `--grep='^Key: '`，展�
 
 ### `--since <DATE>`
 
-显示晚于指定日期的提交。
+显示晚于指定日期的提交。支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、Unix 时间戳与相对时间。
 
 ```bash
 libra log --since 2026-01-01
+libra log --since 2026-01-01T12:00:00+0530
 libra log --since "2 weeks ago"
 ```
 
 ### `--until <DATE>`
 
-显示早于指定日期的提交。
+显示早于指定日期的提交。接受与 `--since` 相同的日期格式（含 `YYYY-MM-DDTHH:MM:SS±HHMM`）。
 
 ```bash
 libra log --until 2026-03-01

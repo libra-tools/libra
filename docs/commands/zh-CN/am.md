@@ -5,24 +5,20 @@
 ## 用法
 
 ```text
-libra am [-3] <patch|mbox|-> ...
-libra am --continue
+libra am [-3 | --3way | --no-3way] [-p<n>] [-C<n>] [--directory=<dir>]
+         [-s | --signoff | --no-signoff] [--whitespace=fix] [<patch|mbox|->...]
+libra am [--signoff | --no-signoff] --continue
 libra am --skip
 libra am --abort
 ```
 
 ## 行为
 
-新 series 可在本地分支（含 unborn）或 detached HEAD 上启动，并且不能有 staged 或 tracked 工作树改动。无关的 untracked 文件会保留；但只要任一邮件会触及已有的 non-index 路径（包括 ignored 路径），命令就会在保存 sequencer 状态前拒绝。邮件总输入上限为 64 MiB，邮件数上限为 10,000。
+新 series 可在本地分支（含 unborn）或 detached HEAD 上启动，并且不能有 staged 或 tracked 工作树改动。无关的 untracked 文件会保留；但只要任一邮件会触及已有的 non-index 路径（包括 ignored 路径），命令就会在保存 sequencer 状态前拒绝。邮件总输入上限为 64 MiB，邮件数上限为 10,000；文件输入须为普通文件（目录、FIFO 与特殊设备会非阻塞拒绝）。
 
-每个输入可以是单封邮件或一个 mbox：首行是 mbox `From ` envelope 行的文件（或
-stdin）会被切分为其中的每封邮件、按序应用。envelope 判定为 ctime 形状
-（`hh:mm:ss` 时间 token 后紧跟 4 位年份，年份后允许时区/UUCP 尾巴），因此
-`From my reading of RFC 9110` 这类正文散文绝不会切开邮件；正文内容（包括
-`>From ` quoting）按 git 默认（mboxo）读取方式逐字节保留。`-` 从标准输入读取一封邮件或一个 mbox（最多出现一次）；完整邮件内容
-持久化在 sequencer 状态中，因此来自 stdin 的 series 与文件 series 一样支持
-`--continue` / `--skip` / `--abort`。多邮件来源在输出与状态中带位置标签
-`<source>#<n>`。
+每个输入可以是单封邮件或一个 mbox：首行是 mbox `From ` envelope 行的文件（或标准输入）会被切分为其中的每封邮件、按序应用。envelope 判定为 ctime 形状（`hh:mm:ss` 时间 token 后紧跟 4 位年份，年份后允许时区/UUCP 尾巴），因此 `From my reading of RFC 9110` 这类正文散文绝不会切开邮件；正文内容（包括 `>From ` quoting）按 git 默认（mboxo）读取方式逐字节保留。启动时省略 `<patch>` 参数（或显式传入 `-`，最多一次）会从标准输入读取一封邮件或一个 mbox；完整邮件内容持久化在 sequencer 状态中，因此 `--continue` / `--skip` / `--abort` 不会重读标准输入，并与文件 series 行为一致。多邮件来源在输出与状态中带位置标签 `<source>#<n>`。
+
+写入前，补丁会经过与 `apply` 共享的预处理管线：quoted-prefix 路径头规范化（`"a/"...`、`"b/"...`）、已验证 SVN 空删除元数据投影、hunk 校验、可选 `--whitespace=fix`（修复新增行尾随空白、行首 tab 前空格及文件尾新增空行，保持上下文行不变）、`-p<n>` 路径剥离（默认 `1`）及随后的规范化 `--directory=<dir>` 目录投影，再执行路径安全检查。`-C<n>` 指定每个 hunk 变更前后至少需匹配的上下文行数（`-C0` 执行有界零外围上下文匹配，但仍拒绝不匹配的删除行、越界插入与空变更 hunk）。这些选项持久化在 sequencer 状态中，在整个 series 期间保持一致。
 
 除纯文本 diff 外，邮件还可携带 git 扩展 section：`GIT binary patch`
 载荷（`literal` 与 `delta` 两种，base85 + zlib 解码并有界解压）、
@@ -58,14 +54,9 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 
 ## 冲突恢复
 
-使用 `-3`/`--3way` 时，无法应用的文本补丁会回退到三方合并：base 取 `index`
-头记录的旧 blob（从本地对象库解析；缩写 id 仅在无歧义时解析），theirs 为补丁
-应用到该 base 的结果，ours 为当前内容。合并干净则静默应用；有冲突则把
-`<<<<<<<` 标记写入工作树并暂停 series（解决、暂存、`--continue`）。base 不在
-本地时保持普通拒绝——回退绝不伪造内容。`-3` 的选择持久化在 series 状态中，
-恢复时语义不变。
+使用 `-3`/`--3way`（或未显式指定 `--3way`/`--no-3way` 且 `am.threeWay = true` 时；显式标志按最后出现者优先），无法应用的文本补丁会回退到三方合并：base 取 `index` 头记录的旧 blob（从本地对象库解析；缩写 id 仅在无歧义时解析），theirs 为补丁应用到该 base 的结果，ours 为当前内容。合并干净则静默应用；有冲突则把 `<<<<<<<` 标记写入工作树，同时在索引中写入未合并的 `1`/`2`/`3`（base/ours/theirs）stages（其余干净变更正常暂存）并暂停 series（解决、暂存、`--continue`）。base 不在本地时保持普通拒绝——回退绝不伪造内容。`am.threeWay` / `-3` / `--no-3way` 的解析结果持久化在 series 状态中，暂停后修改配置不会改变当前会话。`am.threeWay` 严格遵循 local → global → system 三层覆盖与键名大小写不敏感的 Git 布尔/整数解析（非法或空值在 claim state 前拒绝；传播 local/global 读取或解密错误；跳过未来 schema 的 global 库并发出警告；跳过不可读 system 库）。
 
-不使用 `-3` 时，补丁无法应用则当前 branch tip 不动，并保留可恢复的 series：
+不使用 `-3`（或指定 `--no-3way`）时，补丁无法应用则当前 HEAD 不动，并保留可恢复的 series：
 
 1. 手工解决受影响路径；
 2. 用 `libra add` 只 stage 当前补丁包含的路径；
@@ -83,9 +74,17 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 
 | 选项 | 含义 |
 |---|---|
+| `-3`, `--3way` | 启用三方合并回退（覆盖 `am.threeWay` 与更早的 `--no-3way`，并持久化到当前 series）。 |
+| `--no-3way` | 禁用三方合并回退，覆盖 `am.threeWay = true` 与更早的 `-3`/`--3way`。 |
+| `-p <n>` | 剥离补丁路径的前 `<n>` 级组件（默认 `1`），持久化用于目标发现、状态重载、prepare 与三方 base 查找。 |
+| `-C <n>` | 要求每个 hunk 变更前后至少匹配 `<n>` 行上下文（非负整数；`-C0` 执行有界匹配，仍拒绝不匹配删除行或越界插入）。 |
+| `--directory=<dir>` | 在 `-p<n>` 剥离后向所有目标路径前置规范化相对目录 `<dir>`（拒绝绝对路径与前导 `../` 逃逸）。 |
+| `-s`, `--signoff` | 追加 committer 身份的 `Signed-off-by` 签名 trailer（尾部已有相同行时不重复）；配合 `--continue` 仅一次性覆盖当前邮件。 |
+| `--no-signoff` | 不追加 `Signed-off-by` trailer（覆盖更早的 `-s`/`--signoff`，或在 `--continue` 时仅对当前邮件禁用）。 |
+| `--whitespace=fix` | 通过共享 `apply` 管线修复新增行的尾随空白、缩进中 tab 前空格及 EOF 新增空行；其他值明确拒绝。 |
 | `--continue` | 提交完整 staged resolution 并继续。当前补丁仍有 unstaged 路径、无关 tracked 改动、unresolved index entry、空 resolution 或无关 staged 路径时会拒绝；pristine recovery state 会重试当前邮件。 |
 | `--skip` | reset 当前补丁并继续剩余邮件。 |
-| `--abort` | 恢复原始 branch tip、index 和 tracked 工作树并清除 sequencer。 |
+| `--abort` | 恢复原始 HEAD、index 和 tracked 工作树并清除 sequencer。 |
 | `--json` / `--machine` | 在标准 envelope 中输出 action、已应用邮件的源文件/subject/commit ID，以及可选 restored HEAD。 |
 
 ## 示例
@@ -96,8 +95,11 @@ libra format-patch -o outgoing origin/main..HEAD
 libra switch target
 libra am outgoing/0001-*.patch outgoing/0002-*.patch
 
-# 把整个 series 作为一个 mbox 管道输入
-libra format-patch --stdout origin/main..HEAD | libra am -
+# 把整个 series 作为一个 mbox 通过标准输入管道传入
+libra format-patch --stdout origin/main..HEAD | libra am
+
+# 组合路径剥离、上下文行数、目录投影、签名与空白修复
+libra am -p2 -C1 --directory=sub --signoff --whitespace=fix series.mbox
 
 # 解决停止的补丁
 $EDITOR src/lib.rs
@@ -110,6 +112,6 @@ libra am --abort
 
 ## 当前限制
 
-尚未达到完整 Git `am` parity。当前不公开 Git 的完整 flag 集（`--signoff`、`--keep`、`--scissors` 等）。共享 parser 也通过独立的 [`libra mailinfo`](mailinfo.md) 命令公开。
+尚未达到完整 Git `am` parity。当前不公开 Git 的完整 flag 集（`--retry`、`--no-quiet`、`--quoted-cr`、`--keep`、`--scissors`、`--empty` 等），且 `--whitespace` 当前仅支持 `fix`。共享 parser 也通过独立的 [`libra mailinfo`](mailinfo.md) 命令公开。
 
 am applies mail series to an unborn branch.

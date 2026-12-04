@@ -1459,14 +1459,9 @@ fn classify_no_index_optional_stat<T>(
 }
 
 fn is_dev_null_path(raw: &str) -> bool {
-    if raw == "/dev/null" {
-        return true;
-    }
-    #[cfg(windows)]
-    if raw.eq_ignore_ascii_case("nul") || raw.eq_ignore_ascii_case("\\\\.\\nul") {
-        return true;
-    }
-    false
+    raw == "/dev/null"
+        || (cfg!(windows)
+            && (raw.eq_ignore_ascii_case("nul") || raw.eq_ignore_ascii_case("\\\\.\\nul")))
 }
 
 fn normalize_no_index_display_root(raw: &str) -> String {

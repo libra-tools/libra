@@ -382,12 +382,41 @@ fn write_index_atomic(index_path: &Path, index_bytes: &[u8]) -> io::Result<()> {
     staged.persist(index_path)
 }
 
+/// Error from a locked index publish, distinguishing whether `index_path` was
+/// already atomically replaced on disk before the failure occurred.
+#[derive(Debug)]
+pub enum LockedPublishError {
+    /// Failed before replacing `index_path`; the on-disk index is unchanged.
+    BeforeReplace(GitError),
+    /// `index_path` was already atomically replaced with the new index, and a
+    /// subsequent metadata/epoch-sidecar step failed.
+    AfterReplace(GitError),
+}
+
+impl LockedPublishError {
+    pub fn into_inner(self) -> GitError {
+        match self {
+            Self::BeforeReplace(err) | Self::AfterReplace(err) => err,
+        }
+    }
+}
+
 fn publish_bytes_locked(
-    _lock: &IndexTxLock,
+    lock: &IndexTxLock,
     index_bytes: &[u8],
     index_path: &Path,
     updates: &[PendingResolveUndo],
 ) -> Result<EpochState, GitError> {
+    publish_bytes_locked_detailed(lock, index_bytes, index_path, updates)
+        .map_err(LockedPublishError::into_inner)
+}
+
+fn publish_bytes_locked_detailed(
+    _lock: &IndexTxLock,
+    index_bytes: &[u8],
+    index_path: &Path,
+    updates: &[PendingResolveUndo],
+) -> Result<EpochState, LockedPublishError> {
     let prev_epoch = read_epoch_state_locked(index_path).map_or(0, |s| s.epoch);
     // Read existing journal to emit warnings for oversized/corrupt files and
     // drop any records belonging to previous epochs in memory.
@@ -417,8 +446,8 @@ fn publish_bytes_locked(
     };
 
     if failpoint_active("before-replace") {
-        return Err(GitError::IOError(io::Error::other(
-            "LIBRA_TEST_INDEX_TX_FAIL=before-replace failpoint",
+        return Err(LockedPublishError::BeforeReplace(GitError::IOError(
+            io::Error::other("LIBRA_TEST_INDEX_TX_FAIL=before-replace failpoint"),
         )));
     }
 
@@ -427,10 +456,11 @@ fn publish_bytes_locked(
     // `journal.epoch (next_epoch) != epoch_state.epoch (prev_epoch)` and never
     // exposes stale previous-epoch resolve-undo records (even on filesystems
     // where a same-size rewrite preserves `(len, mtime)`).
-    let journal_bytes = serde_json::to_vec(&next_journal)
-        .map_err(|err| GitError::IOError(io::Error::other(err.to_string())))?;
+    let journal_bytes = serde_json::to_vec(&next_journal).map_err(|err| {
+        LockedPublishError::BeforeReplace(GitError::IOError(io::Error::other(err.to_string())))
+    })?;
     crate::utils::atomic_write::write_atomic(&jp, &journal_bytes, false)
-        .map_err(GitError::IOError)?;
+        .map_err(|err| LockedPublishError::BeforeReplace(GitError::IOError(err)))?;
 
     if let Err(err) = write_index_atomic(index_path, index_bytes) {
         // Index was not replaced; best-effort restore the previous journal so a
@@ -440,11 +470,11 @@ fn publish_bytes_locked(
         } else {
             let _ = fs::remove_file(&jp);
         }
-        return Err(GitError::IOError(err));
+        return Err(LockedPublishError::BeforeReplace(GitError::IOError(err)));
     }
 
-    let (index_len, index_mtime_secs, index_mtime_nanos) =
-        index_stat_signature(index_path).map_err(GitError::IOError)?;
+    let (index_len, index_mtime_secs, index_mtime_nanos) = index_stat_signature(index_path)
+        .map_err(|err| LockedPublishError::AfterReplace(GitError::IOError(err)))?;
     let next_state = EpochState {
         epoch: next_epoch,
         index_len,
@@ -453,15 +483,16 @@ fn publish_bytes_locked(
     };
 
     if failpoint_active("epoch-file") {
-        return Err(GitError::IOError(io::Error::other(
-            "LIBRA_TEST_INDEX_TX_FAIL=epoch-file failpoint",
+        return Err(LockedPublishError::AfterReplace(GitError::IOError(
+            io::Error::other("LIBRA_TEST_INDEX_TX_FAIL=epoch-file failpoint"),
         )));
     }
 
-    let epoch_bytes = serde_json::to_vec(&next_state)
-        .map_err(|err| GitError::IOError(io::Error::other(err.to_string())))?;
+    let epoch_bytes = serde_json::to_vec(&next_state).map_err(|err| {
+        LockedPublishError::AfterReplace(GitError::IOError(io::Error::other(err.to_string())))
+    })?;
     crate::utils::atomic_write::write_atomic(&epoch_path(index_path), &epoch_bytes, false)
-        .map_err(GitError::IOError)?;
+        .map_err(|err| LockedPublishError::AfterReplace(GitError::IOError(err)))?;
 
     Ok(next_state)
 }
@@ -491,8 +522,21 @@ pub fn publish_with_resolve_undo_locked(
     index_path: &Path,
     updates: &[PendingResolveUndo],
 ) -> Result<EpochState, GitError> {
-    let index_bytes = serialize_index_to_bytes(index, index_path)?;
-    publish_bytes_locked(lock, &index_bytes, index_path, updates)
+    publish_with_resolve_undo_locked_detailed(lock, index, index_path, updates)
+        .map_err(LockedPublishError::into_inner)
+}
+
+/// Like [`publish_with_resolve_undo_locked`], but preserves whether a failure
+/// occurred before or after `index_path` was atomically replaced on disk.
+pub fn publish_with_resolve_undo_locked_detailed(
+    lock: &IndexTxLock,
+    index: &Index,
+    index_path: &Path,
+    updates: &[PendingResolveUndo],
+) -> Result<EpochState, LockedPublishError> {
+    let index_bytes =
+        serialize_index_to_bytes(index, index_path).map_err(LockedPublishError::BeforeReplace)?;
+    publish_bytes_locked_detailed(lock, &index_bytes, index_path, updates)
 }
 
 /// Publish pre-serialized index bytes to `index_path` under the same epoch lock.

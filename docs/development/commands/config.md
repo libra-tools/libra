@@ -420,3 +420,4 @@ legacy and subcommand config entries match.
 explicit system list on a missing store exits 128.
 
 - 2026-11-29（issues/475 CF-04）：新增 `--worktree` 作用域，存储在 `<local gitdir>/config-worktree/`（独立配置库，非共享 local DB）；级联顺序 `worktree → local → global → system`，无作用域 `--list` 按 `system → global → local → worktree` 输出并保留重复 key。`list without a scope prints every scope in insertion order`。回归 `config_test::output_format::test_cf_04_predicates`（SQLite 配置后端）。
+- 2026-12-04（`CS-03l`/`CS-03b`/`CS-03i`，#783 / #787）：`config::expand_home_tilde` 提升为 `pub(crate)` 供 `gpg.program`、`gpg.ssh.program`、`user.signingkey`、`gpg.ssh.allowedSignersFile`、`gpg.ssh.revocationFile` 共享前导 `~/` 展开；`history_config::gpg_min_trust_level` 返回 `Result<Option<SignatureTrustLevel>, HistoryConfigError>`（大小写不敏感解析，与 merge 默认 `marginal` 门取更严者，非法值由 `merge` 报 `invalid value for 'gpg.mintrustlevel'` / `LBR-CLI-002`）；新增 `history_config::{gpg_ssh_allowed_signers_file,gpg_ssh_revocation_file}` 严格级联读取。
