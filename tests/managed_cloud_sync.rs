@@ -504,6 +504,535 @@ async fn managed_sync_refuses_closed_gate_drill_revoked_quota_and_bad_protocol()
     );
 }
 
+/// Parse the structured error report of a failed run: the whole of stderr under `--json`,
+/// otherwise the single JSON line that follows the human-readable message.
+#[cfg(feature = "storage-sqlite")]
+fn managed_sync_error_report(out: &Output) -> serde_json::Value {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Ok(report) = serde_json::from_str::<serde_json::Value>(stderr.trim()) {
+        return report;
+    }
+    let json_line = stderr.lines().last().expect("structured stderr json");
+    serde_json::from_str(json_line)
+        .unwrap_or_else(|e| panic!("stderr must carry a JSON error report ({e}): {stderr}"))
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn count_open_requests(fixture: &LoopbackHttpsFixture) -> usize {
+    fixture
+        .state
+        .lock()
+        .expect("lock")
+        .request_log
+        .iter()
+        .filter(|line| line.as_str() == "POST /api/repository-storage/sessions")
+        .count()
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn managed_sync_rejects_invalid_repository_name() {
+    let token = "tok-name-rule";
+    let fixture = LoopbackHttpsFixture::start(default_state(token));
+    let tmp = tempdir().expect("tmp");
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+    init_managed_sync_repo(&repo, &home);
+
+    /// `name_flag` is the whole `--display-name=<NAME>` argument: the `=` form is the only
+    /// way to pass a name that begins with `-` past the argument parser.
+    fn sync_args<'a>(origin: &'a str, name_flag: &'a str, json: bool) -> Vec<&'a str> {
+        let mut args = Vec::new();
+        if json {
+            args.push("--json");
+        }
+        args.extend([
+            "cloud",
+            "sync",
+            "--managed",
+            "--host",
+            origin,
+            "--subject",
+            "subj-alpha",
+            name_flag,
+            "--capture-mode",
+            "lock",
+            "--external-writes-stopped",
+            "--chunk-size",
+            "8192",
+        ]);
+        args
+    }
+    let origin = fixture.origin.as_str();
+
+    // Reference: an unrelated flag error on the same command, for its exit code.
+    let mut flag_error_args = sync_args(origin, "--display-name=valid-name", false);
+    flag_error_args.extend(["--incarnation", "1"]);
+    let flag_error =
+        run_managed_sync_cli(&repo, &home, Some(&fixture.ca_cert_path), &flag_error_args);
+    assert!(!flag_error.status.success());
+    assert!(
+        String::from_utf8_lossy(&flag_error.stderr).contains("LBR-CLI-002"),
+        "{}",
+        String::from_utf8_lossy(&flag_error.stderr)
+    );
+
+    // No login session exists yet: an invalid name must be refused in argument validation,
+    // before the session is loaded, before any capture and before any request.
+    let too_long = "a".repeat(64);
+    let too_long_fix = format!("Try --display-name {}", "a".repeat(63));
+    // A value that is present but blank is a name like any other: it is judged by the rule
+    // and never reported as a missing flag.
+    let blank_too_long = " ".repeat(64);
+    let wide_blank_too_long = "\u{3000}".repeat(64);
+    assert_eq!(wide_blank_too_long.encode_utf16().count(), 64);
+    const NO_FIX: &str = "No usable name can be derived from this input; pass a --display-name that follows the rule, for example my-repo";
+    for (name, reason, fix) in [
+        ("My_Repo!", "characters", "Try --display-name my-repo"),
+        ("my repo", "characters", "Try --display-name my-repo"),
+        ("-edge-", "hyphen_edge", "Try --display-name edge"),
+        ("XN--Name", "reserved_prefix", "Try --display-name xn-name"),
+        (too_long.as_str(), "length", too_long_fix.as_str()),
+        ("!!!", "characters", NO_FIX),
+        ("", "length", NO_FIX),
+        (" ", "characters", NO_FIX),
+        (" \t ", "characters", NO_FIX),
+        ("\u{3000}\u{2003}", "characters", NO_FIX),
+        (blank_too_long.as_str(), "length", NO_FIX),
+        (wide_blank_too_long.as_str(), "length", NO_FIX),
+    ] {
+        let name_flag = format!("--display-name={name}");
+        for json in [false, true] {
+            let out = run_managed_sync_cli(
+                &repo,
+                &home,
+                Some(&fixture.ca_cert_path),
+                &sync_args(origin, &name_flag, json),
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name:?} must be refused");
+            assert_eq!(
+                out.status.code(),
+                flag_error.status.code(),
+                "{name:?} must exit like any other flag error: {stderr}"
+            );
+            assert!(
+                stderr.contains("LBR-CLI-002")
+                    && stderr.contains("invalid --display-name")
+                    && stderr.contains(&format!("(reason: {reason})"))
+                    && stderr.contains("A repository name is 1 to 63 characters")
+                    && stderr.contains(fix),
+                "{name:?} (json={json}): {stderr}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{name:?} must print no result: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                !stderr.contains("provide --display-name"),
+                "{name:?} was passed, so it is not a missing flag: {stderr}"
+            );
+            let report = managed_sync_error_report(&out);
+            assert_eq!(
+                report["error_code"],
+                serde_json::json!("LBR-CLI-002"),
+                "{report}"
+            );
+            assert_eq!(
+                report["details"]["reason"],
+                serde_json::json!(reason),
+                "{name:?}: the report carries the broken part of the rule: {report}"
+            );
+        }
+    }
+
+    // What the length refusals say: a count for ASCII input, no count otherwise.
+    for (name, problem) in [
+        ("", "the name is empty"),
+        (
+            blank_too_long.as_str(),
+            "the name is 64 characters long and the limit is 63",
+        ),
+        (
+            wide_blank_too_long.as_str(),
+            "the name is too long; the limit is 63 characters",
+        ),
+    ] {
+        let name_flag = format!("--display-name={name}");
+        let out = run_managed_sync_cli(
+            &repo,
+            &home,
+            Some(&fixture.ca_cert_path),
+            &sync_args(origin, &name_flag, true),
+        );
+        let report = managed_sync_error_report(&out);
+        assert!(
+            report["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(&format!("': {problem} (reason: length). "))),
+            "{name:?}: {report}"
+        );
+    }
+
+    // Only an absent flag is reported as missing.
+    let absent = run_managed_sync_cli(
+        &repo,
+        &home,
+        Some(&fixture.ca_cert_path),
+        &[
+            "cloud",
+            "sync",
+            "--managed",
+            "--host",
+            origin,
+            "--subject",
+            "subj-alpha",
+            "--capture-mode",
+            "lock",
+            "--external-writes-stopped",
+        ],
+    );
+    assert_eq!(absent.status.code(), flag_error.status.code());
+    let absent_err = String::from_utf8_lossy(&absent.stderr);
+    assert!(
+        absent_err.contains("LBR-CLI-002")
+            && absent_err.contains("provide --display-name <NAME>")
+            && !absent_err.contains("invalid --display-name"),
+        "{absent_err}"
+    );
+    {
+        let st = fixture.state.lock().expect("lock");
+        assert!(
+            st.request_log.is_empty(),
+            "an invalid name must reach no endpoint: {:?}",
+            st.request_log
+        );
+        assert!(st.repos.is_empty() && st.sessions.is_empty());
+    }
+    assert!(
+        !repo.join(".libra/managed-snapshots").exists(),
+        "an invalid name must be refused before any snapshot capture"
+    );
+
+    // An upper-case name is folded, the run continues, the service receives the folded
+    // spelling and the output reports it.
+    seed_managed_sync_session(&home, &fixture.origin, token, "u1").await;
+    let folded_json = run_managed_sync_cli(
+        &repo,
+        &home,
+        Some(&fixture.ca_cert_path),
+        &sync_args(origin, "--display-name=Demo-Repo", true),
+    );
+    assert!(
+        folded_json.status.success(),
+        "upper-case name must be folded and accepted: stdout={} stderr={}",
+        String::from_utf8_lossy(&folded_json.stdout),
+        String::from_utf8_lossy(&folded_json.stderr)
+    );
+    assert!(
+        repo.join(".libra/managed-snapshots").exists(),
+        "a run that captures leaves the staging root behind, so its absence above is evidence"
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&folded_json.stdout).expect("json");
+    assert_eq!(
+        envelope["data"]["display_name"],
+        serde_json::json!("demo-repo")
+    );
+    let created: ManagedSyncOutput =
+        serde_json::from_value(envelope["data"].clone()).expect("data");
+    assert_eq!(created.display_name.as_deref(), Some("demo-repo"));
+    {
+        let st = fixture.state.lock().expect("lock");
+        let stored = st
+            .repos
+            .get(&created.repository_id)
+            .expect("created repository");
+        assert_eq!(
+            stored.display_name, "demo-repo",
+            "the open request must carry the folded display_name"
+        );
+        assert_eq!(st.repos.len(), 1);
+    }
+
+    let folded_human = run_managed_sync_cli(
+        &repo,
+        &home,
+        Some(&fixture.ca_cert_path),
+        &sync_args(origin, "--display-name=OTHER-Repo-2", false),
+    );
+    assert!(
+        folded_human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&folded_human.stderr)
+    );
+    let human = String::from_utf8_lossy(&folded_human.stdout);
+    assert!(human.contains("  Name:          other-repo-2"), "{human}");
+    assert!(!human.contains("OTHER-Repo-2"), "{human}");
+    {
+        let st = fixture.state.lock().expect("lock");
+        let mut names: Vec<&str> = st.repos.values().map(|r| r.display_name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["demo-repo", "other-repo-2"]);
+    }
+
+    // Updating the created repository names nothing: the output carries no display_name.
+    let update = run_managed_sync_cli(
+        &repo,
+        &home,
+        Some(&fixture.ca_cert_path),
+        &[
+            "--json",
+            "cloud",
+            "sync",
+            "--managed",
+            "--host",
+            &fixture.origin,
+            "--subject",
+            "subj-alpha",
+            "--repo-id",
+            &created.repository_id,
+            "--incarnation",
+            &created.incarnation,
+            "--base-generation",
+            &created.generation,
+            "--capture-mode",
+            "lock",
+            "--external-writes-stopped",
+            "--chunk-size",
+            "8192",
+        ],
+    );
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let update_env: serde_json::Value = serde_json::from_slice(&update.stdout).expect("json");
+    assert!(
+        update_env["data"].get("display_name").is_none(),
+        "{update_env}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn managed_sync_maps_name_taken_refusal() {
+    let token = "tok-name-taken";
+    let fixture = LoopbackHttpsFixture::start(default_state(token));
+    let tmp = tempdir().expect("tmp");
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+    init_managed_sync_repo(&repo, &home);
+    seed_managed_sync_session(&home, &fixture.origin, token, "u1").await;
+
+    let new_args = [
+        "cloud",
+        "sync",
+        "--managed",
+        "--host",
+        &fixture.origin,
+        "--subject",
+        "subj-alpha",
+        "--display-name",
+        "Taken-Repo",
+        "--capture-mode",
+        "lock",
+        "--external-writes-stopped",
+    ];
+    let rebuild_args = [
+        "cloud",
+        "sync",
+        "--managed",
+        "--host",
+        &fixture.origin,
+        "--subject",
+        "subj-alpha",
+        "--repo-id",
+        "r9-released",
+        "--incarnation",
+        "2",
+        "--capture-mode",
+        "lock",
+        "--external-writes-stopped",
+    ];
+    let json_variant = |args: &[&str]| -> Vec<String> {
+        std::iter::once("--json")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect()
+    };
+    let run = |args: &[&str]| run_managed_sync_cli(&repo, &home, Some(&fixture.ca_cert_path), args);
+    let run_json = |args: &[&str]| {
+        let owned = json_variant(args);
+        let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+        run(&borrowed)
+    };
+    let set_refusal = |status: u16, body: serde_json::Value| {
+        let mut st = fixture.state.lock().expect("lock");
+        st.faults.open_refusal_override = Some((status, body));
+        st.request_log.clear();
+    };
+
+    // 1. New repository: 409 REPOSITORY_NAME_TAKEN.
+    set_refusal(409, serde_json::json!({ "error": "REPOSITORY_NAME_TAKEN" }));
+    let out = run(&new_args);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("REPOSITORY_NAME_TAKEN")
+            && err.contains("LBR-CONFLICT-002")
+            && err.contains(
+                "another repository of subject 'subj-alpha' that is not released already uses the name 'taken-repo'"
+            )
+            && err.contains("Pass a different --display-name")
+            && err.contains("delete that repository and retry after its release has completed"),
+        "{err}"
+    );
+    assert_eq!(
+        managed_sync_error_report(&out)["details"]["managed_code"],
+        serde_json::json!("REPOSITORY_NAME_TAKEN")
+    );
+    assert_eq!(
+        count_open_requests(&fixture),
+        1,
+        "a name refusal must not be retried"
+    );
+
+    let out = run_json(&new_args);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "a refused run prints no result");
+    let report = managed_sync_error_report(&out);
+    assert_eq!(
+        report["details"]["managed_code"],
+        serde_json::json!("REPOSITORY_NAME_TAKEN"),
+        "{report}"
+    );
+    assert_eq!(
+        report["error_code"],
+        serde_json::json!("LBR-CONFLICT-002"),
+        "{report}"
+    );
+    assert!(
+        report["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("REPOSITORY_NAME_TAKEN: another repository of subject")),
+        "{report}"
+    );
+    assert!(report["details"].get("reason").is_none(), "{report}");
+
+    // 2. Rebuild of an existing repository: the stored name is held by another repository.
+    set_refusal(409, serde_json::json!({ "error": "REPOSITORY_NAME_TAKEN" }));
+    let out = run(&rebuild_args);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("REPOSITORY_NAME_TAKEN")
+            && err.contains("LBR-CONFLICT-002")
+            && err.contains(
+                "the stored name of repository 'r9-released' is now used by another repository of subject 'subj-alpha'"
+            )
+            && err.contains("A rebuild keeps the stored name and cannot change it")
+            && err.contains(
+                "retry after that other repository has been deleted and its release has completed"
+            )
+            && err.contains("keep using that other repository"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("Pass a different --display-name"),
+        "a rebuild cannot be fixed with another --display-name: {err}"
+    );
+    assert_eq!(count_open_requests(&fixture), 1);
+    let report = managed_sync_error_report(&run_json(&rebuild_args));
+    assert_eq!(
+        report["details"]["managed_code"],
+        serde_json::json!("REPOSITORY_NAME_TAKEN"),
+        "{report}"
+    );
+
+    // 3. 400 REPOSITORY_NAME_INVALID with a reason (a rule this CLI did not catch locally).
+    set_refusal(
+        400,
+        serde_json::json!({ "error": "REPOSITORY_NAME_INVALID", "reason": "reserved_prefix" }),
+    );
+    let out = run(&new_args);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("REPOSITORY_NAME_INVALID")
+            && err.contains("LBR-CONFLICT-002")
+            && err.contains("the service refused the repository name 'taken-repo'")
+            && err.contains(
+                "(reason: reserved_prefix; the name begins with the reserved prefix 'xn--')"
+            )
+            && err.contains("A repository name is 1 to 63 characters of a-z, 0-9 and '-'")
+            && err.contains("Pass a --display-name that follows the rule"),
+        "{err}"
+    );
+    assert_eq!(count_open_requests(&fixture), 1);
+    let report = managed_sync_error_report(&run_json(&new_args));
+    assert_eq!(
+        report["details"]["managed_code"],
+        serde_json::json!("REPOSITORY_NAME_INVALID"),
+        "{report}"
+    );
+    assert_eq!(
+        report["details"]["reason"],
+        serde_json::json!("reserved_prefix"),
+        "{report}"
+    );
+
+    // 4. The reason shown is the answer's `reason` field, whatever its other text says;
+    //    without that field no reason is guessed.
+    set_refusal(
+        400,
+        serde_json::json!({
+            "error": "REPOSITORY_NAME_INVALID",
+            "message": "reason=length",
+            "reason": "characters",
+        }),
+    );
+    let report = managed_sync_error_report(&run_json(&new_args));
+    assert_eq!(
+        report["details"]["reason"],
+        serde_json::json!("characters"),
+        "{report}"
+    );
+    let message = report["message"].as_str().expect("message");
+    assert!(
+        message.contains(
+            "(reason: characters; the name contains a character other than a-z, 0-9 and '-')"
+        ) && !message.contains("reason: length"),
+        "{message}"
+    );
+
+    set_refusal(
+        400,
+        serde_json::json!({ "error": "REPOSITORY_NAME_INVALID", "message": "reason=length" }),
+    );
+    let report = managed_sync_error_report(&run_json(&new_args));
+    assert_eq!(
+        report["details"]["managed_code"],
+        serde_json::json!("REPOSITORY_NAME_INVALID"),
+        "{report}"
+    );
+    assert!(report["details"].get("reason").is_none(), "{report}");
+    let message = report["message"].as_str().expect("message");
+    assert!(
+        message.contains("(the service gave no reason)") && !message.contains("reason: length"),
+        "{message}"
+    );
+
+    // No refusal created a repository or a session.
+    let st = fixture.state.lock().expect("lock");
+    assert!(st.repos.is_empty() && st.sessions.is_empty());
+}
+
 #[test]
 fn managed_sync_error_display_and_flag_separation_pins() {
     use reqwest::StatusCode;

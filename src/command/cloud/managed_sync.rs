@@ -98,7 +98,7 @@ pub struct ManagedSyncFlags {
     #[arg(long, value_name = "REPO_ID")]
     pub repo_id: Option<String>,
 
-    /// Display name for a newly created managed repository (required when --repo-id is omitted)
+    /// Name for a newly created managed repository: 1-63 characters of a-z, 0-9 and '-' (upper case is folded to lower case; required when --repo-id is omitted)
     #[arg(long, value_name = "NAME")]
     pub display_name: Option<String>,
 
@@ -687,6 +687,10 @@ fn classify_error_body(status: StatusCode, body: &[u8]) -> ManagedCloudError {
         .and_then(|e| e.reserved_bytes.as_ref())
         .and_then(sanitize_error_scalar);
 
+    // Kept apart from the flattened `detail` below for the codes that need the reason
+    // itself: text in `message` or `scope` must never be read as a reason.
+    let structured_reason = reason.clone();
+
     let mut metadata = Vec::new();
     let base = if let Some(msg) = message {
         if let Some(r) = reason {
@@ -716,7 +720,19 @@ fn classify_error_body(status: StatusCode, body: &[u8]) -> ManagedCloudError {
         (None, true) => format!("server returned HTTP {} ({code})", status.as_u16()),
     };
 
+    if is_repository_name_refusal_code(&code) {
+        return ManagedCloudError::RepositoryNameRefused {
+            code,
+            reason: structured_reason,
+            detail,
+        };
+    }
     classify_server_error(status, &code, &detail)
+}
+
+/// Whether `code` is one of the service's managed repository name refusals.
+fn is_repository_name_refusal_code(code: &str) -> bool {
+    matches!(code, "REPOSITORY_NAME_INVALID" | "REPOSITORY_NAME_TAKEN")
 }
 
 fn parse_retry_after_delay(headers: &header::HeaderMap, default_delay: Duration) -> Duration {
@@ -1326,7 +1342,9 @@ pub fn classify_server_error(status: StatusCode, code: &str, detail: &str) -> Ma
         | "RESULT_EXPIRED"
         | "LEASE_EXPIRED"
         | "LEASE_LIMIT"
-        | "CAPACITY_BUSY" => ManagedCloudError::OperationBlocked {
+        | "CAPACITY_BUSY"
+        | "REPOSITORY_NAME_INVALID"
+        | "REPOSITORY_NAME_TAKEN" => ManagedCloudError::OperationBlocked {
             code: code.to_string(),
             detail: detail.to_string(),
         },
@@ -1398,6 +1416,10 @@ pub struct ManagedSyncOutput {
     pub host: String,
     pub subject_id: String,
     pub repository_id: String,
+    /// Final (lower-case folded) name of the repository this run created. Absent when
+    /// the run updated, rebuilt or resumed an existing repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub incarnation: String,
     pub generation: String,
     pub upload_id: String,
@@ -1656,6 +1678,264 @@ fn resolve_protocol_handshake_for_profile(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Managed repository names
+// ---------------------------------------------------------------------------
+
+/// Longest managed repository name the service accepts, in characters.
+pub const MANAGED_REPOSITORY_NAME_MAX_CHARS: usize = 63;
+/// Prefix a managed repository name must not begin with.
+const MANAGED_REPOSITORY_NAME_RESERVED_PREFIX: &str = "xn--";
+/// The naming rule, worded once for every message that quotes it.
+const MANAGED_REPOSITORY_NAME_RULE: &str = "A repository name is 1 to 63 characters of a-z, 0-9 and '-', does not begin or end with '-', and does not begin with 'xn--' (upper-case A-Z is folded to lower case)";
+/// Longest prefix of a refused name echoed back in an error message, in characters.
+const MAX_ECHOED_NAME_CHARS: usize = 80;
+
+/// The part of the managed repository naming rule a name breaks.
+///
+/// [`Self::reason`] is the same token the service returns in the `reason` field of
+/// `REPOSITORY_NAME_INVALID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryNameViolation {
+    /// Empty, or longer than [`MANAGED_REPOSITORY_NAME_MAX_CHARS`].
+    Length,
+    /// Contains a character other than `a-z`, `0-9` and `-` after folding.
+    Characters,
+    /// Begins or ends with `-`.
+    HyphenEdge,
+    /// Begins with `xn--`.
+    ReservedPrefix,
+}
+
+impl RepositoryNameViolation {
+    /// Wire `reason` token for this violation.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Length => "length",
+            Self::Characters => "characters",
+            Self::HyphenEdge => "hyphen_edge",
+            Self::ReservedPrefix => "reserved_prefix",
+        }
+    }
+
+    /// Parse a wire `reason` token; unknown tokens yield `None`.
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "length" => Some(Self::Length),
+            "characters" => Some(Self::Characters),
+            "hyphen_edge" => Some(Self::HyphenEdge),
+            "reserved_prefix" => Some(Self::ReservedPrefix),
+            _ => None,
+        }
+    }
+
+    /// One-clause description of the broken part of the rule, independent of any input.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Length => "the name is empty or longer than 63 characters",
+            Self::Characters => "the name contains a character other than a-z, 0-9 and '-'",
+            Self::HyphenEdge => "the name begins or ends with '-'",
+            Self::ReservedPrefix => "the name begins with the reserved prefix 'xn--'",
+        }
+    }
+}
+
+/// Length of a name as the service measures it: UTF-16 code units. For every name made
+/// of the allowed characters this is the number of characters.
+fn repository_name_length(name: &str) -> usize {
+    name.encode_utf16().count()
+}
+
+/// Fold ASCII `A`-`Z` to lower case (no trimming, no other transformation) and check the
+/// result against the managed repository naming rule.
+///
+/// Returns the folded name, which is the spelling the service stores, or the first part
+/// of the rule the name breaks. The order (length, characters, edge hyphen, reserved
+/// prefix) and the length unit are the service's, so both sides give the same reason.
+pub fn normalize_managed_repository_name(raw: &str) -> Result<String, RepositoryNameViolation> {
+    let folded = raw.to_ascii_lowercase();
+    let length = repository_name_length(&folded);
+    if length == 0 || length > MANAGED_REPOSITORY_NAME_MAX_CHARS {
+        return Err(RepositoryNameViolation::Length);
+    }
+    if !folded
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(RepositoryNameViolation::Characters);
+    }
+    if folded.starts_with('-') || folded.ends_with('-') {
+        return Err(RepositoryNameViolation::HyphenEdge);
+    }
+    if folded.starts_with(MANAGED_REPOSITORY_NAME_RESERVED_PREFIX) {
+        return Err(RepositoryNameViolation::ReservedPrefix);
+    }
+    Ok(folded)
+}
+
+/// Derive one usable spelling from a refused name: fold to lower case, replace every
+/// other character with `-`, collapse hyphen runs, drop edge hyphens and cut to
+/// [`MANAGED_REPOSITORY_NAME_MAX_CHARS`].
+///
+/// Returns `None` when nothing usable is left (for example a name made only of
+/// punctuation). A returned name always satisfies the naming rule.
+pub fn suggest_managed_repository_name(raw: &str) -> Option<String> {
+    let mut candidate = String::new();
+    for c in raw.chars() {
+        // One extra character is enough to know the cut below is needed.
+        if candidate.len() > MANAGED_REPOSITORY_NAME_MAX_CHARS {
+            break;
+        }
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            candidate.push(c);
+        } else if !candidate.is_empty() && !candidate.ends_with('-') {
+            // Collapses runs (so no `xn--` prefix survives) and never leads with `-`.
+            candidate.push('-');
+        }
+    }
+    // `candidate` is pure ASCII, so byte length equals character count.
+    candidate.truncate(MANAGED_REPOSITORY_NAME_MAX_CHARS);
+    let candidate = candidate.trim_end_matches('-');
+    normalize_managed_repository_name(candidate).ok()
+}
+
+/// Render a user-supplied value for an error message: escaped, single-quoted and bounded.
+fn quote_for_message(raw: &str) -> String {
+    let mut shown: String = raw
+        .chars()
+        .take(MAX_ECHOED_NAME_CHARS)
+        .flat_map(char::escape_debug)
+        .collect();
+    if raw.chars().count() > MAX_ECHOED_NAME_CHARS {
+        shown.push_str("...");
+    }
+    format!("'{shown}'")
+}
+
+/// Describe how `raw` breaks the rule, naming the offending length, character or edge.
+fn describe_repository_name_violation(raw: &str, violation: RepositoryNameViolation) -> String {
+    match violation {
+        RepositoryNameViolation::Length => {
+            let length = repository_name_length(raw);
+            if length == 0 {
+                "the name is empty".to_string()
+            } else if raw.is_ascii() {
+                format!(
+                    "the name is {length} characters long and the limit is {MANAGED_REPOSITORY_NAME_MAX_CHARS}"
+                )
+            } else {
+                // The service measures UTF-16 code units, which is not a character count
+                // for this input, so no number is printed.
+                format!(
+                    "the name is too long; the limit is {MANAGED_REPOSITORY_NAME_MAX_CHARS} characters"
+                )
+            }
+        }
+        RepositoryNameViolation::Characters => {
+            let offending = raw.chars().find(|c| {
+                let c = c.to_ascii_lowercase();
+                !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            });
+            match offending {
+                Some(c) => format!("the character '{}' is not allowed", c.escape_debug()),
+                None => violation.summary().to_string(),
+            }
+        }
+        RepositoryNameViolation::HyphenEdge => match (raw.starts_with('-'), raw.ends_with('-')) {
+            (true, true) => "the name begins and ends with '-'".to_string(),
+            (true, false) => "the name begins with '-'".to_string(),
+            (false, true) => "the name ends with '-'".to_string(),
+            (false, false) => violation.summary().to_string(),
+        },
+        RepositoryNameViolation::ReservedPrefix => violation.summary().to_string(),
+    }
+}
+
+/// Build the local refusal for a `--display-name` that breaks the naming rule.
+fn invalid_repository_name_error(
+    raw: &str,
+    violation: RepositoryNameViolation,
+) -> ManagedCloudError {
+    let fix = match suggest_managed_repository_name(raw) {
+        Some(suggestion) => format!("Try --display-name {suggestion}"),
+        None => "No usable name can be derived from this input; pass a --display-name that follows the rule, for example my-repo".to_string(),
+    };
+    ManagedCloudError::InvalidRepositoryName {
+        reason: violation.reason().to_string(),
+        detail: format!(
+            "invalid --display-name {}: {} (reason: {}). {MANAGED_REPOSITORY_NAME_RULE}. {fix}",
+            quote_for_message(raw),
+            describe_repository_name_violation(raw, violation),
+            violation.reason(),
+        ),
+    }
+}
+
+/// Turn the service's repository-name refusals of an `open` request into messages that
+/// say what to do next, keeping the machine code. Every other error passes through.
+///
+/// `new_name` is the folded name sent when this run creates a repository;
+/// `rebuild_repo_id` is `--repo-id` when the run targets an existing repository, whose
+/// stored name the service reuses and the client never sends.
+fn explain_repository_name_refusal(
+    err: ManagedCloudError,
+    subject: &str,
+    new_name: Option<&str>,
+    rebuild_repo_id: Option<&str>,
+) -> ManagedCloudError {
+    // `reason` is the answer's own `reason` field; the flattened detail text is not read.
+    let (code, reason) = match err {
+        ManagedCloudError::RepositoryNameRefused { code, reason, .. } => (code, reason),
+        other => return other,
+    };
+    let subject = quote_for_message(subject);
+    let explained = if code == "REPOSITORY_NAME_TAKEN" {
+        match (rebuild_repo_id, new_name) {
+            (Some(repo_id), _) => format!(
+                "the stored name of repository {} is now used by another repository of subject {subject}. A rebuild keeps the stored name and cannot change it: retry after that other repository has been deleted and its release has completed, or keep using that other repository",
+                quote_for_message(repo_id)
+            ),
+            (None, Some(name)) => format!(
+                "another repository of subject {subject} that is not released already uses the name {} (names are compared after lower-casing). Pass a different --display-name, or delete that repository and retry after its release has completed",
+                quote_for_message(name)
+            ),
+            (None, None) => format!(
+                "another repository of subject {subject} that is not released already uses this name. Pass a different --display-name, or delete that repository and retry after its release has completed"
+            ),
+        }
+    } else {
+        let reason = match reason.as_deref() {
+            None => "the service gave no reason".to_string(),
+            Some(token) => match RepositoryNameViolation::from_reason(token) {
+                Some(violation) => {
+                    format!("reason: {}; {}", violation.reason(), violation.summary())
+                }
+                None => format!(
+                    "reason: {}, which this version of Libra does not know",
+                    quote_for_message(token)
+                ),
+            },
+        };
+        match (rebuild_repo_id, new_name) {
+            (Some(repo_id), _) => format!(
+                "the service refused the stored name of repository {} ({reason}). {MANAGED_REPOSITORY_NAME_RULE}. A rebuild keeps the stored name and cannot change it: create a new repository with a --display-name that follows the rule instead",
+                quote_for_message(repo_id)
+            ),
+            (None, name) => format!(
+                "the service refused the repository name{} ({reason}). {MANAGED_REPOSITORY_NAME_RULE}. Pass a --display-name that follows the rule; if this name already does, the service applies a rule this version of Libra does not know: upgrade Libra and retry",
+                name.map(|n| format!(" {}", quote_for_message(n)))
+                    .unwrap_or_default()
+            ),
+        }
+    };
+    ManagedCloudError::RepositoryNameRefused {
+        code,
+        reason,
+        detail: explained,
+    }
+}
+
 /// Validate arguments for `libra cloud sync --managed --abort-upload-id <UPLOAD_ID>`.
 pub fn validate_managed_abort_args(flags: &ManagedSyncFlags) -> ManagedResult<String> {
     if flags.clear_self_managed_metadata_cache {
@@ -1685,7 +1965,10 @@ pub fn validate_managed_abort_args(flags: &ManagedSyncFlags) -> ManagedResult<St
     Ok(abort_id.to_string())
 }
 
-fn validate_managed_sync_args(flags: &ManagedSyncFlags) -> ManagedResult<()> {
+/// Validate the flags of an upload run. Returns the folded name of the repository this
+/// run creates (`--display-name` without `--repo-id`), or `None` for a run that targets
+/// an existing repository or resumes a session.
+fn validate_managed_sync_args(flags: &ManagedSyncFlags) -> ManagedResult<Option<String>> {
     if flags.clear_self_managed_metadata_cache {
         return Err(ManagedCloudError::InvalidArguments(
             "--clear-self-managed-metadata-cache applies only to self-managed `libra cloud sync`, not `--managed`"
@@ -1708,7 +1991,7 @@ fn validate_managed_sync_args(flags: &ManagedSyncFlags) -> ManagedResult<()> {
                 "--display-name cannot be combined with --resume-upload-id".to_string(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     let Some(ref subject) = flags.subject else {
         return Err(ManagedCloudError::InvalidArguments(
@@ -1721,23 +2004,24 @@ fn validate_managed_sync_args(flags: &ManagedSyncFlags) -> ManagedResult<()> {
         ));
     }
     if flags.repo_id.is_none() {
-        if flags
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
+        // Only an absent flag is "missing": every value that was passed, an empty or
+        // blank one included, is judged by the naming rule below.
+        let Some(raw_name) = flags.display_name.as_deref() else {
             return Err(ManagedCloudError::InvalidArguments(
                 "provide --display-name <NAME> when creating a new managed repository, or pass --repo-id and --incarnation for an existing repository"
                     .to_string(),
             ));
-        }
+        };
         if flags.incarnation.is_some() || flags.base_generation.is_some() {
             return Err(ManagedCloudError::InvalidArguments(
                 "--incarnation and --base-generation require --repo-id".to_string(),
             ));
         }
+        // Checked here, before any snapshot capture or network request, so a name the
+        // service would refuse never costs a capture. The name is not trimmed.
+        let folded = normalize_managed_repository_name(raw_name)
+            .map_err(|violation| invalid_repository_name_error(raw_name, violation))?;
+        return Ok(Some(folded));
     } else {
         if flags.display_name.is_some() {
             return Err(ManagedCloudError::InvalidArguments(
@@ -1750,7 +2034,7 @@ fn validate_managed_sync_args(flags: &ManagedSyncFlags) -> ManagedResult<()> {
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Strictly parse a canonical non-negative decimal wire integer (no leading `+`/`-`,
@@ -2387,7 +2671,8 @@ pub async fn run_managed_abort(flags: &ManagedSyncFlags) -> ManagedResult<Manage
 
 /// Perform full managed snapshot upload/sync (CS-11).
 pub async fn run_managed_sync(flags: &ManagedSyncFlags) -> ManagedResult<ManagedSyncOutput> {
-    validate_managed_sync_args(flags)?;
+    // Folded name of the repository this run creates; `None` for updates, rebuilds and resumes.
+    let new_repository_name = validate_managed_sync_args(flags)?;
 
     // 1. Connect to the managed storage server.
     let client = ManagedStorageClient::connect(flags.effective_host()).await?;
@@ -2598,6 +2883,7 @@ pub async fn run_managed_sync(flags: &ManagedSyncFlags) -> ManagedResult<Managed
                     host: client.origin().to_string(),
                     subject_id: parsed.subject_id,
                     repository_id: parsed.repository_id,
+                    display_name: None,
                     incarnation: parsed.incarnation,
                     generation: parsed.generation,
                     upload_id: inspected.upload_id,
@@ -2730,11 +3016,15 @@ pub async fn run_managed_sync(flags: &ManagedSyncFlags) -> ManagedResult<Managed
                 },
             );
         } else {
+            // Send the folded spelling: it is the one the service stores and compares.
+            let name = new_repository_name.as_deref().ok_or_else(|| {
+                ManagedCloudError::InvalidArguments(
+                    "provide --display-name <NAME> when creating a new managed repository"
+                        .to_string(),
+                )
+            })?;
             open_body.insert("repository_id".into(), serde_json::Value::Null);
-            open_body.insert(
-                "display_name".into(),
-                serde_json::json!(flags.display_name.as_deref().unwrap_or("repository")),
-            );
+            open_body.insert("display_name".into(), serde_json::json!(name));
             open_body.insert("incarnation".into(), serde_json::Value::Null);
             open_body.insert("base_generation".into(), serde_json::Value::Null);
         }
@@ -2765,7 +3055,15 @@ pub async fn run_managed_sync(flags: &ManagedSyncFlags) -> ManagedResult<Managed
         let open_ctx = format!("idempotency_key={open_key}");
         let (open_status, val) = client
             .post_json_idempotent("sessions", &serde_json::Value::Object(open_body), &open_ctx)
-            .await?;
+            .await
+            .map_err(|err| {
+                explain_repository_name_refusal(
+                    err,
+                    &subject,
+                    new_repository_name.as_deref(),
+                    flags.repo_id.as_deref(),
+                )
+            })?;
         if open_status != StatusCode::OK && open_status != StatusCode::CREATED {
             return Err(ManagedCloudError::ProtocolUnsupported(format!(
                 "PROTOCOL_UNSUPPORTED: open session returned unexpected HTTP {} status",
@@ -3695,6 +3993,7 @@ pub async fn run_managed_sync(flags: &ManagedSyncFlags) -> ManagedResult<Managed
         host: client.origin().to_string(),
         subject_id,
         repository_id,
+        display_name: new_repository_name,
         incarnation,
         generation,
         upload_id,
@@ -4046,6 +4345,9 @@ pub async fn execute_managed_sync(
             result.repository_id, result.incarnation, result.generation
         );
         println!("  Subject:       {}", result.subject_id);
+        if let Some(ref name) = result.display_name {
+            println!("  Name:          {name}");
+        }
         println!(
             "  Profile:       {} (rev {})",
             result.profile_id, result.profile_revision
@@ -4371,6 +4673,591 @@ mod tests {
             validate_managed_abort_args(&with_cache),
             Err(ManagedCloudError::InvalidArguments(_))
         ));
+    }
+
+    fn new_repository_flags(display_name: &str) -> ManagedSyncFlags {
+        ManagedSyncFlags {
+            managed: true,
+            host: None,
+            subject: Some("subj-1".to_string()),
+            repo_id: None,
+            display_name: Some(display_name.to_string()),
+            incarnation: None,
+            base_generation: None,
+            capture_mode: None,
+            external_writes_stopped: false,
+            atomic_source: None,
+            profile: None,
+            protocol_digest: None,
+            policy_revision: None,
+            profile_revision: None,
+            chunk_size: None,
+            resume_upload_id: None,
+            abort_upload_id: None,
+            idempotency_key: None,
+            clear_self_managed_metadata_cache: false,
+        }
+    }
+
+    #[test]
+    fn managed_repository_name_normalization_folds_and_reports_first_violation() {
+        let longest = "a".repeat(MANAGED_REPOSITORY_NAME_MAX_CHARS);
+        for (raw, folded) in [
+            ("a", "a"),
+            ("0", "0"),
+            ("my-repo", "my-repo"),
+            ("My-Repo", "my-repo"),
+            ("ABC-123", "abc-123"),
+            ("a--b", "a--b"),
+            ("xn-repo", "xn-repo"),
+            ("x--n", "x--n"),
+            (longest.as_str(), longest.as_str()),
+        ] {
+            assert_eq!(
+                normalize_managed_repository_name(raw).as_deref(),
+                Ok(folded),
+                "{raw:?}"
+            );
+        }
+
+        let too_long = "a".repeat(MANAGED_REPOSITORY_NAME_MAX_CHARS + 1);
+        let astral = "\u{1f600}".repeat(32);
+        let blank_too_long = " ".repeat(MANAGED_REPOSITORY_NAME_MAX_CHARS + 1);
+        let wide_blank_too_long = "\u{3000}".repeat(MANAGED_REPOSITORY_NAME_MAX_CHARS + 1);
+        for (raw, violation) in [
+            ("", RepositoryNameViolation::Length),
+            (too_long.as_str(), RepositoryNameViolation::Length),
+            ("my_repo", RepositoryNameViolation::Characters),
+            ("my repo", RepositoryNameViolation::Characters),
+            // No trimming: surrounding whitespace is an invalid character.
+            (" my-repo", RepositoryNameViolation::Characters),
+            ("my-repo\n", RepositoryNameViolation::Characters),
+            ("my.repo", RepositoryNameViolation::Characters),
+            // Blank values are ordinary names that break the rule.
+            ("   ", RepositoryNameViolation::Characters),
+            ("\t\n", RepositoryNameViolation::Characters),
+            ("\u{3000}\u{2003}", RepositoryNameViolation::Characters),
+            (blank_too_long.as_str(), RepositoryNameViolation::Length),
+            (
+                wide_blank_too_long.as_str(),
+                RepositoryNameViolation::Length,
+            ),
+            // Only ASCII A-Z is folded; other letters stay invalid.
+            ("r\u{e9}po", RepositoryNameViolation::Characters),
+            ("\u{4ed3}\u{5e93}", RepositoryNameViolation::Characters),
+            // Length is measured as the service does (UTF-16 code units): 32 characters
+            // outside the BMP are 64 units, so the reason is the length, not the characters.
+            (astral.as_str(), RepositoryNameViolation::Length),
+            ("-repo", RepositoryNameViolation::HyphenEdge),
+            ("repo-", RepositoryNameViolation::HyphenEdge),
+            ("-", RepositoryNameViolation::HyphenEdge),
+            ("xn--repo", RepositoryNameViolation::ReservedPrefix),
+            // The prefix is checked after folding.
+            ("XN--Repo", RepositoryNameViolation::ReservedPrefix),
+            ("xn--", RepositoryNameViolation::HyphenEdge),
+        ] {
+            assert_eq!(
+                normalize_managed_repository_name(raw),
+                Err(violation),
+                "{raw:?}"
+            );
+        }
+
+        for violation in [
+            RepositoryNameViolation::Length,
+            RepositoryNameViolation::Characters,
+            RepositoryNameViolation::HyphenEdge,
+            RepositoryNameViolation::ReservedPrefix,
+        ] {
+            assert_eq!(
+                RepositoryNameViolation::from_reason(violation.reason()),
+                Some(violation)
+            );
+        }
+        assert_eq!(RepositoryNameViolation::from_reason("other"), None);
+    }
+
+    #[test]
+    fn managed_repository_name_suggestion_is_derived_from_input_and_always_valid() {
+        for (raw, suggestion) in [
+            ("My_Repo!", Some("my-repo")),
+            ("  my   repo  ", Some("my-repo")),
+            ("-repo-", Some("repo")),
+            ("xn--repo", Some("xn-repo")),
+            ("a__--__b", Some("a-b")),
+            ("Caf\u{e9} Notes", Some("caf-notes")),
+            ("release/2026.12", Some("release-2026-12")),
+            ("---", None),
+            ("", None),
+            ("\u{4ed3}\u{5e93}", None),
+        ] {
+            assert_eq!(
+                suggest_managed_repository_name(raw).as_deref(),
+                suggestion,
+                "{raw:?}"
+            );
+        }
+
+        // Cut to the limit, then drop a hyphen the cut left at the end.
+        let long = format!("{}-{}", "a".repeat(62), "b".repeat(40));
+        assert_eq!(suggest_managed_repository_name(&long), Some("a".repeat(62)));
+        let long_plain = "Z".repeat(200);
+        assert_eq!(
+            suggest_managed_repository_name(&long_plain),
+            Some("z".repeat(MANAGED_REPOSITORY_NAME_MAX_CHARS))
+        );
+
+        for raw in [
+            "My_Repo!",
+            "xn--repo",
+            "-a-",
+            "A B C",
+            long.as_str(),
+            long_plain.as_str(),
+            "tab\there",
+        ] {
+            let suggestion = suggest_managed_repository_name(raw).expect("usable spelling");
+            assert_eq!(
+                normalize_managed_repository_name(&suggestion),
+                Ok(suggestion.clone()),
+                "suggestion for {raw:?} must already be valid and folded"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_managed_sync_args_folds_and_refuses_repository_name() {
+        assert_eq!(
+            validate_managed_sync_args(&new_repository_flags("My-Repo")),
+            Ok(Some("my-repo".to_string()))
+        );
+
+        let rule = "A repository name is 1 to 63 characters of a-z, 0-9 and '-', does not begin or end with '-', and does not begin with 'xn--' (upper-case A-Z is folded to lower case)";
+        let too_long = "a".repeat(64);
+        for (raw, expected) in [
+            (
+                "My_Repo!".to_string(),
+                format!(
+                    "invalid --display-name 'My_Repo!': the character '_' is not allowed (reason: characters). {rule}. Try --display-name my-repo"
+                ),
+            ),
+            (
+                too_long.clone(),
+                format!(
+                    "invalid --display-name '{too_long}': the name is 64 characters long and the limit is 63 (reason: length). {rule}. Try --display-name {}",
+                    "a".repeat(63)
+                ),
+            ),
+            (
+                "-repo-".to_string(),
+                format!(
+                    "invalid --display-name '-repo-': the name begins and ends with '-' (reason: hyphen_edge). {rule}. Try --display-name repo"
+                ),
+            ),
+            (
+                "repo-".to_string(),
+                format!(
+                    "invalid --display-name 'repo-': the name ends with '-' (reason: hyphen_edge). {rule}. Try --display-name repo"
+                ),
+            ),
+            (
+                "XN--Repo".to_string(),
+                format!(
+                    "invalid --display-name 'XN--Repo': the name begins with the reserved prefix 'xn--' (reason: reserved_prefix). {rule}. Try --display-name xn-repo"
+                ),
+            ),
+            (
+                "!!!".to_string(),
+                format!(
+                    "invalid --display-name '!!!': the character '!' is not allowed (reason: characters). {rule}. No usable name can be derived from this input; pass a --display-name that follows the rule, for example my-repo"
+                ),
+            ),
+        ] {
+            let err = validate_managed_sync_args(&new_repository_flags(&raw))
+                .expect_err("invalid name must be refused");
+            assert!(
+                matches!(err, ManagedCloudError::InvalidRepositoryName { .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.to_string(), expected);
+        }
+
+        // The refusal carries the reason as a value of its own, next to the message.
+        assert_eq!(
+            validate_managed_sync_args(&new_repository_flags("-repo-")),
+            Err(ManagedCloudError::InvalidRepositoryName {
+                reason: "hyphen_edge".to_string(),
+                detail: format!(
+                    "invalid --display-name '-repo-': the name begins and ends with '-' (reason: hyphen_edge). {rule}. Try --display-name repo"
+                ),
+            })
+        );
+
+        // Control characters and very long names are echoed escaped and bounded.
+        let hostile = format!("a\u{1b}[31m{}", "b".repeat(200));
+        let msg = validate_managed_sync_args(&new_repository_flags(&hostile))
+            .expect_err("long hostile name must be refused")
+            .to_string();
+        assert!(!msg.contains('\u{1b}'), "{msg}");
+        assert!(msg.contains("'a\\u{1b}[31m"), "{msg}");
+        assert!(msg.contains("...'"), "{msg}");
+        assert!(msg.contains("(reason: length)"), "{msg}");
+
+        // Runs that do not create a repository carry no name.
+        let mut update = new_repository_flags("ignored");
+        update.display_name = None;
+        update.repo_id = Some("r1-testrepo".to_string());
+        update.incarnation = Some(1);
+        assert_eq!(validate_managed_sync_args(&update), Ok(None));
+    }
+
+    #[test]
+    fn validate_managed_sync_args_judges_blank_repository_name_by_the_rule() {
+        let rule = "A repository name is 1 to 63 characters of a-z, 0-9 and '-', does not begin or end with '-', and does not begin with 'xn--' (upper-case A-Z is folded to lower case)";
+        let no_fix = "No usable name can be derived from this input; pass a --display-name that follows the rule, for example my-repo";
+
+        // Only an absent flag is "missing".
+        let mut absent = new_repository_flags("unused");
+        absent.display_name = None;
+        let err = validate_managed_sync_args(&absent).expect_err("absent name must be refused");
+        assert!(
+            matches!(err, ManagedCloudError::InvalidArguments(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "provide --display-name <NAME> when creating a new managed repository, or pass --repo-id and --incarnation for an existing repository"
+        );
+
+        // Every value that was passed goes through the rule: it reports the rule, a
+        // reason and a usable example, never the "flag missing" message.
+        let blank_too_long = " ".repeat(64);
+        let wide_blank_too_long = "\u{3000}".repeat(64);
+        assert_eq!(wide_blank_too_long.encode_utf16().count(), 64);
+        for (raw, reason, problem) in [
+            ("", "length", "the name is empty".to_string()),
+            (
+                " ",
+                "characters",
+                "the character ' ' is not allowed".to_string(),
+            ),
+            (
+                "   ",
+                "characters",
+                "the character ' ' is not allowed".to_string(),
+            ),
+            (
+                "\t\n",
+                "characters",
+                "the character '\\t' is not allowed".to_string(),
+            ),
+            (
+                "\u{3000}\u{2003}",
+                "characters",
+                format!(
+                    "the character '{}' is not allowed",
+                    '\u{3000}'.escape_debug()
+                ),
+            ),
+            (
+                "\u{a0}",
+                "characters",
+                format!("the character '{}' is not allowed", '\u{a0}'.escape_debug()),
+            ),
+            (
+                blank_too_long.as_str(),
+                "length",
+                "the name is 64 characters long and the limit is 63".to_string(),
+            ),
+            (
+                wide_blank_too_long.as_str(),
+                "length",
+                "the name is too long; the limit is 63 characters".to_string(),
+            ),
+        ] {
+            let err = validate_managed_sync_args(&new_repository_flags(raw))
+                .expect_err("blank name must be refused");
+            assert!(
+                matches!(
+                    err,
+                    ManagedCloudError::InvalidRepositoryName { reason: ref r, .. } if r == reason
+                ),
+                "{raw:?}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with("invalid --display-name '"),
+                "{raw:?}: {msg}"
+            );
+            assert!(
+                msg.ends_with(&format!(
+                    "': {problem} (reason: {reason}). {rule}. {no_fix}"
+                )),
+                "{raw:?}: {msg}"
+            );
+            assert!(!msg.contains("provide --display-name"), "{raw:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn repository_name_length_message_prints_a_count_only_for_ascii_input() {
+        let rule = "A repository name is 1 to 63 characters of a-z, 0-9 and '-', does not begin or end with '-', and does not begin with 'xn--' (upper-case A-Z is folded to lower case)";
+
+        let ascii = "a".repeat(70);
+        let msg = validate_managed_sync_args(&new_repository_flags(&ascii))
+            .expect_err("too long")
+            .to_string();
+        assert!(
+            msg.contains(": the name is 70 characters long and the limit is 63 (reason: length). "),
+            "{msg}"
+        );
+
+        // 32 characters outside the BMP are 64 UTF-16 units: too long for the service,
+        // but neither 64 nor 32 is printed as a number of characters.
+        let astral = "\u{1f600}".repeat(32);
+        // One accented letter and 63 letters: 64 units and 64 characters, still no count.
+        let accented = format!("\u{e9}{}", "a".repeat(63));
+        for (raw, fix) in [
+            (
+                astral.as_str(),
+                "No usable name can be derived from this input; pass a --display-name that follows the rule, for example my-repo".to_string(),
+            ),
+            (
+                accented.as_str(),
+                format!("Try --display-name {}", "a".repeat(63)),
+            ),
+        ] {
+            let err = validate_managed_sync_args(&new_repository_flags(raw)).expect_err("too long");
+            assert!(
+                matches!(
+                    err,
+                    ManagedCloudError::InvalidRepositoryName { ref reason, .. } if reason == "length"
+                ),
+                "{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.ends_with(&format!(
+                    "': the name is too long; the limit is 63 characters (reason: length). {rule}. {fix}"
+                )),
+                "{msg}"
+            );
+            assert!(!msg.contains("characters long"), "{msg}");
+            assert!(!msg.contains("64") && !msg.contains("32"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn repository_name_refusals_are_explained_and_keep_machine_code() {
+        let rule = "A repository name is 1 to 63 characters of a-z, 0-9 and '-', does not begin or end with '-', and does not begin with 'xn--' (upper-case A-Z is folded to lower case)";
+        let refused_with = |err: &ManagedCloudError, want_code: &str, want_reason: Option<&str>| {
+            matches!(
+                err,
+                ManagedCloudError::RepositoryNameRefused { code, reason, .. }
+                    if code == want_code && reason.as_deref() == want_reason
+            )
+        };
+
+        let taken = || {
+            classify_error_body(
+                StatusCode::CONFLICT,
+                br#"{"error":"REPOSITORY_NAME_TAKEN"}"#,
+            )
+        };
+        let new_taken = explain_repository_name_refusal(taken(), "subj-1", Some("my-repo"), None);
+        assert!(
+            refused_with(&new_taken, "REPOSITORY_NAME_TAKEN", None),
+            "{new_taken:?}"
+        );
+        assert_eq!(
+            new_taken.to_string(),
+            "REPOSITORY_NAME_TAKEN: another repository of subject 'subj-1' that is not released already uses the name 'my-repo' (names are compared after lower-casing). Pass a different --display-name, or delete that repository and retry after its release has completed"
+        );
+
+        let rebuild_taken =
+            explain_repository_name_refusal(taken(), "subj-1", None, Some("r7-testrepo"));
+        assert!(
+            refused_with(&rebuild_taken, "REPOSITORY_NAME_TAKEN", None),
+            "{rebuild_taken:?}"
+        );
+        assert_eq!(
+            rebuild_taken.to_string(),
+            "REPOSITORY_NAME_TAKEN: the stored name of repository 'r7-testrepo' is now used by another repository of subject 'subj-1'. A rebuild keeps the stored name and cannot change it: retry after that other repository has been deleted and its release has completed, or keep using that other repository"
+        );
+
+        let invalid = explain_repository_name_refusal(
+            classify_error_body(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"REPOSITORY_NAME_INVALID","reason":"reserved_prefix"}"#,
+            ),
+            "subj-1",
+            Some("my-repo"),
+            None,
+        );
+        assert!(
+            refused_with(&invalid, "REPOSITORY_NAME_INVALID", Some("reserved_prefix")),
+            "{invalid:?}"
+        );
+        assert_eq!(
+            invalid.to_string(),
+            format!(
+                "REPOSITORY_NAME_INVALID: the service refused the repository name 'my-repo' (reason: reserved_prefix; the name begins with the reserved prefix 'xn--'). {rule}. Pass a --display-name that follows the rule; if this name already does, the service applies a rule this version of Libra does not know: upgrade Libra and retry"
+            )
+        );
+
+        let rebuild_invalid = explain_repository_name_refusal(
+            classify_error_body(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"REPOSITORY_NAME_INVALID","reason":"characters"}"#,
+            ),
+            "subj-1",
+            None,
+            Some("r7-testrepo"),
+        );
+        assert_eq!(
+            rebuild_invalid.to_string(),
+            format!(
+                "REPOSITORY_NAME_INVALID: the service refused the stored name of repository 'r7-testrepo' (reason: characters; the name contains a character other than a-z, 0-9 and '-'). {rule}. A rebuild keeps the stored name and cannot change it: create a new repository with a --display-name that follows the rule instead"
+            )
+        );
+
+        // Every other error passes through untouched.
+        let other = classify_error_body(StatusCode::CONFLICT, br#"{"error":"BASE_CHANGED"}"#);
+        assert!(
+            matches!(other, ManagedCloudError::OperationBlocked { .. }),
+            "{other:?}"
+        );
+        assert_eq!(
+            explain_repository_name_refusal(other.clone(), "subj-1", Some("my-repo"), None),
+            other
+        );
+        let network = ManagedCloudError::Network("POST sessions failed".to_string());
+        assert_eq!(
+            explain_repository_name_refusal(network.clone(), "subj-1", Some("my-repo"), None),
+            network
+        );
+    }
+
+    #[test]
+    fn repository_name_refusal_reason_is_the_reason_field_never_free_text() {
+        let explain = |body: &[u8]| {
+            explain_repository_name_refusal(
+                classify_error_body(StatusCode::BAD_REQUEST, body),
+                "subj-1",
+                Some("my-repo"),
+                None,
+            )
+        };
+        let reason_of = |err: &ManagedCloudError| match err {
+            ManagedCloudError::RepositoryNameRefused { reason, .. } => reason.clone(),
+            other => panic!("expected a name refusal, got {other:?}"),
+        };
+
+        // Unexplained, the classified error keeps the flattened text it always had and
+        // carries the reason field next to it.
+        assert_eq!(
+            classify_error_body(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"REPOSITORY_NAME_INVALID","message":"bad name","reason":"hyphen_edge"}"#,
+            ),
+            ManagedCloudError::RepositoryNameRefused {
+                code: "REPOSITORY_NAME_INVALID".to_string(),
+                reason: Some("hyphen_edge".to_string()),
+                detail: "bad name (reason=hyphen_edge)".to_string(),
+            }
+        );
+
+        // No `reason` field: nothing is guessed.
+        let no_reason = explain(br#"{"error":"REPOSITORY_NAME_INVALID"}"#);
+        assert_eq!(reason_of(&no_reason), None);
+        let msg = no_reason.to_string();
+        assert!(
+            msg.starts_with(
+                "REPOSITORY_NAME_INVALID: the service refused the repository name 'my-repo' (the service gave no reason). A repository name is 1 to 63 characters"
+            ),
+            "{msg}"
+        );
+
+        // `message` says one reason, the `reason` field another: the field wins.
+        let conflicting = explain(
+            br#"{"error":"REPOSITORY_NAME_INVALID","message":"reason=length","reason":"characters"}"#,
+        );
+        assert_eq!(reason_of(&conflicting).as_deref(), Some("characters"));
+        let msg = conflicting.to_string();
+        assert!(
+            msg.contains(
+                "(reason: characters; the name contains a character other than a-z, 0-9 and '-')"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("reason: length"), "{msg}");
+        assert!(!msg.contains("empty or longer"), "{msg}");
+
+        // Reason-shaped text in `message` and `scope` without a `reason` field selects nothing.
+        let free_text_only = explain(
+            br#"{"error":"REPOSITORY_NAME_INVALID","message":"reason=length","scope":"reason=hyphen_edge"}"#,
+        );
+        assert_eq!(reason_of(&free_text_only), None);
+        let msg = free_text_only.to_string();
+        assert!(msg.contains("(the service gave no reason)"), "{msg}");
+        assert!(
+            !msg.contains("reason: length") && !msg.contains("reason: hyphen_edge"),
+            "{msg}"
+        );
+
+        // A reason this version does not know is shown as given, with no summary.
+        let unknown = explain(br#"{"error":"REPOSITORY_NAME_INVALID","reason":"future_rule"}"#);
+        assert_eq!(reason_of(&unknown).as_deref(), Some("future_rule"));
+        assert!(
+            unknown
+                .to_string()
+                .contains("(reason: 'future_rule', which this version of Libra does not know)"),
+            "{unknown}"
+        );
+
+        // The code decides, not the HTTP status.
+        assert!(matches!(
+            classify_error_body(
+                StatusCode::NOT_FOUND,
+                br#"{"error":"REPOSITORY_NAME_TAKEN"}"#
+            ),
+            ManagedCloudError::RepositoryNameRefused { ref code, reason: None, .. }
+                if code == "REPOSITORY_NAME_TAKEN"
+        ));
+    }
+
+    #[test]
+    fn managed_sync_output_repository_name_field_is_optional_on_the_wire() {
+        let without_name = serde_json::json!({
+            "host": "https://127.0.0.1:4443",
+            "subject_id": "subj-1",
+            "repository_id": "r1-testrepo",
+            "incarnation": "1",
+            "generation": "2",
+            "upload_id": "upload-1",
+            "seal_id": "seal-1",
+            "manifest_root": "root",
+            "profile_id": "repository-v1",
+            "profile_revision": "1",
+            "chunks_uploaded": 0,
+            "chunks_reused": 1,
+            "pages_uploaded": 0,
+            "pages_reused": 1,
+            "logical_bytes": 10,
+            "completed_at": null,
+            "replayed": false,
+        });
+        let mut output: ManagedSyncOutput =
+            serde_json::from_value(without_name).expect("display_name may be absent");
+        assert_eq!(output.display_name, None);
+        let encoded = serde_json::to_value(&output).expect("encode");
+        assert!(encoded.get("display_name").is_none(), "{encoded}");
+
+        output.display_name = Some("my-repo".to_string());
+        let encoded = serde_json::to_value(&output).expect("encode");
+        assert_eq!(encoded["display_name"], serde_json::json!("my-repo"));
+        let decoded: ManagedSyncOutput = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(decoded.display_name.as_deref(), Some("my-repo"));
     }
 
     #[test]

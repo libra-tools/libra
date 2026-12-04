@@ -82,6 +82,18 @@ pub enum ManagedCloudError {
     Network(String),
     /// Invalid CLI arguments or option combination.
     InvalidArguments(String),
+    /// `--display-name` breaks the managed repository naming rule. Same exit path as
+    /// [`Self::InvalidArguments`]; `reason` is the broken part of the rule
+    /// (`length`, `characters`, `hyphen_edge` or `reserved_prefix`).
+    InvalidRepositoryName { reason: String, detail: String },
+    /// The service refused a managed repository name (`REPOSITORY_NAME_INVALID` or
+    /// `REPOSITORY_NAME_TAKEN`). `reason` is the `reason` field of the answer, kept apart
+    /// from `detail` so that free text in the answer is never read as a reason.
+    RepositoryNameRefused {
+        code: String,
+        reason: Option<String>,
+        detail: String,
+    },
     /// Local filesystem or unexpected failure.
     Generic(String),
 }
@@ -89,7 +101,9 @@ pub enum ManagedCloudError {
 impl std::fmt::Display for ManagedCloudError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OperationBlocked { code, detail } => write!(f, "{code}: {detail}"),
+            Self::OperationBlocked { code, detail }
+            | Self::RepositoryNameRefused { code, detail, .. } => write!(f, "{code}: {detail}"),
+            Self::InvalidRepositoryName { detail, .. } => write!(f, "{detail}"),
             Self::SourceUnsupported(detail)
             | Self::ProtocolUnsupported(detail)
             | Self::AuthRequired(detail)
@@ -156,6 +170,22 @@ impl ManagedCloudError {
                 .with_hint("check network connectivity, TLS trust, and --host origin, then retry"),
             Self::InvalidArguments(detail) => CliError::command_usage(detail)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
+            Self::InvalidRepositoryName { reason, detail } => CliError::command_usage(detail)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_detail("reason", reason),
+            Self::RepositoryNameRefused {
+                code,
+                reason,
+                detail,
+            } => {
+                let refused = CliError::conflict(format!("{code}: {detail}"))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                    .with_detail("managed_code", code);
+                match reason {
+                    Some(reason) => refused.with_detail("reason", reason),
+                    None => refused,
+                }
+            }
             Self::Generic(detail) => CliError::fatal(format!("{operation} failed: {detail}")),
         };
         base.with_detail("operation", operation)
