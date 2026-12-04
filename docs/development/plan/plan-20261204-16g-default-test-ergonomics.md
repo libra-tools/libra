@@ -2,7 +2,7 @@
 
 **模板版本:** `v2.16`
 
-**状态:** 实施中（`MEM16-01`/`MEM16-02` `in-progress` / `unverified`，`MEM16-03..06` `pending` / `unverified`；`pi` `codex/gpt-6-luna` R3 `VERDICT: PASS`，P0=0/P1=0/P2=0；2026-12-04 15:03 UTC 维护者已裁决 `DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）** 并授权启动 `MEM16-01` 与 `MEM16-02`）。
+**状态:** 实施中（`MEM16-01` `done` / `locally-verified`、`MEM16-02` `done` / `locally-verified`；`MEM16-03..06` `pending` / `unverified`；`DEP-MEM16-01` = **构型 A（保留 `gui` 在 `default`）**；`DEP-MEM16-02` 独立评审 `pi` `codex/gpt-6.2-sol` R15 `VERDICT: PASS (P0=0, P1=0, P2=0)`，待维护者签核解锁 Phase 2）。
 
 **卡 ID 前缀说明:** 使用 `MEM16-`（16 GiB Out-of-the-Box Default Testing），与现有计划无冲突。
 
@@ -77,7 +77,7 @@
 | ID | 依赖对象 | 所有者 | 可用判据 | 失败/超时路径 | 阻塞卡片 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `DEP-MEM16-01` | 默认 `gui` feature 策略裁决（移出 `default` vs 保留 `default`） | 维护者 | **已裁决（2026-12-04 15:03 UTC）：构型 A（保留 `gui` 在 `default` features）** | 已关闭（无需修改 `Cargo.toml` `default` 与 `release.yml`） | `MEM16-01`、`MEM16-06`（已锁定构型 A 验收口径） |
-| `DEP-MEM16-02` | `MEM16-02` 符号级反边、feature 转发与 `libra-migrate`/CI 契约审计签发【通过 Go】 | 维护者 | `docs/development/plan/plan-20261204-mem16-audit.md` 通过独立评审（`pi`）并回填 `MEM16-03..05` 精确依赖边与写集 | 若某候选模块存在不可接受的循环依赖或拆出收益不足，取消或替换对应拆分卡，不强行实施 | `MEM16-03`、`MEM16-04`、`MEM16-05` |
+| `DEP-MEM16-02` | `MEM16-02` 符号级反边、feature 转发与 `libra-migrate`/CI 契约审计签发【通过 Go】 | 维护者 | **独立评审已通过（2026-12-04 16:01 UTC，`pi` `codex/gpt-6.2-sol` R15 `VERDICT: PASS, P0=0/P1=0/P2=0`）**；审计报告 [`plan-20261204-mem16-audit.md`](plan-20261204-mem16-audit.md) 与 `MEM16-03..05` 回填已完成，待维护者签核解锁 | 若某候选模块解耦成本过高或收益不足，取消或替换对应拆分卡 | `MEM16-03`、`MEM16-04`、`MEM16-05` |
 
 ---
 
@@ -90,23 +90,22 @@
 
 ```mermaid
 flowchart LR
-    M01["MEM16-01: 默认并发兜底 (cargo test + nextest)"] --> M06["MEM16-06: 16G 端到端全量验收与收口"]
-    M02["MEM16-02: 根包反边与 CI/bin 契约只读审计"] --> DEP2{"DEP-MEM16-02 审计锁定 DAG 与保留卡"}
-    DEP2 --> M03["MEM16-03: 候选抽离 crates/libra-migrate"]
-    DEP2 --> M04["MEM16-04: 候选抽离 crates/libra-protocol"]
-    DEP2 --> M05["MEM16-05: 候选抽离 crates/libra-cloud"]
+    M01["MEM16-01: 默认并发兜底 (cargo test + nextest)"] --> M06["MEM16-06: 16G 端到端全量验收与收口 (构型 A)"]
+    M02["MEM16-02: 根包反边与 CI/bin 契约只读审计"] --> DEP2{"DEP-MEM16-02 审计 Go 签发"}
+    DEP2 --> M03["MEM16-03: 抽离 crates/libra-migrate (81.9k, --all-features 减重)"]
+    DEP2 --> M04["MEM16-04: 抽离 crates/libra-protocol (29.7k, 默认减重)"]
+    M04 --> M05["MEM16-05: 抽离 crates/libra-cloud (51.2k, 默认减重)"]
     M03 --> M06
-    M04 --> M06
     M05 --> M06
 ```
-> 注：`MEM16-03`/`MEM16-04`/`MEM16-05` 之间的任何技术依赖边及最终保留/取消清单均由 `MEM16-02` 审计结果与 `DEP-MEM16-02` 裁决锁定；在 `DEP-MEM16-02` 通过前不预先固定三者先后依赖，三者均不可单独解锁。
+> 注：2026-12-04 `MEM16-02` 审计（[`plan-20261204-mem16-audit.md`](plan-20261204-mem16-audit.md)）已锁定精确架构依赖边为 **`MEM16-04 -> MEM16-05`**（`cloud/{coverage,metadata,restore}.rs` 8 处调用 `internal::protocol::namespace`）；`MEM16-03` 架构上独立，仅与 `MEM16-04`/`MEM16-05` 共享根 `Cargo.toml`/`Cargo.lock` 串行合并窗口。待 `DEP-MEM16-02` 评审通过后解锁。
 
 ---
 
 ## 五、 任务卡详细定义
 
 ### `MEM16-01`: 仓库默认并发兜底（覆盖 `cargo test` 与 `cargo nextest`）及 `gui` 默认策略对齐
-- **Lifecycle:** `in-progress` | **Acceptance:** `unverified`（2026-12-04 15:03 UTC 已获维护者授权在分支 `plan/20261204-16g-default-test-ergonomics` 开工；`DEP-MEM16-01` 已定为构型 A，保留 `gui` 在 `default`）
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-04 16:01 UTC：`compat_serial_registry` 27/27、`NEXTEST_GROUPS.sh --stdout` 零漂移、`cargo nextest show-config test-groups`、`clippy -D warnings`、环境变量覆盖、16 GB cgroup 裸跑及 `pi` `codex/gpt-6.2-sol` 独立评审 `VERDICT: PASS (P0=0, P1=0, P2=0)` 全通过；远端 CI 待推送验证）
 - **Task type:** `config/build-ergonomics` | **Granularity:** 单一构建并发治理轴（独立可审、独立可回滚）
 - **Rollback mode:** `git-revert`（纯配置/脚本改动，零数据或 schema 影响）
 - **Release boundary:** `none`（若 `DEP-MEM16-01` 批准变更 `default` feature，须同步验证 `release.yml` 显式 `--features gui`） | **Version increment:** `none` | **Release write set:** `none`（仅构型 B 时增补 `.github/workflows/release.yml`）
@@ -130,7 +129,7 @@ flowchart LR
 ---
 
 ### `MEM16-02`: 根包高占比模块反边与既有 `libra-migrate`/CI 契约只读审计
-- **Lifecycle:** `in-progress` | **Acceptance:** `unverified`（2026-12-04 15:03 UTC 已获维护者授权在分支 `plan/20261204-16g-default-test-ergonomics` 开工）
+- **Lifecycle:** `done` | **Acceptance:** `locally-verified`（2026-12-04 16:01 UTC：[`plan-20261204-mem16-audit.md`](plan-20261204-mem16-audit.md) 及 `MEM16-03..05` 回填经 `pi` `codex/gpt-6.2-sol` R15 评审 `VERDICT: PASS (P0=0, P1=0, P2=0)`）
 - **Task type:** `audit/design` | **Granularity:** 单一只读审计交付，产出可复现证据与精确切分边界
 - **Rollback mode:** `git-revert`（纯文档）
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
@@ -145,7 +144,7 @@ flowchart LR
 - **Acceptance Criteria:**
   - 审计报告经独立评审（`pi`）签发【通过 Go】，无未识别循环依赖、未覆盖 CI 契约或公共 API 泄漏点（满足 `DEP-MEM16-02`）。
 - **Verification:**
-  - 审计扫描脚本在当前 `main` 上可重复执行并输出零漂移报告。
+  - 按 `plan-20261204-mem16-audit.md` §5 在当前 `main` 上执行全部人工复核入口命令与 `cargo check` / `syn` AST 守卫基线检查，输出与报告结论零漂移。
 
 ---
 
@@ -154,19 +153,22 @@ flowchart LR
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/storage/migrate.rs`）
 - **Rollback mode:** `git-revert`（纯内部 crate 边界重构，对外二进制名与行为不变）
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
-- **Current evidence:** `src/storage/migrate.rs` 占根 `src/` 约 14.9%（`81,887` 行）；实际依赖边、seam 与 CI/AST 守卫写集以 `MEM16-02` 审计结果为准。
-- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`
-- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-migrate/**`、`src/storage/{mod,migrate}.rs`、`src/bin/libra_migrate.rs`、`.github/workflows/base.yml`（若审计需同步）、`tests/INDEX.md`、`tests/storage_concurrency_stress_test.rs`、受影响 `tests/compat/*` 与 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`（精确文件清单由 `MEM16-02` 锁定）
-- **Docs and compatibility impact:** 保持 `[[bin]] name = "libra-migrate"`、`required-features = ["storage-sqlite", "storage-redb"]`、CLI 参数与退出码 100% 不变；同步更新 `AGENTS.md` / `tests/INDEX.md`（若路径变更）。
+- **Current evidence:** `src/storage/migrate.rs` 占根 `src/` 总行数 14.9%（`81,887` 行），但受 `src/storage/mod.rs:5` `#[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]` 门控，**默认 features 下不参与编译**，主要降低 `--all-features` / `clippy` / `compat-redb-storage` 峰值内存。`MEM16-02` 审计确认仅 1 处真实根包反边（`command::hooks::spool_replay_provider`，其实现仅依赖 `libra-ai`），0 行 `SRC_SERIAL_*`，0 doctest。
+- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`（架构上独立于 `MEM16-04`/`MEM16-05`，仅与 `MEM16-04`/`MEM16-05` 共享 `Cargo.toml`/`Cargo.lock` 及与 `MEM16-05` 共享 `tests/storage_concurrency_stress_test.rs` 串行合并窗口）
+- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-migrate/**`、`crates/libra-ai/src/hooks/providers/mod.rs`（上移 `spool_replay_provider`）、`src/command/hooks.rs`、`src/storage/{mod,migrate}.rs`、`.github/workflows/base.yml`（行 385 显式选中 `-p libra-migrate --lib` 防止 CI 漏跑 66 项迁移单测）、`tests/storage_concurrency_stress_test.rs`（`rb29b_ast_audit` 行 1108-1113 增补 `crates/libra-migrate/src/` 豁免，与 `MEM16-05` 串行合入）、`AGENTS.md`
+- **Docs and compatibility impact:** 保持根 `Cargo.toml` `[[bin]] name = "libra-migrate"`（`src/bin/libra_migrate.rs`、`required-features = ["storage-sqlite", "storage-redb"]`）100% 不变；同步更新 `.github/workflows/base.yml:385` 与 `AGENTS.md`。
 - **Deliverables:**
-  1. 按 `MEM16-02` 审计方案解耦全部反边，抽离内部库 `crates/libra-migrate`（`publish = false`），根 `Cargo.toml` 保留 `[[bin]] name = "libra-migrate"` 入口与 `src/storage/mod.rs` 兼容 re-export。
-  2. 同步 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml`、`tests/storage_concurrency_stress_test.rs` AST 守卫及所有固定路径 `tests/compat/*` 守卫。
+  1. 按 `MEM16-02` 审计方案上移 `spool_replay_provider` 至 `libra-ai`，抽离内部库 `crates/libra-migrate`（`publish = false`）；根 `Cargo.toml` 无条件引入 `libra-migrate = { path = "crates/libra-migrate", default-features = false }` 并转发 `storage-{sqlite,redb,queue}`，在 `crates/libra-migrate/src/lib.rs` 内用 `#[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]` 门控迁移体（单后端为空壳、双后端完整编译）；同步修正 2 处 `include_str!("../../../sql/migrations/2026090601_legacy_config_table.sql")` 相对路径与 23 处 `current_exe()` `--exact storage::migrate::tests::...` 子进程选择器，根 `Cargo.toml` 保留 `[[bin]] name = "libra-migrate"` 入口与 `src/storage/mod.rs` 兼容 re-export。
+  2. 更新 `.github/workflows/base.yml:385`：拆为显式运行 `-p libra-migrate --lib`（覆盖全部 66 项迁移单测，不依赖 `^storage::` 过滤器）并保留覆盖根包剩余 `storage::` 单测（若无剩余则对齐至 `-p libra-core --lib -E 'test(/^storage::/)'`）；同步更新 `tests/storage_concurrency_stress_test.rs:1108-1113` `rb29b_ast_audit` 豁免前缀与 `AGENTS.md`。
 - **Acceptance Criteria:**
-  - 按统一冷编口径实测：根 `libra` 冷编 `maxrss` 较基线 `6.642 GiB`（`cg_peak 8.164 GiB`）出现实质性下降；`libra-migrate` 冷编 `maxrss <= 4.5 GiB`。
-  - `(binary_id, test_name)` 1-to-1 双射守恒；`cargo build --bin libra-migrate --features storage-sqlite,storage-redb`、`storage_concurrency_stress_test`、`compat_serial_registry`、双存储后端 `cargo check`、`cargo +nightly fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 全绿。
+  - 按统一冷编口径实测（`--features storage-sqlite,storage-redb`）：根 `libra` 双存储冷编 `maxrss` 实质下降；`libra-migrate` 冷编 `maxrss <= 4.5 GiB`。
+  - 默认（仅 `storage-sqlite`）、纯 Redb（`storage-redb,storage-queue`）、双存储（`storage-sqlite,storage-redb,storage-queue`）三矩阵 `cargo check --all-targets` 全绿，且单后端下 `libra-migrate` 不编译迁移代码。
+  - `(binary_id, test_name)` 1-to-1 双射守恒；`cargo build --bin libra-migrate --features storage-sqlite,storage-redb`、`storage_concurrency_stress_test`、`compat_serial_registry`、`cargo +nightly fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 全绿。
 - **Verification:**
-  - `cargo test --offline -p libra-migrate --lib --no-run --jobs 1` 与 `cargo test --offline -p libra --lib --no-run --jobs 1` 统一口径实测。
-  - `cargo nextest run --offline -p libra-migrate --lib` 与 `cargo test --offline --test storage_concurrency_stress_test --features storage-sqlite,storage-redb,storage-queue`。
+  - `cargo test --offline --no-default-features --features storage-sqlite,storage-redb -p libra-migrate --lib --no-run --jobs 1` 与 `cargo test --offline --no-default-features --features storage-sqlite,storage-redb -p libra --lib --no-run --jobs 1` 统一口径实测。
+  - 三矩阵检查：`cargo check --offline --workspace --all-targets`、`cargo check --offline --no-default-features --features storage-redb,storage-queue --workspace --all-targets`、`cargo check --offline --no-default-features --features storage-sqlite,storage-redb,storage-queue --workspace --all-targets`。
+  - 拆分前后 `cargo nextest list --offline --no-default-features --features storage-sqlite,storage-redb,storage-queue --workspace` 1-to-1 `(binary_id, test_name)` 双射比对。
+  - `cargo nextest run --offline --no-default-features --features storage-sqlite,storage-redb,storage-queue -p libra-migrate --lib`、`cargo nextest run --offline --no-default-features --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate` 与 `cargo test --offline --test storage_concurrency_stress_test --features storage-sqlite,storage-redb,storage-queue`。
 
 ---
 
@@ -175,18 +177,21 @@ flowchart LR
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/internal/protocol/**`）
 - **Rollback mode:** `git-revert`
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
-- **Current evidence:** `src/internal/protocol/**` 共 `28,697` 行；具体对 `crate::command` 等反边的解耦方案与依赖图由 `MEM16-02` 锁定。
-- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`（是否保留本卡、卡间先后依赖及根 `Cargo.toml`/`Cargo.lock` 串行合并窗口均由 `DEP-MEM16-02` 审计锁定）
-- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-protocol/**`、`src/internal/protocol/**`、`src/internal/mod.rs`、`src/git_protocol.rs`、审计锁定的解耦命令文件与 `tests/compat/*` / `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`
-- **Docs and compatibility impact:** 根包 `src/internal/mod.rs` 保留 `pub use libra_protocol as protocol;` 兼容导出，无用户可见行为变化。
+- **Current evidence:** `src/internal/protocol/**`（28,697 行）+ `src/git_protocol.rs`（651 行）+ `src/lfs_structs.rs`（362 行）合计 `29,710` 行（占完整根 `src/` `551,244` 行的 `5.4%`，占剔除 `migrate.rs` 后 `469,357` 源码行——含其他 feature 门控与测试代码近似口径——的 `6.3%`）。`MEM16-02` 审计锁定 5 组 `prod` 根包反边（`bundle`、`ask_basic_auth`、`load_object`/`get_reachable_commits`、`PushRefUpdate`、`index_pack_v2`）与 `git_client`/`ssh_client` 命令级单测（迁至 `src/internal/protocol_root_tests.rs`）。
+- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`（架构上独立于 `MEM16-03`，是 `MEM16-05` 的直接前置）
+- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-protocol/**`、`src/internal/protocol/**`、`src/internal/mod.rs`、`src/internal/protocol_root_tests.rs`、`src/git_protocol.rs`、`src/lfs_structs.rs`、`src/lib.rs`、`src/command/{bundle,push}.rs`、`tests/compat/lfs_client_production_unwrap_guard.rs`、`tests/compat/compat_object_hash_parsing_guard.rs`、`tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml`、`tests/INDEX.md`
+- **Docs and compatibility impact:** 根包 `src/internal/mod.rs` 通过薄兼容模块 `pub mod protocol` 仅重导出原有公开项，将 `libra_protocol` 中因跨 crate 调用提升为 `pub` 的原 `pub(crate)` 项（如 `apply_local_push_to_libra`）限定为 `pub(crate)` 重导出，保证根包公开 API 零新增泄漏且无用户可见行为变化。
 - **Deliverables:**
-  1. 按 `MEM16-02` 审计方案解耦全部反边并抽离 `crates/libra-protocol`（`publish = false`）。
-  2. 同步 `compat_lfs_client_production_unwrap_guard`、`compat_serial_registry` 及全部固定路径守卫。
+  1. 按 `MEM16-02` 审计方案解耦全部反边并抽离 `crates/libra-protocol`（`publish = false`），在 `libra-protocol` 内部将根 `push.rs` 调用的 `apply_local_push_to_libra` 等项提升为 `pub`，根 `src/internal/mod.rs` 仅按原公开面重导出并保持内部项为 `pub(crate)`；配齐 `storage-sqlite`/`storage-redb`/`storage-queue`/`fastcdc` feature 转发以覆盖 `local_push.rs` 双存储与 `fastcdc` 门控单测。
+  2. 同步 `compat_lfs_client_production_unwrap_guard`、`compat_object_hash_parsing_guard`、`compat_serial_registry` 及全部固定路径守卫。
 - **Acceptance Criteria:**
-  - `(binary_id, test_name)` 1-to-1 双射守恒；`libra-protocol` 单测、全部 `compat_*` 守卫、strict clippy、rustdoc、doctest 全绿。
+  - `(binary_id, test_name)` 1-to-1 双射守恒（覆盖裸默认、默认 + `fastcdc`、纯 `storage-redb,storage-queue` 与双存储 `storage-sqlite,storage-redb,storage-queue` 四构型）；`libra-protocol` 单测、全部 `compat_*` 守卫、strict clippy、rustdoc、doctest 全绿。
 - **Verification:**
-  - `cargo nextest run --offline -p libra-protocol --lib`
-  - `cargo test --offline --test compat_serial_registry --test compat_lfs_client_production_unwrap_guard`
+  - `cargo nextest run --offline --no-default-features --features storage-sqlite,fastcdc -p libra-protocol --lib`
+  - `cargo nextest run --offline --no-default-features --features storage-redb,storage-queue -p libra-protocol --lib`
+  - `cargo nextest run --offline -p libra --lib -E 'test(/^internal::protocol_root_tests::/)'`（覆盖迁回根包的命令级协议测试）
+  - 按受影响构型分别生成拆分前后 `cargo nextest list --offline --workspace` 清单（裸默认、默认 + `--features fastcdc`、`--no-default-features --features storage-redb,storage-queue`、`--no-default-features --features storage-sqlite,storage-redb,storage-queue`），以显式新旧 `(binary_id, test_name)` 映射验证 1-to-1 双射守恒
+  - `cargo test --offline --test compat_serial_registry --test compat_lfs_client_production_unwrap_guard --test compat_object_hash_parsing_guard`
 
 ---
 
@@ -195,18 +200,21 @@ flowchart LR
 - **Task type:** `refactor/workspace-split` | **Granularity:** 单一 crate 抽离（`src/command/cloud*`）
 - **Rollback mode:** `git-revert`
 - **Release boundary:** `none` | **Version increment:** `none` | **Release write set:** `none`
-- **Current evidence:** `src/command/cloud.rs` 与 `src/command/cloud/**` 合计 `51,216` 行；具体对 `crate::storage`/`internal`/`utils`/其他命令的反边及 feature 转发矩阵由 `MEM16-02` 锁定。
-- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`（是否保留本卡及与 `MEM16-03`/`MEM16-04` 的实际先后依赖边均由 `DEP-MEM16-02` 审计锁定，审计前不预先假设依赖关系）
-- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-cloud/**`、`src/command/cloud.rs`、`src/command/cloud/**`、`src/command/mod.rs`、审计锁定的 `tests/compat/*` 与 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`
-- **Docs and compatibility impact:** 根 `src/command/mod.rs` 保留 `cloud` 命令入口，CLI 标志、输出与错误码 100% 不变。
+- **Current evidence:** `src/command/cloud.rs` 与 `src/command/cloud/**` 合计 `51,216` 行（占完整根 `src/` `551,244` 行的 `9.3%`，占剔除 `migrate.rs` 后 `469,357` 源码行——含其他 feature 门控与测试代码近似口径——的 `10.9%`，是剔除 `migrate.rs` 后最大单块）。`MEM16-02` 审计锁定 3 组根包反边：`internal::protocol::namespace`（跨三轴共 8 处：`5 prod + 1 feature_lib + 2 test`，含 `list_all_namespace_refs_with_conn`，由前置 `MEM16-04` 解除）、`command::maintenance::{extend_object_references, parse_object_hash}`（下沉至 `libra-core`）、`command::restore::execute_checked`（单回调 seam）。
+- **Dependencies:** `MEM16-02`, `DEP-MEM16-02`, `MEM16-04`（`cloud/{coverage,metadata,restore}.rs` 直接依赖 `libra_protocol::namespace`）
+- **Write Set:** `Cargo.toml`、`Cargo.lock`、`crates/libra-cloud/**`、`crates/libra-core/src/utils/object_ext.rs`（承接 `extend_object_references`/`parse_object_hash`）、`src/command/cloud.rs`、`src/command/cloud/**`、`src/command/{mod,maintenance}.rs`、`tests/storage_concurrency_stress_test.rs`（`EXEMPT_FILES:1000`，与 `MEM16-03` 串行合入）、`tests/agent_capture_migration_test.rs:1014`、`tests/command/restore_test.rs:3376`、`tests/compat/agent_architecture_guard.rs`、`tests/compat/compat_object_hash_parsing_guard.rs`、`tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml`、`tests/INDEX.md`
+- **Docs and compatibility impact:** 根包保留 `src/command/cloud.rs` 薄包装模块（仅按原公开面重导出 `libra_cloud` 的既有公开子模块与符号如 `managed_snapshot`/`managed_sync`/`managed_restore`/`managed_delete`/`agent_capture`，不对外暴露新增的 `WorktreeRestorePort` 跨 crate seam 类型，并在包装入口注入 `crate::command::restore::execute_checked`），确保 CLI 标志、输出、错误码、既有集成测试的 `libra::command::cloud::*` 导入 100% 不变且根包公开 API 零新增泄漏。
 - **Deliverables:**
-  1. 按 `MEM16-02` 审计方案解耦反边并抽离 `crates/libra-cloud`（`publish = false`），配齐双存储及 `test-live-cloud` 等 feature 转发。
-  2. 同步 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml` 与受影响 `tests/compat/*` 守卫。
+  1. 按 `MEM16-02` 审计方案解耦反边并抽离 `crates/libra-cloud`（`publish = false`），`WorktreeRestorePort` 回调在根 `src/command/cloud.rs` 注入 `crate::command::restore::execute_checked`（保持现有警告与输出语义且不重导出该 seam 类型），配齐 `storage-sqlite`/`storage-redb`/`storage-queue`/`test-live-cloud` feature 转发，替换 `cloud.rs:10789` `CARGO_MANIFEST_DIR` 为 workspace root 锚点。
+  2. 同步 `tests/SRC_SERIAL_{REGISTRY,CENSUS}.tsv`、`.config/nextest.toml` 与上述全部 5 处固定路径测试守卫。
 - **Acceptance Criteria:**
-  - 统一冷编口径实测：根 `libra` 冷编 `maxrss <= 4.5 GiB`（`cg_peak <= 5.5 GiB`）；所有子 crate 冷编 `maxrss <= 5.0 GiB`。
-  - `(binary_id, test_name)` 1-to-1 双射守恒；strict clippy、rustdoc、doctest、`compat_*` 全绿。
+  - 统一冷编口径实测：默认 features 下根 `libra` 冷编 `maxrss` 较基线 `6.642 GiB`（`cg_peak 8.164 GiB`）实质下降（目标 `<= 5.6 GiB`；若需进一步压至 `<= 4.5 GiB`，按 `MEM16-02` 建议另启 `MEM16-05B` 抽离 `src/command/agent/**`）；所有子 crate 冷编 `maxrss <= 5.0 GiB`。
+  - `(binary_id, test_name)` 1-to-1 双射守恒（覆盖裸默认、纯 `storage-redb,storage-queue`、双存储 `storage-sqlite,storage-redb,storage-queue` 与 `test-live-cloud` 四构型）；strict clippy、rustdoc、doctest、`compat_*` 全绿。
 - **Verification:**
-  - 逐 crate 统一口径冷编峰值实测脚本与 `cargo nextest run --offline -p libra-cloud --lib`。
+  - 逐 crate 统一口径冷编峰值实测（`cargo test --offline -p libra --lib --no-run --jobs 1` 与 `-p libra-cloud --lib --no-run --jobs 1`）
+  - 按受影响构型分别生成拆分前后 `cargo nextest list --offline --workspace` 清单（裸默认、`--no-default-features --features storage-redb,storage-queue`、`--no-default-features --features storage-sqlite,storage-redb,storage-queue` 与 `--features test-live-cloud`），以显式新旧 `(binary_id, test_name)` 映射验证 1-to-1 双射守恒
+  - `cargo nextest run --offline -p libra-cloud --lib`、`cargo nextest run --offline --test managed_cloud_snapshot --test managed_cloud_sync --test managed_cloud_restore --test managed_cloud_delete --test agent_capture_migration_test`、`cargo nextest run --offline --test command_test -E 'test(/cloud_test/)'`
+  - `cargo test --offline --test compat_serial_registry --test compat_agent_architecture_guard --test compat_object_hash_parsing_guard`
 
 ---
 
@@ -247,7 +255,7 @@ flowchart LR
 | 缺口 ID | 承接卡片 | 验收证据 |
 | :--- | :--- | :--- |
 | `GAP-MEM16-01` | `MEM16-01` | 裸默认 `nextest` / `cargo test` 0 OOM + `compat_serial_registry` 结构断言 |
-| `GAP-MEM16-02` | `MEM16-02`, `MEM16-03`, `MEM16-04`, `MEM16-05` | 审计 Go + 根 `libra` `maxrss <= 4.5 GiB` + 1-to-1 测试双射 |
+| `GAP-MEM16-02` | `MEM16-02`, `MEM16-03`, `MEM16-04`, `MEM16-05` | 审计 Go + 根 `libra` 默认 `maxrss <= 5.6 GiB`（`<= 4.5 GiB` 为可选后续 `MEM16-05B` 目标）+ 1-to-1 测试双射 |
 | `GAP-MEM16-03` | `DEP-MEM16-01`, `MEM16-01`, `MEM16-06` | 维护者构型裁决 + 构型 A/B 对应 `12G/14G/1G` 实测表 |
 
 ### 3. 测试矩阵
