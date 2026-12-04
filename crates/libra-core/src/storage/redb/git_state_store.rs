@@ -7,8 +7,10 @@
 //! `[schema_ver: u16_le][postcard]` envelopes (`crate::storage::codec`).
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeSet, BinaryHeap, HashSet},
     fs, io,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -48,13 +50,13 @@ use crate::{
             OperationHeadConvergeOutcome, OperationHeadsSnapshot, OperationJournalRecord,
             OperationRecord, RB05_WORKFLOW_STATE_SOURCE_TABLES,
             RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES, RebaseStateRecord, SequenceStateRecord,
-            SourceCallLogRecord, SparseViewSnapshot, WorkingDirtyEntryRecord,
-            WorkingDirtyMetaRecord, WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome,
-            WorkspaceRecordKind, WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentRecord,
-            WorktreeIntentWrite, WorktreeLifecycleRecord, invert_ended_at,
-            memory_outcome_rank_weight, memory_recall_directory_prefixes,
-            memory_recall_rank_descendant_ranges, normalize_op_heads,
-            validate_ai_decision_proposal, validate_ai_final_decision,
+            SourceCallLogRecord, SparseViewSnapshot, WORKSPACES_BY_REPO_INDEX_NAME,
+            WORKSPACES_BY_REPO_STATE_INDEX_NAME, WorkingDirtyEntryRecord, WorkingDirtyMetaRecord,
+            WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome, WorkspaceRecordKind,
+            WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentRecord, WorktreeIntentWrite,
+            WorktreeLifecycleRecord, invert_ended_at, memory_outcome_rank_weight,
+            memory_recall_directory_prefixes, memory_recall_rank_descendant_ranges,
+            normalize_op_heads, validate_ai_decision_proposal, validate_ai_final_decision,
             validate_ai_index_intent_context_frame, validate_ai_index_intent_plan,
             validate_ai_index_intent_task, validate_ai_index_plan_step_task,
             validate_ai_index_run_event, validate_ai_index_run_patchset,
@@ -95,6 +97,10 @@ pub const GIT_STATE_CODEC_VERSION: u16 = 1;
 
 /// Default bounded write-lock timeout for [`RedbGitStateStore`] (`30s`).
 pub const DEFAULT_GIT_STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fail-closed row scan budget applied ONLY when a pre-existing legacy
+/// read-only `git.redb` lacks the workspace pagination secondary index tables.
+const MAX_UNINDEXED_SCAN_ROWS: usize = 10_000;
 
 const CHANGE_REVISION_BY_COMMIT_INDEX_NAME: &str = "change_revision_by_commit";
 const GIT_STATE_SEQ_TABLE_NAME: &str = "git_state_sequences";
@@ -149,6 +155,15 @@ pub const CHANGE_REVISION_BY_COMMIT_TABLE: TableDefinition<'static, (&str, &str)
     TableDefinition::new(CHANGE_REVISION_BY_COMMIT_INDEX_NAME);
 pub const GIT_STATE_SEQ_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(GIT_STATE_SEQ_TABLE_NAME);
+/// Same-transaction secondary index for `workspace_record` ordered by
+/// `(repo_id, workspace_id)` ASC for O(limit * log N) repo-scoped pagination.
+pub const WORKSPACES_BY_REPO_TABLE: TableDefinition<'static, (&str, &str), ()> =
+    TableDefinition::new(WORKSPACES_BY_REPO_INDEX_NAME);
+/// Same-transaction secondary index for `workspace_record` ordered by
+/// `(repo_id, state, workspace_id)` ASC for O(k * limit * log N) state-filtered
+/// repo-scoped pagination (`k <= 5` workspace states).
+pub const WORKSPACES_BY_REPO_STATE_TABLE: TableDefinition<'static, (&str, &str, &str), ()> =
+    TableDefinition::new(WORKSPACES_BY_REPO_STATE_INDEX_NAME);
 
 // 29 RB-05b source tables (19 `ai_*`, 3 governance/audit, 5 `memory_*`, 2 bridge publication)
 pub const AI_THREAD_TABLE: TableDefinition<'static, &str, &[u8]> =
@@ -316,6 +331,12 @@ pub(crate) fn initialize_rb05_state_tables(wtx: &WriteTransaction) -> StorageRes
     let _ = wtx
         .open_table(WORKSPACE_RECORD_TABLE)
         .map_err(|err| map_redb_table_err(err, "init workspace_record"))?;
+    let _ = wtx
+        .open_table(WORKSPACES_BY_REPO_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init workspaces_by_repo"))?;
+    let _ = wtx
+        .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init workspaces_by_repo_state"))?;
     let _ = wtx
         .open_table(OPERATION_TABLE)
         .map_err(|err| map_redb_table_err(err, "init operation"))?;
@@ -537,11 +558,77 @@ fn verify_rb05_tables_write(wtx: &WriteTransaction) -> StorageResult<()> {
     Ok(())
 }
 
+fn has_workspace_secondary_indexes(existing: &[String]) -> (bool, bool) {
+    let has_by_repo = existing.iter().any(|e| e == WORKSPACES_BY_REPO_INDEX_NAME);
+    let has_by_repo_state = existing
+        .iter()
+        .any(|e| e == WORKSPACES_BY_REPO_STATE_INDEX_NAME);
+    (has_by_repo, has_by_repo_state)
+}
+
+fn backfill_workspace_secondary_indexes(
+    wtx: &WriteTransaction,
+    need_by_repo: bool,
+    need_by_repo_state: bool,
+) -> StorageResult<()> {
+    if !need_by_repo && !need_by_repo_state {
+        return Ok(());
+    }
+    let tbl = wtx
+        .open_table(WORKSPACE_RECORD_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open workspace_record for index backfill"))?;
+    let mut by_repo = if need_by_repo {
+        Some(
+            wtx.open_table(WORKSPACES_BY_REPO_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo for backfill"))?,
+        )
+    } else {
+        None
+    };
+    let mut by_repo_state = if need_by_repo_state {
+        Some(
+            wtx.open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                .map_err(|err| {
+                    map_redb_table_err(err, "open workspaces_by_repo_state for backfill")
+                })?,
+        )
+    } else {
+        None
+    };
+    for entry in tbl
+        .iter()
+        .map_err(|err| map_redb_storage_err(err, "iter workspace_record for index backfill"))?
+    {
+        let (_, v) = entry
+            .map_err(|err| map_redb_storage_err(err, "read workspace_record for index backfill"))?;
+        let row: WorkspaceRecordRow = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        let repo_id = row.repo_id.as_str();
+        let state_str = row.state.as_str();
+        let ws_id = row.workspace_id.as_str();
+        if let Some(ref mut idx) = by_repo {
+            idx.insert((repo_id, ws_id), ())
+                .map_err(|err| map_redb_storage_err(err, "backfill workspaces_by_repo"))?;
+        }
+        if let Some(ref mut idx) = by_repo_state {
+            idx.insert((repo_id, state_str, ws_id), ())
+                .map_err(|err| map_redb_storage_err(err, "backfill workspaces_by_repo_state"))?;
+        }
+    }
+    Ok(())
+}
+
 fn upgrade_rb05_tables_if_needed(db: &Database, timeout: Duration) -> StorageResult<()> {
     let rtx = begin_checked_read(db, DatabaseRole::Repository)?;
-    let (has_rb05, has_rb05b) = verify_rb05_tables_read(&rtx)?;
+    let existing: Vec<String> = rtx
+        .list_tables()
+        .map_err(|err| map_redb_storage_err(err, "list redb git state tables"))?
+        .map(|h| h.name().to_string())
+        .collect();
+    let has_rb05 = classify_rb05_table_layout(&existing)?;
+    let has_rb05b = classify_rb05b_table_layout(&existing)?;
+    let (has_by_repo, has_by_repo_state) = has_workspace_secondary_indexes(&existing);
     drop(rtx);
-    if has_rb05 && has_rb05b {
+    if has_rb05 && has_rb05b && has_by_repo && has_by_repo_state {
         return Ok(());
     }
     let wtx = begin_checked_write_blocking(db, DatabaseRole::Repository, timeout)?;
@@ -552,9 +639,12 @@ fn upgrade_rb05_tables_if_needed(db: &Database, timeout: Duration) -> StorageRes
         .collect();
     let cur_rb05 = classify_rb05_table_layout(&existing)?;
     let cur_rb05b = classify_rb05b_table_layout(&existing)?;
-    if !cur_rb05 || !cur_rb05b {
+    let (cur_by_repo, cur_by_repo_state) = has_workspace_secondary_indexes(&existing);
+    if !cur_rb05 || !cur_rb05b || !cur_by_repo || !cur_by_repo_state {
         if !cur_rb05 {
             initialize_rb05_state_tables(&wtx)?;
+        } else if !cur_by_repo || !cur_by_repo_state {
+            backfill_workspace_secondary_indexes(&wtx, !cur_by_repo, !cur_by_repo_state)?;
         }
         if !cur_rb05b {
             initialize_rb05b_state_tables(&wtx)?;
@@ -575,6 +665,71 @@ fn open_opt_table<K: redb::Key + 'static, V: redb::Value + 'static>(
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
         Err(err) => Err(map_redb_table_err(err, ctx)),
     }
+}
+
+fn next_workspace_in_state_partition(
+    iter: &mut redb::Range<'_, (&'static str, &'static str, &'static str), ()>,
+    repo_id: &str,
+    state_str: &str,
+) -> StorageResult<Option<String>> {
+    match iter.next() {
+        Some(entry) => {
+            let (k, _) =
+                entry.map_err(|err| map_redb_storage_err(err, "read workspaces_by_repo_state"))?;
+            let (key_repo, key_state, ws_id) = k.value();
+            if key_repo == repo_id && key_state == state_str {
+                Ok(Some(ws_id.to_string()))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn list_workspace_records_page_legacy_fallback(
+    table: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    repo_id: &str,
+    states_filter: Option<&[WorkspaceRecordState]>,
+    cursor: Option<&str>,
+    limit: usize,
+    scan_budget: usize,
+) -> StorageResult<Vec<WorkspaceRecordRow>> {
+    let iter = match cursor {
+        Some(c) => table
+            .range((Bound::Excluded(c), Bound::Unbounded))
+            .map_err(|err| map_redb_storage_err(err, "range workspace_record"))?,
+        None => table
+            .range(..)
+            .map_err(|err| map_redb_storage_err(err, "iter workspace_record"))?,
+    };
+    let mut scanned = 0usize;
+    let mut out = Vec::with_capacity(limit.min(256));
+    for entry in iter {
+        scanned += 1;
+        if scanned > scan_budget {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "unindexed legacy redb scan on `workspace_record` exceeded safety budget of {scan_budget} rows; reopen read-write to build secondary indexes"
+                ),
+            });
+        }
+        let (_, v) = entry.map_err(|err| map_redb_storage_err(err, "read workspace_record"))?;
+        let row: WorkspaceRecordRow = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        if row.repo_id != repo_id {
+            continue;
+        }
+        if let Some(states) = states_filter
+            && !states.contains(&row.state)
+        {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn next_worktree_intent_id(wtx: &WriteTransaction) -> StorageResult<i64> {
@@ -1696,6 +1851,30 @@ impl GitStateStore for RedbGitStateStore {
             table
                 .insert(rec.workspace_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "insert workspace_record"))?;
+            drop(table);
+            {
+                let mut by_repo = wtx
+                    .open_table(WORKSPACES_BY_REPO_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo"))?;
+                by_repo
+                    .insert((rec.repo_id.as_str(), rec.workspace_id.as_str()), ())
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo"))?;
+            }
+            {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .insert(
+                        (
+                            rec.repo_id.as_str(),
+                            rec.state.as_str(),
+                            rec.workspace_id.as_str(),
+                        ),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((true, WorkspaceLeaseAcquireOutcome::Acquired(Box::new(rec))))
         })
         .await
@@ -1793,12 +1972,30 @@ impl GitStateStore for RedbGitStateStore {
                     },
                 ));
             }
+            let old_state = current.state;
             current.state = new_state;
             current.updated_at = updated_at;
             let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &current)?;
             table
                 .insert(ws_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "transition workspace_record"))?;
+            drop(table);
+            if old_state != new_state {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .remove((current.repo_id.as_str(), old_state.as_str(), ws_id.as_str()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "prune stale workspaces_by_repo_state")
+                    })?;
+                by_repo_state
+                    .insert(
+                        (current.repo_id.as_str(), new_state.as_str(), ws_id.as_str()),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((
                 true,
                 WorkspaceLeaseMutationOutcome::Updated(Box::new(current)),
@@ -1845,6 +2042,7 @@ impl GitStateStore for RedbGitStateStore {
                     },
                 ));
             }
+            let old_state = current.state;
             current.lease_fence = current.lease_fence.checked_add(1).ok_or_else(|| {
                 StorageBackendError::BackendInternal {
                     detail: "workspace_record lease_fence overflowed i64".to_string(),
@@ -1858,6 +2056,23 @@ impl GitStateStore for RedbGitStateStore {
             table
                 .insert(ws_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "reclaim workspace_record"))?;
+            drop(table);
+            if old_state != new_state {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .remove((current.repo_id.as_str(), old_state.as_str(), ws_id.as_str()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "prune stale workspaces_by_repo_state")
+                    })?;
+                by_repo_state
+                    .insert(
+                        (current.repo_id.as_str(), new_state.as_str(), ws_id.as_str()),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((
                 true,
                 WorkspaceLeaseMutationOutcome::Updated(Box::new(current)),
@@ -1919,6 +2134,161 @@ impl GitStateStore for RedbGitStateStore {
                 out.push(row);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn list_workspace_records_page(
+        &self,
+        repo_id: &str,
+        states_filter: Option<&[WorkspaceRecordState]>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<WorkspaceRecordRow>> {
+        validate_non_empty_identifier(repo_id, "workspace_record repo_id")?;
+        if limit == 0 || matches!(states_filter, Some([])) {
+            return Ok(Vec::new());
+        }
+        let repo_owned = repo_id.to_string();
+        let states_owned = states_filter.map(|s| s.to_vec());
+        let cursor_owned = cursor.map(ToString::to_string);
+        self.run_read(move |rtx| {
+            let Some(table) = open_opt_table(rtx, WORKSPACE_RECORD_TABLE, "open workspace_record")?
+            else {
+                return Ok(Vec::new());
+            };
+
+            match states_owned {
+                None => {
+                    let Some(by_repo) =
+                        open_opt_table(rtx, WORKSPACES_BY_REPO_TABLE, "open workspaces_by_repo")?
+                    else {
+                        return list_workspace_records_page_legacy_fallback(
+                            &table,
+                            &repo_owned,
+                            None,
+                            cursor_owned.as_deref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        );
+                    };
+                    let iter = match cursor_owned.as_deref() {
+                        Some(c) => by_repo
+                            .range((Bound::Excluded((repo_owned.as_str(), c)), Bound::Unbounded))
+                            .map_err(|err| map_redb_storage_err(err, "range workspaces_by_repo"))?,
+                        None => by_repo
+                            .range((Bound::Included((repo_owned.as_str(), "")), Bound::Unbounded))
+                            .map_err(|err| map_redb_storage_err(err, "range workspaces_by_repo"))?,
+                    };
+                    let mut out = Vec::with_capacity(limit.min(256));
+                    for entry in iter {
+                        let (k, _) = entry
+                            .map_err(|err| map_redb_storage_err(err, "read workspaces_by_repo"))?;
+                        let (key_repo, ws_id) = k.value();
+                        if key_repo != repo_owned.as_str() {
+                            break;
+                        }
+                        let Some(raw) = table.get(ws_id).map_err(|err| {
+                            map_redb_storage_err(err, "get workspace_record from repo index")
+                        })?
+                        else {
+                            continue;
+                        };
+                        let row: WorkspaceRecordRow =
+                            decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                    Ok(out)
+                }
+                Some(raw_states) => {
+                    let unique_states: Vec<WorkspaceRecordState> = raw_states
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let Some(by_repo_state) = open_opt_table(
+                        rtx,
+                        WORKSPACES_BY_REPO_STATE_TABLE,
+                        "open workspaces_by_repo_state",
+                    )?
+                    else {
+                        return list_workspace_records_page_legacy_fallback(
+                            &table,
+                            &repo_owned,
+                            Some(&unique_states),
+                            cursor_owned.as_deref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        );
+                    };
+
+                    // Lazy k-way merge (`k <= 5` workspace states) yielding
+                    // strictly ascending `workspace_id` order while touching at
+                    // most `k + limit - 1` index entries and decoding at most
+                    // `limit` primary rows.
+                    let mut streams = Vec::with_capacity(unique_states.len());
+                    for st in &unique_states {
+                        let state_str = st.as_str();
+                        let iter = match cursor_owned.as_deref() {
+                            Some(c) => by_repo_state
+                                .range((
+                                    Bound::Excluded((repo_owned.as_str(), state_str, c)),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "range workspaces_by_repo_state")
+                                })?,
+                            None => by_repo_state
+                                .range((
+                                    Bound::Included((repo_owned.as_str(), state_str, "")),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "range workspaces_by_repo_state")
+                                })?,
+                        };
+                        streams.push((state_str, iter));
+                    }
+
+                    let mut heap: BinaryHeap<Reverse<(String, usize)>> =
+                        BinaryHeap::with_capacity(streams.len());
+                    for (idx, (state_str, iter)) in streams.iter_mut().enumerate() {
+                        if let Some(ws_id) =
+                            next_workspace_in_state_partition(iter, &repo_owned, state_str)?
+                        {
+                            heap.push(Reverse((ws_id, idx)));
+                        }
+                    }
+
+                    let mut out = Vec::with_capacity(limit.min(256));
+                    let mut last_emitted: Option<String> = None;
+                    while let Some(Reverse((ws_id, stream_idx))) = heap.pop() {
+                        if last_emitted.as_deref() != Some(ws_id.as_str())
+                            && let Some(raw) = table.get(ws_id.as_str()).map_err(|err| {
+                                map_redb_storage_err(err, "get workspace_record from state index")
+                            })?
+                        {
+                            let row: WorkspaceRecordRow =
+                                decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                            out.push(row);
+                            last_emitted = Some(ws_id);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                        let (state_str, iter) = &mut streams[stream_idx];
+                        if let Some(next_id) =
+                            next_workspace_in_state_partition(iter, &repo_owned, state_str)?
+                        {
+                            heap.push(Reverse((next_id, stream_idx)));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
         })
         .await
     }
@@ -6937,5 +7307,558 @@ mod memory_bounded_recall_tests {
             assert_eq!(hit.evidence.len(), 1);
             assert_eq!(hit.paths.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_workspace_records_page_never_touches_beyond_limit_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.gen-000001.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws =
+            |ws_id: &str, repo_id: &str, state: WorkspaceRecordState| WorkspaceRecordRow {
+                workspace_id: ws_id.to_string(),
+                repo_id: repo_id.to_string(),
+                kind: WorkspaceRecordKind::Linked,
+                worktree_id: Some(format!("wt-{ws_id}")),
+                path: format!("/tmp/{ws_id}"),
+                owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+                owner_id: Some("alice".to_string()),
+                task_id: None,
+                session_id: Some("mcp~alice".to_string()),
+                base_commit: None,
+                branch: None,
+                state,
+                lease_owner: Some("mcp:mcp~alice".to_string()),
+                lease_fence: 1,
+                lease_expires_at: Some(9_999_999),
+                created_at: 1000,
+                updated_at: 1000,
+            };
+
+        for (ws_id, repo_id, state) in [
+            ("ws-01", "repo-a", WorkspaceRecordState::Active),
+            ("ws-02", "repo-other", WorkspaceRecordState::Active),
+            ("ws-03", "repo-a", WorkspaceRecordState::Released),
+            ("ws-04", "repo-a", WorkspaceRecordState::Active),
+            ("ws-05", "repo-a", WorkspaceRecordState::Orphaned),
+            ("ws-99-poison", "repo-a", WorkspaceRecordState::Active),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+
+        // Poison `ws-99-poison` so an unbounded scan fails.
+        drop(store);
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                tbl.insert("ws-99-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison ws");
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbGitStateStore::open_read_only(&redb_path).expect("reopen ro");
+        assert!(
+            ro.list_workspace_records("repo-a", None).await.is_err(),
+            "full scan must hit poisoned beyond-limit row"
+        );
+
+        // Bounded keyset pagination stops at `limit` without reading `ws-99-poison`.
+        let p1 = ro
+            .list_workspace_records_page("repo-a", None, None, 2)
+            .await
+            .expect("page 1 must never read poisoned row");
+        assert_eq!(
+            p1.iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01", "ws-03"]
+        );
+
+        let p2 = ro
+            .list_workspace_records_page("repo-a", None, Some("ws-03"), 2)
+            .await
+            .expect("page 2 must never read poisoned row");
+        assert_eq!(
+            p2.iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04", "ws-05"]
+        );
+
+        // Multi-state filter (`Active` + `Orphaned`) skipping foreign repo & `Released`.
+        let filtered = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                None,
+                3,
+            )
+            .await
+            .expect("state-filtered page must never read poisoned row");
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01", "ws-04", "ws-05"]
+        );
+
+        // Empty state filter or zero limit returns empty without touching table.
+        assert!(
+            ro.list_workspace_records_page("repo-a", Some(&[]), None, 5)
+                .await
+                .expect("empty states")
+                .is_empty()
+        );
+        assert!(
+            ro.list_workspace_records_page("repo-a", None, None, 0)
+                .await
+                .expect("zero limit")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_workspace_records_page_never_reads_poisoned_non_matching_or_transitioned_rows()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.gen-000001.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws = |ws_id: &str,
+                       repo_id: &str,
+                       state: WorkspaceRecordState,
+                       expires_at: Option<i64>| WorkspaceRecordRow {
+            workspace_id: ws_id.to_string(),
+            repo_id: repo_id.to_string(),
+            kind: WorkspaceRecordKind::Linked,
+            worktree_id: Some(format!("wt-{ws_id}")),
+            path: format!("/tmp/{ws_id}"),
+            owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+            owner_id: Some("alice".to_string()),
+            task_id: None,
+            session_id: Some("mcp~alice".to_string()),
+            base_commit: None,
+            branch: None,
+            state,
+            lease_owner: Some("mcp:mcp~alice".to_string()),
+            lease_fence: 1,
+            lease_expires_at: expires_at,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+
+        for (ws_id, repo_id, state, expires_at) in [
+            // Foreign repo row sorting BEFORE all `repo-a` rows (will be poisoned).
+            (
+                "ws-00-other-repo-poison",
+                "repo-b",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Non-matching state row in `repo-a` sorting BEFORE matching rows (will be poisoned).
+            (
+                "ws-01-released-poison",
+                "repo-a",
+                WorkspaceRecordState::Released,
+                Some(9_999_999),
+            ),
+            // Transitioned row: starts `Active` -> transitions to `Released`, then poisoned.
+            (
+                "ws-02-trans-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Reclaimed row: starts `Active` (expired) -> reclaimed as `Provisioning`, then poisoned.
+            (
+                "ws-03-reclaim-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(500),
+            ),
+            // Clean matching rows in `repo-a`.
+            (
+                "ws-04-active",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            (
+                "ws-05-orphaned",
+                "repo-a",
+                WorkspaceRecordState::Orphaned,
+                Some(9_999_999),
+            ),
+            (
+                "ws-06-active",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Clean transitioned row: starts `Active` -> transitions to `Released`.
+            (
+                "ws-07-trans-to-released",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            (
+                "ws-08-orphaned",
+                "repo-a",
+                WorkspaceRecordState::Orphaned,
+                Some(9_999_999),
+            ),
+            // Beyond-limit matching tail row (will be poisoned).
+            (
+                "ws-09-active-tail-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state, expires_at))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+
+        // Transition `ws-02-trans-poison` and `ws-07-trans-to-released` from `Active` -> `Released`.
+        for ws_id in ["ws-02-trans-poison", "ws-07-trans-to-released"] {
+            let outcome = store
+                .transition_workspace_lease(
+                    ws_id,
+                    "mcp:mcp~alice",
+                    1,
+                    WorkspaceRecordState::Released,
+                    2000,
+                )
+                .await
+                .expect("transition ws");
+            assert!(matches!(outcome, WorkspaceLeaseMutationOutcome::Updated(_)));
+        }
+
+        // Reclaim expired `ws-03-reclaim-poison` from `Active` -> `Provisioning`.
+        let reclaim = store
+            .reclaim_expired_workspace_lease(
+                "ws-03-reclaim-poison",
+                1000,
+                "mcp:mcp~bob",
+                Some(9_999_999),
+                WorkspaceRecordState::Provisioning,
+                2001,
+            )
+            .await
+            .expect("reclaim expired ws");
+        assert!(matches!(reclaim, WorkspaceLeaseMutationOutcome::Updated(_)));
+
+        // Poison foreign-repo, non-matching, transitioned-away, reclaimed-away, and tail rows.
+        drop(store);
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                for pid in [
+                    "ws-00-other-repo-poison",
+                    "ws-01-released-poison",
+                    "ws-02-trans-poison",
+                    "ws-03-reclaim-poison",
+                    "ws-09-active-tail-poison",
+                ] {
+                    tbl.insert(pid, [0xFFu8; 8].as_slice()).expect("poison ws");
+                }
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbGitStateStore::open_read_only(&redb_path).expect("reopen ro");
+
+        // 1. Unfiltered (`states = None`) with cursor past poisoned prefix rows:
+        //    never touches `ws-00-other-repo-poison` or `ws-09-active-tail-poison`.
+        let all_mid = ro
+            .list_workspace_records_page("repo-a", None, Some("ws-03-reclaim-poison"), 3)
+            .await
+            .expect("unfiltered page must skip other-repo and beyond-limit poisoned rows");
+        assert_eq!(
+            all_mid
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-05-orphaned", "ws-06-active"]
+        );
+
+        // 2. Single-state (`Active`) from start: MUST skip `ws-00-other-repo-poison`,
+        //    `ws-01-released-poison`, `ws-02-trans-poison` (old Active key pruned!),
+        //    `ws-03-reclaim-poison` (old Active key pruned!), AND `ws-09-active-tail-poison`!
+        let active_only = ro
+            .list_workspace_records_page("repo-a", Some(&[WorkspaceRecordState::Active]), None, 2)
+            .await
+            .expect("single-state active page must never touch non-matching/transitioned poison");
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-06-active"]
+        );
+
+        // 3. Single-state (`Released`) after poisoned released prefix: finds transitioned row!
+        let released_after = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Released]),
+                Some("ws-02-trans-poison"),
+                2,
+            )
+            .await
+            .expect("single-state released page must find transitioned row");
+        assert_eq!(
+            released_after
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-07-trans-to-released"]
+        );
+
+        // 4. Multi-state k-way merge (`[Active, Orphaned, Active]` with duplicate state):
+        //    merges in strict ascending `workspace_id` order without touching any poisoned row!
+        let multi_p1 = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[
+                    WorkspaceRecordState::Active,
+                    WorkspaceRecordState::Orphaned,
+                    WorkspaceRecordState::Active,
+                ]),
+                None,
+                2,
+            )
+            .await
+            .expect("multi-state page 1 must never read poisoned rows");
+        assert_eq!(
+            multi_p1
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-05-orphaned"]
+        );
+
+        let multi_p2 = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                Some("ws-05-orphaned"),
+                2,
+            )
+            .await
+            .expect("multi-state page 2 must never read poisoned tail row");
+        assert_eq!(
+            multi_p2
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-06-active", "ws-08-orphaned"]
+        );
+
+        // 5. Existing EMPTY secondary index tables must NEVER fall back to scanning `workspace_record`.
+        let empty_path = dir.path().join("git.empty_idx.redb");
+        let empty_store = RedbGitStateStore::create(&empty_path).expect("create empty store");
+        drop(empty_store);
+        {
+            let db = redb::Database::open(&empty_path).expect("open empty raw");
+            let wtx = db.begin_write().expect("begin raw poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws");
+                tbl.insert("ws-orphan-poison", [0xFFu8; 8].as_slice())
+                    .expect("insert raw poison");
+            }
+            wtx.commit().expect("commit raw poison");
+        }
+        let empty_ro = RedbGitStateStore::open_read_only(&empty_path).expect("open empty ro");
+        assert!(
+            empty_ro
+                .list_workspace_records_page("repo-a", None, None, 5)
+                .await
+                .expect("empty existing workspaces_by_repo must not fall back")
+                .is_empty()
+        );
+        assert!(
+            empty_ro
+                .list_workspace_records_page(
+                    "repo-a",
+                    Some(&[WorkspaceRecordState::Active]),
+                    None,
+                    5
+                )
+                .await
+                .expect("empty existing workspaces_by_repo_state must not fall back")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_git_state_db_readonly_fallback_budget_and_rw_upgrade_backfill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.legacy.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws =
+            |ws_id: &str, repo_id: &str, state: WorkspaceRecordState| WorkspaceRecordRow {
+                workspace_id: ws_id.to_string(),
+                repo_id: repo_id.to_string(),
+                kind: WorkspaceRecordKind::Linked,
+                worktree_id: Some(format!("wt-{ws_id}")),
+                path: format!("/tmp/{ws_id}"),
+                owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+                owner_id: Some("alice".to_string()),
+                task_id: None,
+                session_id: Some("mcp~alice".to_string()),
+                base_commit: None,
+                branch: None,
+                state,
+                lease_owner: Some("mcp:mcp~alice".to_string()),
+                lease_fence: 1,
+                lease_expires_at: Some(9_999_999),
+                created_at: 1000,
+                updated_at: 1000,
+            };
+
+        for (ws_id, repo_id, state) in [
+            ("ws-00-other", "repo-b", WorkspaceRecordState::Active),
+            ("ws-01-rel", "repo-a", WorkspaceRecordState::Released),
+            ("ws-02-act", "repo-a", WorkspaceRecordState::Active),
+            ("ws-03-orp", "repo-a", WorkspaceRecordState::Orphaned),
+            ("ws-04-act", "repo-a", WorkspaceRecordState::Active),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+        drop(store);
+
+        // Simulate a legacy DB created before `workspaces_by_repo` / `workspaces_by_repo_state`.
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin legacy downgrade");
+            assert!(
+                wtx.delete_table(WORKSPACES_BY_REPO_TABLE)
+                    .expect("delete workspaces_by_repo")
+            );
+            assert!(
+                wtx.delete_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .expect("delete workspaces_by_repo_state")
+            );
+            wtx.commit().expect("commit legacy downgrade");
+        }
+
+        // 1. Strict read-only open succeeds and paginates via bounded fallback.
+        let ro_legacy = RedbGitStateStore::open_read_only(&redb_path).expect("open legacy ro");
+        let legacy_all = ro_legacy
+            .list_workspace_records_page("repo-a", None, None, 2)
+            .await
+            .expect("legacy ro unfiltered page");
+        assert_eq!(
+            legacy_all
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01-rel", "ws-02-act"]
+        );
+        let legacy_multi = ro_legacy
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                None,
+                2,
+            )
+            .await
+            .expect("legacy ro multi-state page");
+        assert_eq!(
+            legacy_multi
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-02-act", "ws-03-orp"]
+        );
+
+        // Verify fail-closed scan budget enforcement on the unindexed fallback helper.
+        {
+            let db =
+                open_redb_read_only(&redb_path, DatabaseRole::Repository).expect("open raw ro");
+            let rtx = begin_checked_read(&db, DatabaseRole::Repository).expect("begin rtx");
+            let tbl = rtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+            let err = list_workspace_records_page_legacy_fallback(
+                &tbl,
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active]),
+                None,
+                2,
+                1,
+            )
+            .expect_err("legacy workspace fallback must fail closed over scan budget");
+            assert!(
+                err.to_string().contains("exceeded safety budget"),
+                "unexpected budget error: {err}"
+            );
+        }
+        drop(ro_legacy);
+
+        // 2. RW open backfills both workspace secondary index tables cleanly!
+        let rw_upgraded =
+            RedbGitStateStore::open_read_write(&redb_path).expect("rw open must backfill indexes");
+        let names = rw_upgraded
+            .list_table_names()
+            .await
+            .expect("list table names");
+        assert!(
+            names.iter().any(|n| n == WORKSPACES_BY_REPO_INDEX_NAME),
+            "RW upgrade must backfill workspaces_by_repo"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == WORKSPACES_BY_REPO_STATE_INDEX_NAME),
+            "RW upgrade must backfill workspaces_by_repo_state"
+        );
+        drop(rw_upgraded);
+
+        // 3. Poison `ws-00-other` and `ws-01-rel` (which sort BEFORE `ws-02-act`), reopen RO,
+        //    and prove the backfilled indexes skip both poisoned rows completely!
+        {
+            let db = redb::Database::open(&redb_path).expect("open upgraded raw");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                tbl.insert("ws-00-other", [0xFFu8; 8].as_slice())
+                    .expect("poison other repo");
+                tbl.insert("ws-01-rel", [0xFFu8; 8].as_slice())
+                    .expect("poison released");
+            }
+            wtx.commit().expect("commit poison");
+        }
+        let ro_upgraded = RedbGitStateStore::open_read_only(&redb_path).expect("open upgraded ro");
+        let backfilled_active = ro_upgraded
+            .list_workspace_records_page("repo-a", Some(&[WorkspaceRecordState::Active]), None, 2)
+            .await
+            .expect("backfilled workspaces_by_repo_state must skip poisoned prefix rows");
+        assert_eq!(
+            backfilled_active
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-02-act", "ws-04-act"]
+        );
     }
 }

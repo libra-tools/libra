@@ -25,7 +25,9 @@ libra switch [--guess | --no-guess] <branch>
 
 该命令支持多种模式：切换到已有本地分支（默认）、用 `-` 返回上一个 checkout 目标、用 `-c` 创建新分支、用 `-C` 强制创建或重置分支、用 `--orphan` 创建 unborn 无父提交分支、用 `-d` detach HEAD，以及用 `--track` 跟踪远程分支。当目标分支已经是当前分支时，该命令是 no-op，并完全跳过干净性检查。
 
-Libra 不管理子模块内容。如果切换到分支或 detached 目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。创建/重置分支（`-c` / `-C`）同样受此检查保护，`--force` 也不能绕过。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。
+Libra 不管理子模块内容。如果切换到分支或 detached 目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。创建/重置分支（`-c` / `-C`）同样受此检查保护，`--force` 也不能绕过。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。对于普通已跟踪目录（例如 `destdir/`），当目录内所有条目都将被切换移除时，普通 `switch` 允许用目标跟踪文件替换非空目录，若目录内含未跟踪文件则以 `LBR-CONFLICT-002` 拒绝并保留内容；`switch -f` / `--force` 会删除残留条目并将 `destdir/` 替换为目标文件。
+
+使用 `-f` / `--force` / `--discard-changes` 切换时，Libra 在删除或替换工作树条目之前逐组件检查符号链接：删除目标树中缺失的路径时绝不经前导符号链接删除外部内容，写入目标路径时仅 unlink 挡路普通文件或前导目录符号链接（不触碰其目标）并创建真实目录。
 
 `libra switch -` 会从当前 worktree 的 HEAD reflog 中选择最近一次 `switch` 或 `checkout` 移动的来源。若来源是本地分支，则跟随该分支当前 tip；若来源是 detached HEAD，则使用 reflog 保存的完整 object ID。每次成功移动都会写入新记录，因此重复执行 `switch -` 会在两个目标间来回切换。如果没有导航记录、记录的分支已删除，或最新记录损坏，Libra 会在修改 HEAD、索引或工作树前 fail-closed。
 
@@ -45,7 +47,8 @@ Libra 不管理子模块内容。如果切换到分支或 detached 目标需要�
 |------|------|-------|-------------|
 | | `<branch>` | 位置参数（可选） | 要切换到的本地分支、表示上一 checkout 目标的 `-`；与 `--detach` 搭配时也可为提交、标签或分支 |
 | `-c` | `--create` | `<name>` | 创建新分支并切换到它 |
-| `-C` | `--force-create` | `<name>` | 创建新分支或重置已有分支并切换到它 |
+| `-C` | `--force-create` | `<name>` | 创建新分支或重置已有分支并切换到它；在 unborn `HEAD` 上未给 `<start-point>` 时，将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树 |
+| `-f` | `--force` / `--discard-changes` | | 即使工作树或索引与 `HEAD` 不同仍强制切换，丢弃已跟踪改动、删除挡路普通文件或前导目录符号链接（不触碰符号链接目标）、替换含未跟踪文件的非空普通目录（如 `destdir/`），且删除路径时不跟随前导符号链接 |
 | | `--orphan` | `<name>` | 创建 unborn 无父提交分支并切换到它 |
 | `-d` | `--detach` | | 在给定提交、标签或分支上 detach HEAD。不给目标时在当前 HEAD 处分离（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128） |
 | | `--track` | | 创建跟踪给定远程分支的本地分支，并切换到它 |
@@ -64,10 +67,10 @@ libra switch -c fix-123 abc1234        # 从特定提交创建新分支
 libra switch -c release-2.0 main       # 从另一个分支创建新分支
 ```
 
-**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会从 `<start-point>`（省略时为 HEAD）删除并重建该分支。当前分支不能被删除重建。
+**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会从 `<start-point>`（省略时为 HEAD）删除并重建该分支。当前分支不能被删除重建。在尚无提交的 unborn `HEAD` 仓库中不带 `<start-point>` 执行 `libra switch -C <name>` 时，会将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树，随后的首次提交落在 `<name>` 上。
 
 ```bash
-libra switch -C feature-x              # 将 feature-x 重置到 HEAD 并切换
+libra switch -C feature-x              # 将 feature-x 重置到 HEAD 并切换（或在 unborn HEAD 上切换分支名）
 libra switch -C fix-123 abc1234        # 从特定提交重置分支
 ```
 
@@ -104,7 +107,7 @@ libra switch --track origin/main       # 跟踪并切换到远程分支
 libra switch --track feature            # 假设 origin/feature
 ```
 
-**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > 持久 `checkout.guess`（默认 `true`），畸形值仍按既有错误 fail-closed。多个远程同名时会以歧义错误失败（退出码 128），除非 `-c checkout.defaultRemote=<remote>`（同名多次覆盖最后生效；空值 `-c checkout.defaultRemote=` 会遮蔽持久远端并保持歧义退出 128，不回退且不持久化）或持久 `checkout.defaultRemote` 指定一个远程。普通 `libra checkout <branch>` 不具备远端跟踪猜测，请改用 `libra switch --track <remote>/<branch>` 或 `libra -c checkout.defaultRemote=<remote> switch <branch>`。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
+**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > 持久 `checkout.guess`（默认 `true`），畸形值仍按既有错误 fail-closed。多个远程同名时会以 `LBR-CONFLICT-002`（`'<branch>' matched multiple (<N>) remote tracking branches`，退出码 128）失败，除非 `-c checkout.defaultRemote=<remote>`（同名多次覆盖最后生效；空值 `-c checkout.defaultRemote=` 会遮蔽持久远端并保持歧义退出 128，不回退且不持久化）或持久 `checkout.defaultRemote` 指定一个远程。`libra checkout <branch>` 共享相同的全远端 DWIM 匹配与多远端歧义报错。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
 
 ```bash
 libra switch feature                                       # 如果只有 origin 有 feature，则自动 tracking

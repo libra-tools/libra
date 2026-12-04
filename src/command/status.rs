@@ -827,13 +827,14 @@ pub async fn collect_status_json_envelope_bounded(
     let extras = apply_status_config_defaults(&mut args).await?;
     let effective_max_paths = effective_bounded_max_paths(budget.max_paths);
     let mut scan_budget = status_untracked::ScanPathBudget::bounded(effective_max_paths);
-    let data = collect_status_data_with_budget(
+    let mut data = collect_status_data_with_budget(
         &args,
         extras,
         &InvocationWarningCtx::empty(),
         &mut scan_budget,
     )
     .await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
 
     #[cfg(debug_assertions)]
     LAST_BOUNDED_STATUS_RETAINED_PATHS
@@ -895,7 +896,8 @@ pub async fn collect_status_json_envelope_for_api(
     let args = args;
     // An API request inherits NOTHING from the process: a long-running
     // server's preflight buffer is not this request's warning list.
-    let data = collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await?;
+    let mut data = collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
     let inner = build_status_json(&data, &args);
     Ok(serde_json::json!({
         "ok": true,
@@ -991,12 +993,13 @@ pub(crate) async fn execute_safe_with_resolution(
         return run_status_cache_mode(&args, extras, output).await;
     }
 
-    let data = collect_status_data(
+    let mut data = collect_status_data(
         &args,
         extras,
         &InvocationWarningCtx::from_process_preflight(),
     )
     .await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
 
     if output.is_json() {
         let json_data = build_status_json(&data, &args);
@@ -1073,12 +1076,13 @@ pub(crate) async fn execute_to_resolved(
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_hint("run the status command itself; this entry renders a plain full status"));
     }
-    let data = collect_status_data(
+    let mut data = collect_status_data(
         &args,
         extras,
         &InvocationWarningCtx::from_process_preflight(),
     )
     .await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
     deliver_warnings_stderr(&data.warnings);
     let output = OutputConfig::default();
     fail_closed_on_io_blocked(&data, &output)?;
@@ -1116,6 +1120,111 @@ fn collapse_io_blocked_by_path(events: &mut Vec<crate::command::status_probe::Io
         }
     }
     *events = collapsed;
+}
+
+/// Reconcile `ENOTDIR` (`NotADirectory`) `io_blocked` events caused by a
+/// tracked directory being replaced by a regular file in the working tree
+/// (`CSR-13`, #714).
+///
+/// When `dir/file` is tracked in the index and the user replaces directory
+/// `dir/` with a regular file `dir`, `lstat("dir/file")` fails with `ENOTDIR`.
+/// That is not an unreadable-worktree I/O error: `dir/file` is absent from the
+/// working tree (` D dir/file`) while `dir` appears as an untracked file
+/// (`?? dir`). Reconciling here keeps `status` aligned with Git without
+/// relaxing fail-closed handling for genuine permission/timeout/I/O failures.
+fn reconcile_df_replaced_blocked_paths(data: &mut StatusData) {
+    if data.io_blocked.is_empty() {
+        return;
+    }
+    let Ok(workdir) = util::try_working_dir() else {
+        return;
+    };
+    let Ok(index) = Index::load(path::index()) else {
+        return;
+    };
+
+    let mut reconciled_warnings: HashSet<String> = HashSet::new();
+    let mut reconciled_any = false;
+    let mut kept_blocked = Vec::with_capacity(data.io_blocked.len());
+    for event in data.io_blocked.drain(..) {
+        if event.reason == crate::command::status_probe::IoBlockedReason::IoError
+            && is_df_replaced_by_non_dir(&workdir, &event.path)
+        {
+            reconciled_any = true;
+            reconciled_warnings.insert(format!(
+                "cannot inspect '{}': io_error",
+                quote_pathname(&event.path, data.quote_path)
+            ));
+            let path_key = util::path_to_string(&event.path);
+            if let Some(entry) = index.get(&path_key, 0)
+                && !entry.flags.skip_worktree
+                && entry.mode & 0o170000 != 0o160000
+            {
+                let display_path = util::workdir_to_current(&event.path);
+                if !data.unstaged.deleted.contains(&display_path) {
+                    data.unstaged.deleted.push(display_path);
+                }
+            }
+        } else {
+            kept_blocked.push(event);
+        }
+    }
+    data.io_blocked = kept_blocked;
+
+    if !reconciled_any {
+        return;
+    }
+
+    data.unstaged.deleted.sort();
+    data.warnings.retain(|warning| {
+        !(warning.code == StatusWarningCode::WorktreeReadFailed
+            && reconciled_warnings.contains(&warning.message))
+    });
+
+    if data.io_blocked.is_empty() {
+        let has_budget_warning = data
+            .warnings
+            .iter()
+            .any(|warning| warning.code == StatusWarningCode::WorktreeBudgetExceeded);
+        if !has_budget_warning {
+            data.base_scan_blocked = false;
+        }
+        data.rename_scan_blocked = data.warnings.iter().any(|warning| {
+            matches!(
+                warning.source,
+                StatusWarningSource::Worktree | StatusWarningSource::Metadata
+            ) && !warning.message.starts_with("cannot inspect '")
+                && warning.code != StatusWarningCode::UpstreamCountsUnavailable
+        });
+    }
+}
+
+fn is_df_replaced_by_non_dir(workdir: &Path, rel: &Path) -> bool {
+    let abs = workdir.join(rel);
+    let is_enotdir = matches!(
+        std::fs::symlink_metadata(&abs),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory
+    );
+    if !is_enotdir {
+        return false;
+    }
+    let mut cursor = workdir.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => return true,
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn fail_closed_on_io_blocked(data: &StatusData, output: &OutputConfig) -> CliResult<()> {

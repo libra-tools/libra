@@ -46,7 +46,7 @@ async fn seed_workspaces(repo: &Path, count: usize) -> Vec<String> {
 #[serial(cwd, env, hash_kind)]
 async fn agent_workspace_list_paginates_and_shows() {
     let repo = tempdir().expect("temp repo");
-    init_repo_via_cli(repo.path());
+    init_sqlite_repo_via_cli(repo.path());
     let ids = seed_workspaces(repo.path(), 3).await;
 
     // Page 1 (limit 2) + page 2 via the cursor: no dup, no loss.
@@ -194,4 +194,155 @@ async fn agent_workspace_list_paginates_and_shows() {
         String::from_utf8_lossy(&bad_state.stderr).contains("invalid --state 'bogus'"),
         "actionable state error"
     );
+}
+
+async fn seed_fixed_workspace_fixture(repo: &Path) -> String {
+    let storage = repo.join(".libra");
+    let ws_dir = repo.join("ws-fixed");
+    fs::create_dir_all(&ws_dir).expect("create fixed ws dir");
+    let canonical = fs::canonicalize(&ws_dir)
+        .expect("canonical fixed ws dir")
+        .to_string_lossy()
+        .into_owned();
+    let repo_id = libra::internal::ai::mcp_server::stdio::repository_id_for_storage(&storage).await;
+    match libra::storage::runtime::detect_repo_backend(&storage).expect("detect backend") {
+        libra::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use libra::storage::{
+                    WorkspaceRecordKind, WorkspaceRecordOwnerKind, WorkspaceRecordRow,
+                    WorkspaceRecordState,
+                };
+                let store = libra::storage::runtime::open_git_state_store_read_write(&storage)
+                    .await
+                    .expect("open redb git state store");
+                store
+                    .acquire_workspace_lease(&WorkspaceRecordRow {
+                        workspace_id: "ws-byte-stable-001".to_string(),
+                        repo_id,
+                        kind: WorkspaceRecordKind::Linked,
+                        worktree_id: Some("wt-byte-stable-001".to_string()),
+                        path: canonical.clone(),
+                        owner_kind: WorkspaceRecordOwnerKind::Agent,
+                        owner_id: Some("actor-fixed".to_string()),
+                        task_id: None,
+                        session_id: Some("mcp~actor-fixed".to_string()),
+                        base_commit: None,
+                        branch: Some("main".to_string()),
+                        state: WorkspaceRecordState::Active,
+                        lease_owner: Some("mcp:mcp~actor-fixed".to_string()),
+                        lease_fence: 1,
+                        lease_expires_at: Some(1_700_060_000),
+                        created_at: 1_700_000_000,
+                        updated_at: 1_700_000_000,
+                    })
+                    .await
+                    .expect("seed redb fixed workspace");
+            }
+        }
+        libra::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{ConnectionTrait, Statement};
+            let conn = repo_db(repo).await;
+            conn.execute_raw(Statement::from_sql_and_values(
+                conn.get_database_backend(),
+                "INSERT INTO workspace_record (
+                    workspace_id, repo_id, kind, worktree_id, path,
+                    owner_kind, owner_id, task_id, session_id, base_commit, branch,
+                    state, lease_owner, lease_fence, lease_expires_at, created_at, updated_at
+                 ) VALUES (
+                    'ws-byte-stable-001', ?, 'linked', 'wt-byte-stable-001', ?,
+                    'agent', 'actor-fixed', NULL, 'mcp~actor-fixed', NULL, 'main',
+                    'active', 'mcp:mcp~actor-fixed', 1, 1700060000, 1700000000, 1700000000
+                 )",
+                [repo_id.into(), canonical.clone().into()],
+            ))
+            .await
+            .expect("seed sqlite fixed workspace");
+        }
+    }
+    canonical
+}
+
+#[tokio::test]
+async fn workspace_list_json_byte_stable() {
+    let repo = tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    let path = seed_fixed_workspace_fixture(repo.path()).await;
+
+    let output = run_libra_command(&["--json", "agent", "workspace", "list"], repo.path());
+    assert_cli_success(&output, "workspace list byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse workspace list json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_workspaces",
+        "exit_code": 0,
+        "data": {
+            "schema_version": 1,
+            "workspaces": [
+                {
+                    "workspace_id": "ws-byte-stable-001",
+                    "kind": "linked",
+                    "worktree_id": "wt-byte-stable-001",
+                    "path": path,
+                    "owner_kind": "agent",
+                    "owner_id": "actor-fixed",
+                    "task_id": null,
+                    "session_id": "mcp~actor-fixed",
+                    "base_commit": null,
+                    "branch": "main",
+                    "state": "active",
+                    "lease_owner": "mcp:mcp~actor-fixed",
+                    "lease_fence": 1,
+                    "lease_expires_at": 1_700_060_000,
+                    "created_at": 1_700_000_000,
+                    "updated_at": 1_700_000_000,
+                }
+            ],
+            "next_cursor": null
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn workspace_show_json_byte_stable() {
+    let repo = tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    let path = seed_fixed_workspace_fixture(repo.path()).await;
+
+    let output = run_libra_command(
+        &["--json", "agent", "workspace", "show", "ws-byte-stable-001"],
+        repo.path(),
+    );
+    assert_cli_success(&output, "workspace show byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse workspace show json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_workspace",
+        "exit_code": 0,
+        "data": {
+            "schema_version": 1,
+            "workspace": {
+                "workspace_id": "ws-byte-stable-001",
+                "kind": "linked",
+                "worktree_id": "wt-byte-stable-001",
+                "path": path,
+                "owner_kind": "agent",
+                "owner_id": "actor-fixed",
+                "task_id": null,
+                "session_id": "mcp~actor-fixed",
+                "base_commit": null,
+                "branch": "main",
+                "state": "active",
+                "lease_owner": "mcp:mcp~actor-fixed",
+                "lease_fence": 1,
+                "lease_expires_at": 1_700_060_000,
+                "created_at": 1_700_000_000,
+                "updated_at": 1_700_000_000,
+            }
+        }
+    });
+    assert_eq!(actual, expected);
 }

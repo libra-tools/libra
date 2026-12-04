@@ -630,6 +630,30 @@ pub fn resolve_literal_cwd_parts(
     Ok((resolved.literal_prefix, resolved.body_suffix))
 }
 
+/// Return whether a plain path argument resolves outside `workdir` (`DIFF-45`).
+///
+/// Pathspec magic prefixes (`:(...)`, `:/`, `:!`, `:^`) return `false` so they
+/// remain handled by the normal pathspec parser rather than triggering implicit
+/// `--no-index` comparison.
+pub fn is_path_outside_workdir(raw: &str, current_dir: &Path, workdir: &Path) -> bool {
+    if raw.starts_with(":(")
+        || raw.starts_with(":/")
+        || raw.starts_with(":!")
+        || raw.starts_with(":^")
+    {
+        return false;
+    }
+    let body_path = Path::new(raw);
+    let absolute = if body_path.is_absolute() {
+        body_path.to_path_buf()
+    } else {
+        current_dir.join(body_path)
+    };
+    let normalized_abs = normalize_lexical(&absolute);
+    let normalized_workdir = normalize_lexical(workdir);
+    !util::is_sub_path(&normalized_abs, &normalized_workdir)
+}
+
 fn resolve_body(
     raw: &str,
     body: &str,
@@ -1216,5 +1240,37 @@ mod tests {
         let err = PathspecSet::from_workdir(&[":(icase)../../outside".to_string()], &cwd, workdir)
             .expect_err("pathspec escaping repository must fail");
         assert!(matches!(err, PathspecError::OutsideRepository { .. }));
+    }
+
+    #[test]
+    fn is_path_outside_workdir_classifies_relative_absolute_and_magic_paths() {
+        let workdir = Path::new("/tmp/ws/repo");
+        let sub = workdir.join("sub");
+
+        assert!(!is_path_outside_workdir("a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir("sub/a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir("../a.txt", &sub, workdir));
+        assert!(is_path_outside_workdir("../out/o.txt", workdir, workdir));
+        assert!(is_path_outside_workdir("../../out/o.txt", &sub, workdir));
+        assert!(is_path_outside_workdir("/other/file.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(
+            "/tmp/ws/repo/sub/f.txt",
+            workdir,
+            workdir
+        ));
+        assert!(is_path_outside_workdir(
+            "/tmp/ws/repo-other/f.txt",
+            workdir,
+            workdir
+        ));
+        // Pathspec magic tokens are never treated as literal outside paths.
+        assert!(!is_path_outside_workdir(
+            ":(exclude)../out/o.txt",
+            workdir,
+            workdir
+        ));
+        assert!(!is_path_outside_workdir(":/a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(":!a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(":^a.txt", workdir, workdir));
     }
 }

@@ -45,18 +45,18 @@ pub async fn execute_safe(cmd: CheckpointSubcommand, output: &OutputConfig) -> C
 }
 
 #[derive(Debug, Serialize)]
-struct CheckpointRow {
-    checkpoint_id: String,
-    session_id: String,
-    scope: String,
+pub struct CheckpointRow {
+    pub checkpoint_id: String,
+    pub session_id: String,
+    pub scope: String,
     /// Nullable in the schema since the `2026050501` follow-up — stays
     /// `Option<String>` end-to-end so JSON consumers can distinguish a
     /// missing parent from an empty string.
-    parent_commit: Option<String>,
-    tree_oid: String,
-    metadata_blob_oid: String,
-    traces_commit: String,
-    created_at: i64,
+    pub parent_commit: Option<String>,
+    pub tree_oid: String,
+    pub metadata_blob_oid: String,
+    pub traces_commit: String,
+    pub created_at: i64,
 }
 
 /// The deliberately narrow default representation returned by `checkpoint
@@ -65,11 +65,11 @@ struct CheckpointRow {
 /// safe default-display contract.  Keep this as an explicit whitelist rather
 /// than serializing a `CheckpointRow` and trying to redact fields afterwards.
 #[derive(Debug, Serialize)]
-struct CheckpointShowSummary {
-    checkpoint_id: String,
-    scope: CheckpointShowScope,
-    created_at: i64,
-    parent_snapshot_recorded: bool,
+pub struct CheckpointShowSummary {
+    pub checkpoint_id: String,
+    pub scope: CheckpointShowScope,
+    pub created_at: i64,
+    pub parent_snapshot_recorded: bool,
 }
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ fn checkpoint_scoped_reader_error(
 /// default CLI output.  Preserve only the closed public vocabulary.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum CheckpointShowScope {
+pub enum CheckpointShowScope {
     Temporary,
     Committed,
     Subagent,
@@ -212,6 +212,7 @@ pub(super) fn decode_page_cursor(cursor: &str) -> CliResult<(i64, String)> {
 /// the `idx_agent_checkpoint_created_paging` index (never a table SCAN,
 /// never a temp B-tree). Placeholder order: `[session_id,] [created_at,
 /// created_at, checkpoint_id,] limit`.
+#[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
 pub(super) fn checkpoint_page_sql(with_session_filter: bool, with_cursor: bool) -> String {
     let mut sql = String::from(
         "SELECT checkpoint_id, session_id, scope, parent_commit, tree_oid, \
@@ -233,69 +234,84 @@ pub(super) fn checkpoint_page_sql(with_session_filter: bool, with_cursor: bool) 
 /// pre-pagination output) plus `next_cursor` — the opaque `--cursor`
 /// token for the next page, `null` once the listing is exhausted.
 #[derive(Debug, Serialize)]
-struct CheckpointListPage {
-    schema_version: u32,
-    checkpoints: Vec<CheckpointRow>,
-    next_cursor: Option<String>,
+pub struct CheckpointListPage {
+    pub schema_version: u32,
+    pub checkpoints: Vec<CheckpointRow>,
+    pub next_cursor: Option<String>,
 }
 
-async fn list(args: CheckpointListArgs, output: &OutputConfig) -> CliResult<()> {
-    let (limit, clamp_note) = resolve_page_limit(args.limit);
-    if let Some(note) = &clamp_note {
-        eprintln!("{note}");
+/// Shared by-id checkpoint query payload used by `agent checkpoint show` and
+/// MCP `libra_trace_checkpoint_show` (MC-20 / GC-02).
+#[derive(Debug)]
+pub struct CheckpointShowData {
+    pub checkpoint: CheckpointShowSummary,
+    pub reasoning_artifacts: Option<serde_json::Value>,
+    pub reasoning: Option<serde_json::Value>,
+}
+
+impl CheckpointShowData {
+    /// Serialize the exact `data` payload emitted by `libra --json agent checkpoint show`.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "checkpoint": self.checkpoint,
+        });
+        if let Some(artifacts) = &self.reasoning_artifacts {
+            payload["reasoning_artifacts"] = artifacts.clone();
+        }
+        if let Some(reasoning) = &self.reasoning {
+            payload["reasoning"] = reasoning.clone();
+        }
+        payload
     }
+}
+
+/// Shared keyset-paginated query for `agent checkpoint list` and MCP
+/// `libra_trace_checkpoint_list` (MC-20 / GC-02). Never reads transcript bodies.
+pub async fn query_checkpoint_list_page(
+    session: Option<&str>,
+    limit: Option<u64>,
+    cursor: Option<&str>,
+    readonly_only: bool,
+) -> CliResult<(CheckpointListPage, Option<String>)> {
+    let (limit, clamp_note) = resolve_page_limit(limit);
     // Decode the cursor before touching the database so a malformed value
     // is a pure usage error.
-    let cursor = args.cursor.as_deref().map(decode_page_cursor).transpose()?;
+    let cursor = cursor.map(decode_page_cursor).transpose()?;
 
     let storage = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
-    match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
+    let page = match crate::storage::runtime::detect_repo_backend(&storage)
+        .map_err(CliError::from)?
+    {
         StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
-                let capture = crate::storage::runtime::open_capture_store_read_only(&storage)
+                let _ = readonly_only;
+                let capture =
+                    match crate::storage::runtime::open_capture_store_read_only(&storage).await {
+                        Ok(capture) => capture,
+                        Err(err) if super::session::is_capture_store_missing(&err) => {
+                            return Ok((
+                                CheckpointListPage {
+                                    schema_version: PAGE_SCHEMA_VERSION,
+                                    checkpoints: Vec::new(),
+                                    next_cursor: None,
+                                },
+                                clamp_note,
+                            ));
+                        }
+                        Err(err) => return Err(CliError::from(err)),
+                    };
+                let rows = capture
+                    .list_checkpoints_page(
+                        session,
+                        cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                        limit as usize + 1,
+                    )
                     .await
                     .map_err(CliError::from)?;
-                let mut rows = if let Some(session_id) = &args.session {
-                    capture
-                        .list_checkpoints_by_session(session_id)
-                        .await
-                        .map_err(CliError::from)?
-                } else {
-                    let sessions = capture
-                        .list_sessions_by_started_desc()
-                        .await
-                        .map_err(CliError::from)?;
-                    let mut all = Vec::new();
-                    for s in sessions {
-                        all.extend(
-                            capture
-                                .list_checkpoints_by_session(&s.session_id)
-                                .await
-                                .map_err(CliError::from)?,
-                        );
-                    }
-                    all
-                };
-                rows.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
-                });
                 let mut out: Vec<CheckpointRow> = rows
                     .into_iter()
-                    .filter(|row| {
-                        if let Some((cursor_ts, cursor_id)) = &cursor
-                            && !(row.created_at < *cursor_ts
-                                || (row.created_at == *cursor_ts
-                                    && row.checkpoint_id.as_str() > cursor_id.as_str()))
-                        {
-                            return false;
-                        }
-                        true
-                    })
-                    .take(limit as usize + 1)
                     .map(|row| CheckpointRow {
                         checkpoint_id: row.checkpoint_id,
                         session_id: row.session_id,
@@ -314,49 +330,45 @@ async fn list(args: CheckpointListArgs, output: &OutputConfig) -> CliResult<()> 
                 } else {
                     None
                 };
-                emit_list(
-                    &CheckpointListPage {
-                        schema_version: PAGE_SCHEMA_VERSION,
-                        checkpoints: out,
-                        next_cursor,
-                    },
-                    output,
-                )
+                CheckpointListPage {
+                    schema_version: PAGE_SCHEMA_VERSION,
+                    checkpoints: out,
+                    next_cursor,
+                }
             }
             #[cfg(not(feature = "storage-redb"))]
             {
-                let _ = (limit, cursor, output);
-                Err(
+                let _ = (session, limit, cursor, readonly_only);
+                return Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "redb".to_string(),
                         detail: "this Libra binary was compiled without `storage-redb`".to_string(),
                     }
                     .into_cli_error(),
-                )
+                );
             }
         }
         StorageBackendKind::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                let conn = store::open_current().await.map_err(|error| {
-                    CliError::fatal(format!("failed to open the capture database: {error}"))
-                })?;
+                let conn =
+                    super::session::open_sqlite_capture_for_query(&storage, readonly_only).await?;
                 if !table_exists(&conn, "agent_checkpoint").await? {
-                    return emit_list(
-                        &CheckpointListPage {
+                    return Ok((
+                        CheckpointListPage {
                             schema_version: PAGE_SCHEMA_VERSION,
                             checkpoints: Vec::new(),
                             next_cursor: None,
                         },
-                        output,
-                    );
+                        clamp_note,
+                    ));
                 }
                 let backend = conn.get_database_backend();
 
-                let sql = checkpoint_page_sql(args.session.is_some(), cursor.is_some());
+                let sql = checkpoint_page_sql(session.is_some(), cursor.is_some());
                 let mut values: Vec<sea_orm::Value> = Vec::new();
-                if let Some(session) = &args.session {
-                    values.push(session.clone().into());
+                if let Some(session) = session {
+                    values.push(session.to_string().into());
                 }
                 if let Some((timestamp, id)) = &cursor {
                     values.push((*timestamp).into());
@@ -393,56 +405,68 @@ async fn list(args: CheckpointListArgs, output: &OutputConfig) -> CliResult<()> 
                 } else {
                     None
                 };
-                emit_list(
-                    &CheckpointListPage {
-                        schema_version: PAGE_SCHEMA_VERSION,
-                        checkpoints: out,
-                        next_cursor,
-                    },
-                    output,
-                )
+                CheckpointListPage {
+                    schema_version: PAGE_SCHEMA_VERSION,
+                    checkpoints: out,
+                    next_cursor,
+                }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
-                let _ = (limit, cursor, output);
-                Err(
+                let _ = (session, limit, cursor, readonly_only);
+                return Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "sqlite".to_string(),
                         detail: "this Libra binary was compiled without `storage-sqlite`"
                             .to_string(),
                     }
                     .into_cli_error(),
-                )
+                );
             }
         }
-    }
+    };
+    Ok((page, clamp_note))
 }
 
-async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> {
+/// Shared by-id checkpoint query for `agent checkpoint show` and MCP
+/// `libra_trace_checkpoint_show` (MC-20 / GC-02).
+///
+/// When `include_json_extras` is `false` (used by MCP), only the catalog
+/// summary is returned and no transcript blobs or reasoning manifests are read.
+pub async fn query_checkpoint_show_data(
+    checkpoint_id: &str,
+    include_json_extras: bool,
+    readonly_only: bool,
+) -> CliResult<CheckpointShowData> {
     let storage = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
     match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
         StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
-                let capture = crate::storage::runtime::open_capture_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
+                let _ = readonly_only;
+                let capture =
+                    match crate::storage::runtime::open_capture_store_read_only(&storage).await {
+                        Ok(capture) => capture,
+                        Err(err) if super::session::is_capture_store_missing(&err) => {
+                            return Err(CliError::fatal(format!(
+                                "no checkpoint matches id '{checkpoint_id}'"
+                            )));
+                        }
+                        Err(err) => return Err(CliError::from(err)),
+                    };
                 let rec = capture
-                    .get_checkpoint(&args.checkpoint_id)
+                    .get_checkpoint(checkpoint_id)
                     .await
                     .map_err(CliError::from)?
                     .ok_or_else(|| {
-                        CliError::fatal(format!(
-                            "no checkpoint matches id '{}'",
-                            args.checkpoint_id
-                        ))
+                        CliError::fatal(format!("no checkpoint matches id '{checkpoint_id}'"))
                     })?;
-                let artifacts = if output.is_json() {
+                let artifacts = if include_json_extras {
                     let entries = load_reasoning_artifact_entries_for_show(
                         &storage,
                         &rec.tree_oid,
-                        &args.checkpoint_id,
+                        checkpoint_id,
                     )?
                     .unwrap_or_default();
                     if entries.is_empty() {
@@ -468,24 +492,28 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                 } else {
                     None
                 };
-                let reasoning = if output.is_json() {
+                let reasoning = if include_json_extras {
                     checkpoint_reasoning_with_store(&storage, capture.as_ref(), &rec).await
                 } else {
                     None
                 };
                 let summary = CheckpointShowSummary {
-                    checkpoint_id: args.checkpoint_id,
+                    checkpoint_id: checkpoint_id.to_string(),
                     scope: CheckpointShowScope::from_catalog(Some(rec.scope.as_str())),
                     created_at: rec.created_at,
                     parent_snapshot_recorded: rec
                         .parent_commit
                         .is_some_and(|value| !value.is_empty()),
                 };
-                emit_one(&summary, artifacts.as_ref(), reasoning.as_ref(), output)
+                Ok(CheckpointShowData {
+                    checkpoint: summary,
+                    reasoning_artifacts: artifacts,
+                    reasoning,
+                })
             }
             #[cfg(not(feature = "storage-redb"))]
             {
-                let _ = (args, output);
+                let _ = (checkpoint_id, include_json_extras, readonly_only);
                 Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "redb".to_string(),
@@ -498,13 +526,11 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
         StorageBackendKind::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                let conn = store::open_current().await.map_err(|error| {
-                    CliError::fatal(format!("failed to open the capture database: {error}"))
-                })?;
+                let conn =
+                    super::session::open_sqlite_capture_for_query(&storage, readonly_only).await?;
                 if !table_exists(&conn, "agent_checkpoint").await? {
                     return Err(CliError::fatal(format!(
-                        "no checkpoint matches '{}': agent_checkpoint table not yet present (run `libra init`?)",
-                        args.checkpoint_id
+                        "no checkpoint matches '{checkpoint_id}': agent_checkpoint table not yet present (run `libra init`?)"
                     )));
                 }
                 let backend = conn.get_database_backend();
@@ -513,7 +539,7 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                         backend,
                         "SELECT scope, parent_commit, created_at, tree_oid, session_id \
                          FROM agent_checkpoint WHERE checkpoint_id = ? LIMIT 1",
-                        [args.checkpoint_id.clone().into()],
+                        [checkpoint_id.to_string().into()],
                     ))
                     .await
                     .map_err(|e| {
@@ -530,14 +556,14 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                         let scope: String = row
                             .try_get_by("scope")
                             .map_err(|_| checkpoint_show_store_inconsistent())?;
-                        let artifacts = if output.is_json() {
+                        let artifacts = if include_json_extras {
                             let tree_oid: String = row
                                 .try_get_by("tree_oid")
                                 .map_err(|_| checkpoint_show_store_inconsistent())?;
                             let entries = load_reasoning_artifact_entries_for_show(
                                 &storage,
                                 &tree_oid,
-                                &args.checkpoint_id,
+                                checkpoint_id,
                             )?
                             .unwrap_or_default();
                             if entries.is_empty() {
@@ -563,8 +589,8 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                         } else {
                             None
                         };
-                        let reasoning = if output.is_json() {
-                            checkpoint_reasoning(&conn, &row, &args.checkpoint_id).await
+                        let reasoning = if include_json_extras {
+                            checkpoint_reasoning(&conn, &row, checkpoint_id).await
                         } else {
                             None
                         };
@@ -572,7 +598,7 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                             // The command's positional identifier is the only identity
                             // deliberately echoed by this read operation.  Do not take
                             // additional arbitrary identity strings from the catalog.
-                            checkpoint_id: args.checkpoint_id,
+                            checkpoint_id: checkpoint_id.to_string(),
                             // An unknown *textual* scope is deliberately projected into
                             // the closed `unknown` vocabulary; a failed DB decode is a
                             // store inconsistency and must not look like that safe case.
@@ -581,17 +607,20 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
                             parent_snapshot_recorded: parent_commit
                                 .is_some_and(|value| !value.is_empty()),
                         };
-                        emit_one(&summary, artifacts.as_ref(), reasoning.as_ref(), output)
+                        Ok(CheckpointShowData {
+                            checkpoint: summary,
+                            reasoning_artifacts: artifacts,
+                            reasoning,
+                        })
                     }
                     None => Err(CliError::fatal(format!(
-                        "no checkpoint matches id '{}'",
-                        args.checkpoint_id
+                        "no checkpoint matches id '{checkpoint_id}'"
                     ))),
                 }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
-                let _ = (args, output);
+                let _ = (checkpoint_id, include_json_extras, readonly_only);
                 Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "sqlite".to_string(),
@@ -603,6 +632,30 @@ async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> 
             }
         }
     }
+}
+
+async fn list(args: CheckpointListArgs, output: &OutputConfig) -> CliResult<()> {
+    let (page, clamp_note) = query_checkpoint_list_page(
+        args.session.as_deref(),
+        args.limit,
+        args.cursor.as_deref(),
+        false,
+    )
+    .await?;
+    if let Some(note) = &clamp_note {
+        eprintln!("{note}");
+    }
+    emit_list(&page, output)
+}
+
+async fn show(args: CheckpointShowArgs, output: &OutputConfig) -> CliResult<()> {
+    let data = query_checkpoint_show_data(&args.checkpoint_id, output.is_json(), false).await?;
+    emit_one(
+        &data.checkpoint,
+        data.reasoning_artifacts.as_ref(),
+        data.reasoning.as_ref(),
+        output,
+    )
 }
 
 fn checkpoint_show_store_inconsistent() -> CliError {

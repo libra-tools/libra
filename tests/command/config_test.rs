@@ -14888,3 +14888,70 @@ fn cfg21_protected_no_write() {
         "ordinary -c override must not be persisted"
     );
 }
+
+/// CS-03f AC8 (#783 pre-req): when `gpg.program` is unset across local, global,
+/// and system scopes, `libra config import-gpg-key --list` falls back to
+/// invoking `gpg` from `$PATH`.
+#[cfg(unix)]
+#[test]
+fn gpg_import_uses_default_program_when_unset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    let bin_dir = tmp.path().join("bin");
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    let gnupg_home = tmp.path().join("gnupg");
+    let global_db = tmp.path().join("global-config.db");
+    let system_db = tmp.path().join("system-config.db");
+    let log_file = tmp.path().join("gpg-invocations.log");
+
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    std::fs::create_dir_all(&config_home).expect("create config home");
+    std::fs::create_dir_all(&gnupg_home).expect("create gnupg home");
+
+    let fake_gpg = bin_dir.join("gpg");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"{}\"\nif [ \"$1\" = \"--version\" ]; then\n  printf 'gpg (GnuPG) 2.4.0\\n'\n  exit 0\nfi\nexit 0\n",
+        log_file.display()
+    );
+    std::fs::write(&fake_gpg, script).expect("write fake gpg");
+    std::fs::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake gpg");
+
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(&repo)
+            .env("PATH", &path_env)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("GNUPGHOME", &gnupg_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env_remove("RUST_LOG")
+            .env_remove("LIBRA_LOG")
+            .output()
+            .expect("spawn libra")
+    };
+
+    let init = run(&["init"]);
+    assert_cli_success(&init, "init repo for CS-03f AC8");
+
+    let list = run(&["config", "import-gpg-key", "--list"]);
+    assert_cli_success(&list, "config import-gpg-key --list with default gpg");
+
+    let invocations = std::fs::read_to_string(&log_file).expect("read fake gpg log");
+    assert!(
+        invocations.contains("--version"),
+        "expected default `gpg --version` invocation, got:\n{invocations}"
+    );
+    assert!(
+        invocations.contains("--with-colons --list-secret-keys"),
+        "expected default `gpg --with-colons --list-secret-keys` invocation, got:\n{invocations}"
+    );
+}

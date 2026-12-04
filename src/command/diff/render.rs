@@ -185,12 +185,33 @@ pub(super) fn render_word_porcelain(changes: &[(ChangeTag, &str)]) -> String {
     out
 }
 
-pub(super) fn render_diff_check(result: &DiffOutput) -> CliResult<bool> {
+pub(super) fn should_colorize_output(output: &OutputConfig) -> bool {
+    match output.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => io::stdout().is_terminal(),
+    }
+}
+
+pub(super) fn render_diff_check(
+    result: &DiffOutput,
+    core_whitespace: options::WhitespaceRule,
+) -> CliResult<bool> {
     let problems: Vec<String> = result
         .files
         .iter()
         .flat_map(|file| {
-            check_whitespace_in_file(&file.path, &file.raw_diff, file.check_trailing_blank_start)
+            let rule =
+                options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
+            let marker_size =
+                crate::utils::attributes::conflict_marker_size_for_path(Path::new(&file.path));
+            check_whitespace_in_file(
+                &file.path,
+                &file.raw_diff,
+                file.check_trailing_blank_start,
+                rule,
+                marker_size,
+            )
         })
         .collect();
     if problems.is_empty() {
@@ -235,17 +256,20 @@ pub(super) fn render_diff_output(
     args: &DiffArgs,
     result: &DiffOutput,
     output: &OutputConfig,
+    core_whitespace: options::WhitespaceRule,
+    ws_error_highlight: options::WsErrorHighlight,
+    palette: &options::DiffColorPalette,
 ) -> CliResult<()> {
     // Validate `--color-moved[=<mode>]` up front (even for non-colored paths, so a
     // bad mode is rejected like Git does at parse time).
-    let color_moved = color_moved_active(args)?;
+    let moved_mode = resolve_color_moved_mode(args)?;
     // `--check` replaces the normal diff output with whitespace-error warnings.
     // Its status is 2 when it finds damage, and `--exit-code` independently
     // contributes 1 when there is any difference at all. Git adds the two, so a
     // damaged change asked with both is 3 and a clean change asked with both is
     // still 1 — returning early here would have thrown that second bit away.
     if args.check {
-        let damaged = render_diff_check(result)?;
+        let damaged = render_diff_check(result, core_whitespace)?;
         let code =
             i32::from(args.exit_code && result.files_changed > 0) + if damaged { 2 } else { 0 };
         return if code == 0 {
@@ -524,16 +548,23 @@ pub(super) fn render_diff_output(
     } else {
         // Honor `--color`: `always` forces color even when piped (the global
         // `colored` override is already set), `never` disables it, `auto` follows
-        // the terminal. (Previously this only checked the terminal, so
-        // `--color=always | pipe` produced no color — and no moved-line color.)
-        let should_colorize = match output.color {
-            ColorChoice::Always => true,
-            ColorChoice::Never => false,
-            ColorChoice::Auto => io::stdout().is_terminal(),
-        };
-        let moved_ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
-            .unwrap_or_default();
-        maybe_colorize_diff(&rendered, should_colorize, color_moved, moved_ws)
+        // the terminal.
+        let should_colorize = should_colorize_output(output);
+        if should_colorize {
+            let moved_ws =
+                crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
+                    .unwrap_or_default();
+            colorize_diff_output(
+                result,
+                moved_mode,
+                moved_ws,
+                core_whitespace,
+                ws_error_highlight,
+                palette,
+            )
+        } else {
+            rendered
+        }
     };
     let final_rendered = prepend_plumbing_header(body);
     if final_rendered.is_empty() {
@@ -1059,6 +1090,14 @@ pub(super) fn format_diff_stat_output_with_options(
         .map(|file| {
             let mut name = if file.status == "renamed" || file.status == "copied" {
                 rename_display(file.rename_from.as_deref().unwrap_or(""), &file.path)
+            } else if file.status == "deleted"
+                && let Some(old_path) = file.no_index_old_path.as_deref()
+            {
+                rename_display(old_path, "/dev/null")
+            } else if let Some(old_path) = file.no_index_old_path.as_deref()
+                && old_path != file.path
+            {
+                rename_display(old_path, &file.path)
             } else {
                 file.path.clone()
             };
@@ -1270,6 +1309,11 @@ pub(super) fn compact_summary_label(file: &DiffFileStat) -> Option<String> {
     }
 }
 
+const GIT_COLOR_RESET: &str = "\x1b[m";
+const COLOR_MOVED_MIN_ALNUM_COUNT: usize = 20;
+const MAX_ZEBRA_INDENT_CANDIDATES: usize = 128;
+const MAX_ZEBRA_INDENT_SCAN: usize = 512;
+
 /// Normalize a line body for moved-line matching under `--color-moved-ws`.
 fn normalize_moved_body(body: &str, ws: super::options::ColorMovedWs) -> String {
     let mut text = body.to_string();
@@ -1283,9 +1327,972 @@ fn normalize_moved_body(body: &str, ws: super::options::ColorMovedWs) -> String 
         text = crate::command::diff::normalize_ignore_all_space(&text);
     }
     if ws.allow_indentation_change {
-        text = text.trim_start().to_string();
+        text = text.trim_start_matches([' ', '\t']).to_string();
     }
     text
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffLineKind {
+    MetaHeader,
+    FragHeader,
+    Old,
+    New,
+    Context,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveTag {
+    None,
+    OldMoved,
+    OldMovedAlt,
+    NewMoved,
+    NewMovedAlt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsDelta<'a> {
+    /// Current line carries an extra leading indentation prefix compared to match.
+    CurrentLonger(&'a str),
+    /// Opposite-side match line carries an extra leading indentation prefix compared to current.
+    MatchLonger(&'a str),
+}
+
+struct FlatDiffLine<'a> {
+    file_idx: usize,
+    raw: &'a str,
+    kind: DiffLineKind,
+    old_lineno: usize,
+    new_lineno: usize,
+}
+
+fn leading_indent(s: &str) -> &str {
+    let end = s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    &s[..end]
+}
+
+/// Compare two line bodies under `--color-moved-ws=allow-indentation-change`
+/// (Git `diff.c:compute_ws_delta`). Returns:
+/// - `None`: lines do not match (different content or incompatible leading whitespace).
+/// - `Some(None)`: both lines are empty (wildcard delta — compatible with any block delta).
+/// - `Some(Some(delta))`: lines match with exact leading indentation delta `delta`.
+fn compute_ws_delta<'a>(current_body: &'a str, match_body: &'a str) -> Option<Option<WsDelta<'a>>> {
+    let cur_ws = leading_indent(current_body);
+    let mat_ws = leading_indent(match_body);
+    let cur_rest = &current_body[cur_ws.len()..];
+    let mat_rest = &match_body[mat_ws.len()..];
+    if cur_rest != mat_rest {
+        return None;
+    }
+    if current_body.is_empty() && match_body.is_empty() {
+        return Some(None);
+    }
+    if cur_ws.len() >= mat_ws.len() {
+        cur_ws
+            .strip_suffix(mat_ws)
+            .map(|prefix| Some(WsDelta::CurrentLonger(prefix)))
+    } else {
+        mat_ws
+            .strip_suffix(cur_ws)
+            .map(|prefix| Some(WsDelta::MatchLonger(prefix)))
+    }
+}
+
+fn merge_ws_delta<'a>(
+    existing: Option<WsDelta<'a>>,
+    candidate: Option<WsDelta<'a>>,
+) -> Option<Option<WsDelta<'a>>> {
+    match (existing, candidate) {
+        (None, cand) => Some(cand),
+        (Some(prev), None) => Some(Some(prev)),
+        (Some(prev), Some(cand)) if prev == cand => Some(Some(cand)),
+        _ => None,
+    }
+}
+
+fn count_alnum(body: &str) -> usize {
+    body.bytes().filter(|b| b.is_ascii_alphanumeric()).count()
+}
+
+fn move_tag_for(kind: DiffLineKind, flipped: bool) -> MoveTag {
+    match (kind, flipped) {
+        (DiffLineKind::Old, false) => MoveTag::OldMoved,
+        (DiffLineKind::Old, true) => MoveTag::OldMovedAlt,
+        (DiffLineKind::New, false) => MoveTag::NewMoved,
+        (DiffLineKind::New, true) => MoveTag::NewMovedAlt,
+        _ => MoveTag::None,
+    }
+}
+
+#[derive(Clone, Default)]
+enum SamTransitions {
+    #[default]
+    Empty,
+    One(u32, usize),
+    Many(HashMap<u32, usize>),
+}
+
+impl SamTransitions {
+    fn get(&self, token: u32) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::One(key, target) => (*key == token).then_some(*target),
+            Self::Many(map) => map.get(&token).copied(),
+        }
+    }
+
+    fn insert(&mut self, token: u32, target: usize) {
+        match self {
+            Self::Empty => *self = Self::One(token, target),
+            Self::One(key, existing) if *key == token => *existing = target,
+            Self::One(key, existing) => {
+                let mut map = HashMap::with_capacity(4);
+                map.insert(*key, *existing);
+                map.insert(token, target);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                map.insert(token, target);
+            }
+        }
+    }
+}
+
+struct SamState {
+    len: usize,
+    link: Option<usize>,
+    next: SamTransitions,
+}
+
+/// Compact Suffix Automaton over interned `u32` line-key IDs.
+///
+/// Recognizes the exact set of contiguous subarrays occurring inside any
+/// same-kind run on the opposite side of a diff in strict `O(n)` build time
+/// and `O(1)` per-line step time, eliminating `Θ(n²)` candidate-vector
+/// cloning on repeated lines.
+struct LineSuffixAutomaton {
+    states: Vec<SamState>,
+    last: usize,
+}
+
+impl LineSuffixAutomaton {
+    fn new(expected_tokens: usize) -> Self {
+        let mut states = Vec::with_capacity(expected_tokens.saturating_mul(2).saturating_add(1));
+        states.push(SamState {
+            len: 0,
+            link: None,
+            next: SamTransitions::Empty,
+        });
+        Self { states, last: 0 }
+    }
+
+    fn extend(&mut self, token: u32) {
+        let cur = self.states.len();
+        let cur_len = self.states[self.last].len + 1;
+        self.states.push(SamState {
+            len: cur_len,
+            link: None,
+            next: SamTransitions::Empty,
+        });
+
+        let mut p = Some(self.last);
+        let mut existing_transition = None;
+        while let Some(state_idx) = p {
+            if let Some(q) = self.states[state_idx].next.get(token) {
+                existing_transition = Some((state_idx, q));
+                break;
+            }
+            self.states[state_idx].next.insert(token, cur);
+            p = self.states[state_idx].link;
+        }
+
+        match existing_transition {
+            None => {
+                self.states[cur].link = Some(0);
+            }
+            Some((p_idx, q)) => {
+                if self.states[p_idx].len + 1 == self.states[q].len {
+                    self.states[cur].link = Some(q);
+                } else {
+                    let clone = self.states.len();
+                    let cloned_state = SamState {
+                        len: self.states[p_idx].len + 1,
+                        link: self.states[q].link,
+                        next: self.states[q].next.clone(),
+                    };
+                    self.states.push(cloned_state);
+
+                    let mut walk = Some(p_idx);
+                    while let Some(w_idx) = walk {
+                        if self.states[w_idx].next.get(token) != Some(q) {
+                            break;
+                        }
+                        self.states[w_idx].next.insert(token, clone);
+                        walk = self.states[w_idx].link;
+                    }
+                    self.states[q].link = Some(clone);
+                    self.states[cur].link = Some(clone);
+                }
+            }
+        }
+        self.last = cur;
+    }
+
+    fn step(&self, state: usize, token: u32) -> Option<usize> {
+        self.states.get(state).and_then(|s| s.next.get(token))
+    }
+}
+
+fn parse_hunk_start_lines(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let (spans, _) = rest.split_once(" @@")?;
+    let mut old_start = None;
+    let mut new_start = None;
+    for part in spans.split_whitespace() {
+        if let Some(span) = part.strip_prefix('-') {
+            old_start = span.split(',').next().and_then(|s| s.parse::<usize>().ok());
+        } else if let Some(span) = part.strip_prefix('+') {
+            new_start = span.split(',').next().and_then(|s| s.parse::<usize>().ok());
+        }
+    }
+    Some((old_start.unwrap_or(0), new_start.unwrap_or(0)))
+}
+
+fn finalize_moved_block(
+    tags: &mut [MoveTag],
+    block_start: usize,
+    block_len: usize,
+    block_alnum: usize,
+) -> bool {
+    if block_len == 0 {
+        return false;
+    }
+    if block_alnum < COLOR_MOVED_MIN_ALNUM_COUNT {
+        for slot in &mut tags[block_start..block_start + block_len] {
+            *slot = MoveTag::None;
+        }
+        return false;
+    }
+    true
+}
+
+fn diff_line_body<'a>(line: &FlatDiffLine<'a>) -> &'a str {
+    line.raw
+        .strip_prefix('-')
+        .or_else(|| line.raw.strip_prefix('+'))
+        .unwrap_or("")
+}
+
+/// Exact `O(n)` zebra block detection when `allow-indentation-change` is off.
+///
+/// Builds a suffix automaton over each side's contiguous runs (separated by
+/// unique sentinel IDs so matches never bridge non-adjacent runs) and tracks a
+/// single automaton state during the scan.
+fn compute_move_tags_zebra_exact(
+    flat: &[FlatDiffLine<'_>],
+    moved_ws: super::options::ColorMovedWs,
+) -> Vec<MoveTag> {
+    let mut tags = vec![MoveTag::None; flat.len()];
+    let mut intern: HashMap<String, u32> = HashMap::new();
+    let mut key_ids: Vec<Option<u32>> = vec![None; flat.len()];
+    let mut old_tokens = 0usize;
+    let mut new_tokens = 0usize;
+
+    for (idx, line) in flat.iter().enumerate() {
+        let body = match line.kind {
+            DiffLineKind::Old => line.raw.strip_prefix('-'),
+            DiffLineKind::New => line.raw.strip_prefix('+'),
+            _ => None,
+        };
+        if let Some(body) = body {
+            let key = normalize_moved_body(body, moved_ws);
+            let next_id = intern.len() as u32;
+            let id = *intern.entry(key).or_insert(next_id);
+            key_ids[idx] = Some(id);
+            if line.kind == DiffLineKind::Old {
+                old_tokens += 1;
+            } else {
+                new_tokens += 1;
+            }
+        }
+    }
+
+    let build_sam = |target_kind: DiffLineKind, expected: usize| -> LineSuffixAutomaton {
+        let mut sam = LineSuffixAutomaton::new(expected);
+        let mut in_run = false;
+        let mut next_sentinel = u32::MAX;
+        for (idx, line) in flat.iter().enumerate() {
+            if line.kind == target_kind
+                && let Some(key_id) = key_ids[idx]
+            {
+                sam.extend(key_id);
+                in_run = true;
+            } else if in_run {
+                sam.extend(next_sentinel);
+                next_sentinel -= 1;
+                in_run = false;
+            }
+        }
+        sam
+    };
+
+    let old_sam = build_sam(DiffLineKind::Old, old_tokens);
+    let new_sam = build_sam(DiffLineKind::New, new_tokens);
+
+    let mut sam_state: Option<usize> = None;
+    let mut block_start = 0usize;
+    let mut block_len = 0usize;
+    let mut block_alnum = 0usize;
+    let mut block_sign: Option<DiffLineKind> = None;
+    let mut flipped = false;
+
+    for n in 0..flat.len() {
+        let kind = flat[n].kind;
+        if kind != DiffLineKind::Old && kind != DiffLineKind::New {
+            finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            sam_state = None;
+            block_len = 0;
+            block_alnum = 0;
+            block_sign = None;
+            flipped = false;
+            continue;
+        }
+        if block_sign != Some(kind) {
+            finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            sam_state = None;
+            block_len = 0;
+            block_alnum = 0;
+            block_sign = Some(kind);
+            flipped = false;
+        }
+
+        let opp_sam = if kind == DiffLineKind::Old {
+            &new_sam
+        } else {
+            &old_sam
+        };
+        let cur_body = diff_line_body(&flat[n]);
+        let cur_key_id = key_ids[n];
+
+        let extended =
+            sam_state.and_then(|state| cur_key_id.and_then(|key| opp_sam.step(state, key)));
+        if let Some(next_state) = extended {
+            sam_state = Some(next_state);
+            tags[n] = move_tag_for(kind, flipped);
+            block_len += 1;
+            block_alnum += count_alnum(cur_body);
+        } else {
+            let prev_survived =
+                finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            block_len = 0;
+            block_alnum = 0;
+
+            if let Some(next_state) = cur_key_id.and_then(|key| opp_sam.step(0, key)) {
+                flipped = if prev_survived { !flipped } else { false };
+                sam_state = Some(next_state);
+                block_start = n;
+                block_len = 1;
+                block_alnum = count_alnum(cur_body);
+                tags[n] = move_tag_for(kind, flipped);
+            } else {
+                sam_state = None;
+                flipped = false;
+                tags[n] = MoveTag::None;
+            }
+        }
+    }
+    finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+    tags
+}
+
+/// Strictly `O(n)`-bounded zebra block detection for
+/// `--color-moved-ws=allow-indentation-change`.
+///
+/// Compresses contiguous runs of identical lines into single intervals so
+/// blocks of repeated lines stay `O(1)` per step, uses zero-allocation
+/// borrowed `WsDelta<'_>` values, reuses scratch buffers, and caps active
+/// disjoint interval fanout so pathological periodic inputs cannot degrade to
+/// `Θ(n²)`.
+fn compute_move_tags_zebra_indent(flat: &[FlatDiffLine<'_>]) -> Vec<MoveTag> {
+    let mut tags = vec![MoveTag::None; flat.len()];
+    let mut run_end = vec![0usize; flat.len()];
+    let mut old_runs: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
+    let mut new_runs: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
+
+    let mut i = 0usize;
+    while i < flat.len() {
+        let kind = flat[i].kind;
+        if kind != DiffLineKind::Old && kind != DiffLineKind::New {
+            run_end[i] = i + 1;
+            i += 1;
+            continue;
+        }
+        let raw = flat[i].raw;
+        let mut end = i + 1;
+        while end < flat.len() && flat[end].kind == kind && flat[end].raw == raw {
+            end += 1;
+        }
+        for slot in &mut run_end[i..end] {
+            *slot = end;
+        }
+        let body = diff_line_body(&flat[i]);
+        let rest = &body[leading_indent(body).len()..];
+        match kind {
+            DiffLineKind::Old => old_runs.entry(rest).or_default().push(i..end),
+            DiffLineKind::New => new_runs.entry(rest).or_default().push(i..end),
+            _ => {}
+        }
+        i = end;
+    }
+
+    let mut pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> = Vec::new();
+    let mut next_pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> = Vec::new();
+    let mut block_start = 0usize;
+    let mut block_len = 0usize;
+    let mut block_alnum = 0usize;
+    let mut block_sign: Option<DiffLineKind> = None;
+    let mut flipped = false;
+
+    for n in 0..flat.len() {
+        let kind = flat[n].kind;
+        if kind != DiffLineKind::Old && kind != DiffLineKind::New {
+            finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            pmb.clear();
+            block_len = 0;
+            block_alnum = 0;
+            block_sign = None;
+            flipped = false;
+            continue;
+        }
+        if block_sign != Some(kind) {
+            finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            pmb.clear();
+            block_len = 0;
+            block_alnum = 0;
+            block_sign = Some(kind);
+            flipped = false;
+        }
+
+        let opposite = if kind == DiffLineKind::Old {
+            DiffLineKind::New
+        } else {
+            DiffLineKind::Old
+        };
+        let cur_body = diff_line_body(&flat[n]);
+        let cur_rest = &cur_body[leading_indent(cur_body).len()..];
+
+        next_pmb.clear();
+        for (range, existing_delta) in &pmb {
+            let cur_run_end = run_end[range.start];
+            if range.end < cur_run_end {
+                let shifted_start = range.start + 1;
+                let shifted_end = range.end + 1;
+                if let Some(cand_delta) =
+                    compute_ws_delta(cur_body, diff_line_body(&flat[shifted_start]))
+                    && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
+                {
+                    next_pmb.push((shifted_start..shifted_end, merged));
+                    if next_pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+                        break;
+                    }
+                }
+            } else {
+                if range.start + 1 < range.end {
+                    let shifted_start = range.start + 1;
+                    if let Some(cand_delta) =
+                        compute_ws_delta(cur_body, diff_line_body(&flat[shifted_start]))
+                        && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
+                    {
+                        next_pmb.push((shifted_start..range.end, merged));
+                        if next_pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+                            break;
+                        }
+                    }
+                }
+                let next_idx = range.end;
+                if next_idx < flat.len()
+                    && flat[next_idx].kind == opposite
+                    && let Some(cand_delta) =
+                        compute_ws_delta(cur_body, diff_line_body(&flat[next_idx]))
+                    && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
+                {
+                    next_pmb.push((next_idx..(next_idx + 1), merged));
+                    if next_pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !next_pmb.is_empty() {
+            std::mem::swap(&mut pmb, &mut next_pmb);
+            tags[n] = move_tag_for(kind, flipped);
+            block_len += 1;
+            block_alnum += count_alnum(cur_body);
+        } else {
+            let prev_survived =
+                finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+            block_len = 0;
+            block_alnum = 0;
+            pmb.clear();
+
+            let opp_runs = if kind == DiffLineKind::Old {
+                &new_runs
+            } else {
+                &old_runs
+            };
+            if let Some(runs) = opp_runs.get(cur_rest) {
+                for run in runs.iter().take(MAX_ZEBRA_INDENT_SCAN) {
+                    if let Some(delta) =
+                        compute_ws_delta(cur_body, diff_line_body(&flat[run.start]))
+                    {
+                        pmb.push((run.clone(), delta));
+                        if pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !pmb.is_empty() {
+                flipped = if prev_survived { !flipped } else { false };
+                block_start = n;
+                block_len = 1;
+                block_alnum = count_alnum(cur_body);
+                tags[n] = move_tag_for(kind, flipped);
+            } else {
+                flipped = false;
+                tags[n] = MoveTag::None;
+            }
+        }
+    }
+    finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
+    tags
+}
+
+fn compute_move_tags(
+    flat: &[FlatDiffLine<'_>],
+    mode: ColorMovedMode,
+    moved_ws: super::options::ColorMovedWs,
+) -> Vec<MoveTag> {
+    match mode {
+        ColorMovedMode::No => vec![MoveTag::None; flat.len()],
+        ColorMovedMode::Plain => {
+            let mut tags = vec![MoveTag::None; flat.len()];
+            let mut removed: HashSet<String> = HashSet::new();
+            let mut added: HashSet<String> = HashSet::new();
+            for line in flat {
+                match line.kind {
+                    DiffLineKind::Old => {
+                        if let Some(body) = line.raw.strip_prefix('-') {
+                            removed.insert(normalize_moved_body(body, moved_ws));
+                        }
+                    }
+                    DiffLineKind::New => {
+                        if let Some(body) = line.raw.strip_prefix('+') {
+                            added.insert(normalize_moved_body(body, moved_ws));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (idx, line) in flat.iter().enumerate() {
+                match line.kind {
+                    DiffLineKind::Old => {
+                        if let Some(body) = line.raw.strip_prefix('-')
+                            && added.contains(&normalize_moved_body(body, moved_ws))
+                        {
+                            tags[idx] = MoveTag::OldMoved;
+                        }
+                    }
+                    DiffLineKind::New => {
+                        if let Some(body) = line.raw.strip_prefix('+')
+                            && removed.contains(&normalize_moved_body(body, moved_ws))
+                        {
+                            tags[idx] = MoveTag::NewMoved;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tags
+        }
+        ColorMovedMode::Zebra => {
+            if moved_ws.allow_indentation_change {
+                compute_move_tags_zebra_indent(flat)
+            } else {
+                compute_move_tags_zebra_exact(flat, moved_ws)
+            }
+        }
+    }
+}
+
+fn is_ws_blank_line_for_rule(body: &str, rule: options::WhitespaceRule) -> bool {
+    let trimmed = if rule.cr_at_eol {
+        body.strip_suffix('\r').unwrap_or(body)
+    } else {
+        body
+    };
+    trimmed
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t' || b == b'\r')
+}
+
+/// Emit one colored hunk line (`+`, `-`, or ` `) matching Git's `emit_line_0`
+/// and `emit_line_ws_markup` / `ws_check_emit_1` byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+fn emit_colored_hunk_line(
+    out: &mut String,
+    sign: char,
+    body: &str,
+    line_color: &str,
+    ws_color: &str,
+    rule: options::WhitespaceRule,
+    highlight_ws: bool,
+    is_blank_at_eof: bool,
+) {
+    if !highlight_ws {
+        let (content, has_cr) = match body.strip_suffix('\r') {
+            Some(c) => (c, true),
+            None => (body, false),
+        };
+        out.push_str(line_color);
+        out.push(sign);
+        out.push_str(content);
+        out.push_str(GIT_COLOR_RESET);
+        if has_cr {
+            out.push('\r');
+        }
+        return;
+    }
+
+    let (content, ignored_cr) = if (rule.disabled || rule.cr_at_eol) && body.ends_with('\r') {
+        (&body[..body.len() - 1], true)
+    } else {
+        (body, false)
+    };
+
+    if !rule.disabled
+        && is_blank_at_eof
+        && rule.blank_at_eof
+        && is_ws_blank_line_for_rule(body, rule)
+    {
+        out.push_str(ws_color);
+        out.push(sign);
+        out.push_str(content);
+        out.push_str(GIT_COLOR_RESET);
+        if ignored_cr {
+            out.push('\r');
+        }
+        return;
+    }
+
+    // Git's `emit_line_ws_markup`: emit the sign token with its own color + reset,
+    // then delegate the line body to `ws_check_emit_1`.
+    out.push_str(line_color);
+    out.push(sign);
+    out.push_str(GIT_COLOR_RESET);
+
+    if content.is_empty() {
+        if ignored_cr {
+            out.push('\r');
+        }
+        return;
+    }
+
+    let bytes = content.as_bytes();
+    let mut trailing_ws_start = bytes.len();
+    if !rule.disabled && rule.blank_at_eol {
+        while trailing_ws_start > 0
+            && matches!(
+                bytes[trailing_ws_start - 1],
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c
+            )
+        {
+            trailing_ws_start -= 1;
+        }
+    }
+
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i < trailing_ws_start {
+        if bytes[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'\t' {
+            break;
+        }
+        if written < i {
+            let seg_color = if !rule.disabled && rule.space_before_tab {
+                ws_color
+            } else {
+                line_color
+            };
+            out.push_str(seg_color);
+            out.push_str(&content[written..i]);
+            out.push_str(GIT_COLOR_RESET);
+        }
+        if !rule.disabled && rule.tab_in_indent {
+            out.push_str(ws_color);
+            out.push('\t');
+            out.push_str(GIT_COLOR_RESET);
+        } else {
+            // Git's `ws_check_emit_1` emits non-error leading tabs uncolored.
+            out.push('\t');
+        }
+        i += 1;
+        written = i;
+    }
+    if written < i && !rule.disabled && rule.indent_with_non_tab && (i - written) >= rule.tabwidth {
+        out.push_str(ws_color);
+        out.push_str(&content[written..i]);
+        out.push_str(GIT_COLOR_RESET);
+        written = i;
+    }
+    if written < trailing_ws_start {
+        out.push_str(line_color);
+        out.push_str(&content[written..trailing_ws_start]);
+        out.push_str(GIT_COLOR_RESET);
+    }
+    if trailing_ws_start < content.len() {
+        out.push_str(ws_color);
+        out.push_str(&content[trailing_ws_start..]);
+        out.push_str(GIT_COLOR_RESET);
+    }
+    if ignored_cr {
+        out.push('\r');
+    }
+}
+
+fn colorize_diff_output(
+    result: &DiffOutput,
+    moved_mode: ColorMovedMode,
+    moved_ws: super::options::ColorMovedWs,
+    core_whitespace: options::WhitespaceRule,
+    ws_error_highlight: options::WsErrorHighlight,
+    palette: &options::DiffColorPalette,
+) -> String {
+    let mut flat: Vec<FlatDiffLine<'_>> = Vec::new();
+    let mut file_rules: Vec<options::WhitespaceRule> = Vec::with_capacity(result.files.len());
+    let mut file_trailing_new: Vec<Option<usize>> = Vec::with_capacity(result.files.len());
+    let mut file_trailing_old: Vec<Option<usize>> = Vec::with_capacity(result.files.len());
+
+    for (file_idx, file) in result.files.iter().enumerate() {
+        let rule =
+            options::resolve_whitespace_rule_for_path(core_whitespace, Path::new(&file.path));
+        file_rules.push(rule);
+        file_trailing_new.push(file.check_trailing_blank_start);
+        file_trailing_old.push(file.check_old_trailing_blank_start);
+
+        if patch_has_no_content_change(file) {
+            continue;
+        }
+        let body = normalize_mode_only_patch(file);
+        if body.is_empty() {
+            continue;
+        }
+        let mut in_hunk = false;
+        let mut old_lineno = 0usize;
+        let mut new_lineno = 0usize;
+        for raw in body.split('\n') {
+            if raw.starts_with("diff --git") || raw.starts_with("diff --cc") {
+                in_hunk = false;
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::MetaHeader,
+                    old_lineno: 0,
+                    new_lineno: 0,
+                });
+            } else if raw.starts_with("@@") {
+                in_hunk = true;
+                if let Some((os, ns)) = parse_hunk_start_lines(raw) {
+                    old_lineno = os;
+                    new_lineno = ns;
+                }
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::FragHeader,
+                    old_lineno,
+                    new_lineno,
+                });
+            } else if !in_hunk {
+                let kind = if raw.starts_with("* Unmerged path ") {
+                    DiffLineKind::Other
+                } else {
+                    DiffLineKind::MetaHeader
+                };
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind,
+                    old_lineno: 0,
+                    new_lineno: 0,
+                });
+            } else if raw.starts_with('-') {
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::Old,
+                    old_lineno,
+                    new_lineno,
+                });
+                old_lineno += 1;
+            } else if raw.starts_with('+') {
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::New,
+                    old_lineno,
+                    new_lineno,
+                });
+                new_lineno += 1;
+            } else if raw.starts_with(' ') {
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::Context,
+                    old_lineno,
+                    new_lineno,
+                });
+                old_lineno += 1;
+                new_lineno += 1;
+            } else {
+                flat.push(FlatDiffLine {
+                    file_idx,
+                    raw,
+                    kind: DiffLineKind::Other,
+                    old_lineno,
+                    new_lineno,
+                });
+            }
+        }
+    }
+
+    let move_tags = compute_move_tags(&flat, moved_mode, moved_ws);
+    let mut output = String::with_capacity(flat.len() * 48);
+
+    for (idx, line) in flat.iter().enumerate() {
+        if idx > 0 {
+            output.push('\n');
+        }
+        let rule = file_rules[line.file_idx];
+        match line.kind {
+            DiffLineKind::MetaHeader => {
+                if !palette.meta.is_empty() {
+                    output.push_str(&palette.meta);
+                    output.push_str(line.raw);
+                    output.push_str(GIT_COLOR_RESET);
+                } else {
+                    output.push_str(line.raw);
+                }
+            }
+            DiffLineKind::FragHeader => {
+                // Split `@@ -a,b +c,d @@ func` so only the `@@ ... @@` range
+                // uses `frag` color and the trailing function context uses `func`.
+                let split_at = line
+                    .raw
+                    .strip_prefix("@@")
+                    .and_then(|rest| rest.find("@@").map(|pos| pos + 4));
+                if let Some(end) = split_at {
+                    let (frag_part, func_part) = line.raw.split_at(end);
+                    if !palette.frag.is_empty() {
+                        output.push_str(&palette.frag);
+                        output.push_str(frag_part);
+                        output.push_str(GIT_COLOR_RESET);
+                    } else {
+                        output.push_str(frag_part);
+                    }
+                    if let Some(func_text) = func_part.strip_prefix(' ') {
+                        output.push(' ');
+                        if !func_text.is_empty() {
+                            let func_color = if palette.func.is_empty() {
+                                GIT_COLOR_RESET
+                            } else {
+                                palette.func.as_str()
+                            };
+                            output.push_str(func_color);
+                            output.push_str(func_text);
+                            output.push_str(GIT_COLOR_RESET);
+                        }
+                    } else if !func_part.is_empty() {
+                        output.push_str(func_part);
+                    }
+                } else if !palette.frag.is_empty() {
+                    output.push_str(&palette.frag);
+                    output.push_str(line.raw);
+                    output.push_str(GIT_COLOR_RESET);
+                } else {
+                    output.push_str(line.raw);
+                }
+            }
+            DiffLineKind::Old => {
+                let body = line.raw.strip_prefix('-').unwrap_or("");
+                let color = match move_tags[idx] {
+                    MoveTag::OldMoved => palette.old_moved.as_str(),
+                    MoveTag::OldMovedAlt => palette.old_moved_alt.as_str(),
+                    _ => palette.old.as_str(),
+                };
+                let is_blank_eof =
+                    file_trailing_old[line.file_idx].is_some_and(|start| line.old_lineno >= start);
+                emit_colored_hunk_line(
+                    &mut output,
+                    '-',
+                    body,
+                    color,
+                    &palette.whitespace,
+                    rule,
+                    ws_error_highlight.old,
+                    is_blank_eof,
+                );
+            }
+            DiffLineKind::New => {
+                let body = line.raw.strip_prefix('+').unwrap_or("");
+                let color = match move_tags[idx] {
+                    MoveTag::NewMoved => palette.new_moved.as_str(),
+                    MoveTag::NewMovedAlt => palette.new_moved_alt.as_str(),
+                    _ => palette.new.as_str(),
+                };
+                let is_blank_eof =
+                    file_trailing_new[line.file_idx].is_some_and(|start| line.new_lineno >= start);
+                emit_colored_hunk_line(
+                    &mut output,
+                    '+',
+                    body,
+                    color,
+                    &palette.whitespace,
+                    rule,
+                    ws_error_highlight.new,
+                    is_blank_eof,
+                );
+            }
+            DiffLineKind::Context => {
+                let body = line.raw.strip_prefix(' ').unwrap_or("");
+                emit_colored_hunk_line(
+                    &mut output,
+                    ' ',
+                    body,
+                    &palette.context,
+                    &palette.whitespace,
+                    rule,
+                    ws_error_highlight.context,
+                    false,
+                );
+            }
+            DiffLineKind::Other => {
+                if line.raw.starts_with('\\') {
+                    output.push_str(&palette.context);
+                    output.push_str(line.raw);
+                    output.push_str(GIT_COLOR_RESET);
+                } else {
+                    output.push_str(line.raw);
+                }
+            }
+        }
+    }
+    output
 }
 
 pub(super) fn colorize_diff(
@@ -2051,6 +3058,8 @@ mod order_tests {
                 similarity: None,
                 binary: None,
                 check_trailing_blank_start: None,
+                check_old_trailing_blank_start: None,
+                no_index_old_path: None,
                 old_id: None,
                 new_id: None,
                 old_mode: None,
@@ -2205,6 +3214,302 @@ mod order_tests {
         assert!(
             matches!(err, super::DiffError::OrderfileRead { .. }),
             "expected OrderfileRead error for FIFO, got {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod zebra_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ColorMovedMode, DiffLineKind, FlatDiffLine, MoveTag, compute_move_tags,
+        options::ColorMovedWs,
+    };
+
+    #[test]
+    fn compute_move_tags_zebra_handles_large_repeated_lines_linearly() {
+        let n = 5_000usize;
+        let old_raw = "-\trepeated moved line with plenty of alnum characters";
+        let new_raw = "+\trepeated moved line with plenty of alnum characters";
+        let new_indented_raw = "+\t\trepeated moved line with plenty of alnum characters";
+
+        let mut flat_exact = Vec::with_capacity(n * 2 + 1);
+        for i in 0..n {
+            flat_exact.push(FlatDiffLine {
+                file_idx: 0,
+                raw: old_raw,
+                kind: DiffLineKind::Old,
+                old_lineno: i + 1,
+                new_lineno: 0,
+            });
+        }
+        flat_exact.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " separator context line",
+            kind: DiffLineKind::Context,
+            old_lineno: n + 1,
+            new_lineno: 1,
+        });
+        for i in 0..n {
+            flat_exact.push(FlatDiffLine {
+                file_idx: 0,
+                raw: new_raw,
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i + 2,
+            });
+        }
+
+        let started = Instant::now();
+        let tags_exact =
+            compute_move_tags(&flat_exact, ColorMovedMode::Zebra, ColorMovedWs::default());
+        let elapsed_exact = started.elapsed();
+        assert!(
+            elapsed_exact < Duration::from_millis(500),
+            "exact zebra on {n} repeated lines took {elapsed_exact:?} (expected < 500ms)"
+        );
+        assert!(tags_exact[..n].iter().all(|&t| t == MoveTag::OldMoved));
+        assert_eq!(tags_exact[n], MoveTag::None);
+        assert!(tags_exact[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
+
+        let mut flat_indent = flat_exact;
+        for line in &mut flat_indent[n + 1..] {
+            line.raw = new_indented_raw;
+        }
+        let started = Instant::now();
+        let tags_indent = compute_move_tags(
+            &flat_indent,
+            ColorMovedMode::Zebra,
+            ColorMovedWs {
+                allow_indentation_change: true,
+                ..Default::default()
+            },
+        );
+        let elapsed_indent = started.elapsed();
+        assert!(
+            elapsed_indent < Duration::from_millis(500),
+            "allow-indentation-change zebra on {n} repeated lines took {elapsed_indent:?} (expected < 500ms)"
+        );
+        assert!(tags_indent[..n].iter().all(|&t| t == MoveTag::OldMoved));
+        assert_eq!(tags_indent[n], MoveTag::None);
+        assert!(tags_indent[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_handles_periodic_blocks_within_linear_bound() {
+        let pairs = 2_000usize;
+        let old_a = "-\talpha periodic moved line with alnum";
+        let old_b = "-\tbeta periodic moved line with alnum";
+        let new_a = "+\t\talpha periodic moved line with alnum";
+        let new_b = "+\t\tbeta periodic moved line with alnum";
+
+        let mut flat = Vec::with_capacity(pairs * 4 + 1);
+        for i in 0..pairs {
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: old_a,
+                kind: DiffLineKind::Old,
+                old_lineno: i * 2 + 1,
+                new_lineno: 0,
+            });
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: old_b,
+                kind: DiffLineKind::Old,
+                old_lineno: i * 2 + 2,
+                new_lineno: 0,
+            });
+        }
+        flat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " context anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: pairs * 2 + 1,
+            new_lineno: 1,
+        });
+        for i in 0..pairs {
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: new_a,
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: new_b,
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 3,
+            });
+        }
+
+        let started = Instant::now();
+        let tags = compute_move_tags(
+            &flat,
+            ColorMovedMode::Zebra,
+            ColorMovedWs {
+                allow_indentation_change: true,
+                ..Default::default()
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "allow-indentation-change zebra on {} periodic lines took {elapsed:?} (expected < 500ms)",
+            pairs * 4
+        );
+        assert!(tags[..pairs * 2].iter().all(|&t| t == MoveTag::OldMoved));
+        assert_eq!(tags[pairs * 2], MoveTag::None);
+        assert!(
+            tags[pairs * 2 + 1..]
+                .iter()
+                .all(|&t| t == MoveTag::NewMoved)
+        );
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_preserves_alternation_and_end_of_run_transitions() {
+        let lines = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tblock one line A with enough alnum",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tblock two line B with enough alnum",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " context",
+                kind: DiffLineKind::Context,
+                old_lineno: 3,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\tblock two line B with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\tblock one line A with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+        ];
+        let tags = compute_move_tags(&lines, ColorMovedMode::Zebra, ColorMovedWs::default());
+        assert_eq!(
+            tags,
+            vec![
+                MoveTag::OldMoved,
+                MoveTag::OldMovedAlt,
+                MoveTag::None,
+                MoveTag::NewMoved,
+                MoveTag::NewMovedAlt,
+            ]
+        );
+
+        let rle_transition = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\trepeated prefix line alpha",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\trepeated prefix line alpha",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-",
+                kind: DiffLineKind::Old,
+                old_lineno: 3,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tdistinct tail line omega",
+                kind: DiffLineKind::Old,
+                old_lineno: 4,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " context",
+                kind: DiffLineKind::Context,
+                old_lineno: 5,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\trepeated prefix line alpha",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\trepeated prefix line alpha",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\trepeated prefix line alpha",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 4,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 5,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\tdistinct tail line omega",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 6,
+            },
+        ];
+        let rle_tags = compute_move_tags(
+            &rle_transition,
+            ColorMovedMode::Zebra,
+            ColorMovedWs {
+                allow_indentation_change: true,
+                ..Default::default()
+            },
+        );
+        // All 4 removed lines match the suffix `[x, x, "", y]` of the added run
+        // as ONE single moved block without alternating colors.
+        assert_eq!(
+            &rle_tags[0..4],
+            &[
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMoved
+            ]
         );
     }
 }

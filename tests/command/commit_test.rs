@@ -3071,13 +3071,23 @@ fn test_commit_concludes_in_progress_merge_matrix() {
         "MC9 keeps state"
     );
 
-    // MC7: partial commit is classified before touching merge state.
+    // MC7: partial commit is refused before touching merge state (CS-15d AC6).
     let partial = run_libra_command(&["commit", "shared.txt", "--no-verify"], p);
     assert_eq!(partial.status.code(), Some(128), "MC7 path");
-    assert!(String::from_utf8_lossy(&partial.stderr).contains("LBR-UNSUPPORTED-001"));
+    assert!(
+        String::from_utf8_lossy(&partial.stderr)
+            .contains("cannot do a partial commit during a merge."),
+        "MC7 path stderr: {}",
+        String::from_utf8_lossy(&partial.stderr)
+    );
     let only = run_libra_command(&["commit", "-o", "shared.txt", "--no-verify"], p);
     assert_eq!(only.status.code(), Some(128), "MC7 -o");
-    assert!(String::from_utf8_lossy(&only.stderr).contains("LBR-UNSUPPORTED-001"));
+    assert!(
+        String::from_utf8_lossy(&only.stderr)
+            .contains("cannot do a partial commit during a merge."),
+        "MC7 -o stderr: {}",
+        String::from_utf8_lossy(&only.stderr)
+    );
     assert!(
         p.join(".libra/merge-state.json").exists(),
         "MC7 keeps state"
@@ -4040,8 +4050,9 @@ fn commit_untracked_files_flag_is_accepted() {
     assert!(!invalid.status.success(), "invalid mode must be rejected");
 }
 
-/// Partial-commit options are classified with `LBR-UNSUPPORTED-001` instead of
-/// an unknown-option error, and nothing is committed.
+/// Remaining unsupported partial-commit option (`--pathspec-from-file`) is
+/// classified with `LBR-UNSUPPORTED-001`, while bare `--only` without paths
+/// emits Git's CLI error (`LBR-CLI-002`, CS-15f), and nothing is committed.
 #[test]
 fn commit_partial_commit_options_are_classified() {
     let repo = commit_fixture();
@@ -4049,23 +4060,35 @@ fn commit_partial_commit_options_are_classified() {
     let before = run_libra_command(&["rev-parse", "--verify", "HEAD"], root);
     let index_before = fs::read(root.join(".libra/index")).expect("read staged index");
 
-    for args in [
-        vec!["commit", "--only", "-m", "x"],
-        vec!["commit", "--pathspec-from-file", "list", "-m", "x"],
-    ] {
-        let out = run_libra_command(&args, root);
-        assert_eq!(
-            out.status.code(),
-            Some(128),
-            "{args:?} must be classified: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("LBR-UNSUPPORTED-001") && stderr.contains("partial commit"),
-            "{args:?} must name the missing feature: {stderr}"
-        );
-    }
+    let only_out = run_libra_command(&["commit", "--only", "-m", "x"], root);
+    assert_eq!(
+        only_out.status.code(),
+        Some(129),
+        "bare --only without paths must return exit 129: {}",
+        String::from_utf8_lossy(&only_out.stderr)
+    );
+    let only_stderr = String::from_utf8_lossy(&only_out.stderr);
+    assert!(
+        only_stderr.contains("LBR-CLI-002")
+            && only_stderr.contains("No paths with --include/--only does not make sense."),
+        "bare --only stderr mismatch: {only_stderr}"
+    );
+
+    let from_file_out =
+        run_libra_command(&["commit", "--pathspec-from-file", "list", "-m", "x"], root);
+    assert_eq!(
+        from_file_out.status.code(),
+        Some(128),
+        "--pathspec-from-file must be classified: {}",
+        String::from_utf8_lossy(&from_file_out.stderr)
+    );
+    let from_file_stderr = String::from_utf8_lossy(&from_file_out.stderr);
+    assert!(
+        from_file_stderr.contains("LBR-UNSUPPORTED-001")
+            && from_file_stderr.contains("partial commit"),
+        "--pathspec-from-file must name the missing feature: {from_file_stderr}"
+    );
+
     let after = run_libra_command(&["rev-parse", "--verify", "HEAD"], root);
     assert_eq!(
         before.stdout, after.stdout,
@@ -6470,4 +6493,1808 @@ fn cfg32_commit_mode() {
             String::from_utf8_lossy(&tree_plain.stdout)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// plan-20261117-commit-signing: CS-03, CS-05, CS-08, CS-11, CS-15h, CS-15d,
+// CS-15f, CS-15a
+// ---------------------------------------------------------------------------
+
+fn cs_head_raw_commit_bytes(root: &std::path::Path) -> Vec<u8> {
+    let out = run_libra_command(&["cat-file", "commit", "HEAD"], root);
+    assert_cli_success(&out, "cat-file commit HEAD");
+    out.stdout
+}
+
+fn cs_head_msg_bytes(root: &std::path::Path) -> Vec<u8> {
+    let raw = cs_head_raw_commit_bytes(root);
+    let sep = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .expect("commit object contains header/body separator");
+    let body = &raw[sep + 2..];
+    body.strip_suffix(b"\n").unwrap_or(body).to_vec()
+}
+
+fn cs_head_oid(root: &std::path::Path) -> String {
+    let out = run_libra_command(&["rev-parse", "HEAD"], root);
+    assert_cli_success(&out, "rev-parse HEAD");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn cs_init_unsigned_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let root = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], root),
+        "init unsigned repo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "set user.email",
+    );
+    dir
+}
+
+/// Helper to assert strict SNAP-EQ (all 9 SNAP components including ⑦
+/// operation-log) on SQLite repos alongside unconditional HEAD/index checks.
+#[cfg(feature = "storage-sqlite")]
+async fn cs_capture_snap_if_sqlite(
+    root: &std::path::Path,
+) -> Option<super::snapshot::RepoSnapshot> {
+    if root.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(root)
+                .await
+                .expect("capture repo snapshot"),
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn cs_assert_snap_eq_if_sqlite(
+    root: &std::path::Path,
+    before: Option<&super::snapshot::RepoSnapshot>,
+    opts: &super::snapshot::SnapCompareOptions,
+) {
+    if let Some(before) = before {
+        let after = super::snapshot::capture_snapshot(root)
+            .await
+            .expect("capture repo snapshot after");
+        super::snapshot::assert_snap_eq(before, &after, opts);
+    }
+}
+
+/// Collect all OIDs referenced by newly created operation-log v2 rows (typed
+/// `RepoViewV2` + `WorkspaceSnapshotV2` manifests and their facet/index blobs).
+#[cfg(feature = "storage-sqlite")]
+fn cs_collect_new_oplog_oids(
+    root: &std::path::Path,
+    before: &super::snapshot::RepoSnapshot,
+    after: &super::snapshot::RepoSnapshot,
+) -> std::collections::BTreeSet<String> {
+    use std::str::FromStr;
+
+    use git_internal::hash::ObjectHash;
+    use libra::{
+        internal::operation::view::{RepoViewV2, WorkspaceSnapshotV2},
+        utils::client_storage::ClientStorage,
+    };
+
+    let before_ids: std::collections::BTreeSet<&str> = before
+        .operation_log
+        .operations
+        .iter()
+        .map(|op| op.op_id.as_str())
+        .collect();
+    let mut allowed = std::collections::BTreeSet::new();
+    let mut view_oids = Vec::new();
+    for op in &after.operation_log.operations {
+        if !before_ids.contains(op.op_id.as_str()) {
+            if allowed.insert(op.pre_view_oid.clone()) {
+                view_oids.push(op.pre_view_oid.clone());
+            }
+            if allowed.insert(op.post_view_oid.clone()) {
+                view_oids.push(op.post_view_oid.clone());
+            }
+            if let Some(pred) = &op.predecessor_map_oid {
+                allowed.insert(pred.clone());
+            }
+        }
+    }
+    for row in &after.operation_log.journal {
+        if !before_ids.contains(row.op_id.as_str()) {
+            if let Some(pre) = &row.pre_view_oid
+                && allowed.insert(pre.clone())
+            {
+                view_oids.push(pre.clone());
+            }
+            if let Some(target) = &row.target_view_oid
+                && allowed.insert(target.clone())
+            {
+                view_oids.push(target.clone());
+            }
+        }
+    }
+
+    if let Ok(storage) = ClientStorage::try_init(root.join(".libra/objects")) {
+        for view_oid_str in view_oids {
+            let Ok(hash) = ObjectHash::from_str(&view_oid_str) else {
+                continue;
+            };
+            let Ok(bytes) = storage.get(&hash) else {
+                continue;
+            };
+            let Ok(view) = RepoViewV2::from_canonical_bytes(&bytes) else {
+                continue;
+            };
+            allowed.insert(view.refs_facet_oid.to_string());
+            for facet_oid in view.extension_facets.values() {
+                allowed.insert(facet_oid.to_string());
+            }
+            for ws_oid in view.workspaces.values() {
+                allowed.insert(ws_oid.to_string());
+                if let Ok(ws_bytes) = storage.get(ws_oid)
+                    && let Ok(ws) = WorkspaceSnapshotV2::from_canonical_bytes(&ws_bytes)
+                {
+                    allowed.insert(ws.index_tree_oid.to_string());
+                    allowed.insert(ws.raw_index_blob_oid.to_string());
+                    allowed.insert(ws.working_copy_tree_oid.to_string());
+                    allowed.insert(ws.untracked_manifest_oid.to_string());
+                    if let Some(oid) = ws.sparse_facet_oid {
+                        allowed.insert(oid.to_string());
+                    }
+                    if let Some(oid) = ws.sequencer_facet_oid {
+                        allowed.insert(oid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// CS-03 AC1–AC7 (#781): `gpg.format` accepts exact lowercase `openpgp`, `ssh`,
+/// and `x509` (unsupported); invalid casing or unknown values fail closed with
+/// `LBR-CLI-002` and Git's `invalid value for 'gpg.format': '<value>'` only
+/// when signing is active (lazy read when not signing); `gpg.format=ssh` never
+/// falls back to vault PGP.
+#[tokio::test]
+async fn commit_gpg_format_strict_values() {
+    let repo = commit_fixture();
+    let root = repo.path();
+
+    // Seed an initial file so we can repeatedly stage new edits.
+    fs::write(root.join("f.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "commit base",
+    );
+
+    // Stage a change for signing failure checks.
+    fs::write(root.join("f.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v1");
+
+    // AC1 & AC2: vault.signing=true + gpg.format=OpEnPgP -> LBR-CLI-002 + exact Git message + SNAP-EQ.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "vault.signing", "true"], root),
+        "set vault.signing=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "OpEnPgP"], root),
+        "set gpg.format=OpEnPgP",
+    );
+    let head_before = cs_head_oid(root);
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root).await;
+    let ac1 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-m", "a"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac1.status.success(), "AC1 must fail");
+    let (stderr_ac1, report_ac1) = parse_cli_error_stderr(&ac1.stderr);
+    assert!(
+        stderr_ac1.contains("invalid value for 'gpg.format': 'OpEnPgP'"),
+        "AC1 stderr mismatch:\n{stderr_ac1}"
+    );
+    assert_eq!(report_ac1.error_code, "LBR-CLI-002", "AC2 error code");
+    assert_eq!(cs_head_oid(root), head_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_before.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // Also verify `-c gpg.format=OpEnPgP` override via #557 strict cascade.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "gpg.format"], root),
+        "unset gpg.format",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_cli = cs_capture_snap_if_sqlite(root).await;
+    let cli_override = run_libra_command_with_env(
+        &[
+            "-c",
+            "gpg.format=OpEnPgP",
+            "commit",
+            "--no-verify",
+            "-m",
+            "cli-override",
+        ],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!cli_override.status.success(), "-c override must fail");
+    let (stderr_cli, report_cli) = parse_cli_error_stderr(&cli_override.stderr);
+    assert!(
+        stderr_cli.contains("invalid value for 'gpg.format': 'OpEnPgP'"),
+        "-c override stderr mismatch:\n{stderr_cli}"
+    );
+    assert_eq!(report_cli.error_code, "LBR-CLI-002");
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_cli.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("gpg.format=OpEnPgP"),
+    )
+    .await;
+
+    // AC3: gpg.format=bogus + -S -> LBR-CLI-002 + exact Git message + SNAP-EQ.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "vault.signing"], root),
+        "unset vault.signing",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "bogus"], root),
+        "set gpg.format=bogus",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac3 = cs_capture_snap_if_sqlite(root).await;
+    let ac3 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "b"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac3.status.success(), "AC3 must fail");
+    let (stderr_ac3, report_ac3) = parse_cli_error_stderr(&ac3.stderr);
+    assert!(
+        stderr_ac3.contains("invalid value for 'gpg.format': 'bogus'"),
+        "AC3 stderr mismatch:\n{stderr_ac3}"
+    );
+    assert_eq!(report_ac3.error_code, "LBR-CLI-002");
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac3.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC4: gpg.format=x509 + signing -> LBR-UNSUPPORTED-001 + SNAP-EQ.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "x509"], root),
+        "set gpg.format=x509",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac4 = cs_capture_snap_if_sqlite(root).await;
+    let ac4 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "c"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac4.status.success(), "AC4 must fail");
+    let (_stderr_ac4, report_ac4) = parse_cli_error_stderr(&ac4.stderr);
+    assert_eq!(report_ac4.error_code, "LBR-UNSUPPORTED-001");
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac4.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC7: gpg.format=ssh + signing NEVER falls back to vault PGP (with SA-08g
+    // SSH signing already active in commit.rs, missing user.signingkey fails
+    // closed with LBR-AUTH-001 + SNAP-EQ rather than falling back to PGP).
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "ssh"], root),
+        "set gpg.format=ssh",
+    );
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac7 = cs_capture_snap_if_sqlite(root).await;
+    let ac7 = run_libra_command_with_env(
+        &["commit", "--no-verify", "-S", "-m", "e"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(
+        !ac7.status.success(),
+        "AC7 must fail closed without ssh key"
+    );
+    let (stderr_ac7, report_ac7) = parse_cli_error_stderr(&ac7.stderr);
+    assert_eq!(
+        report_ac7.error_code, "LBR-AUTH-001",
+        "AC7 expected LBR-AUTH-001, got:\n{stderr_ac7}"
+    );
+    assert!(
+        stderr_ac7.contains("user.signingkey"),
+        "AC7 stderr should mention user.signingkey:\n{stderr_ac7}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac7.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC5: gpg.format=openpgp + signing -> succeeds with gpgsig header.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "openpgp"], root),
+        "set gpg.format=openpgp",
+    );
+    let ac5 = run_libra_command(&["commit", "--no-verify", "-S", "-m", "openpgp-ok"], root);
+    assert_cli_success(&ac5, "AC5 openpgp signing");
+    let raw_ac5 = String::from_utf8_lossy(&cs_head_raw_commit_bytes(root)).into_owned();
+    assert!(
+        raw_ac5.contains("gpgsig -----BEGIN PGP SIGNATURE-----"),
+        "AC5 expected PGP gpgsig header:\n{raw_ac5}"
+    );
+
+    // AC6: gpg.format=OpEnPgP when NOT signing -> succeeds without gpgsig (lazy read).
+    fs::write(root.join("f.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "gpg.format", "OpEnPgP"], root),
+        "set gpg.format=OpEnPgP for AC6",
+    );
+    let ac6 = run_libra_command(&["commit", "--no-verify", "-m", "d"], root);
+    assert_cli_success(&ac6, "AC6 unsigned commit ignores gpg.format");
+    let raw_ac6 = String::from_utf8_lossy(&cs_head_raw_commit_bytes(root)).into_owned();
+    assert!(
+        !raw_ac6.contains("\ngpgsig ") && !raw_ac6.starts_with("gpgsig "),
+        "AC6 unsigned commit must not contain gpgsig:\n{raw_ac6}"
+    );
+}
+
+/// CS-05 AC1–AC5 (#772): repeated `-m` joins paragraphs with blank lines,
+/// `--fixup <c> -m ... -m ...` prefixes `fixup! <subject>\n\n`, and `-m`
+/// conflicts with `-F`/`-C`/`-c` with `LBR-CLI-002` + V-6 SNAP-EQ.
+///
+/// Expected MSG byte constants match upstream Git (`builtin/commit.c:784-801,1345-1348`):
+/// - AC1: `git commit -m title -m body` -> `"title\n\nbody"`
+/// - AC2: `git commit --fixup <c> -m something -m extra` -> `"fixup! target subject\n\nsomething\n\nextra"`
+#[tokio::test]
+async fn commit_multiple_m_and_fixup_m() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    fs::write(root.join("f.txt"), "v0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v0");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "target subject"], root),
+        "seed target commit",
+    );
+    let target = cs_head_oid(root);
+
+    // AC1: `-m title -m body`
+    fs::write(root.join("f.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v1");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--no-verify", "-m", "title", "-m", "body"],
+            root,
+        ),
+        "AC1 commit -m title -m body",
+    );
+    assert_eq!(
+        cs_head_msg_bytes(root),
+        b"title\n\nbody",
+        "AC1 multi -m message mismatch"
+    );
+
+    // AC2: `--fixup <c> -m something -m extra`
+    fs::write(root.join("f.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v2");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--no-verify",
+                "--fixup",
+                &target,
+                "-m",
+                "something",
+                "-m",
+                "extra",
+            ],
+            root,
+        ),
+        "AC2 commit --fixup <c> -m something -m extra",
+    );
+    assert_eq!(
+        cs_head_msg_bytes(root),
+        b"fixup! target subject\n\nsomething\n\nextra",
+        "AC2 --fixup with multi -m message mismatch"
+    );
+
+    // AC3, AC4, AC5: `-m` conflicts with `-F`, `-C <c>`, and `-c <c>` -> LBR-CLI-002 + SNAP-EQ.
+    fs::write(root.join("f.txt"), "v3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add v3");
+    let msg_file = root.join(".msg.txt");
+    fs::write(&msg_file, "file msg\n").unwrap();
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+
+    for (label, args) in [
+        ("AC3 -m -F", vec!["commit", "-m", "a", "-F", &msg_file_s]),
+        ("AC4 -m -C", vec!["commit", "-m", "a", "-C", &target]),
+        ("AC5 -m -c", vec!["commit", "-m", "a", "-c", &target]),
+    ] {
+        let head_before = cs_head_oid(root);
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = cs_capture_snap_if_sqlite(root).await;
+        let out = run_libra_command_with_env(&args, root, &[("LIBRA_ERROR_JSON", "1")]);
+        assert!(!out.status.success(), "{label} must fail");
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CLI-002",
+            "{label} expected LBR-CLI-002, stderr:\n{stderr}"
+        );
+        assert_eq!(cs_head_oid(root), head_before, "{label} must not move HEAD");
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_before.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+/// CS-08 AC1–AC6 (#774): `--long` implies `--dry-run` with long status output,
+/// respects last-wins precedence with `--short`/`--porcelain`, matches
+/// `--dry-run` exit code when clean, and runs as `MutationClass::ReadOnly`
+/// (strict V-6 SNAP-EQ including ⑦ operation-log).
+#[tokio::test]
+async fn commit_long_preview() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    fs::write(root.join("staged.txt"), "s0\n").unwrap();
+    fs::write(root.join("unstaged.txt"), "u0\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt", "unstaged.txt"], root),
+        "add initial files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+
+    // AC6: clean repo -> `--long` exit code == `--dry-run` exit code + strict SNAP-EQ.
+    {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_before = cs_capture_snap_if_sqlite(root).await;
+        let dry_clean = run_libra_command(&["commit", "--dry-run"], root);
+        let long_clean = run_libra_command(&["commit", "--long"], root);
+        assert_eq!(
+            long_clean.status.code(),
+            dry_clean.status.code(),
+            "AC6: clean --long exit code must match --dry-run"
+        );
+        assert!(!long_clean.status.success(), "AC6 clean must exit non-zero");
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root,
+            snap_before.as_ref(),
+            &super::snapshot::SnapCompareOptions::strict(),
+        )
+        .await;
+    }
+
+    // Create 1 staged mod + 1 unstaged mod so long vs short/porcelain differ.
+    fs::write(root.join("staged.txt"), "s1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], root),
+        "stage staged.txt",
+    );
+    fs::write(root.join("unstaged.txt"), "u1\n").unwrap();
+
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root).await;
+    let head_before = cs_head_oid(root);
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+    let editmsg_before = fs::read(root.join(".libra/COMMIT_EDITMSG")).ok();
+
+    let dry = run_libra_command(&["commit", "--dry-run"], root);
+    assert_cli_success(&dry, "baseline --dry-run");
+    let short = run_libra_command(&["commit", "--short"], root);
+    assert_cli_success(&short, "baseline --short");
+    let porcelain = run_libra_command(&["commit", "--porcelain"], root);
+    assert_cli_success(&porcelain, "baseline --porcelain");
+    assert_ne!(
+        dry.stdout, short.stdout,
+        "fixture must distinguish long from short preview"
+    );
+
+    // AC1: `--long` == `--dry-run`
+    let long = run_libra_command(&["commit", "--long"], root);
+    assert_cli_success(&long, "AC1 --long");
+    assert_eq!(long.stdout, dry.stdout, "AC1 --long stdout != --dry-run");
+
+    // AC2: `--short --long` == `--dry-run`
+    let short_long = run_libra_command(&["commit", "--short", "--long"], root);
+    assert_cli_success(&short_long, "AC2 --short --long");
+    assert_eq!(
+        short_long.stdout, dry.stdout,
+        "AC2 --short --long stdout != --dry-run"
+    );
+
+    // AC3: `--long --short` == `--short`
+    let long_short = run_libra_command(&["commit", "--long", "--short"], root);
+    assert_cli_success(&long_short, "AC3 --long --short");
+    assert_eq!(
+        long_short.stdout, short.stdout,
+        "AC3 --long --short stdout != --short"
+    );
+
+    // AC4: `--porcelain --long` == `--dry-run`
+    let porcelain_long = run_libra_command(&["commit", "--porcelain", "--long"], root);
+    assert_cli_success(&porcelain_long, "AC4 --porcelain --long");
+    assert_eq!(
+        porcelain_long.stdout, dry.stdout,
+        "AC4 --porcelain --long stdout != --dry-run"
+    );
+
+    // AC5: `--long --porcelain` == `--porcelain`
+    let long_porcelain = run_libra_command(&["commit", "--long", "--porcelain"], root);
+    assert_cli_success(&long_porcelain, "AC5 --long --porcelain");
+    assert_eq!(
+        long_porcelain.stdout, porcelain.stdout,
+        "AC5 --long --porcelain stdout != --porcelain"
+    );
+
+    // Strict V-6 SNAP-EQ across all preview runs (zero mutation, including ⑦ operation-log).
+    assert_eq!(cs_head_oid(root), head_before);
+    assert_eq!(fs::read(root.join(".libra/index")).unwrap(), index_before);
+    assert_eq!(
+        fs::read(root.join(".libra/COMMIT_EDITMSG")).ok(),
+        editmsg_before,
+        "preview must not write or modify COMMIT_EDITMSG"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_before.as_ref(),
+        &super::snapshot::SnapCompareOptions::strict(),
+    )
+    .await;
+}
+
+/// CS-11 AC1–AC8 (#762, #763): `-F <file>` reads raw bytes, maps invalid UTF-8
+/// and Unicode non-characters (`U+xxFFFE`/`U+xxFFFF` and `U+FDD0..=U+FDEF`)
+/// byte-by-byte as Latin-1 per Git `commit.c:1630-1679`, emits
+/// `Warning: commit message did not conform to UTF-8.` to stderr even under
+/// `--json` and `--quiet`, and leaves valid UTF-8 unchanged without warning.
+#[test]
+fn commit_file_message_utf8_conformance() {
+    const WARNING: &str = "Warning: commit message did not conform to UTF-8.";
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    let msg_e9 = root.join(".msg-e9.bin");
+    fs::write(&msg_e9, b"caf\xe9 au lait\n").unwrap();
+    let msg_e9_s = msg_e9.to_string_lossy().into_owned();
+
+    let msg_nonchar = root.join(".msg-nonchar.bin");
+    fs::write(&msg_nonchar, b"a\xef\xbf\xbeb\xef\xb7\x90c\n").unwrap();
+    let msg_nonchar_s = msg_nonchar.to_string_lossy().into_owned();
+
+    let msg_utf8 = root.join(".msg-utf8.txt");
+    fs::write(&msg_utf8, "中文 emoji 😀\n").unwrap();
+    let msg_utf8_s = msg_utf8.to_string_lossy().into_owned();
+
+    // AC1 & AC2: 0xE9 -> 0xC3 0xA9 + stderr warning.
+    fs::write(root.join("f.txt"), "1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add 1");
+    let out_e9 = run_libra_command(&["commit", "--no-verify", "-F", &msg_e9_s], root);
+    assert_cli_success(&out_e9, "AC1 commit -F 0xE9");
+    assert!(
+        String::from_utf8_lossy(&out_e9.stderr).contains(WARNING),
+        "AC1 missing UTF-8 warning:\n{}",
+        String::from_utf8_lossy(&out_e9.stderr)
+    );
+    assert_eq!(
+        cs_head_msg_bytes(root),
+        b"caf\xc3\xa9 au lait",
+        "AC2 Latin-1 mapping mismatch"
+    );
+
+    // AC3 & AC4: U+FFFE (EF BF BE) and U+FDD0 (EF B7 90) mapped byte-by-byte as Latin-1.
+    fs::write(root.join("f.txt"), "2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add 2");
+    let out_nc = run_libra_command(&["commit", "--no-verify", "-F", &msg_nonchar_s], root);
+    assert_cli_success(&out_nc, "AC3 commit -F non-characters");
+    assert!(
+        String::from_utf8_lossy(&out_nc.stderr).contains(WARNING),
+        "AC3 missing UTF-8 warning:\n{}",
+        String::from_utf8_lossy(&out_nc.stderr)
+    );
+    assert_eq!(
+        cs_head_msg_bytes(root),
+        vec![
+            0x61, 0xC3, 0xAF, 0xC2, 0xBF, 0xC2, 0xBE, 0x62, 0xC3, 0xAF, 0xC2, 0xB7, 0xC2, 0x90,
+            0x63
+        ],
+        "AC4 non-character Latin-1 byte sequence mismatch"
+    );
+
+    // AC5 & AC8: valid UTF-8 produces no warning and exact bytes.
+    fs::write(root.join("f.txt"), "3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add 3");
+    let out_ok = run_libra_command(&["commit", "--no-verify", "-F", &msg_utf8_s], root);
+    assert_cli_success(&out_ok, "AC5 commit -F valid utf8");
+    assert!(
+        !String::from_utf8_lossy(&out_ok.stderr).contains(WARNING),
+        "AC5 valid UTF-8 must not warn:\n{}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(
+        cs_head_msg_bytes(root),
+        "中文 emoji 😀".as_bytes(),
+        "AC8 valid UTF-8 MSG mismatch"
+    );
+
+    // AC6: `--json -F <0xE9 file>` emits valid JSON on stdout.
+    fs::write(root.join("f.txt"), "4\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add 4");
+    let out_json = run_libra_command(&["commit", "--no-verify", "--json", "-F", &msg_e9_s], root);
+    assert_cli_success(&out_json, "AC6 commit --json -F 0xE9");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("AC6 stdout must parse as valid JSON");
+    assert!(parsed.is_object(), "AC6 JSON root must be object");
+    assert!(
+        String::from_utf8_lossy(&out_json.stderr).contains(WARNING),
+        "AC6 warning should still go to stderr"
+    );
+
+    // AC7: `--quiet -F <0xE9 file>` still prints warning on stderr.
+    fs::write(root.join("f.txt"), "5\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add 5");
+    let out_quiet = run_libra_command(&["commit", "--no-verify", "--quiet", "-F", &msg_e9_s], root);
+    assert_cli_success(&out_quiet, "AC7 commit --quiet -F 0xE9");
+    assert!(
+        String::from_utf8_lossy(&out_quiet.stderr).contains(WARNING),
+        "AC7 --quiet must still print non-UTF-8 warning to stderr"
+    );
+}
+
+/// CS-15h AC1–AC3 (#757): partial commit removes a tracked file deleted in the
+/// worktree from both the commit tree and the main index while leaving
+/// unselected staged entries (`b` with B1) and unchanged files (`d`) intact.
+#[tokio::test]
+async fn commit_partial_pathspec_deleted_file() {
+    use git_internal::internal::index::Index;
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    fs::write(root.join("b"), "B0\n").unwrap();
+    fs::write(root.join("c"), "C0\n").unwrap();
+    fs::write(root.join("d"), "D0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b", "c", "d"], root), "add bcd");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+    let ls_tree_before = run_libra_command(&["ls-tree", "-r", "HEAD"], root);
+    assert_cli_success(&ls_tree_before, "ls-tree before");
+    let expected_tree_lines: Vec<String> = String::from_utf8_lossy(&ls_tree_before.stdout)
+        .lines()
+        .filter(|line| !line.ends_with("\tc"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(expected_tree_lines.len(), 2);
+
+    // Delete `c` in worktree only (unstaged deletion), stage modified `b` (B1), leave `d` untouched.
+    // Removing `c` before `libra add b` keeps the operation-log view synced before `snap_before`.
+    fs::remove_file(root.join("c")).unwrap();
+    fs::write(root.join("b"), "B1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b"], root), "stage b=B1");
+
+    let idx_before = Index::load(root.join(".libra/index")).expect("load index before");
+    let b_before = format!("{}", idx_before.get("b", 0).expect("b before"));
+    let d_before = format!("{}", idx_before.get("d", 0).expect("d before"));
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root).await;
+
+    let out = run_libra_command(&["commit", "--no-verify", "-m", "d", "--", "c"], root);
+    assert_cli_success(&out, "AC1 commit -m d -- c");
+
+    // AC1: `ls-tree -r HEAD` equals original HEAD tree minus `c`.
+    let ls_tree_after = run_libra_command(&["ls-tree", "-r", "HEAD"], root);
+    assert_cli_success(&ls_tree_after, "ls-tree after");
+    let actual_tree_lines: Vec<String> = String::from_utf8_lossy(&ls_tree_after.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        actual_tree_lines, expected_tree_lines,
+        "AC1: new HEAD tree must equal old HEAD tree minus `c`"
+    );
+
+    // AC2: main index no longer contains `c`.
+    let idx_after = Index::load(root.join(".libra/index")).expect("load index after");
+    assert!(
+        idx_after.get("c", 0).is_none(),
+        "AC2: main index must remove `c`"
+    );
+
+    // AC3: SNAP-Δ verification (main index `b`/`d` & worktree untouched, full SNAP-Δ on SQLite).
+    assert_eq!(
+        format!("{}", idx_after.get("b", 0).expect("b after")),
+        b_before
+    );
+    assert_eq!(
+        format!("{}", idx_after.get("d", 0).expect("d after")),
+        d_before
+    );
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "B1\n");
+    assert_eq!(fs::read_to_string(root.join("d")).unwrap(), "D0\n");
+    assert!(!root.join("c").exists());
+
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before {
+        let after = super::snapshot::capture_snapshot(root)
+            .await
+            .expect("capture snap after CS-15h");
+        assert_eq!(after.symbolic_refs, before.symbolic_refs);
+        assert_eq!(after.worktree, before.worktree, "AC3 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.legacy_config, before.legacy_config);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.pack_files, before.pack_files);
+        let before_idx = before.index.as_ref().expect("index before");
+        let after_idx = after.index.as_ref().expect("index after");
+        assert_eq!(
+            after_idx.extensions, before_idx.extensions,
+            "AC3 index extensions unchanged"
+        );
+        let expected_entries: Vec<_> = before_idx
+            .entries
+            .iter()
+            .filter(|e| e.path != "c")
+            .cloned()
+            .collect();
+        assert_eq!(
+            after_idx.entries, expected_entries,
+            "AC3 index delta must only remove `c`"
+        );
+        let oplog_oids = cs_collect_new_oplog_oids(root, &before, &after);
+        for (oid, info) in &after.objects {
+            if !before.objects.contains_key(oid) {
+                let allowed = info.obj_type == "commit"
+                    || info.obj_type == "tree"
+                    || oplog_oids.contains(oid);
+                assert!(
+                    allowed,
+                    "AC3 unexpected new object type {} ({oid})",
+                    info.obj_type
+                );
+            }
+        }
+    }
+}
+
+/// CS-15d AC1–AC7 (#757): partial commit previews (`--dry-run`, `--porcelain`,
+/// `--short`, `--only --porcelain`) with strict V-6 SNAP-EQ, unmatched /
+/// untracked pathspec rejection (`LBR-CLI-003`), and refusal during merge
+/// (`cannot do a partial commit during a merge.`).
+///
+/// Expected porcelain/short output matches Git `builtin/commit.c:497-586` on
+/// fixture (`a` staged A1/worktree A2, `b` staged B1/worktree B1, untracked `u`):
+/// - `git commit --porcelain -- a` -> `"M  a\n M b\n?? u\n"`
+/// - `git commit --short -- a` -> `"M  a\n M b\n?? u\n"`
+/// - `git commit --only --porcelain -- a` -> `"M  a\n M b\n?? u\n"`
+#[tokio::test]
+async fn commit_partial_preview_and_guards() {
+    const EXPECTED_PORCELAIN: &[u8] = b"M  a\n M b\n?? u\n";
+
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    fs::write(root.join("a"), "A0\n").unwrap();
+    fs::write(root.join("b"), "B0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a", "b"], root), "add ab");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+        "base commit",
+    );
+
+    // Stage `a`=A1, then write `a`=A2, untracked `u`, and `b`=B1, and stage `b`
+    // last so operation-log v2 already reflects the worktree before AC4/AC5.
+    fs::write(root.join("a"), "A1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], root), "stage A1");
+    fs::write(root.join("a"), "A2\n").unwrap();
+    fs::write(root.join("u"), "U\n").unwrap();
+    fs::write(root.join("b"), "B1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b"], root), "stage B1");
+
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root).await;
+    let head_before = cs_head_oid(root);
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    // AC1: `--dry-run -- a` lists only `a` under "Changes to be committed:".
+    let dry = run_libra_command(&["commit", "--dry-run", "--", "a"], root);
+    assert_cli_success(&dry, "AC1 --dry-run -- a");
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    let staged_section = dry_stdout
+        .split("Changes to be committed:")
+        .nth(1)
+        .expect("AC1 stdout must contain Changes to be committed:")
+        .split("Changes not staged for commit:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        staged_section.contains("modified: a"),
+        "AC1 staged section must list `a`:\n{dry_stdout}"
+    );
+    assert!(
+        !staged_section.contains("modified: b"),
+        "AC1 staged section must NOT list `b`:\n{dry_stdout}"
+    );
+
+    // AC2: `--porcelain -- a`
+    let porc = run_libra_command(&["commit", "--porcelain", "--", "a"], root);
+    assert_cli_success(&porc, "AC2 --porcelain -- a");
+    assert_eq!(
+        porc.stdout,
+        EXPECTED_PORCELAIN,
+        "AC2 porcelain mismatch:\n{}",
+        String::from_utf8_lossy(&porc.stdout)
+    );
+
+    // AC3: `--short -- a`
+    let short = run_libra_command(&["commit", "--short", "--", "a"], root);
+    assert_cli_success(&short, "AC3 --short -- a");
+    assert_eq!(
+        short.stdout,
+        EXPECTED_PORCELAIN,
+        "AC3 short mismatch:\n{}",
+        String::from_utf8_lossy(&short.stdout)
+    );
+
+    // AC7: `--only --porcelain -- a`
+    let only_porc = run_libra_command(&["commit", "--only", "--porcelain", "--", "a"], root);
+    assert_cli_success(&only_porc, "AC7 --only --porcelain -- a");
+    assert_eq!(
+        only_porc.stdout,
+        EXPECTED_PORCELAIN,
+        "AC7 --only --porcelain mismatch:\n{}",
+        String::from_utf8_lossy(&only_porc.stdout)
+    );
+
+    // Strict V-6 SNAP-EQ after all previews.
+    assert_eq!(cs_head_oid(root), head_before);
+    assert_eq!(fs::read(root.join(".libra/index")).unwrap(), index_before);
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_before.as_ref(),
+        &super::snapshot::SnapCompareOptions::strict(),
+    )
+    .await;
+
+    // AC4: nonexistent path `nope` -> LBR-CLI-003 + failed_command SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac4 = cs_capture_snap_if_sqlite(root).await;
+    let ac4 = run_libra_command_with_env(
+        &["commit", "-m", "x", "--", "nope"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac4.status.success(), "AC4 must fail");
+    let (_stderr_ac4, report_ac4) = parse_cli_error_stderr(&ac4.stderr);
+    assert_eq!(report_ac4.error_code, "LBR-CLI-003");
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac4.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC5: untracked file `u` -> LBR-CLI-003 + failed_command SNAP-EQ.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac5 = cs_capture_snap_if_sqlite(root).await;
+    let ac5 = run_libra_command_with_env(
+        &["commit", "-m", "x", "--", "u"],
+        root,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!ac5.status.success(), "AC5 must fail");
+    let (_stderr_ac5, report_ac5) = parse_cli_error_stderr(&ac5.stderr);
+    assert_eq!(report_ac5.error_code, "LBR-CLI-003");
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac5.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC6: conflicted merge -> `cannot do a partial commit during a merge.` + SNAP-EQ.
+    let merge_repo = cs_init_unsigned_repo();
+    let mroot = merge_repo.path();
+    fs::write(mroot.join("a"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], mroot), "merge add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "base"], mroot),
+        "merge commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feat"], mroot),
+        "switch feat",
+    );
+    fs::write(mroot.join("a"), "feat\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], mroot), "add feat");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "feat"], mroot),
+        "commit feat",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], mroot),
+        "switch main",
+    );
+    fs::write(mroot.join("a"), "main\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], mroot), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "main"], mroot),
+        "commit main",
+    );
+    let merge_conflict = run_libra_command(&["merge", "feat"], mroot);
+    assert!(
+        !merge_conflict.status.success(),
+        "expected merge conflict in AC6 fixture"
+    );
+
+    // AC6a: immediately after merge conflict (`MERGE_HEAD` + conflicted index),
+    // partial commit refuses with `cannot do a partial commit during a merge.`
+    let head_m_before = cs_head_oid(mroot);
+    let idx_m_before = fs::read(mroot.join(".libra/index")).unwrap();
+    let ac6 = run_libra_command(&["commit", "-m", "x", "--", "a"], mroot);
+    assert!(!ac6.status.success(), "AC6 must fail during merge");
+    let stderr_ac6 = String::from_utf8_lossy(&ac6.stderr);
+    assert!(
+        stderr_ac6.contains("cannot do a partial commit during a merge."),
+        "AC6 stderr mismatch:\n{stderr_ac6}"
+    );
+    assert_eq!(cs_head_oid(mroot), head_m_before);
+    assert_eq!(fs::read(mroot.join(".libra/index")).unwrap(), idx_m_before);
+
+    // AC6b: after staging the resolution (`libra add a`, still in-progress merge
+    // with `MERGE_HEAD` active and operation-log synced), partial commit still
+    // refuses with the exact message and full V-6 SNAP-EQ.
+    fs::write(mroot.join("a"), "resolved\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], mroot), "stage resolved a");
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac6 = cs_capture_snap_if_sqlite(mroot).await;
+    let ac6_resolved = run_libra_command(&["commit", "-m", "x", "--", "a"], mroot);
+    assert!(
+        !ac6_resolved.status.success(),
+        "AC6 resolved-in-merge partial commit must fail"
+    );
+    let stderr_ac6_res = String::from_utf8_lossy(&ac6_resolved.stderr);
+    assert!(
+        stderr_ac6_res.contains("cannot do a partial commit during a merge."),
+        "AC6 resolved stderr mismatch:\n{stderr_ac6_res}"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        mroot,
+        snap_ac6.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+}
+
+/// CS-15f AC1–AC7 (#757, #786): `--only` without paths rejects unless
+/// `--allow-empty` or (`--amend` without plain `--fixup`), and the allowed
+/// forms leave the main index and worktree completely unchanged.
+#[tokio::test]
+async fn commit_only_without_paths_rules() {
+    let repo = cs_init_unsigned_repo();
+    let root = repo.path();
+
+    // Seed parent `p` and HEAD with message "orig message".
+    fs::write(root.join("b"), "B0\n").unwrap();
+    fs::write(root.join("c"), "C0\n").unwrap();
+    fs::write(root.join("w"), "W0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b", "c", "w"], root), "add bcw");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "parent p"], root),
+        "commit p",
+    );
+    let p_oid = cs_head_oid(root);
+
+    fs::write(root.join("c"), "C1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "c"], root), "stage c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "orig message"], root),
+        "commit orig message",
+    );
+    let head_tree_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+
+    // Populate index with staged mod `b`, staged new `n`, unchanged `c`; worktree mod `w`.
+    // Writing `w` before `libra add b n` keeps operation-log v2 synced before AC1.
+    fs::write(root.join("b"), "B1\n").unwrap();
+    fs::write(root.join("n"), "N1\n").unwrap();
+    fs::write(root.join("w"), "W1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "b", "n"], root),
+        "stage b and n",
+    );
+
+    // AC1: `--only -m x` without paths fails.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac1 = cs_capture_snap_if_sqlite(root).await;
+    let ac1 = run_libra_command(&["commit", "--only", "-m", "x"], root);
+    assert!(!ac1.status.success(), "AC1 must fail");
+    assert!(
+        String::from_utf8_lossy(&ac1.stderr)
+            .contains("No paths with --include/--only does not make sense."),
+        "AC1 stderr mismatch:\n{}",
+        String::from_utf8_lossy(&ac1.stderr)
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac1.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC2: `--amend --only --fixup=<p>` without paths fails.
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac2 = cs_capture_snap_if_sqlite(root).await;
+    let ac2 = run_libra_command(
+        &["commit", "--amend", "--only", &format!("--fixup={p_oid}")],
+        root,
+    );
+    assert!(!ac2.status.success(), "AC2 must fail");
+    assert!(
+        String::from_utf8_lossy(&ac2.stderr)
+            .contains("No paths with --include/--only does not make sense."),
+        "AC2 stderr mismatch:\n{}",
+        String::from_utf8_lossy(&ac2.stderr)
+    );
+    #[cfg(feature = "storage-sqlite")]
+    cs_assert_snap_eq_if_sqlite(
+        root,
+        snap_ac2.as_ref(),
+        &super::snapshot::SnapCompareOptions::failed_command("commit"),
+    )
+    .await;
+
+    // AC3 & AC4: `--only --allow-empty -m y` creates empty commit with HEAD's tree, index & worktree untouched.
+    let index_bytes_ac3 = fs::read(root.join(".libra/index")).unwrap();
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac3 = cs_capture_snap_if_sqlite(root).await;
+    let ac3 = run_libra_command(
+        &[
+            "commit",
+            "--no-verify",
+            "--only",
+            "--allow-empty",
+            "-m",
+            "y",
+        ],
+        root,
+    );
+    assert_cli_success(&ac3, "AC3 --only --allow-empty -m y");
+    let tree_ac3 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        tree_ac3, head_tree_before,
+        "AC3 tree must equal original HEAD tree"
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_bytes_ac3,
+        "AC4 main index must be completely unchanged"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_ac3 {
+        let after = super::snapshot::capture_snapshot(root)
+            .await
+            .expect("capture snap after AC3");
+        assert_eq!(after.index, before.index, "AC4 index unchanged");
+        assert_eq!(after.worktree, before.worktree, "AC4 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.notes, before.notes);
+        let oplog_oids = cs_collect_new_oplog_oids(root, &before, &after);
+        for (oid, info) in &after.objects {
+            if !before.objects.contains_key(oid) {
+                let allowed = info.obj_type == "commit" || oplog_oids.contains(oid);
+                assert!(
+                    allowed,
+                    "AC4 only new commit (or op-log view artifact) allowed (saw {} {oid})",
+                    info.obj_type
+                );
+            }
+        }
+    }
+
+    // AC5, AC6, AC7: `--amend --only -m z` rewrites message only, keeping tree, index, and worktree intact.
+    let index_bytes_ac5 = fs::read(root.join(".libra/index")).unwrap();
+    #[cfg(feature = "storage-sqlite")]
+    let snap_ac5 = cs_capture_snap_if_sqlite(root).await;
+    let ac5 = run_libra_command(
+        &["commit", "--no-verify", "--amend", "--only", "-m", "z"],
+        root,
+    );
+    assert_cli_success(&ac5, "AC5 --amend --only -m z");
+    let tree_ac5 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        tree_ac5, head_tree_before,
+        "AC5 tree must equal amended commit's tree"
+    );
+    assert_eq!(cs_head_msg_bytes(root), b"z", "AC7 message must be `z`");
+    assert_eq!(
+        fs::read(root.join(".libra/index")).unwrap(),
+        index_bytes_ac5,
+        "AC6 main index must be completely unchanged"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_ac5 {
+        let after = super::snapshot::capture_snapshot(root)
+            .await
+            .expect("capture snap after AC5");
+        assert_eq!(after.index, before.index, "AC6 index unchanged");
+        assert_eq!(after.worktree, before.worktree, "AC6 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.notes, before.notes);
+        let oplog_oids = cs_collect_new_oplog_oids(root, &before, &after);
+        for (oid, info) in &after.objects {
+            if !before.objects.contains_key(oid) {
+                let allowed = info.obj_type == "commit" || oplog_oids.contains(oid);
+                assert!(
+                    allowed,
+                    "AC6 only new commit (or op-log view artifact) allowed (saw {} {oid})",
+                    info.obj_type
+                );
+            }
+        }
+    }
+}
+
+/// CS-15a AC1–AC7 (#786, #790 pre-req): `-i`/`--include <pathspec>` stages the
+/// selected worktree paths on top of the current staged index and commits both,
+/// enforces `-i` missing-paths / `-i -o` / `-i -a` errors, and preserves main
+/// index when `pre-commit` hook fails (`LBR-REPO-003`).
+#[tokio::test]
+async fn commit_include_pathspec() {
+    use git_internal::internal::index::Index;
+
+    fn setup_include_repo() -> tempfile::TempDir {
+        let repo = cs_init_unsigned_repo();
+        let root = repo.path();
+        fs::write(root.join("a"), "A0\n").unwrap();
+        fs::write(root.join("b"), "B0\n").unwrap();
+        fs::write(root.join("c"), "C0\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a", "b", "c"], root), "add abc");
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-verify", "-m", "base"], root),
+            "base commit",
+        );
+        // `a` unstaged edit in worktree, `b` staged edit, `c` unchanged.
+        fs::write(root.join("a"), "A_WORKTREE\n").unwrap();
+        fs::write(root.join("b"), "B_STAGED\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "b"], root), "stage b");
+        repo
+    }
+
+    // AC1–AC3: `libra commit -i -m x -- a` commits both `a` (worktree) and `b` (staged).
+    let repo1 = setup_include_repo();
+    let root1 = repo1.path();
+    let idx_before = Index::load(root1.join(".libra/index")).expect("index before");
+    let b_before = format!("{}", idx_before.get("b", 0).expect("b before"));
+    let c_before = format!("{}", idx_before.get("c", 0).expect("c before"));
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = cs_capture_snap_if_sqlite(root1).await;
+
+    let ac1 = run_libra_command(
+        &["commit", "--no-verify", "-i", "-m", "x", "--", "a"],
+        root1,
+    );
+    assert_cli_success(&ac1, "AC1 commit -i -m x -- a");
+
+    let head_a = run_libra_command(&["cat-file", "-p", "HEAD:a"], root1);
+    assert_cli_success(&head_a, "cat-file HEAD:a");
+    assert_eq!(String::from_utf8_lossy(&head_a.stdout), "A_WORKTREE\n");
+
+    let head_b = run_libra_command(&["cat-file", "-p", "HEAD:b"], root1);
+    assert_cli_success(&head_b, "cat-file HEAD:b");
+    assert_eq!(String::from_utf8_lossy(&head_b.stdout), "B_STAGED\n");
+
+    let head_a_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a"], root1).stdout)
+            .trim()
+            .to_string();
+    let idx_after = Index::load(root1.join(".libra/index")).expect("index after");
+    assert_eq!(
+        idx_after.get("a", 0).expect("a after").hash.to_string(),
+        head_a_oid
+    );
+    assert_eq!(
+        format!("{}", idx_after.get("b", 0).expect("b after")),
+        b_before
+    );
+    assert_eq!(
+        format!("{}", idx_after.get("c", 0).expect("c after")),
+        c_before
+    );
+
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before {
+        let after = super::snapshot::capture_snapshot(root1)
+            .await
+            .expect("capture snap after AC1");
+        assert_eq!(after.worktree, before.worktree, "AC3 worktree unchanged");
+        assert_eq!(after.config_kv, before.config_kv);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.pack_files, before.pack_files);
+        let before_idx = before.index.as_ref().expect("idx before");
+        let after_idx = after.index.as_ref().expect("idx after");
+        assert_eq!(after_idx.extensions, before_idx.extensions);
+        let mut expected_entries = before_idx.entries.clone();
+        for entry in &mut expected_entries {
+            if entry.path == "a" {
+                entry.oid = head_a_oid.clone();
+            }
+        }
+        assert_eq!(
+            after_idx.entries, expected_entries,
+            "AC3 index delta must only update `a`'s OID"
+        );
+    }
+
+    // AC4, AC5, AC6: error diagnostics + SNAP-EQ.
+    let repo2 = setup_include_repo();
+    let root2 = repo2.path();
+    for (label, args, expected_stderr) in [
+        (
+            "AC4 -i without paths",
+            vec!["commit", "-i", "-m", "x"],
+            "No paths with --include/--only does not make sense.",
+        ),
+        (
+            "AC5 -i -o",
+            vec!["commit", "-i", "-o", "-m", "x", "--", "a"],
+            "options '-i/--include' and '-o/--only' cannot be used together",
+        ),
+        (
+            "AC6 -i -a",
+            vec!["commit", "-i", "-a", "-m", "x", "--", "a"],
+            "options '-i/--include' and '-a/--all' cannot be used together",
+        ),
+    ] {
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(root2).await;
+        let out = run_libra_command(&args, root2);
+        assert!(!out.status.success(), "{label} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_stderr),
+            "{label} expected stderr containing {expected_stderr:?}, got:\n{stderr}"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            root2,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+
+    // AC7: failing `pre-commit` fails with `LBR-REPO-003` and leaves main index & HEAD unchanged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer3 = tempfile::tempdir().expect("create outer tempdir for AC7");
+        let home3 = outer3.path().join("home");
+        let config_home3 = home3.join(".config");
+        let root3 = outer3.path().join("repo");
+        fs::create_dir_all(&config_home3).unwrap();
+        fs::create_dir_all(&root3).unwrap();
+        let run3 = |args: &[&str], extra_env: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+            cmd.args(args)
+                .current_dir(&root3)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home3)
+                .env("USERPROFILE", &home3)
+                .env("XDG_CONFIG_HOME", &config_home3)
+                .env("LIBRA_CONFIG_GLOBAL_DB", home3.join(".libra/config.db"))
+                .env(
+                    "LIBRA_CONFIG_SYSTEM_DB",
+                    home3.join(".libra/system-config.db"),
+                )
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
+                .env("LIBRA_TEST", "1");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            cmd.output().expect("spawn libra in AC7")
+        };
+        assert_cli_success(&run3(&["init", "--vault", "false"], &[]), "AC7 init");
+        assert_cli_success(
+            &run3(&["config", "user.name", "Test User"], &[]),
+            "AC7 name",
+        );
+        assert_cli_success(
+            &run3(&["config", "user.email", "test@example.com"], &[]),
+            "AC7 email",
+        );
+        fs::write(root3.join("a"), "A0\n").unwrap();
+        fs::write(root3.join("b"), "B0\n").unwrap();
+        fs::write(root3.join("c"), "C0\n").unwrap();
+        assert_cli_success(&run3(&["add", "a", "b", "c"], &[]), "AC7 add abc");
+        assert_cli_success(
+            &run3(&["commit", "--no-verify", "-m", "base"], &[]),
+            "AC7 base commit",
+        );
+        fs::write(root3.join("a"), "A_WORKTREE\n").unwrap();
+        fs::write(root3.join("b"), "B_STAGED\n").unwrap();
+        assert_cli_success(&run3(&["add", "b"], &[]), "AC7 stage b");
+
+        let hooks_dir = root3.join(".libra/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook = hooks_dir.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let head_pre = String::from_utf8_lossy(&run3(&["rev-parse", "HEAD"], &[]).stdout)
+            .trim()
+            .to_string();
+        let index_bytes_pre = fs::read(root3.join(".libra/index")).unwrap();
+        #[cfg(feature = "storage-sqlite")]
+        let snap_pre = cs_capture_snap_if_sqlite(&root3).await;
+
+        let ac7 = run3(
+            &["commit", "-i", "-m", "x", "--", "a"],
+            &[("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!ac7.status.success(), "AC7 must fail on pre-commit exit 1");
+        let (stderr_ac7, report_ac7) = parse_cli_error_stderr(&ac7.stderr);
+        assert_eq!(
+            report_ac7.error_code, "LBR-REPO-003",
+            "AC7 expected LBR-REPO-003, stderr:\n{stderr_ac7}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run3(&["rev-parse", "HEAD"], &[]).stdout).trim(),
+            head_pre
+        );
+        assert_eq!(
+            fs::read(root3.join(".libra/index")).unwrap(),
+            index_bytes_pre,
+            "AC7 main index must remain unchanged when pre-commit fails"
+        );
+        #[cfg(feature = "storage-sqlite")]
+        cs_assert_snap_eq_if_sqlite(
+            &root3,
+            snap_pre.as_ref(),
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        )
+        .await;
+    }
+}
+
+/// Partial commit (`--only`, positional `<pathspec>`, `-i`/`--include`, and
+/// `--amend --only`) must synchronize selected paths onto the live main index
+/// before advancing `HEAD` so a live-index publish failure never leaves `HEAD`
+/// advanced behind a stale live index (which would invite duplicate commits on
+/// retry).
+#[test]
+fn commit_partial_live_index_publish_failure_does_not_advance_head() {
+    let cases: &[(&str, &[&str], &str, bool, bool)] = &[
+        (
+            "only-before-replace",
+            &[
+                "commit",
+                "-o",
+                "-m",
+                "partial only",
+                "--no-verify",
+                "--",
+                "a.txt",
+            ],
+            "before-replace",
+            false,
+            false,
+        ),
+        (
+            "only-epoch-file",
+            &[
+                "commit",
+                "-o",
+                "-m",
+                "partial only epoch",
+                "--no-verify",
+                "--",
+                "a.txt",
+            ],
+            "epoch-file",
+            false,
+            false,
+        ),
+        (
+            "positional-before-replace",
+            &[
+                "commit",
+                "-m",
+                "partial positional",
+                "--no-verify",
+                "--",
+                "a.txt",
+            ],
+            "before-replace",
+            false,
+            false,
+        ),
+        (
+            "include-before-replace",
+            &[
+                "commit",
+                "-i",
+                "-m",
+                "partial include",
+                "--no-verify",
+                "--",
+                "a.txt",
+            ],
+            "before-replace",
+            true,
+            false,
+        ),
+        (
+            "amend-only-before-replace",
+            &[
+                "commit",
+                "--amend",
+                "-o",
+                "-m",
+                "amend partial only",
+                "--no-verify",
+                "--",
+                "a.txt",
+            ],
+            "before-replace",
+            false,
+            true,
+        ),
+    ];
+
+    for &(label, commit_args, fail_stage, includes_b, is_amend) in cases {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+
+        fs::write(p.join("a.txt"), "A0\n").expect("write a0");
+        fs::write(p.join("b.txt"), "B0\n").expect("write b0");
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "b.txt"], p),
+            "add base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+            "commit base",
+        );
+
+        fs::write(p.join("a.txt"), "A_STAGED\n").expect("write a staged");
+        fs::write(p.join("b.txt"), "B_STAGED\n").expect("write b staged");
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "b.txt"], p),
+            "stage a and b",
+        );
+        fs::write(p.join("a.txt"), "A_WORKTREE\n").expect("write a worktree");
+
+        let head_before =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+                .trim()
+                .to_string();
+        let index_path = p.join(".libra/index");
+        let index_bytes_before = fs::read(&index_path).expect("read index before");
+        let index_before =
+            git_internal::internal::index::Index::load(&index_path).expect("load index before");
+        let a_staged_hash = index_before
+            .get("a.txt", 0)
+            .expect("a.txt staged before")
+            .hash;
+        let b_staged_hash = index_before
+            .get("b.txt", 0)
+            .expect("b.txt staged before")
+            .hash;
+
+        let failed = run_libra_command_with_stdin_and_env(
+            commit_args,
+            p,
+            "",
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_ERROR_JSON", "1"),
+                ("LIBRA_TEST_INDEX_TX_FAIL", fail_stage),
+            ],
+        );
+        assert!(
+            !failed.status.success(),
+            "{label}: partial commit must fail when live index publish fails"
+        );
+        let (stderr, report) = parse_cli_error_stderr(&failed.stderr);
+        assert_eq!(
+            report.error_code, "LBR-IO-002",
+            "{label}: expected LBR-IO-002, got stderr:\n{stderr}"
+        );
+
+        let head_after_fail =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(
+            head_after_fail, head_before,
+            "{label}: HEAD must NOT advance when live index publish fails"
+        );
+
+        if fail_stage == "before-replace" {
+            assert_eq!(
+                fs::read(&index_path).expect("read index after before-replace fail"),
+                index_bytes_before,
+                "{label}: live index bytes must remain untouched on pre-replace failure"
+            );
+        }
+        if fail_stage == "epoch-file" {
+            assert!(
+                stderr.contains("live index rollback failed"),
+                "{label}: post-swap rollback failure must be reported in stderr:\n{stderr}"
+            );
+            assert!(
+                stderr.contains("partial-commit-index-recovery-"),
+                "{label}: post-swap rollback failure must report recovery backup path:\n{stderr}"
+            );
+            let recovery_files: Vec<_> = fs::read_dir(p.join(".libra/tmp"))
+                .expect("read .libra/tmp")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("partial-commit-index-recovery-"))
+                })
+                .collect();
+            assert_eq!(
+                recovery_files.len(),
+                1,
+                "{label}: expected exactly one recovery snapshot in .libra/tmp, got {recovery_files:?}"
+            );
+            let recovery_index = git_internal::internal::index::Index::load(&recovery_files[0])
+                .expect("load recovery snapshot");
+            assert_eq!(
+                recovery_index.get("a.txt", 0).map(|e| e.hash),
+                Some(a_staged_hash),
+                "{label}: recovery snapshot must preserve pre-commit staged a.txt"
+            );
+            assert_eq!(
+                recovery_index.get("b.txt", 0).map(|e| e.hash),
+                Some(b_staged_hash),
+                "{label}: recovery snapshot must preserve pre-commit staged b.txt"
+            );
+        }
+        let index_after_fail = git_internal::internal::index::Index::load(&index_path)
+            .expect("load index after failure");
+        assert_eq!(
+            index_after_fail.get("a.txt", 0).map(|e| e.hash),
+            Some(a_staged_hash),
+            "{label}: live index must preserve pre-commit staged a.txt after failure"
+        );
+        assert_eq!(
+            index_after_fail.get("b.txt", 0).map(|e| e.hash),
+            Some(b_staged_hash),
+            "{label}: live index must preserve pre-commit staged b.txt after failure"
+        );
+
+        // Retrying the same partial commit after clearing the fault succeeds
+        // cleanly with exactly one commit (no duplicate commit) and updates
+        // selected paths in the live index.
+        let retried = run_libra_command(commit_args, p);
+        assert_cli_success(&retried, &format!("{label}: retry partial commit"));
+
+        let head_after_retry =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+                .trim()
+                .to_string();
+        assert_ne!(
+            head_after_retry, head_before,
+            "{label}: retry must advance HEAD"
+        );
+        if !is_amend {
+            let parent =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^"], p).stdout)
+                    .trim()
+                    .to_string();
+            assert_eq!(
+                parent, head_before,
+                "{label}: retry must produce exactly one commit on top of original HEAD"
+            );
+        }
+
+        let head_a = run_libra_command(&["show", "HEAD:a.txt"], p);
+        assert_cli_success(&head_a, &format!("{label}: show HEAD:a.txt"));
+        assert_eq!(String::from_utf8_lossy(&head_a.stdout), "A_WORKTREE\n");
+
+        let head_b = run_libra_command(&["show", "HEAD:b.txt"], p);
+        assert_cli_success(&head_b, &format!("{label}: show HEAD:b.txt"));
+        let expected_b = if includes_b { "B_STAGED\n" } else { "B0\n" };
+        assert_eq!(String::from_utf8_lossy(&head_b.stdout), expected_b);
+
+        let index_after_retry = git_internal::internal::index::Index::load(&index_path)
+            .expect("load index after retry");
+        assert_ne!(
+            index_after_retry.get("a.txt", 0).map(|e| e.hash),
+            Some(a_staged_hash),
+            "{label}: retry must update a.txt in live index to committed worktree content"
+        );
+        assert_eq!(
+            index_after_retry.get("b.txt", 0).map(|e| e.hash),
+            Some(b_staged_hash),
+            "{label}: retry must keep b.txt staged in live index"
+        );
+    }
+}
+
+/// If a partial commit publishes its updated live index before `HEAD` moves and
+/// the subsequent `HEAD` update fails (for example due to a fenced race), the
+/// held `IndexTxLock` rolls the live index back to its exact pre-publish state.
+#[tokio::test]
+#[serial(cwd, env)]
+async fn commit_partial_head_update_failure_rolls_back_live_index() {
+    let repo = tempdir().expect("create temp repo");
+    let p = repo.path();
+    let _cwd = ChangeDirGuard::new(p);
+    libra::command::commit::ensure_bridge_vcs_port_registered_for_test();
+    test::setup_with_new_libra_in(p).await;
+    libra::internal::config::ConfigKv::set("user.name", "Partial Tester", false)
+        .await
+        .expect("set user.name");
+    libra::internal::config::ConfigKv::set("user.email", "partial@example.com", false)
+        .await
+        .expect("set user.email");
+
+    fs::write(p.join("a.txt"), "A0\n").expect("write a0");
+    fs::write(p.join("b.txt"), "B0\n").expect("write b0");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], p),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    let base_oid = libra::internal::head::Head::current_commit()
+        .await
+        .expect("base HEAD")
+        .to_string();
+
+    fs::write(p.join("a.txt"), "A_STAGED\n").expect("write a staged");
+    fs::write(p.join("b.txt"), "B_STAGED\n").expect("write b staged");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], p),
+        "stage a and b",
+    );
+    fs::write(p.join("a.txt"), "A_WORKTREE\n").expect("write a worktree");
+
+    let index_path = p.join(".libra/index");
+    let index_before =
+        git_internal::internal::index::Index::load(&index_path).expect("load index before");
+    let a_staged_hash = index_before
+        .get("a.txt", 0)
+        .expect("a.txt staged before")
+        .hash;
+    let b_staged_hash = index_before
+        .get("b.txt", 0)
+        .expect("b.txt staged before")
+        .hash;
+
+    let pause_dir = tempdir().expect("pause dir");
+    let ready = pause_dir.path().join("ready");
+    let go = pause_dir.path().join("go");
+    let _env_test = test::ScopedEnvVar::set("LIBRA_TEST", "1");
+    let _env_ready = test::ScopedEnvVar::set("LIBRA_TEST_COMMIT_PAUSE_READY_FILE", &ready);
+    let _env_go = test::ScopedEnvVar::set("LIBRA_TEST_COMMIT_PAUSE_GO_FILE", &go);
+
+    let output = OutputConfig::default();
+    let partial_fut = libra::command::commit::run_commit(
+        CommitArgs {
+            message: Some("fenced partial".to_string()),
+            only: true,
+            paths: vec!["a.txt".to_string()],
+            no_verify: true,
+            expected_parent: Some(libra::command::commit::ExpectedParent::Commit(
+                base_oid.clone(),
+            )),
+            expected_head_ref: Some(libra::command::commit::HeadRef::Branch("main".to_string())),
+            ..CommitArgs::default()
+        },
+        &output,
+    );
+    let competing_fut = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for partial commit pause marker"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let out = run_libra_command(
+            &["commit", "--allow-empty", "-m", "competing", "--no-verify"],
+            p,
+        );
+        assert_cli_success(&out, "competing commit");
+        let competing_head = libra::internal::head::Head::current_commit()
+            .await
+            .expect("competing HEAD")
+            .to_string();
+        fs::write(&go, b"go\n").expect("release partial commit");
+        competing_head
+    };
+
+    let (partial_res, competing_head) = tokio::join!(partial_fut, competing_fut);
+    let err = partial_res.expect_err("fenced partial commit must fail after competing HEAD move");
+    assert!(
+        matches!(err, libra::command::commit::CommitError::BridgeFenceChanged),
+        "expected BridgeFenceChanged, got {err:?}"
+    );
+
+    let final_head = libra::internal::head::Head::current_commit()
+        .await
+        .expect("final HEAD")
+        .to_string();
+    assert_eq!(
+        final_head, competing_head,
+        "HEAD must remain at the competing commit"
+    );
+
+    let index_after =
+        git_internal::internal::index::Index::load(&index_path).expect("load index after rollback");
+    assert_eq!(
+        index_after.get("a.txt", 0).map(|e| e.hash),
+        Some(a_staged_hash),
+        "live index a.txt must roll back to pre-publish staged hash when HEAD update fails"
+    );
+    assert_eq!(
+        index_after.get("b.txt", 0).map(|e| e.hash),
+        Some(b_staged_hash),
+        "live index b.txt must remain intact after rollback"
+    );
 }

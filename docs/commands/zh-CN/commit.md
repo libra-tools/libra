@@ -75,7 +75,7 @@ libra commit --no-agent-trailer -m <MESSAGE>
 预览始终保持 live index、`HEAD` 与工作树，包括用 `-a` 预览解决结果时。
 成功且非 `--dry-run` 的提交在更新 HEAD 后，会清除已停止的单提交 cherry-pick 或 revert 状态（或停在最后一项的序列）。多提交序列会保留剩余待办，并标记停止项已在序列外结束。`--dry-run` 与 `--porcelain` 不改该状态。
 
-merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...`）基于 `HEAD` 树与所选跟踪路径的工作区内容构造隔离临时索引生成提交，并在提交成功后仅把所选路径同步到主索引，保留未选路径的已暂存内容；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。无路径的裸 `--only`、`--pathspec-from-file`、部分提交预览模式及合并中部分提交仍以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
+merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` 与 `libra commit [OPTIONS] -i|--include -- <pathspec>...`）会构造隔离临时索引——`<pathspec>...`/`--only` 从 `HEAD` 树初始化，`-i`/`--include` 从主索引副本初始化——并写入所选跟踪路径的工作区内容（含工作区已删除的跟踪文件）。真实提交成功后仅将所选路径同步回主索引，保留未选路径的已暂存条目与元数据；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。部分提交预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不向 `.libra/objects` 或 `.libra/index` 写入任何数据。未匹配或未跟踪的 pathspec 以 `LBR-CLI-003` 失败；合并进行中的部分提交以 `cannot do a partial commit during a merge.`（`LBR-REPO-003`）拒绝。无路径的裸 `--only` 报 `No paths with --include/--only does not make sense.`，除非同时给出 `--allow-empty` 或 `--amend`（且未带普通 `--fixup`）；无路径的 `-i`/`--include` 始终拒绝。`--pathspec-from-file` 仍以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
 
 删除冲突文件后，仅当所有 tracked 变更都应进入本次提交时才用 `commit -a` 暂存。
 父目录被普通文件或符号链接替换时，其已跟踪子路径视为删除；`-a` 不会通过该
@@ -86,26 +86,29 @@ merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD
 
 ## 消息与签名选项
 
-- `-F -`：从**标准输入**读取整条提交消息（Git 语义）。
-- `-S[<keyid>]` / `--gpg-sign[=<keyid>]`：使用已配置的签名来源（仓库生成的 vault 密钥或导入密钥）强制签名，即使配置关闭签名；无法解锁该密钥时拒绝提交。支持贴合形式 `-S<keyid>` 与 `--gpg-sign=<keyid>`；裸 `-S`/`--gpg-sign` 不吞并后续分离参数（`-S <path>` 将 `<path>` 保留为位置 pathspec）。给出 `<keyid>` 时，在仓库现有签名密钥（vault 生成密钥与 ADR-VG-12 导入密钥）之间按完整 fingerprint 或 16 位 long key id（大小写不敏感）选钥；无匹配时以 `LBR-AUTH-001` fail-closed 拒绝，不回退默认密钥。与 `--no-gpg-sign` 同时使用时，最后一个标志生效。
-- `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain` 一样隐含 `--dry-run`，不会创建提交或改变 HEAD/index。
+- `-F <file>` / `-F -`：从文件或**标准输入**读取提交消息（文件路径与标准输入均限制上限 16 MiB）；与 `-m`/`-C`/`-c` 互斥（`LBR-CLI-002`）。非法 UTF-8 字节及 Unicode non-characters（`U+xxFFFE`/`U+xxFFFF` 与 `U+FDD0..=U+FDEF`）按 Git `ensure_utf8` 逐字节从 Latin-1 映射为 UTF-8，并在 stderr 输出 `Warning: commit message did not conform to UTF-8.`（`--json` 与 `--quiet` 下同样输出）；合法 UTF-8 原样保留且无告警。
+- `-S[<keyid>]` / `--gpg-sign[=<keyid>]`：使用已配置的签名来源（仓库生成的 vault 密钥、导入 OpenPGP 密钥，或 `gpg.format=ssh` 时的 SSH 签名）强制签名，即使配置关闭签名；无法解锁或配置密钥时 fail-closed。支持贴合形式 `-S<keyid>` 与 `--gpg-sign=<keyid>`；裸 `-S`/`--gpg-sign` 不吞并后续分离参数（`-S <path>` 将 `<path>` 保留为位置 pathspec）。在 `openpgp` 下给出 `<keyid>` 时，按完整 fingerprint 或 16 位 long key id（大小写不敏感）选钥；无匹配以 `LBR-AUTH-001` 拒绝。`gpg.format` 仅在触发签名时通过严格 `-c` → local → global → system 级联惰性读取，严格区分大小写：只接受精确小写 `openpgp`、`ssh`、`x509`（`x509` 报 `LBR-UNSUPPORTED-001`；非法大小写如 `OpEnPgP` 或未知值报 `LBR-CLI-002` 及 `invalid value for 'gpg.format': '<value>'`；`ssh` 绝不回退 vault PGP）。未触发签名时不读取 `gpg.format`。与 `--no-gpg-sign` 同用时最后一个标志生效。
+- `--long`：打印长格式状态预览（与 `--dry-run` 逐字节一致），隐含 `--dry-run` 并按只读命令（`MutationClass::ReadOnly`，零 operation-log 写入）执行；与 `--short`/`--porcelain` 同用时最后一个生效。
+- `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain`/`--long` 一样隐含 `--dry-run` 并按只读执行，不会创建提交或改变 HEAD/index；与 `--long`/`--porcelain` 同用时最后一个生效。
+- `-v, --verbose`：在编辑器模板的 `# ------------------------ >8 ------------------------` scissors 线下方附加暂存 diff（`--amend -v` 附加相对 `HEAD^` 或空树的 diff，与 `libra diff --cached HEAD^` 一致），保存后截断 scissors 线及以下内容且不引入多余尾部空行；`--cleanup=verbatim -v` 同样在 scissors 线截断并逐字节保留上方正文。
 - `-u[=<mode>]` / `--untracked-files[=<mode>]`：控制预览中的未跟踪路径：`no` 隐藏、`normal` 合并目录（默认）、`all` 列出每个文件；裸 `-u` 表示 `all`，无效模式会被拒绝。
+- `--fixup <COMMIT>` / `--squash <COMMIT>`：`--fixup` 与 `--squash` 互斥（`LBR-CLI-002`）。`--fixup` 支持搭配一个或多个 `-m` 或 `-F` 追加正文；`--squash` 支持搭配 `-m`（可重复）、`-F`、`-C`、`-c`（当 `-C`/`-c` 与 `--squash` 参数字符串完全相同时仅加 `squash! ` 前缀，否则写 `squash! <subject>\n\n`），无 `-m`/`-F`/`-C`/`--no-edit` 或带 `-c` 时打开编辑器并回写编辑结果。
+- `-i, --include <pathspec>...` / `-o, --only <pathspec>...`：`-i` 将所选跟踪路径的工作区内容加入主索引并与既有暂存内容一同提交，必须提供 pathspec 且与 `-o`/`-a` 互斥；`-o` 与位置 pathspec 基于 `HEAD` 树构造隔离索引（含工作区删除文件），支持预览模式与无路径 `--only --allow-empty`/`--amend --only`。
 
 ## 选项
 
 ### `-m, --message <MESSAGE>`
 
-使用给定消息作为提交消息。若同时提供 `-F`，以 `-m` 为准；与 `--amend --no-edit`
-同时使用时，则复用被替换提交的原消息。
+使用给定消息作为提交消息。可重复指定多个 `-m`，按空行分段拼接；可与 `--fixup` 或 `--squash` 组合提供正文段落。与 `-F`、`-C`、`-c` 互斥（`LBR-CLI-002`）。
 
 ```bash
 libra commit -m "Add new feature"
+libra commit -m "Title" -m "Body paragraph"
 ```
 
 ### `-F, --file <FILE>`
 
-从给定文件读取提交消息。若同时提供 `-m`，以 `-m` 为准；与
-`--amend --no-edit` 同时使用时，则复用被替换提交的原消息。
+从给定文件或 `-F -` 标准输入读取提交消息（文件路径与标准输入均限制上限 16 MiB）。与 `-m`、`-C`、`-c` 互斥（`LBR-CLI-002`）；可与 `--fixup`/`--squash` 组合。非法 UTF-8 及 Unicode non-characters 按 Latin-1 映射并输出 `Warning: commit message did not conform to UTF-8.` 告警。
 
 ```bash
 libra commit -F message.txt
@@ -126,6 +129,7 @@ libra commit -t .libra/commit-template.txt
 ### `--amend`
 
 通过创建新提交替换当前分支 tip。新提交拥有与被替换提交相同的父提交。不能 amend merge commits（有多个父提交的提交）。
+与 Git 一致，`--amend` 始终丢弃原提交的 `gpgsig` 头，仅在本次调用启用签名（`-S`、`commit.gpgSign=true` 或显式 `vault.signing=true`）时重新签名。`--amend --no-edit --date=<DATE>` 仅替换 author 时间与时区，保留原提交的 author 姓名与邮箱。
 当 index tree 与提交消息都未变化时，`--amend --no-edit` 仍会重写提交并刷新 committer metadata；
 不会打印成功但让 `HEAD` 保持不变。
 启用 `agent.commit_trailer` 后，amend 继承被替换提交中仍授权的会话关联，

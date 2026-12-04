@@ -92,8 +92,12 @@ pub const CAPTURE_INTERNAL_META_AND_QUEUE_TABLES: &[&str] = &[
 /// Explicitly segregated from [`CAPTURE_SOURCE_TABLES`].
 pub const CAPTURE_SECONDARY_INDEX_TABLES: &[&str] = &[
     "sessions_by_time",
+    "sessions_by_agent_time",
+    "sessions_by_state_time",
+    "sessions_by_agent_state_time",
     "sessions_by_provider",
     "checkpoints_by_session",
+    "checkpoints_by_time",
     "events_by_time",
     "bridge_events_by_seq",
     "bridge_links_by_key",
@@ -2159,6 +2163,53 @@ pub trait CaptureStore: AgentBridgeStore + Send + Sync {
     async fn upsert_session(&self, record: &AgentSessionRecord) -> StorageResult<()>;
     async fn get_session(&self, session_id: &str) -> StorageResult<Option<AgentSessionRecord>>;
     async fn list_sessions_by_started_desc(&self) -> StorageResult<Vec<AgentSessionRecord>>;
+    /// Bounded keyset-paginated query over `agent_session` ordered by
+    /// `(started_at DESC, session_id ASC)`.
+    ///
+    /// Returns at most `limit` sessions matching optional `agent_kind` and
+    /// `state` filters strictly after `cursor` (`(started_at, session_id)`).
+    /// Callers that need a `next_cursor` pass `page_limit + 1` and truncate to
+    /// `page_limit`.
+    async fn list_sessions_page(
+        &self,
+        agent_kind: Option<&str>,
+        state: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentSessionRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.list_sessions_by_started_desc().await?;
+        rows.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                if let Some(agent) = agent_kind
+                    && row.agent_kind.as_str() != agent
+                {
+                    return false;
+                }
+                if let Some(st) = state
+                    && row.state.as_str() != st
+                {
+                    return false;
+                }
+                if let Some((cursor_ts, cursor_id)) = cursor
+                    && !(row.started_at < cursor_ts
+                        || (row.started_at == cursor_ts && row.session_id.as_str() > cursor_id))
+                {
+                    return false;
+                }
+                true
+            })
+            .take(limit)
+            .collect())
+    }
     /// List sessions ordered by `(started_at DESC, session_id ASC)` preserving
     /// raw non-empty `state` strings (including unrecognized future states) for
     /// forward-compatible memory derivation parity across SQLite and Redb.
@@ -2186,6 +2237,55 @@ pub trait CaptureStore: AgentBridgeStore + Send + Sync {
         &self,
         session_id: &str,
     ) -> StorageResult<Vec<AgentCheckpointRecord>>;
+    /// Bounded keyset-paginated query over `agent_checkpoint` ordered by
+    /// `(created_at DESC, checkpoint_id ASC)`.
+    ///
+    /// When `session_id` is `Some`, restricts results to that session; when
+    /// `None`, queries across all sessions without N+1 session iteration.
+    /// Returns at most `limit` checkpoints strictly after `cursor`
+    /// (`(created_at, checkpoint_id)`). Callers that need a `next_cursor` pass
+    /// `page_limit + 1` and truncate to `page_limit`.
+    async fn list_checkpoints_page(
+        &self,
+        session_id: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentCheckpointRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows = if let Some(sid) = session_id {
+            if sid.is_empty() || sid.as_bytes().contains(&0) {
+                return Ok(Vec::new());
+            }
+            self.list_checkpoints_by_session(sid).await?
+        } else {
+            let sessions = self.list_sessions_by_started_desc().await?;
+            let mut all = Vec::new();
+            for s in sessions {
+                all.extend(self.list_checkpoints_by_session(&s.session_id).await?);
+            }
+            all
+        };
+        rows.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.checkpoint_id.cmp(&b.checkpoint_id))
+        });
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                if let Some((cursor_ts, cursor_id)) = cursor
+                    && !(row.created_at < cursor_ts
+                        || (row.created_at == cursor_ts && row.checkpoint_id.as_str() > cursor_id))
+                {
+                    return false;
+                }
+                true
+            })
+            .take(limit)
+            .collect())
+    }
     async fn delete_checkpoint(&self, checkpoint_id: &str) -> StorageResult<bool>;
 
     // -- Table 13: agent_checkpoint_prune_tombstone --

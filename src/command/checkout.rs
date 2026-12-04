@@ -1,12 +1,14 @@
 //! Handles checkout-style flows to show the current branch, switch to existing branches, or create and switch to a new one using restore utilities.
 
+use std::{collections::HashSet, path::PathBuf};
+
 use clap::Parser;
 use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
 use serde::Serialize;
 
 use crate::{
     command::{
-        branch, load_object, pull,
+        branch, load_object, merge,
         restore::{self, RestoreArgs},
         switch,
     },
@@ -70,6 +72,12 @@ pub struct CheckoutArgs {
     /// local modifications to tracked files. Untracked files are still preserved.
     #[clap(short = 'f', long = "force")]
     force: bool,
+
+    /// Perform a three-way merge between the current branch, working tree
+    /// contents, and the new branch, leaving conflict markers and unmerged
+    /// index stages on conflict. Cannot be combined with `-f`/`--force`.
+    #[clap(short = 'm', long = "merge")]
+    merge: bool,
 
     /// Detach HEAD at the named commit even when it is a branch (rather than
     /// switching to the branch).
@@ -271,9 +279,11 @@ enum CheckoutError {
     #[error("failed to create branch '{branch}': {detail}")]
     BranchCreate { branch: String, detail: String },
 
+    #[cfg(test)]
     #[error("checkout remote branch left HEAD without a commit")]
     RemoteHeadMissing,
 
+    #[cfg(test)]
     #[error("failed to {stage} during remote branch checkout: {}", source.message())]
     RemoteSyncFailed {
         stage: &'static str,
@@ -357,10 +367,12 @@ impl From<CheckoutError> for CliError {
                 CliError::fatal(format!("failed to create branch '{branch}': {detail}"))
                     .with_stable_code(StableErrorCode::IoWriteFailed)
             }
+            #[cfg(test)]
             CheckoutError::RemoteHeadMissing => {
                 CliError::fatal("checkout remote branch left HEAD without a commit")
                     .with_stable_code(StableErrorCode::RepoStateInvalid)
             }
+            #[cfg(test)]
             CheckoutError::RemoteSyncFailed { stage, source } => {
                 let inner = *source;
                 let stable_code = inner.stable_code();
@@ -448,6 +460,12 @@ async fn run_checkout(
     output: &OutputConfig,
 ) -> Result<CheckoutOutput, CheckoutError> {
     let _ = &args.progress;
+    if args.force && args.merge {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::command_usage("options '-f' and '-m' cannot be used together")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
     if args.patch && args.overlay {
         return Err(CheckoutError::DelegatedCli(
             CliError::command_usage("options '-p' and '--overlay' cannot be used together")
@@ -648,12 +666,118 @@ async fn run_checkout(
         });
     }
 
+    // CSR-13 / CSR-29 / CSR-14: handle `checkout [--force] HEAD` explicitly so
+    // `HEAD` never detaches the current branch.
+    // - Without `--force`, `checkout HEAD` is a safe no-op (after rejecting
+    //   unmerged index entries) that preserves local edits and D/F replacements
+    //   (`CSR-13`).
+    // - With `--force`, `checkout --force HEAD` force-restores the working tree
+    //   and index to HEAD (replacing blocking regular files / leading symlinks
+    //   without touching symlink targets, `CSR-29` / `CSR-14`) while keeping
+    //   HEAD attached to the current branch.
+    if args.branch.as_deref() == Some("HEAD")
+        && !args.detach
+        && !args.merge
+        && args.new_branch.is_none()
+        && args.force_new_branch.is_none()
+        && args.orphan_branch.is_none()
+    {
+        let Some(commit) = previous_commit.as_deref() else {
+            return Err(CheckoutError::UnbornHead);
+        };
+        let head_commit = crate::internal::object_format::parse_repo_oid(commit).map_err(|_| {
+            CheckoutError::BranchStoreCorrupt {
+                context: "resolve HEAD commit".to_string(),
+                detail: format!("invalid HEAD commit '{commit}'"),
+            }
+        })?;
+        if !args.force {
+            let index = git_internal::internal::index::Index::load(crate::utils::path::index())
+                .map_err(|err| {
+                    CheckoutError::DelegatedCli(
+                        CliError::fatal(format!("failed to read repository index: {err}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                    )
+                })?;
+            if (1u8..=3).any(|stage| !index.tracked_entries(stage).is_empty()) {
+                return Err(CheckoutError::DelegatedCli(
+                    CliError::fatal("you need to resolve your current index first")
+                        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                        .with_hint("resolve conflicted paths or pass '--force' to discard them"),
+                ));
+            }
+            let was_detached = previous_branch.is_none();
+            return Ok(CheckoutOutput {
+                action: "already-on".to_string(),
+                previous_branch: previous_branch.clone(),
+                previous_commit: previous_commit.clone(),
+                branch: previous_branch,
+                commit: previous_commit.clone(),
+                short_commit: previous_commit.as_deref().map(short_oid),
+                switched: false,
+                created: false,
+                pulled: false,
+                already_on: true,
+                detached: was_detached,
+                tracking: None,
+                tracking_status: None,
+                restore: None,
+            });
+        }
+        let empty_preserve = HashSet::new();
+        map_switch_preflight(switch::ensure_no_untracked_overwrite_for_force(head_commit))?;
+        switch::guard_target_tree_case(&head_commit)
+            .await
+            .map_err(|err| map_switch_error(switch::SwitchError::CaseCollision(err)))?;
+        restore::preflight_worktree_restore_to_commit_with_options(
+            &head_commit,
+            true,
+            &empty_preserve,
+        )
+        .await
+        .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
+        let child_output = silent_child_output(output);
+        if let Err(boxed) = restore_to_commit_rollback_safe_with_options(
+            head_commit,
+            true,
+            &empty_preserve,
+            &child_output,
+        )
+        .await
+        {
+            let (err, wt_conflicts) = *boxed;
+            let mut report = RollbackReport::default();
+            report.conflicts.extend(wt_conflicts);
+            return Err(attach_rollback_conflict(err, report));
+        }
+        let was_detached = previous_branch.is_none();
+        return Ok(CheckoutOutput {
+            action: "already-on".to_string(),
+            previous_branch: previous_branch.clone(),
+            previous_commit: previous_commit.clone(),
+            branch: previous_branch,
+            commit: Some(head_commit.to_string()),
+            short_commit: Some(short_oid(&head_commit.to_string())),
+            switched: false,
+            created: false,
+            pulled: false,
+            already_on: true,
+            detached: was_detached,
+            tracking: None,
+            tracking_status: None,
+            restore: None,
+        });
+    }
+
     // Match Git behavior: checking out the current branch is a no-op and should
-    // not be blocked by unrelated local changes. `--detach` is the exception:
-    // `checkout --detach <current-branch>` still detaches HEAD at its commit.
+    // not be blocked by unrelated local changes. `--detach` and `--force` are
+    // exceptions: `--detach` detaches HEAD, and `--force` force-restores the
+    // working tree and clears conflict stages (`CSR-12` AC6).
     if let Some(ref target_branch) = args.branch
         && previous_branch.as_ref() == Some(target_branch)
         && !args.detach
+        && !args.force
+        && !args.merge
         && args.new_branch.is_none()
         && args.force_new_branch.is_none()
         && args.orphan_branch.is_none()
@@ -678,13 +802,19 @@ async fn run_checkout(
 
     if let Some(orphan_branch) = args.orphan_branch {
         if let Some(start_point) = args.branch {
-            return Err(CheckoutError::DelegatedCli(
-                CliError::command_usage("checkout --orphan does not accept a start-point")
-                    .with_stable_code(StableErrorCode::CliInvalidArguments)
-                    .with_hint(format!(
-                        "run 'libra checkout --orphan {orphan_branch}' without '{start_point}'."
-                    )),
-            ));
+            // CSR-15 (#716) / CSR-15a: `checkout --orphan <new-branch> <start-point>`
+            // populates the index and working tree from `<start-point>` (with
+            // dirty/untracked conflict protection and atomic rollback) before
+            // switching HEAD to the unborn `<new-branch>`.
+            return checkout_orphan_with_start_point(
+                orphan_branch,
+                start_point,
+                previous_branch,
+                previous_commit,
+                args.force,
+                output,
+            )
+            .await;
         }
         let switch_output = switch::switch_to_orphan_branch(
             orphan_branch.clone(),
@@ -716,6 +846,28 @@ async fn run_checkout(
 
     if let Some(new_branch) = args.new_branch {
         let start_point = args.branch;
+        if start_point.is_none() && previous_commit.is_none() {
+            // CSR-16 (#718): `checkout -b <new>` on an unborn orphan branch
+            // with no start-point simply retargets unborn HEAD to `<new>`,
+            // keeping the index and working tree untouched.
+            switch_unborn_head_for_checkout_create(&new_branch, false).await?;
+            return Ok(CheckoutOutput {
+                action: "create".to_string(),
+                previous_branch,
+                previous_commit,
+                branch: Some(new_branch),
+                short_commit: None,
+                commit: None,
+                switched: true,
+                created: true,
+                pulled: false,
+                already_on: false,
+                detached: false,
+                tracking: None,
+                tracking_status: None,
+                restore: None,
+            });
+        }
         let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
         let planned_tracking = branch::plan_checkout_branch_tracking(
             &new_branch,
@@ -725,16 +877,18 @@ async fn run_checkout(
         )
         .await
         .map_err(CheckoutError::DelegatedCli)?;
-        let clean_status =
-            switch::ensure_switch_clean_or_force(args.force, target_commit, output).await;
-        map_switch_preflight(clean_status)?;
+        let plan = map_switch_preflight_plan(
+            switch::ensure_switch_clean_or_force_with_plan(args.force, target_commit, output).await,
+        )?;
 
         let child_output = silent_child_output(output);
-        let commit = create_and_switch_new_branch(
+        let commit = create_and_switch_new_branch_with_options(
             &new_branch,
-            start_point,
+            target_commit,
             planned_tracking.as_ref(),
             &child_output,
+            args.force,
+            &plan.preserve_paths,
         )
         .await?;
         let commit = commit.to_string();
@@ -758,6 +912,25 @@ async fn run_checkout(
 
     if let Some(new_branch) = args.force_new_branch {
         let start_point = args.branch;
+        if start_point.is_none() && previous_commit.is_none() {
+            switch_unborn_head_for_checkout_create(&new_branch, true).await?;
+            return Ok(CheckoutOutput {
+                action: "create".to_string(),
+                previous_branch,
+                previous_commit,
+                branch: Some(new_branch),
+                short_commit: None,
+                commit: None,
+                switched: true,
+                created: true,
+                pulled: false,
+                already_on: false,
+                detached: false,
+                tracking: None,
+                tracking_status: None,
+                restore: None,
+            });
+        }
         let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
         let planned_tracking = branch::plan_checkout_branch_tracking(
             &new_branch,
@@ -767,9 +940,9 @@ async fn run_checkout(
         )
         .await
         .map_err(CheckoutError::DelegatedCli)?;
-        let clean_status =
-            switch::ensure_switch_clean_or_force(args.force, target_commit, output).await;
-        map_switch_preflight(clean_status)?;
+        let plan = map_switch_preflight_plan(
+            switch::ensure_switch_clean_or_force_with_plan(args.force, target_commit, output).await,
+        )?;
 
         // `-B <current-branch>` is legal in Git: it re-points the checked-out
         // branch at the start point (default HEAD) and prints "Switched to a
@@ -778,11 +951,13 @@ async fn run_checkout(
         // scenario 1: "local changes would be overwritten" cascades), so the
         // same-branch case falls through to the ordinary reset+switch path.
         let child_output = silent_child_output(output);
-        reset_and_switch_branch(
+        reset_and_switch_branch_with_options(
             &new_branch,
             target_commit,
             planned_tracking.as_ref(),
             &child_output,
+            args.force,
+            &plan.preserve_paths,
         )
         .await?;
         let commit = target_commit.to_string();
@@ -834,16 +1009,19 @@ async fn run_checkout(
             )
             .await
             .map_err(CheckoutError::DelegatedCli)?;
-            let clean_status =
-                switch::ensure_switch_clean_or_force(args.force, target_commit, output).await;
-            map_switch_preflight(clean_status)?;
+            let plan = map_switch_preflight_plan(
+                switch::ensure_switch_clean_or_force_with_plan(args.force, target_commit, output)
+                    .await,
+            )?;
 
             let child_output = silent_child_output(output);
-            let commit = create_and_switch_new_branch(
+            let commit = create_and_switch_new_branch_with_options(
                 &remote_branch,
-                Some(target_spec.clone()),
+                target_commit,
                 planned_tracking.as_ref(),
                 &child_output,
+                args.force,
+                &plan.preserve_paths,
             )
             .await?;
             let commit = commit.to_string();
@@ -913,22 +1091,106 @@ async fn run_checkout(
         None => false,
     };
 
-    let clean_status = if args.force {
-        // `-f` discards local modifications to tracked files — `restore_to_commit`
-        // overwrites them below. We deliberately do NOT skip the whole gate:
-        // `ensure_clean_status*` returns only the first problem, so we still run
-        // the untracked-overwrite check independently to avoid silently clobbering
-        // an untracked file the target would write over.
-        match target_commit {
-            Some(target_commit) => switch::ensure_no_untracked_overwrite(target_commit),
-            None => Ok(()),
+    // CSR-19 (#724): DWIM single remote-tracking branch across all remotes
+    // (honoring `checkout.defaultRemote`), creating the local tracking branch
+    // directly from the local remote-tracking ref without invoking `pull`.
+    if target_commit.is_none()
+        && !args.detach
+        && !is_existing_local_branch
+        && let Some(ref branch_name) = args.branch
+        && let Some(tracked_target) = switch::resolve_checkout_dwim_remote(branch_name)
+            .await
+            .map_err(map_switch_error)?
+    {
+        if is_ai_managed_branch(branch_name) {
+            return Err(CheckoutError::CreatingBranchBlocked(branch_name.clone()));
         }
+        let remote_display = format!("{}/{}", tracked_target.remote, tracked_target.remote_branch);
+        let planned_tracking = branch::plan_checkout_branch_tracking(
+            branch_name,
+            Some(&remote_display),
+            args.track,
+            args.no_track,
+        )
+        .await
+        .map_err(CheckoutError::DelegatedCli)?;
+        let plan = map_switch_preflight_plan(
+            switch::ensure_switch_clean_or_force_with_plan(
+                args.force,
+                tracked_target.commit,
+                output,
+            )
+            .await,
+        )?;
+        let child_output = silent_child_output(output);
+        let commit = create_and_switch_new_branch_with_options(
+            branch_name,
+            tracked_target.commit,
+            planned_tracking.as_ref(),
+            &child_output,
+            args.force,
+            &plan.preserve_paths,
+        )
+        .await?;
+        let commit = commit.to_string();
+        let tracking = Some(CheckoutTrackingOutput {
+            remote: tracked_target.remote,
+            remote_branch: remote_display,
+        });
+        return Ok(CheckoutOutput {
+            action: "track".to_string(),
+            previous_branch,
+            previous_commit,
+            branch: Some(branch_name.clone()),
+            commit: Some(commit.clone()),
+            short_commit: Some(short_oid(&commit)),
+            switched: true,
+            created: true,
+            pulled: false,
+            already_on: false,
+            detached: false,
+            tracking,
+            tracking_status: None,
+            restore: None,
+        });
+    }
+
+    // CSR-12 (#713): `checkout -m/--merge <branch|commit>` performs a 3-way
+    // merge between current HEAD, target commit, and local modifications,
+    // recording conflict markers and index stages 1/2/3 on conflict.
+    if args.merge
+        && let Some(target_branch) = args.branch
+    {
+        let commit_id =
+            target_commit.ok_or_else(|| CheckoutError::InvalidObjectName(target_branch.clone()))?;
+        return Box::pin(checkout_merge_to_target(
+            target_branch,
+            commit_id,
+            is_existing_local_branch && !args.detach,
+            previous_branch,
+            previous_commit,
+            args.ignore_other_worktrees,
+            output,
+        ))
+        .await;
+    }
+
+    let transition_plan = if args.force {
+        // `-f` discards local modifications to tracked files and replaces
+        // D/F-blocking entries (`CSR-14`, `CSR-29`, `CSR-30`) while still
+        // refusing exact untracked file overwrites.
+        let res = match target_commit {
+            Some(target_commit) => switch::ensure_no_untracked_overwrite_for_force(target_commit),
+            None => Ok(()),
+        };
+        map_switch_preflight(res)?;
+        switch::SwitchTransitionPlan::default()
     } else if previous_commit.is_none() && !args.detach && is_existing_local_branch {
         // ADR-I676-01: on an unborn orphan branch returning to an existing attached
         // local branch, reject any untracked overwrite first (`LBR-CONFLICT-002`),
         // then skip the shared dirty check only when the index and tracked
         // worktree already match the target commit identically.
-        match target_commit {
+        let res = match target_commit {
             Some(target_commit) => match switch::ensure_no_untracked_overwrite(target_commit) {
                 Err(err) => Err(err),
                 Ok(()) => match unborn_index_and_worktree_match_commit(target_commit) {
@@ -940,29 +1202,20 @@ async fn run_checkout(
                 },
             },
             None => switch::ensure_clean_status(output).await,
-        }
+        };
+        map_switch_preflight(res)?;
+        switch::SwitchTransitionPlan::default()
     } else {
         match target_commit {
-            Some(target_commit) => {
-                switch::ensure_clean_status_for_commit(target_commit, output).await
+            Some(target_commit) => map_switch_preflight_plan(
+                switch::ensure_switch_clean_or_force_with_plan(false, target_commit, output).await,
+            )?,
+            None => {
+                map_switch_preflight(switch::ensure_clean_status(output).await)?;
+                switch::SwitchTransitionPlan::default()
             }
-            None => switch::ensure_clean_status(output).await,
         }
     };
-
-    match clean_status {
-        Ok(()) => {}
-        Err(switch::SwitchError::DirtyUnstaged) => {
-            return Err(CheckoutError::DirtyUnstaged);
-        }
-        Err(switch::SwitchError::DirtyUncommitted) => {
-            return Err(CheckoutError::DirtyUncommitted);
-        }
-        Err(switch::SwitchError::UntrackedOverwrite(path)) => {
-            return Err(CheckoutError::UntrackedOverwrite(path));
-        }
-        Err(err) => return Err(CheckoutError::DelegatedCli(CliError::from(err))),
-    }
 
     match args.branch {
         Some(target_branch) => {
@@ -970,23 +1223,27 @@ async fn run_checkout(
             match target_commit {
                 // `--detach` forces the detach path even for a branch name.
                 Some(commit_id) if !is_branch || args.detach => {
-                    checkout_detached(
+                    checkout_detached_with_options(
                         target_branch,
                         commit_id,
                         previous_branch,
                         previous_commit,
                         output,
+                        args.force,
+                        &transition_plan.preserve_paths,
                     )
                     .await
                 }
                 None => Err(CheckoutError::InvalidObjectName(target_branch)),
                 _ => {
-                    check_and_switch_branch(
+                    check_and_switch_branch_with_options(
                         &target_branch,
                         previous_branch,
                         previous_commit,
                         output,
                         args.ignore_other_worktrees,
+                        args.force,
+                        &transition_plan.preserve_paths,
                     )
                     .await
                 }
@@ -1059,6 +1316,16 @@ async fn disambiguate_path_argument(args: &mut CheckoutArgs) -> Result<(), Check
     if crate::utils::util::resolve_object_spec_typed(&token)
         .await
         .is_ok()
+    {
+        return Ok(());
+    }
+    // CSR-17 (#721) / CSR-19 (#724): check remote-tracking DWIM BEFORE falling
+    // back to pathspec restoration so multi-remote ambiguity fails with
+    // `LBR-CONFLICT-002` rather than clobbering a tracked file of the same name.
+    if switch::resolve_checkout_dwim_remote(&token)
+        .await
+        .map_err(map_switch_error)?
+        .is_some()
     {
         return Ok(());
     }
@@ -1238,7 +1505,7 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
         ours: args.ours,
         theirs: args.theirs,
         ignore_unmerged: false,
-        merge: false,
+        merge: args.merge && source.is_none(),
         conflict: None,
         worktree: true,
         staged,
@@ -2207,6 +2474,12 @@ fn map_switch_preflight(result: Result<(), switch::SwitchError>) -> Result<(), C
     result.map_err(map_switch_error)
 }
 
+fn map_switch_preflight_plan(
+    result: Result<switch::SwitchTransitionPlan, switch::SwitchError>,
+) -> Result<switch::SwitchTransitionPlan, CheckoutError> {
+    result.map_err(map_switch_error)
+}
+
 fn map_switch_error(err: switch::SwitchError) -> CheckoutError {
     match err {
         switch::SwitchError::DirtyUnstaged => CheckoutError::DirtyUnstaged,
@@ -2247,10 +2520,17 @@ async fn current_commit_string() -> Result<Option<String>, CheckoutError> {
 }
 
 pub async fn switch_branch(branch_name: &str) -> CliResult<()> {
-    switch_branch_with_output(branch_name, &OutputConfig::default(), false)
-        .await
-        .map(|_| ())
-        .map_err(CliError::from)
+    let empty_preserve = HashSet::new();
+    switch_branch_with_output(
+        branch_name,
+        &OutputConfig::default(),
+        false,
+        false,
+        &empty_preserve,
+    )
+    .await
+    .map(|_| ())
+    .map_err(CliError::from)
 }
 
 fn worktree_branch_conflict_error(
@@ -2379,16 +2659,20 @@ async fn switch_branch_with_output(
     branch_name: &str,
     output: &OutputConfig,
     ignore_other_worktrees: bool,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
 ) -> Result<ObjectHash, CheckoutError> {
     let target_commit = resolve_switch_branch_commit(branch_name, ignore_other_worktrees).await?;
     let previous_head = Head::current_result()
         .await
         .map_err(|error| map_checkout_branch_store_error("resolve HEAD", error))?;
-    let result = switch::checkout_to_branch(
+    let result = switch::checkout_to_branch_with_options(
         branch_name.to_string(),
         target_commit,
         output,
         ignore_other_worktrees,
+        force,
+        preserve_paths,
     )
     .await
     .map_err(map_switch_error);
@@ -3110,6 +3394,1026 @@ async fn rollback_branch_mutation_with_attach_lock(
 static CHECKOUT_RESTORE_BACKUP_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(unix)]
+static CHECKOUT_WORKTREE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn create_private_tmp_dir(
+    base_tmp: &std::path::Path,
+    prefix: &str,
+    seq_counter: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::{fs, io, sync::atomic::Ordering};
+
+    fs::create_dir_all(base_tmp)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base_tmp.join(format!("{prefix}-{pid}-{seq}-{nanos}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "exhausted temporary directory attempts under '{}'",
+            base_tmp.display()
+        ),
+    ))
+}
+
+fn create_private_tmp_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum WalkParentError {
+    NotFound,
+    SymlinkAncestor,
+    NotDirectory,
+    InvalidPath(std::io::Error),
+    Io(std::io::Error),
+}
+
+#[cfg(unix)]
+fn is_symlink_open_errno(err: &std::io::Error) -> bool {
+    let raw = err.raw_os_error();
+    #[cfg(target_os = "freebsd")]
+    {
+        raw == Some(libc::ELOOP) || raw == Some(libc::EMLINK)
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        raw == Some(libc::ELOOP)
+    }
+}
+
+#[cfg(unix)]
+fn open_worktree_root_file(workdir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::{
+        ffi::CString,
+        fs, io,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+
+    let workdir_c = CString::new(workdir.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "working tree path contains NUL",
+        )
+    })?;
+    // SAFETY: `workdir_c` is a valid NUL-terminated path; return value >= 0 is
+    // checked before transferring ownership into `fs::File`.
+    let raw_fd = unsafe {
+        libc::open(
+            workdir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly opened directory descriptor.
+    Ok(unsafe { fs::File::from_raw_fd(raw_fd) })
+}
+
+#[cfg(unix)]
+fn dup_fd_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::{
+        io,
+        os::fd::{FromRawFd, OwnedFd},
+    };
+
+    // SAFETY: `fd` is a valid open descriptor held by the caller.
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh duplicated descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(unix)]
+fn split_safe_worktree_components_unix(
+    rel_path: &std::path::Path,
+) -> std::io::Result<(Vec<std::ffi::CString>, std::ffi::CString)> {
+    use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Component};
+
+    let mut components = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let c = CString::new(part.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL")
+                })?;
+                components.push(c);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid worktree path '{}'", rel_path.display()),
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("empty worktree path '{}'", rel_path.display()),
+        ));
+    }
+    if components[0]
+        .to_string_lossy()
+        .eq_ignore_ascii_case(".libra")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to access repository metadata '{}'",
+                rel_path.display()
+            ),
+        ));
+    }
+    let leaf = components.pop().expect("non-empty components");
+    Ok((components, leaf))
+}
+
+#[cfg(unix)]
+fn open_worktree_parent_fd_from_root(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    create_parents: bool,
+) -> Result<(std::os::fd::OwnedFd, std::ffi::CString), WalkParentError> {
+    use std::{
+        io,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    let (parents, leaf) =
+        split_safe_worktree_components_unix(rel_path).map_err(WalkParentError::InvalidPath)?;
+    let mut dir_fd = dup_fd_cloexec(workdir_fd).map_err(WalkParentError::Io)?;
+    for parent in &parents {
+        if create_parents {
+            // SAFETY: `dir_fd` is a pinned directory fd and `parent` is a single-component CString.
+            let mk = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), parent.as_ptr(), 0o777) };
+            if mk != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(WalkParentError::Io(err));
+                }
+            }
+        }
+        // SAFETY: `dir_fd` is a pinned directory fd and `parent` is a single-component CString.
+        // `O_DIRECTORY | O_NOFOLLOW` atomically refuses symlinks and non-directories.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Err(WalkParentError::NotFound);
+            }
+            if is_symlink_open_errno(&err) {
+                return Err(WalkParentError::SymlinkAncestor);
+            }
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` can return
+                // `ENOTDIR` instead of `ELOOP` for a symlink component.
+                if fstatat_nofollow(dir_fd.as_raw_fd(), parent)
+                    .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+                {
+                    return Err(WalkParentError::SymlinkAncestor);
+                }
+                return Err(WalkParentError::NotDirectory);
+            }
+            return Err(WalkParentError::Io(err));
+        }
+        // SAFETY: `next_raw` is a newly opened directory descriptor.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+    Ok((dir_fd, leaf))
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is a valid directory fd, `name` is a valid CStr, and
+    // `st` points to writable `libc::stat` storage.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_mode_u32(mode: libc::mode_t) -> u32 {
+    mode as u32
+}
+
+#[cfg(unix)]
+fn fstat_fd(fd: std::os::fd::RawFd) -> std::io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a valid open descriptor and `st` points to writable storage.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+#[cfg(unix)]
+fn clear_fd_nonblock(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid open descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK != 0 {
+        // SAFETY: clearing `O_NONBLOCK` on a verified regular-file descriptor.
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn readlinkat_bounded(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let cap_limit = max_usize.saturating_add(1).min(1024 * 1024);
+    let mut buf_len = 256usize.min(cap_limit).max(1);
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        // SAFETY: `dir_fd` is a pinned directory fd, `name` is a valid CStr,
+        // and `buf` has writable length `buf_len`.
+        let n = unsafe {
+            libc::readlinkat(
+                dir_fd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            if n as u64 > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("symlink target length {n} exceeds limit {max_bytes}"),
+                ));
+            }
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        if buf_len as u64 > max_bytes || buf_len >= cap_limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("symlink target length exceeds limit {max_bytes}"),
+            ));
+        }
+        buf_len = buf_len.saturating_mul(2).min(cap_limit);
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file_nofollow_at(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<(std::fs::File, libc::stat)> {
+    use std::{
+        fs, io,
+        os::fd::{AsRawFd, FromRawFd},
+    };
+
+    // SAFETY: `dir_fd` is a pinned directory fd and `name` is a single-component CStr.
+    // `O_NOFOLLOW | O_NONBLOCK` prevents following symlinks or blocking on FIFOs/devices.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly opened descriptor.
+    let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let st = fstat_fd(file.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry is not a regular file",
+        ));
+    }
+    clear_fd_nonblock(file.as_raw_fd())?;
+    Ok((file, st))
+}
+
+#[cfg(unix)]
+struct CheckoutTempEntryGuard {
+    dir_fd: std::os::fd::RawFd,
+    name: std::ffi::CString,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for CheckoutTempEntryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `dir_fd` outlives this guard and `name` is a valid CString.
+            unsafe {
+                libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_worktree_file_atomic_nofollow_reader<R: std::io::Read>(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    reader: &mut R,
+    executable: bool,
+    exact_mode: Option<u32>,
+    modified: Option<std::time::SystemTime>,
+    allow_replace_symlink_leaf: bool,
+) -> CliResult<()> {
+    use std::{
+        ffi::CString,
+        fs,
+        io::{self, Write as _},
+        os::fd::{AsRawFd, FromRawFd},
+        sync::atomic::Ordering,
+    };
+
+    let (parent_fd, c_leaf) = open_worktree_parent_fd_from_root(workdir_fd, rel_path, true)
+        .map_err(|err| match err {
+            WalkParentError::SymlinkAncestor => CliError::fatal(format!(
+                "refusing to write through symbolic link ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::NotDirectory => CliError::fatal(format!(
+                "refusing to traverse non-directory ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::InvalidPath(io_err) => CliError::fatal(format!(
+                "refusing to write invalid worktree path '{}': {io_err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::NotFound | WalkParentError::Io(_) => CliError::fatal(format!(
+                "failed to create parent directory for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+        })?;
+
+    let check_leaf = |dir_fd: std::os::fd::RawFd| -> CliResult<()> {
+        match fstatat_nofollow(dir_fd, &c_leaf) {
+            Ok(st) => {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFDIR {
+                    // SAFETY: `dir_fd` is pinned and `c_leaf` is a single component.
+                    let rc = unsafe { libc::unlinkat(dir_fd, c_leaf.as_ptr(), libc::AT_REMOVEDIR) };
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::NotFound {
+                            return Err(CliError::fatal(format!(
+                                "failed to clear directory '{}' before writing file: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed));
+                        }
+                    }
+                } else if kind == libc::S_IFLNK && !allow_replace_symlink_leaf {
+                    return Err(CliError::fatal(format!(
+                        "refusing to write through symbolic link '{}'",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(CliError::fatal(format!(
+                "failed to inspect '{}' before writing: {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)),
+        }
+    };
+    check_leaf(parent_fd.as_raw_fd())?;
+
+    let create_mode: libc::mode_t = if exact_mode.is_some() {
+        0o600
+    } else if executable {
+        0o777
+    } else {
+        0o666
+    };
+    let pid = std::process::id();
+    let mut created: Option<(fs::File, CString)> = None;
+    for _ in 0..64 {
+        let seq = CHECKOUT_WORKTREE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".libra-checkout-tmp-{pid}-{seq}");
+        let c_tmp = CString::new(tmp_name).map_err(|_| {
+            CliError::fatal(format!(
+                "failed to construct temp filename for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        // SAFETY: `parent_fd` is a pinned directory fd beneath the worktree root,
+        // `c_tmp` is a single-component CString, and `O_CREAT | O_EXCL | O_NOFOLLOW`
+        // exclusively creates a fresh regular file inside `parent_fd`.
+        let raw_fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                create_mode as libc::c_uint,
+            )
+        };
+        if raw_fd >= 0 {
+            // SAFETY: `raw_fd` is a newly created exclusive descriptor.
+            let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+            created = Some((file, c_tmp));
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(CliError::fatal(format!(
+                "failed to create temporary file for '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+    let (mut tmp_file, c_tmp) = created.ok_or_else(|| {
+        CliError::fatal(format!(
+            "exhausted temporary filename attempts for '{}'",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let mut guard = CheckoutTempEntryGuard {
+        dir_fd: parent_fd.as_raw_fd(),
+        name: c_tmp,
+        armed: true,
+    };
+
+    io::copy(reader, &mut tmp_file)
+        .and_then(|_| tmp_file.flush())
+        .map_err(|err| {
+            CliError::fatal(format!(
+                "failed to write file '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+
+    if let Some(mode) = exact_mode {
+        // SAFETY: `tmp_file` is our exclusively created regular-file descriptor.
+        let rc = unsafe { libc::fchmod(tmp_file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(CliError::fatal(format!(
+                "failed to set permissions on '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    if let Some(mtime) = modified {
+        let _ = tmp_file.set_modified(mtime);
+    }
+
+    if crate::utils::atomic_write::sync_data_enabled() {
+        tmp_file.sync_data().map_err(|err| {
+            CliError::fatal(format!(
+                "failed to sync file '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+    drop(tmp_file);
+
+    check_leaf(parent_fd.as_raw_fd())?;
+
+    // SAFETY: `guard.name` and `c_leaf` are single-component CStrings inside
+    // the same pinned `parent_fd`. `renameat` atomically publishes without
+    // following any destination symlink.
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            guard.name.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(CliError::fatal(format!(
+            "failed to publish file '{}': {err}",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_worktree_symlink_atomic_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    target: &[u8],
+) -> CliResult<()> {
+    use std::{ffi::CString, io, os::fd::AsRawFd, sync::atomic::Ordering};
+
+    let (parent_fd, c_leaf) = open_worktree_parent_fd_from_root(workdir_fd, rel_path, true)
+        .map_err(|err| match err {
+            WalkParentError::SymlinkAncestor => CliError::fatal(format!(
+                "refusing to write symlink through symbolic link ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::NotDirectory => CliError::fatal(format!(
+                "refusing to traverse non-directory ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::InvalidPath(io_err) => CliError::fatal(format!(
+                "refusing to write invalid worktree path '{}': {io_err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+            WalkParentError::NotFound | WalkParentError::Io(_) => CliError::fatal(format!(
+                "failed to create parent directory for symlink '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+        })?;
+
+    match fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) {
+        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {
+            // SAFETY: `parent_fd` is pinned and `c_leaf` is a single component.
+            let rc = unsafe {
+                libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), libc::AT_REMOVEDIR)
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(CliError::fatal(format!(
+                        "failed to clear directory '{}' before writing symlink: {err}",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect '{}' before writing symlink: {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+
+    let c_target = CString::new(target).map_err(|_| {
+        CliError::fatal(format!(
+            "invalid symlink target containing NUL for '{}'",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let pid = std::process::id();
+    let mut created_tmp: Option<CString> = None;
+    for _ in 0..64 {
+        let seq = CHECKOUT_WORKTREE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".libra-checkout-sym-{pid}-{seq}");
+        let c_tmp = CString::new(tmp_name).map_err(|_| {
+            CliError::fatal(format!(
+                "failed to construct temp symlink filename for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        // SAFETY: `parent_fd` is pinned and both CStrings are valid.
+        let rc =
+            unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), c_tmp.as_ptr()) };
+        if rc == 0 {
+            created_tmp = Some(c_tmp);
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(CliError::fatal(format!(
+                "failed to create temporary symlink for '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+    let c_tmp = created_tmp.ok_or_else(|| {
+        CliError::fatal(format!(
+            "exhausted temporary symlink filename attempts for '{}'",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let mut guard = CheckoutTempEntryGuard {
+        dir_fd: parent_fd.as_raw_fd(),
+        name: c_tmp,
+        armed: true,
+    };
+
+    // SAFETY: `guard.name` and `c_leaf` live in the same pinned `parent_fd`.
+    let rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            guard.name.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(CliError::fatal(format!(
+            "failed to publish symlink '{}': {err}",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    guard.armed = false;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlink_worktree_entry_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    allow_dir: bool,
+) -> CliResult<()> {
+    use std::{io, os::fd::AsRawFd};
+
+    let (parent_fd, c_leaf) = match open_worktree_parent_fd_from_root(workdir_fd, rel_path, false) {
+        Ok(pair) => pair,
+        Err(WalkParentError::NotFound) => return Ok(()),
+        Err(WalkParentError::SymlinkAncestor) => {
+            return Err(CliError::fatal(format!(
+                "refusing to delete through symbolic link ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        Err(WalkParentError::NotDirectory) => {
+            return Err(CliError::fatal(format!(
+                "refusing to delete through non-directory ancestor for '{}'",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        Err(WalkParentError::InvalidPath(err) | WalkParentError::Io(err)) => {
+            return Err(CliError::fatal(format!(
+                "failed to resolve parent directory for '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    };
+
+    let flags = if allow_dir {
+        match fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => libc::AT_REMOVEDIR,
+            Ok(_) => 0,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(CliError::fatal(format!(
+                    "failed to inspect '{}' before removal: {err}",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        }
+    } else {
+        0
+    };
+
+    // SAFETY: `parent_fd` is pinned with `O_DIRECTORY | O_NOFOLLOW` and `c_leaf` is a single component.
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(CliError::fatal(format!(
+                "failed to remove '{}': {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rmdir_worktree_empty_ancestors_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    stop_dirs: Option<&std::collections::HashSet<std::path::PathBuf>>,
+) {
+    use std::os::fd::AsRawFd;
+
+    let mut cur = rel_path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || stop_dirs.is_some_and(|set| set.contains(dir)) {
+            break;
+        }
+        let Ok((parent_fd, c_leaf)) = open_worktree_parent_fd_from_root(workdir_fd, dir, false)
+        else {
+            break;
+        };
+        // SAFETY: `parent_fd` is pinned and `c_leaf` is a single component.
+        let rc =
+            unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+#[cfg(unix)]
+fn worktree_dir_exists_nofollow(workdir_fd: std::os::fd::RawFd, rel_dir: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok((parent_fd, c_leaf)) = open_worktree_parent_fd_from_root(workdir_fd, rel_dir, false)
+    else {
+        return false;
+    };
+    fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf)
+        .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+}
+
+#[cfg(unix)]
+fn restore_empty_dir_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    mode: u32,
+) -> std::io::Result<()> {
+    use std::{
+        io,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    let (parent_fd, c_leaf) = open_worktree_parent_fd_from_root(workdir_fd, rel_path, true)
+        .map_err(|err| match err {
+            WalkParentError::SymlinkAncestor => {
+                io::Error::new(io::ErrorKind::PermissionDenied, "symlink ancestor refused")
+            }
+            WalkParentError::NotDirectory => {
+                io::Error::new(io::ErrorKind::NotADirectory, "non-directory ancestor")
+            }
+            WalkParentError::InvalidPath(e) | WalkParentError::Io(e) => e,
+            WalkParentError::NotFound => {
+                io::Error::new(io::ErrorKind::NotFound, "parent directory missing")
+            }
+        })?;
+    match fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) {
+        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR => {
+            if (stat_mode_u32(st.st_mode) & 0o7777) == (mode & 0o7777) {
+                return Ok(());
+            }
+        }
+        Ok(_) => {
+            // SAFETY: `parent_fd` is pinned; remove non-directory leaf without following symlinks.
+            let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    // SAFETY: `parent_fd` is pinned and `c_leaf` is a single component.
+    let mk = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), 0o777) };
+    if mk != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    // SAFETY: open newly verified directory leaf with `O_DIRECTORY | O_NOFOLLOW` to `fchmod`.
+    let raw_dir = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dir` is a valid directory fd.
+    let leaf_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+    // SAFETY: `leaf_fd` is a verified pinned directory fd.
+    let rc = unsafe { libc::fchmod(leaf_fd.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[inline(never)]
+fn worktree_entry_matches_target_nofollow(
+    workdir: &std::path::Path,
+    workdir_root: &std::fs::File,
+    rel_path: &std::path::Path,
+    target_hash: ObjectHash,
+    target_mode: git_internal::internal::object::tree::TreeItemMode,
+) -> bool {
+    use std::os::fd::AsRawFd;
+
+    use git_internal::internal::object::{blob::Blob, tree::TreeItemMode};
+
+    let Ok((parent_fd, c_leaf)) =
+        open_worktree_parent_fd_from_root(workdir_root.as_raw_fd(), rel_path, false)
+    else {
+        return false;
+    };
+    match target_mode {
+        TreeItemMode::Tree => true,
+        TreeItemMode::Commit => fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf)
+            .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR),
+        TreeItemMode::Link => {
+            let Ok(st) = fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) else {
+                return false;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                return false;
+            }
+            let Ok(target_bytes) = readlinkat_bounded(parent_fd.as_raw_fd(), &c_leaf, 64 * 1024)
+            else {
+                return false;
+            };
+            Blob::from_content_bytes(target_bytes).id == target_hash
+        }
+        TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
+            let Ok((mut file, st)) = open_regular_file_nofollow_at(parent_fd.as_raw_fd(), &c_leaf)
+            else {
+                return false;
+            };
+            let want_exec = matches!(target_mode, TreeItemMode::BlobExecutable);
+            if ((stat_mode_u32(st.st_mode) & 0o111) != 0) != want_exec {
+                return false;
+            }
+            crate::command::calc_regular_file_blob_hash_from_file(
+                &mut file,
+                workdir,
+                workdir_root,
+                rel_path,
+            )
+            .ok()
+            .flatten()
+                == Some(target_hash)
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline(never)]
+fn worktree_file_matches_backup_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    backup_file: &std::path::Path,
+    expected_mode: u32,
+) -> bool {
+    use std::{io::Read as _, os::fd::AsRawFd};
+
+    let Ok((parent_fd, c_leaf)) = open_worktree_parent_fd_from_root(workdir_fd, rel_path, false)
+    else {
+        return false;
+    };
+    let Ok((cur_file, st)) = open_regular_file_nofollow_at(parent_fd.as_raw_fd(), &c_leaf) else {
+        return false;
+    };
+    if (stat_mode_u32(st.st_mode) & 0o7777) != (expected_mode & 0o7777) {
+        return false;
+    }
+    let Ok(bak_meta) = std::fs::metadata(backup_file) else {
+        return false;
+    };
+    let Ok(cur_len) = u64::try_from(st.st_size) else {
+        return false;
+    };
+    if cur_len != bak_meta.len() {
+        return false;
+    }
+    let Ok(bak_file) = std::fs::File::open(backup_file) else {
+        return false;
+    };
+    let mut cur_reader = std::io::BufReader::new(cur_file);
+    let mut bak_reader = std::io::BufReader::new(bak_file);
+    let mut cur_buf = vec![0u8; 8192];
+    let mut bak_buf = vec![0u8; 8192];
+    loop {
+        let Ok(cur_n) = cur_reader.read(&mut cur_buf) else {
+            return false;
+        };
+        if cur_n == 0 {
+            let mut trailing = [0u8; 1];
+            return matches!(bak_reader.read(&mut trailing), Ok(0));
+        }
+        if bak_reader.read_exact(&mut bak_buf[..cur_n]).is_err() {
+            return false;
+        }
+        if cur_buf[..cur_n] != bak_buf[..cur_n] {
+            return false;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn worktree_symlink_matches_nofollow(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    expected_target: &std::path::Path,
+) -> bool {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+
+    let Ok((parent_fd, c_leaf)) = open_worktree_parent_fd_from_root(workdir_fd, rel_path, false)
+    else {
+        return false;
+    };
+    let Ok(st) = fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) else {
+        return false;
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+        return false;
+    }
+    let Ok(bytes) = readlinkat_bounded(parent_fd.as_raw_fd(), &c_leaf, 64 * 1024) else {
+        return false;
+    };
+    bytes.as_slice() == expected_target.as_os_str().as_bytes()
+}
+
 enum WorktreeBackupEntry {
     Absent {
         rel_path: std::path::PathBuf,
@@ -3135,7 +4439,10 @@ enum WorktreeBackupEntry {
 }
 
 struct WorktreeRestoreSnapshot {
+    #[cfg_attr(unix, allow(dead_code))]
     workdir: std::path::PathBuf,
+    #[cfg(unix)]
+    workdir_root: std::fs::File,
     index_path: std::path::PathBuf,
     orig_index_bytes: Option<Vec<u8>>,
     backup_dir: Option<std::path::PathBuf>,
@@ -3167,19 +4474,12 @@ fn checkout_tree_mode_to_index_mode(
     }
 }
 
-fn checkout_blob_exec_matches(meta: &std::fs::Metadata, want_executable: bool) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111 != 0) == want_executable
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (meta, want_executable);
-        true
-    }
+#[cfg(not(unix))]
+fn checkout_blob_exec_matches(_meta: &std::fs::Metadata, _want_executable: bool) -> bool {
+    true
 }
 
+#[cfg(not(unix))]
 fn worktree_entry_matches_target_with_meta(
     abs: &std::path::Path,
     meta: &std::fs::Metadata,
@@ -3206,36 +4506,31 @@ fn worktree_entry_matches_target_with_meta(
     crate::command::calc_file_blob_hash(abs).ok() == Some(target_hash)
 }
 
+#[cfg(not(unix))]
 fn is_checkout_cross_device_link(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(libc::EXDEV)
-    }
     #[cfg(windows)]
     {
         err.raw_os_error() == Some(17)
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
         let _ = err;
         false
     }
 }
 
+#[cfg(not(unix))]
 fn copy_file_streaming(
     src: &std::path::Path,
     dst: &std::path::Path,
 ) -> Result<u64, std::io::Error> {
     let mut reader = std::fs::File::open(src)?;
-    let mut writer = std::fs::File::create(dst)?;
+    let mut writer = create_private_tmp_file(dst)?;
     std::io::copy(&mut reader, &mut writer)
 }
 
-fn worktree_file_matches_backup(
-    abs: &std::path::Path,
-    backup_file: &std::path::Path,
-    #[cfg(unix)] expected_mode: u32,
-) -> bool {
+#[cfg(not(unix))]
+fn worktree_file_matches_backup(abs: &std::path::Path, backup_file: &std::path::Path) -> bool {
     use std::io::Read;
 
     let Ok(cur_meta) = std::fs::symlink_metadata(abs) else {
@@ -3244,38 +4539,33 @@ fn worktree_file_matches_backup(
     if !cur_meta.file_type().is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (cur_meta.permissions().mode() & 0o7777) != (expected_mode & 0o7777) {
-            return false;
-        }
-    }
     let Ok(bak_meta) = std::fs::metadata(backup_file) else {
         return false;
     };
     if cur_meta.len() != bak_meta.len() {
         return false;
     }
-    let (Ok(mut cur_file), Ok(mut bak_file)) =
-        (std::fs::File::open(abs), std::fs::File::open(backup_file))
+    let (Ok(cur_file), Ok(bak_file)) = (std::fs::File::open(abs), std::fs::File::open(backup_file))
     else {
         return false;
     };
+    let mut cur_reader = std::io::BufReader::new(cur_file);
+    let mut bak_reader = std::io::BufReader::new(bak_file);
     let mut cur_buf = [0u8; 8192];
     let mut bak_buf = [0u8; 8192];
     loop {
-        let Ok(cur_n) = cur_file.read(&mut cur_buf) else {
+        let Ok(cur_n) = cur_reader.read(&mut cur_buf) else {
             return false;
         };
-        let Ok(bak_n) = bak_file.read(&mut bak_buf) else {
-            return false;
-        };
-        if cur_n != bak_n || cur_buf[..cur_n] != bak_buf[..bak_n] {
+        if cur_n == 0 {
+            let mut trailing = [0u8; 1];
+            return matches!(bak_reader.read(&mut trailing), Ok(0));
+        }
+        if bak_reader.read_exact(&mut bak_buf[..cur_n]).is_err() {
             return false;
         }
-        if cur_n == 0 {
-            return true;
+        if cur_buf[..cur_n] != bak_buf[..cur_n] {
+            return false;
         }
     }
 }
@@ -3306,7 +4596,12 @@ where
 }
 
 impl WorktreeRestoreSnapshot {
-    async fn capture_and_preflight(target_commit: ObjectHash) -> Result<Self, CheckoutError> {
+    async fn capture_and_preflight_with_options(
+        target_commit: ObjectHash,
+        force: bool,
+        preserve_paths: &HashSet<PathBuf>,
+    ) -> Result<Self, CheckoutError> {
+        Box::pin(async move {
         use std::{
             collections::{BTreeSet, HashMap, HashSet},
             fs, io,
@@ -3356,8 +4651,18 @@ impl WorktreeRestoreSnapshot {
             git_internal::internal::index::Index::new()
         };
 
+        #[cfg(unix)]
+        let workdir_root = open_worktree_root_file(&workdir).map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to open working tree root: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+
         let mut snapshot = Self {
             workdir: workdir.clone(),
+            #[cfg(unix)]
+            workdir_root,
             index_path,
             orig_index_bytes,
             backup_dir: None,
@@ -3366,11 +4671,12 @@ impl WorktreeRestoreSnapshot {
             keep_backup_dir_on_drop: false,
         };
 
-        // Let `restore_to_commit` surface its own `PathUnmerged` refusal before
-        // touching the working tree when conflict stages are present.
-        if !index.tracked_entries(1).is_empty()
-            || !index.tracked_entries(2).is_empty()
-            || !index.tracked_entries(3).is_empty()
+        // Without `--force`, let `restore_to_commit` surface its own
+        // `PathUnmerged` refusal before touching the working tree.
+        if !force
+            && (!index.tracked_entries(1).is_empty()
+                || !index.tracked_entries(2).is_empty()
+                || !index.tracked_entries(3).is_empty())
         {
             return Ok(snapshot);
         }
@@ -3398,22 +4704,49 @@ impl WorktreeRestoreSnapshot {
         let mut affected_paths: BTreeSet<PathBuf> = BTreeSet::new();
         affected_paths.extend(target_map.keys().cloned());
         affected_paths.extend(index.tracked_files());
+        if force {
+            for stage in 1u8..=3 {
+                for entry in index.tracked_entries(stage) {
+                    affected_paths.insert(PathBuf::from(&entry.name));
+                }
+            }
+        }
 
         // Phase (a): pre-verify every target blob that will be materialized or
         // indexed, and check LFS client readiness for any uncached LFS pointer,
         // BEFORE mutating a single file in the working tree.
         let mut needs_lfs_download = false;
         for rel_path in &affected_paths {
+            if preserve_paths.contains(rel_path) {
+                continue;
+            }
             let Some(&(target_hash, target_mode)) = target_map.get(rel_path) else {
                 continue;
             };
             if matches!(target_mode, TreeItemMode::Commit) {
                 continue;
             }
-            let abs = workdir.join(rel_path);
-            let worktree_matches = fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
-                worktree_entry_matches_target_with_meta(&abs, &meta, target_hash, target_mode)
-            });
+            #[cfg(unix)]
+            let worktree_matches = worktree_entry_matches_target_nofollow(
+                &workdir,
+                &snapshot.workdir_root,
+                rel_path,
+                target_hash,
+                target_mode,
+            );
+            #[cfg(not(unix))]
+            let worktree_matches = {
+                let abs = workdir.join(rel_path);
+                !has_non_dir_or_symlink_ancestor(&workdir, rel_path)
+                    && fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
+                        worktree_entry_matches_target_with_meta(
+                            &abs,
+                            &meta,
+                            target_hash,
+                            target_mode,
+                        )
+                    })
+            };
             let index_matches = rel_path.to_str().is_some_and(|path_str| {
                 index.get(path_str, 0).is_some_and(|entry| {
                     entry.hash == target_hash
@@ -3447,149 +4780,343 @@ impl WorktreeRestoreSnapshot {
         // overwrite, or remove so a mid-restore failure can restore the exact
         // pre-checkout state (preserving even `-f` dirty edits).
         let mut file_idx: usize = 0;
+        let _ = Ordering::Relaxed;
         for rel_path in &affected_paths {
+            if preserve_paths.contains(rel_path) {
+                continue;
+            }
             let mut ancestor = rel_path.parent();
             while let Some(dir) = ancestor {
                 if dir.as_os_str().is_empty() {
                     break;
                 }
-                if !snapshot.preexisting_dirs.contains(dir)
-                    && fs::symlink_metadata(workdir.join(dir))
+                if !snapshot.preexisting_dirs.contains(dir) {
+                    #[cfg(unix)]
+                    let is_real_dir = {
+                        use std::os::fd::AsRawFd;
+                        worktree_dir_exists_nofollow(snapshot.workdir_root.as_raw_fd(), dir)
+                    };
+                    #[cfg(not(unix))]
+                    let is_real_dir = fs::symlink_metadata(workdir.join(dir))
                         .ok()
-                        .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-                {
-                    snapshot.preexisting_dirs.insert(dir.to_path_buf());
+                        .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+                    if is_real_dir {
+                        snapshot.preexisting_dirs.insert(dir.to_path_buf());
+                    }
                 }
                 ancestor = dir.parent();
             }
 
-            let abs = workdir.join(rel_path);
-            let tracked = rel_path.to_str().is_some_and(|s| index.tracked(s, 0));
+            let tracked = rel_path.to_str().is_some_and(|s| {
+                index.tracked(s, 0) || (force && (1u8..=3).any(|stage| index.tracked(s, stage)))
+            });
             let target = target_map.get(rel_path).copied();
 
-            match fs::symlink_metadata(&abs) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if target.is_some() {
-                        snapshot.entries.push(WorktreeBackupEntry::Absent {
-                            rel_path: rel_path.clone(),
-                        });
+            #[cfg(unix)]
+            {
+                use std::os::{
+                    fd::AsRawFd,
+                    unix::ffi::OsStringExt,
+                };
+
+                let (parent_fd, c_leaf) = match open_worktree_parent_fd_from_root(
+                    snapshot.workdir_root.as_raw_fd(),
+                    rel_path,
+                    false,
+                ) {
+                    Ok(pair) => pair,
+                    Err(
+                        WalkParentError::NotFound
+                        | WalkParentError::SymlinkAncestor
+                        | WalkParentError::NotDirectory,
+                    ) => {
+                        if target.is_some() {
+                            snapshot.entries.push(WorktreeBackupEntry::Absent {
+                                rel_path: rel_path.clone(),
+                            });
+                        }
+                        continue;
                     }
+                    Err(WalkParentError::InvalidPath(err) | WalkParentError::Io(err)) => {
+                        return Err(CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to inspect '{}' before restore: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        ));
+                    }
+                };
+
+                let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) {
+                    Ok(st) => st,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        if target.is_some() {
+                            snapshot.entries.push(WorktreeBackupEntry::Absent {
+                                rel_path: rel_path.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to inspect '{}' before restore: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        ));
+                    }
+                };
+
+                if let Some((target_hash, target_mode)) = target {
+                    if worktree_entry_matches_target_nofollow(
+                        &workdir,
+                        &snapshot.workdir_root,
+                        rel_path,
+                        target_hash,
+                        target_mode,
+                    ) {
+                        continue;
+                    }
+                } else if !tracked {
+                    continue;
                 }
-                Err(err) => {
+
+                let file_kind = st.st_mode & libc::S_IFMT;
+                if file_kind == libc::S_IFLNK {
+                    let link_bytes =
+                        readlinkat_bounded(parent_fd.as_raw_fd(), &c_leaf, 64 * 1024).map_err(
+                            |err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to read symlink '{}' before restore: {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoReadFailed),
+                                )
+                            },
+                        )?;
+                    snapshot.entries.push(WorktreeBackupEntry::Symlink {
+                        rel_path: rel_path.clone(),
+                        target: PathBuf::from(std::ffi::OsString::from_vec(link_bytes)),
+                    });
+                } else if file_kind == libc::S_IFDIR {
+                    snapshot.entries.push(WorktreeBackupEntry::EmptyDir {
+                        rel_path: rel_path.clone(),
+                        mode: stat_mode_u32(st.st_mode),
+                    });
+                } else if file_kind == libc::S_IFREG {
+                    let (mut src_file, opened_st) =
+                        open_regular_file_nofollow_at(parent_fd.as_raw_fd(), &c_leaf).map_err(
+                            |err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to open '{}' before restore: {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoReadFailed),
+                                )
+                            },
+                        )?;
+                    let backup_dir = match snapshot.backup_dir {
+                        Some(ref dir) => dir.clone(),
+                        None => {
+                            let dir = create_private_tmp_dir(
+                                &storage_dir.join("tmp"),
+                                "checkout-restore",
+                                &CHECKOUT_RESTORE_BACKUP_SEQ,
+                            )
+                            .map_err(|err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to create checkout rollback staging dir: {err}"
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoWriteFailed),
+                                )
+                            })?;
+                            snapshot.backup_dir = Some(dir.clone());
+                            dir
+                        }
+                    };
+                    let backup_file = backup_dir.join(format!("{file_idx:08}.bak"));
+                    file_idx += 1;
+                    let mut dst_file = create_private_tmp_file(&backup_file).map_err(|err| {
+                        CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to create backup file for '{}': {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed),
+                        )
+                    })?;
+                    io::copy(&mut src_file, &mut dst_file).map_err(|err| {
+                        CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to snapshot '{}' before restore: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed),
+                        )
+                    })?;
+                    let modified = src_file.metadata().ok().and_then(|m| m.modified().ok());
+                    snapshot.entries.push(WorktreeBackupEntry::File {
+                        rel_path: rel_path.clone(),
+                        backup_file,
+                        mode: stat_mode_u32(opened_st.st_mode),
+                        modified,
+                    });
+                } else {
                     return Err(CheckoutError::DelegatedCli(
                         CliError::fatal(format!(
-                            "failed to inspect '{}' before restore: {err}",
+                            "refusing to snapshot non-regular file '{}' before restore",
                             rel_path.display()
                         ))
                         .with_stable_code(StableErrorCode::IoReadFailed),
                     ));
                 }
-                Ok(meta) => {
-                    if let Some((target_hash, target_mode)) = target {
-                        if worktree_entry_matches_target_with_meta(
-                            &abs,
-                            &meta,
-                            target_hash,
-                            target_mode,
-                        ) {
+            }
+
+            #[cfg(not(unix))]
+            {
+                let abs = workdir.join(rel_path);
+                // Never follow a symlink or trip on `ENOTDIR` when an ancestor
+                // directory has been replaced by a file or symlink (`CSR-11`,
+                // `CSR-14`, `CSR-29`).
+                if has_non_dir_or_symlink_ancestor(&workdir, rel_path) {
+                    if target.is_some() {
+                        snapshot.entries.push(WorktreeBackupEntry::Absent {
+                            rel_path: rel_path.clone(),
+                        });
+                    }
+                    continue;
+                }
+
+                match fs::symlink_metadata(&abs) {
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        if target.is_some() {
+                            snapshot.entries.push(WorktreeBackupEntry::Absent {
+                                rel_path: rel_path.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        return Err(CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to inspect '{}' before restore: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        ));
+                    }
+                    Ok(meta) => {
+                        if let Some((target_hash, target_mode)) = target {
+                            if worktree_entry_matches_target_with_meta(
+                                &abs,
+                                &meta,
+                                target_hash,
+                                target_mode,
+                            ) {
+                                continue;
+                            }
+                        } else if !tracked {
                             continue;
                         }
-                    } else if !tracked {
-                        continue;
-                    }
 
-                    if meta.file_type().is_symlink() {
-                        let link_target = fs::read_link(&abs).map_err(|err| {
-                            CheckoutError::DelegatedCli(
+                        if meta.file_type().is_symlink() {
+                            let link_target = fs::read_link(&abs).map_err(|err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to read symlink '{}' before restore: {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoReadFailed),
+                                )
+                            })?;
+                            #[cfg(windows)]
+                            let is_dir = {
+                                use std::os::windows::fs::MetadataExt;
+                                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+                                (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+                            };
+                            snapshot.entries.push(WorktreeBackupEntry::Symlink {
+                                rel_path: rel_path.clone(),
+                                target: link_target,
+                                #[cfg(windows)]
+                                is_dir,
+                            });
+                        } else if meta.file_type().is_dir() {
+                            snapshot.entries.push(WorktreeBackupEntry::EmptyDir {
+                                rel_path: rel_path.clone(),
+                            });
+                        } else if meta.file_type().is_file() {
+                            let backup_dir = match snapshot.backup_dir {
+                                Some(ref dir) => dir.clone(),
+                                None => {
+                                    let dir = create_private_tmp_dir(
+                                        &storage_dir.join("tmp"),
+                                        "checkout-restore",
+                                        &CHECKOUT_RESTORE_BACKUP_SEQ,
+                                    )
+                                    .map_err(|err| {
+                                        CheckoutError::DelegatedCli(
+                                            CliError::fatal(format!(
+                                                "failed to create checkout rollback staging dir: {err}"
+                                            ))
+                                            .with_stable_code(StableErrorCode::IoWriteFailed),
+                                        )
+                                    })?;
+                                    snapshot.backup_dir = Some(dir.clone());
+                                    dir
+                                }
+                            };
+                            let backup_file = backup_dir.join(format!("{file_idx:08}.bak"));
+                            file_idx += 1;
+                            copy_file_streaming(&abs, &backup_file).map_err(|err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to snapshot '{}' before restore: {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoWriteFailed),
+                                )
+                            })?;
+                            let modified = meta.modified().ok();
+                            snapshot.entries.push(WorktreeBackupEntry::File {
+                                rel_path: rel_path.clone(),
+                                backup_file,
+                                modified,
+                            });
+                        } else {
+                            return Err(CheckoutError::DelegatedCli(
                                 CliError::fatal(format!(
-                                    "failed to read symlink '{}' before restore: {err}",
+                                    "refusing to snapshot non-regular file '{}' before restore",
                                     rel_path.display()
                                 ))
                                 .with_stable_code(StableErrorCode::IoReadFailed),
-                            )
-                        })?;
-                        #[cfg(windows)]
-                        let is_dir = {
-                            use std::os::windows::fs::MetadataExt;
-                            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-                            (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
-                        };
-                        snapshot.entries.push(WorktreeBackupEntry::Symlink {
-                            rel_path: rel_path.clone(),
-                            target: link_target,
-                            #[cfg(windows)]
-                            is_dir,
-                        });
-                    } else if meta.file_type().is_dir() {
-                        #[cfg(unix)]
-                        let mode = {
-                            use std::os::unix::fs::PermissionsExt;
-                            meta.permissions().mode()
-                        };
-                        snapshot.entries.push(WorktreeBackupEntry::EmptyDir {
-                            rel_path: rel_path.clone(),
-                            #[cfg(unix)]
-                            mode,
-                        });
-                    } else {
-                        let backup_dir = match snapshot.backup_dir {
-                            Some(ref dir) => dir.clone(),
-                            None => {
-                                let seq =
-                                    CHECKOUT_RESTORE_BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-                                let nanos = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_nanos())
-                                    .unwrap_or(0);
-                                let dir = storage_dir.join("tmp").join(format!(
-                                    "checkout-restore-{}-{seq}-{nanos}",
-                                    std::process::id()
-                                ));
-                                fs::create_dir_all(&dir).map_err(|err| {
-                                    CheckoutError::DelegatedCli(
-                                        CliError::fatal(format!(
-                                            "failed to create checkout rollback staging dir '{}': {err}",
-                                            dir.display()
-                                        ))
-                                        .with_stable_code(StableErrorCode::IoWriteFailed),
-                                    )
-                                })?;
-                                snapshot.backup_dir = Some(dir.clone());
-                                dir
-                            }
-                        };
-                        let backup_file = backup_dir.join(format!("{file_idx:08}.bak"));
-                        file_idx += 1;
-                        copy_file_streaming(&abs, &backup_file).map_err(|err| {
-                            CheckoutError::DelegatedCli(
-                                CliError::fatal(format!(
-                                    "failed to snapshot '{}' before restore: {err}",
-                                    rel_path.display()
-                                ))
-                                .with_stable_code(StableErrorCode::IoWriteFailed),
-                            )
-                        })?;
-                        #[cfg(unix)]
-                        let mode = {
-                            use std::os::unix::fs::PermissionsExt;
-                            meta.permissions().mode()
-                        };
-                        let modified = meta.modified().ok();
-                        snapshot.entries.push(WorktreeBackupEntry::File {
-                            rel_path: rel_path.clone(),
-                            backup_file,
-                            #[cfg(unix)]
-                            mode,
-                            modified,
-                        });
+                            ));
+                        }
                     }
                 }
             }
         }
 
         Ok(snapshot)
+        })
+        .await
     }
 
+    #[inline(never)]
     fn rollback(&mut self) -> Vec<String> {
         use std::{fs, io};
 
@@ -3613,40 +5140,63 @@ impl WorktreeRestoreSnapshot {
                 .then_with(|| b.cmp(a))
         });
         for rel_path in absent_paths {
-            let abs = self.workdir.join(rel_path);
-            match fs::symlink_metadata(&abs) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+
+                if let Err(err) =
+                    unlink_worktree_entry_nofollow(self.workdir_root.as_raw_fd(), rel_path, true)
+                {
                     conflicts.push(format!(
-                        "failed to inspect newly created path '{}' during worktree rollback: {err}",
-                        rel_path.display()
+                        "failed to remove newly created path '{}' during worktree rollback: {}",
+                        rel_path.display(),
+                        err.message()
                     ));
                     continue;
                 }
-                Ok(meta) => {
-                    let remove_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                        fs::remove_dir(&abs)
-                    } else {
-                        fs::remove_file(&abs)
-                    };
-                    if let Err(err) = remove_res
-                        && err.kind() != io::ErrorKind::NotFound
-                    {
+                rmdir_worktree_empty_ancestors_nofollow(
+                    self.workdir_root.as_raw_fd(),
+                    rel_path,
+                    Some(&self.preexisting_dirs),
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                let abs = self.workdir.join(rel_path);
+                match fs::symlink_metadata(&abs) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
                         conflicts.push(format!(
-                            "failed to remove newly created path '{}' during worktree rollback: {err}",
+                            "failed to inspect newly created path '{}' during worktree rollback: {err}",
                             rel_path.display()
                         ));
                         continue;
                     }
-                    let mut cur = rel_path.parent();
-                    while let Some(dir) = cur {
-                        if dir.as_os_str().is_empty() || self.preexisting_dirs.contains(dir) {
-                            break;
+                    Ok(meta) => {
+                        let remove_res = if meta.is_dir() && !meta.file_type().is_symlink() {
+                            fs::remove_dir(&abs)
+                        } else {
+                            fs::remove_file(&abs)
+                        };
+                        if let Err(err) = remove_res
+                            && err.kind() != io::ErrorKind::NotFound
+                        {
+                            conflicts.push(format!(
+                                "failed to remove newly created path '{}' during worktree rollback: {err}",
+                                rel_path.display()
+                            ));
+                            continue;
                         }
-                        if fs::remove_dir(self.workdir.join(dir)).is_err() {
-                            break;
+                        let mut cur = rel_path.parent();
+                        while let Some(dir) = cur {
+                            if dir.as_os_str().is_empty() || self.preexisting_dirs.contains(dir) {
+                                break;
+                            }
+                            if fs::remove_dir(self.workdir.join(dir)).is_err() {
+                                break;
+                            }
+                            cur = dir.parent();
                         }
-                        cur = dir.parent();
                     }
                 }
             }
@@ -3672,47 +5222,41 @@ impl WorktreeRestoreSnapshot {
                 mode,
             } = &self.entries[idx]
             {
-                let abs = self.workdir.join(rel_path);
-                let already_matches = fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
-                    if !(meta.is_dir() && !meta.file_type().is_symlink()) {
-                        return false;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        (meta.permissions().mode() & 0o7777) == (*mode & 0o7777)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        true
-                    }
-                });
-                if already_matches {
-                    continue;
-                }
-                if let Ok(meta) = fs::symlink_metadata(&abs)
-                    && !(meta.is_dir() && !meta.file_type().is_symlink())
-                    && let Err(err) = fs::remove_file(&abs)
-                {
-                    conflicts.push(format!(
-                        "failed to clear '{}' before restoring directory during worktree rollback: {err}",
-                        rel_path.display()
-                    ));
-                    continue;
-                }
-                if let Err(err) = fs::create_dir_all(&abs) {
-                    conflicts.push(format!(
-                        "failed to restore directory '{}' during worktree rollback: {err}",
-                        rel_path.display()
-                    ));
-                    continue;
-                }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(err) = fs::set_permissions(&abs, fs::Permissions::from_mode(*mode)) {
+                    use std::os::fd::AsRawFd;
+
+                    if let Err(err) =
+                        restore_empty_dir_nofollow(self.workdir_root.as_raw_fd(), rel_path, *mode)
+                    {
                         conflicts.push(format!(
-                            "failed to restore permissions for directory '{}' during worktree rollback: {err}",
+                            "failed to restore directory '{}' during worktree rollback: {err}",
+                            rel_path.display()
+                        ));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let abs = self.workdir.join(rel_path);
+                    let already_matches = fs::symlink_metadata(&abs)
+                        .ok()
+                        .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+                    if already_matches {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(&abs)
+                        && !(meta.is_dir() && !meta.file_type().is_symlink())
+                        && let Err(err) = fs::remove_file(&abs)
+                    {
+                        conflicts.push(format!(
+                            "failed to clear '{}' before restoring directory during worktree rollback: {err}",
+                            rel_path.display()
+                        ));
+                        continue;
+                    }
+                    if let Err(err) = fs::create_dir_all(&abs) {
+                        conflicts.push(format!(
+                            "failed to restore directory '{}' during worktree rollback: {err}",
                             rel_path.display()
                         ));
                     }
@@ -3733,69 +5277,93 @@ impl WorktreeRestoreSnapshot {
                     mode,
                     modified,
                 } => {
-                    let abs = self.workdir.join(rel_path);
-                    if worktree_file_matches_backup(
-                        &abs,
-                        backup_file,
-                        #[cfg(unix)]
-                        *mode,
-                    ) {
-                        continue;
-                    }
-                    if let Some(parent) = abs.parent()
-                        && let Err(err) = fs::create_dir_all(parent)
+                    #[cfg(unix)]
                     {
-                        conflicts.push(format!(
-                            "failed to recreate parent directory for '{}' during worktree rollback: {err}",
-                            rel_path.display()
-                        ));
-                        continue;
-                    }
-                    if let Ok(meta) = fs::symlink_metadata(&abs) {
-                        let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                            fs::remove_dir(&abs)
-                        } else {
-                            fs::remove_file(&abs)
+                        use std::os::fd::AsRawFd;
+
+                        if worktree_file_matches_backup_nofollow(
+                            self.workdir_root.as_raw_fd(),
+                            rel_path,
+                            backup_file,
+                            *mode,
+                        ) {
+                            continue;
+                        }
+                        let mut reader = match fs::File::open(backup_file) {
+                            Ok(file) => file,
+                            Err(err) => {
+                                conflicts.push(format!(
+                                    "failed to open backup for '{}' during worktree rollback: {err}",
+                                    rel_path.display()
+                                ));
+                                continue;
+                            }
                         };
-                        if let Err(err) = clear_res
-                            && err.kind() != io::ErrorKind::NotFound
+                        if let Err(err) = write_worktree_file_atomic_nofollow_reader(
+                            self.workdir_root.as_raw_fd(),
+                            rel_path,
+                            &mut reader,
+                            false,
+                            Some(*mode),
+                            *modified,
+                            true,
+                        ) {
+                            conflicts.push(format!(
+                                "failed to restore file '{}' during worktree rollback: {}",
+                                rel_path.display(),
+                                err.message()
+                            ));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let abs = self.workdir.join(rel_path);
+                        if worktree_file_matches_backup(&abs, backup_file) {
+                            continue;
+                        }
+                        if let Some(parent) = abs.parent()
+                            && let Err(err) = fs::create_dir_all(parent)
                         {
                             conflicts.push(format!(
-                                "failed to clear '{}' before restoring file during worktree rollback: {err}",
+                                "failed to recreate parent directory for '{}' during worktree rollback: {err}",
                                 rel_path.display()
                             ));
                             continue;
                         }
-                    }
-                    let move_res = match fs::rename(backup_file, &abs) {
-                        Ok(()) => Ok(()),
-                        Err(err) if is_checkout_cross_device_link(&err) => {
-                            fs::copy(backup_file, &abs).map(|_| ())
+                        if let Ok(meta) = fs::symlink_metadata(&abs) {
+                            let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
+                                fs::remove_dir(&abs)
+                            } else {
+                                fs::remove_file(&abs)
+                            };
+                            if let Err(err) = clear_res
+                                && err.kind() != io::ErrorKind::NotFound
+                            {
+                                conflicts.push(format!(
+                                    "failed to clear '{}' before restoring file during worktree rollback: {err}",
+                                    rel_path.display()
+                                ));
+                                continue;
+                            }
                         }
-                        Err(err) => Err(err),
-                    };
-                    if let Err(err) = move_res {
-                        conflicts.push(format!(
-                            "failed to restore file '{}' during worktree rollback: {err}",
-                            rel_path.display()
-                        ));
-                        continue;
-                    }
-                    if let Some(mtime) = modified
-                        && let Ok(file) = fs::OpenOptions::new().write(true).open(&abs)
-                    {
-                        let _ = file.set_modified(*mtime);
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Err(err) =
-                            fs::set_permissions(&abs, fs::Permissions::from_mode(*mode))
-                        {
+                        let move_res = match fs::rename(backup_file, &abs) {
+                            Ok(()) => Ok(()),
+                            Err(err) if is_checkout_cross_device_link(&err) => {
+                                fs::copy(backup_file, &abs).map(|_| ())
+                            }
+                            Err(err) => Err(err),
+                        };
+                        if let Err(err) = move_res {
                             conflicts.push(format!(
-                                "failed to restore permissions for '{}' during worktree rollback: {err}",
+                                "failed to restore file '{}' during worktree rollback: {err}",
                                 rel_path.display()
                             ));
+                            continue;
+                        }
+                        if let Some(mtime) = modified
+                            && let Ok(file) = fs::OpenOptions::new().write(true).open(&abs)
+                        {
+                            let _ = file.set_modified(*mtime);
                         }
                     }
                 }
@@ -3805,69 +5373,86 @@ impl WorktreeRestoreSnapshot {
                     #[cfg(windows)]
                     is_dir,
                 } => {
-                    let abs = self.workdir.join(rel_path);
-                    let already_matches = fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
-                        meta.file_type().is_symlink()
-                            && fs::read_link(&abs).ok().as_deref() == Some(target.as_path())
-                    });
-                    if already_matches {
-                        continue;
-                    }
-                    if let Some(parent) = abs.parent()
-                        && let Err(err) = fs::create_dir_all(parent)
+                    #[cfg(unix)]
                     {
-                        conflicts.push(format!(
-                            "failed to recreate parent directory for symlink '{}' during worktree rollback: {err}",
-                            rel_path.display()
-                        ));
-                        continue;
+                        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+
+                        if worktree_symlink_matches_nofollow(
+                            self.workdir_root.as_raw_fd(),
+                            rel_path,
+                            target,
+                        ) {
+                            continue;
+                        }
+                        if let Err(err) = write_worktree_symlink_atomic_nofollow(
+                            self.workdir_root.as_raw_fd(),
+                            rel_path,
+                            target.as_os_str().as_bytes(),
+                        ) {
+                            conflicts.push(format!(
+                                "failed to restore symlink '{}' during worktree rollback: {}",
+                                rel_path.display(),
+                                err.message()
+                            ));
+                        }
                     }
-                    if let Ok(meta) = fs::symlink_metadata(&abs) {
-                        let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                            fs::remove_dir(&abs)
-                        } else {
-                            fs::remove_file(&abs)
-                        };
-                        if let Err(err) = clear_res
-                            && err.kind() != io::ErrorKind::NotFound
+                    #[cfg(not(unix))]
+                    {
+                        let abs = self.workdir.join(rel_path);
+                        let already_matches = fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
+                            meta.file_type().is_symlink()
+                                && fs::read_link(&abs).ok().as_deref() == Some(target.as_path())
+                        });
+                        if already_matches {
+                            continue;
+                        }
+                        if let Some(parent) = abs.parent()
+                            && let Err(err) = fs::create_dir_all(parent)
                         {
                             conflicts.push(format!(
-                                "failed to clear '{}' before restoring symlink during worktree rollback: {err}",
+                                "failed to recreate parent directory for symlink '{}' during worktree rollback: {err}",
                                 rel_path.display()
                             ));
                             continue;
                         }
-                    }
-                    #[cfg(unix)]
-                    {
-                        if let Err(err) = std::os::unix::fs::symlink(target, &abs) {
+                        if let Ok(meta) = fs::symlink_metadata(&abs) {
+                            let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
+                                fs::remove_dir(&abs)
+                            } else {
+                                fs::remove_file(&abs)
+                            };
+                            if let Err(err) = clear_res
+                                && err.kind() != io::ErrorKind::NotFound
+                            {
+                                conflicts.push(format!(
+                                    "failed to clear '{}' before restoring symlink during worktree rollback: {err}",
+                                    rel_path.display()
+                                ));
+                                continue;
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let res = if *is_dir {
+                                std::os::windows::fs::symlink_dir(target, &abs)
+                            } else {
+                                std::os::windows::fs::symlink_file(target, &abs)
+                            };
+                            if let Err(err) = res {
+                                conflicts.push(format!(
+                                    "failed to restore symlink '{}' during worktree rollback: {err}",
+                                    rel_path.display()
+                                ));
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = target;
                             conflicts.push(format!(
-                                "failed to restore symlink '{}' during worktree rollback: {err}",
+                                "symlink rollback is unsupported on this platform for '{}'",
                                 rel_path.display()
                             ));
                         }
-                    }
-                    #[cfg(windows)]
-                    {
-                        let res = if *is_dir {
-                            std::os::windows::fs::symlink_dir(target, &abs)
-                        } else {
-                            std::os::windows::fs::symlink_file(target, &abs)
-                        };
-                        if let Err(err) = res {
-                            conflicts.push(format!(
-                                "failed to restore symlink '{}' during worktree rollback: {err}",
-                                rel_path.display()
-                            ));
-                        }
-                    }
-                    #[cfg(not(any(unix, windows)))]
-                    {
-                        let _ = target;
-                        conflicts.push(format!(
-                            "symlink rollback is unsupported on this platform for '{}'",
-                            rel_path.display()
-                        ));
                     }
                 }
             }
@@ -3909,17 +5494,49 @@ impl WorktreeRestoreSnapshot {
     }
 }
 
-async fn restore_to_commit_rollback_safe(
+#[cfg(not(unix))]
+fn has_non_dir_or_symlink_ancestor(workdir: &std::path::Path, rel_path: &std::path::Path) -> bool {
+    let mut components = rel_path.components().peekable();
+    let mut cursor = workdir.to_path_buf();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        match comp {
+            std::path::Component::Normal(part) => {
+                cursor.push(part);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => return true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+                    Err(_) => return true,
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+async fn restore_to_commit_rollback_safe_with_options(
     target_commit: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
     output: &OutputConfig,
 ) -> Result<(), Box<(CheckoutError, Vec<String>)>> {
     Box::pin(async move {
-        let mut snapshot = WorktreeRestoreSnapshot::capture_and_preflight(target_commit)
-            .await
-            .map_err(|err| Box::new((err, Vec::new())))?;
-        if let Err(err) = switch::restore_to_commit(target_commit, output)
-            .await
-            .map_err(map_switch_error)
+        let mut snapshot = WorktreeRestoreSnapshot::capture_and_preflight_with_options(
+            target_commit,
+            force,
+            preserve_paths,
+        )
+        .await
+        .map_err(|err| Box::new((err, Vec::new())))?;
+        if let Err(err) =
+            switch::restore_to_commit_with_options(target_commit, force, preserve_paths, output)
+                .await
+                .map_err(map_switch_error)
         {
             let wt_conflicts = snapshot.rollback();
             return Err(Box::new((err, wt_conflicts)));
@@ -3929,11 +5546,33 @@ async fn restore_to_commit_rollback_safe(
     .await
 }
 
+#[cfg(test)]
 async fn create_and_switch_new_branch(
     new_branch: &str,
     start_point: Option<String>,
     planned_tracking: Option<&branch::PlannedBranchUpstream>,
     output: &OutputConfig,
+) -> Result<ObjectHash, CheckoutError> {
+    let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
+    let empty_preserve = HashSet::new();
+    create_and_switch_new_branch_with_options(
+        new_branch,
+        target_commit,
+        planned_tracking,
+        output,
+        false,
+        &empty_preserve,
+    )
+    .await
+}
+
+async fn create_and_switch_new_branch_with_options(
+    new_branch: &str,
+    target_commit: ObjectHash,
+    planned_tracking: Option<&branch::PlannedBranchUpstream>,
+    output: &OutputConfig,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
 ) -> Result<ObjectHash, CheckoutError> {
     Box::pin(async move {
         if !branch::is_valid_git_branch_name(new_branch) {
@@ -3995,7 +5634,6 @@ async fn create_and_switch_new_branch(
             ));
         }
 
-        let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
         let nav_state = if !same_branch {
             Some(
                 switch::current_checkout_navigation_state()
@@ -4011,9 +5649,13 @@ async fn create_and_switch_new_branch(
         switch::guard_target_tree_case(&target_commit)
             .await
             .map_err(|err| map_switch_error(switch::SwitchError::CaseCollision(err)))?;
-        restore::preflight_worktree_restore_to_commit(&target_commit)
-            .await
-            .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
+        restore::preflight_worktree_restore_to_commit_with_options(
+            &target_commit,
+            force,
+            preserve_paths,
+        )
+        .await
+        .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
 
         let mut prior_upstream = None;
         let mut ref_mutated = false;
@@ -4072,7 +5714,10 @@ async fn create_and_switch_new_branch(
         // the branch-attach lock before materializing the working tree and index.
         drop(attach_lock);
 
-        if let Err(boxed) = restore_to_commit_rollback_safe(target_commit, output).await {
+        if let Err(boxed) =
+            restore_to_commit_rollback_safe_with_options(target_commit, force, preserve_paths, output)
+                .await
+        {
             let (err, wt_rollback_conflicts) = *boxed;
             let mut rollback = rollback_branch_mutation(
                 &previous_head,
@@ -4123,11 +5768,32 @@ async fn resolve_checkout_create_startpoint(
     Ok(commit_id)
 }
 
+#[cfg(test)]
 async fn reset_and_switch_branch(
     branch_name: &str,
     target_commit: ObjectHash,
     planned_tracking: Option<&branch::PlannedBranchUpstream>,
     output: &OutputConfig,
+) -> Result<ObjectHash, CheckoutError> {
+    let empty_preserve = HashSet::new();
+    reset_and_switch_branch_with_options(
+        branch_name,
+        target_commit,
+        planned_tracking,
+        output,
+        false,
+        &empty_preserve,
+    )
+    .await
+}
+
+async fn reset_and_switch_branch_with_options(
+    branch_name: &str,
+    target_commit: ObjectHash,
+    planned_tracking: Option<&branch::PlannedBranchUpstream>,
+    output: &OutputConfig,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
 ) -> Result<ObjectHash, CheckoutError> {
     Box::pin(async move {
         if !branch::is_valid_git_branch_name(branch_name) {
@@ -4187,9 +5853,13 @@ async fn reset_and_switch_branch(
         switch::guard_target_tree_case(&target_commit)
             .await
             .map_err(|err| map_switch_error(switch::SwitchError::CaseCollision(err)))?;
-        restore::preflight_worktree_restore_to_commit(&target_commit)
-            .await
-            .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
+        restore::preflight_worktree_restore_to_commit_with_options(
+            &target_commit,
+            force,
+            preserve_paths,
+        )
+        .await
+        .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
 
         let mut prior_upstream = None;
         let mut ref_mutated = false;
@@ -4241,7 +5911,10 @@ async fn reset_and_switch_branch(
         // the branch-attach lock before restoring the working tree and index.
         drop(attach_lock);
 
-        if let Err(boxed) = restore_to_commit_rollback_safe(target_commit, output).await {
+        if let Err(boxed) =
+            restore_to_commit_rollback_safe_with_options(target_commit, force, preserve_paths, output)
+                .await
+        {
             let (err, wt_rollback_conflicts) = *boxed;
             let mut rollback = rollback_branch_mutation(
                 &previous_head,
@@ -4260,45 +5933,1686 @@ async fn reset_and_switch_branch(
     .await
 }
 
-async fn get_remote(branch_name: &str, output: &OutputConfig) -> Result<ObjectHash, CheckoutError> {
-    let remote_branch_name: String = format!("origin/{branch_name}");
-    let child_output = silent_child_output(output);
-
-    create_and_switch_new_branch(branch_name, None, None, &child_output)
+/// Retarget unborn `HEAD` to `new_branch` for `checkout -b`/`-B` when the
+/// repository has no commits yet (`CSR-16`, #718), keeping the index and
+/// working tree untouched and creating no branch ref.
+async fn switch_unborn_head_for_checkout_create(
+    new_branch: &str,
+    allow_existing_check: bool,
+) -> Result<(), CheckoutError> {
+    if !branch::is_valid_git_branch_name(new_branch) {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!("'{new_branch}' is not a valid branch name"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "branch names cannot contain spaces, '..', '@{', or control characters.",
+                ),
+        ));
+    }
+    if is_ai_managed_branch(new_branch) {
+        return Err(CheckoutError::CreatingBranchBlocked(new_branch.to_string()));
+    }
+    let existing = Branch::find_branch_result(new_branch, None)
         .await
-        .map_err(|err| wrap_remote_proxy_error("create local tracking branch", err))?;
-    // Set branch upstream
-    branch::set_upstream_safe_with_output(branch_name, &remote_branch_name, &child_output)
+        .map_err(|error| map_checkout_branch_store_error("resolve branch", error))?;
+    if existing.is_some() {
+        let message = if allow_existing_check {
+            format!("cannot reset existing branch '{new_branch}' to an unborn HEAD")
+        } else {
+            format!("a branch named '{new_branch}' already exists")
+        };
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(message).with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    }
+    if let Some(conflicting) = Branch::find_df_conflict_result(new_branch, None, None)
         .await
-        .map_err(|err| CheckoutError::RemoteSyncFailed {
-            stage: "set upstream",
-            source: Box::new(err),
-        })?;
-    // Synchronous branches
-    // Use the pull command to update the local branch with the latest changes from the remote branch
-    pull::execute_safe(pull::PullArgs::make(None, None), &child_output)
+        .map_err(|error| map_checkout_branch_store_error("check branch namespace", error))?
+    {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "cannot lock ref 'refs/heads/{new_branch}': 'refs/heads/{conflicting}' exists; cannot create 'refs/heads/{new_branch}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(128),
+        ));
+    }
+    let attach_lock = acquire_checkout_branch_attach_lock()?;
+    let previous_head = Head::current_result()
         .await
-        .map_err(|err| CheckoutError::RemoteSyncFailed {
-            stage: "pull from remote",
-            source: Box::new(err),
-        })?;
-    Head::current_commit_result()
+        .map_err(|error| map_checkout_branch_store_error("resolve HEAD", error))?;
+    let same_branch = matches!(&previous_head, Head::Branch(current) if current == new_branch);
+    ensure_branch_claimable_under_attach_lock(new_branch, same_branch, true, &attach_lock).await?;
+    switch::switch_head_to_unborn_branch(new_branch, switch::NavigationCommand::Checkout)
         .await
-        .map_err(|error| map_checkout_branch_store_error("resolve checkout result", error))?
-        .ok_or(CheckoutError::RemoteHeadMissing)
+        .map_err(map_switch_error)?;
+    drop(attach_lock);
+    Ok(())
 }
 
-/// Converts a [`CheckoutError`] surfaced by the local-creation step of remote tracking
-/// into a [`CheckoutError::RemoteSyncFailed`] envelope so downstream callers see a single
-/// proxy-error variant regardless of which sub-step failed.
-fn wrap_remote_proxy_error(stage: &'static str, err: CheckoutError) -> CheckoutError {
-    match err {
-        already @ CheckoutError::RemoteSyncFailed { .. } => already,
-        other => CheckoutError::RemoteSyncFailed {
-            stage,
-            source: Box::new(CliError::from(other)),
-        },
+/// `checkout --orphan <orphan_branch> <start_point>` (`CSR-15`, `CSR-15a`):
+/// validates the target branch name, resolves `<start_point>`, checks for
+/// dirty/untracked conflicts, materializes `<start_point>` into the working
+/// tree and index with full rollback protection, and then switches `HEAD` to
+/// the unborn `<orphan_branch>`.
+async fn checkout_orphan_with_start_point(
+    orphan_branch: String,
+    start_point: String,
+    previous_branch: Option<String>,
+    previous_commit: Option<String>,
+    force: bool,
+    output: &OutputConfig,
+) -> Result<CheckoutOutput, CheckoutError> {
+    if !branch::is_valid_git_branch_name(&orphan_branch) {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!("'{orphan_branch}' is not a valid branch name"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "branch names cannot contain spaces, '..', '@{', or control characters.",
+                ),
+        ));
     }
+    if is_ai_managed_branch(&orphan_branch) {
+        return Err(CheckoutError::CreatingBranchBlocked(orphan_branch));
+    }
+    if Branch::find_branch_result(&orphan_branch, None)
+        .await
+        .map_err(|error| map_checkout_branch_store_error("resolve branch", error))?
+        .is_some()
+    {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!("a branch named '{orphan_branch}' already exists"))
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_hint("delete it first or choose a different name."),
+        ));
+    }
+    if let Some(conflicting) = Branch::find_df_conflict_result(&orphan_branch, None, None)
+        .await
+        .map_err(|error| map_checkout_branch_store_error("check branch namespace", error))?
+    {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "cannot lock ref 'refs/heads/{orphan_branch}': 'refs/heads/{conflicting}' exists; cannot create 'refs/heads/{orphan_branch}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(128),
+        ));
+    }
+    if previous_branch.as_deref() == Some(orphan_branch.as_str()) {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "cannot create orphan from the currently checked-out branch '{orphan_branch}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    }
+    ensure_branch_not_checked_out_elsewhere(&orphan_branch, false).await?;
+
+    let target_commit = resolve_checkout_create_startpoint(Some(&start_point)).await?;
+    let plan = map_switch_preflight_plan(
+        switch::ensure_switch_clean_or_force_with_plan(force, target_commit, output).await,
+    )?;
+    switch::guard_target_tree_case(&target_commit)
+        .await
+        .map_err(|err| map_switch_error(switch::SwitchError::CaseCollision(err)))?;
+    restore::preflight_worktree_restore_to_commit_with_options(
+        &target_commit,
+        force,
+        &plan.preserve_paths,
+    )
+    .await
+    .map_err(|err| CheckoutError::DelegatedCli(CliError::from(err)))?;
+
+    let mut snapshot = WorktreeRestoreSnapshot::capture_and_preflight_with_options(
+        target_commit,
+        force,
+        &plan.preserve_paths,
+    )
+    .await?;
+
+    let child_output = silent_child_output(output);
+    if let Err(err) = switch::restore_to_commit_with_options(
+        target_commit,
+        force,
+        &plan.preserve_paths,
+        &child_output,
+    )
+    .await
+    .map_err(map_switch_error)
+    {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    // CSR-15a AC5: debug-only fault injection point immediately after the
+    // index has been updated and before unborn HEAD is published.
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+        && std::env::var("LIBRA_TEST_CHECKOUT_ORPHAN_FAIL_AFTER_INDEX").is_ok_and(|v| v == "1")
+    {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        let err = CheckoutError::DelegatedCli(
+            CliError::fatal("injected checkout --orphan failure after index write")
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    if let Err(err) =
+        switch::switch_head_to_unborn_branch(&orphan_branch, switch::NavigationCommand::Checkout)
+            .await
+            .map_err(map_switch_error)
+    {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    Ok(CheckoutOutput {
+        action: "create".to_string(),
+        previous_branch,
+        previous_commit,
+        branch: Some(orphan_branch),
+        commit: None,
+        short_commit: None,
+        switched: true,
+        created: true,
+        pulled: false,
+        already_on: false,
+        detached: false,
+        tracking: None,
+        tracking_status: None,
+        restore: None,
+    })
+}
+
+const MAX_CHECKOUT_MERGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CHECKOUT_MERGE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECKOUT_MERGE_IN_MEMORY_BYTES: u64 = 4 * 1024 * 1024;
+
+static CHECKOUT_MERGE_SPOOL_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct CheckoutMergeBudget {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    used_total_bytes: u64,
+}
+
+impl CheckoutMergeBudget {
+    fn new(max_file_bytes: u64, max_total_bytes: u64) -> Self {
+        Self {
+            max_file_bytes,
+            max_total_bytes,
+            used_total_bytes: 0,
+        }
+    }
+
+    fn from_defaults() -> Self {
+        #[cfg(debug_assertions)]
+        if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1") {
+            let max_file = std::env::var("LIBRA_TEST_CHECKOUT_MERGE_MAX_FILE_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(MAX_CHECKOUT_MERGE_FILE_BYTES);
+            let max_total = std::env::var("LIBRA_TEST_CHECKOUT_MERGE_MAX_TOTAL_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(MAX_CHECKOUT_MERGE_TOTAL_BYTES);
+            return Self::new(max_file, max_total);
+        }
+        Self::new(
+            MAX_CHECKOUT_MERGE_FILE_BYTES,
+            MAX_CHECKOUT_MERGE_TOTAL_BYTES,
+        )
+    }
+
+    fn remaining(&self) -> u64 {
+        self.max_total_bytes.saturating_sub(self.used_total_bytes)
+    }
+
+    fn max_allowed_for_next(&self) -> u64 {
+        self.max_file_bytes.min(self.remaining())
+    }
+
+    fn check_next(
+        &self,
+        bytes: u64,
+        rel_path: &std::path::Path,
+        label: &str,
+    ) -> Result<(), CheckoutError> {
+        if bytes > self.max_file_bytes {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "checkout --merge refused: {label} '{}' ({bytes} bytes) exceeds per-file limit of {} bytes",
+                    rel_path.display(),
+                    self.max_file_bytes
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        if self.used_total_bytes.saturating_add(bytes) > self.max_total_bytes {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "checkout --merge refused: {label} '{}' ({bytes} bytes) exceeds aggregate byte limit of {} bytes",
+                    rel_path.display(),
+                    self.max_total_bytes
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve(
+        &mut self,
+        bytes: u64,
+        rel_path: &std::path::Path,
+        label: &str,
+    ) -> Result<(), CheckoutError> {
+        self.check_next(bytes, rel_path, label)?;
+        self.used_total_bytes = self.used_total_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64) {
+        self.used_total_bytes = self.used_total_bytes.saturating_sub(bytes);
+    }
+
+    fn reconcile(
+        &mut self,
+        reserved: u64,
+        actual: u64,
+        rel_path: &std::path::Path,
+        label: &str,
+    ) -> Result<(), CheckoutError> {
+        let base_used = self.used_total_bytes.saturating_sub(reserved);
+        if actual > self.max_file_bytes {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "checkout --merge refused: {label} '{}' ({actual} bytes) exceeds per-file limit of {} bytes",
+                    rel_path.display(),
+                    self.max_file_bytes
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        if base_used.saturating_add(actual) > self.max_total_bytes {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "checkout --merge refused: {label} '{}' ({actual} bytes) exceeds aggregate byte limit of {} bytes",
+                    rel_path.display(),
+                    self.max_total_bytes
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        self.used_total_bytes = base_used.saturating_add(actual);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum PendingPayload {
+    Inline(Vec<u8>),
+    SpoolFile { path: PathBuf, len: u64 },
+    BlobRef { hash: ObjectHash, expected_len: u64 },
+}
+
+impl PendingPayload {
+    fn materialize_bytes(
+        &self,
+        storage: &crate::utils::client_storage::ClientStorage,
+        rel_path: &std::path::Path,
+        label: &str,
+    ) -> Result<Vec<u8>, CheckoutError> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.clone()),
+            Self::SpoolFile { path, len } => {
+                use std::io::Read as _;
+
+                let file = std::fs::File::open(path).map_err(|err| {
+                    CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "failed to open spooled merge payload for '{}': {err}",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    )
+                })?;
+                let mut out =
+                    Vec::with_capacity(usize::try_from(*len).unwrap_or(0).min(1024 * 1024));
+                file.take(len.saturating_add(1))
+                    .read_to_end(&mut out)
+                    .map_err(|err| {
+                        CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to read spooled merge payload for '{}': {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    })?;
+                if out.len() as u64 > *len {
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "spooled merge payload for '{}' grew unexpectedly",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+                Ok(out)
+            }
+            Self::BlobRef { hash, expected_len } => {
+                load_blob_bytes_with_limit(storage, hash, *expected_len, rel_path, label)
+            }
+        }
+    }
+}
+
+struct CheckoutMergeSpool {
+    storage_dir: PathBuf,
+    spool_dir: Option<PathBuf>,
+    next_id: usize,
+    in_memory_bytes: u64,
+    max_in_memory_bytes: u64,
+}
+
+impl CheckoutMergeSpool {
+    fn new(storage_dir: PathBuf, max_in_memory_bytes: u64) -> Self {
+        Self {
+            storage_dir,
+            spool_dir: None,
+            next_id: 0,
+            in_memory_bytes: 0,
+            max_in_memory_bytes,
+        }
+    }
+
+    fn from_defaults(storage_dir: PathBuf) -> Self {
+        #[cfg(debug_assertions)]
+        if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+            && let Some(limit) = std::env::var("LIBRA_TEST_CHECKOUT_MERGE_IN_MEMORY_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            return Self::new(storage_dir, limit);
+        }
+        Self::new(storage_dir, MAX_CHECKOUT_MERGE_IN_MEMORY_BYTES)
+    }
+
+    fn store(&mut self, bytes: Vec<u8>) -> Result<PendingPayload, CheckoutError> {
+        use std::io::Write as _;
+
+        let len = bytes.len() as u64;
+        if self.in_memory_bytes.saturating_add(len) <= self.max_in_memory_bytes {
+            self.in_memory_bytes = self.in_memory_bytes.saturating_add(len);
+            return Ok(PendingPayload::Inline(bytes));
+        }
+
+        let dir = match self.spool_dir {
+            Some(ref dir) => dir.clone(),
+            None => {
+                let dir = create_private_tmp_dir(
+                    &self.storage_dir.join("tmp"),
+                    "checkout-merge-spool",
+                    &CHECKOUT_MERGE_SPOOL_SEQ,
+                )
+                .map_err(|err| {
+                    CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "failed to create checkout merge spool directory: {err}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                    )
+                })?;
+                self.spool_dir = Some(dir.clone());
+                dir
+            }
+        };
+
+        let path = dir.join(format!("{:08}.bin", self.next_id));
+        self.next_id += 1;
+        let mut file = create_private_tmp_file(&path).map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to create checkout merge spool file: {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+        file.write_all(&bytes)
+            .and_then(|()| file.flush())
+            .map_err(|err| {
+                CheckoutError::DelegatedCli(
+                    CliError::fatal(format!("failed to write checkout merge spool file: {err}"))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                )
+            })?;
+        Ok(PendingPayload::SpoolFile { path, len })
+    }
+}
+
+impl Drop for CheckoutMergeSpool {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.spool_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn load_blob_bytes_with_limit(
+    storage: &crate::utils::client_storage::ClientStorage,
+    hash: &ObjectHash,
+    limit: u64,
+    rel_path: &std::path::Path,
+    label: &str,
+) -> Result<Vec<u8>, CheckoutError> {
+    use git_internal::internal::object::types::ObjectType;
+
+    let resolved = libra_core::internal::replace::resolve(*hash);
+    if let Ok(Some(size)) = storage.decoded_object_size(&resolved)
+        && size > limit
+    {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "checkout --merge refused: {label} '{}' ({size} bytes) exceeds allowed byte limit of {limit} bytes",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        ));
+    }
+    let (data, obj_type) = storage
+        .get_typed_with_limit(&resolved, limit)
+        .map_err(|err| match err {
+            git_internal::errors::GitError::InvalidObjectInfo(msg) if msg.contains("exceeds") => {
+                CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "checkout --merge refused: {label} '{}' exceeds allowed byte limit of {limit} bytes",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+            _ => CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadObject)),
+        })?;
+    if obj_type != ObjectType::Blob {
+        return Err(CheckoutError::DelegatedCli(CliError::from(
+            restore::RestoreError::ReadObject,
+        )));
+    }
+    Ok(data)
+}
+
+fn load_blob_bytes_checked(
+    storage: &crate::utils::client_storage::ClientStorage,
+    hash: &ObjectHash,
+    budget: &mut CheckoutMergeBudget,
+    rel_path: &std::path::Path,
+    label: &str,
+) -> Result<Vec<u8>, CheckoutError> {
+    let resolved = libra_core::internal::replace::resolve(*hash);
+    let pre_reserved = match storage.decoded_object_size(&resolved) {
+        Ok(Some(size)) => {
+            budget.reserve(size, rel_path, label)?;
+            size
+        }
+        Ok(None) | Err(_) => 0,
+    };
+    let limit = budget
+        .max_file_bytes
+        .min(pre_reserved.saturating_add(budget.remaining()));
+    let bytes = match load_blob_bytes_with_limit(storage, hash, limit, rel_path, label) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            budget.release(pre_reserved);
+            return Err(err);
+        }
+    };
+    let actual_len = bytes.len() as u64;
+    if let Err(err) = budget.reconcile(pre_reserved, actual_len, rel_path, label) {
+        budget.release(pre_reserved);
+        return Err(err);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+enum LocalWorktreeRead {
+    Missing,
+    Regular(Vec<u8>),
+    Symlink(Vec<u8>),
+}
+
+#[cfg(unix)]
+fn read_worktree_local_entry_nofollow_bounded(
+    workdir_fd: std::os::fd::RawFd,
+    rel_path: &std::path::Path,
+    budget: &mut CheckoutMergeBudget,
+    allow_symlink_leaf: bool,
+) -> Result<LocalWorktreeRead, CheckoutError> {
+    use std::{
+        fs,
+        io::{self, Read as _},
+        os::fd::{AsRawFd, FromRawFd},
+    };
+
+    let (parent_fd, c_leaf) = match open_worktree_parent_fd_from_root(workdir_fd, rel_path, false) {
+        Ok(pair) => pair,
+        Err(WalkParentError::NotFound) => return Ok(LocalWorktreeRead::Missing),
+        Err(WalkParentError::SymlinkAncestor) => {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "refusing to read local file '{}' through symbolic link ancestor for merge checkout",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        Err(WalkParentError::NotDirectory) => {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "refusing to read local file '{}' through non-directory ancestor for merge checkout",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+        Err(WalkParentError::InvalidPath(err) | WalkParentError::Io(err)) => {
+            return Err(CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "failed to inspect local file '{}' for merge checkout: {err}",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+    };
+
+    // SAFETY: `parent_fd` is pinned with `O_DIRECTORY | O_NOFOLLOW` and `c_leaf` is a CString.
+    // `O_NOFOLLOW | O_NONBLOCK` never follows a symlink and never blocks on a FIFO/device.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(LocalWorktreeRead::Missing);
+        }
+        if is_symlink_open_errno(&err) {
+            if !allow_symlink_leaf {
+                return Err(CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "refusing to read symbolic link '{}' for merge checkout",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                ));
+            }
+            let max_bytes = budget.max_allowed_for_next();
+            let target = readlinkat_bounded(parent_fd.as_raw_fd(), &c_leaf, max_bytes).map_err(
+                |read_err| {
+                    CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "failed to read local symlink '{}' for merge checkout: {read_err}",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    )
+                },
+            )?;
+            budget.reserve(target.len() as u64, rel_path, "local symlink")?;
+            return Ok(LocalWorktreeRead::Symlink(target));
+        }
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "failed to open local file '{}' for merge checkout: {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        ));
+    }
+
+    // SAFETY: `raw_fd` is a newly opened file descriptor.
+    let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let st = fstat_fd(file.as_raw_fd()).map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "failed to stat local file '{}' for merge checkout: {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "refusing to read non-regular file '{}' for merge checkout",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        ));
+    }
+
+    let declared_len = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    budget.check_next(declared_len, rel_path, "local file")?;
+    clear_fd_nonblock(file.as_raw_fd()).map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!(
+                "failed to configure local file '{}' for merge checkout: {err}",
+                rel_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+
+    let max_bytes = budget.max_allowed_for_next();
+    let cap = usize::try_from(declared_len)
+        .unwrap_or(0)
+        .min(usize::try_from(max_bytes).unwrap_or(usize::MAX))
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let read_limit = max_bytes.saturating_add(1);
+    (&mut file)
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "failed to read local file '{}' for merge checkout: {err}",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+    budget.reserve(bytes.len() as u64, rel_path, "local file")?;
+    Ok(LocalWorktreeRead::Regular(bytes))
+}
+
+#[cfg(unix)]
+fn precheck_checkout_merge_worktree_paths_unix(
+    workdir_fd: std::os::fd::RawFd,
+    all_paths: &std::collections::BTreeSet<PathBuf>,
+    head_tree: &std::collections::HashMap<
+        PathBuf,
+        (
+            ObjectHash,
+            git_internal::internal::object::tree::TreeItemMode,
+        ),
+    >,
+    target_tree: &std::collections::HashMap<
+        PathBuf,
+        (
+            ObjectHash,
+            git_internal::internal::object::tree::TreeItemMode,
+        ),
+    >,
+) -> Result<(), CheckoutError> {
+    use std::{
+        io,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    use git_internal::internal::object::tree::TreeItemMode;
+
+    for rel_path in all_paths {
+        let (parents, c_leaf) = split_safe_worktree_components_unix(rel_path).map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!(
+                    "refusing invalid worktree path '{}' for merge checkout: {err}",
+                    rel_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+
+        let mut dir_fd = dup_fd_cloexec(workdir_fd).map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to duplicate worktree fd: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+        let mut cur_rel = PathBuf::new();
+        let mut skip_leaf = false;
+        for parent in &parents {
+            cur_rel.push(std::ffi::OsStr::from_bytes(parent.as_bytes()));
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: `dir_fd` is a pinned directory fd and `parent` is a single component.
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    skip_leaf = true;
+                    break;
+                }
+                let is_symlink = is_symlink_open_errno(&err)
+                    || (err.raw_os_error() == Some(libc::ENOTDIR)
+                        && fstatat_nofollow(dir_fd.as_raw_fd(), parent)
+                            .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK));
+                if is_symlink {
+                    // Allow a tracked symlink scheduled to be removed before
+                    // creating a directory in its place; refuse every other
+                    // symlink ancestor fail-closed.
+                    let replacing_tracked_symlink =
+                        matches!(head_tree.get(&cur_rel), Some((_, TreeItemMode::Link)))
+                            && !target_tree.contains_key(&cur_rel);
+                    if replacing_tracked_symlink {
+                        skip_leaf = true;
+                        break;
+                    }
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "refusing to traverse symbolic link ancestor '{}' for merge checkout",
+                            cur_rel.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                    ));
+                }
+                if err.raw_os_error() == Some(libc::ENOTDIR) {
+                    skip_leaf = true;
+                    break;
+                }
+                return Err(CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to inspect ancestor '{}' for merge checkout: {err}",
+                        cur_rel.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                ));
+            }
+            // SAFETY: `next_raw` is a newly opened directory descriptor.
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+        if skip_leaf {
+            continue;
+        }
+        match fstatat_nofollow(dir_fd.as_raw_fd(), &c_leaf) {
+            Ok(st) => {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind != libc::S_IFREG && kind != libc::S_IFLNK && kind != libc::S_IFDIR {
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "refusing to read non-regular file '{}' for merge checkout",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CheckoutError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to inspect local file '{}' for merge checkout: {err}",
+                        rel_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `checkout -m/--merge <branch|commit>` (`CSR-12`, #713): three-way merges
+/// local modifications between current `HEAD` and `target_commit`, writing
+/// cleanly merged results or conflict markers + index stages 1/2/3, with
+/// complete rollback on failure before publishing `HEAD`.
+#[allow(clippy::too_many_arguments)]
+async fn checkout_merge_to_target(
+    target_name: String,
+    target_commit: ObjectHash,
+    is_local_branch: bool,
+    previous_branch: Option<String>,
+    previous_commit: Option<String>,
+    ignore_other_worktrees: bool,
+    output: &OutputConfig,
+) -> Result<CheckoutOutput, CheckoutError> {
+    use std::collections::{BTreeSet, HashMap};
+
+    use git_internal::internal::{
+        index::{Index, IndexEntry},
+        object::{
+            blob::Blob,
+            tree::{Tree, TreeItemMode},
+        },
+    };
+
+    use crate::utils::object_ext::{BlobExt, TreeExt};
+
+    let Some(head_commit_str) = previous_commit.as_deref() else {
+        return Err(CheckoutError::UnbornHead);
+    };
+    let head_commit =
+        crate::internal::object_format::parse_repo_oid(head_commit_str).map_err(|_| {
+            CheckoutError::BranchStoreCorrupt {
+                context: "resolve HEAD commit".to_string(),
+                detail: format!("invalid HEAD commit '{head_commit_str}'"),
+            }
+        })?;
+
+    if is_local_branch {
+        ensure_branch_not_checked_out_elsewhere(&target_name, ignore_other_worktrees).await?;
+    }
+
+    let index_path = crate::utils::path::try_index().map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to locate index: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let current_index = Index::load(&index_path).map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to load index: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    if (1u8..=3).any(|stage| !current_index.tracked_entries(stage).is_empty()) {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal("you need to resolve your current index first")
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_hint("resolve conflicted paths or pass '--force' to discard them"),
+        ));
+    }
+
+    map_switch_preflight(switch::ensure_no_untracked_overwrite(target_commit))?;
+    switch::guard_target_tree_case(&target_commit)
+        .await
+        .map_err(|err| map_switch_error(switch::SwitchError::CaseCollision(err)))?;
+
+    let load_tree_map = |commit_id: &ObjectHash| -> Result<HashMap<PathBuf, (ObjectHash, TreeItemMode)>, CheckoutError> {
+        let commit: Commit = load_object(commit_id).map_err(|_| {
+            CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadObject))
+        })?;
+        let tree: Tree = load_object(&commit.tree_id).map_err(|_| {
+            CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadObject))
+        })?;
+        let items = tree.get_plain_items_with_mode().map_err(|err| {
+            CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::Storage(
+                err.to_string(),
+            )))
+        })?;
+        Ok(items
+            .into_iter()
+            .map(|(p, h, m)| (p, (h, m)))
+            .collect())
+    };
+    let head_tree = load_tree_map(&head_commit)?;
+    let target_tree = load_tree_map(&target_commit)?;
+
+    let workdir = crate::utils::util::try_working_dir().map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to locate working tree: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let storage_dir = crate::utils::util::try_get_storage_path(None)
+        .map_err(|_| CheckoutError::DelegatedCli(CliError::repo_not_found()))?;
+    let storage = crate::utils::util::try_objects_storage().map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to open object store: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+
+    #[cfg(unix)]
+    let workdir_root = open_worktree_root_file(&workdir).map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to open working tree root: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+
+    let mut all_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    all_paths.extend(head_tree.keys().cloned());
+    all_paths.extend(target_tree.keys().cloned());
+    all_paths.extend(current_index.tracked_files());
+
+    // Refuse symlink ancestors and non-regular worktree files (e.g. FIFOs)
+    // before invoking status hashing so `checkout -m` fails closed immediately
+    // without blocking or traversing outside the worktree.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        precheck_checkout_merge_worktree_paths_unix(
+            workdir_root.as_raw_fd(),
+            &all_paths,
+            &head_tree,
+            &target_tree,
+        )?;
+    }
+
+    let staged = crate::command::status::changes_to_be_committed_safe()
+        .await
+        .map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to compute staged changes: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+    let unstaged = crate::command::status::changes_to_be_staged().map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to compute unstaged changes: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+
+    let staged_set: HashSet<PathBuf> = staged
+        .new
+        .into_iter()
+        .chain(staged.modified)
+        .chain(staged.deleted)
+        .collect();
+    let unstaged_set: HashSet<PathBuf> = unstaged
+        .modified
+        .into_iter()
+        .chain(unstaged.deleted)
+        .collect();
+
+    struct PendingBlobToSave {
+        id: ObjectHash,
+        rel_path: PathBuf,
+        payload: PendingPayload,
+    }
+
+    enum PendingWorktreeAction {
+        WriteFile {
+            rel_path: PathBuf,
+            payload: PendingPayload,
+            executable: bool,
+            allow_replace_symlink: bool,
+        },
+        WriteSymlink {
+            rel_path: PathBuf,
+            target: PendingPayload,
+        },
+        Delete(PathBuf),
+    }
+
+    let mut new_index = Index::load(&index_path).map_err(|err| {
+        CheckoutError::DelegatedCli(
+            CliError::fatal(format!("failed to load index: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let mut budget = CheckoutMergeBudget::from_defaults();
+    let mut spool = CheckoutMergeSpool::from_defaults(storage_dir);
+    let mut blobs_to_save: Vec<PendingBlobToSave> = Vec::new();
+    let mut wt_actions: Vec<PendingWorktreeAction> = Vec::new();
+
+    for rel_path in all_paths {
+        let path_str = crate::utils::util::path_to_string(&rel_path);
+        let head_item = head_tree.get(&rel_path).copied();
+        let target_item = target_tree.get(&rel_path).copied();
+        let idx_meta = current_index
+            .get(&path_str, 0)
+            .map(|entry| (entry.hash, entry.mode));
+        let is_staged = staged_set.contains(&rel_path);
+        let is_unstaged = unstaged_set.contains(&rel_path);
+
+        if !is_staged && !is_unstaged {
+            // Clean path: adopt target_tree state without buffering target
+            // blobs in RAM (bounded size check first, lazy bounded load on apply).
+            match target_item {
+                Some((t_hash, t_mode)) => {
+                    if head_item != target_item || idx_meta.is_none() {
+                        if matches!(t_mode, TreeItemMode::Commit) {
+                            let mut entry = IndexEntry::new_from_blob(path_str.clone(), t_hash, 0);
+                            entry.mode = checkout_tree_mode_to_index_mode(t_mode);
+                            crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
+                        } else {
+                            let resolved = libra_core::internal::replace::resolve(t_hash);
+                            let (size, payload) = match storage.decoded_object_size(&resolved) {
+                                Ok(Some(size)) => {
+                                    budget.reserve(size, &rel_path, "target blob")?;
+                                    (
+                                        size,
+                                        PendingPayload::BlobRef {
+                                            hash: t_hash,
+                                            expected_len: size,
+                                        },
+                                    )
+                                }
+                                Ok(None) => {
+                                    let bytes = load_blob_bytes_checked(
+                                        &storage,
+                                        &t_hash,
+                                        &mut budget,
+                                        &rel_path,
+                                        "target blob",
+                                    )?;
+                                    let size = bytes.len() as u64;
+                                    (size, spool.store(bytes)?)
+                                }
+                                Err(_) => {
+                                    return Err(CheckoutError::DelegatedCli(CliError::from(
+                                        restore::RestoreError::ReadObject,
+                                    )));
+                                }
+                            };
+                            let mut entry =
+                                IndexEntry::new_from_blob(path_str.clone(), t_hash, size as u32);
+                            entry.mode = checkout_tree_mode_to_index_mode(t_mode);
+                            crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
+                            if matches!(t_mode, TreeItemMode::Link) {
+                                wt_actions.push(PendingWorktreeAction::WriteSymlink {
+                                    rel_path: rel_path.clone(),
+                                    target: payload,
+                                });
+                            } else {
+                                wt_actions.push(PendingWorktreeAction::WriteFile {
+                                    rel_path: rel_path.clone(),
+                                    payload,
+                                    executable: matches!(t_mode, TreeItemMode::BlobExecutable),
+                                    allow_replace_symlink: matches!(
+                                        head_item,
+                                        Some((_, TreeItemMode::Link))
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                None => {
+                    new_index.remove(&path_str, 0);
+                    if head_item.is_some() {
+                        wt_actions.push(PendingWorktreeAction::Delete(rel_path.clone()));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if head_item == target_item {
+            // Locally dirty, but unchanged between HEAD and target: carry over
+            // both the existing index entry and working tree file untouched.
+            continue;
+        }
+
+        // Locally dirty AND changed between HEAD and target: perform 3-way merge.
+        let base_bytes = match head_item {
+            Some((h, _)) => {
+                load_blob_bytes_checked(&storage, &h, &mut budget, &rel_path, "base blob")?
+            }
+            None => Vec::new(),
+        };
+        let ours_bytes = match target_item {
+            Some((h, _)) => {
+                load_blob_bytes_checked(&storage, &h, &mut budget, &rel_path, "target blob")?
+            }
+            None => Vec::new(),
+        };
+
+        let allow_symlink_leaf = matches!(head_item, Some((_, TreeItemMode::Link)))
+            || idx_meta.is_some_and(|(_, mode)| mode & 0o170000 == 0o120000);
+        #[cfg(unix)]
+        let local_bytes = {
+            use std::os::fd::AsRawFd;
+
+            match read_worktree_local_entry_nofollow_bounded(
+                workdir_root.as_raw_fd(),
+                &rel_path,
+                &mut budget,
+                allow_symlink_leaf,
+            )? {
+                LocalWorktreeRead::Missing => Vec::new(),
+                LocalWorktreeRead::Regular(bytes) | LocalWorktreeRead::Symlink(bytes) => bytes,
+            }
+        };
+        #[cfg(not(unix))]
+        let local_bytes = {
+            use std::{fs, io::Read as _};
+
+            let _ = allow_symlink_leaf;
+            let abs = workdir.join(&rel_path);
+            match fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    budget.check_next(meta.len(), &rel_path, "local file")?;
+                    let max_bytes = budget.max_allowed_for_next();
+                    let file = fs::File::open(&abs).map_err(|err| {
+                        CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to read local file '{}' for merge checkout: {err}",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    })?;
+                    let mut bytes = Vec::with_capacity(
+                        usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024),
+                    );
+                    file.take(max_bytes.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .map_err(|err| {
+                            CheckoutError::DelegatedCli(
+                                CliError::fatal(format!(
+                                    "failed to read local file '{}' for merge checkout: {err}",
+                                    rel_path.display()
+                                ))
+                                .with_stable_code(StableErrorCode::IoReadFailed),
+                            )
+                        })?;
+                    budget.reserve(bytes.len() as u64, &rel_path, "local file")?;
+                    bytes
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "refusing to read symbolic link '{}' for merge checkout",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+                Ok(_) => {
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "refusing to read non-regular file '{}' for merge checkout",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => {
+                    return Err(CheckoutError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "failed to inspect local file '{}' for merge checkout: {err}",
+                            rel_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+            }
+        };
+
+        let (merged_wt, wt_clean) = merge::merge_checkout_bytes(
+            &base_bytes,
+            &ours_bytes,
+            &local_bytes,
+            &target_name,
+            "local",
+        )
+        .await
+        .map_err(CheckoutError::DelegatedCli)?;
+
+        let target_mode = target_item
+            .map(|(_, m)| checkout_tree_mode_to_index_mode(m))
+            .or_else(|| idx_meta.map(|(_, mode)| mode))
+            .unwrap_or(0o100644);
+        let executable = target_mode & 0o100000 == 0o100000 && target_mode & 0o111 != 0;
+        let allow_replace_symlink = matches!(head_item, Some((_, TreeItemMode::Link)));
+
+        if wt_clean {
+            budget.reserve(merged_wt.len() as u64, &rel_path, "merged worktree output")?;
+            if !is_staged {
+                let wt_payload = spool.store(merged_wt)?;
+                wt_actions.push(PendingWorktreeAction::WriteFile {
+                    rel_path: rel_path.clone(),
+                    payload: wt_payload,
+                    executable,
+                    allow_replace_symlink,
+                });
+                // Unstaged local modification merged cleanly: index stage 0
+                // records the target commit's entry while the worktree holds
+                // the merged content (matching Git `checkout -m`).
+                match target_item {
+                    Some((t_hash, t_mode)) => {
+                        let mut entry = IndexEntry::new_from_blob(
+                            path_str.clone(),
+                            t_hash,
+                            ours_bytes.len() as u32,
+                        );
+                        entry.mode = checkout_tree_mode_to_index_mode(t_mode);
+                        crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
+                    }
+                    None => {
+                        new_index.remove(&path_str, 0);
+                    }
+                }
+            } else {
+                // Staged local modification: merge index version against target.
+                let idx_bytes = match idx_meta {
+                    Some((hash, _)) => load_blob_bytes_checked(
+                        &storage,
+                        &hash,
+                        &mut budget,
+                        &rel_path,
+                        "index blob",
+                    )?,
+                    None => Vec::new(),
+                };
+                if idx_bytes == local_bytes {
+                    let blob = Blob::from_content_bytes(merged_wt);
+                    let blob_id = blob.id;
+                    let blob_len = blob.data.len() as u32;
+                    let shared_payload = spool.store(blob.data)?;
+                    wt_actions.push(PendingWorktreeAction::WriteFile {
+                        rel_path: rel_path.clone(),
+                        payload: shared_payload.clone(),
+                        executable,
+                        allow_replace_symlink,
+                    });
+                    blobs_to_save.push(PendingBlobToSave {
+                        id: blob_id,
+                        rel_path: rel_path.clone(),
+                        payload: shared_payload,
+                    });
+                    let mut entry = IndexEntry::new_from_blob(path_str.clone(), blob_id, blob_len);
+                    entry.mode = target_mode;
+                    crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
+                } else {
+                    let wt_payload = spool.store(merged_wt)?;
+                    wt_actions.push(PendingWorktreeAction::WriteFile {
+                        rel_path: rel_path.clone(),
+                        payload: wt_payload,
+                        executable,
+                        allow_replace_symlink,
+                    });
+                    let (merged_idx, idx_clean) = merge::merge_checkout_bytes(
+                        &base_bytes,
+                        &ours_bytes,
+                        &idx_bytes,
+                        &target_name,
+                        "local",
+                    )
+                    .await
+                    .map_err(CheckoutError::DelegatedCli)?;
+                    if idx_clean {
+                        budget.reserve(
+                            merged_idx.len() as u64,
+                            &rel_path,
+                            "merged index output",
+                        )?;
+                        let blob = Blob::from_content_bytes(merged_idx);
+                        let blob_id = blob.id;
+                        let blob_len = blob.data.len() as u32;
+                        let payload = spool.store(blob.data)?;
+                        blobs_to_save.push(PendingBlobToSave {
+                            id: blob_id,
+                            rel_path: rel_path.clone(),
+                            payload,
+                        });
+                        let mut entry =
+                            IndexEntry::new_from_blob(path_str.clone(), blob_id, blob_len);
+                        entry.mode = target_mode;
+                        crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
+                    } else {
+                        budget.reserve(
+                            idx_bytes.len() as u64,
+                            &rel_path,
+                            "staged conflict snapshot",
+                        )?;
+                        new_index.remove(&path_str, 0);
+                        let theirs_blob = Blob::from_content_bytes(idx_bytes);
+                        let theirs_id = theirs_blob.id;
+                        let theirs_len = theirs_blob.data.len() as u32;
+                        let payload = spool.store(theirs_blob.data)?;
+                        blobs_to_save.push(PendingBlobToSave {
+                            id: theirs_id,
+                            rel_path: rel_path.clone(),
+                            payload,
+                        });
+                        if let Some((b_hash, b_mode)) = head_item {
+                            let mut e1 = IndexEntry::new_from_blob(
+                                path_str.clone(),
+                                b_hash,
+                                base_bytes.len() as u32,
+                            );
+                            e1.mode = checkout_tree_mode_to_index_mode(b_mode);
+                            e1.flags.stage = 1;
+                            new_index.add(e1);
+                        }
+                        if let Some((o_hash, o_mode)) = target_item {
+                            let mut e2 = IndexEntry::new_from_blob(
+                                path_str.clone(),
+                                o_hash,
+                                ours_bytes.len() as u32,
+                            );
+                            e2.mode = checkout_tree_mode_to_index_mode(o_mode);
+                            e2.flags.stage = 2;
+                            new_index.add(e2);
+                        }
+                        let mut e3 =
+                            IndexEntry::new_from_blob(path_str.clone(), theirs_id, theirs_len);
+                        e3.mode = target_mode;
+                        e3.flags.stage = 3;
+                        new_index.add(e3);
+                    }
+                }
+            }
+        } else {
+            // Conflict: write conflict markers to worktree and record stages
+            // 1 (HEAD), 2 (target), and 3 (local) in the index (`CSR-12`).
+            budget.reserve(
+                merged_wt.len() as u64,
+                &rel_path,
+                "conflict worktree output",
+            )?;
+            new_index.remove(&path_str, 0);
+            let theirs_blob = Blob::from_content_bytes(local_bytes);
+            let theirs_id = theirs_blob.id;
+            let theirs_len = theirs_blob.data.len() as u32;
+            let theirs_payload = spool.store(theirs_blob.data)?;
+            blobs_to_save.push(PendingBlobToSave {
+                id: theirs_id,
+                rel_path: rel_path.clone(),
+                payload: theirs_payload,
+            });
+
+            if let Some((b_hash, b_mode)) = head_item {
+                let mut e1 =
+                    IndexEntry::new_from_blob(path_str.clone(), b_hash, base_bytes.len() as u32);
+                e1.mode = checkout_tree_mode_to_index_mode(b_mode);
+                e1.flags.stage = 1;
+                new_index.add(e1);
+            }
+            if let Some((o_hash, o_mode)) = target_item {
+                let mut e2 =
+                    IndexEntry::new_from_blob(path_str.clone(), o_hash, ours_bytes.len() as u32);
+                e2.mode = checkout_tree_mode_to_index_mode(o_mode);
+                e2.flags.stage = 2;
+                new_index.add(e2);
+            }
+            let mut e3 = IndexEntry::new_from_blob(path_str.clone(), theirs_id, theirs_len);
+            e3.mode = target_mode;
+            e3.flags.stage = 3;
+            new_index.add(e3);
+
+            let wt_payload = spool.store(merged_wt)?;
+            wt_actions.push(PendingWorktreeAction::WriteFile {
+                rel_path: rel_path.clone(),
+                payload: wt_payload,
+                executable,
+                allow_replace_symlink,
+            });
+        }
+    }
+
+    // Capture rollback snapshot only after planning & byte budgets succeed so
+    // any refusal leaves disk, object store, index, and HEAD completely untouched.
+    let empty_preserve = HashSet::new();
+    let mut snapshot = WorktreeRestoreSnapshot::capture_and_preflight_with_options(
+        target_commit,
+        false,
+        &empty_preserve,
+    )
+    .await?;
+
+    // Save any newly created blobs (stage 3 local snapshots / clean staged merges).
+    for pending in blobs_to_save {
+        let data = pending
+            .payload
+            .materialize_bytes(&storage, &pending.rel_path, "merge blob")?;
+        let blob = Blob {
+            id: pending.id,
+            data,
+        };
+        blob.try_save().map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to persist merge blob: {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+    }
+
+    // Apply worktree mutations (deletes deepest-first, then writes); rollback on any failure.
+    let apply_result: Result<(), CheckoutError> = (|| {
+        let mut deletes: Vec<&PathBuf> = wt_actions
+            .iter()
+            .filter_map(|a| match a {
+                PendingWorktreeAction::Delete(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        deletes.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| b.cmp(a))
+        });
+        for rel_path in deletes {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                unlink_worktree_entry_nofollow(workdir_root.as_raw_fd(), rel_path, false)
+                    .map_err(CheckoutError::DelegatedCli)?;
+                rmdir_worktree_empty_ancestors_nofollow(workdir_root.as_raw_fd(), rel_path, None);
+            }
+            #[cfg(not(unix))]
+            {
+                let rel_str = crate::utils::util::path_to_string(rel_path);
+                remove_checkout_patch_file_nofollow(&workdir, &rel_str)
+                    .map_err(CheckoutError::DelegatedCli)?;
+                crate::utils::util::clear_empty_dir(&workdir.join(rel_path));
+            }
+        }
+
+        for action in &wt_actions {
+            match action {
+                PendingWorktreeAction::WriteFile {
+                    rel_path,
+                    payload,
+                    executable,
+                    allow_replace_symlink,
+                } => {
+                    #[cfg(unix)]
+                    {
+                        use std::{fs, io::Cursor, os::fd::AsRawFd};
+
+                        match payload {
+                            PendingPayload::Inline(bytes) => {
+                                let mut cursor = Cursor::new(bytes.as_slice());
+                                write_worktree_file_atomic_nofollow_reader(
+                                    workdir_root.as_raw_fd(),
+                                    rel_path,
+                                    &mut cursor,
+                                    *executable,
+                                    None,
+                                    None,
+                                    *allow_replace_symlink,
+                                )
+                                .map_err(CheckoutError::DelegatedCli)?;
+                            }
+                            PendingPayload::SpoolFile { path, .. } => {
+                                let mut spool_file = fs::File::open(path).map_err(|err| {
+                                    CheckoutError::DelegatedCli(
+                                        CliError::fatal(format!(
+                                            "failed to open spooled file for '{}': {err}",
+                                            rel_path.display()
+                                        ))
+                                        .with_stable_code(StableErrorCode::IoReadFailed),
+                                    )
+                                })?;
+                                write_worktree_file_atomic_nofollow_reader(
+                                    workdir_root.as_raw_fd(),
+                                    rel_path,
+                                    &mut spool_file,
+                                    *executable,
+                                    None,
+                                    None,
+                                    *allow_replace_symlink,
+                                )
+                                .map_err(CheckoutError::DelegatedCli)?;
+                            }
+                            PendingPayload::BlobRef { hash, expected_len } => {
+                                let bytes = load_blob_bytes_with_limit(
+                                    &storage,
+                                    hash,
+                                    *expected_len,
+                                    rel_path,
+                                    "target blob",
+                                )?;
+                                let mut cursor = Cursor::new(bytes.as_slice());
+                                write_worktree_file_atomic_nofollow_reader(
+                                    workdir_root.as_raw_fd(),
+                                    rel_path,
+                                    &mut cursor,
+                                    *executable,
+                                    None,
+                                    None,
+                                    *allow_replace_symlink,
+                                )
+                                .map_err(CheckoutError::DelegatedCli)?;
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = allow_replace_symlink;
+                        let abs = workdir.join(rel_path);
+                        let rel_str = crate::utils::util::path_to_string(rel_path);
+                        validate_checkout_patch_worktree_path(&workdir, &rel_str)
+                            .map_err(CheckoutError::DelegatedCli)?;
+                        if let Some(parent) = abs.parent() {
+                            std::fs::create_dir_all(parent).map_err(|err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to create directory for '{}': {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoWriteFailed),
+                                )
+                            })?;
+                        }
+                        let bytes = payload.materialize_bytes(&storage, rel_path, "merged file")?;
+                        crate::utils::worktree_blob::write_worktree_blob(&abs, &bytes, *executable)
+                            .map_err(|err| {
+                                CheckoutError::DelegatedCli(
+                                    CliError::fatal(format!(
+                                        "failed to write merged file '{}': {err}",
+                                        rel_path.display()
+                                    ))
+                                    .with_stable_code(StableErrorCode::IoWriteFailed),
+                                )
+                            })?;
+                    }
+                }
+                PendingWorktreeAction::WriteSymlink { rel_path, target } => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+
+                        let target_bytes =
+                            target.materialize_bytes(&storage, rel_path, "symlink target")?;
+                        write_worktree_symlink_atomic_nofollow(
+                            workdir_root.as_raw_fd(),
+                            rel_path,
+                            &target_bytes,
+                        )
+                        .map_err(CheckoutError::DelegatedCli)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = target;
+                        return Err(CheckoutError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "symbolic links are unsupported on this platform for '{}'",
+                                rel_path.display()
+                            ))
+                            .with_stable_code(StableErrorCode::Unsupported),
+                        ));
+                    }
+                }
+                PendingWorktreeAction::Delete(_) => {}
+            }
+        }
+
+        crate::utils::index_tx::publish(&new_index, &index_path).map_err(|err| {
+            CheckoutError::DelegatedCli(
+                CliError::fatal(format!("failed to publish merged index: {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+        Ok(())
+    })();
+
+    // Spool files are no longer needed once worktree and index mutations finish.
+    drop(spool);
+
+    if let Err(err) = apply_result {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    // CSR-12 AC8: debug-only fault injection point immediately after index
+    // write and before HEAD/reflog publication.
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|v| v == "1")
+        && std::env::var("LIBRA_TEST_CHECKOUT_MERGE_FAIL_AFTER_INDEX").is_ok_and(|v| v == "1")
+    {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        let err = CheckoutError::DelegatedCli(
+            CliError::fatal("injected checkout -m failure after index write")
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    let head_result = if is_local_branch {
+        switch::update_checkout_head_to_branch_in_place(
+            &target_name,
+            target_commit,
+            ignore_other_worktrees,
+        )
+        .await
+        .map_err(map_switch_error)
+    } else {
+        switch::detach_head_in_place(target_commit, switch::NavigationCommand::Checkout)
+            .await
+            .map(|_| ())
+            .map_err(map_switch_error)
+    };
+    if let Err(err) = head_result {
+        let wt_conflicts = snapshot.rollback();
+        let mut report = RollbackReport::default();
+        report.conflicts.extend(wt_conflicts);
+        return Err(attach_rollback_conflict(err, report));
+    }
+
+    let tracking_status = if is_local_branch && !output.quiet && !output.is_json() {
+        crate::command::status::format_branch_tracking_status(&target_name, Some(&target_commit))
+            .await
+    } else {
+        None
+    };
+
+    let commit_str = target_commit.to_string();
+    Ok(CheckoutOutput {
+        action: if is_local_branch { "switch" } else { "detach" }.to_string(),
+        previous_branch,
+        previous_commit,
+        branch: is_local_branch.then_some(target_name),
+        commit: Some(commit_str.clone()),
+        short_commit: Some(short_oid(&commit_str)),
+        switched: true,
+        created: false,
+        pulled: false,
+        already_on: false,
+        detached: !is_local_branch,
+        tracking: None,
+        tracking_status,
+        restore: None,
+    })
 }
 
 /// Returns `Ok(Some(true))` if remote branch found, `Ok(Some(false))` if local branch found,
@@ -4322,17 +7636,15 @@ async fn check_branch_with_output(
         .await
         .map_err(|error| map_checkout_branch_store_error("resolve branch", error))?;
     if target_branch.is_none() {
-        let remote_branch_name: String = format!("origin/{branch_name}");
-        if !Branch::search_branch_result(&remote_branch_name)
+        if let Some(tracked) = switch::resolve_checkout_dwim_remote(branch_name)
             .await
-            .map_err(|error| {
-                map_checkout_branch_store_error("search remote tracking branches", error)
-            })?
-            .is_empty()
+            .map_err(map_switch_error)?
         {
             info_println!(
                 output,
-                "branch '{branch_name}' set up to track '{remote_branch_name}'."
+                "branch '{branch_name}' set up to track '{}/{}'.",
+                tracked.remote,
+                tracked.remote_branch
             );
             Ok(Some(true))
         } else {
@@ -4344,68 +7656,19 @@ async fn check_branch_with_output(
     }
 }
 
-async fn check_and_switch_branch(
+async fn check_and_switch_branch_with_options(
     branch_name: &str,
     previous_branch: Option<String>,
     previous_commit: Option<String>,
     output: &OutputConfig,
     ignore_other: bool,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
 ) -> Result<CheckoutOutput, CheckoutError> {
     let child_output = silent_child_output(output);
-    match check_branch_with_output(branch_name, &child_output).await? {
-        Some(true) => {
-            let commit = get_remote(branch_name, output).await?.to_string();
-            Ok(CheckoutOutput {
-                action: "track".to_string(),
-                previous_branch,
-                previous_commit,
-                branch: Some(branch_name.to_string()),
-                commit: Some(commit.clone()),
-                short_commit: Some(short_oid(&commit)),
-                switched: true,
-                created: true,
-                pulled: true,
-                already_on: false,
-                detached: false,
-                tracking: Some(CheckoutTrackingOutput {
-                    remote: "origin".to_string(),
-                    remote_branch: format!("origin/{branch_name}"),
-                }),
-                tracking_status: None,
-                restore: None,
-            })
-        }
-        Some(false) => {
-            let commit_hash =
-                switch_branch_with_output(branch_name, &child_output, ignore_other).await?;
-            let tracking_status = if output.quiet || output.is_json() {
-                None
-            } else {
-                crate::command::status::format_branch_tracking_status(
-                    branch_name,
-                    Some(&commit_hash),
-                )
-                .await
-            };
-            let commit = commit_hash.to_string();
-            Ok(CheckoutOutput {
-                action: "switch".to_string(),
-                previous_branch,
-                previous_commit,
-                branch: Some(branch_name.to_string()),
-                commit: Some(commit.clone()),
-                short_commit: Some(short_oid(&commit)),
-                switched: true,
-                created: false,
-                pulled: false,
-                already_on: false,
-                detached: false,
-                tracking: None,
-                tracking_status,
-                restore: None,
-            })
-        }
-        None => Ok(CheckoutOutput {
+    let already_on_same = previous_branch.as_deref() == Some(branch_name);
+    if !force && already_on_same {
+        return Ok(CheckoutOutput {
             action: "already-on".to_string(),
             previous_branch: previous_branch.clone(),
             previous_commit: previous_commit.clone(),
@@ -4420,23 +7683,62 @@ async fn check_and_switch_branch(
             tracking: None,
             tracking_status: None,
             restore: None,
-        }),
+        });
     }
+
+    let commit_hash = switch_branch_with_output(
+        branch_name,
+        &child_output,
+        ignore_other,
+        force,
+        preserve_paths,
+    )
+    .await?;
+    let tracking_status = if output.quiet || output.is_json() || already_on_same {
+        None
+    } else {
+        crate::command::status::format_branch_tracking_status(branch_name, Some(&commit_hash)).await
+    };
+    let commit = commit_hash.to_string();
+    Ok(CheckoutOutput {
+        action: if already_on_same {
+            "already-on"
+        } else {
+            "switch"
+        }
+        .to_string(),
+        previous_branch,
+        previous_commit,
+        branch: Some(branch_name.to_string()),
+        commit: Some(commit.clone()),
+        short_commit: Some(short_oid(&commit)),
+        switched: !already_on_same,
+        created: false,
+        pulled: false,
+        already_on: already_on_same,
+        detached: false,
+        tracking: None,
+        tracking_status,
+        restore: None,
+    })
 }
 
-async fn checkout_detached(
+async fn checkout_detached_with_options(
     _target: String,
     commit_id: ObjectHash,
     previous_branch: Option<String>,
     previous_commit: Option<String>,
     output: &OutputConfig,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
 ) -> Result<CheckoutOutput, CheckoutError> {
     let previous_head = Head::current_result()
         .await
         .map_err(|error| map_checkout_branch_store_error("resolve HEAD", error))?;
-    if let Err(err) = switch::checkout_to_commit(commit_id, output)
-        .await
-        .map_err(map_switch_error)
+    if let Err(err) =
+        switch::checkout_to_commit_with_options(commit_id, output, force, preserve_paths)
+            .await
+            .map_err(map_switch_error)
     {
         let rollback = rollback_head_to_previous(&previous_head, &commit_id.to_string()).await;
         return Err(attach_rollback_conflict(err, rollback));
@@ -6460,5 +9762,374 @@ mod tests {
                 base_commit
             );
         }
+    }
+
+    #[test]
+    fn checkout_merge_budget_enforces_per_file_and_aggregate_limits() {
+        let mut budget = CheckoutMergeBudget::new(64, 100);
+        let path = std::path::Path::new("a.txt");
+
+        let err = budget
+            .reserve(65, path, "local file")
+            .expect_err("single file above per-file cap must be rejected");
+        assert!(
+            err.to_string().contains("per-file limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(budget.used_total_bytes, 0);
+
+        budget
+            .reserve(64, path, "local file")
+            .expect("exact per-file limit must fit");
+        assert_eq!(budget.remaining(), 36);
+        assert_eq!(budget.max_allowed_for_next(), 36);
+
+        let err = budget
+            .reserve(37, std::path::Path::new("b.txt"), "target blob")
+            .expect_err("aggregate overflow must fail closed");
+        assert!(
+            err.to_string().contains("aggregate byte limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(budget.used_total_bytes, 64);
+
+        budget
+            .reserve(36, std::path::Path::new("b.txt"), "target blob")
+            .expect("exact remaining aggregate budget must fit");
+        assert_eq!(budget.remaining(), 0);
+        assert!(
+            budget
+                .reserve(1, std::path::Path::new("c.txt"), "merged output")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn checkout_merge_blob_loads_charge_aggregate_budget() {
+        use std::path::Path;
+
+        use git_internal::internal::object::{blob::Blob, types::ObjectType};
+
+        let storage_tmp = tempfile::tempdir().expect("objects tempdir");
+        let storage = crate::utils::client_storage::ClientStorage::try_init(
+            storage_tmp.path().join("objects"),
+        )
+        .expect("init client storage");
+
+        let save_blob = |data: Vec<u8>| -> ObjectHash {
+            let blob = Blob::from_content_bytes(data);
+            storage
+                .put(&blob.id, &blob.data, ObjectType::Blob)
+                .expect("put blob");
+            blob.id
+        };
+
+        let base_1 = save_blob(vec![b'a'; 40]);
+        let target_1 = save_blob(vec![b'b'; 40]);
+        let index_1 = save_blob(vec![b'c'; 40]);
+        let base_2 = save_blob(vec![b'd'; 20]);
+        let target_2 = save_blob(vec![b'e'; 1]);
+
+        let mut budget = CheckoutMergeBudget::new(64, 100);
+
+        let loaded_base_1 = load_blob_bytes_checked(
+            &storage,
+            &base_1,
+            &mut budget,
+            Path::new("d1.txt"),
+            "base blob",
+        )
+        .expect("40-byte base blob must fit");
+        assert_eq!(loaded_base_1.len(), 40);
+        assert_eq!(budget.used_total_bytes, 40);
+
+        let loaded_target_1 = load_blob_bytes_checked(
+            &storage,
+            &target_1,
+            &mut budget,
+            Path::new("d1.txt"),
+            "target blob",
+        )
+        .expect("40-byte target blob must fit");
+        assert_eq!(loaded_target_1.len(), 40);
+        assert_eq!(budget.used_total_bytes, 80);
+
+        // Next 40-byte index blob is well below max_file_bytes (64), yet pushes
+        // cumulative blob reads to 120 > max_total_bytes (100): must fail closed
+        // and leave used_total_bytes unchanged.
+        let err = load_blob_bytes_checked(
+            &storage,
+            &index_1,
+            &mut budget,
+            Path::new("d1.txt"),
+            "index blob",
+        )
+        .expect_err("cumulative blob reads exceeding aggregate limit must fail closed");
+        assert!(
+            err.to_string().contains("aggregate byte limit"),
+            "unexpected aggregate error: {err}"
+        );
+        assert_eq!(budget.used_total_bytes, 80);
+
+        let loaded_base_2 = load_blob_bytes_checked(
+            &storage,
+            &base_2,
+            &mut budget,
+            Path::new("d2.txt"),
+            "base blob",
+        )
+        .expect("exact remaining 20-byte blob must fit");
+        assert_eq!(loaded_base_2.len(), 20);
+        assert_eq!(budget.used_total_bytes, 100);
+
+        let err_tail = load_blob_bytes_checked(
+            &storage,
+            &target_2,
+            &mut budget,
+            Path::new("d2.txt"),
+            "target blob",
+        )
+        .expect_err("1-byte blob over exhausted aggregate budget must fail closed");
+        assert!(
+            err_tail.to_string().contains("aggregate byte limit"),
+            "unexpected tail error: {err_tail}"
+        );
+        assert_eq!(budget.used_total_bytes, 100);
+
+        // Failed reads (missing object) must not leak reserved bytes.
+        let mut clean_budget = CheckoutMergeBudget::new(64, 100);
+        let missing_hash = Blob::from_content_bytes(b"never-stored".to_vec()).id;
+        assert!(
+            load_blob_bytes_checked(
+                &storage,
+                &missing_hash,
+                &mut clean_budget,
+                Path::new("missing.txt"),
+                "base blob",
+            )
+            .is_err()
+        );
+        assert_eq!(clean_budget.used_total_bytes, 0);
+    }
+
+    #[test]
+    fn checkout_merge_spool_spools_privately_and_cleans_up_on_drop() {
+        let storage_tmp = tempfile::tempdir().expect("storage tempdir");
+        let storage_dir = storage_tmp.path().to_path_buf();
+        let spool_dir_path;
+        {
+            let mut spool = CheckoutMergeSpool::new(storage_dir.clone(), 32);
+            let first = spool
+                .store(vec![b'a'; 20])
+                .expect("small payload stays inline");
+            assert!(matches!(first, PendingPayload::Inline(ref v) if v.len() == 20));
+            assert!(spool.spool_dir.is_none());
+
+            let second = spool
+                .store(vec![b'b'; 20])
+                .expect("overflow payload spools to private temp dir");
+            let (spool_file, len) = match second {
+                PendingPayload::SpoolFile { path, len } => (path, len),
+                _ => panic!("expected spooled payload"),
+            };
+            assert_eq!(len, 20);
+            assert!(spool_file.is_file());
+            assert_eq!(
+                std::fs::read(&spool_file).expect("read spool"),
+                vec![b'b'; 20]
+            );
+
+            let dir = spool.spool_dir.clone().expect("spool dir created");
+            assert!(dir.starts_with(storage_dir.join("tmp")));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&dir)
+                        .expect("stat spool dir")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700,
+                    "spool directory must be 0o700"
+                );
+                assert_eq!(
+                    std::fs::metadata(&spool_file)
+                        .expect("stat spool file")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600,
+                    "spool file must be 0o600"
+                );
+            }
+            spool_dir_path = dir;
+        }
+        assert!(
+            !spool_dir_path.exists(),
+            "RAII Drop must delete spool directory '{}'",
+            spool_dir_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_merge_nofollow_rejects_fifo_and_symlink_and_writes_atomically() {
+        use std::{
+            ffi::CString,
+            io::Cursor,
+            os::{
+                fd::AsRawFd,
+                unix::{ffi::OsStrExt, fs::PermissionsExt},
+            },
+            path::Path,
+        };
+
+        let workdir_tmp = tempfile::tempdir().expect("workdir tempdir");
+        let outside_tmp = tempfile::tempdir().expect("outside tempdir");
+        let workdir = workdir_tmp.path();
+        let outside = outside_tmp.path();
+        std::fs::write(outside.join("secret.txt"), b"EXTERNAL_SECRET\n").expect("write secret");
+
+        let root_file = open_worktree_root_file(workdir).expect("open workdir root fd");
+        let root_fd = root_file.as_raw_fd();
+
+        // 1. FIFO local file must be rejected immediately without blocking.
+        let fifo_path = workdir.join("pipe.txt");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo CString");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our test tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let mut budget = CheckoutMergeBudget::new(1024, 4096);
+        let fifo_err = match read_worktree_local_entry_nofollow_bounded(
+            root_fd,
+            Path::new("pipe.txt"),
+            &mut budget,
+            false,
+        ) {
+            Ok(_) => panic!("FIFO must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            fifo_err.to_string().contains("non-regular"),
+            "unexpected FIFO error: {fifo_err}"
+        );
+
+        // 2. Swapped symlink leaf must never be followed; when allowed, readlinkat
+        //    returns the link target bytes rather than external file content.
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workdir.join("link.txt"))
+            .expect("create symlink leaf");
+        let sym_err = match read_worktree_local_entry_nofollow_bounded(
+            root_fd,
+            Path::new("link.txt"),
+            &mut budget,
+            false,
+        ) {
+            Ok(_) => panic!("unexpected symlink leaf must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            sym_err.to_string().contains("symbolic link"),
+            "unexpected symlink leaf error: {sym_err}"
+        );
+        match read_worktree_local_entry_nofollow_bounded(
+            root_fd,
+            Path::new("link.txt"),
+            &mut budget,
+            true,
+        )
+        .expect("allowed symlink read uses readlinkat")
+        {
+            LocalWorktreeRead::Symlink(target_bytes) => {
+                assert_eq!(
+                    target_bytes.as_slice(),
+                    outside.join("secret.txt").as_os_str().as_bytes()
+                );
+                assert_ne!(target_bytes.as_slice(), b"EXTERNAL_SECRET\n");
+            }
+            _ => panic!("expected LocalWorktreeRead::Symlink"),
+        }
+
+        // 3. Symlink ancestor must be rejected for BOTH reads and atomic writes.
+        std::os::unix::fs::symlink(outside, workdir.join("escape")).expect("create escape symlink");
+        let read_esc = match read_worktree_local_entry_nofollow_bounded(
+            root_fd,
+            Path::new("escape/secret.txt"),
+            &mut budget,
+            false,
+        ) {
+            Ok(_) => panic!("reading through symlink ancestor must fail closed"),
+            Err(err) => err,
+        };
+        assert!(read_esc.to_string().contains("symbolic link ancestor"));
+
+        let mut payload = Cursor::new(b"pwned\n".as_slice());
+        let write_esc = write_worktree_file_atomic_nofollow_reader(
+            root_fd,
+            Path::new("escape/pwn.txt"),
+            &mut payload,
+            false,
+            None,
+            None,
+            false,
+        )
+        .expect_err("writing through symlink ancestor must fail closed");
+        assert!(write_esc.message().contains("symbolic link ancestor"));
+        assert!(!outside.join("pwn.txt").exists());
+
+        // 4. Atomic write creates dirs via mkdirat+openat, honors executable bit,
+        //    symlinkat+renameat publishes symlinks, and unlinkat+rmdir prunes empty dirs.
+        let mut exec_payload = Cursor::new(b"#!/bin/sh\necho hi\n".as_slice());
+        write_worktree_file_atomic_nofollow_reader(
+            root_fd,
+            Path::new("sub/run.sh"),
+            &mut exec_payload,
+            true,
+            None,
+            None,
+            false,
+        )
+        .expect("atomic executable write");
+        let run_path = workdir.join("sub/run.sh");
+        assert_eq!(
+            std::fs::read(&run_path).expect("read run.sh"),
+            b"#!/bin/sh\necho hi\n"
+        );
+        assert_ne!(
+            std::fs::metadata(&run_path).unwrap().permissions().mode() & 0o111,
+            0,
+            "executable bit must be set"
+        );
+
+        let mut plain_payload = Cursor::new(b"plain\n".as_slice());
+        write_worktree_file_atomic_nofollow_reader(
+            root_fd,
+            Path::new("sub/run.sh"),
+            &mut plain_payload,
+            false,
+            None,
+            None,
+            false,
+        )
+        .expect("atomic non-executable replacement");
+        assert_eq!(
+            std::fs::metadata(&run_path).unwrap().permissions().mode() & 0o111,
+            0,
+            "executable bit must be cleared"
+        );
+
+        write_worktree_symlink_atomic_nofollow(root_fd, Path::new("sub/sl"), b"run.sh")
+            .expect("atomic symlink write");
+        assert_eq!(
+            std::fs::read_link(workdir.join("sub/sl")).expect("read_link sub/sl"),
+            std::path::PathBuf::from("run.sh")
+        );
+
+        unlink_worktree_entry_nofollow(root_fd, Path::new("sub/run.sh"), false).expect("unlink");
+        unlink_worktree_entry_nofollow(root_fd, Path::new("sub/sl"), false).expect("unlink sl");
+        rmdir_worktree_empty_ancestors_nofollow(root_fd, Path::new("sub/sl"), None);
+        assert!(
+            !workdir.join("sub").exists(),
+            "empty parent dir must be pruned"
+        );
     }
 }

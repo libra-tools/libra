@@ -1503,17 +1503,21 @@ pub(crate) fn classify_stale_tracking_branches(
     let prefix = format!("refs/remotes/{name}/");
     let mut stale_branches = Vec::new();
     for local_branch in local_remote_branches {
-        if local_branch.name == head_ref {
+        if local_branch.name == "HEAD" || local_branch.name == head_ref {
             continue;
         }
-        let Some(branch_name) = local_branch.name.strip_prefix(&prefix) else {
+        let branch_name = if let Some(stripped) = local_branch.name.strip_prefix(&prefix) {
+            stripped
+        } else if !local_branch.name.starts_with("refs/") {
+            local_branch.name.as_str()
+        } else {
             continue;
         };
-        if remote_branch_names.contains(branch_name) {
+        if branch_name == "HEAD" || remote_branch_names.contains(branch_name) {
             continue;
         }
         stale_branches.push(RemotePruneEntry {
-            remote_ref: local_branch.name.clone(),
+            remote_ref: format!("{prefix}{branch_name}"),
             branch: format!("{name}/{branch_name}"),
         });
     }
@@ -1557,6 +1561,8 @@ async fn run_prune_remote(name: String, dry_run: bool) -> Result<RemoteOutput, R
                     detail: other.to_string(),
                 },
             })?;
+
+    let _ = collect_local_tracking_refs(&name, &local_remote_branches)?;
 
     let stale_branches =
         classify_stale_tracking_branches(&name, &remote_branch_names, &local_remote_branches);
@@ -1797,26 +1803,61 @@ async fn load_cached_remote_head(name: &str) -> Result<Option<String>, RemoteErr
     })
 }
 
-/// Collect the cached remote-tracking branch OIDs for `<name>` as
-/// `short branch name -> commit OID`, skipping the synthetic `HEAD` ref.
-async fn load_local_tracking_refs(name: &str) -> Result<HashMap<String, String>, RemoteError> {
+/// Normalize locally-stored remote-tracking [`Branch`] entries for `<name>`
+/// into `short branch name -> commit OID`, skipping the synthetic `HEAD` ref
+/// and failing closed with [`RemoteError::BranchCorrupt`] when duplicate short
+/// and full (`refs/remotes/<name>/<branch>`) entries exist for the same branch.
+fn collect_local_tracking_refs(
+    name: &str,
+    branches: &[Branch],
+) -> Result<HashMap<String, String>, RemoteError> {
     let prefix = format!("refs/remotes/{name}/");
     let head_ref = format!("{prefix}HEAD");
-    let branches = Branch::list_branches_result(Some(name))
-        .await
-        .map_err(|error| RemoteError::BranchList {
-            detail: error.to_string(),
-        })?;
     let mut refs = HashMap::new();
     for branch in branches {
-        if branch.name == head_ref {
+        if branch.name == "HEAD" || branch.name == head_ref {
             continue;
         }
-        if let Some(short) = branch.name.strip_prefix(&prefix) {
-            refs.insert(short.to_string(), branch.commit.to_string());
+        let short = if let Some(stripped) = branch.name.strip_prefix(&prefix) {
+            stripped
+        } else if !branch.name.starts_with("refs/") {
+            branch.name.as_str()
+        } else {
+            continue;
+        };
+        if short == "HEAD" {
+            continue;
+        }
+        if refs
+            .insert(short.to_string(), branch.commit.to_string())
+            .is_some()
+        {
+            return Err(RemoteError::BranchCorrupt {
+                name: format!("{prefix}{short}"),
+                detail: format!(
+                    "corrupt reference store: duplicate short and full remote-tracking branch entries for '{prefix}{short}'"
+                ),
+            });
         }
     }
     Ok(refs)
+}
+
+/// Collect the cached remote-tracking branch OIDs for `<name>` as
+/// `short branch name -> commit OID`, skipping the synthetic `HEAD` ref.
+async fn load_local_tracking_refs(name: &str) -> Result<HashMap<String, String>, RemoteError> {
+    let branches = Branch::list_branches_result(Some(name))
+        .await
+        .map_err(|error| match error {
+            BranchStoreError::Query(detail) => RemoteError::BranchList { detail },
+            BranchStoreError::Corrupt { name, detail } => {
+                RemoteError::BranchCorrupt { name, detail }
+            }
+            other => RemoteError::BranchList {
+                detail: other.to_string(),
+            },
+        })?;
+    collect_local_tracking_refs(name, &branches)
 }
 
 /// Classify branches online by comparing the remote's advertised heads against
@@ -2710,5 +2751,71 @@ mod tests {
                 .collect::<Vec<_>>(),
             [failure.hint()]
         );
+    }
+
+    #[test]
+    fn collect_local_tracking_refs_rejects_duplicate_short_and_full_entries() {
+        use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
+
+        let oid_short = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-short");
+        let oid_full = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-full");
+        let oid_main = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-main");
+
+        let make_branch = |name: &str, commit: ObjectHash| Branch {
+            name: name.to_string(),
+            commit,
+            remote: Some("origin".to_string()),
+        };
+
+        // 1. Duplicate short (`side`) + legacy full (`refs/remotes/origin/side`)
+        //    entries must fail closed with `RemoteError::BranchCorrupt` instead
+        //    of silently overwriting each other.
+        let dup_short_first = vec![
+            make_branch("side", oid_short),
+            make_branch("refs/remotes/origin/side", oid_full),
+        ];
+        let err = collect_local_tracking_refs("origin", &dup_short_first)
+            .expect_err("duplicate short + full tracking entries must return BranchCorrupt");
+        match &err {
+            RemoteError::BranchCorrupt { name, detail } => {
+                assert_eq!(name, "refs/remotes/origin/side");
+                assert!(
+                    detail.contains("duplicate short and full remote-tracking branch entries"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected RemoteError::BranchCorrupt, got {other:?}"),
+        }
+        assert_eq!(
+            CliError::from(err).stable_code(),
+            StableErrorCode::RepoCorrupt
+        );
+
+        // 2. Reversed order (full first, then short) and nested branch names
+        //    also fail closed with `RemoteError::BranchCorrupt`.
+        let dup_full_first = vec![
+            make_branch("refs/remotes/origin/feature/side", oid_full),
+            make_branch("feature/side", oid_short),
+        ];
+        let err_rev = collect_local_tracking_refs("origin", &dup_full_first)
+            .expect_err("duplicate full + short nested entries must return BranchCorrupt");
+        assert!(matches!(
+            err_rev,
+            RemoteError::BranchCorrupt { ref name, .. } if name == "refs/remotes/origin/feature/side"
+        ));
+
+        // 3. Distinct short + full branches and synthetic HEAD refs normalize cleanly.
+        let distinct = vec![
+            make_branch("HEAD", oid_main),
+            make_branch("refs/remotes/origin/HEAD", oid_main),
+            make_branch("main", oid_main),
+            make_branch("refs/remotes/origin/side", oid_full),
+            make_branch("refs/remotes/other/side", oid_short),
+        ];
+        let normalized = collect_local_tracking_refs("origin", &distinct)
+            .expect("distinct tracking refs must normalize cleanly");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized.get("main"), Some(&oid_main.to_string()));
+        assert_eq!(normalized.get("side"), Some(&oid_full.to_string()));
     }
 }

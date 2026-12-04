@@ -30,9 +30,29 @@ const STAGING_MODULES: &[&str] = &[
 ///   (git's `add_index_entry` semantics: the record carries its own mode/oid/
 ///   stage and no extended flags survive) — the helper would wrongly keep the
 ///   replaced entry's `skip_worktree`/`intent_to_add` bits (issues/479 UI-01).
+/// - `add.rs` / `commit.rs` stat-refresh passes clone the full `IndexEntry`
+///   (including `skip_worktree`/`intent_to_add`) into a fresh scratch
+///   `sub_index` and write the refreshed entry back verbatim.
+/// - `restore.rs` resolve-undo restores conflict stages 1..=3 after dropping
+///   stage 0; extended flags apply only to stage-0 entries.
+/// - `commit.rs` `partial_index.add(entry)` populates a fresh throwaway
+///   isolated index from `HEAD` for `--only` partial commits; live-index
+///   mutations route through `update_preserving_file_mode_except_intent`.
 const ALLOWED: &[(&str, &str)] = &[
     ("src/command/mv.rs", "index.add(entry);"),
     ("src/command/update_index.rs", "index.add(entry);"),
+    (
+        "src/command/add.rs",
+        "sub_index.update(clone_index_entry(entry));",
+    ),
+    ("src/command/add.rs", "index.update(updated);"),
+    ("src/command/restore.rs", "index.add(entry);"),
+    ("src/command/commit.rs", "partial_index.add(entry);"),
+    (
+        "src/command/commit.rs",
+        "sub_index.update(clone_index_entry_for_commit(entry));",
+    ),
+    ("src/command/commit.rs", "index.update(updated);"),
 ];
 
 /// SW-04 history-rewrite modules whose whole-index rebuild must carry

@@ -145,13 +145,6 @@ pub(crate) async fn vault_signing_enabled() -> Result<Option<bool>, HistoryConfi
     }
 }
 
-pub(crate) async fn gpg_format() -> Result<Option<String>, HistoryConfigError> {
-    Ok(read_value("gpg.format")
-        .await?
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty()))
-}
-
 pub(crate) async fn user_signing_key() -> Result<Option<String>, HistoryConfigError> {
     Ok(read_value("user.signingkey")
         .await?

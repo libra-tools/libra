@@ -279,7 +279,13 @@ The remaining shapes are Git's path-level rename conflicts:
   path is kept with the renaming side's content and the base recorded beside
   it, and the merge reports `CONFLICT (rename/delete): <old> renamed to <new>
   in HEAD, but deleted in <branch>.` This is a conflict even when the rename
-  changed nothing about the content.
+  changed nothing about the content. When a surviving directory also occupies
+  the rename destination (a D/F collision, e.g., `destdir/` in the way of
+  renamed `destdir`), the file is relocated to `<path>~HEAD` (such as
+  `destdir~HEAD`) with both stage 1 (base) and stage 2 (ours) recorded in the
+  index, and Libra suppresses any redundant `CONFLICT (modify/delete)` line for
+  that relocated path while continuing to emit `CONFLICT (modify/delete)` for
+  ordinary modify/delete conflicts.
 * **rename/add**, and a rename whose destination another rename took — the
   rename's own three-way merge runs first, and its result then collides with
   whatever the other side put at that path, so the destination is reported as

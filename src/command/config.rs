@@ -464,8 +464,18 @@ pub async fn execute_safe(args: ConfigArgs, output: &OutputConfig) -> CliResult<
 
 /// The exact diagnostic variant, including flag combinations that will be
 /// refused. Refusal must not run a migration or auto-upgrade before validation.
+///
+/// When a legacy action/type flag (e.g. `--get`, `--list`, `--bool`) precedes
+/// `doctor --global-schema`, clap's `trailing_var_arg` `operands` captures
+/// `["doctor", "--global-schema"]` instead of parsing `ConfigCommand::Doctor`.
+/// Because bare `"doctor"` is never a valid dotted config key, recognize that
+/// spelling here so `validate_schema_doctor_args` rejects it with `LBR-CLI-002`
+/// before repository discovery or global DB creation.
 pub fn is_schema_doctor_request(args: &ConfigArgs) -> bool {
     matches!(args.command, Some(ConfigCommand::Doctor { .. }))
+        || (args.command.is_none()
+            && args.operands.first().map(String::as_str) == Some("doctor")
+            && args.operands.iter().any(|op| op == "--global-schema"))
 }
 
 pub fn is_schema_repair_request(args: &ConfigArgs) -> bool {
@@ -5904,14 +5914,39 @@ fn unix_timestamp_secs() -> String {
         .unwrap_or_default()
 }
 
-async fn resolve_gpg_program(scope: ConfigScope) -> String {
-    ScopedConfig::get(scope, "gpg.program")
-        .await
-        .ok()
-        .flatten()
-        .map(|e| e.value)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "gpg".to_string())
+/// Resolve `gpg.program` via strict `-c` → local → global → system cascade
+/// (`CS-03f`).
+///
+/// - Returns `Ok(None)` when unset (or blank) across all scopes.
+/// - Propagates config read/decryption errors instead of silently falling back
+///   to `"gpg"`.
+/// - Expands a leading `~/` against `$HOME`; bare program names without path
+///   separators are returned verbatim so process execution searches `$PATH`.
+pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "gpg.program",
+    )
+    .await?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(expand_gpg_program_tilde(trimmed)))
+}
+
+fn expand_gpg_program_tilde(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home = home.trim_end_matches('/');
+        return format!("{home}/{rest}");
+    }
+    value.to_string()
 }
 
 fn resolve_gnupghome() -> CliResult<Option<std::path::PathBuf>> {
@@ -5999,7 +6034,10 @@ fn acquire_passphrase(
 
 async fn handle_import_gpg_key_list(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     reject_non_local_scope(scope, "import-gpg-key")?;
-    let gpg_program = resolve_gpg_program(scope).await;
+    let gpg_program = resolve_gpg_program()
+        .await
+        .map_err(|e| gpg_io_error(format!("failed to read gpg.program configuration: {e}")))?
+        .unwrap_or_else(|| "gpg".to_string());
     let gnupghome = resolve_gnupghome()?;
     let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
         .await
@@ -6064,7 +6102,12 @@ async fn handle_import_gpg_key(
             ))
         })?,
         None => {
-            let gpg_program = resolve_gpg_program(scope).await;
+            let gpg_program = resolve_gpg_program()
+                .await
+                .map_err(|e| {
+                    gpg_io_error(format!("failed to read gpg.program configuration: {e}"))
+                })?
+                .unwrap_or_else(|| "gpg".to_string());
             let gnupghome = resolve_gnupghome()?;
             let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
                 .await
@@ -7500,6 +7543,150 @@ mod tests {
                 .expect("system manifest created");
             assert_eq!(sm.backend, StorageBackendKind::Sqlite);
             assert!(sm.finalized);
+        }
+    }
+
+    /// CS-03f AC1–AC7 (#783 pre-req): strict `-c`/local/global/system cascade,
+    /// `~/` expansion via `$HOME`, and fail-closed error propagation on
+    /// unreadable local or global config stores.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn resolve_gpg_program_contract() {
+        use crate::{
+            internal::config::{CliConfigOverrides, with_cli_config_overrides},
+            utils::test::{ChangeDirGuard, ScopedEnvVar, setup_with_new_libra_in},
+        };
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+        let global_db = tmp.path().join("global").join("config.db");
+        let system_db = tmp.path().join("system").join("config.db");
+
+        let _home = ScopedEnvVar::set("HOME", &home_dir);
+        let _global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let _system = ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+
+        setup_with_new_libra_in(&repo_dir).await;
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+
+        // AC1: unset across local/global/system -> Ok(None).
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC1 unset should succeed"),
+            None,
+            "AC1: unset gpg.program across all scopes must return Ok(None)"
+        );
+
+        // AC4: system-only -> Ok(Some("s-prog")).
+        ScopedConfig::set(ConfigScope::System, "gpg.program", "s-prog", false)
+            .await
+            .expect("set system gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC4 system should succeed"),
+            Some("s-prog".to_string()),
+            "AC4: system-only gpg.program must resolve to s-prog"
+        );
+
+        // AC3: global overrides system -> Ok(Some("g-prog")).
+        ScopedConfig::set(ConfigScope::Global, "gpg.program", "g-prog", false)
+            .await
+            .expect("set global gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC3 global should succeed"),
+            Some("g-prog".to_string()),
+            "AC3: global gpg.program must override system"
+        );
+
+        // AC2: local overrides global and system -> Ok(Some("l-prog")).
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "l-prog", false)
+            .await
+            .expect("set local gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC2 local should succeed"),
+            Some("l-prog".to_string()),
+            "AC2: local gpg.program must override global and system"
+        );
+
+        // `-c gpg.program=...` overrides local/global/system (#557 strict cascade).
+        let cli_overrides = std::sync::Arc::new(
+            CliConfigOverrides::parse_all(["gpg.program=cli-prog"]).expect("parse cli override"),
+        );
+        let cli_res = with_cli_config_overrides(cli_overrides, resolve_gpg_program())
+            .await
+            .expect("-c override should succeed");
+        assert_eq!(cli_res, Some("cli-prog".to_string()));
+
+        // AC5: leading `~/` expands via `$HOME`.
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "~/bin/fake-gpg", false)
+            .await
+            .expect("set tilde gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC5 tilde expansion should succeed"),
+            Some(format!("{}/bin/fake-gpg", home_dir.display())),
+            "AC5: ~/bin/fake-gpg must expand against HOME"
+        );
+
+        // AC7: local unset + unreadable global config store -> Err (no silent fallback to system or "gpg").
+        ScopedConfig::unset_all(ConfigScope::Local, "gpg.program")
+            .await
+            .expect("unset local gpg.program");
+        let bad_global_dir = tmp.path().join("bad-global");
+        std::fs::create_dir_all(&bad_global_dir).expect("create bad-global dir");
+        let bad_global_db = bad_global_dir.join("config.db");
+        std::fs::write(&bad_global_db, b"corrupt-not-a-valid-database")
+            .expect("write corrupt global sqlite");
+        std::fs::write(
+            bad_global_dir.join("config.redb"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt global redb");
+        std::fs::write(
+            bad_global_dir.join("config-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt global manifest");
+        {
+            let _bad_global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &bad_global_db);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC7: unreadable global config store must fail closed (got {err:?})"
+            );
+        }
+
+        // AC6: unreadable local config store -> Err.
+        let bad_local_repo = tmp.path().join("bad-local-repo");
+        let bad_libra_dir = bad_local_repo.join(".libra");
+        std::fs::create_dir_all(&bad_libra_dir).expect("create bad-local .libra");
+        std::fs::write(
+            bad_libra_dir.join("libra.db"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt local sqlite");
+        std::fs::write(
+            bad_libra_dir.join("storage-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt local manifest");
+        {
+            let _bad_cwd = ChangeDirGuard::new(&bad_local_repo);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC6: unreadable local config store must fail closed (got {err:?})"
+            );
         }
     }
 }

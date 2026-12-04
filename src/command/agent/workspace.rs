@@ -72,7 +72,7 @@ fn parse_state(raw: &str) -> CliResult<WorkspaceState> {
     }
 }
 
-fn record_json(record: &WorkspaceRecord) -> serde_json::Value {
+pub fn record_json(record: &WorkspaceRecord) -> serde_json::Value {
     serde_json::json!({
         "workspace_id": record.workspace_id,
         "kind": record.kind.as_db_value(),
@@ -91,6 +91,288 @@ fn record_json(record: &WorkspaceRecord) -> serde_json::Value {
         "created_at": record.created_at,
         "updated_at": record.updated_at,
     })
+}
+
+pub fn workspace_list_page_json(
+    page: &crate::internal::workspace::WorkspacePage,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": WORKSPACE_SCHEMA_VERSION,
+        "workspaces": page.items.iter().map(record_json).collect::<Vec<_>>(),
+        "next_cursor": page.next_cursor,
+    })
+}
+
+pub fn workspace_show_json(record: &WorkspaceRecord) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": WORKSPACE_SCHEMA_VERSION,
+        "workspace": record_json(record),
+    })
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn open_workspace_sqlite_conn(
+    storage: &std::path::Path,
+    readonly_only: bool,
+) -> CliResult<sea_orm::DatabaseConnection> {
+    match crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)? {
+        crate::storage::StorageBackendKind::Redb => Err(CliError::internal(
+            "open_workspace_sqlite_conn called for Redb repository",
+        )),
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(crate::utils::util::DATABASE);
+            if readonly_only {
+                if !db_path.is_file() {
+                    return Err(CliError::fatal(
+                        "repository database file does not exist".to_string(),
+                    ));
+                }
+                let filename = std::path::absolute(&db_path).map_err(|error| {
+                    CliError::fatal(format!(
+                        "cannot resolve repository database path '{}': {error}",
+                        db_path.display()
+                    ))
+                })?;
+                let mut options = sea_orm::ConnectOptions::new("sqlite://workspace-readonly");
+                options.max_connections(1);
+                options.sqlx_logging(false);
+                options.map_sqlx_sqlite_pool_opts(db::sqlite_pool_options);
+                options.map_sqlx_sqlite_opts(move |opts| {
+                    opts.filename(&filename)
+                        .read_only(true)
+                        .create_if_missing(false)
+                        .busy_timeout(std::time::Duration::from_millis(500))
+                });
+                sea_orm::Database::connect(options).await.map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to open repository database read-only: {error}"
+                    ))
+                })
+            } else {
+                db::open_cached_repository(&db_path).await.map_err(|error| {
+                    CliError::fatal(format!("failed to open repository database: {error}"))
+                })
+            }
+        }
+    }
+}
+
+pub async fn query_workspace_list_page(
+    states: Option<Vec<String>>,
+    limit: Option<u64>,
+    cursor: Option<String>,
+    readonly_only: bool,
+) -> CliResult<crate::internal::workspace::WorkspacePage> {
+    let parsed_states = match states {
+        None => None,
+        Some(raw_states) if raw_states.is_empty() => None,
+        Some(raw_states) => Some(
+            raw_states
+                .iter()
+                .map(|raw| parse_state(raw))
+                .collect::<CliResult<Vec<_>>>()?,
+        ),
+    };
+    let query = WorkspaceListQuery {
+        states: parsed_states,
+        limit,
+        cursor,
+    };
+    let storage = crate::utils::util::try_get_storage_path(None).map_err(|error| {
+        CliError::fatal(format!("failed to locate repository storage: {error}"))
+    })?;
+    match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let _ = readonly_only;
+                let config = crate::storage::runtime::open_repo_config_store_read_only(&storage)
+                    .await
+                    .map_err(CliError::from)?;
+                let state = crate::storage::runtime::open_git_state_store_read_only(&storage)
+                    .await
+                    .map_err(CliError::from)?;
+                let repo_id =
+                    crate::internal::workspace::RepoIdentity::resolve_with_store(config.as_ref())
+                        .await
+                        .map_err(|error| {
+                            CliError::fatal(format!(
+                                "failed to resolve repository identity: {error}"
+                            ))
+                        })?;
+                let limit = query
+                    .limit
+                    .unwrap_or(crate::internal::workspace::DEFAULT_LIST_LIMIT)
+                    .clamp(1, crate::internal::workspace::MAX_LIST_LIMIT);
+                let store_states: Option<Vec<crate::storage::WorkspaceRecordState>> =
+                    query.states.as_ref().map(|states| {
+                        states
+                            .iter()
+                            .copied()
+                            .map(store_state_from_workspace_state)
+                            .collect()
+                    });
+                let mut rows: Vec<WorkspaceRecord> = state
+                    .list_workspace_records_page(
+                        repo_id.as_str(),
+                        store_states.as_deref(),
+                        query.cursor.as_deref(),
+                        limit as usize + 1,
+                    )
+                    .await
+                    .map_err(CliError::from)?
+                    .into_iter()
+                    .map(record_from_store_row)
+                    .collect();
+                let has_more = rows.len() as u64 > limit;
+                rows.truncate(limit as usize);
+                let next_cursor = if has_more {
+                    rows.last().map(|record| record.workspace_id.clone())
+                } else {
+                    None
+                };
+                Ok(crate::internal::workspace::WorkspacePage {
+                    items: rows,
+                    next_cursor,
+                })
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (query, readonly_only);
+                Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "redb".to_string(),
+                        detail: "this Libra binary was compiled without `storage-redb`".to_string(),
+                    }
+                    .into_cli_error(),
+                )
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let conn = open_workspace_sqlite_conn(&storage, readonly_only).await?;
+                WorkspaceStore::list_with_conn(&conn, &query)
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to list workspace records: {error}"))
+                    })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (query, readonly_only);
+                Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "sqlite".to_string(),
+                        detail: "this Libra binary was compiled without `storage-sqlite`"
+                            .to_string(),
+                    }
+                    .into_cli_error(),
+                )
+            }
+        }
+    }
+}
+
+pub async fn query_workspace_list_json(
+    states: Option<Vec<String>>,
+    limit: Option<u64>,
+    cursor: Option<String>,
+) -> CliResult<serde_json::Value> {
+    let page = query_workspace_list_page(states, limit, cursor, true).await?;
+    Ok(workspace_list_page_json(&page))
+}
+
+pub async fn query_workspace_show_record(
+    workspace_id: &str,
+    readonly_only: bool,
+) -> CliResult<WorkspaceRecord> {
+    let storage = crate::utils::util::try_get_storage_path(None).map_err(|error| {
+        CliError::fatal(format!("failed to locate repository storage: {error}"))
+    })?;
+    match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let _ = readonly_only;
+                let config = crate::storage::runtime::open_repo_config_store_read_only(&storage)
+                    .await
+                    .map_err(CliError::from)?;
+                let state = crate::storage::runtime::open_git_state_store_read_only(&storage)
+                    .await
+                    .map_err(CliError::from)?;
+                let repo_id =
+                    crate::internal::workspace::RepoIdentity::resolve_with_store(config.as_ref())
+                        .await
+                        .map_err(|error| {
+                            CliError::fatal(format!(
+                                "failed to resolve repository identity: {error}"
+                            ))
+                        })?;
+                WorkspaceStore::get_with_store(state.as_ref(), workspace_id)
+                    .await
+                    .map_err(CliError::from)?
+                    .filter(|row| row.repo_id == repo_id.as_str())
+                    .map(record_from_store_row)
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = readonly_only;
+                return Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "redb".to_string(),
+                        detail: "this Libra binary was compiled without `storage-redb`".to_string(),
+                    }
+                    .into_cli_error(),
+                );
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let conn = open_workspace_sqlite_conn(&storage, readonly_only).await?;
+                WorkspaceStore::get_with_conn(&conn, workspace_id)
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to read workspace record: {error}"))
+                    })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = readonly_only;
+                return Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "sqlite".to_string(),
+                        detail: "this Libra binary was compiled without `storage-sqlite`"
+                            .to_string(),
+                    }
+                    .into_cli_error(),
+                );
+            }
+        }
+    }
+    .ok_or_else(|| {
+        CliError::fatal(format!(
+            "no workspace matches id '{workspace_id}'; list workspaces with `libra agent workspace list`"
+        ))
+    })
+}
+
+pub async fn query_workspace_show_json(workspace_id: &str) -> CliResult<serde_json::Value> {
+    let record = query_workspace_show_record(workspace_id, true).await?;
+    Ok(workspace_show_json(&record))
+}
+
+#[cfg(feature = "storage-redb")]
+fn store_state_from_workspace_state(state: WorkspaceState) -> crate::storage::WorkspaceRecordState {
+    use crate::storage::WorkspaceRecordState;
+    match state {
+        WorkspaceState::Provisioning => WorkspaceRecordState::Provisioning,
+        WorkspaceState::Active => WorkspaceRecordState::Active,
+        WorkspaceState::Releasing => WorkspaceRecordState::Releasing,
+        WorkspaceState::Released => WorkspaceRecordState::Released,
+        WorkspaceState::Orphaned => WorkspaceRecordState::Orphaned,
+    }
 }
 
 #[cfg(feature = "storage-redb")]
@@ -139,128 +421,12 @@ async fn list(args: WorkspaceListArgs, output: &OutputConfig) -> CliResult<()> {
     let states = if args.states.is_empty() {
         None
     } else {
-        Some(
-            args.states
-                .iter()
-                .map(|raw| parse_state(raw))
-                .collect::<CliResult<Vec<_>>>()?,
-        )
+        Some(args.states)
     };
-    let query = WorkspaceListQuery {
-        states,
-        limit: args.limit,
-        cursor: args.cursor,
-    };
-    let storage = crate::utils::util::try_get_storage_path(None).map_err(|error| {
-        CliError::fatal(format!("failed to locate repository storage: {error}"))
-    })?;
-    let page = match crate::storage::runtime::detect_repo_backend(&storage)
-        .map_err(CliError::from)?
-    {
-        crate::storage::StorageBackendKind::Redb => {
-            #[cfg(feature = "storage-redb")]
-            {
-                let config = crate::storage::runtime::open_repo_config_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
-                let state = crate::storage::runtime::open_git_state_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
-                let repo_id =
-                    crate::internal::workspace::RepoIdentity::resolve_with_store(config.as_ref())
-                        .await
-                        .map_err(|error| {
-                            CliError::fatal(format!(
-                                "failed to resolve repository identity: {error}"
-                            ))
-                        })?;
-                let limit = query
-                    .limit
-                    .unwrap_or(crate::internal::workspace::DEFAULT_LIST_LIMIT)
-                    .clamp(1, crate::internal::workspace::MAX_LIST_LIMIT);
-                let mut rows: Vec<WorkspaceRecord> = if let Some(filter_states) = &query.states {
-                    if filter_states.is_empty() {
-                        Vec::new()
-                    } else {
-                        WorkspaceStore::list_with_store(state.as_ref(), repo_id.as_str(), None)
-                            .await
-                            .map_err(CliError::from)?
-                            .into_iter()
-                            .map(record_from_store_row)
-                            .filter(|rec| filter_states.contains(&rec.state))
-                            .collect()
-                    }
-                } else {
-                    WorkspaceStore::list_with_store(state.as_ref(), repo_id.as_str(), None)
-                        .await
-                        .map_err(CliError::from)?
-                        .into_iter()
-                        .map(record_from_store_row)
-                        .collect()
-                };
-                if let Some(cursor) = &query.cursor {
-                    rows.retain(|rec| rec.workspace_id.as_str() > cursor.as_str());
-                }
-                rows.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
-                let has_more = rows.len() as u64 > limit;
-                rows.truncate(limit as usize);
-                let next_cursor = if has_more {
-                    rows.last().map(|record| record.workspace_id.clone())
-                } else {
-                    None
-                };
-                crate::internal::workspace::WorkspacePage {
-                    items: rows,
-                    next_cursor,
-                }
-            }
-            #[cfg(not(feature = "storage-redb"))]
-            {
-                let _ = query;
-                return Err(
-                    crate::storage::error::StorageBackendError::UnsupportedBackend {
-                        requested: "redb".to_string(),
-                        detail: "this Libra binary was compiled without `storage-redb`".to_string(),
-                    }
-                    .into_cli_error(),
-                );
-            }
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            #[cfg(feature = "storage-sqlite")]
-            {
-                let conn = db::open_cached_repository(&storage.join(crate::utils::util::DATABASE))
-                    .await
-                    .map_err(|error| {
-                        CliError::fatal(format!("failed to open repository database: {error}"))
-                    })?;
-                WorkspaceStore::list_with_conn(&conn, &query)
-                    .await
-                    .map_err(|error| {
-                        CliError::fatal(format!("failed to list workspace records: {error}"))
-                    })?
-            }
-            #[cfg(not(feature = "storage-sqlite"))]
-            {
-                let _ = query;
-                return Err(
-                    crate::storage::error::StorageBackendError::UnsupportedBackend {
-                        requested: "sqlite".to_string(),
-                        detail: "this Libra binary was compiled without `storage-sqlite`"
-                            .to_string(),
-                    }
-                    .into_cli_error(),
-                );
-            }
-        }
-    };
+    let page = query_workspace_list_page(states, args.limit, args.cursor, false).await?;
 
     if output.is_json() {
-        let payload = serde_json::json!({
-            "schema_version": WORKSPACE_SCHEMA_VERSION,
-            "workspaces": page.items.iter().map(record_json).collect::<Vec<_>>(),
-            "next_cursor": page.next_cursor,
-        });
+        let payload = workspace_list_page_json(&page);
         return emit_json_data("agent_workspaces", &payload, output);
     }
     if output.quiet {
@@ -286,85 +452,10 @@ async fn list(args: WorkspaceListArgs, output: &OutputConfig) -> CliResult<()> {
 }
 
 async fn show(args: WorkspaceShowArgs, output: &OutputConfig) -> CliResult<()> {
-    let storage = crate::utils::util::try_get_storage_path(None).map_err(|error| {
-        CliError::fatal(format!("failed to locate repository storage: {error}"))
-    })?;
-    let record = match crate::storage::runtime::detect_repo_backend(&storage)
-        .map_err(CliError::from)?
-    {
-        crate::storage::StorageBackendKind::Redb => {
-            #[cfg(feature = "storage-redb")]
-            {
-                let config = crate::storage::runtime::open_repo_config_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
-                let state = crate::storage::runtime::open_git_state_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
-                let repo_id =
-                    crate::internal::workspace::RepoIdentity::resolve_with_store(config.as_ref())
-                        .await
-                        .map_err(|error| {
-                            CliError::fatal(format!(
-                                "failed to resolve repository identity: {error}"
-                            ))
-                        })?;
-                WorkspaceStore::get_with_store(state.as_ref(), &args.workspace_id)
-                    .await
-                    .map_err(CliError::from)?
-                    .filter(|row| row.repo_id == repo_id.as_str())
-                    .map(record_from_store_row)
-            }
-            #[cfg(not(feature = "storage-redb"))]
-            {
-                return Err(
-                    crate::storage::error::StorageBackendError::UnsupportedBackend {
-                        requested: "redb".to_string(),
-                        detail: "this Libra binary was compiled without `storage-redb`".to_string(),
-                    }
-                    .into_cli_error(),
-                );
-            }
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            #[cfg(feature = "storage-sqlite")]
-            {
-                let conn = db::open_cached_repository(&storage.join(crate::utils::util::DATABASE))
-                    .await
-                    .map_err(|error| {
-                        CliError::fatal(format!("failed to open repository database: {error}"))
-                    })?;
-                WorkspaceStore::get_with_conn(&conn, &args.workspace_id)
-                    .await
-                    .map_err(|error| {
-                        CliError::fatal(format!("failed to read workspace record: {error}"))
-                    })?
-            }
-            #[cfg(not(feature = "storage-sqlite"))]
-            {
-                return Err(
-                    crate::storage::error::StorageBackendError::UnsupportedBackend {
-                        requested: "sqlite".to_string(),
-                        detail: "this Libra binary was compiled without `storage-sqlite`"
-                            .to_string(),
-                    }
-                    .into_cli_error(),
-                );
-            }
-        }
-    }
-    .ok_or_else(|| {
-        CliError::fatal(format!(
-            "no workspace matches id '{}'; list workspaces with `libra agent workspace list`",
-            args.workspace_id
-        ))
-    })?;
+    let record = query_workspace_show_record(&args.workspace_id, false).await?;
 
     if output.is_json() {
-        let payload = serde_json::json!({
-            "schema_version": WORKSPACE_SCHEMA_VERSION,
-            "workspace": record_json(&record),
-        });
+        let payload = workspace_show_json(&record);
         return emit_json_data("agent_workspace", &payload, output);
     }
     if output.quiet {

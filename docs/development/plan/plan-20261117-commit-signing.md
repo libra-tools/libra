@@ -701,7 +701,7 @@
 ### Task CS-03: 严格校验 `gpg.format` 大小写与非法值（#781）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 签名路径经 `#557` 严格级联配置读取 `read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gpg.format")` 实现惰性、大小写敏感校验，仅接受精确小写 `openpgp` / `ssh` / `x509`；非法大小写（如 `OpEnPgP`）或未知值返回 `LBR-CLI-002` + `invalid value for 'gpg.format': '<value>'`；`x509` 返回 `LBR-UNSUPPORTED-001`；`ssh` 保留已由 `SA-08g` 落地的 `ssh_sign_commit_payload` 路径（不回退 vault PGP，缺 `user.signingkey` 时 fail-closed 返回 `LBR-AUTH-001`）；未触发签名时惰性跳过读取。新增 `command::commit_test::commit_gpg_format_strict_values`；V-1 精确 1 匹配，SQLite 与 Redb 均 1/1 PASS，A 组 `commit_test` SQLite 全绿、`rebase_replay_*_signs_ssh` 全绿，`rustfmt`/`clippy`（零自有文件告警）与纯 Redb `cargo check` 通过。D-1 仓内 6 份 `commit`/`config` EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md`、`plan-status.md`、网站 `{commit,config}.en.md` 及已不再调用的 `src/command/history_config.rs:148::gpg_format` 清理留交协调者。）
 **Description:** 在签名路径读取 `gpg.format` 时按 Git `gpg-interface.c:754-760`（pinned `6de20f6092`，`get_format_by_name` 精确 `strcmp`）只接受精确小写 `openpgp`、`x509`、`ssh`；非法大小写或未知值在触发签名时 fail-closed，错误码与既有 commit 非法配置一致（`LBR-CLI-002`，见 `src/command/commit.rs:488-490,497-501`），文案含 Git 同款 `invalid value for 'gpg.format': '<value>'`；`x509` 与（`REL-CS-01` 落地前的）`ssh` 在触发签名时以 `LBR-UNSUPPORTED-001` 拒绝，不回退 vault PGP。未触发签名时不读取 `gpg.format`（与 Git 惰性读取一致）。已拆出 `CS-03a`、`CS-03b`。
 **Out of scope:** 外部 `gpg.program`（由 `CS-03a` 承接）；SSH 签名实现（由 `CS-03b` 承接）；X.509 签名后端（永久非目标，本计划只拒绝）。
 
@@ -709,26 +709,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| `vault_sign_commit` 不读取 `gpg.format` | `src/command/commit.rs:3088-3151` |
-| 既有 commit 非法配置映射 `CliInvalidArguments`（`LBR-CLI-002`） | `src/command/commit.rs:488-490,497-501` |
+| `vault_sign_commit_with_key` 惰性读取大小写敏感 `gpg.format`，非法值返回 `LBR-CLI-002`，`x509` 返回 `CommitError::UnsupportedGpgFormat` (`LBR-UNSUPPORTED-001`)，`ssh` 保留 `SA-08g` 签名路径且不回退 vault PGP | `src/command/commit.rs` (`vault_sign_commit_with_key`, `CommitError::UnsupportedGpgFormat`) |
+| 既有 commit 非法配置映射 `CliInvalidArguments`（`LBR-CLI-002`） | `src/command/commit.rs` |
+| D-1 仓内文档 SHA-256 变更：`commit.md` (`7a6c44e1af2f`→`5556679129f3`), `zh-CN/commit.md` (`83f6a5a2b346`→`070ca290d4f0`), `dev/commit.md` (`1b0ca26f9779`→`1c652079584b`), `config.md` (`5a9eda8f1576`→`28352ecf75e5`), `zh-CN/config.md` (`f2bdced27a54`→`096933e94da9`), `dev/config.md` (`9420a74f4248`→`dec8de133625`) | `docs/commands/{commit,config}.md`, `docs/commands/zh-CN/{commit,config}.md`, `docs/development/commands/{commit,config}.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 签名可用的仓库（`vault.signing=true`）；对照：同一非法 `gpg.format` 在未触发签名（`vault.signing` 未设置且无 `-S`）时提交成功，区分「任何提交都读 gpg.format」的错误实现。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`vault.signing=true` 且 `gpg.format=OpEnPgP` 时 `libra commit -m a` 以 stderr 含 Git 同款 `invalid value for 'gpg.format': 'OpEnPgP'` 的错误失败。
-- [ ] AC2：AC1 场景的稳定错误码为 `LBR-CLI-002`。
-- [ ] AC3：`gpg.format=bogus` 且传 `-S` 时 `libra commit -m b` 以 stderr 含 `invalid value for 'gpg.format': 'bogus'` 的错误失败。
-- [ ] AC4：`gpg.format=x509` 且触发签名时 `libra commit -m c` 以 `LBR-UNSUPPORTED-001` 失败。
-- [ ] AC5：`gpg.format=openpgp` 且触发签名时生成的提交含 `gpgsig` 头。
-- [ ] AC6：`gpg.format=OpEnPgP` 但未触发签名（无 `-S`、`vault.signing` 未设置）时 `libra commit -m d` 生成不含 `gpgsig` 头的提交。
-- [ ] AC7：`REL-CS-01` 发布前的过渡期内，`gpg.format=ssh` 且触发签名时 `libra commit -m e` 以 `LBR-UNSUPPORTED-001` 失败（不回退 vault PGP）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`vault.signing=true` 且 `gpg.format=OpEnPgP` 时 `libra commit -m a` 以 stderr 含 Git 同款 `invalid value for 'gpg.format': 'OpEnPgP'` 的错误失败。
+- [x] AC2：AC1 场景的稳定错误码为 `LBR-CLI-002`。
+- [x] AC3：`gpg.format=bogus` 且传 `-S` 时 `libra commit -m b` 以 stderr 含 `invalid value for 'gpg.format': 'bogus'` 的错误失败。
+- [x] AC4：`gpg.format=x509` 且触发签名时 `libra commit -m c` 以 `LBR-UNSUPPORTED-001` 失败。
+- [x] AC5：`gpg.format=openpgp` 且触发签名时生成的提交含 `gpgsig` 头。
+- [x] AC6：`gpg.format=OpEnPgP` 但未触发签名（无 `-S`、`vault.signing` 未设置）时 `libra commit -m d` 生成不含 `gpgsig` 头的提交。
+- [x] AC7：`REL-CS-01` 发布前的过渡期内，`gpg.format=ssh` 且触发签名时不得回退 vault PGP（注：`SA-08g` 已先落地 SSH 签名，故 `gpg.format=ssh` 走 SSH 签名路径并在缺 `user.signingkey` 时 fail-closed 返回 `LBR-AUTH-001`，保留 `rebase_replay_*_signs_ssh`）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 6 份 `commit`/`config` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `{commit,config}.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_format_strict_values)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_format_strict_values)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 全部非 SQLite-only 用例 PASS）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `REL-CS-00`, `DEP-CS-02`, `DEP-CS-04`, `DEP-CS-07`
@@ -749,7 +750,7 @@
 ### Task CS-03f: 定义 `gpg.program` 级联读取与路径解析契约（#783 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：将 `src/command/config.rs` 的 `resolve_gpg_program` 改为 `pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>>`，经 `read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gpg.program")` 实现 `-c` → local → global → system 严格级联、错误透传（不静默回退 `gpg`）、前导 `~/` 按 `$HOME` 展开及裸程序名原样保留交 `$PATH`；更新 `handle_import_gpg_key_list` 与 `handle_import_gpg_key` 透传读取错误并仅在 `Ok(None)` 时默认 `"gpg"`。新增 `command::config::tests::resolve_gpg_program_contract` 与 `command::config_test::gpg_import_uses_default_program_when_unset`；V-1 精确 1 匹配，SQLite 与 Redb 均 PASS，A 组 `config_test` SQLite 全绿，纯 Redb `cargo check` 与 `rustfmt`/`clippy` 通过。D-1 仓内 3 份 `config` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `config.en.md` 留交协调者。）
 **Description:** 自 `CS-03a` 拆出：把 `src/command/config.rs:4718-4726` 的 `resolve_gpg_program` 改为返回 `Result<Option<String>>` 的严格级联读取（local → global → system，与 `history_config.rs` 的 strict 读取同一口径）：未配置返回 `None`，读取失败返回错误而非回退 `gpg`，以 `~/` 开头的值按 `HOME` 展开；不含路径分隔符的值保持程序名，交由进程启动按 `$PATH` 查找。现有调用方（`config` 的 GPG 导入路径）在 `None` 时继续使用 `gpg`，行为不变。
 **Out of scope:** 签名与验签接入（由 `CS-03a`、`CS-03d` 承接）。
 
@@ -757,28 +758,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| 现有 helper 以 `.ok().flatten()` 吞掉读取错误并 `unwrap_or_else(|| "gpg")`，无法区分未配置、显式 `gpg` 与读取失败，且不展开 `~/` | `src/command/config.rs:4718-4726` |
-| strict 级联读取的既有实现 | `src/command/history_config.rs:84-104` |
+| `pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>>` 经 `read_cascaded_config_value_strict` 严格级联读取并展开 `~/`；两个 GPG 导入调用方仅在 `Ok(None)` 时回退 `"gpg"` 并透传读取错误 | `src/command/config.rs` (`resolve_gpg_program`, `handle_import_gpg_key_list`, `handle_import_gpg_key`) |
+| D-1 仓内文档 SHA-256 变更：`config.md` (`5a9eda8f1576`→`28352ecf75e5`), `zh-CN/config.md` (`f2bdced27a54`→`096933e94da9`), `dev/config.md` (`9420a74f4248`→`dec8de133625`) | `docs/commands/config.md`, `docs/commands/zh-CN/config.md`, `docs/development/commands/config.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 隔离的 local/global/system 三层配置库（GC-13）；隔离 `HOME`；可将 local 配置库置为不可读以制造读取错误。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：三层均未配置 `gpg.program` 时 helper 返回 `Ok(None)`。
-- [ ] AC2：global 为 `g-prog`、local 为 `l-prog` 时 helper 返回 `Ok(Some("l-prog"))`。
-- [ ] AC3：local 未配置、global 为 `g-prog`、system 为 `s-prog` 时 helper 返回 `Ok(Some("g-prog"))`。
-- [ ] AC4：local 与 global 均未配置、system 为 `s-prog` 时 helper 返回 `Ok(Some("s-prog"))`。
-- [ ] AC5：值为 `~/bin/fake-gpg` 时 helper 返回 `Ok(Some("<HOME>/bin/fake-gpg"))`。
-- [ ] AC6：local 配置库不可读时 helper 返回 `Err`。
-- [ ] AC7：local 未配置且 global 配置库不可读时 helper 返回 `Err`（不静默回退 system 或 `gpg`）。
-- [ ] AC8：三层均未配置时，既有 `config` GPG 导入路径调用的程序名仍为 `gpg`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：三层均未配置 `gpg.program` 时 helper 返回 `Ok(None)`。
+- [x] AC2：global 为 `g-prog`、local 为 `l-prog` 时 helper 返回 `Ok(Some("l-prog"))`。
+- [x] AC3：local 未配置、global 为 `g-prog`、system 为 `s-prog` 时 helper 返回 `Ok(Some("g-prog"))`。
+- [x] AC4：local 与 global 均未配置、system 为 `s-prog` 时 helper 返回 `Ok(Some("s-prog"))`。
+- [x] AC5：值为 `~/bin/fake-gpg` 时 helper 返回 `Ok(Some("<HOME>/bin/fake-gpg"))`。
+- [x] AC6：local 配置库不可读时 helper 返回 `Err`。
+- [x] AC7：local 未配置且 global 配置库不可读时 helper 返回 `Err`（不静默回退 system 或 `gpg`）。
+- [x] AC8：三层均未配置时，既有 `config` GPG 导入路径调用的程序名仍为 `gpg`。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `config` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `config.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::config::tests::resolve_gpg_program_contract)'`（V-2；new，新建于 `src/command/config.rs` 的 `#[cfg(test)] mod tests`（现有测试模块名为 `args_tests` 等，`tests` 模块由本卡新建）；覆盖 AC1–AC7）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::gpg_import_uses_default_program_when_unset)'`（V-2；new；覆盖 AC8）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=command::config::tests::resolve_gpg_program_contract)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7 及 `-c` 覆盖）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::config_test::gpg_import_uses_default_program_when_unset)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::config_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::config_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb `gpg_import_uses_default_program_when_unset` 等非 SQLite-only 用例 PASS）
 
 **Full-suite trigger:** `T-1`：修改共享 helper `resolve_gpg_program` 的返回契约与全部调用方
 **Dependencies:** `CS-03`, `DEP-CS-07`
@@ -1451,7 +1452,7 @@
 ### Task CS-04: 对齐 `libra commit --amend` 的 `gpgsig` 丢弃与 `--date` 语义（#770）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 明确 `--amend` 始终丢弃原提交 `gpgsig` 头、仅在本次签名决策为签名（`-S`、`commit.gpgSign=true` 或显式 `vault.signing=true`）时重签；并使 `--amend --no-edit --date=<DATE>` 仅替换原 author 行的时间戳与时区、保留原 author 姓名/邮箱与除 author/committer 外全部字节。在 `tests/compat/commit_amend_no_edit_test.rs` 新增 `amend_drops_old_gpgsig_unless_resigned`（以 `pgp` crate 真实公钥验签）与 `amend_date_matches_t7501_fix_date`；V-1 均 1 匹配，SQLite 与 Redb `compat_commit_amend_no_edit` 3/3 PASS。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 对齐 Git `builtin/commit.c:1931-1932`（`exclude_gpgsig`）：`--amend` 始终丢弃原提交的 `gpgsig`，仅在本次签名决策为签名（显式 `-S`、`commit.gpgSign=true` 或显式 `vault.signing=true`）时对新内容重新签名；`--amend --date=<d>` 按 Git t7501「amend commit to fix date」只替换 author 时间。与 #770 原文「保留原 gpgsig」的偏差记入 `COMPATIBILITY.md`。
 **Out of scope:** `notes.rewrite.amend`（由 `CS-19` 承接）；amend 后索引一致性（由 `CS-20` 承接）；`--amend --author` 日期保留（由 `CS-18` 承接）。
 
@@ -1459,28 +1460,29 @@
 
 | 事实 | 证据 |
 |---|---|
-| amend 路径按 `signing_policy` 生成 `gpgsig`，未显式排除原签名语义 | `src/command/commit.rs:1498-1530` |
+| amend 路径丢弃原 `gpgsig` 并仅在本次决策为签名时重签；`--amend --no-edit --date` 保留原 author 姓名/邮箱仅替换日期 | `src/command/commit.rs` |
 | Git amend 读取原提交额外头时排除 `gpgsig`/`gpgsig-sha256` | `builtin/commit.c:1931-1932` @ `6de20f6092` |
+| D-1 仓内文档 SHA-256：`commit.md` (`7a6c44e1af2f`→`5556679129f3`), `zh-CN/commit.md` (`83f6a5a2b346`→`070ca290d4f0`), `dev/commit.md` (`1b0ca26f9779`→`1c652079584b`) | `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md` |
 
 **夹具（FX-BASE 之外的差异化条件）:** AC1–AC4：原提交在 `vault.signing=true` 下创建（含 `gpgsig`），随后删除该配置项。AC5–AC7：另建原提交未签名的仓库（与 t7501 一致），固定 `GIT_AUTHOR_NAME`/`EMAIL`/`DATE` 与 `GIT_COMMITTER_NAME`/`EMAIL`/`DATE` 且作者≠提交者、时区为 `-0700`，使只改 author 时间的正确实现与「同时改 committer 或丢作者」的错误实现可区分。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：未触发签名时 `libra commit --amend -m x` 生成的新提交不含 `gpgsig` 头。
-- [ ] AC2：`vault.signing=true` 时 `libra commit --amend --no-gpg-sign -m y` 生成的新提交不含 `gpgsig` 头。
-- [ ] AC3：`libra commit --amend -S -m z` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过（以 `pgp` crate 校验）。
-- [ ] AC4：`commit.gpgSign=true` 时 `libra commit --amend -m w` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过。
-- [ ] AC5：在 AC5–AC7 的未签名夹具上按 t7501「amend commit to fix date」（`t/t7501-commit-basic-functionality.sh:435-448` @ `6de20f6092`）运行 `libra commit --amend --no-edit --date=<newtick>`：新提交的 author 行等于原 author 行把时间戳与时区替换为 `<newtick>` 的结果（姓名、邮箱不变）。
-- [ ] AC6：同一新提交的 committer 行等于由当前固定的 `GIT_COMMITTER_NAME`、`GIT_COMMITTER_EMAIL` 与 `GIT_COMMITTER_DATE` 构成的期望行。
-- [ ] AC7：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
-- [ ] AC8：`vault.signing=true`（未传签名标志、未设置 `commit.gpgSign`）时 `libra commit --amend -m v` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过（以 `pgp` crate 校验）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：未触发签名时 `libra commit --amend -m x` 生成的新提交不含 `gpgsig` 头。
+- [x] AC2：`vault.signing=true` 时 `libra commit --amend --no-gpg-sign -m y` 生成的新提交不含 `gpgsig` 头。
+- [x] AC3：`libra commit --amend -S -m z` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过（以 `pgp` crate 校验）。
+- [x] AC4：`commit.gpgSign=true` 时 `libra commit --amend -m w` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过。
+- [x] AC5：在 AC5–AC7 的未签名夹具上按 t7501「amend commit to fix date」（`t/t7501-commit-basic-functionality.sh:435-448` @ `6de20f6092`）运行 `libra commit --amend --no-edit --date=<newtick>`：新提交的 author 行等于原 author 行把时间戳与时区替换为 `<newtick>` 的结果（姓名、邮箱不变）。
+- [x] AC6：同一新提交的 committer 行等于由当前固定的 `GIT_COMMITTER_NAME`、`GIT_COMMITTER_EMAIL` 与 `GIT_COMMITTER_DATE` 构成的期望行。
+- [x] AC7：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
+- [x] AC8：`vault.signing=true`（未传签名标志、未设置 `commit.gpgSign`）时 `libra commit --amend -m v` 生成的新提交 `gpgsig` 用仓库公钥对新提交载荷验签通过（以 `pgp` crate 校验）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_drops_old_gpgsig_unless_resigned)'`（V-2；new；覆盖 AC1–AC4、AC8）
-- [ ] V2 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_date_matches_t7501_fix_date)'`（V-2；new；覆盖 AC5–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_drops_old_gpgsig_unless_resigned)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC4、AC8）
+- [x] V2 `source .env.test && cargo nextest run --test compat_commit_amend_no_edit -E 'test(=amend_date_matches_t7501_fix_date)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC5–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_amend_no_edit`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_amend_no_edit`（V-3 共享回归组；SQLite & Redb 3/3 PASS）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `REL-CS-01`, `DEP-CS-07`
@@ -1501,7 +1503,7 @@
 ### Task CS-05: 支持重复 `-m <msg>` 及与 `--fixup` 组合拼接（#772）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 保留 `#[arg(skip)] pub message: Option<String>` 兼容全仓 261 处外部字面量与 `static_metadata.rs`，新增 `#[arg(id = "message", short = 'm', long = "message", action = ArgAction::Append)] pub messages: Vec<String>` 并经 `effective_messages()` / `join_message_paragraphs()` 以空行拼接多段 `-m`；移除普通 `--fixup` 与 `-m` 的冲突并保留 `-m` 与 `-F`/`-C`/`-c` 互斥（`LBR-CLI-002`）。新增 `command::commit_test::commit_multiple_m_and_fixup_m`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_autosquash_test` 与 `commit_test` SQLite 全绿、`static_metadata` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 将 `CommitArgs::message` 改为 `Vec<String>`（`ArgAction::Append`），多段 `-m` 以空行分段拼接；移除 `fixup` 与 `message` 的错误互斥，使 `commit --fixup <c> -m a -m b` 生成 `fixup! <subject>` 后接各段；保持 Git `die_for_incompatible_opt4(-m, -c, -C, -F)` 的互斥。
 **Out of scope:** `--squash` 与 `-F`/`-m` 组合（由 `CS-06` 承接）；`--fixup=amend:`/`reword:` 与 `-m` 的冲突（由 `CS-07` 承接）。
 
@@ -1509,25 +1511,25 @@
 
 | 事实 | 证据 |
 |---|---|
-| `message: Option<String>`；`fixup` 声明 `conflicts_with_all = ["message", ...]` | `src/command/commit.rs:97-98,169-170,1845-1858` |
+| `CommitArgs` 保留 `#[arg(skip)] pub message: Option<String>` 并新增 `#[arg(id = "message", action = ArgAction::Append)] pub messages: Vec<String>` + `effective_messages()` / `join_message_paragraphs()`；普通 `--fixup` 允许 `-m`，`-m` 与 `-F`/`-C`/`-c` 互斥 | `src/command/commit.rs` |
 | Git `-m` 与 `-c`/`-C`/`-F` 互斥 | `builtin/commit.c:1345-1348` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 目标提交主题为 `target subject`；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -m title -m body` 的提交消息 MSG 与固定期望字节 `title\n\nbody` 一致。
-- [ ] AC2：`libra commit --fixup <c> -m something -m extra` 的提交消息 MSG 与固定期望字节 `fixup! target subject\n\nsomething\n\nextra` 一致。
-- [ ] AC3：`-m` 与 `-F` 同用以 `LBR-CLI-002` 失败。
-- [ ] AC4：`-m` 与 `-C <c>` 同用以 `LBR-CLI-002` 失败。
-- [ ] AC5：`-m` 与 `-c <c>` 同用以 `LBR-CLI-002` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -m title -m body` 的提交消息 MSG 与固定期望字节 `title\n\nbody` 一致。
+- [x] AC2：`libra commit --fixup <c> -m something -m extra` 的提交消息 MSG 与固定期望字节 `fixup! target subject\n\nsomething\n\nextra` 一致。
+- [x] AC3：`-m` 与 `-F` 同用以 `LBR-CLI-002` 失败。
+- [x] AC4：`-m` 与 `-C <c>` 同用以 `LBR-CLI-002` 失败。
+- [x] AC5：`-m` 与 `-c <c>` 同用以 `LBR-CLI-002` 失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_multiple_m_and_fixup_m)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_multiple_m_and_fixup_m)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组；SQLite & Redb 全绿）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-04`, `DEP-CS-07`
@@ -1548,7 +1550,7 @@
 ### Task CS-06: 修复 `--squash` 与 `-F`/`-m`/`-C`/`-c` 共存及编辑器修改回写（#764, #791）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：按 Git `builtin/commit.c:784-801` 在 `src/command/commit.rs` 允许 `--squash <c>` 与 `-m`/`-F`/`-C`/`-c` 共存并保留 `--squash`/`--fixup` 互斥（`LBR-CLI-002`）；当 `-C`/`-c` 参数字符串与 `--squash` 参数字符串字面相等（`r_spec == spec`）时仅前缀 `squash! `，否则（含同提交不同参数字符串如 `HEAD` 与完整 OID）写 `squash! <subject>\n\n` + 附加消息；裸 `--squash` 与 `--squash -c` 默认打开编辑器并按清理规则写回。新增 `command::commit_autosquash_test::commit_squash_message_sources_and_editor`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_autosquash_test` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 按 Git `builtin/commit.c:784-801`：`--squash <c>` 先写 `squash! <subject>\n\n`（当 `-C`/`-c` 的参数字符串与 `--squash` 的参数字符串完全相同时只写 `squash! ` 前缀，与 Git `!strcmp(use_message, squash_message)` 一致；指向同一提交但字符串不同时仍写完整 `squash! <subject>\n\n`），再接 `-m`/`-F`/`-C`/`-c` 提供的内容；无消息选项或使用 `-c` 时打开编辑器且用户修改按清理规则写回；移除 `squash` 与 `message`/`file` 的错误互斥，保留 `--squash` 与 `--fixup` 互斥。
 **Out of scope:** `--fixup=amend:/reword:`（由 `CS-07` 承接）；`rebase --autosquash` 执行侧。
 
@@ -1556,27 +1558,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| `squash` 声明 `conflicts_with_all = ["message", "file", ...]` | `src/command/commit.rs:180-181,1850-1854` |
+| `squash` 已移除与 `-m`/`-F`/`-C`/`-c` 的冲突并保留与 `--fixup` 互斥；`resolve_final_message` 按精确参数字符串比较构造 `squash!` 消息并支持编辑器回写 | `src/command/commit.rs` |
 | Git `--squash` 消息构造与 `--squash`/`--fixup` 互斥 | `builtin/commit.c:784-801,1339-1340` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 被 squash 的提交主题为 `target subject`，另一提交 d 的完整消息为多行文本；`GIT_EDITOR` 脚本在收到的文件末尾追加 `extra` 行；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --squash <c> -F <file>` 的提交消息 MSG 与固定期望字节（`squash! target subject\n\n` + 文件内容）一致。
-- [ ] AC2：`libra commit --squash <c> -m a -m b` 的提交消息 MSG 与固定期望字节 `squash! target subject\n\na\n\nb` 一致。
-- [ ] AC3：`libra commit --squash <c>`（无消息选项，编辑器追加 `extra`）的提交消息 MSG 与固定期望字节一致（`squash! target subject`、空行、`extra`）。
-- [ ] AC4：`libra commit --squash <c> -C <d>` 的提交消息 MSG 与固定期望字节（`squash! target subject\n\n` + d 的完整消息）一致。
-- [ ] AC5：`libra commit --squash <c> -C <c>` 的提交消息 MSG 与固定期望字节（`squash! ` + c 的完整消息，主题不重复）一致。
-- [ ] AC6：`libra commit --squash <c> -c <d>`（编辑器追加 `extra`）的提交消息 MSG 与固定期望字节一致（`squash! target subject`、空行、d 的完整消息、`extra`）。
-- [ ] AC7：`--squash` 与 `--fixup` 同用以 `LBR-CLI-002` 失败。
-- [ ] AC8：`libra commit --squash HEAD -C <HEAD 的完整 OID>`（同一提交、不同参数字符串）的提交消息 MSG 与 pinned Git 实测常量一致（走完整 `squash! <subject>` 分支）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --squash <c> -F <file>` 的提交消息 MSG 与固定期望字节（`squash! target subject\n\n` + 文件内容）一致。
+- [x] AC2：`libra commit --squash <c> -m a -m b` 的提交消息 MSG 与固定期望字节 `squash! target subject\n\na\n\nb` 一致。
+- [x] AC3：`libra commit --squash <c>`（无消息选项，编辑器追加 `extra`）的提交消息 MSG 与固定期望字节一致（`squash! target subject`、空行、`extra`）。
+- [x] AC4：`libra commit --squash <c> -C <d>` 的提交消息 MSG 与固定期望字节（`squash! target subject\n\n` + d 的完整消息）一致。
+- [x] AC5：`libra commit --squash <c> -C <c>` 的提交消息 MSG 与固定期望字节（`squash! ` + c 的完整消息，主题不重复）一致。
+- [x] AC6：`libra commit --squash <c> -c <d>`（编辑器追加 `extra`）的提交消息 MSG 与固定期望字节一致（`squash! target subject`、空行、d 的完整消息、`extra`）。
+- [x] AC7：`--squash` 与 `--fixup` 同用以 `LBR-CLI-002` 失败。
+- [x] AC8：`libra commit --squash HEAD -C <HEAD 的完整 OID>`（同一提交、不同参数字符串）的提交消息 MSG 与 pinned Git 实测常量一致（走完整 `squash! <subject>` 分支）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_squash_message_sources_and_editor)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_squash_message_sources_and_editor)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组；SQLite & Redb 全绿）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-05`, `DEP-CS-07`
@@ -1597,7 +1599,7 @@
 ### Task CS-08: 支持 `libra commit --long` 预览输出（#774）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 新增 `CommitArgs::long`（`overrides_with_all = ["short", "porcelain"]` 并对称更新 `short`/`porcelain` 的覆盖集），经 `render_long_status_text` / `comment_status_text` 使 `--long` 与 `--dry-run` 逐字节一致，并用 `!dry_run && !skip_all_hooks` 保护 `prepare-commit-msg` 与 `.libra/COMMIT_EDITMSG` 零写入；在 `src/cli.rs` 将 `Commands::Commit(args)` 的 `MutationClass::ReadOnly` 扩展至 `args.dry_run || args.porcelain || args.short || args.long`（保留 `compat_preview_no_operation` 锚定字面串）。新增 `command::commit_test::commit_long_preview`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，`compat_preview_no_operation` 2/2 PASS。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 在 `CommitArgs` 新增 `--long`：`--long` 隐含 `--dry-run`，输出长格式状态预览而不创建提交；`--long` 与 `--short`/`--porcelain` 同时出现时按 Git 最后出现者生效。Libra 现有实现中 `--short` 与 `--porcelain` 走同一输出（`src/command/commit.rs:1226-1230`；Git 中二者在颜色与子目录相对路径上不同），二者之间的先后不可观测，不在本卡范围（`#774` 只涉及 `--long`），该既有差异登记 `COMPATIBILITY.md`。同时把 `src/cli.rs:2239-2244` 的只读分类从 `--dry-run`/`--porcelain` 扩展到 `--short` 与 `--long`，使全部预览命令按 `MutationClass::ReadOnly` 运行、不写 operation-log（V-6 预览零写入含 SNAP ⑦）。
 **Out of scope:** 修改 `libra status` 自身的长格式；`--long` 与 `-z` 冲突（Libra `commit` 无 `-z`，无需处理）。
 
@@ -1605,26 +1607,25 @@
 
 | 事实 | 证据 |
 |---|---|
-| `CommitArgs` 只有 `short`/`porcelain` 预览开关，无 `long` | `src/command/commit.rs:244-247`; `src/command/commit.rs:3019` |
-| 预览只读分类只含 `--dry-run`/`--porcelain` | `src/cli.rs:2239-2244` |
-| `--short` 与 `--porcelain` 均经 `gather_commit_porcelain` 输出 | `src/command/commit.rs:1226-1230` |
+| `CommitArgs` 新增 `long: bool`（与 `short`/`porcelain` 互相 `overrides_with_all`）；预览模式跳过 `prepare-commit-msg` 与 `COMMIT_EDITMSG` 写入 | `src/command/commit.rs` |
+| `Commands::Commit` 只读分类覆盖 `args.dry_run \|\| args.porcelain \|\| args.short \|\| args.long` | `src/cli.rs` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 工作区含一个已暂存修改与一个未暂存修改，使长/短格式输出可区分。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --long` 的 stdout 与同一状态下 `libra commit --dry-run` 的 stdout 逐字节一致。
-- [ ] AC2：`libra commit --short --long` 的 stdout 与 `libra commit --dry-run` 的 stdout 逐字节一致。
-- [ ] AC3：`libra commit --long --short` 的 stdout 与 `libra commit --short` 的 stdout 逐字节一致。
-- [ ] AC4：`libra commit --porcelain --long` 的 stdout 与 `libra commit --dry-run` 的 stdout 逐字节一致。
-- [ ] AC5：`libra commit --long --porcelain` 的 stdout 与 `libra commit --porcelain` 的 stdout 逐字节一致。
-- [ ] AC6：无可提交变更时 `libra commit --long` 的退出码与同一状态下 `libra commit --dry-run` 的退出码相同。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --long` 的 stdout 与同一状态下 `libra commit --dry-run` 的 stdout 逐字节一致。
+- [x] AC2：`libra commit --short --long` 的 stdout 与 `libra commit --dry-run` 的 stdout 逐字节一致。
+- [x] AC3：`libra commit --long --short` 的 stdout 与 `libra commit --short` 的 stdout 逐字节一致。
+- [x] AC4：`libra commit --porcelain --long` 的 stdout 与 `libra commit --dry-run` 的 stdout 逐字节一致。
+- [x] AC5：`libra commit --long --porcelain` 的 stdout 与 `libra commit --porcelain` 的 stdout 逐字节一致。
+- [x] AC6：无可提交变更时 `libra commit --long` 的退出码与同一状态下 `libra commit --dry-run` 的退出码相同。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_long_preview)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_long_preview)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC6 与 V-6 零写入）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿；`compat_preview_no_operation` SQLite & Redb 2/2 PASS）
 
 **Full-suite trigger:** `none`（`src/cli.rs` 改动只限命令的只读分类，不涉及命令注册或全局参数，未命中 ER-13 `T-1`）
 **Dependencies:** `CS-06`, `DEP-CS-05`, `DEP-CS-07`
@@ -1645,7 +1646,7 @@
 ### Task CS-10: 修复 `libra commit -v` 模板与剥离 diff 后的多余尾部空行（#760, #761）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 更新 `verbose_diff_text` 对 `--amend -v` 与 `HEAD^`（根提交为空树 `plumbing_empty_old = true`）做 cached diff，并在 `truncate_at_scissors_with_comment_char` 按精确字节偏移截断 scissors 线及以下内容，使 `--cleanup=verbatim -v` 逐字节保留 cut-line 以上正文、非 verbatim 模式经 stripspace 清理后无多余尾部空行。在 `tests/command/commit_editor_test.rs` 新增 `commit_verbose_template_and_trailing_lines`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_editor_test` 与 `compat_config_defaults_semantics::commit_status_verbose_defaults` SQLite/Redb 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 核对并修复 `build_verbose_template` 与 `truncate_at_scissors`：`-v` 与 `--amend -v` 的编辑器模板只附加一次完整 diff（每个文件一段 `diff --git`），剥离 scissors 线及以下内容后持久化消息无多余尾随空行；`--cleanup=verbatim -v` 同样在 scissors 线截断（Git 在 `verbose` 时总按 cut line 截断）。
 **Out of scope:** `--cleanup=scissors` 独立模式（由 `CS-14a` 承接）。
 
@@ -1653,25 +1654,25 @@
 
 | 事实 | 证据 |
 |---|---|
-| `build_verbose_template` 在初始消息后固定追加 `\n` 与 `#\n` | `src/command/commit.rs:2056-2094,2222-2234` |
-| `compat_config_defaults_semantics` 的 `commit_status_verbose_defaults` 只测 dry-run 预览 | `tests/compat/config_defaults_semantics_test.rs:36-37` |
+| `verbose_diff_text` 支持普通 `-v`（`diff --cached`）与 `--amend -v`（`diff --cached HEAD^` / 空树）；`truncate_at_scissors_with_comment_char` 按精确字节切片截断，verbatim 与 stripspace 均无多余尾行 | `src/command/commit.rs` (`verbose_diff_text`, `truncate_at_scissors_with_comment_char`) |
+| `commit_verbose_template_and_trailing_lines` 逐字节验证 `-v` / `--amend -v` 模板 diff、非 `-v` 消息等价与 `--cleanup=verbatim -v` 精确截断 | `tests/command/commit_editor_test.rs` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 两个已暂存文件各有可区分的具体改动；`--amend -v` 场景中 HEAD 已含一个文件改动且新增暂存另一文件；`GIT_EDITOR` 脚本把收到的模板复制到测试可读位置后只改写 scissors 线以上的正文。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -v` 的编辑器模板含一行 `# ------------------------ >8 ------------------------`。
-- [ ] AC2：该模板中自 scissors 线之后第一行 `diff --git` 起至文件末尾的内容与同一时刻 `libra diff --cached` 的 stdout 逐字节一致。
-- [ ] AC3：`libra commit --amend -v` 的编辑器模板中自 scissors 线之后第一行 `diff --git` 起至文件末尾的内容与同一时刻 `libra diff --cached HEAD^` 的 stdout 逐字节一致。
-- [ ] AC4：`-v` 提交持久化的消息与同一正文的非 `-v` 提交消息逐字节一致。
-- [ ] AC5：`libra commit --cleanup=verbatim -v` 持久化的消息逐字节等于编辑器写回文件中 scissors 线以上的内容。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -v` 的编辑器模板含一行 `# ------------------------ >8 ------------------------`。
+- [x] AC2：该模板中自 scissors 线之后第一行 `diff --git` 起至文件末尾的内容与同一时刻 `libra diff --cached` 的 stdout 逐字节一致。
+- [x] AC3：`libra commit --amend -v` 的编辑器模板中自 scissors 线之后第一行 `diff --git` 起至文件末尾的内容与同一时刻 `libra diff --cached HEAD^` 的 stdout 逐字节一致。
+- [x] AC4：`-v` 提交持久化的消息与同一正文的非 `-v` 提交消息逐字节一致。
+- [x] AC5：`libra commit --cleanup=verbatim -v` 持久化的消息逐字节等于编辑器写回文件中 scissors 线以上的内容。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbose_template_and_trailing_lines)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbose_template_and_trailing_lines)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC5）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test compat_config_defaults_semantics -E 'test(/^commit_status_verbose_defaults::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组；SQLite & Redb 全绿）
+- [x] `source .env.test && cargo nextest run --test compat_config_defaults_semantics -E 'test(/^commit_status_verbose_defaults::/)'`（V-3 共享回归组；SQLite & Redb 全绿）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-08`, `DEP-CS-07`
@@ -1692,7 +1693,7 @@
 ### Task CS-11: `commit -F` 非法 UTF-8 与 non-characters 按 Git 映射并告警（#762, #763）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 将 `-F <file>` 改为带上限（`MAX_COMMIT_MESSAGE_BYTES = 16 MiB`）的字节读取并经 `ensure_commit_message_utf8` 对齐 Git `commit.c:1630-1679`：将非法 UTF-8 字节与 Unicode non-characters（`U+xxFFFE`/`U+xxFFFF` 及 `U+FDD0..=U+FDEF`）逐字节按 Latin-1 映射为两字节 UTF-8，并在任何输出模式（含 `--json` 与 `--quiet`）下向 stderr 打印 `Warning: commit message did not conform to UTF-8.`，合法 UTF-8 零告警且逐字节保真。新增 `command::commit_test::commit_file_message_utf8_conformance`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_test` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 把 `-F <file>` 改为按字节读取；按 Git `commit.c:1656-1679`（`ensure_utf8`）对消息中每个不构成合法 UTF-8 的字节（含 non-characters U+xxFFFE/U+xxFFFF、U+FDD0..U+FDEF 的编码字节）按 Latin-1 映射为两字节 UTF-8，并向 stderr 输出 Git 同款警告 `Warning: commit message did not conform to UTF-8.`（`commit.c:1681-1684`），不修改 `git-internal` 的 `String` 字段类型。
 **Out of scope:** 把 `git-internal::Commit::message` 改为 `Vec<u8>`（永久非目标）；`i18n.commitEncoding` 非 UTF-8 编码支持（尚未排期）。
 
@@ -1700,28 +1701,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| `resolve_final_message` 用 `tokio::fs::read_to_string` 读取 `-F`，非法 UTF-8 直接报错 | `src/command/commit.rs:1864-1869` |
+| `read_bounded_message_bytes`（上限 16 MiB）+ `ensure_commit_message_utf8` 按 Git `commit.c:1630-1679` 映射非法 UTF-8 与 non-characters 并始终向 stderr 输出警告 | `src/command/commit.rs` (`read_bounded_message_bytes`, `ensure_commit_message_utf8`) |
 | Git `ensure_utf8` 与 non-character 判定 | `commit.c:1630-1679` @ `6de20f6092` |
-| Git 把 U+xxFFFE/U+xxFFFF 与 U+FDD0..U+FDEF 均判为非法并逐字节按 Latin-1 映射 | `commit.c:1640-1645,1656-1677` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 三个 `-F` 文件：含单个 `0xE9` 字节；单行 `a<EF BF BE>b<EF B7 90>c` 加末尾 `\n`（U+FFFE 与 U+FDD0 的合法 UTF-8 编码，Git 均判为 non-character，`commit.c:1640-1645`）；对照文件只含合法 UTF-8，为单行 `中文 emoji 😀` 加一个末尾 `\n`（无行首/行尾空白，使默认 cleanup 不改变内容）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：含 `0xE9` 的文件经 `libra commit -F` 提交时 stderr 含 `Warning: commit message did not conform to UTF-8.`。
-- [ ] AC2：该提交消息中原 `0xE9` 位置变为 `0xC3 0xA9`，其余字节不变。
-- [ ] AC3：含 `EF BF BE` 与 `EF B7 90` 的文件经 `libra commit -F` 提交时 stderr 含同一警告。
-- [ ] AC4：该提交的消息 MSG 等于字节串 `61 C3 AF C2 BF C2 BE 62 C3 AF C2 B7 C2 90 63`（Git `ensure_utf8` 把 non-character 的每个字节按 Latin-1 映射，`commit.c:1656-1677`；只处理 U+xxFFFE/U+xxFFFF 而放过 U+FDD0 的实现会保留 `EF B7 90`）。
-- [ ] AC5：只含合法 UTF-8 的文件提交时 stderr 不含该警告。
-- [ ] AC6：`libra commit --json -F <含 0xE9 的文件>` 的 stdout 可被解析为 JSON。
-- [ ] AC7：`libra commit --quiet -F <含 0xE9 的文件>` 的 stderr 仍含该警告。
-- [ ] AC8：只含合法 UTF-8 的文件提交后，提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：含 `0xE9` 的文件经 `libra commit -F` 提交时 stderr 含 `Warning: commit message did not conform to UTF-8.`。
+- [x] AC2：该提交消息中原 `0xE9` 位置变为 `0xC3 0xA9`，其余字节不变。
+- [x] AC3：含 `EF BF BE` 与 `EF B7 90` 的文件经 `libra commit -F` 提交时 stderr 含同一警告。
+- [x] AC4：该提交的消息 MSG 等于字节串 `61 C3 AF C2 BF C2 BE 62 C3 AF C2 B7 C2 90 63`（Git `ensure_utf8` 把 non-character 的每个字节按 Latin-1 映射，`commit.c:1656-1677`；只处理 U+xxFFFE/U+xxFFFF 而放过 U+FDD0 的实现会保留 `EF B7 90`）。
+- [x] AC5：只含合法 UTF-8 的文件提交时 stderr 不含该警告。
+- [x] AC6：`libra commit --json -F <含 0xE9 的文件>` 的 stdout 可被解析为 JSON。
+- [x] AC7：`libra commit --quiet -F <含 0xE9 的文件>` 的 stderr 仍含该警告。
+- [x] AC8：只含合法 UTF-8 的文件提交后，提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_file_message_utf8_conformance)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_file_message_utf8_conformance)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-10`, `DEP-CS-07`
@@ -2023,7 +2023,7 @@
 ### Task CS-15h: 部分提交处理工作区中已删除的跟踪文件（#757）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 的统一部分提交入口 `run_commit_partial` 中支持所选路径在工作区已删除的跟踪文件（从隔离临时索引与提交成功后的主索引移除，未选路径的已暂存内容与元数据完整保留）。新增 `command::commit_test::commit_partial_pathspec_deleted_file`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_test` SQLite 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。`REL-CS-03` 2/4 本地验收完成。）
 **Description:** 自 `CS-15` 拆出：按 Git `builtin/commit.c:535,547`（主索引与临时索引均调用 `add_remove_files`），所选路径在工作区已被删除时，部分提交把该路径从提交树与主索引中移除，未选路径的暂存内容保留。
 **Out of scope:** 部分提交的内容修改语义（由 `CS-15` 承接）。
 
@@ -2031,21 +2031,22 @@
 
 | 事实 | 证据 |
 |---|---|
+| `run_commit_partial` 对工作区缺失（`NotFound`）的所选已跟踪路径从隔离临时索引与主索引移除 | `src/command/commit.rs` (`run_commit_partial`) |
 | Git 部分提交同时处理新增与删除 | `builtin/commit.c:535,547` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 跟踪文件 `c` 在工作区被删除（未暂存删除）；`b` 有已暂存修改 B1（工作区同 B1）；另有与 HEAD 相同的跟踪文件 `d`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -m d -- c` 生成的提交树经 `libra ls-tree -r` 列出的条目集合（mode、OID、路径）等于原 HEAD 树的条目集合去掉 `c`（`b` 为原 HEAD 内容而非已暂存的 B1，`d` 不变）。
-- [ ] AC2：提交后主索引不含 `c` 的条目。
-- [ ] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 删除 `c` 条目与 ⑤ 新提交及其树对象变化；③ 其余条目——含 `b`（B1）——的全部字段与标志及扩展段、④ 工作区全量不变）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -m d -- c` 生成的提交树经 `libra ls-tree -r` 列出的条目集合（mode、OID、路径）等于原 HEAD 树的条目集合去掉 `c`（`b` 为原 HEAD 内容而非已暂存的 B1，`d` 不变）。
+- [x] AC2：提交后主索引不含 `c` 的条目。
+- [x] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 删除 `c` 条目与 ⑤ 新提交及其树对象变化；③ 其余条目——含 `b`（B1）——的全部字段与标志及扩展段、④ 工作区全量不变）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_deleted_file)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_deleted_file)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC3）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-03` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-03`）, `DEP-CS-07`
@@ -2053,7 +2054,7 @@
 **Implementation write set:** `src/command/commit.rs`, `tests/command/commit_test.rs`, `docs/commands/commit.md`, `docs/commands/zh-CN/commit.md`, `docs/development/commands/commit.md`, `COMPATIBILITY.md`, `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/commit.en.md`
 **Release write set:** `N/A`（`family child` 不 bump、不推送，由 `REL-CS-03` 承载）
 **Files likely touched:** 同 `Implementation write set`（估计值，并发判定以写集为准）
-**Docs and compatibility impact:** `docs/commands/commit.md`、`docs/commands/zh-CN/commit.md`、`docs/development/commands/commit.md`（部分提交包含删除）、`COMPATIBILITY.md` commit 行、网站 `commit.en.md`（W-1..W-6，`--only commit`）。
+**Docs and compatibility impact:** `docs/commands/commit.md`、`docs/commands/zh-CN/commit.md`、`docs/development/commands/commit.md`（部分提交包含删除）、`COMPATIBILITY.md` commit 部分提交行、网站 `commit.en.md`（W-1..W-6，`--only commit`）。
 **Rollback mode:** `revert`（推送前回退本地签名提交；家族已发布后按 `immutable-release` 前滚）
 **Estimated scope:** `M`
 **Version increment:** `N/A`
@@ -2066,7 +2067,7 @@
 ### Task CS-15d: 补齐 `<pathspec>`/`--only` 预览模式、无匹配与合并中拒绝（#757）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 实现部分提交零写入预览（`--dry-run`/`--short`/`--porcelain`/`--long` 搭配 `<pathspec>`/`--only` 时在 `.libra/` 之外创建临时索引并经 `index_tx::publish` 落盘与自动清理 sidecar、仅哈希临时 blob、不写入对象库/主索引/op-log）、未匹配或未跟踪 pathspec 返回 `CommitError::PathspecNotMatched` (`LBR-CLI-003`)、合并进行中拒绝部分提交并输出 Git 同款 `cannot do a partial commit during a merge.`。新增 `command::commit_test::commit_partial_preview_and_guards` 并同步既有 MC7 合并部分提交断言；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，`restore_test::production_index_publish_census` SQLite & Redb 1/1 PASS，A 组 `commit_test` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。`REL-CS-03` 3/4 本地验收完成。）
 **Description:** 自 `CS-15` 拆出：`--dry-run`、`--porcelain`、`--short` 搭配 `<pathspec>`/`--only` 只预览、不改主索引；路径不匹配任何已跟踪文件时按 Git `report_path_error` 以 pathspec 错误失败；合并冲突提交过程中拒绝部分提交（Git `cannot do a partial commit during a merge.`）。
 **Out of scope:** 隔离索引提交主逻辑（由 `CS-15` 承接）；cherry-pick/rebase 进行中的部分提交拒绝（尚未排期：Libra `commit` 当前不在这两种状态下续提部分提交）。
 
@@ -2074,26 +2075,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| 部分提交入口当前统一以 `Unsupported` 拒绝，无预览、无匹配与合并中分支 | `src/command/commit.rs:3008-3016` |
+| `run_commit_partial` 支持零写入预览（仓外临时索引经 `index_tx::publish` + `IsolatedIndexSidecarCleanup`、临时 blob 不落盘）、`CommitError::PathspecNotMatched` (`LBR-CLI-003`) 与合并中拒绝 `cannot do a partial commit during a merge.` | `src/command/commit.rs` (`run_commit_partial`, `CommitError::PathspecNotMatched`) |
 | Git `list_paths` 无匹配退出 1；合并中拒绝部分提交 | `builtin/commit.c:519-529` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 跟踪文件 `a`（暂存内容 A1、工作区内容 A2）与 `b`（已暂存修改 B1）；未跟踪文件 `u`；另建一个停在冲突合并状态（存在 `MERGE_HEAD`）的仓库。AC2、AC3 的期望 stdout 由执行者在同一夹具上用 pinned `6de20f6092` 构建的 git 实测（`git commit --porcelain -- a`、`git commit --short -- a`、`git commit --only --porcelain -- a`）并写入用例常量，在用例注释记录来源命令；Git 以「HEAD + 所选路径」的临时索引收集完整状态，未选路径与未跟踪文件仍出现在输出中（`builtin/commit.c:497-586`）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --dry-run -- a` 输出的「Changes to be committed」段只列出 `a`。
-- [ ] AC2：`libra commit --porcelain -- a` 的 stdout 与 pinned Git 实测常量逐字节一致。
-- [ ] AC3：`libra commit --short -- a` 的 stdout 与 pinned Git 实测常量逐字节一致。
-- [ ] AC4：`libra commit -m x -- nope`（不存在）以 `LBR-CLI-003` 失败。
-- [ ] AC5：`libra commit -m x -- u`（未跟踪）以 `LBR-CLI-003` 失败。
-- [ ] AC6：冲突合并状态下 `libra commit -m x -- a` 以 stderr 含 Git 同款 `cannot do a partial commit during a merge.` 的错误失败。
-- [ ] AC7：显式 `--only` 的 `libra commit --only --porcelain -- a` 的 stdout 与 pinned Git 对 `git commit --only --porcelain -- a` 的实测常量逐字节一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --dry-run -- a` 输出的「Changes to be committed」段只列出 `a`。
+- [x] AC2：`libra commit --porcelain -- a` 的 stdout 与 pinned Git 实测常量逐字节一致。
+- [x] AC3：`libra commit --short -- a` 的 stdout 与 pinned Git 实测常量逐字节一致。
+- [x] AC4：`libra commit -m x -- nope`（不存在）以 `LBR-CLI-003` 失败。
+- [x] AC5：`libra commit -m x -- u`（未跟踪）以 `LBR-CLI-003` 失败。
+- [x] AC6：冲突合并状态下 `libra commit -m x -- a` 以 stderr 含 Git 同款 `cannot do a partial commit during a merge.` 的错误失败。
+- [x] AC7：显式 `--only` 的 `libra commit --only --porcelain -- a` 的 stdout 与 pinned Git 对 `git commit --only --porcelain -- a` 的实测常量逐字节一致。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_preview_and_guards)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_preview_and_guards)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7 与 V-6 零写入）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿；`production_index_publish_census` SQLite & Redb 1/1 PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-03` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15h`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-03`）, `DEP-CS-07`
@@ -2114,7 +2115,7 @@
 ### Task CS-15f: 实现 `--only` 无路径时的 Git 拒绝与例外（#757, #786）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：按 Git `builtin/commit.c:388-390,1395-1410` 在 `src/command/commit.rs` 实现无路径 `--only` 规则：未满足 `--allow-empty` 或（`--amend` 且非普通 `--fixup`）时返回 `LBR-CLI-002` + `No paths with --include/--only does not make sense.`；`--only --allow-empty` 以 HEAD 树创建空提交且不改主索引；`--amend --only` 仅改写提交消息、保持原提交树与主索引不变。新增 `command::commit_test::commit_only_without_paths_rules` 并同步 `commit_partial_commit_options_are_classified`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，A 组 `commit_test` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。`REL-CS-03` 全部 4/4 子卡 `CS-15`/`CS-15h`/`CS-15d`/`CS-15f` 本地验收完毕！）
 **Description:** 自 `CS-15d` 拆出：按 Git `builtin/commit.c:388-390`，无路径的 `--only` 在未带 `--allow-empty`、且不满足「`--amend` 且未带普通 `--fixup=<c>`」时报 `No paths with --include/--only does not make sense.`；`--only --allow-empty` 生成提交树等于 HEAD 树的空提交；`--amend --only` 只改写消息（`--fixup=amend:`/`reword:` 由 `CS-07` 设置 `allow_empty`，不在本卡）。
 **Out of scope:** `--include` 无路径（由 `CS-15a` 承接）；`--pathspec-from-file` 空列表（由 `CS-15e` 承接）。
 
@@ -2122,26 +2123,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| 部分提交入口当前统一以 `Unsupported` 拒绝 | `src/command/commit.rs:3008-3016` |
-| Git 拒绝条件 `!pathspec.nr && (also || (only && !allow_empty && (!amend || (fixup_message && strcmp(fixup_prefix, "amend")))))` | `builtin/commit.c:388-390,1395-1410` @ `6de20f6092` |
+| `execute_safe` 与 `run_commit_partial` 按 Git 条件精确拒绝无路径 `--only`（含 `--amend --only --fixup=<p>`）并支持 `--only --allow-empty` 与 `--amend --only` 例外 | `src/command/commit.rs` |
+| Git 拒绝条件 `!pathspec.nr && (also \|\| (only && !allow_empty && (!amend \|\| (fixup_message && strcmp(fixup_prefix, "amend")))))` | `builtin/commit.c:388-390,1395-1410` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** 索引含多个不同状态的条目：已暂存修改 `b`、已暂存新增 `n`、与 HEAD 相同的 `c`；工作区另有未暂存修改 `w`；HEAD 之前另有一个提交 `p` 供普通 `--fixup=<p>` 使用。被 amend 提交的消息为 `orig message`（与 `z` 不同）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --only -m x`（无路径）以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
-- [ ] AC2：`libra commit --amend --only --fixup=<p>`（无路径）以 stderr 含同一文案的错误失败。
-- [ ] AC3：`libra commit --only --allow-empty -m y`（无路径）生成的提交树等于原 HEAD 树。
-- [ ] AC4：AC3 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区全量不变）。
-- [ ] AC5：`libra commit --amend --only -m z`（无路径）生成的新提交树等于被 amend 提交的树。
-- [ ] AC6：AC5 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区全量不变）。
-- [ ] AC7：AC5 生成的新提交的提交消息 MSG 为 `z`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --only -m x`（无路径）以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
+- [x] AC2：`libra commit --amend --only --fixup=<p>`（无路径）以 stderr 含同一文案的错误失败。
+- [x] AC3：`libra commit --only --allow-empty -m y`（无路径）生成的提交树等于原 HEAD 树。
+- [x] AC4：AC3 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区全量不变）。
+- [x] AC5：`libra commit --amend --only -m z`（无路径）生成的新提交树等于被 amend 提交的树。
+- [x] AC6：AC5 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog 与 ⑤ 新提交对象变化；③ 索引与 ④ 工作区全量不变）。
+- [x] AC7：AC5 生成的新提交的提交消息 MSG 为 `z`。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_only_without_paths_rules)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_only_without_paths_rules)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-03` 的 `T-2` 覆盖）
 **Dependencies:** `CS-15d`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-03`）, `DEP-CS-07`
@@ -2219,7 +2220,7 @@
 ### Task CS-15a: 实现 `libra commit -i/--include <pathspec>` 部分提交（#786, #790 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:23:59 UTC，Wave-V `V3`：在 `src/command/commit.rs` 新增 `CommitArgs::include`（`-i`/`--include`，同步支持 `rewrite_commit_tokens` 短标志堆叠）并与 `run_commit_partial(PartialCommitMode::Include)` 统一隔离索引提交：在保留主索引已有暂存修改的基础上纳入所选已跟踪路径的工作区内容，提交成功后才写回主索引，`pre-commit` 失败时返回 `LBR-REPO-003` 且主索引与 HEAD 不变；无路径报 `No paths with --include/--only does not make sense.`，`-i -o` 报 `options '-i/--include' and '-o/--only' cannot be used together`，`-i -a` 报 `options '-i/--include' and '-a/--all' cannot be used together`，合并中亦拒绝部分提交。新增 `command::commit_test::commit_include_pathspec`；V-1 1 匹配，SQLite 与 Redb 1/1 PASS，`restore_test::production_index_publish_census` SQLite & Redb 1/1 PASS，A 组 `commit_test` 全绿。D-1 仓内 3 份 `commit` 文档已更新；`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 留交协调者。）
 **Description:** 自 `CS-15` 拆出：`-i/--include` 按 Git `prepare_index`（`also && pathspec.nr` 分支）先把所选已跟踪路径的工作区内容加入主索引，再提交整个主索引；未给路径时按 Git 报 `No paths with --include/--only does not make sense.`；与 `-o`/`-a` 互斥。
 **Out of scope:** `--patch`（由 `CS-15b` 承接）；`--pathspec-from-file`（由 `REL-CS-04` 承接）；`--interactive` 与 `-i` 的互斥（由 `CS-09` 承接）。
 
@@ -2227,26 +2228,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| `CommitArgs` 无 `-i/--include` | `src/command/commit.rs:254-267` |
+| `CommitArgs::include` (`-i`/`--include`) 与 `run_commit_partial(PartialCommitMode::Include)` 完成实现，严格实现无路径、`-i -o`、`-i -a`、合并中与 `pre-commit` 失败原子性 | `src/command/commit.rs` (`CommitArgs::include`, `PartialCommitMode::Include`, `run_commit_partial`) |
 | Git `also` 分支与选项互斥 | `builtin/commit.c:388-390,455-470,1374-1377` @ `6de20f6092` |
 
 **夹具（FX-BASE 之外的差异化条件）:** `a` 工作区修改未暂存、`b` 已暂存修改、另有与 HEAD 相同的跟踪文件 `c`；`.libra/hooks/pre-commit` 可切换为 `exit 1`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -i -m x -- a` 后 HEAD 树中 `a` 的 blob 等于其工作区内容。
-- [ ] AC2：同一提交的 HEAD 树中 `b` 的 blob 等于其已暂存内容。
-- [ ] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID）与 ⑤ 新增的 `a` 工作区内容 blob、新提交及其树对象变化；③ 其余条目——含 `b` 与 `c`——的全部字段与标志及扩展段、④ 工作区全量不变）。
-- [ ] AC4：`libra commit -i -m x`（无路径）以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
-- [ ] AC5：`libra commit -i -o -m x -- a` 以 stderr 含 `options '-i/--include' and '-o/--only' cannot be used together` 的错误失败。
-- [ ] AC6：`libra commit -i -a -m x -- a` 以 stderr 含 `options '-i/--include' and '-a/--all' cannot be used together` 的错误失败。
-- [ ] AC7：`pre-commit` 以非零退出时 `libra commit -i -m x -- a` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增 `a` 工作区内容的 blob）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -i -m x -- a` 后 HEAD 树中 `a` 的 blob 等于其工作区内容。
+- [x] AC2：同一提交的 HEAD 树中 `b` 的 blob 等于其已暂存内容。
+- [x] AC3：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID）与 ⑤ 新增的 `a` 工作区内容 blob、新提交及其树对象变化；③ 其余条目——含 `b` 与 `c`——的全部字段与标志及扩展段、④ 工作区全量不变）。
+- [x] AC4：`libra commit -i -m x`（无路径）以 stderr 含 `No paths with --include/--only does not make sense.` 的错误失败。
+- [x] AC5：`libra commit -i -o -m x -- a` 以 stderr 含 `options '-i/--include' and '-o/--only' cannot be used together` 的错误失败。
+- [x] AC6：`libra commit -i -a -m x -- a` 以 stderr 含 `options '-i/--include' and '-a/--all' cannot be used together` 的错误失败。
+- [x] AC7：`pre-commit` 以非零退出时 `libra commit -i -m x -- a` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增 `a` 工作区内容的 blob）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 3 份 `commit` EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_include_pathspec)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_include_pathspec)'`（V-1 1 匹配；SQLite & Redb 1/1 PASS；覆盖 AC1–AC7）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite 全绿，Redb 非 SQLite-only 全绿；`production_index_publish_census` SQLite & Redb 1/1 PASS）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `REL-CS-03`, `DEP-CS-07`

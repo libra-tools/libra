@@ -471,6 +471,8 @@ libra config get vault.gpg.pubkey
 
 **`libra init` 已经生成了一把活动 vault GPG 密钥**（`source: generated`，`vault.signing` 保持未设置，默认不自动签名提交），因此在默认仓库里导入自己的 key **必须带 `--replace`**；否则导入会 fail-closed 报 `LBR-CONFLICT-002`（`an active GPG key already exists; pass --replace`）。被替换的 key 的公钥会先归档，使它此前签出的签名仍可验证。
 
+GnuPG home 发现路径（`import-gpg-key --list` 与 `--key`）按严格 `-c` → local → global → system 级联读取 `gpg.program`：未配置或空值默认使用 `"gpg"`（按 `$PATH` 查找），前导 `~/` 按 `$HOME` 展开，local 或 global 配置库不可读时以 `LBR-IO-001` fail-closed，绝不静默回退到 `"gpg"`。提交签名触发时还会对 `gpg.format` 执行严格区分大小写的校验（仅接受精确小写 `openpgp`、`ssh`、`x509`，其中 `x509` 报 `LBR-UNSUPPORTED-001`，非法大小写或未知值以 `LBR-CLI-002` fail-closed）。
+
 ```bash
 libra config import-gpg-key --list
 libra config import-gpg-key --key ABCDEF...

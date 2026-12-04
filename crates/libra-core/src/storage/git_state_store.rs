@@ -163,6 +163,14 @@ pub const REPOSITORY_ACTIVE_SOURCE_TABLES_COUNT: usize = 61;
 /// lookups ordered by `(code_path, ended_at DESC, episode_id ASC)` (`RB-05b`).
 pub const MEMORY_BY_PATH_INDEX_NAME: &str = "MEMORY_BY_PATH";
 
+/// Canonical same-transaction redb secondary index name for `workspace_record`
+/// lookups ordered by `(repo_id, workspace_id)` ASC.
+pub const WORKSPACES_BY_REPO_INDEX_NAME: &str = "workspaces_by_repo";
+
+/// Canonical same-transaction redb secondary index name for `workspace_record`
+/// lookups ordered by `(repo_id, state, workspace_id)` ASC.
+pub const WORKSPACES_BY_REPO_STATE_INDEX_NAME: &str = "workspaces_by_repo_state";
+
 /// Returns the deduplicated, lexicographically sorted manifest of all 61 active
 /// persistent Repository source tables across `ConfigStore`, `GitStore`, and
 /// `GitStateStore`.
@@ -2230,6 +2238,20 @@ pub trait GitStateStore: Send + Sync + fmt::Debug {
         &self,
         repo_id: &str,
         state_filter: Option<WorkspaceRecordState>,
+    ) -> StorageResult<Vec<WorkspaceRecordRow>>;
+    /// Bounded keyset-paginated query over `workspace_record` ordered by
+    /// `workspace_id ASC`.
+    ///
+    /// Returns at most `limit` records for `repo_id` matching `states_filter`
+    /// (when `Some`, an empty slice matches no rows) strictly after `cursor`
+    /// (`workspace_id > cursor`). Callers needing `next_cursor` pass
+    /// `page_limit + 1` and truncate to `page_limit`.
+    async fn list_workspace_records_page(
+        &self,
+        repo_id: &str,
+        states_filter: Option<&[WorkspaceRecordState]>,
+        cursor: Option<&str>,
+        limit: usize,
     ) -> StorageResult<Vec<WorkspaceRecordRow>>;
 
     // -------------------------------------------------------------------------
@@ -5632,6 +5654,8 @@ mod tests {
             "change_revision_by_commit",
             "git_sequences",
             "git_state_sequences",
+            WORKSPACES_BY_REPO_INDEX_NAME,
+            WORKSPACES_BY_REPO_STATE_INDEX_NAME,
             MEMORY_BY_PATH_INDEX_NAME,
         ] {
             assert!(
@@ -5661,6 +5685,25 @@ mod tests {
         .into_iter()
         .collect();
 
+        // Dedicated `.libra/mcp/store.redb` tables (plan-20261019 MC-03) and
+        // SQLite-only symbolic/namespace ref tables represented inside
+        // `RedbGitStore`'s `REF_TABLE` are tracked in `MUTABLE_STATE_OWNERSHIP`
+        // outside the 61 `cfg_repo.redb + git.redb` source tables.
+        let external_or_sqlite_ref_tables: BTreeSet<&str> = [
+            SQLITE_ONLY_SYMBOLIC_REF,
+            "symbolic_reference",
+            "namespace_reference",
+            "agent_mcp_session",
+            "agent_mcp_operation",
+            "agent_mcp_checkpoint",
+            "agent_mcp_link",
+            "agent_mcp_intent",
+            "agent_mcp_lease",
+            "agent_mcp_usage",
+        ]
+        .into_iter()
+        .collect();
+
         let mut baseline: BTreeSet<&str> =
             crate::internal::mutable_state_ownership::MUTABLE_STATE_OWNERSHIP
                 .iter()
@@ -5668,7 +5711,7 @@ mod tests {
                 .filter(|t| {
                     !capture_only.contains(t)
                         && !retired_set.contains(t)
-                        && *t != SQLITE_ONLY_SYMBOLIC_REF
+                        && !external_or_sqlite_ref_tables.contains(t)
                 })
                 .collect();
         baseline.extend(memory_projection_5);
@@ -5749,6 +5792,8 @@ mod tests {
                 "revision_ordinal_by_oid",
                 "change_revision_by_commit",
                 "git_state_sequences",
+                WORKSPACES_BY_REPO_INDEX_NAME,
+                WORKSPACES_BY_REPO_STATE_INDEX_NAME,
                 MEMORY_BY_PATH_INDEX_NAME,
             ]
             .into_iter()

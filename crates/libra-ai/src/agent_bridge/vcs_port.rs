@@ -186,6 +186,32 @@ pub struct BridgeRestoreRequest {
     pub worktree: bool,
 }
 
+/// Error DTO returned by shared workspace / trace query methods (MC-10/12/20).
+#[derive(Debug, Clone)]
+pub struct BridgeQueryError {
+    pub stable_code: &'static str,
+    pub message: String,
+    pub is_usage: bool,
+}
+
+impl BridgeQueryError {
+    pub fn unsupported(method: &str) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-037",
+            message: format!("bridge VCS port does not implement {method}"),
+            is_usage: false,
+        }
+    }
+}
+
+impl fmt::Display for BridgeQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for BridgeQueryError {}
+
 /// Rewind plan summary DTO for `checkpoint.restore`.
 #[derive(Debug, Clone)]
 pub struct BridgeRewindPlan {
@@ -281,6 +307,61 @@ pub trait BridgeVcsPort: Send + Sync {
         &self,
         spec: &str,
     ) -> Result<CheckpointInputSpec, String>;
+
+    /// Shared workspace list query (MC-10 / GC-02).
+    async fn query_workspace_list(
+        &self,
+        _states: Vec<String>,
+        _limit: Option<u64>,
+        _cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_workspace_list"))
+    }
+
+    /// Shared workspace show query (MC-10 / GC-02).
+    async fn query_workspace_show(
+        &self,
+        _workspace_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_workspace_show"))
+    }
+
+    /// Shared trace session list query (MC-12 / GC-02).
+    async fn query_trace_session_list(
+        &self,
+        _agent: Option<String>,
+        _state: Option<String>,
+        _limit: Option<u64>,
+        _cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_trace_session_list"))
+    }
+
+    /// Shared trace session show query (MC-12 / GC-02).
+    async fn query_trace_session_show(
+        &self,
+        _session_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_trace_session_show"))
+    }
+
+    /// Shared trace checkpoint list query (MC-20 / GC-02).
+    async fn query_trace_checkpoint_list(
+        &self,
+        _session: Option<String>,
+        _limit: Option<u64>,
+        _cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_trace_checkpoint_list"))
+    }
+
+    /// Shared trace checkpoint show query (MC-20 / GC-02, metadata-only).
+    async fn query_trace_checkpoint_show(
+        &self,
+        _checkpoint_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        Err(BridgeQueryError::unsupported("query_trace_checkpoint_show"))
+    }
 }
 
 static BRIDGE_VCS_PORT: OnceLock<&'static dyn BridgeVcsPort> = OnceLock::new();

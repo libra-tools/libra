@@ -491,3 +491,359 @@ fn commit_fixup_message_and_prefix_errors() {
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option: --fixup=bogus:"));
 }
+
+/// CS-06 AC1–AC8 (#764, #791): `--squash` combined with `-F`, `-m`, bare editor,
+/// `-C <d>`, `-C <c>` (identical raw arg string), `-c <d>` (editor), `--fixup`
+/// conflict (`LBR-CLI-002` + SNAP-EQ), and `--squash HEAD -C <HEAD_full_OID>`
+/// (same commit, different raw arg strings per Git `builtin/commit.c:790-791`).
+///
+/// Expected MSG byte constants match upstream Git (`builtin/commit.c:784-801` +
+/// `stripspace`) for each combination:
+/// - AC1: `git commit --squash <c> -F <file>` -> `"squash! target subject\n\n<file>"`
+/// - AC2: `git commit --squash <c> -m a -m b` -> `"squash! target subject\n\na\n\nb"`
+/// - AC3: `GIT_EDITOR=... git commit --squash <c>` -> `"squash! target subject\n\nextra"`
+/// - AC4: `git commit --squash <c> -C <d>` -> `"squash! target subject\n\nd subject\n\nd body"`
+/// - AC5: `git commit --squash <c> -C <c>` -> `"squash! target subject\n\ntarget body"`
+/// - AC6: `GIT_EDITOR=... git commit --squash <c> -c <d>` -> `"squash! target subject\n\nd subject\n\nd body\n\nextra"`
+/// - AC8: `git commit --squash HEAD -C <HEAD_OID>` -> `"squash! d subject\n\nd subject\n\nd body"`
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_squash_message_sources_and_editor() {
+    fn head_msg_exact(repo: &Path, base_env: &[(&str, &str)]) -> String {
+        let out = run_libra_env(&["cat-file", "commit", "HEAD"], repo, base_env);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cat-file commit HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8(out.stdout).expect("utf8 commit object");
+        let (_, body) = raw
+            .split_once("\n\n")
+            .expect("commit object contains header/body separator");
+        body.strip_suffix('\n').unwrap_or(body).to_string()
+    }
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let global_db = temp.path().join("global.db");
+    let system_db = temp.path().join("system.db");
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let base_env: Vec<(&str, &str)> = vec![
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+
+    fs::create_dir_all(&repo).unwrap();
+    assert!(run_libra_env(&["init"], &repo, &base_env).status.success());
+    assert!(
+        run_libra_env(&["config", "user.name", "Test User"], &repo, &base_env)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_env(
+            &["config", "user.email", "test@example.com"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+
+    // Seed target commit `c` (multiline) and second commit `d` (multiline).
+    fs::write(repo.join("f.txt"), "v1\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_env(
+            &[
+                "commit",
+                "--no-verify",
+                "-m",
+                "target subject\n\ntarget body"
+            ],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    let c_oid =
+        String::from_utf8_lossy(&run_libra_env(&["rev-parse", "HEAD"], &repo, &base_env).stdout)
+            .trim()
+            .to_string();
+
+    fs::write(repo.join("f.txt"), "v2\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_env(
+            &["commit", "--no-verify", "-m", "d subject\n\nd body"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    let d_oid =
+        String::from_utf8_lossy(&run_libra_env(&["rev-parse", "HEAD"], &repo, &base_env).stdout)
+            .trim()
+            .to_string();
+
+    let append_editor = write_editor_script(
+        temp.path(),
+        "append-extra.sh",
+        "#!/bin/sh\nprintf 'extra\\n' >> \"$1\"\n",
+    );
+
+    // AC8 first while HEAD is `d`: `--squash HEAD -C <d_oid>` (same commit, different raw strings).
+    fs::write(repo.join("f.txt"), "ac8\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let out_ac8 = run_libra_env(
+        &["commit", "--no-verify", "--squash", "HEAD", "-C", &d_oid],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out_ac8.status.code(),
+        Some(0),
+        "AC8 failed: {}",
+        String::from_utf8_lossy(&out_ac8.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! d subject\n\nd subject\n\nd body",
+        "AC8: different raw arg strings for same commit must take full squash! <subject> branch"
+    );
+
+    // AC1: `--squash <c> -F <file>`
+    let msg_file = temp.path().join("squash-msg.txt");
+    fs::write(&msg_file, "from file line 1\nfrom file line 2\n").unwrap();
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+    fs::write(repo.join("f.txt"), "ac1\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let out_ac1 = run_libra_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--squash",
+            &c_oid,
+            "-F",
+            &msg_file_s,
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out_ac1.status.code(),
+        Some(0),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&out_ac1.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\nfrom file line 1\nfrom file line 2",
+        "AC1 mismatch"
+    );
+
+    // AC2: `--squash <c> -m a -m b`
+    fs::write(repo.join("f.txt"), "ac2\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let out_ac2 = run_libra_env(
+        &[
+            "commit",
+            "--no-verify",
+            "--squash",
+            &c_oid,
+            "-m",
+            "a",
+            "-m",
+            "b",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out_ac2.status.code(),
+        Some(0),
+        "AC2 failed: {}",
+        String::from_utf8_lossy(&out_ac2.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\na\n\nb",
+        "AC2 mismatch"
+    );
+
+    // AC3: bare `--squash <c>` opens editor and writes back edited body.
+    fs::write(repo.join("f.txt"), "ac3\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let mut env_ac3 = base_env.clone();
+    env_ac3.push(("GIT_EDITOR", &append_editor));
+    let out_ac3 = run_libra_env(
+        &["commit", "--no-verify", "--squash", &c_oid],
+        &repo,
+        &env_ac3,
+    );
+    assert_eq!(
+        out_ac3.status.code(),
+        Some(0),
+        "AC3 failed: {}",
+        String::from_utf8_lossy(&out_ac3.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\nextra",
+        "AC3 mismatch"
+    );
+
+    // AC4: `--squash <c> -C <d>`
+    fs::write(repo.join("f.txt"), "ac4\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let out_ac4 = run_libra_env(
+        &["commit", "--no-verify", "--squash", &c_oid, "-C", &d_oid],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out_ac4.status.code(),
+        Some(0),
+        "AC4 failed: {}",
+        String::from_utf8_lossy(&out_ac4.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\nd subject\n\nd body",
+        "AC4 mismatch"
+    );
+
+    // AC5: `--squash <c> -C <c>` (identical raw arg string -> does not duplicate subject).
+    fs::write(repo.join("f.txt"), "ac5\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let out_ac5 = run_libra_env(
+        &["commit", "--no-verify", "--squash", &c_oid, "-C", &c_oid],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out_ac5.status.code(),
+        Some(0),
+        "AC5 failed: {}",
+        String::from_utf8_lossy(&out_ac5.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\ntarget body",
+        "AC5 mismatch"
+    );
+
+    // AC6: `--squash <c> -c <d>` opens editor and writes back edited body.
+    fs::write(repo.join("f.txt"), "ac6\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let mut env_ac6 = base_env.clone();
+    env_ac6.push(("GIT_EDITOR", &append_editor));
+    let out_ac6 = run_libra_env(
+        &["commit", "--no-verify", "--squash", &c_oid, "-c", &d_oid],
+        &repo,
+        &env_ac6,
+    );
+    assert_eq!(
+        out_ac6.status.code(),
+        Some(0),
+        "AC6 failed: {}",
+        String::from_utf8_lossy(&out_ac6.stderr)
+    );
+    assert_eq!(
+        head_msg_exact(&repo, &base_env),
+        "squash! target subject\n\nd subject\n\nd body\n\nextra",
+        "AC6 mismatch"
+    );
+
+    // AC7: `--squash` + `--fixup` fails with `LBR-CLI-002` and V-6 SNAP-EQ.
+    fs::write(repo.join("f.txt"), "ac7\n").unwrap();
+    assert!(
+        run_libra_env(&["add", "f.txt"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let head_before =
+        String::from_utf8_lossy(&run_libra_env(&["rev-parse", "HEAD"], &repo, &base_env).stdout)
+            .trim()
+            .to_string();
+    #[cfg(feature = "storage-sqlite")]
+    let snap_before = if repo.join(".libra/libra.db").exists() {
+        Some(
+            super::snapshot::capture_snapshot(&repo)
+                .await
+                .expect("capture snap before AC7"),
+        )
+    } else {
+        None
+    };
+    let mut env_ac7 = base_env.clone();
+    env_ac7.push(("LIBRA_ERROR_JSON", "1"));
+    let out_ac7 = run_libra_env(
+        &["commit", "--squash", &c_oid, "--fixup", &c_oid],
+        &repo,
+        &env_ac7,
+    );
+    assert!(!out_ac7.status.success(), "AC7 must fail");
+    let stderr_ac7 = String::from_utf8_lossy(&out_ac7.stderr);
+    assert!(
+        stderr_ac7.contains("LBR-CLI-002"),
+        "AC7 expected LBR-CLI-002, got:\n{stderr_ac7}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_env(&["rev-parse", "HEAD"], &repo, &base_env).stdout)
+            .trim(),
+        head_before,
+        "AC7 must not move HEAD"
+    );
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(before) = snap_before {
+        let after = super::snapshot::capture_snapshot(&repo)
+            .await
+            .expect("capture snap after AC7");
+        super::snapshot::assert_snap_eq(
+            &before,
+            &after,
+            &super::snapshot::SnapCompareOptions::failed_command("commit"),
+        );
+    }
+}

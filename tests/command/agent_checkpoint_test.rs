@@ -8,8 +8,8 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Sta
 use serial_test::serial;
 
 use super::{
-    ChangeDirGuard, Head, assert_cli_success, create_committed_repo_via_cli, parse_json_stdout,
-    run_libra_command,
+    ChangeDirGuard, Head, assert_cli_success, create_committed_sqlite_repo_via_cli,
+    parse_json_stdout, run_libra_command,
 };
 
 async fn connect_repo_db(repo: &Path) -> DatabaseConnection {
@@ -71,7 +71,7 @@ async fn seed_checkpoint_for_parent(conn: &DatabaseConnection, checkpoint_id: &s
 #[tokio::test]
 #[serial(cwd)]
 async fn agent_checkpoint_rewind_dry_run_and_apply_restore_worktree_only() {
-    let repo = create_committed_repo_via_cli();
+    let repo = create_committed_sqlite_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     let base = Head::current_commit()
         .await
@@ -158,7 +158,7 @@ async fn agent_checkpoint_rewind_dry_run_and_apply_restore_worktree_only() {
 #[tokio::test]
 #[serial(cwd)]
 async fn agent_session_show_extract_transcript_rejects_corrupt_identity_without_output() {
-    let repo = create_committed_repo_via_cli();
+    let repo = create_committed_sqlite_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     let conn = connect_catalog_db(repo.path()).await;
     conn.execute_raw(Statement::from_sql_and_values(
@@ -213,7 +213,7 @@ async fn agent_session_show_extract_transcript_rejects_corrupt_identity_without_
 #[tokio::test]
 #[serial(cwd)]
 async fn agent_checkpoint_subagent_scope_listed_and_linked() {
-    let repo = create_committed_repo_via_cli();
+    let repo = create_committed_sqlite_repo_via_cli();
     let _guard = ChangeDirGuard::new(repo.path());
     let conn = connect_catalog_db(repo.path()).await;
 
@@ -268,4 +268,237 @@ async fn agent_checkpoint_subagent_scope_listed_and_linked() {
             .unwrap(),
         "cp-committed"
     );
+}
+
+async fn seed_fixed_trace_fixture(repo: &Path) {
+    let storage = repo.join(".libra");
+    match libra::storage::runtime::detect_repo_backend(&storage).expect("detect backend") {
+        libra::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use libra::storage::{
+                    AgentCheckpointRecord, AgentSessionRecord, CaptureAgentKind,
+                    CaptureCheckpointScope, CaptureScopeState, CaptureSessionState,
+                    opener::RedbRepairContext,
+                };
+                let store = libra::storage::runtime::open_capture_store_read_write(
+                    &storage,
+                    RedbRepairContext::WriteCommand,
+                )
+                .await
+                .expect("open redb capture store");
+                store
+                    .upsert_session(&AgentSessionRecord {
+                        session_id: "sess-byte-stable-001".to_string(),
+                        agent_kind: CaptureAgentKind::Cursor,
+                        provider_session_id: "prov-stable-001".to_string(),
+                        thread_id: None,
+                        state: CaptureSessionState::Stopped,
+                        working_dir: "/tmp/fixed-trace-dir".to_string(),
+                        worktree_id: None,
+                        parent_commit: None,
+                        parent_session_id: None,
+                        metadata_json: "{}".to_string(),
+                        redaction_report: "{}".to_string(),
+                        started_at: 1_700_000_100,
+                        last_event_at: 1_700_000_200,
+                        stopped_at: Some(1_700_000_300),
+                        schema_version: 1,
+                        sync_revision: 1,
+                        repo_id: None,
+                        workspace_id: None,
+                        workspace_fence: None,
+                        scope_state: CaptureScopeState::LegacyUnknown,
+                    })
+                    .await
+                    .expect("upsert redb session");
+                store
+                    .upsert_checkpoint(&AgentCheckpointRecord {
+                        checkpoint_id: "cp-byte-stable-001".to_string(),
+                        session_id: "sess-byte-stable-001".to_string(),
+                        parent_checkpoint_id: None,
+                        scope: CaptureCheckpointScope::Committed,
+                        parent_commit: Some("1111111111111111111111111111111111111111".to_string()),
+                        tree_oid: "2222222222222222222222222222222222222222".to_string(),
+                        metadata_blob_oid: "3333333333333333333333333333333333333333".to_string(),
+                        traces_commit: "4444444444444444444444444444444444444444".to_string(),
+                        tool_use_id: None,
+                        subagent_session_id: None,
+                        description: None,
+                        created_at: 1_700_000_400,
+                        sync_revision: 1,
+                    })
+                    .await
+                    .expect("upsert redb checkpoint");
+            }
+        }
+        libra::storage::StorageBackendKind::Sqlite => {
+            let conn = libra::internal::ai::capture::store::open(
+                &storage,
+                libra::internal::ai::capture::store::COMMAND_BUSY_TIMEOUT,
+            )
+            .await
+            .expect("open capture.db");
+            let backend = conn.get_database_backend();
+            conn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO agent_session (
+                    session_id, agent_kind, provider_session_id, state, working_dir,
+                    metadata_json, redaction_report, started_at, last_event_at, stopped_at
+                 ) VALUES (
+                    'sess-byte-stable-001', 'cursor', 'prov-stable-001', 'stopped',
+                    '/tmp/fixed-trace-dir', '{}', '{}', 1700000100, 1700000200, 1700000300
+                 )",
+                [],
+            ))
+            .await
+            .expect("insert fixed session");
+            conn.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO agent_checkpoint (
+                    checkpoint_id, session_id, scope, parent_commit, tree_oid,
+                    metadata_blob_oid, traces_commit, created_at
+                 ) VALUES (
+                    'cp-byte-stable-001', 'sess-byte-stable-001', 'committed',
+                    '1111111111111111111111111111111111111111',
+                    '2222222222222222222222222222222222222222',
+                    '3333333333333333333333333333333333333333',
+                    '4444444444444444444444444444444444444444', 1700000400
+                 )",
+                [],
+            ))
+            .await
+            .expect("insert fixed checkpoint");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_list_json_byte_stable() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    seed_fixed_trace_fixture(repo.path()).await;
+
+    let output = run_libra_command(&["--json", "agent", "session", "list"], repo.path());
+    assert_cli_success(&output, "session list byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse session list json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_sessions",
+        "exit_code": 0,
+        "data": {
+            "schema_version": 1,
+            "sessions": [
+                {
+                    "session_id": "sess-byte-stable-001",
+                    "agent_kind": "cursor",
+                    "state": "stopped",
+                    "working_dir": "/tmp/fixed-trace-dir",
+                    "started_at": 1_700_000_100,
+                    "last_event_at": 1_700_000_200,
+                }
+            ],
+            "next_cursor": null
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn session_show_json_byte_stable() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    seed_fixed_trace_fixture(repo.path()).await;
+
+    let output = run_libra_command(
+        &["--json", "agent", "session", "show", "sess-byte-stable-001"],
+        repo.path(),
+    );
+    assert_cli_success(&output, "session show byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse session show json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_session",
+        "exit_code": 0,
+        "data": {
+            "session_id": "sess-byte-stable-001",
+            "agent_kind": "cursor",
+            "state": "stopped",
+            "working_dir": "/tmp/fixed-trace-dir",
+            "started_at": 1_700_000_100,
+            "last_event_at": 1_700_000_200,
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn checkpoint_list_json_byte_stable() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    seed_fixed_trace_fixture(repo.path()).await;
+
+    let output = run_libra_command(&["--json", "agent", "checkpoint", "list"], repo.path());
+    assert_cli_success(&output, "checkpoint list byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse checkpoint list json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_checkpoints",
+        "exit_code": 0,
+        "data": {
+            "schema_version": 1,
+            "checkpoints": [
+                {
+                    "checkpoint_id": "cp-byte-stable-001",
+                    "session_id": "sess-byte-stable-001",
+                    "scope": "committed",
+                    "parent_commit": "1111111111111111111111111111111111111111",
+                    "tree_oid": "2222222222222222222222222222222222222222",
+                    "metadata_blob_oid": "3333333333333333333333333333333333333333",
+                    "traces_commit": "4444444444444444444444444444444444444444",
+                    "created_at": 1_700_000_400,
+                }
+            ],
+            "next_cursor": null
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn checkpoint_show_json_byte_stable() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    seed_fixed_trace_fixture(repo.path()).await;
+
+    let output = run_libra_command(
+        &[
+            "--json",
+            "agent",
+            "checkpoint",
+            "show",
+            "cp-byte-stable-001",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&output, "checkpoint show byte stable");
+    let actual: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse checkpoint show json");
+    let expected = serde_json::json!({
+        "ok": true,
+        "command": "agent_checkpoint",
+        "exit_code": 0,
+        "data": {
+            "checkpoint": {
+                "checkpoint_id": "cp-byte-stable-001",
+                "scope": "committed",
+                "created_at": 1_700_000_400,
+                "parent_snapshot_recorded": true,
+            }
+        }
+    });
+    assert_eq!(actual, expected);
 }

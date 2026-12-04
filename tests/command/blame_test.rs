@@ -851,6 +851,7 @@ async fn blame_runs_with_sha1() {
         ignore_rev: Vec::new(),
         ignore_revs_file: Vec::new(),
         first_parent: false,
+        reverse: false,
     })
     .await;
 }
@@ -892,6 +893,7 @@ async fn blame_runs_with_sha256() {
         ignore_rev: Vec::new(),
         ignore_revs_file: Vec::new(),
         first_parent: false,
+        reverse: false,
     })
     .await;
 }
@@ -1015,6 +1017,7 @@ async fn blame_root_flag_is_accepted_noop() {
         ignore_rev: Vec::new(),
         ignore_revs_file: Vec::new(),
         first_parent: false,
+        reverse: false,
     })
     .await;
 }
@@ -6281,4 +6284,1165 @@ fn issue_548_ignore_hunk_fingerprint_budget_fails_closed() {
     let lines = json["data"]["lines"].as_array().expect("lines");
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["hash"], a_oid, "line 1 attributes back to A");
+}
+
+/// Build a paired 4-commit linear history `A0 -> A1 -> A2 -> A3` with lightweight
+/// tags `A0`..`A3` and identical commit OIDs in Libra and Git:
+/// - A0: 5 lines (`l1-del-A1`, `l2-mod-A2`, `l3-survive`, `l4-del-A3`, `l5-survive-shift`)
+/// - A1: deletes line 1 and prepends `inserted-in-A1` (line 1 last existed in A0)
+/// - A2: modifies line 2 (line 2 last existed in A1)
+/// - A3: deletes line 4 (line 4 last existed in A2; lines 3 & 5 survive to A3,
+///   with line 5 shifted to line 4 in A3)
+fn setup_paired_reverse_linear_repos(
+    object_format: &str,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (libra_repo, git_repo) = init_paired_repos_with_format(object_format);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let tag_both = |name: &str| {
+        assert_cli_success(&run_libra_command(&["tag", name], lp), "libra tag");
+        assert!(run_isolated_git(&["tag", name], gp, &[]).status.success());
+    };
+
+    let (a0_l, a0_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[(
+            "file.t",
+            "l1-del-A1\nl2-mod-A2\nl3-survive\nl4-del-A3\nl5-survive-shift\n",
+        )],
+        "AuthorA0",
+        "a0@example.com",
+        "A0",
+        "1700001000 +0000",
+    );
+    assert_eq!(a0_l, a0_g, "A0 OID parity");
+    tag_both("A0");
+
+    let (a1_l, a1_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[(
+            "file.t",
+            "inserted-in-A1\nl2-mod-A2\nl3-survive\nl4-del-A3\nl5-survive-shift\n",
+        )],
+        "AuthorA1",
+        "a1@example.com",
+        "A1",
+        "1700001100 +0000",
+    );
+    assert_eq!(a1_l, a1_g, "A1 OID parity");
+    tag_both("A1");
+
+    let (a2_l, a2_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[(
+            "file.t",
+            "inserted-in-A1\nl2-CHANGED-A2\nl3-survive\nl4-del-A3\nl5-survive-shift\n",
+        )],
+        "AuthorA2",
+        "a2@example.com",
+        "A2",
+        "1700001200 +0000",
+    );
+    assert_eq!(a2_l, a2_g, "A2 OID parity");
+    tag_both("A2");
+
+    let (a3_l, a3_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[(
+            "file.t",
+            "inserted-in-A1\nl2-CHANGED-A2\nl3-survive\nl5-survive-shift\n",
+        )],
+        "AuthorA3",
+        "a3@example.com",
+        "A3",
+        "1700001300 +0000",
+    );
+    assert_eq!(a3_l, a3_g, "A3 OID parity");
+    tag_both("A3");
+
+    (libra_repo, git_repo, a0_l, a1_l, a2_l, a3_l)
+}
+
+/// Build the `t8009` (`TC-3034`) topic-branch merge fixture in paired Libra and
+/// Git repos with identical OIDs and lightweight tags `A0`, `A1`, `A2`, `A3`, `B1`, `B2`:
+/// ```text
+///      B1 --- B2 (modifies line 1 of file.t)
+///     /         \
+/// A0 --- A1 --- A2 (merge B2 into A1) --- A3
+/// ```
+/// Along the first-parent chain `A0 -> A1 -> A2 -> A3`:
+/// - line 1 (`line-1-topic-target`) exists in `A0` & `A1`, disappears at `A2` -> attributed to `A1`
+/// - line 2 (`line-2-survives-all`) survives all the way to `A3` -> attributed to `A3`
+fn setup_paired_reverse_topic_repos(
+    object_format: &str,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (libra_repo, git_repo) = init_paired_repos_with_format(object_format);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let tag_both = |name: &str| {
+        assert_cli_success(&run_libra_command(&["tag", name], lp), "libra tag");
+        assert!(run_isolated_git(&["tag", name], gp, &[]).status.success());
+    };
+
+    let (a0_l, a0_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[("file.t", "line-1-topic-target\nline-2-survives-all\n")],
+        "AuthorA0",
+        "a0@example.com",
+        "A0",
+        "1700002000 +0000",
+    );
+    assert_eq!(a0_l, a0_g, "A0 OID parity");
+    tag_both("A0");
+
+    // Determine initial main branch name in each repo.
+    let main_branch_l =
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--list"], lp).stdout)
+            .lines()
+            .map(|l| l.trim_start_matches('*').trim().to_string())
+            .find(|b| !b.is_empty())
+            .expect("libra main branch");
+    let main_branch_g =
+        String::from_utf8_lossy(&run_isolated_git(&["branch", "--list"], gp, &[]).stdout)
+            .lines()
+            .map(|l| l.trim_start_matches('*').trim().to_string())
+            .find(|b| !b.is_empty())
+            .expect("git main branch");
+
+    // Create topic branch from A0 with commits B1 -> B2 modifying line 1.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], lp),
+        "libra switch -c topic",
+    );
+    assert!(
+        run_isolated_git(&["checkout", "-q", "-b", "topic"], gp, &[])
+            .status
+            .success()
+    );
+
+    let (b1_l, b1_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[("file.t", "line-1-topic-B1\nline-2-survives-all\n")],
+        "AuthorB1",
+        "b1@example.com",
+        "B1",
+        "1700002100 +0000",
+    );
+    assert_eq!(b1_l, b1_g, "B1 OID parity");
+    tag_both("B1");
+
+    let (b2_l, b2_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[("file.t", "line-1-topic-B2\nline-2-survives-all\n")],
+        "AuthorB2",
+        "b2@example.com",
+        "B2",
+        "1700002200 +0000",
+    );
+    assert_eq!(b2_l, b2_g, "B2 OID parity");
+    tag_both("B2");
+
+    // Switch back to mainline and commit A1 (file.t untouched), A2 (merge topic), A3.
+    assert_cli_success(
+        &run_libra_command(&["switch", &main_branch_l], lp),
+        "libra switch main",
+    );
+    assert!(
+        run_isolated_git(&["checkout", "-q", &main_branch_g], gp, &[])
+            .status
+            .success()
+    );
+
+    let (a1_l, a1_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[("other.t", "mainline-A1\n")],
+        "AuthorA1",
+        "a1@example.com",
+        "A1",
+        "1700002300 +0000",
+    );
+    assert_eq!(a1_l, a1_g, "A1 OID parity");
+    tag_both("A1");
+
+    let merge_env = [
+        ("GIT_AUTHOR_NAME", "AuthorA2"),
+        ("GIT_AUTHOR_EMAIL", "a2@example.com"),
+        ("GIT_AUTHOR_DATE", "1700002400 +0000"),
+        ("GIT_COMMITTER_NAME", "AuthorA2"),
+        ("GIT_COMMITTER_EMAIL", "a2@example.com"),
+        ("GIT_COMMITTER_DATE", "1700002400 +0000"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "topic", "-m", "A2\n", "--no-verify"],
+            lp,
+            &merge_env,
+        ),
+        "libra merge topic",
+    );
+    let g_merge = run_isolated_git(
+        &["merge", "-q", "--no-ff", "-m", "A2\n", "topic"],
+        gp,
+        &merge_env,
+    );
+    assert!(
+        g_merge.status.success(),
+        "git merge topic failed: {}",
+        String::from_utf8_lossy(&g_merge.stderr)
+    );
+    let a2_l = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    let a2_g = String::from_utf8_lossy(&run_isolated_git(&["rev-parse", "HEAD"], gp, &[]).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(a2_l, a2_g, "A2 merge OID parity");
+    tag_both("A2");
+
+    let (a3_l, a3_g) = commit_paired_with_author(
+        lp,
+        gp,
+        &[("other.t", "mainline-A1\nmainline-A3\n")],
+        "AuthorA3",
+        "a3@example.com",
+        "A3",
+        "1700002500 +0000",
+    );
+    assert_eq!(a3_l, a3_g, "A3 OID parity");
+    tag_both("A3");
+
+    (libra_repo, git_repo, a0_l, a1_l, a2_l, a3_l, b1_l, b2_l)
+}
+
+/// Shared verifier for B548-33/48/49/50/34/51/52/53/35/54 permanent modifier
+/// rejections under `--reverse` (5 ACs: text non-zero, zero stdout, exact diagnostic,
+/// `--json` structured error containing diagnostic, and zero blame stdout).
+fn assert_reverse_modifier_rejected(
+    repo_path: &std::path::Path,
+    flag_args: &[&str],
+    expected_diag: &str,
+) {
+    // Text invocation with valid range `A0..A3 -- file.t`.
+    let mut text_args = vec!["blame", "--reverse"];
+    text_args.extend_from_slice(flag_args);
+    text_args.extend_from_slice(&["A0..A3", "--", "file.t"]);
+    let out = run_libra_command(&text_args, repo_path);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "{expected_diag} text must exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "{expected_diag} text must emit zero stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(
+        report.error_code, "LBR-CLI-002",
+        "{expected_diag} text code"
+    );
+    assert!(
+        stderr.contains(expected_diag),
+        "{expected_diag} missing from stderr: {stderr}"
+    );
+
+    // JSON invocation (`--json` both before subcommand and after subcommand before `--`).
+    for subcommand_json in [false, true] {
+        let mut json_args = Vec::new();
+        if !subcommand_json {
+            json_args.push("--json");
+        }
+        json_args.extend_from_slice(&["blame", "--reverse"]);
+        if subcommand_json {
+            json_args.push("--json");
+        }
+        json_args.extend_from_slice(flag_args);
+        json_args.extend_from_slice(&["A0..A3", "--", "file.t"]);
+        let jout = run_libra_command(&json_args, repo_path);
+        assert_eq!(
+            jout.status.code(),
+            Some(129),
+            "{expected_diag} json (subcommand_json={subcommand_json}) must exit 129"
+        );
+        assert!(
+            jout.stdout.is_empty(),
+            "{expected_diag} json (subcommand_json={subcommand_json}) must emit zero blame stdout, got: {}",
+            String::from_utf8_lossy(&jout.stdout)
+        );
+        let jerr: serde_json::Value = serde_json::from_slice(&jout.stderr).unwrap_or_else(|e| {
+            panic!(
+                "{expected_diag} stderr must be valid JSON ({e}): {}",
+                String::from_utf8_lossy(&jout.stderr)
+            )
+        });
+        assert_eq!(jerr["ok"], false, "{expected_diag} json ok=false");
+        assert_eq!(
+            jerr["error_code"], "LBR-CLI-002",
+            "{expected_diag} json error_code"
+        );
+        assert!(
+            jerr["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(expected_diag)),
+            "{expected_diag} missing from JSON error message: {jerr}"
+        );
+    }
+}
+
+/// B548-36 (final post-B548-08/28 state per migration table): `--reverse` CLI flag
+/// parsing is registered and non-reverse blame behavior/output remains completely
+/// unchanged (transitional bare/`<rev>`/`A0..A3` rejections migrated to
+/// `issue_548_reverse_linear` and `issue_548_reverse_ranges`).
+#[test]
+fn issue_548_reverse_flag_stub() {
+    let (libra_repo, git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // `--reverse` is registered in CLI help.
+    let help = run_libra_command(&["blame", "--help"], lp);
+    assert_cli_success(&help, "blame --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("--reverse"),
+        "help should document --reverse: {help_text}"
+    );
+
+    // Without `--reverse`, existing human and porcelain blame outputs match Git byte-for-byte.
+    for args in [
+        &["blame", "file.t"][..],
+        &["blame", "--porcelain", "file.t"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert_cli_success(&l, &format!("non-reverse {args:?}"));
+        assert_eq!(l.stdout, g.stdout, "non-reverse {args:?} parity");
+    }
+
+    // Without `--reverse`, `A0..A3` range syntax remains rejected fail-closed.
+    let non_rev_range = run_libra_command(&["blame", "A0..A3", "--", "file.t"], lp);
+    assert_eq!(non_rev_range.status.code(), Some(129));
+    assert!(non_rev_range.stdout.is_empty());
+    let (_stderr, report) = parse_cli_error_stderr(&non_rev_range.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+/// B548-57 (final post-B548-55/28 state per migration table): `--reverse` with
+/// `--json` structured error contract for rejected invocations (e.g. missing range
+/// or invalid range) emits structured JSON errors with zero blame stdout, while
+/// non-reverse `--json` blame remains unchanged.
+#[test]
+fn issue_548_reverse_json_stub() {
+    let (libra_repo, _git_repo, _a0, a1, a2, a3) = setup_paired_reverse_linear_repos("sha1");
+    let lp = libra_repo.path();
+
+    // Structured JSON error with zero blame stdout on invalid `--reverse` input.
+    let err_out = run_libra_command(
+        &["--json", "blame", "--reverse", "A0...A3", "--", "file.t"],
+        lp,
+    );
+    assert!(!err_out.status.success());
+    assert!(err_out.stdout.is_empty(), "zero blame stdout on JSON error");
+    let jerr: serde_json::Value =
+        serde_json::from_slice(&err_out.stderr).expect("valid JSON error on stderr");
+    assert_eq!(jerr["ok"], false);
+    assert_eq!(jerr["error_code"], "LBR-CLI-002");
+
+    // Non-reverse `--json` blame stays completely unchanged.
+    let normal = run_libra_command(&["--json", "blame", "file.t"], lp);
+    assert_cli_success(&normal, "non-reverse --json blame");
+    let json = parse_json_stdout(&normal);
+    let lines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["hash"], a1);
+    assert_eq!(lines[1]["hash"], a2);
+    assert_ne!(a3, a2);
+}
+
+/// B548-33: permanent parameter-level fail-closed rejection of `--reverse -L`.
+#[test]
+fn issue_548_reverse_reject_range() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["-L", "1,2"],
+        "cannot use -L with --reverse",
+    );
+}
+
+/// B548-48: permanent parameter-level fail-closed rejection of `--reverse -M`.
+#[test]
+fn issue_548_reverse_reject_move() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(libra_repo.path(), &["-M"], "cannot use -M with --reverse");
+    // Bare `--reverse -M file.t` (where `-M` greedily consumes `file.t`) still reports `-M` rejection.
+    let bare = run_libra_command(&["blame", "--reverse", "-M", "file.t"], libra_repo.path());
+    assert_eq!(bare.status.code(), Some(129));
+    assert!(bare.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("cannot use -M with --reverse"));
+}
+
+/// B548-49: permanent parameter-level fail-closed rejection of `--reverse -C`.
+#[test]
+fn issue_548_reverse_reject_copy() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(libra_repo.path(), &["-C"], "cannot use -C with --reverse");
+    // Bare `--reverse -C file.t` (where `-C` greedily consumes `file.t`) still reports `-C` rejection.
+    let bare = run_libra_command(&["blame", "--reverse", "-C", "file.t"], libra_repo.path());
+    assert_eq!(bare.status.code(), Some(129));
+    assert!(bare.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("cannot use -C with --reverse"));
+}
+
+/// B548-50: permanent parameter-level fail-closed rejection of `--reverse --incremental`.
+#[test]
+fn issue_548_reverse_reject_incremental() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["--incremental"],
+        "cannot use --incremental with --reverse",
+    );
+}
+
+/// B548-34: permanent parameter-level fail-closed rejection of `--reverse --line-porcelain`.
+#[test]
+fn issue_548_reverse_reject_line_porcelain() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["--line-porcelain"],
+        "cannot use --line-porcelain with --reverse",
+    );
+}
+
+/// B548-51: permanent parameter-level fail-closed rejection of `--reverse --ignore-rev`.
+#[test]
+fn issue_548_reverse_reject_ignore_rev() {
+    let (libra_repo, _git_repo, _a0, a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["--ignore-rev", &a1],
+        "cannot use --ignore-rev with --reverse",
+    );
+}
+
+/// B548-52: permanent parameter-level fail-closed rejection of `--reverse --ignore-revs-file`.
+#[test]
+fn issue_548_reverse_reject_ignore_file() {
+    let (libra_repo, _git_repo, _a0, a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    let ign = libra_repo.path().join("ignore.txt");
+    fs::write(&ign, format!("{a1}\n")).unwrap();
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["--ignore-revs-file", ign.to_str().unwrap()],
+        "cannot use --ignore-revs-file with --reverse",
+    );
+}
+
+/// B548-53: permanent parameter-level fail-closed rejection of `--reverse -c`.
+#[test]
+fn issue_548_reverse_reject_annotate() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(libra_repo.path(), &["-c"], "cannot use -c with --reverse");
+}
+
+/// B548-35: permanent parameter-level fail-closed rejection of `--reverse --root`.
+#[test]
+fn issue_548_reverse_reject_root_boundary() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(
+        libra_repo.path(),
+        &["--root"],
+        "cannot use --root with --reverse",
+    );
+}
+
+/// B548-54: permanent parameter-level fail-closed rejection of `--reverse -b`.
+#[test]
+fn issue_548_reverse_reject_blank_boundary() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    assert_reverse_modifier_rejected(libra_repo.path(), &["-b"], "cannot use -b with --reverse");
+}
+
+/// B548-25 (final post-B548-14 state per migration table): permanent fail-closed
+/// rejection of non-linear merge graphs under `--reverse` without `--first-parent`
+/// (both text and `--json`, zero stdout; transitional `--reverse --first-parent`
+/// rejection unlocked by B548-14 and covered by `issue_548_reverse_first_parent`).
+#[test]
+fn issue_548_reverse_contract_rejections() {
+    let (libra_repo, _git_repo, _a0, _a1, _a2, _a3, _b1, _b2) =
+        setup_paired_reverse_topic_repos("sha1");
+    let lp = libra_repo.path();
+
+    // AC5 & AC6: non-linear merge graph without `--first-parent` returns non-zero with zero stdout.
+    let out = run_libra_command(&["blame", "--reverse", "A0..A3", "--", "file.t"], lp);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "merge graph without --first-parent exits 129"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "AC6 non-linear merge graph must emit zero stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+
+    // AC7 & AC8: `--json` emits structured JSON error with zero blame stdout.
+    let jout = run_libra_command(
+        &["--json", "blame", "--reverse", "A0..A3", "--", "file.t"],
+        lp,
+    );
+    assert_eq!(jout.status.code(), Some(129));
+    assert!(
+        jout.stdout.is_empty(),
+        "AC8 non-linear merge graph --json must emit zero blame stdout"
+    );
+    let jerr: serde_json::Value =
+        serde_json::from_slice(&jout.stderr).expect("valid JSON error on stderr");
+    assert_eq!(jerr["ok"], false);
+    assert_eq!(jerr["error_code"], "LBR-CLI-002");
+}
+
+/// B548-08: linear history `--reverse A0..A3` core attribution:
+/// - output line content and count strictly come from A0
+/// - deleted/modified lines attribute to the last commit where they existed
+/// - surviving lines attribute to range end A3
+/// - missing start/end revision or missing required object fails closed with zero stdout
+#[test]
+fn issue_548_reverse_linear() {
+    let (libra_repo, git_repo, a0, a1, a2, a3) = setup_paired_reverse_linear_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1..AC4: byte-for-byte parity with Git on linear A0..A3.
+    let g = run_isolated_git(&["blame", "--reverse", "A0..A3", "--", "file.t"], gp, &[]);
+    let l = run_libra_command(&["blame", "--reverse", "A0..A3", "--", "file.t"], lp);
+    assert!(
+        g.status.success(),
+        "git reverse linear failed: {}",
+        String::from_utf8_lossy(&g.stderr)
+    );
+    assert_cli_success(&l, "libra --reverse A0..A3");
+    assert_eq!(
+        l.stdout,
+        g.stdout,
+        "B548-08 linear reverse parity mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l.stdout),
+        String::from_utf8_lossy(&g.stdout)
+    );
+
+    let out_str = std::str::from_utf8(&l.stdout).expect("utf8");
+    let rows: Vec<&str> = out_str.lines().collect();
+    assert_eq!(rows.len(), 5, "AC2 line count strictly equals A0's 5 lines");
+    assert!(
+        rows[0].ends_with(") l1-del-A1"),
+        "AC1 line 1 content from A0"
+    );
+    assert!(
+        rows[1].ends_with(") l2-mod-A2"),
+        "AC1 line 2 content from A0"
+    );
+    assert!(
+        rows[2].ends_with(") l3-survive"),
+        "AC1 line 3 content from A0"
+    );
+    assert!(
+        rows[3].ends_with(") l4-del-A3"),
+        "AC1 line 4 content from A0"
+    );
+    assert!(
+        rows[4].ends_with(") l5-survive-shift"),
+        "AC1 line 5 content from A0"
+    );
+    assert!(
+        rows[0].starts_with(&format!("^{}", &a0[..7])),
+        "AC3 line 1 -> ^A0"
+    );
+    assert!(rows[1].starts_with(&a1[..8]), "AC3 line 2 -> A1");
+    assert!(rows[2].starts_with(&a3[..8]), "AC4 line 3 -> A3");
+    assert!(rows[3].starts_with(&a2[..8]), "AC3 line 4 -> A2");
+    assert!(rows[4].starts_with(&a3[..8]), "AC4 line 5 -> A3");
+
+    // AC5 & AC6: missing start/end revision returns non-zero with zero stdout.
+    for bad_range in ["NO_SUCH_START..A3", "A0..NO_SUCH_END"] {
+        let bad = run_libra_command(&["blame", "--reverse", bad_range, "--", "file.t"], lp);
+        assert!(!bad.status.success(), "AC5 {bad_range} must fail");
+        assert!(bad.stdout.is_empty(), "AC6 {bad_range} zero stdout");
+    }
+
+    // AC5 & AC6: missing intermediate required commit object fails closed with zero stdout.
+    fs::remove_file(loose_object_path(lp, &a2)).expect("remove loose commit A2");
+    let missing_obj = run_libra_command(&["blame", "--reverse", "A0..A3", "--", "file.t"], lp);
+    assert_eq!(
+        missing_obj.status.code(),
+        Some(128),
+        "AC5 missing commit exits 128"
+    );
+    assert!(
+        missing_obj.stdout.is_empty(),
+        "AC6 missing commit zero stdout"
+    );
+    let (_stderr, report) = parse_cli_error_stderr(&missing_obj.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+}
+
+/// B548-55: linear `--reverse A0..A3` `--porcelain` (byte-for-byte parity with Git
+/// including attribution, line numbers, and A0 contents) and `--json` (matching human
+/// attribution, line numbers, A0 contents, and 8-field `BlameLine` schema; SHA-1 & SHA-256).
+#[test]
+fn issue_548_reverse_linear_outputs() {
+    for fmt in ["sha1", "sha256"] {
+        let (libra_repo, git_repo, a0, a1, a2, a3) = setup_paired_reverse_linear_repos(fmt);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        // AC1..AC3: `--porcelain` attribution, line numbers, and A0 contents match Git byte-for-byte.
+        let g_p = run_isolated_git(
+            &[
+                "blame",
+                "--reverse",
+                "--porcelain",
+                "A0..A3",
+                "--",
+                "file.t",
+            ],
+            gp,
+            &[],
+        );
+        let l_p = run_libra_command(
+            &[
+                "blame",
+                "--reverse",
+                "--porcelain",
+                "A0..A3",
+                "--",
+                "file.t",
+            ],
+            lp,
+        );
+        assert!(g_p.status.success(), "git reverse porcelain ({fmt}) failed");
+        assert_cli_success(&l_p, &format!("libra reverse porcelain ({fmt})"));
+        assert_eq!(
+            l_p.stdout,
+            g_p.stdout,
+            "AC1-3 reverse porcelain ({fmt}) mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l_p.stdout),
+            String::from_utf8_lossy(&g_p.stdout)
+        );
+        let headers = parse_porcelain_headers(std::str::from_utf8(&l_p.stdout).expect("utf8"));
+        assert_eq!(headers.len(), 5);
+        assert_eq!(headers[0], (a0.clone(), 1, 1, Some(1)));
+        assert_eq!(headers[1], (a1.clone(), 2, 2, Some(1)));
+        assert_eq!(headers[2], (a3.clone(), 3, 3, Some(1)));
+        assert_eq!(headers[3], (a2.clone(), 4, 4, Some(1)));
+        assert_eq!(headers[4], (a3.clone(), 4, 5, Some(1)));
+
+        // AC4..AC6: `--json` matches human attribution, line numbers, A0 contents & 8-field schema.
+        let l_j = run_libra_command(
+            &["--json", "blame", "--reverse", "A0..A3", "--", "file.t"],
+            lp,
+        );
+        assert_cli_success(&l_j, &format!("libra reverse json ({fmt})"));
+        let json = parse_json_stdout(&l_j);
+        assert_eq!(json["data"]["file"], "file.t");
+        assert_eq!(json["data"]["revision"], a0);
+        let lines = json["data"]["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 5);
+        let expected = [
+            (1usize, a0.as_str(), "l1-del-A1"),
+            (2usize, a1.as_str(), "l2-mod-A2"),
+            (3usize, a3.as_str(), "l3-survive"),
+            (4usize, a2.as_str(), "l4-del-A3"),
+            (5usize, a3.as_str(), "l5-survive-shift"),
+        ];
+        for (idx, (line_no, oid, content)) in expected.iter().enumerate() {
+            let obj = lines[idx].as_object().expect("BlameLine object");
+            assert_eq!(obj.len(), 8, "BlameLine 8-field schema preserved ({fmt})");
+            assert_eq!(lines[idx]["line_number"], *line_no);
+            assert_eq!(lines[idx]["hash"], *oid);
+            assert_eq!(lines[idx]["content"], *content);
+        }
+    }
+}
+
+/// B548-28: explicit `--reverse` range selection (`A0..A3`, no-range `--reverse <file>`,
+/// and single revision `--reverse <rev> <file>`) aligned with fixed Git control.
+#[test]
+fn issue_548_reverse_ranges() {
+    let (libra_repo, git_repo, a0, a1, a2, a3) = setup_paired_reverse_linear_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1 & AC2: `A0..A3` resolves start=A0 and end=A3 (both with and without `--`).
+    for args in [
+        &["blame", "--reverse", "A0..A3", "file.t"][..],
+        &["blame", "--reverse", "A0..A3", "--", "file.t"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert!(g.status.success(), "git {args:?} failed");
+        assert_cli_success(&l, &format!("libra {args:?}"));
+        assert_eq!(l.stdout, g.stdout, "AC1-2 {args:?} parity");
+    }
+    let range_json = parse_json_stdout(&run_libra_command(
+        &["--json", "blame", "--reverse", "A0..A3", "file.t"],
+        lp,
+    ));
+    assert_eq!(range_json["data"]["revision"], a0, "AC1 start is A0");
+    assert_eq!(range_json["data"]["lines"][2]["hash"], a3, "AC2 end is A3");
+    assert_eq!(range_json["data"]["lines"][1]["hash"], a1);
+    assert_eq!(range_json["data"]["lines"][3]["hash"], a2);
+
+    // AC3: no-range (`--reverse file.t` and `--reverse -- file.t`) matches Git's exit/output contract.
+    for args in [
+        &["blame", "--reverse", "file.t"][..],
+        &["blame", "--reverse", "--", "file.t"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert_eq!(
+            l.status.success(),
+            g.status.success(),
+            "AC3 no-range {args:?} exit parity (libra stderr: {}, git stderr: {})",
+            String::from_utf8_lossy(&l.stderr),
+            String::from_utf8_lossy(&g.stderr)
+        );
+        if g.status.success() {
+            assert_eq!(
+                l.stdout,
+                g.stdout,
+                "AC3 no-range {args:?} stdout parity:\nlibra:\n{}\ngit:\n{}",
+                String::from_utf8_lossy(&l.stdout),
+                String::from_utf8_lossy(&g.stdout)
+            );
+        } else {
+            assert!(l.stdout.is_empty(), "AC3 failed no-range emits zero stdout");
+        }
+    }
+
+    // AC4: single revision (`--reverse A0 file.t` and `--reverse A0 -- file.t`) matches Git (`A0..HEAD`).
+    for args in [
+        &["blame", "--reverse", "A0", "file.t"][..],
+        &["blame", "--reverse", "A0", "--", "file.t"][..],
+        &["blame", "--reverse", "A1", "file.t"][..],
+        &["blame", "--reverse", "A0..", "file.t"][..],
+    ] {
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert_eq!(
+            l.status.success(),
+            g.status.success(),
+            "AC4 single-rev {args:?} exit parity (libra stderr: {}, git stderr: {})",
+            String::from_utf8_lossy(&l.stderr),
+            String::from_utf8_lossy(&g.stderr)
+        );
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "AC4 single-rev {args:?} stdout parity:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+    }
+}
+
+/// B548-43: `--reverse` fail-closed rejections for invalid range syntax, reversed
+/// ranges (`A3..A0`), and missing required objects (commit/tree/blob), all returning
+/// non-zero with zero stdout (and structured JSON errors under `--json`).
+#[test]
+fn issue_548_reverse_range_rejections() {
+    let (libra_repo, git_repo, _a0, a1, _a2, _a3) = setup_paired_reverse_linear_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1 & AC2: invalid range syntax fails closed with zero stdout.
+    for bad_args in [
+        &["blame", "--reverse", "A0...A3", "--", "file.t"][..],
+        &["blame", "--reverse", "..", "--", "file.t"][..],
+        &["blame", "--reverse", "A0..A1..A2", "--", "file.t"][..],
+        &["blame", "--reverse", "A0..A3", "extra", "--", "file.t"][..],
+        &["blame", "--reverse", "bogus..A3", "--", "file.t"][..],
+        &["blame", "--reverse", "A0..bogus", "--", "file.t"][..],
+    ] {
+        let out = run_libra_command(bad_args, lp);
+        assert!(!out.status.success(), "AC1 {bad_args:?} must fail");
+        assert!(out.stdout.is_empty(), "AC2 {bad_args:?} zero stdout");
+
+        let mut jargs = vec!["--json"];
+        jargs.extend_from_slice(bad_args);
+        let jout = run_libra_command(&jargs, lp);
+        assert!(!jout.status.success(), "AC1 json {bad_args:?} must fail");
+        assert!(jout.stdout.is_empty(), "AC2 json {bad_args:?} zero stdout");
+        let jerr: serde_json::Value =
+            serde_json::from_slice(&jout.stderr).expect("valid JSON error");
+        assert_eq!(jerr["ok"], false);
+    }
+
+    // AC3 & AC4: reversed range (`A3..A0`) fails closed in Libra with zero stdout
+    // (B548-43 fail-closed contract; both text and `--json`).
+    let _ = gp;
+    let l_rev = run_libra_command(&["blame", "--reverse", "A3..A0", "--", "file.t"], lp);
+    assert!(!l_rev.status.success(), "AC3 reversed range A3..A0 fails");
+    assert!(
+        l_rev.stdout.is_empty(),
+        "AC4 reversed range A3..A0 zero stdout"
+    );
+    let l_rev_json = run_libra_command(
+        &["--json", "blame", "--reverse", "A3..A0", "--", "file.t"],
+        lp,
+    );
+    assert!(!l_rev_json.status.success());
+    assert!(l_rev_json.stdout.is_empty());
+    let jerr: serde_json::Value =
+        serde_json::from_slice(&l_rev_json.stderr).expect("valid JSON error");
+    assert_eq!(jerr["ok"], false);
+
+    // AC5 & AC6: missing required blob object fails closed (`LBR-REPO-002`, exit 128, zero stdout).
+    let blob_a1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "A1:file.t"], lp).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        blob_a1.len(),
+        40,
+        "resolved A1:file.t blob OID (commit {a1})"
+    );
+    fs::remove_file(loose_object_path(lp, &blob_a1)).expect("remove loose blob A1:file.t");
+    let miss_blob = run_libra_command(&["blame", "--reverse", "A0..A3", "--", "file.t"], lp);
+    assert_eq!(
+        miss_blob.status.code(),
+        Some(128),
+        "AC5 missing blob exits 128"
+    );
+    assert!(miss_blob.stdout.is_empty(), "AC6 missing blob zero stdout");
+    let (_stderr, report) = parse_cli_error_stderr(&miss_blob.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+}
+
+/// B548-14 (final post-B548-26 state per migration table): `--reverse --first-parent`
+/// on the `t8009` (`TC-3034`) merge graph (`A0..A3 -- file.t`), verifying first-line
+/// attribution equals `A1`, `--porcelain` byte-for-byte parity with Git, exit status 0,
+/// and missing-object fail-closed behavior (transitional `--json` rejection migrated
+/// to `issue_548_reverse_output_contract`).
+#[test]
+fn issue_548_reverse_first_parent() {
+    let (libra_repo, git_repo, _a0, a1, a2, a3, _b1, _b2) =
+        setup_paired_reverse_topic_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1, AC2, AC3: exact TC-3034 invocation matches Git byte-for-byte and first line OID == A1.
+    let args = &[
+        "blame",
+        "--porcelain",
+        "--reverse",
+        "--first-parent",
+        "A0..A3",
+        "--",
+        "file.t",
+    ];
+    let g = run_isolated_git(args, gp, &[]);
+    let l = run_libra_command(args, lp);
+    assert_eq!(
+        l.status.code(),
+        g.status.code(),
+        "AC3 exit status parity (libra stderr: {}, git stderr: {})",
+        String::from_utf8_lossy(&l.stderr),
+        String::from_utf8_lossy(&g.stderr)
+    );
+    assert_cli_success(
+        &l,
+        "TC-3034 --porcelain --reverse --first-parent A0..A3 -- file.t",
+    );
+    assert_eq!(
+        l.stdout,
+        g.stdout,
+        "AC1-2 TC-3034 porcelain parity mismatch:\nlibra:\n{}\ngit:\n{}",
+        String::from_utf8_lossy(&l.stdout),
+        String::from_utf8_lossy(&g.stdout)
+    );
+    let headers = parse_porcelain_headers(std::str::from_utf8(&l.stdout).expect("utf8"));
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0].0, a1, "AC2 TC-3034 first-line OID must equal A1");
+    assert_eq!(headers[1].0, a3, "surviving line 2 must equal A3");
+
+    // AC4 & AC5: missing required object along first-parent chain fails closed with zero stdout.
+    fs::remove_file(loose_object_path(lp, &a2)).expect("remove loose merge commit A2");
+    let missing = run_libra_command(args, lp);
+    assert_eq!(
+        missing.status.code(),
+        Some(128),
+        "AC4 missing object exits 128"
+    );
+    assert!(missing.stdout.is_empty(), "AC5 missing object zero stdout");
+    let (_stderr, report) = parse_cli_error_stderr(&missing.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+}
+
+/// B548-26: `--reverse --first-parent` output contract on the `t8009` (`TC-3034`)
+/// merge graph — human output matches Git byte-for-byte, and `--json` attribution &
+/// line numbers match human output (SHA-1 and SHA-256).
+#[test]
+fn issue_548_reverse_output_contract() {
+    for fmt in ["sha1", "sha256"] {
+        let (libra_repo, git_repo, _a0, a1, _a2, a3, _b1, _b2) =
+            setup_paired_reverse_topic_repos(fmt);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        // AC1: human output matches Git byte-for-byte.
+        let args = &[
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "A0..A3",
+            "--",
+            "file.t",
+        ];
+        let g = run_isolated_git(args, gp, &[]);
+        let l = run_libra_command(args, lp);
+        assert!(
+            g.status.success(),
+            "git reverse first-parent human ({fmt}) failed"
+        );
+        assert_cli_success(&l, &format!("libra reverse first-parent human ({fmt})"));
+        assert_eq!(
+            l.stdout,
+            g.stdout,
+            "AC1 human parity ({fmt}) mismatch:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout)
+        );
+
+        // AC2 & AC3: `--json` attribution and line numbers match human output (8-field schema).
+        let j = run_libra_command(
+            &[
+                "--json",
+                "blame",
+                "--reverse",
+                "--first-parent",
+                "A0..A3",
+                "--",
+                "file.t",
+            ],
+            lp,
+        );
+        assert_cli_success(&j, &format!("libra reverse first-parent json ({fmt})"));
+        let json = parse_json_stdout(&j);
+        let lines = json["data"]["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].as_object().expect("obj").len(), 8);
+        assert_eq!(lines[1].as_object().expect("obj").len(), 8);
+        assert_eq!(lines[0]["line_number"], 1, "AC3 line 1 number");
+        assert_eq!(lines[0]["hash"], a1, "AC2 line 1 -> A1");
+        assert_eq!(lines[1]["line_number"], 2, "AC3 line 2 number");
+        assert_eq!(lines[1]["hash"], a3, "AC2 line 2 -> A3");
+    }
+}
+
+/// B548-27: `--reverse --first-parent` endpoint content, surviving lines across merge
+/// branches, JSON/human consistency, and fail-closed rejection when `start` is NOT on
+/// `end`'s first-parent chain (`B1..A3` returns non-zero with zero stdout).
+#[test]
+fn issue_548_reverse_endpoints() {
+    let (libra_repo, git_repo, _a0, a1, _a2, a3, _b1, _b2) =
+        setup_paired_reverse_topic_repos("sha1");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1, AC2, AC3: output starts from A0's file content, surviving line attributes to A3,
+    // and JSON final line numbers & attribution match human output.
+    let human = run_libra_command(
+        &[
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "A0..A3",
+            "--",
+            "file.t",
+        ],
+        lp,
+    );
+    assert_cli_success(&human, "human reverse first-parent endpoints");
+    let human_str = std::str::from_utf8(&human.stdout).expect("utf8");
+    let human_lines: Vec<&str> = human_str.lines().collect();
+    assert_eq!(human_lines.len(), 2);
+    assert!(
+        human_lines[0].ends_with(") line-1-topic-target"),
+        "AC1 line 1 content comes from A0: {}",
+        human_lines[0]
+    );
+    assert!(
+        human_lines[1].ends_with(") line-2-survives-all"),
+        "AC1 line 2 content comes from A0: {}",
+        human_lines[1]
+    );
+    assert!(
+        human_lines[1].starts_with(&a3[..7]),
+        "AC2 surviving line across merge attributes to A3: {}",
+        human_lines[1]
+    );
+
+    let json_out = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "A0..A3",
+            "--",
+            "file.t",
+        ],
+        lp,
+    );
+    assert_cli_success(&json_out, "json reverse first-parent endpoints");
+    let json = parse_json_stdout(&json_out);
+    let jlines = json["data"]["lines"].as_array().expect("lines");
+    assert_eq!(jlines.len(), 2);
+    assert_eq!(
+        jlines[0]["content"], "line-1-topic-target",
+        "AC1 JSON line 1 from A0"
+    );
+    assert_eq!(jlines[0]["hash"], a1);
+    assert_eq!(
+        jlines[1]["content"], "line-2-survives-all",
+        "AC1 JSON line 2 from A0"
+    );
+    assert_eq!(jlines[1]["hash"], a3, "AC2 JSON surviving line -> A3");
+    assert_eq!(
+        jlines[1]["line_number"], 2,
+        "AC3 JSON surviving line number matches human"
+    );
+
+    // AC4 & AC5: `B1` is on the merged side branch, NOT on `A3`'s first-parent chain ->
+    // fail closed (non-zero, zero stdout, and structured JSON error under `--json`).
+    let g_off = run_isolated_git(
+        &[
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "B1..A3",
+            "--",
+            "file.t",
+        ],
+        gp,
+        &[],
+    );
+    assert!(
+        !g_off.status.success(),
+        "git rejects B1..A3 under --first-parent"
+    );
+    let l_off = run_libra_command(
+        &[
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "B1..A3",
+            "--",
+            "file.t",
+        ],
+        lp,
+    );
+    assert!(
+        !l_off.status.success(),
+        "AC4 off-first-parent-chain B1..A3 must return non-zero"
+    );
+    assert!(
+        l_off.stdout.is_empty(),
+        "AC5 off-first-parent-chain B1..A3 must emit zero stdout"
+    );
+
+    let l_off_json = run_libra_command(
+        &[
+            "--json",
+            "blame",
+            "--reverse",
+            "--first-parent",
+            "B1..A3",
+            "--",
+            "file.t",
+        ],
+        lp,
+    );
+    assert!(!l_off_json.status.success());
+    assert!(l_off_json.stdout.is_empty());
+    let jerr: serde_json::Value =
+        serde_json::from_slice(&l_off_json.stderr).expect("valid JSON error");
+    assert_eq!(jerr["ok"], false);
+    assert_eq!(jerr["error_code"], "LBR-CLI-002");
+}
+
+#[test]
+fn issue_548_reverse_newline_heavy_blob_rejects_line_limit() {
+    let repo = tempdir().expect("create temp repo");
+    let lp = repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    // 200,005 newline bytes (~200 KiB): well below the 16 MiB per-blob byte
+    // cap, so the 200,000-line reverse guard must reject it before allocating
+    // per-line Strings.
+    let newline_count = 200_005usize;
+    std::fs::write(lp.join("many_lines.txt"), vec![b'\n'; newline_count])
+        .expect("write newline-heavy fixture");
+    assert_cli_success(
+        &run_libra_command(&["add", "many_lines.txt"], lp),
+        "add many_lines.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "add newline-heavy file", "--no-verify"],
+            lp,
+        ),
+        "commit many_lines.txt",
+    );
+
+    let out = run_libra_command(
+        &["blame", "--reverse", "HEAD..HEAD", "--", "many_lines.txt"],
+        lp,
+    );
+    assert!(
+        !out.status.success(),
+        "reverse blame must reject blob exceeding 200,000 lines"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "rejected reverse blame must emit zero stdout"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("200005 lines") && stderr.contains("limit 200000"),
+        "expected reverse line-limit diagnostic, got:\n{stderr}"
+    );
 }

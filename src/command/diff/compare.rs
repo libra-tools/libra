@@ -155,6 +155,8 @@ async fn run_combined_diff(args: &DiffArgs) -> Result<DiffOutput, DiffError> {
             similarity: None,
             binary: None,
             check_trailing_blank_start: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
             old_id: first_pid,
             new_id: result_entry.map(|(_, h)| h),
             old_mode: first_pmode,
@@ -228,6 +230,33 @@ pub(crate) async fn run_diff_with_snapshot(
     diff_algorithm: &DiffAlgorithm,
     snapshot: Option<DiffSnapshot>,
 ) -> Result<DiffOutput, DiffError> {
+    run_diff_with_snapshot_and_env(
+        args,
+        output,
+        config,
+        pickaxe,
+        ignore_regexes,
+        diff_algorithm,
+        snapshot,
+        |key| std::env::var(key).ok(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_diff_with_snapshot_and_env<F>(
+    args: &DiffArgs,
+    output: &OutputConfig,
+    config: &ResolvedDiffConfig,
+    pickaxe: Option<&DiffPickaxe>,
+    ignore_regexes: &[regex::Regex],
+    diff_algorithm: &DiffAlgorithm,
+    snapshot: Option<DiffSnapshot>,
+    env_lookup: F,
+) -> Result<DiffOutput, DiffError>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
     util::require_repo().map_err(|_| DiffError::NotInRepo)?;
     tracing::debug!("diff args: {:?}", args);
     if args.combined_revisions.len() >= 3 {
@@ -551,13 +580,17 @@ pub(crate) async fn run_diff_with_snapshot(
             let new_hex = render_hash(new_hash, new, second_is_worktree);
             file.raw_diff = file
                 .raw_diff
-                .lines()
-                .map(|line| {
+                .split_inclusive('\n')
+                .map(|segment| {
+                    let (line, nl) = match segment.strip_suffix('\n') {
+                        Some(l) => (l, "\n"),
+                        None => (segment, ""),
+                    };
                     if let Some(rest) = line.strip_prefix("index ") {
                         let suffix = rest.find(' ').map(|pos| &rest[pos..]).unwrap_or("");
-                        format!("index {old_hex}..{new_hex}{suffix}\n")
+                        format!("index {old_hex}..{new_hex}{suffix}{nl}")
                     } else {
-                        format!("{line}\n")
+                        segment.to_string()
                     }
                 })
                 .collect();
@@ -573,7 +606,7 @@ pub(crate) async fn run_diff_with_snapshot(
     if (args.old.is_none() && args.new.is_none() && !args.staged)
         || (args.staged && args.new.is_none())
     {
-        let need_combined_patch = !args.staged && patch_body_is_shown(args);
+        let need_combined_patch = !args.staged && !output.quiet && patch_body_is_shown(args);
         apply_unmerged_index_entries(
             &mut files,
             &index,
@@ -584,19 +617,26 @@ pub(crate) async fn run_diff_with_snapshot(
     }
     filter_diff_files_by_pathspec(&mut files, &pathspecs);
 
-    // Resolve the external diff driver (`diff.external`) when it should drive this
-    // run: a patch-body output mode (not `--stat`/name/numstat/summary/`-s`/
-    // `--check`), human/file output (not `--json`/`--quiet`), and not disabled by
-    // `--no-ext-diff`. When active it REPLACES the patch entirely (applied after
-    // the internal post-passes below, which are then skipped), matching Git.
+    // Resolve the external diff driver (`GIT_EXTERNAL_DIFF` env var taking
+    // precedence over `diff.external` config) when it should drive this run:
+    // a patch-body output mode (not `--stat`/name/numstat/summary/`-s`/
+    // `--check`), human/file output (not `--json`/`--quiet`), and not disabled
+    // by `--no-ext-diff` (which `DiffArgs::for_service` forces on).
     let external_command: Option<String> =
         if !args.no_ext_diff && !output.is_json() && !output.quiet && patch_body_is_shown(args) {
-            ConfigKv::get("diff.external")
-                .await
-                .ok()
-                .flatten()
-                .map(|entry| entry.value)
-                .filter(|cmd| !cmd.trim().is_empty())
+            let configured_external = crate::internal::config::read_cascaded_config_value(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                "diff.external",
+            )
+            .await
+            .ok()
+            .flatten();
+            resolve_external_diff_command_with_env(
+                args,
+                output,
+                configured_external.as_deref(),
+                env_lookup,
+            )
         } else {
             None
         };
@@ -890,6 +930,7 @@ pub(crate) async fn run_diff_with_snapshot(
                 // so leave them untouched by the whitespace/context re-diff.
                 if file.status == "renamed"
                     || file.status == "copied"
+                    || file.is_unmerged()
                     || file.raw_diff.contains("\ndissimilarity index ")
                     || textconv_paths.contains(&file.path)
                 {
@@ -970,6 +1011,7 @@ pub(crate) async fn run_diff_with_snapshot(
                 // files have no text body.
                 if file.status == "renamed"
                     || file.status == "copied"
+                    || file.is_unmerged()
                     || file.raw_diff.contains("\ndissimilarity index ")
                     || textconv_paths.contains(&file.path)
                     || file.binary.is_some()
@@ -988,6 +1030,57 @@ pub(crate) async fn run_diff_with_snapshot(
                 );
                 file.hunks = parse_diff_hunks(&file.raw_diff);
             }
+        }
+    } else if external_command.is_none() {
+        // `git_internal::Diff` strips `\r`, omits `\ No newline at end of file`,
+        // and does not trim common trailing runs like Git's `xdiff`. Regenerate
+        // only files whose cached bytes contain `\r`, lack a trailing `\n`, or
+        // share trailing blank lines so CRLF highlighting (`DIFF-37`),
+        // missing-newline markers (`DIFF-36`), and trailing-blank alignment
+        // (`DIFF-38` / `t4019:288`) match Git byte-for-byte.
+        let cached_bytes = |map: &HashMap<PathBuf, ObjectHash>, path: &Path| -> Option<Vec<u8>> {
+            let hash = map.get(path)?;
+            worktree_cache
+                .borrow()
+                .get(&(path.to_path_buf(), *hash))
+                .cloned()
+                .or_else(|| repo_cache.borrow().get(hash).cloned())
+        };
+        for file in files.iter_mut() {
+            if file.status == "renamed"
+                || file.status == "copied"
+                || file.is_unmerged()
+                || file.raw_diff.contains("\ndissimilarity index ")
+                || textconv_paths.contains(&file.path)
+                || file.binary.is_some()
+                || !file.raw_diff.contains("\n@@ ")
+            {
+                continue;
+            }
+            let path = PathBuf::from(&file.path);
+            let old_bytes = cached_bytes(&first_map, &path).unwrap_or_default();
+            let new_bytes = cached_bytes(&second_map, &path).unwrap_or_default();
+            let needs_regen = old_bytes.contains(&b'\r')
+                || new_bytes.contains(&b'\r')
+                || (!old_bytes.is_empty() && !old_bytes.ends_with(b"\n"))
+                || (!new_bytes.is_empty() && !new_bytes.ends_with(b"\n"))
+                || (old_bytes.ends_with(b"\n\n") && new_bytes.ends_with(b"\n\n"));
+            if !needs_regen {
+                continue;
+            }
+            let old_text = String::from_utf8_lossy(&old_bytes);
+            let new_text = String::from_utf8_lossy(&new_bytes);
+            file.raw_diff = rewrite_unified_diff_context(
+                &file.raw_diff,
+                &old_text,
+                &new_text,
+                regen_context,
+                diff_algorithm,
+            );
+            file.hunks = parse_diff_hunks(&file.raw_diff);
+            let (insertions, deletions) = count_hunk_line_changes(&file.raw_diff);
+            file.insertions = insertions;
+            file.deletions = deletions;
         }
     }
 
@@ -1058,8 +1151,10 @@ pub(crate) async fn run_diff_with_snapshot(
     // (skipped in `execute_safe` via `external_diff_applied`).
     let external_diff_applied = if let Some(command) = &external_command {
         // The `--relative` file-set restriction was already applied above (before
-        // rename detection); the path-rewriting half stays skipped for verbatim
-        // driver output, so the driver only sees files inside the prefix.
+        // rename detection); pass the stripped relative prefix so argument `$1`
+        // matches Git's `run_external_diff` (`t4045-diff-relative.sh:166`),
+        // while keeping blob/worktree lookups on full repo-relative paths.
+        let rel_strip = relative_prefix(args);
         apply_external_diff(
             &mut files,
             command,
@@ -1067,19 +1162,28 @@ pub(crate) async fn run_diff_with_snapshot(
             &second_map,
             first_is_worktree,
             second_is_worktree,
+            rel_strip.as_deref(),
         )?;
         true
     } else {
         false
     };
 
-    if args.check {
+    let want_trailing_blanks = args.check
+        || (!external_diff_applied
+            && !output.is_json()
+            && !output.quiet
+            && patch_body_is_shown(args)
+            && should_colorize_output(output));
+    if want_trailing_blanks {
         annotate_diff_check_trailing_blanks(
             &mut files,
+            &first_map,
             &second_map,
             &ext_worktree_entries,
             &worktree_cache,
             &repo_cache,
+            config.ws_error_highlight.old,
         )?;
     }
 
@@ -1178,51 +1282,57 @@ pub(crate) fn apply_mode_metadata_to_patch(file: &mut DiffFileStat) {
     if file.is_unmerged() {
         return;
     }
-    let trailing_newline = file.raw_diff.ends_with('\n');
     let mode_change = match (file.old_mode, file.new_mode) {
         (Some(old), Some(new)) if old != new => Some((old, new)),
         _ => None,
     };
-    let mut output = Vec::new();
-    for (index, line) in file.raw_diff.lines().enumerate() {
+    let mut output = String::with_capacity(file.raw_diff.len() + 48);
+    let mut in_hunk = false;
+    for (index, segment) in file.raw_diff.split_inclusive('\n').enumerate() {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
         if index == 1
+            && !in_hunk
             && let Some((old, new)) = mode_change
         {
-            output.push(format!("old mode {old:06o}"));
-            output.push(format!("new mode {new:06o}"));
+            let _ = writeln!(output, "old mode {old:06o}");
+            let _ = writeln!(output, "new mode {new:06o}");
         }
-        if line.starts_with("old mode ") || line.starts_with("new mode ") {
-            continue;
+        if !in_hunk {
+            if line.starts_with("@@") {
+                in_hunk = true;
+            } else if line.starts_with("old mode ") || line.starts_with("new mode ") {
+                continue;
+            } else if line.starts_with("new file mode ")
+                && let Some(mode) = file.new_mode
+            {
+                let _ = write!(output, "new file mode {mode:06o}{nl}");
+                continue;
+            } else if line.starts_with("deleted file mode ")
+                && let Some(mode) = file.old_mode
+            {
+                let _ = write!(output, "deleted file mode {mode:06o}{nl}");
+                continue;
+            } else if let Some(ids) = line
+                .strip_prefix("index ")
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                match (file.old_mode, file.new_mode) {
+                    (Some(old), Some(new)) if old == new => {
+                        let _ = write!(output, "index {ids} {new:06o}{nl}");
+                    }
+                    _ => {
+                        let _ = write!(output, "index {ids}{nl}");
+                    }
+                }
+                continue;
+            }
         }
-        if line.starts_with("new file mode ")
-            && let Some(mode) = file.new_mode
-        {
-            output.push(format!("new file mode {mode:06o}"));
-            continue;
-        }
-        if line.starts_with("deleted file mode ")
-            && let Some(mode) = file.old_mode
-        {
-            output.push(format!("deleted file mode {mode:06o}"));
-            continue;
-        }
-        if let Some(ids) = line
-            .strip_prefix("index ")
-            .and_then(|rest| rest.split_whitespace().next())
-        {
-            let rewritten = match (file.old_mode, file.new_mode) {
-                (Some(old), Some(new)) if old == new => format!("index {ids} {new:06o}"),
-                _ => format!("index {ids}"),
-            };
-            output.push(rewritten);
-            continue;
-        }
-        output.push(line.to_string());
+        output.push_str(segment);
     }
-    file.raw_diff = output.join("\n");
-    if trailing_newline {
-        file.raw_diff.push('\n');
-    }
+    file.raw_diff = output;
 }
 
 /// ADR-LG-04 item 2: only a truly deleted file renders `+++ /dev/null`.
@@ -1239,26 +1349,29 @@ pub(crate) fn fix_empty_side_labels(file: &mut DiffFileStat) {
     }
     let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
     let mut changed = false;
-    let repaired: Vec<String> = file
-        .raw_diff
-        .lines()
-        .map(|line| {
-            if line == "--- /dev/null" {
+    let mut in_hunk = false;
+    let mut raw = String::with_capacity(file.raw_diff.len());
+    for segment in file.raw_diff.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        if !in_hunk {
+            if line.starts_with("@@") {
+                in_hunk = true;
+            } else if line == "--- /dev/null" {
                 changed = true;
-                return format!("--- a/{old_path}");
-            }
-            if line == "+++ /dev/null" {
+                let _ = write!(raw, "--- a/{old_path}{nl}");
+                continue;
+            } else if line == "+++ /dev/null" {
                 changed = true;
-                return format!("+++ b/{}", file.path);
+                let _ = write!(raw, "+++ b/{}{nl}", file.path);
+                continue;
             }
-            line.to_string()
-        })
-        .collect();
-    if changed {
-        let mut raw = repaired.join("\n");
-        if file.raw_diff.ends_with('\n') {
-            raw.push('\n');
         }
+        raw.push_str(segment);
+    }
+    if changed {
         file.raw_diff = raw;
         // The header changed, so the parsed hunk boundaries must follow.
         file.hunks = parse_diff_hunks(&file.raw_diff);
@@ -2533,6 +2646,8 @@ fn make_omitted_file_stat(
         similarity: None,
         binary: None,
         check_trailing_blank_start: None,
+        check_old_trailing_blank_start: None,
+        no_index_old_path: None,
         old_id,
         new_id,
         old_mode,
@@ -2840,6 +2955,8 @@ pub(crate) async fn run_diff_bounded(
                                 similarity: None,
                                 binary: Some((old_bytes.len() as u64, new_bytes.len() as u64)),
                                 check_trailing_blank_start: None,
+                                check_old_trailing_blank_start: None,
+                                no_index_old_path: None,
                                 old_id: old_hash,
                                 new_id: new_hash,
                                 old_mode,
@@ -2934,6 +3051,8 @@ pub(crate) async fn run_diff_bounded(
                                     similarity: None,
                                     binary: None,
                                     check_trailing_blank_start: None,
+                                    check_old_trailing_blank_start: None,
+                                    no_index_old_path: None,
                                     old_id: old_hash,
                                     new_id: new_hash,
                                     old_mode,
@@ -3325,6 +3444,8 @@ pub(crate) async fn run_diff_bounded(
                                 similarity: None,
                                 binary: Some((old_bytes.len() as u64, new_bytes.len() as u64)),
                                 check_trailing_blank_start: None,
+                                check_old_trailing_blank_start: None,
+                                no_index_old_path: None,
                                 old_id: old_meta_id,
                                 new_id: new_meta_id,
                                 old_mode,
@@ -3431,6 +3552,8 @@ pub(crate) async fn run_diff_bounded(
                                     similarity: None,
                                     binary: None,
                                     check_trailing_blank_start: None,
+                                    check_old_trailing_blank_start: None,
+                                    no_index_old_path: None,
                                     old_id: old_meta_id,
                                     new_id: new_meta_id,
                                     old_mode,

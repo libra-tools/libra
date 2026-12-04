@@ -94,13 +94,33 @@ EXAMPLES:
 #[derive(clap::Args, Debug, Default)]
 #[command(after_help = COMMIT_EXAMPLES)]
 pub struct CommitArgs {
-    /// Commit message body. When omitted (and no other source), the editor is
-    /// opened on an interactive terminal; otherwise the commit aborts.
-    #[arg(short, long)]
+    /// Programmatic single-message field preserved for direct library callers
+    /// constructing `CommitArgs { message: Some(...), ..Default::default() }`.
+    /// CLI parsing populates [`Self::messages`] instead; both are merged via
+    /// `Self::effective_messages`.
+    #[arg(skip)]
     pub message: Option<String>,
 
+    /// Commit message body. May be given multiple times; multiple `-m`
+    /// arguments are concatenated as separate paragraphs. When omitted (and no
+    /// other source), the editor is opened on an interactive terminal;
+    /// otherwise the commit aborts.
+    #[arg(
+        id = "message",
+        short = 'm',
+        long = "message",
+        value_name = "MESSAGE",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["file", "reuse_message", "reedit_message"]
+    )]
+    pub messages: Vec<String>,
+
     /// read message from file
-    #[arg(short = 'F', long)]
+    #[arg(
+        short = 'F',
+        long,
+        conflicts_with_all = ["message", "reuse_message", "reedit_message"]
+    )]
     pub file: Option<String>,
 
     /// Use the contents of FILE as the initial commit message (seeds the editor,
@@ -179,7 +199,7 @@ pub struct CommitArgs {
         not(doc),
         doc = " Create a squash commit targeting the specified commit. The message becomes \"squash! <subject>\"."
     )]
-    #[arg(long, value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "reuse_message", "reedit_message"])]
+    #[arg(long, value_name = "COMMIT", conflicts_with_all = ["fixup"])]
     pub squash: Option<String>,
 
     /// Clean up the commit message according to the given mode: strip, whitespace, verbatim, scissors, or default (default).
@@ -195,11 +215,11 @@ pub struct CommitArgs {
     pub trailers: Vec<String>,
 
     /// Reuse the message from the specified commit.
-    #[arg(short = 'C', long = "reuse-message", value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "squash"])]
+    #[arg(short = 'C', long = "reuse-message", value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "reedit_message"])]
     pub reuse_message: Option<String>,
 
     /// Reuse and edit the message from the specified commit.
-    #[arg(short = 'c', long = "reedit-message", value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "squash"])]
+    #[arg(short = 'c', long = "reedit-message", value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "reuse_message"])]
     pub reedit_message: Option<String>,
 
     /// Reset the author of the commit to the current user identity.
@@ -216,7 +236,7 @@ pub struct CommitArgs {
 
     /// Print the working-tree status in machine-readable porcelain v1 format
     /// instead of the human commit summary (mirrors `git commit --porcelain`).
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["short", "long"])]
     pub porcelain: bool,
 
     /// Include the working-tree status as commented lines in the commit-message
@@ -249,13 +269,22 @@ pub struct CommitArgs {
     pub gpg_sign: Option<Option<String>>,
 
     /// Show a short status preview without creating a commit.
-    #[arg(long = "short")]
+    #[arg(long = "short", overrides_with_all = ["porcelain", "long"])]
     pub short: bool,
+
+    /// Show a long-format status preview without creating a commit (implies `--dry-run`).
+    #[arg(long = "long", overrides_with_all = ["short", "porcelain"])]
+    pub long: bool,
 
     /// Control untracked files in status previews: no, normal, or all.
     /// A bare `-u` or `--untracked-files` means all.
     #[arg(short = 'u', long = "untracked-files", value_name = "MODE", num_args = 0..=1, default_missing_value = "all")]
     pub untracked_files: Option<status::UntrackedFiles>,
+
+    /// Before making a commit out of staged contents so far, stage the
+    /// contents of paths given on the command line as well (Git's `-i`/`--include`).
+    #[arg(short = 'i', long = "include")]
+    pub include: bool,
 
     /// Commit only the changes in the specified `<path>...` (Git's `-o`/`--only`),
     /// ignoring other staged changes while keeping them staged in the main index.
@@ -294,6 +323,28 @@ pub struct CommitArgs {
     /// Internal precondition: expected staged tree OID before writing commit object (MC-43).
     #[arg(skip)]
     pub expected_tree: Option<ObjectHash>,
+}
+
+impl CommitArgs {
+    /// Effective `-m`/`--message` paragraphs, merging programmatic
+    /// `CommitArgs::message` (preserved for backward compatibility) with
+    /// CLI-parsed `CommitArgs::messages` (repeated `-m`).
+    pub(crate) fn effective_messages(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.messages.len() + usize::from(self.message.is_some()));
+        if let Some(msg) = &self.message {
+            out.push(msg.clone());
+        }
+        out.extend(self.messages.iter().cloned());
+        out
+    }
+
+    pub(crate) fn has_message(&self) -> bool {
+        self.message.is_some() || !self.messages.is_empty()
+    }
+
+    pub(crate) fn is_preview(&self) -> bool {
+        self.dry_run || self.porcelain || self.short || self.long
+    }
 }
 
 /// Register the root `BridgeVcsPort` implementation for integration tests that
@@ -552,7 +603,7 @@ fn rewrite_commit_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::ffi::
             let mut prefix_end = 0;
             let mut rewritten = false;
             for (idx, ch) in short_body.char_indices() {
-                if matches!(ch, 'a' | 's' | 'e' | 'v' | 'o' | 'q') {
+                if matches!(ch, 'a' | 's' | 'e' | 'v' | 'o' | 'i' | 'q') {
                     prefix_end = idx + ch.len_utf8();
                     continue;
                 }
@@ -735,6 +786,12 @@ pub enum CommitError {
     #[error("{0}")]
     InvalidConfig(String),
 
+    #[error("gpg.format '{0}' is not supported")]
+    UnsupportedGpgFormat(String),
+
+    #[error("{0}")]
+    PathspecNotMatched(String),
+
     #[error("cannot prepare agent session association: {0}")]
     AgentAssociation(String),
 
@@ -804,6 +861,12 @@ impl From<CommitError> for CliError {
             CommitError::InvalidConfig(..) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("fix the offending value with 'libra config <key> <value>'"),
+            CommitError::UnsupportedGpgFormat(..) => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::Unsupported)
+                .with_hint("supported gpg.format values are 'openpgp' and 'ssh'"),
+            CommitError::PathspecNotMatched(..) => CliError::command_usage(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_hint("stage new files with 'libra add <path>' before committing them"),
             CommitError::AgentAssociation(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("inspect the repository agent sessions and workspace scope with 'libra agent doctor'"),
@@ -1494,14 +1557,17 @@ async fn resolve_commit_message_settings(
     output: &OutputConfig,
     dry_run: bool,
 ) -> Result<CommitMessageSettings, CommitError> {
-    let has_message_source = args.fixup.is_some()
-        || args.squash.is_some()
+    // `--squash <c>` without an accompanying `-m`/`-F`/`-C` opens the editor
+    // by default (like Git) when an editor is configured or stdin is a TTY;
+    // when neither is available, `editor_cmd` stays `None` and the generated
+    // `squash! <subject>` message commits directly.
+    let has_noninteractive_message_source = args.fixup.is_some()
         || args.reuse_message.is_some()
-        || args.reedit_message.is_some()
-        || args.message.is_some()
+        || args.has_message()
         || args.file.is_some();
-    let needs_editor =
-        args.edit || args.reedit_message.is_some() || (!has_message_source && !args.no_edit);
+    let needs_editor = args.edit
+        || args.reedit_message.is_some()
+        || (!has_noninteractive_message_source && !args.no_edit);
 
     let mode = match args.cleanup {
         Some(mode) => mode,
@@ -1560,6 +1626,18 @@ async fn resolve_commit_message_settings(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartialCommitMode {
+    /// `<pathspec>...` or `-o`/`--only`: build an isolated index from HEAD's
+    /// tree plus selected working-tree paths; mirror only selected paths back
+    /// into the main index after commit succeeds.
+    Only,
+    /// `-i`/`--include <pathspec>...`: build an isolated copy of the main
+    /// index plus selected working-tree paths; commit the entire combined
+    /// index and mirror selected paths into the main index after commit succeeds.
+    Include,
+}
+
 /// Pure execution entry point. Receives `&OutputConfig` only for hook I/O
 /// control (human mode: inherit, JSON/machine mode: piped). Does NOT render
 /// output — returns [`CommitOutcome`] (wrapping [`CommitOutput`] plus the
@@ -1568,9 +1646,52 @@ pub async fn run_commit(
     args: CommitArgs,
     output: &OutputConfig,
 ) -> Result<CommitOutcome, CommitError> {
-    let dry_run = args.dry_run || args.porcelain || args.short;
+    let dry_run = args.is_preview();
     let message_settings = resolve_commit_message_settings(&args, output, dry_run).await?;
     let verbose_preview = dry_run && message_settings.verbose;
+    let partial_mode = if args.include {
+        Some(PartialCommitMode::Include)
+    } else if args.only || !args.paths.is_empty() {
+        Some(PartialCommitMode::Only)
+    } else {
+        None
+    };
+
+    if let Some(mode) = partial_mode {
+        if !verbose_preview {
+            return Box::pin(run_commit_partial(
+                args,
+                output,
+                dry_run,
+                message_settings,
+                mode,
+            ))
+            .await;
+        }
+        let scratch_storage =
+            path::try_preview_scratch_storage().map_err(|error| CommitError::AutoStageWrite {
+                target: "shared repository preview scratch".to_string(),
+                detail: error.to_string(),
+            })?;
+        let scratch = preview_scratch::create(&scratch_storage).map_err(|error| {
+            CommitError::AutoStageWrite {
+                target: scratch_storage.display().to_string(),
+                detail: format!("failed to reserve preview scratch space: {error}"),
+            }
+        })?;
+        return preview_object::with_objects(
+            scratch.path().join("objects"),
+            Box::pin(run_commit_partial(
+                args,
+                output,
+                dry_run,
+                message_settings,
+                mode,
+            )),
+        )
+        .await;
+    }
+
     if dry_run && args.all {
         let live_index = path::index();
         let parent = live_index.parent().ok_or_else(|| {
@@ -1589,7 +1710,14 @@ pub async fn run_commit(
         if !verbose_preview {
             return path::with_index_override(
                 isolated_path,
-                run_commit_with_index(args, output, dry_run, message_settings),
+                Box::pin(run_commit_with_index(
+                    args,
+                    output,
+                    dry_run,
+                    message_settings,
+                    false,
+                    None,
+                )),
             )
             .await;
         }
@@ -1608,7 +1736,14 @@ pub async fn run_commit(
             isolated_path,
             preview_object::with_objects(
                 scratch.path().join("objects"),
-                run_commit_with_index(args, output, dry_run, message_settings),
+                Box::pin(run_commit_with_index(
+                    args,
+                    output,
+                    dry_run,
+                    message_settings,
+                    false,
+                    None,
+                )),
             ),
         )
         .await;
@@ -1628,16 +1763,27 @@ pub async fn run_commit(
         })?;
         return preview_object::with_objects(
             scratch.path().join("objects"),
-            run_commit_with_index(args, output, dry_run, message_settings),
+            Box::pin(run_commit_with_index(
+                args,
+                output,
+                dry_run,
+                message_settings,
+                false,
+                None,
+            )),
         )
         .await;
     }
 
-    if !args.paths.is_empty() {
-        return run_commit_partial_only(args, output, dry_run, message_settings).await;
-    }
-
-    run_commit_with_index(args, output, dry_run, message_settings).await
+    Box::pin(run_commit_with_index(
+        args,
+        output,
+        dry_run,
+        message_settings,
+        false,
+        None,
+    ))
+    .await
 }
 
 /// Populate `partial_index` from `tree` (HEAD's tree) without reading blob
@@ -1695,16 +1841,268 @@ fn populate_partial_index_from_tree(
     Ok(())
 }
 
-/// Execute Git's `COMMIT_PARTIAL` (`commit [--only] -- <pathspec>...`) using an
-/// isolated temporary index seeded from `HEAD` plus the working-tree content of
-/// the selected paths. The live main index is updated ONLY for the selected
-/// paths and ONLY after hooks, commit creation, and ref update succeed, leaving
-/// unselected staged entries (and their stat/flag/extension metadata) untouched.
-async fn run_commit_partial_only(
+/// Pending selected-path updates to mirror onto the live main index during a
+/// partial commit (`<pathspec>...` / `--only` / `-i`/`--include`).
+///
+/// Published under `index_tx::IndexTxLock` BEFORE `update_head_and_reflog` runs
+/// so that:
+/// 1. A live-index publish failure aborts cleanly while `HEAD` is untouched
+///    (eliminating the post-HEAD-advance failure window that could invite
+///    duplicate commits on retry).
+/// 2. If `update_head_and_reflog` fails after the live index is published, the
+///    held `IndexTxLock` rolls the live index back to its exact pre-publish
+///    state before releasing the lock.
+struct PartialLiveIndexSync {
+    live_index_path: PathBuf,
+    updates: Vec<(String, Option<IndexEntry>)>,
+    file_mode: bool,
+}
+
+struct PublishedPartialLiveIndex {
+    lock: crate::utils::index_tx::IndexTxLock,
+    live_index_path: PathBuf,
+    original_live_index: Index,
+    prev_resolve_undo: Vec<crate::utils::index_tx::PendingResolveUndo>,
+}
+
+fn snapshot_resolve_undo_records(
+    lock: &crate::utils::index_tx::IndexTxLock,
+    index_path: &std::path::Path,
+) -> Vec<crate::utils::index_tx::PendingResolveUndo> {
+    let Some(journal) = crate::utils::index_tx::load_valid_journal_locked(lock, index_path) else {
+        return Vec::new();
+    };
+    journal
+        .records
+        .into_iter()
+        .map(
+            |(path, record)| crate::utils::index_tx::PendingResolveUndo {
+                path,
+                head: record.head,
+                stage0_mode: record.stage0_mode,
+                stage0_hash: record.stage0_hash,
+                stage1: record.stage1,
+                stage2: record.stage2,
+                stage3: record.stage3,
+            },
+        )
+        .collect()
+}
+
+static PARTIAL_COMMIT_RECOVERY_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn persist_partial_commit_index_recovery(
+    live_index_path: &std::path::Path,
+    original_live_index: &Index,
+) -> Result<PathBuf, std::io::Error> {
+    use std::sync::atomic::Ordering;
+
+    let parent_dir = live_index_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_dir = parent_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = PARTIAL_COMMIT_RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let recovery_path =
+            tmp_dir.join(format!("partial-commit-index-recovery-{pid}-{nanos}-{seq}"));
+        if recovery_path.symlink_metadata().is_ok() {
+            continue;
+        }
+        crate::utils::index_tx::write_external_index(
+            original_live_index,
+            &recovery_path,
+            #[cfg(unix)]
+            Some(0o600),
+        )?;
+        return Ok(recovery_path);
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "exhausted recovery backup filename attempts under '{}'",
+            tmp_dir.display()
+        ),
+    ))
+}
+
+fn restore_partial_live_index_locked(
+    lock: &crate::utils::index_tx::IndexTxLock,
+    live_index_path: &std::path::Path,
+    original_live_index: &Index,
+    prev_resolve_undo: &[crate::utils::index_tx::PendingResolveUndo],
+) -> Result<(), String> {
+    match crate::utils::index_tx::publish_with_resolve_undo_locked(
+        lock,
+        original_live_index,
+        live_index_path,
+        prev_resolve_undo,
+    ) {
+        Ok(_) => Ok(()),
+        Err(rollback_err) => {
+            let recovery_note =
+                match persist_partial_commit_index_recovery(live_index_path, original_live_index) {
+                    Ok(backup_path) => format!(
+                        "original pre-commit index snapshot saved to '{}'",
+                        backup_path.display()
+                    ),
+                    Err(backup_err) => format!(
+                        "and failed to write pre-commit index recovery snapshot: {backup_err}"
+                    ),
+                };
+            Err(format!(
+                "live index rollback failed ({rollback_err}); live index at '{}' may be modified; {recovery_note}",
+                live_index_path.display()
+            ))
+        }
+    }
+}
+
+fn partial_live_index_rollback_error(
+    original_error: impl std::fmt::Display,
+    rollback_detail: &str,
+) -> CommitError {
+    CommitError::IndexSave(format!("{original_error}; {rollback_detail}"))
+}
+
+fn read_optional_file_bytes(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn snapshot_optional_sidecar_bytes(path: &std::path::Path) -> Option<Option<Vec<u8>>> {
+    read_optional_file_bytes(path).ok()
+}
+
+fn optional_file_may_have_changed(path: &std::path::Path, original: &Option<Vec<u8>>) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes) != *original,
+        Err(read_err) if read_err.kind() == std::io::ErrorKind::NotFound => original.is_some(),
+        Err(_) => true,
+    }
+}
+
+fn optional_sidecar_may_have_changed(
+    path: &std::path::Path,
+    original: &Option<Option<Vec<u8>>>,
+) -> bool {
+    match original {
+        Some(prev) => optional_file_may_have_changed(path, prev),
+        None => true,
+    }
+}
+
+fn publish_partial_live_index(
+    sync: PartialLiveIndexSync,
+) -> Result<PublishedPartialLiveIndex, CommitError> {
+    let lock = crate::utils::index_tx::acquire_lock(&sync.live_index_path)
+        .map_err(|error| CommitError::IndexSave(format!("failed to save index: {error}")))?;
+    let journal_path = crate::utils::index_tx::journal_path(&sync.live_index_path);
+    let epoch_path = crate::utils::index_tx::epoch_path(&sync.live_index_path);
+    let original_live_bytes = read_optional_file_bytes(&sync.live_index_path)
+        .map_err(|error| CommitError::IndexLoad(error.to_string()))?;
+    let original_journal_bytes = snapshot_optional_sidecar_bytes(&journal_path);
+    let original_epoch_bytes = snapshot_optional_sidecar_bytes(&epoch_path);
+    let original_live_index = Index::load(&sync.live_index_path)
+        .map_err(|error| CommitError::IndexLoad(error.to_string()))?;
+    let mut target_live_index = Index::load(&sync.live_index_path)
+        .map_err(|error| CommitError::IndexLoad(error.to_string()))?;
+    let prev_resolve_undo = snapshot_resolve_undo_records(&lock, &sync.live_index_path);
+
+    for (rel_str, maybe_entry) in sync.updates {
+        match maybe_entry {
+            Some(entry) => {
+                crate::utils::index_ext::update_preserving_file_mode_except_intent(
+                    &mut target_live_index,
+                    entry,
+                    sync.file_mode,
+                );
+            }
+            None => {
+                target_live_index.remove(&rel_str, 0);
+            }
+        }
+    }
+
+    if let Err(error) = crate::utils::index_tx::publish_with_resolve_undo_locked(
+        &lock,
+        &target_live_index,
+        &sync.live_index_path,
+        &[],
+    ) {
+        // If publish failed after modifying ANY publication artifact (index
+        // file, resolve-undo journal, or epoch sidecar) or we cannot confirm
+        // all three stayed untouched, restore the previous live index +
+        // resolve-undo journal while still holding the lock. Never discard a
+        // rollback failure: preserve a recovery snapshot and report both
+        // failures explicitly so callers do not assume state is unchanged.
+        let publication_may_have_changed =
+            optional_file_may_have_changed(&sync.live_index_path, &original_live_bytes)
+                || optional_sidecar_may_have_changed(&journal_path, &original_journal_bytes)
+                || optional_sidecar_may_have_changed(&epoch_path, &original_epoch_bytes);
+        if publication_may_have_changed
+            && let Err(rollback_detail) = restore_partial_live_index_locked(
+                &lock,
+                &sync.live_index_path,
+                &original_live_index,
+                &prev_resolve_undo,
+            )
+        {
+            tracing::warn!(
+                original_error = %error,
+                rollback_error = %rollback_detail,
+                "failed to roll back live index after partial-commit live index publish failure"
+            );
+            return Err(partial_live_index_rollback_error(error, &rollback_detail));
+        }
+        return Err(CommitError::IndexSave(error.to_string()));
+    }
+
+    Ok(PublishedPartialLiveIndex {
+        lock,
+        live_index_path: sync.live_index_path,
+        original_live_index,
+        prev_resolve_undo,
+    })
+}
+
+impl PublishedPartialLiveIndex {
+    fn restore(self) -> Result<(), String> {
+        restore_partial_live_index_locked(
+            &self.lock,
+            &self.live_index_path,
+            &self.original_live_index,
+            &self.prev_resolve_undo,
+        )
+    }
+}
+
+/// Execute Git's partial-commit paths (`COMMIT_PARTIAL` for `<pathspec>...` /
+/// `--only` and `COMMIT_AS_IS` + path staging for `-i`/`--include`) using an
+/// isolated temporary index. Selected paths are mirrored onto the live main
+/// index under `index_tx::IndexTxLock` directly before advancing `HEAD` (and
+/// rolled back under that lock if advancing `HEAD` fails), leaving unselected
+/// staged entries (and their stat/flag/extension metadata) untouched. Preview
+/// invocations (`dry_run == true`) write zero objects to `.libra/objects` and
+/// never touch `.libra/index`.
+async fn run_commit_partial(
     args: CommitArgs,
     output: &OutputConfig,
     dry_run: bool,
     message_settings: CommitMessageSettings,
+    mode: PartialCommitMode,
 ) -> Result<CommitOutcome, CommitError> {
     let live_index_path = path::index();
     let parent_dir = live_index_path.parent().ok_or_else(|| {
@@ -1713,188 +2111,246 @@ async fn run_commit_partial_only(
             live_index_path.display()
         ))
     })?;
-    let mut original_index =
+    let original_index =
         Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
     let unresolved = crate::command::merge::unresolved_conflicted_paths(&original_index, &[]);
-    if !unresolved.is_empty() {
+    if !dry_run && !unresolved.is_empty() {
         return Err(CommitError::UnresolvedConflicts(unresolved.join(", ")));
     }
-
-    let workdir = util::working_dir();
-    let cur_dir = util::cur_dir();
-    let pathspecs =
-        crate::utils::pathspec::PathspecSet::from_workdir(&args.paths, &cur_dir, &workdir)
-            .map_err(|error| CommitError::AutoStage(error.to_string()))?;
+    tree_plumbing::validate_index_objects(&original_index)
+        .map_err(|error| CommitError::IndexObjectInvalid(error.to_string()))?;
 
     let file_mode = crate::internal::config::core_file_mode()
         .await
         .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
 
-    // Seed the isolated partial index from HEAD's tree (or empty on unborn HEAD).
-    let mut partial_index = Index::new();
+    // Seed the isolated index:
+    // - `Only`: HEAD's tree (or empty on unborn HEAD)
+    // - `Include`: a fresh copy of the live main index (preserving all staged entries)
     let mut head_paths = Vec::new();
-    if let Some(head_commit_id) = Head::current_commit_result()
-        .await
-        .map_err(|error| CommitError::HeadUpdate(format!("failed to resolve HEAD: {error}")))?
-    {
-        let head_commit: Commit =
-            load_object(&head_commit_id).map_err(|error| CommitError::ParentCommitLoad {
-                commit_id: head_commit_id.to_string(),
-                detail: error.to_string(),
-            })?;
-        let head_tree: Tree = load_object(&head_commit.tree_id).map_err(|error| {
-            CommitError::TreeCreation(format!(
-                "failed to load HEAD tree '{}': {error}",
-                head_commit.tree_id
-            ))
-        })?;
-        populate_partial_index_from_tree(
-            &head_tree,
-            "",
-            &original_index,
-            &mut partial_index,
-            &mut head_paths,
-        )?;
-    }
-
-    // Collect the tracked universe (stage-0 main index entries union HEAD tree paths).
-    let mut seen_tracked: HashSet<String> =
-        HashSet::with_capacity(original_index.tracked_entries(0).len());
-    let mut tracked_paths: Vec<String> = Vec::new();
-    for entry in original_index.tracked_entries(0) {
-        if seen_tracked.insert(entry.name.clone()) {
-            tracked_paths.push(entry.name.clone());
-        }
-    }
-    for path in head_paths {
-        if seen_tracked.insert(path.clone()) {
-            tracked_paths.push(path);
-        }
-    }
-
-    if let Some(unmatched) = pathspecs.unmatched_positive(&tracked_paths) {
-        return Err(CommitError::AutoStage(format!(
-            "pathspec '{unmatched}' did not match any file(s) known to libra"
-        )));
-    }
-
-    let matched_paths: Vec<String> = tracked_paths
-        .into_iter()
-        .filter(|path| pathspecs.matches_path(path))
-        .collect();
-    if matched_paths.is_empty() {
-        return Err(CommitError::AutoStage(
-            "pathspec did not match any file(s) known to libra".to_string(),
-        ));
-    }
-
-    let storage = ClientStorage::try_init(path::objects())?;
-    let mut main_index_updates: Vec<(String, Option<IndexEntry>)> =
-        Vec::with_capacity(matched_paths.len());
-
-    for rel_str in matched_paths {
-        let rel_path = PathBuf::from(&rel_str);
-        let abs = util::workdir_to_absolute(&rel_path);
-        match std::fs::symlink_metadata(&abs) {
-            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                let pre_read = Some(meta);
-                let blob = blob_from_file(&abs, true, false)?;
-                save_object_to_storage(&storage, &blob, &blob.id).map_err(|error| {
-                    CommitError::AutoStageWrite {
-                        target: format!("blob object {} for '{}'", blob.id, abs.display()),
+    let mut working_index = match mode {
+        PartialCommitMode::Only => {
+            let mut partial = Index::new();
+            if let Some(head_commit_id) = Head::current_commit_result().await.map_err(|error| {
+                CommitError::HeadUpdate(format!("failed to resolve HEAD: {error}"))
+            })? {
+                let head_commit: Commit = load_object(&head_commit_id).map_err(|error| {
+                    CommitError::ParentCommitLoad {
+                        commit_id: head_commit_id.to_string(),
                         detail: error.to_string(),
                     }
                 })?;
-                let partial_entry = crate::command::verified_index_entry(
-                    &rel_path,
-                    blob.id,
-                    &workdir,
-                    pre_read.as_ref(),
-                )
-                .map_err(|error| {
-                    CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                let head_tree: Tree = load_object(&head_commit.tree_id).map_err(|error| {
+                    CommitError::TreeCreation(format!(
+                        "failed to load HEAD tree '{}': {error}",
+                        head_commit.tree_id
+                    ))
                 })?;
-                let main_entry = crate::command::verified_index_entry(
-                    &rel_path,
-                    blob.id,
-                    &workdir,
-                    pre_read.as_ref(),
-                )
-                .map_err(|error| {
-                    CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                populate_partial_index_from_tree(
+                    &head_tree,
+                    "",
+                    &original_index,
+                    &mut partial,
+                    &mut head_paths,
+                )?;
+            }
+            partial
+        }
+        PartialCommitMode::Include => {
+            // Also collect HEAD tree paths so a tracked file staged for deletion
+            // can still be matched by pathspec if requested.
+            if let Some(head_commit_id) = Head::current_commit_result().await.map_err(|error| {
+                CommitError::HeadUpdate(format!("failed to resolve HEAD: {error}"))
+            })? {
+                let head_commit: Commit = load_object(&head_commit_id).map_err(|error| {
+                    CommitError::ParentCommitLoad {
+                        commit_id: head_commit_id.to_string(),
+                        detail: error.to_string(),
+                    }
                 })?;
-                crate::utils::index_ext::update_preserving_file_mode_except_intent(
-                    &mut partial_index,
-                    partial_entry,
-                    file_mode,
-                );
-                main_index_updates.push((rel_str, Some(main_entry)));
+                let head_tree: Tree = load_object(&head_commit.tree_id).map_err(|error| {
+                    CommitError::TreeCreation(format!(
+                        "failed to load HEAD tree '{}': {error}",
+                        head_commit.tree_id
+                    ))
+                })?;
+                let mut scratch = Index::new();
+                populate_partial_index_from_tree(
+                    &head_tree,
+                    "",
+                    &original_index,
+                    &mut scratch,
+                    &mut head_paths,
+                )?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                partial_index.remove(&rel_str, 0);
-                main_index_updates.push((rel_str, None));
-            }
-            Ok(_) => {
-                return Err(CommitError::AutoStageRead {
-                    path: abs.display().to_string(),
-                    detail: "expected a regular file or symlink for partial commit".to_string(),
-                });
-            }
-            Err(error) => {
-                return Err(CommitError::AutoStageRead {
-                    path: abs.display().to_string(),
-                    detail: format!("failed to inspect partial-commit path: {error}"),
-                });
+            Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?
+        }
+    };
+
+    let mut main_index_updates: Vec<(String, Option<IndexEntry>)> = Vec::new();
+    let mut has_ephemeral_preview_blobs = false;
+
+    if !args.paths.is_empty() {
+        let workdir = util::working_dir();
+        let cur_dir = util::cur_dir();
+        let pathspecs =
+            crate::utils::pathspec::PathspecSet::from_workdir(&args.paths, &cur_dir, &workdir)
+                .map_err(|error| CommitError::PathspecNotMatched(error.to_string()))?;
+
+        // Collect the tracked universe (stage-0 main index entries union HEAD tree paths).
+        let mut seen_tracked: HashSet<String> =
+            HashSet::with_capacity(original_index.tracked_entries(0).len());
+        let mut tracked_paths: Vec<String> = Vec::new();
+        for entry in original_index.tracked_entries(0) {
+            if seen_tracked.insert(entry.name.clone()) {
+                tracked_paths.push(entry.name.clone());
             }
         }
-    }
-
-    struct IsolatedIndexSidecarCleanup(PathBuf);
-    impl Drop for IsolatedIndexSidecarCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(crate::utils::index_tx::lock_path(&self.0));
-            let _ = std::fs::remove_file(crate::utils::index_tx::epoch_path(&self.0));
-            let _ = std::fs::remove_file(crate::utils::index_tx::journal_path(&self.0));
+        for path in head_paths {
+            if seen_tracked.insert(path.clone()) {
+                tracked_paths.push(path);
+            }
         }
-    }
 
-    let isolated_index = tempfile::NamedTempFile::new_in(parent_dir)
-        .map_err(|error| CommitError::IndexSave(error.to_string()))?;
-    let isolated_path = isolated_index.path().to_path_buf();
-    let _sidecar_cleanup = IsolatedIndexSidecarCleanup(isolated_path.clone());
-    crate::utils::index_tx::publish(&partial_index, &isolated_path).map_err(|error| {
-        CommitError::IndexSave(format!("failed to save partial index: {error}"))
-    })?;
+        if let Some(unmatched) = pathspecs.unmatched_positive(&tracked_paths) {
+            return Err(CommitError::PathspecNotMatched(format!(
+                "pathspec '{unmatched}' did not match any file(s) known to libra"
+            )));
+        }
 
-    let commit_output = path::with_index_override(
-        isolated_path,
-        run_commit_with_index(args, output, dry_run, message_settings),
-    )
-    .await?;
+        let matched_paths: Vec<String> = tracked_paths
+            .into_iter()
+            .filter(|path| pathspecs.matches_path(path))
+            .collect();
+        if matched_paths.is_empty() {
+            return Err(CommitError::PathspecNotMatched(
+                "pathspec did not match any file(s) known to libra".to_string(),
+            ));
+        }
 
-    // Commit succeeded — mirror ONLY the selected paths onto the live main
-    // index so unselected staged changes (and their stat/flag/extension data)
-    // stay intact.
-    if !dry_run {
-        for (rel_str, maybe_entry) in main_index_updates {
-            match maybe_entry {
-                Some(entry) => {
+        let storage = if !dry_run {
+            Some(ClientStorage::try_init(path::objects())?)
+        } else {
+            None
+        };
+        main_index_updates.reserve(matched_paths.len());
+
+        for rel_str in matched_paths {
+            let rel_path = PathBuf::from(&rel_str);
+            let abs = util::workdir_to_absolute(&rel_path);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                    let pre_read = Some(meta);
+                    let blob = if let Some(storage) = storage.as_ref() {
+                        let blob = blob_from_file(&abs, true, false)?;
+                        save_object_to_storage(storage, &blob, &blob.id).map_err(|error| {
+                            CommitError::AutoStageWrite {
+                                target: format!("blob object {} for '{}'", blob.id, abs.display()),
+                                detail: error.to_string(),
+                            }
+                        })?;
+                        blob
+                    } else if message_settings.verbose {
+                        has_ephemeral_preview_blobs = true;
+                        read_and_cache_preview_blob(&abs)?
+                    } else {
+                        has_ephemeral_preview_blobs = true;
+                        blob_from_file(&abs, false, false)?
+                    };
+                    let partial_entry = crate::command::verified_index_entry(
+                        &rel_path,
+                        blob.id,
+                        &workdir,
+                        pre_read.as_ref(),
+                    )
+                    .map_err(|error| {
+                        CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                    })?;
+                    let main_entry = crate::command::verified_index_entry(
+                        &rel_path,
+                        blob.id,
+                        &workdir,
+                        pre_read.as_ref(),
+                    )
+                    .map_err(|error| {
+                        CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                    })?;
                     crate::utils::index_ext::update_preserving_file_mode_except_intent(
-                        &mut original_index,
-                        entry,
+                        &mut working_index,
+                        partial_entry,
                         file_mode,
                     );
+                    main_index_updates.push((rel_str, Some(main_entry)));
                 }
-                None => {
-                    original_index.remove(&rel_str, 0);
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    working_index.remove(&rel_str, 0);
+                    main_index_updates.push((rel_str, None));
+                }
+                Ok(_) => {
+                    return Err(CommitError::AutoStageRead {
+                        path: abs.display().to_string(),
+                        detail: "expected a regular file or symlink for partial commit".to_string(),
+                    });
+                }
+                Err(error) => {
+                    return Err(CommitError::AutoStageRead {
+                        path: abs.display().to_string(),
+                        detail: format!("failed to inspect partial-commit path: {error}"),
+                    });
                 }
             }
         }
-        crate::utils::index_tx::publish(&original_index, &live_index_path)
-            .map_err(|error| CommitError::IndexSave(format!("failed to save index: {error}")))?;
     }
 
-    Ok(commit_output)
+    // For previews (`dry_run == true`), place the temporary index outside
+    // `.libra/` so the repository directory observes zero writes; use
+    // `index_tx::write_external_index` so the throwaway isolated index emits
+    // no `.index-tx.*` sidecars while keeping all live-index writes routed
+    // through `index_tx::publish_with_resolve_undo_locked`.
+    let tmp = if dry_run {
+        tempfile::NamedTempFile::new()
+    } else {
+        tempfile::NamedTempFile::new_in(parent_dir)
+    }
+    .map_err(|error| CommitError::IndexSave(error.to_string()))?;
+    let isolated_index = tmp.into_temp_path();
+    crate::utils::index_tx::write_external_index(
+        &working_index,
+        &isolated_index,
+        #[cfg(unix)]
+        None,
+    )
+    .map_err(|error| {
+        CommitError::IndexSave(format!(
+            "failed to save {} index: {error}",
+            if dry_run { "preview" } else { "partial" }
+        ))
+    })?;
+    let isolated_path = isolated_index.to_path_buf();
+    let partial_live_index_sync =
+        (!dry_run && !main_index_updates.is_empty()).then_some(PartialLiveIndexSync {
+            live_index_path,
+            updates: main_index_updates,
+            file_mode,
+        });
+
+    path::with_index_override(
+        isolated_path,
+        Box::pin(run_commit_with_index(
+            args,
+            output,
+            dry_run,
+            message_settings,
+            has_ephemeral_preview_blobs,
+            partial_live_index_sync,
+        )),
+    )
+    .await
 }
 
 async fn run_commit_with_index(
@@ -1902,6 +2358,8 @@ async fn run_commit_with_index(
     output: &OutputConfig,
     dry_run: bool,
     message_settings: CommitMessageSettings,
+    index_has_ephemeral_preview_blobs: bool,
+    partial_live_index_sync: Option<PartialLiveIndexSync>,
 ) -> Result<CommitOutcome, CommitError> {
     let is_amend = args.amend;
     let merge_state =
@@ -1916,13 +2374,15 @@ async fn run_commit_with_index(
     let skip_conventional_check = args.no_verify;
     // `commit.status` only controls an editor template. Avoid reading it when no
     // editor can open or cleanup would retain comments; explicit CLI toggles
-    // still bypass the config reader on applicable paths. `--dry-run` also
-    // prints the status snapshot for Git parity, regardless of the editor.
-    let include_status = if args.dry_run || message_settings.status_template_applicable() {
-        config::status_in_editor_template(args.status, args.no_status).await?
-    } else {
-        false
-    };
+    // still bypass the config reader on applicable paths. `--dry-run` and
+    // `--long` also print the long status snapshot for Git parity, regardless
+    // of the editor.
+    let include_status =
+        if args.dry_run || args.long || message_settings.status_template_applicable() {
+            config::status_in_editor_template(args.status, args.no_status).await?
+        } else {
+            false
+        };
     // Validate every `status.*` default before `-a` or hooks. The repository
     // snapshot itself is rendered after auto-stage so the template reflects the
     // would-be commit, using these already-resolved args without a second read.
@@ -1931,8 +2391,8 @@ async fn run_commit_with_index(
             status::resolve_config_defaults(status::StatusArgs {
                 long_format: true,
                 untracked_files: args.untracked_files,
-                // Git's editor template and `--dry-run` snapshot always name the
-                // branch and its upstream; enable it explicitly.
+                // Git's editor template and `--dry-run`/`--long` snapshot always
+                // name the branch and its upstream; enable it explicitly.
                 branch: true,
                 ..status::StatusArgs::default()
             })
@@ -1959,8 +2419,10 @@ async fn run_commit_with_index(
         if !dry_run && !args.all && !unresolved.is_empty() {
             return Err(CommitError::UnresolvedConflicts(unresolved.join(", ")));
         }
-        tree_plumbing::validate_index_objects(&original_index)
-            .map_err(|error| CommitError::IndexObjectInvalid(error.to_string()))?;
+        if !index_has_ephemeral_preview_blobs {
+            tree_plumbing::validate_index_objects(&original_index)
+                .map_err(|error| CommitError::IndexObjectInvalid(error.to_string()))?;
+        }
 
         let auto_stage_applied = if args.all {
             // ADR-FM-04: `core.fileMode=false` keeps existing modes.
@@ -2014,32 +2476,40 @@ async fn run_commit_with_index(
         // content after hashing. Unlike the previous best-effort
         // path, failures preserve their stable CLI code and abort instead of
         // silently opening a status-less editor.
-        let status_section = match status_args {
-            Some(status_args) => {
-                build_status_section(status_args, message_settings.comment_char).await?
-            }
+        let raw_status = match status_args {
+            Some(status_args) => render_long_status_text(status_args).await?,
             None => None,
         };
+        let (status_section, long_status_preview) = if dry_run {
+            (None, raw_status)
+        } else {
+            (
+                raw_status.map(|text| comment_status_text(&text, message_settings.comment_char)),
+                None,
+            )
+        };
 
-        // `--porcelain` snapshot of the would-be-committed state: taken AFTER `-a`
-        // auto-staging and the staged recompute above so it reflects what would be
-        // committed. Inert under `--json`. `.take()` below hands it to whichever
-        // build_commit_output branch (amend/normal dry-run) runs.
+        // Preview output snapshot of the would-be-committed state: taken AFTER
+        // `-a` auto-staging and the staged recompute above so it reflects what
+        // would be committed. Inert under `--json`. `.take()` below hands it to
+        // whichever build_commit_output branch (amend/normal dry-run) runs.
         let porcelain_text = if (args.porcelain || args.short) && !output.is_json() {
             Some(gather_commit_porcelain(args.untracked_files.unwrap_or_default()).await?)
+        } else if dry_run && !output.is_json() && merge_state.is_none() {
+            long_status_preview.clone()
         } else {
             None
         };
 
-        // Git's `commit --dry-run` still prints the status snapshot before
-        // refusing, so emit it here for parity; scripted consumers (e.g. the
-        // tracking-info assertions) read the branch/upstream line.
+        // Git's `commit --dry-run`/`--long` still prints the status snapshot
+        // before refusing, so emit it here for parity; scripted consumers (e.g.
+        // the tracking-info assertions) read the branch/upstream line.
         let emit_refusal_preview = || {
             if args.porcelain || args.short {
                 if let Some(text) = porcelain_text.as_deref() {
                     print!("{text}");
                 }
-            } else if dry_run && let Some(section) = status_section.as_deref() {
+            } else if dry_run && let Some(section) = long_status_preview.as_deref() {
                 print!("{section}");
             }
         };
@@ -2127,25 +2597,25 @@ async fn run_commit_with_index(
     } else {
         None
     };
-    let message = resolve_final_message(
+    let message = Box::pin(resolve_final_message(
         &args,
         output,
         &parents_commit_ids,
         message_settings,
         status_section,
         dry_run,
-        !skip_all_hooks,
+        !dry_run && !skip_all_hooks,
         merge_message_seed.as_deref(),
         squash_message_seed.as_deref(),
         args.no_edit
             && merge_message_seed.is_some()
-            && args.message.is_none()
+            && !args.has_message()
             && args.file.is_none()
             && args.fixup.is_none()
             && args.squash.is_none()
             && args.reuse_message.is_none()
             && args.reedit_message.is_none(),
-    )
+    ))
     .await?;
     // Preserve existing message/diff preflight errors (including `commit -v`)
     // before checking the new opt-in. A preview still validates the setting,
@@ -2234,7 +2704,14 @@ async fn run_commit_with_index(
         // so we must extract the true log message with `parse_commit_msg` before
         // reusing it — otherwise a signed parent leaks its PGP/SSH signature
         // block into the amended message instead of the real subject/body.
-        let final_message = if args.no_edit && args.template.is_none() {
+        let has_explicit_message_source = args.has_message()
+            || args.file.is_some()
+            || args.reuse_message.is_some()
+            || args.reedit_message.is_some()
+            || args.fixup.is_some()
+            || args.squash.is_some()
+            || args.template.is_some();
+        let final_message = if args.no_edit && !has_explicit_message_source {
             parse_commit_msg(&parent_commit.message).0.to_string()
         } else {
             message.clone()
@@ -2400,6 +2877,7 @@ async fn run_commit_with_index(
             output,
             journal_snapshot,
             &head_precondition,
+            partial_live_index_sync,
         )
         .await?;
         drop(bridge_publish_lock);
@@ -2640,6 +3118,7 @@ async fn run_commit_with_index(
         output,
         journal_snapshot,
         &head_precondition,
+        partial_live_index_sync,
     )
     .await?;
     drop(bridge_publish_lock);
@@ -2736,17 +3215,36 @@ fn refresh_noop_amend_committer_timestamp(
     }
 }
 
-/// Resolve the final commit message from CLI arguments.
+fn join_message_paragraphs(paragraphs: &[String]) -> String {
+    if paragraphs.len() == 1 {
+        return paragraphs[0].clone();
+    }
+    let mut out = String::new();
+    for (idx, paragraph) in paragraphs.iter().enumerate() {
+        if idx > 0 {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out.push_str(paragraph);
+    }
+    out
+}
+
 /// Resolve the final commit message, opening the editor when needed and
 /// possible.
 ///
-/// Message sources are tried in order (fixup → squash → -C/-c → -m → -F). The
-/// editor is opened when `-e`/`-c` is given, or when no source is supplied and
-/// `--no-edit` is absent — provided an editor is available (an explicitly
-/// configured `$GIT_EDITOR`/`core.editor`/`$VISUAL`/`$EDITOR` runs even without
-/// a TTY; the implicit `vi` fallback requires an interactive terminal). With
-/// `-v` the staged diff is appended to the template and stripped at the scissors
-/// marker so it never enters the message. An empty final message aborts.
+/// Message sources follow Git precedence (`--fixup`/`--squash` prefixing any
+/// accompanying `-C`/`-c`/`-m`/`-F`, else standalone `-C`/`-c`/`-m`/`-F`). The
+/// editor is opened when `-e`/`-c` is given, or when no non-interactive source
+/// is supplied (including bare `--squash`) and `--no-edit` is absent — provided
+/// an editor is available (an explicitly configured `$GIT_EDITOR`/`core.editor`/
+/// `$VISUAL`/`$EDITOR` runs even without a TTY; the implicit `vi` fallback
+/// requires an interactive terminal). With `-v` the staged diff (or `HEAD^`
+/// diff for `--amend -v`) is appended to the template and truncated at the
+/// scissors marker so it never enters the message. An empty final message
+/// aborts unless `--allow-empty-message` is given.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_final_message(
     args: &CommitArgs,
@@ -2770,32 +3268,49 @@ async fn resolve_final_message(
     if keep_merge_comments && mode != CleanupMode::Scissors {
         mode = CleanupMode::Verbatim;
     }
-    let base: Option<String> = if let Some(spec) = &args.fixup {
-        Some(format!(
-            "fixup! {}",
-            commit_subject(&load_commit_message(spec).await?)
-        ))
-    } else if let Some(spec) = &args.squash {
-        Some(format!(
-            "squash! {}",
-            commit_subject(&load_commit_message(spec).await?)
-        ))
-    } else if let Some(spec) = args.reuse_message.as_ref().or(args.reedit_message.as_ref()) {
+    let reuse_spec = args
+        .reuse_message
+        .as_deref()
+        .or(args.reedit_message.as_deref());
+    let explicit_body: Option<String> = if let Some(spec) = reuse_spec {
         Some(load_commit_message(spec).await?)
-    } else if let Some(msg) = &args.message {
-        Some(msg.clone())
+    } else if args.has_message() {
+        Some(join_message_paragraphs(&args.effective_messages()))
     } else if let Some(file_path) = &args.file {
-        if file_path == "-" {
-            // Git's `-F -` reads the message from standard input.
-            read_message_from_stdin().await?
-        } else {
-            Some(tokio::fs::read_to_string(file_path).await.map_err(|e| {
-                CommitError::MessageFileRead {
-                    path: file_path.clone(),
-                    detail: e.to_string(),
-                }
-            })?)
+        let (text, had_non_utf8) = read_message_file_arg(file_path).await?;
+        if had_non_utf8 {
+            eprintln!("{NON_UTF8_COMMIT_MESSAGE_WARNING}");
         }
+        Some(text)
+    } else {
+        None
+    };
+
+    let base: Option<String> = if let Some(spec) = &args.fixup {
+        let subject = commit_subject(&load_commit_message(spec).await?).to_string();
+        match explicit_body {
+            Some(body) => Some(format!("fixup! {subject}\n\n{body}")),
+            None => Some(format!("fixup! {subject}")),
+        }
+    } else if let Some(spec) = &args.squash {
+        match (reuse_spec, explicit_body) {
+            // Git `builtin/commit.c:790-791`: when `-C`/`-c`'s raw argument
+            // string equals `--squash`'s raw argument string (`!strcmp`), only
+            // prepend `squash! ` so the target subject is not duplicated.
+            (Some(r_spec), Some(body)) if r_spec == spec.as_str() => {
+                Some(format!("squash! {body}"))
+            }
+            (_, Some(body)) => {
+                let subject = commit_subject(&load_commit_message(spec).await?).to_string();
+                Some(format!("squash! {subject}\n\n{body}"))
+            }
+            (_, None) => {
+                let subject = commit_subject(&load_commit_message(spec).await?).to_string();
+                Some(format!("squash! {subject}\n\n"))
+            }
+        }
+    } else if explicit_body.is_some() {
+        explicit_body
     } else if let Some(state) = crate::command::cherry_pick::CherryPickState::load()
         .await
         .map_err(|detail| CommitError::ParentCommitLoad {
@@ -2846,15 +3361,25 @@ async fn resolve_final_message(
                 status_section.as_deref(),
                 cleanup_strips_comments,
                 comment_char,
+                args.amend,
+                parent_ids,
             )
             .await?
         } else {
-            append_status_section(
+            let mut buf = append_status_section(
                 initial.clone(),
                 status_section.as_deref(),
                 mode,
                 comment_char,
-            )
+            );
+            if args.squash.is_some()
+                && mode != CleanupMode::Verbatim
+                && !buf.is_empty()
+                && !buf.ends_with('\n')
+            {
+                buf.push('\n');
+            }
+            buf
         }
     } else {
         initial.clone()
@@ -2903,9 +3428,7 @@ async fn resolve_final_message(
         // No editor was opened. `-v` here just prints the staged diff to stderr
         // (it never enters the message).
         if verbose {
-            let diff = diff::staged_diff_text()
-                .await
-                .map_err(|e| CommitError::VerboseDiff(CliError::from(e)))?;
+            let diff = verbose_diff_text(args.amend, parent_ids).await?;
             if !output.is_json() && !output.quiet && !diff.trim().is_empty() {
                 eprintln!("{diff}");
             }
@@ -3013,20 +3536,59 @@ async fn resolve_commit_template(args: &CommitArgs) -> Result<Option<String>, Co
     Ok(Some(content))
 }
 
+/// Render the unified diff for `commit -v` / `commit --amend -v`.
+///
+/// For a normal commit this matches `libra diff --cached` (index vs `HEAD`).
+/// For `--amend -v` this matches `libra diff --cached HEAD^` (index vs the
+/// amended commit's first parent, or vs the empty tree when amending a root
+/// commit).
+async fn verbose_diff_text(
+    is_amend: bool,
+    parent_ids: &[ObjectHash],
+) -> Result<String, CommitError> {
+    if !is_amend {
+        return Box::pin(diff::staged_diff_text())
+            .await
+            .map_err(|e| CommitError::VerboseDiff(CliError::from(e)));
+    }
+    let Some(head_id) = parent_ids.first() else {
+        return Box::pin(diff::staged_diff_text())
+            .await
+            .map_err(|e| CommitError::VerboseDiff(CliError::from(e)));
+    };
+    let head_commit =
+        load_object::<Commit>(head_id).map_err(|e| CommitError::ParentCommitLoad {
+            commit_id: head_id.to_string(),
+            detail: e.to_string(),
+        })?;
+    let mut diff_args = if let Some(grandpa) = head_commit.parent_commit_ids.first() {
+        diff::DiffArgs::for_service(true, Some(grandpa.to_string()), Vec::new())
+    } else {
+        let mut args = diff::DiffArgs::for_service(true, None, Vec::new());
+        args.plumbing_empty_old = true;
+        args
+    };
+    diff_args.no_textconv = false;
+    let result = Box::pin(diff::run_diff_for_service(diff_args))
+        .await
+        .map_err(|e| CommitError::VerboseDiff(CliError::from(e)))?;
+    Ok(diff::render::format_unified_diff(&result))
+}
+
 /// Build the `commit -v` editor template: the initial message, a commented
 /// help header, an optional commented status section, the
 /// Git-standard scissors marker, and the staged diff. Everything from the
-/// scissors line down is stripped by `Scissors` cleanup; the commented header
+/// scissors line down is stripped by scissors truncation; the commented header
 /// and status section are stripped as comment lines.
 async fn build_verbose_template(
     initial: &str,
     status_section: Option<&str>,
     strips_comments: bool,
     comment_char: char,
+    is_amend: bool,
+    parent_ids: &[ObjectHash],
 ) -> Result<String, CommitError> {
-    let diff = diff::staged_diff_text()
-        .await
-        .map_err(|e| CommitError::VerboseDiff(CliError::from(e)))?;
+    let diff = verbose_diff_text(is_amend, parent_ids).await?;
     let mut buffer = String::new();
     buffer.push_str(initial);
     if !initial.is_empty() && !initial.ends_with('\n') {
@@ -3107,24 +3669,27 @@ fn append_status_section(
     buffer
 }
 
-/// Render the working-tree status as a commented block for the commit
-/// editor template. Each line of the long-format `status` output
-/// is prefixed with `<comment_char> ` so `cleanup_commit_message_with_comment_char`
-/// strips it from the final message (informational only). Returns `None` only when
-/// the rendered status is empty; collection/config/rendering failures abort with
-/// their original stable CLI error rather than silently omitting the section.
-async fn build_status_section(
+/// Render the working-tree status in long format (`libra status`). Returns
+/// `None` only when the rendered status is empty; collection/config/rendering
+/// failures abort with their original stable CLI error rather than silently
+/// omitting the preview or editor status block.
+async fn render_long_status_text(
     status_args: status::ResolvedStatusArgs,
-    comment_char: char,
 ) -> Result<Option<String>, CommitError> {
     let mut raw: Vec<u8> = Vec::new();
     status::execute_to_resolved(status_args, &mut raw)
         .await
         .map_err(CommitError::StatusTemplate)?;
-    let text = String::from_utf8_lossy(&raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
     if text.trim().is_empty() {
         return Ok(None);
     }
+    Ok(Some(text))
+}
+
+/// Prefix every line of rendered long-format status text with `<comment_char>`
+/// for inclusion in a commit-message editor template.
+fn comment_status_text(text: &str, comment_char: char) -> String {
     let mut section = String::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -3137,7 +3702,7 @@ async fn build_status_section(
             section.push('\n');
         }
     }
-    Ok(Some(section))
+    section
 }
 
 /// Load the commit message of the given commit-ish.
@@ -3190,22 +3755,29 @@ pub(crate) fn parse_cleanup_mode(value: &str) -> Option<CleanupMode> {
     }
 }
 
-/// Truncate a message at the scissors marker (everything from the marker line
-/// onward is dropped), matching `comment_char` (`core.commentChar`, default `#`).
+/// Truncate a message at the scissors marker (everything from the start of the
+/// marker line onward is dropped), matching `comment_char` (`core.commentChar`,
+/// default `#`). Preserves the exact byte slice above the scissors line so
+/// `--cleanup=verbatim -v` retains the user's message verbatim while
+/// non-verbatim modes clean trailing blank lines via `stripspace`.
 fn truncate_at_scissors_with_comment_char(message: &str, comment_char: char) -> String {
-    message
-        .lines()
-        .take_while(|line| {
-            !line
-                .trim_start()
-                .strip_prefix(comment_char)
-                .is_some_and(|rest| {
-                    rest.trim_start()
-                        .starts_with("------------------------ >8 ")
-                })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut offset = 0usize;
+    for chunk in message.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line
+            .trim_start()
+            .strip_prefix(comment_char)
+            .is_some_and(|rest| {
+                rest.trim_start()
+                    .starts_with("------------------------ >8 ")
+            })
+        {
+            return message[..offset].to_string();
+        }
+        offset += chunk.len();
+    }
+    message.to_string()
 }
 
 /// Apply Git-style cleanup to a commit message using the default `#` comment character.
@@ -3606,25 +4178,99 @@ fn write_commit_message_file(path: &std::path::Path, message: &str) -> Result<()
     Ok(())
 }
 
-/// Read `commit -F -`'s message from standard input (Git semantics: the whole
-/// stream, not a single line).
-async fn read_message_from_stdin() -> Result<Option<String>, CommitError> {
+/// Maximum byte length accepted when reading a commit message from `-F <file>`
+/// or `-F -` (stdin), preventing unbounded memory growth on huge files or pipes.
+const MAX_COMMIT_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Git's exact stderr diagnostic (`commit.c:1681-1684`) when a commit message
+/// contains invalid UTF-8 bytes or Unicode non-characters.
+const NON_UTF8_COMMIT_MESSAGE_WARNING: &str = "Warning: commit message did not conform to UTF-8.";
+
+fn is_unicode_noncharacter(ch: char) -> bool {
+    let cp = ch as u32;
+    (cp & 0xFFFE) == 0xFFFE || (0xFDD0..=0xFDEF).contains(&cp)
+}
+
+/// Mirror Git's `ensure_utf8` (`commit.c:1630-1679`): validate UTF-8 while
+/// treating Unicode non-characters (`U+xxFFFE`, `U+xxFFFF`, `U+FDD0..=U+FDEF`)
+/// as non-conforming. Every byte that does not begin a valid non-noncharacter
+/// UTF-8 scalar is mapped from ISO-8859-1 (Latin-1) into two-byte UTF-8.
+fn ensure_commit_message_utf8(bytes: &[u8]) -> (String, bool) {
+    let mut out = String::with_capacity(bytes.len());
+    let mut had_non_utf8 = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let max_end = (i + 4).min(bytes.len());
+        let mut decoded: Option<(char, usize)> = None;
+        for len in 2..=(max_end - i) {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + len])
+                && let Some(ch) = s.chars().next()
+                && ch.len_utf8() == len
+            {
+                if !is_unicode_noncharacter(ch) {
+                    decoded = Some((ch, len));
+                }
+                break;
+            }
+        }
+        if let Some((ch, len)) = decoded {
+            out.push(ch);
+            i += len;
+        } else {
+            had_non_utf8 = true;
+            out.push(char::from(bytes[i]));
+            i += 1;
+        }
+    }
+    (out, had_non_utf8)
+}
+
+async fn read_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    path_label: &str,
+) -> Result<Vec<u8>, CommitError> {
     use tokio::io::AsyncReadExt;
 
-    let mut body = Vec::new();
-    tokio::io::stdin()
-        .read_to_end(&mut body)
+    let mut buf = Vec::new();
+    let mut limited = reader.take(MAX_COMMIT_MESSAGE_BYTES + 1);
+    limited
+        .read_to_end(&mut buf)
         .await
         .map_err(|error| CommitError::MessageFileRead {
-            path: "-".to_string(),
+            path: path_label.to_string(),
             detail: error.to_string(),
         })?;
-    String::from_utf8(body)
-        .map(Some)
-        .map_err(|error| CommitError::MessageFileRead {
-            path: "-".to_string(),
-            detail: format!("standard input is not valid UTF-8: {error}"),
-        })
+    if buf.len() as u64 > MAX_COMMIT_MESSAGE_BYTES {
+        return Err(CommitError::MessageFileRead {
+            path: path_label.to_string(),
+            detail: format!(
+                "commit message exceeds maximum supported size of {MAX_COMMIT_MESSAGE_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(buf)
+}
+
+/// Read `-F <file>` or `-F -` (stdin) as bounded raw bytes and normalize
+/// invalid UTF-8 / Unicode non-characters per Git's `ensure_utf8`.
+async fn read_message_file_arg(file_path: &str) -> Result<(String, bool), CommitError> {
+    let raw_bytes = if file_path == "-" {
+        read_bounded_bytes(tokio::io::stdin(), "-").await?
+    } else {
+        let file = tokio::fs::File::open(file_path).await.map_err(|error| {
+            CommitError::MessageFileRead {
+                path: file_path.to_string(),
+                detail: error.to_string(),
+            }
+        })?;
+        read_bounded_bytes(file, file_path).await?
+    };
+    Ok(ensure_commit_message_utf8(&raw_bytes))
 }
 
 fn read_commit_message_file(path: &std::path::Path) -> Result<String, CommitError> {
@@ -3665,7 +4311,7 @@ async fn prepare_commit_msg_hook_args(
     {
         hook_args.push("commit".to_string());
         hook_args.push(parent.to_string());
-    } else if args.message.is_some()
+    } else if args.has_message()
         || args.file.is_some()
         || args.fixup.is_some()
         || args.squash.is_some()
@@ -3916,8 +4562,10 @@ async fn maybe_pause_before_ref_update(precondition: &CommitHeadPrecondition) {
     }
 }
 
-/// Persist the commit object, move HEAD, then conclude a stopped cherry-pick
-/// or revert. The snapshot is taken before those writes.
+/// Persist the commit object, synchronize any partial-commit live index
+/// updates before advancing HEAD (rolling them back under `IndexTxLock` if the
+/// ref update fails), move HEAD, then conclude a stopped cherry-pick or revert.
+/// The sequence snapshot is taken before those writes.
 async fn persist_commit_and_conclude_stopped(
     storage: &ClientStorage,
     commit: &Commit,
@@ -3925,31 +4573,71 @@ async fn persist_commit_and_conclude_stopped(
     output: &OutputConfig,
     journal_snapshot: Option<&AgentCommitSnapshot>,
     head_precondition: &CommitHeadPrecondition,
+    partial_live_index_sync: Option<PartialLiveIndexSync>,
 ) -> Result<Vec<String>, CommitError> {
     let stopped = snapshot_stopped_sequences().await;
     let stopped_merge = crate::command::merge::snapshot_stopped_merge();
     save_commit_object(storage, commit)?;
-    crate::internal::ai::agent_bridge::publication::prepare_current(&commit.id.to_string())
-        .await
-        .map_err(CommitError::HeadUpdate)?;
-    #[cfg(debug_assertions)]
-    maybe_pause_before_ref_update(head_precondition).await;
-    update_head_and_reflog(
-        &commit.id.to_string(),
-        commit_message,
-        journal_snapshot
-            .map(|snapshot| {
-                crate::internal::ai::commit_journal::CommitJournalRecord::prepared(
-                    snapshot.scope.clone(),
-                    commit_hash_kind(commit.id),
-                    &commit.id.to_string(),
-                    &snapshot.session_ids,
-                )
-            })
-            .zip(journal_snapshot.map(|snapshot| snapshot.storage_root.clone())),
-        head_precondition,
-    )
-    .await?;
+    let journal = journal_snapshot
+        .map(|snapshot| {
+            crate::internal::ai::commit_journal::CommitJournalRecord::prepared(
+                snapshot.scope.clone(),
+                commit_hash_kind(commit.id),
+                &commit.id.to_string(),
+                &snapshot.session_ids,
+            )
+        })
+        .zip(journal_snapshot.map(|snapshot| snapshot.storage_root.clone()));
+    if let Some(sync) = partial_live_index_sync {
+        #[cfg(debug_assertions)]
+        maybe_pause_before_ref_update(head_precondition).await;
+        // Publish the live index under `IndexTxLock` BEFORE recording bridge
+        // `prepared` state or advancing HEAD so a live-index publish failure
+        // leaves HEAD untouched, and hold the lock across HEAD update so any
+        // HEAD-update failure rolls the live index back atomically.
+        let published_live_index = publish_partial_live_index(sync)?;
+        let head_result: Result<(), CommitError> = async {
+            crate::internal::ai::agent_bridge::publication::prepare_current(&commit.id.to_string())
+                .await
+                .map_err(CommitError::HeadUpdate)?;
+            update_head_and_reflog(
+                &commit.id.to_string(),
+                commit_message,
+                journal,
+                head_precondition,
+            )
+            .await
+        }
+        .await;
+        if let Err(head_err) = head_result {
+            if let Err(rollback_detail) = published_live_index.restore() {
+                tracing::warn!(
+                    original_error = %head_err,
+                    rollback_error = %rollback_detail,
+                    "failed to roll back live index after HEAD update failed"
+                );
+                return Err(partial_live_index_rollback_error(
+                    &head_err,
+                    &rollback_detail,
+                ));
+            }
+            return Err(head_err);
+        }
+        drop(published_live_index);
+    } else {
+        crate::internal::ai::agent_bridge::publication::prepare_current(&commit.id.to_string())
+            .await
+            .map_err(CommitError::HeadUpdate)?;
+        #[cfg(debug_assertions)]
+        maybe_pause_before_ref_update(head_precondition).await;
+        update_head_and_reflog(
+            &commit.id.to_string(),
+            commit_message,
+            journal,
+            head_precondition,
+        )
+        .await?;
+    }
     let mut warnings = Vec::new();
     match stopped_merge {
         Ok(None) => {}
@@ -4156,7 +4844,7 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
         && let Some((prefix, _)) = spec.split_once(':')
     {
         if matches!(prefix, "amend" | "reword") {
-            if args.message.is_some() || args.file.is_some() {
+            if args.has_message() || args.file.is_some() {
                 return Err(CliError::failure(format!(
                     "options '-m' and '--fixup:{prefix}' cannot be used together"
                 ))
@@ -4167,40 +4855,67 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     }
-    // CS-15: positional `<pathspec>...` (with optional `-o`/`--only`) is now
-    // supported via an isolated temporary index. Keep `--pathspec-from-file`
-    // (CS-15c/CS-15g), bare `--only` without paths (CS-15f), partial preview
-    // modes and partial commit during merge (CS-15d), and `-a` + `<pathspec>`
-    // (CS-15e) cleanly rejected until their respective cards land.
-    if args.pathspec_from_file.is_some() || (args.only && args.paths.is_empty()) {
+    if args.pathspec_from_file.is_some() {
         return Err(CliError::fatal(
-            "partial commit (--only without paths / --pathspec-from-file) is not implemented",
+            "partial commit (--pathspec-from-file) is not implemented",
         )
         .with_stable_code(StableErrorCode::Unsupported)
         .with_hint(
             "pass explicit pathspecs (e.g. 'libra commit -o -m <msg> -- <path>') or stage paths with 'libra add'",
         ));
     }
+    if args.include && args.only {
+        return Err(CliError::failure(
+            "options '-i/--include' and '-o/--only' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.include && args.all {
+        return Err(CliError::failure(
+            "options '-i/--include' and '-a/--all' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.only && args.all {
+        return Err(CliError::failure(
+            "options '-o/--only' and '-a/--all' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
     if !args.paths.is_empty() && args.all {
         return Err(CliError::failure("paths with -a does not make sense")
             .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
-    if !args.paths.is_empty() {
-        let preview_requested = args.dry_run || args.porcelain || args.short;
-        let in_merge = matches!(
-            crate::command::merge::MergeState::load_optional_sync(),
-            Ok(Some(_))
-        );
-        if preview_requested || in_merge {
-            return Err(CliError::fatal(
-                "partial commit preview or partial commit during a merge is not implemented",
-            )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("finish the merge or run 'libra commit <path>' without preview flags"));
+    // Git `builtin/commit.c:388-390,1395-1410`:
+    // `!pathspec.nr && (also || (only && !allow_empty && (!amend || (fixup_message && strcmp(fixup_prefix, "amend")))))`
+    if args.paths.is_empty() {
+        let fixup_blocks_amend_only = args
+            .fixup
+            .as_deref()
+            .is_some_and(|spec| !spec.starts_with("amend:"));
+        let only_without_paths_invalid =
+            args.only && !args.allow_empty && (!args.amend || fixup_blocks_amend_only);
+        if args.include || only_without_paths_invalid {
+            return Err(
+                CliError::failure("No paths with --include/--only does not make sense.")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+    }
+    if args.include || args.only || !args.paths.is_empty() {
+        let merge_state = crate::command::merge::MergeState::load_optional_sync()
+            .map_err(|detail| CliError::from(CommitError::IndexLoad(detail)))?;
+        let in_merge = merge_state.is_some()
+            || util::try_get_worktree_gitdir(None).is_ok_and(|dir| dir.join("MERGE_HEAD").exists());
+        if in_merge {
+            return Err(
+                CliError::failure("cannot do a partial commit during a merge.")
+                    .with_stable_code(StableErrorCode::RepoStateInvalid),
+            );
         }
     }
     crate::command::status::warn_sparse_checkout_unsupported_once().await;
-    let preview = args.dry_run || args.porcelain || args.short;
+    let preview = args.is_preview();
     // Keep the large commit state machine off callers' stacks. In particular,
     // direct library consumers and Tokio's default-size worker/test threads
     // must not have to embed the whole `run_commit` future in their own future.
@@ -4438,16 +5153,34 @@ pub(crate) async fn vault_sign_commit_with_key(
     content.extend(b"\n\n");
     content.extend(message.as_bytes());
 
-    let gpg_format = crate::command::history_config::gpg_format().await?;
+    // CS-03 (#781): read `gpg.format` strictly via `-c` → local → global →
+    // system cascade and validate exact lowercase matches per Git
+    // `gpg-interface.c:754-760` (`strcmp`). Read lazily only when signing is
+    // actually active (after the `!force && vault_signing != Some(true)` early
+    // return above).
+    let gpg_format = crate::internal::config::read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "gpg.format",
+    )
+    .await
+    .map_err(|error| {
+        CommitError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "gpg.format".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })?;
     match gpg_format.as_deref() {
+        None | Some("openpgp") => {}
         Some("ssh") => {
             let gpgsig = ssh_sign_commit_payload(&content, keyid).await?;
             return Ok(Some(gpgsig));
         }
-        None | Some("openpgp") => {}
+        Some("x509") => {
+            return Err(CommitError::UnsupportedGpgFormat("x509".to_string()));
+        }
         Some(other) => {
-            return Err(CommitError::VaultSign(format!(
-                "unsupported gpg.format '{other}' (expected 'openpgp' or 'ssh')"
+            return Err(CommitError::InvalidConfig(format!(
+                "invalid value for 'gpg.format': '{other}'"
             )));
         }
     }
@@ -7419,5 +8152,182 @@ mod tests {
             Some(existing),
             "branch ref must remain unchanged"
         );
+    }
+
+    #[test]
+    fn partial_live_index_rollback_failure_reports_error_and_saves_recovery_snapshot() {
+        fn extract_recovery_path(msg: &str) -> PathBuf {
+            let marker = "original pre-commit index snapshot saved to '";
+            let rest = msg
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("expected recovery path marker in: {msg}"))
+                .1;
+            let path_str = rest
+                .split_once('\'')
+                .unwrap_or_else(|| panic!("expected closing quote in: {msg}"))
+                .0;
+            PathBuf::from(path_str)
+        }
+
+        let hash_a1 = Blob::from_content("A_STAGED\n").id;
+        let hash_a2 = Blob::from_content("A_WORKTREE\n").id;
+        let hash_b1 = Blob::from_content("B_STAGED\n").id;
+
+        let make_original_index = || {
+            let mut idx = Index::new();
+            idx.add(IndexEntry::new_from_blob("a.txt".to_string(), hash_a1, 9));
+            idx.add(IndexEntry::new_from_blob("b.txt".to_string(), hash_b1, 9));
+            idx
+        };
+
+        // 1. Rollback failure inside `PublishedPartialLiveIndex::restore` after
+        //    live-index publication leaves the live index modified on disk: must
+        //    return an explicit error AND preserve a private 0o600 recovery backup
+        //    of the original pre-commit index under `.libra/tmp/`.
+        let tmp1 = tempfile::tempdir().expect("tempdir 1");
+        let dot_libra1 = tmp1.path().join(".libra");
+        let live_index1 = dot_libra1.join("index");
+        crate::utils::index_tx::publish(&make_original_index(), &live_index1)
+            .expect("publish original live index 1");
+
+        let published = publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index1.clone(),
+            updates: vec![(
+                "a.txt".to_string(),
+                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            )],
+            file_mode: true,
+        })
+        .expect("initial partial live index publish must succeed");
+
+        let modified_live = Index::load(&live_index1).expect("load modified live index");
+        assert_eq!(modified_live.get("a.txt", 0).map(|e| e.hash), Some(hash_a2));
+        assert_eq!(modified_live.get("b.txt", 0).map(|e| e.hash), Some(hash_b1));
+
+        // Block rollback publish before atomic index swap by replacing the
+        // resolve-undo journal path with a directory.
+        let jp1 = crate::utils::index_tx::journal_path(&live_index1);
+        let _ = std::fs::remove_file(&jp1);
+        std::fs::create_dir(&jp1).expect("block journal path with directory");
+
+        let rollback_detail = published
+            .restore()
+            .expect_err("restore must fail when journal path is blocked");
+        assert!(
+            rollback_detail.contains("live index rollback failed"),
+            "unexpected rollback error: {rollback_detail}"
+        );
+        assert!(
+            rollback_detail.contains("may be modified"),
+            "error must warn that live index may be modified: {rollback_detail}"
+        );
+
+        // Live index on disk is genuinely still modified.
+        let still_modified = Index::load(&live_index1).expect("load still-modified live index");
+        assert_eq!(
+            still_modified.get("a.txt", 0).map(|e| e.hash),
+            Some(hash_a2),
+            "live index remains modified when rollback fails before swap"
+        );
+
+        let recovery_path1 = extract_recovery_path(&rollback_detail);
+        assert!(
+            recovery_path1.starts_with(dot_libra1.join("tmp")),
+            "recovery backup must live under .libra/tmp: {}",
+            recovery_path1.display()
+        );
+        assert!(
+            recovery_path1
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("partial-commit-index-recovery-")),
+            "unexpected recovery filename: {}",
+            recovery_path1.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&recovery_path1)
+                .expect("stat recovery backup 1")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "recovery backup must be private 0o600");
+        }
+        let recovered1 = Index::load(&recovery_path1).expect("load recovery backup 1");
+        assert_eq!(recovered1.get("a.txt", 0).map(|e| e.hash), Some(hash_a1));
+        assert_eq!(recovered1.get("b.txt", 0).map(|e| e.hash), Some(hash_b1));
+
+        // Composite error helper must never swallow rollback failure even when
+        // the original error was `BridgeFenceChanged`.
+        let composite =
+            partial_live_index_rollback_error(CommitError::BridgeFenceChanged, &rollback_detail);
+        assert!(matches!(composite, CommitError::IndexSave(_)));
+        let composite_msg = composite.to_string();
+        assert!(composite_msg.contains("repository state changed before bridge publication"));
+        assert!(composite_msg.contains("live index rollback failed"));
+        assert!(composite_msg.contains(&recovery_path1.display().to_string()));
+
+        // 2. Post-swap failure inside `publish_partial_live_index` when rollback
+        //    also fails: replace epoch file with a directory so atomic index swap
+        //    succeeds, epoch write fails, and rollback epoch write also fails.
+        let tmp2 = tempfile::tempdir().expect("tempdir 2");
+        let dot_libra2 = tmp2.path().join(".libra");
+        let live_index2 = dot_libra2.join("index");
+        crate::utils::index_tx::publish(&make_original_index(), &live_index2)
+            .expect("publish original live index 2");
+
+        let ep2 = crate::utils::index_tx::epoch_path(&live_index2);
+        let _ = std::fs::remove_file(&ep2);
+        std::fs::create_dir(&ep2).expect("block epoch path with directory");
+
+        let err2 = match publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index2.clone(),
+            updates: vec![(
+                "a.txt".to_string(),
+                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            )],
+            file_mode: true,
+        }) {
+            Ok(_) => panic!("publish_partial_live_index must fail when epoch file is blocked"),
+            Err(err) => err,
+        };
+        assert!(matches!(err2, CommitError::IndexSave(_)));
+        let err2_msg = err2.to_string();
+        assert!(
+            err2_msg.contains("live index rollback failed"),
+            "post-swap rollback failure must be reported explicitly: {err2_msg}"
+        );
+        let recovery_path2 = extract_recovery_path(&err2_msg);
+        let recovered2 = Index::load(&recovery_path2).expect("load recovery backup 2");
+        assert_eq!(recovered2.get("a.txt", 0).map(|e| e.hash), Some(hash_a1));
+        assert_eq!(recovered2.get("b.txt", 0).map(|e| e.hash), Some(hash_b1));
+
+        // 3. When recovery backup write also fails (`.libra/tmp` is a regular file),
+        //    the error explicitly reports both rollback failure and backup write failure.
+        let tmp3 = tempfile::tempdir().expect("tempdir 3");
+        let dot_libra3 = tmp3.path().join(".libra");
+        let live_index3 = dot_libra3.join("index");
+        crate::utils::index_tx::publish(&make_original_index(), &live_index3)
+            .expect("publish original live index 3");
+        let published3 = publish_partial_live_index(PartialLiveIndexSync {
+            live_index_path: live_index3.clone(),
+            updates: vec![(
+                "a.txt".to_string(),
+                Some(IndexEntry::new_from_blob("a.txt".to_string(), hash_a2, 11)),
+            )],
+            file_mode: true,
+        })
+        .expect("initial partial publish 3");
+        let jp3 = crate::utils::index_tx::journal_path(&live_index3);
+        let _ = std::fs::remove_file(&jp3);
+        std::fs::create_dir(&jp3).expect("block journal path 3");
+        std::fs::write(dot_libra3.join("tmp"), b"not-a-directory").expect("block .libra/tmp");
+
+        let rollback_detail3 = published3
+            .restore()
+            .expect_err("restore must fail when both rollback and backup dir fail");
+        assert!(rollback_detail3.contains("live index rollback failed"));
+        assert!(rollback_detail3.contains("failed to write pre-commit index recovery snapshot"));
     }
 }

@@ -47,7 +47,11 @@ Tracked symlinks participate in the same HEAD/index/worktree comparison as
 regular files. `status` treats the symlink itself as the worktree object,
 compares the stored link target bytes, and reports target changes as
 modifications instead of following the link or treating dangling symlinks as
-deleted.
+deleted. When a tracked directory is replaced by a regular file in the working
+tree (for example, `dir` becomes a regular file while `dir/file` is tracked),
+`libra status` exits 0 and reports the shadowed tracked entry (`dir/file`) as
+deleted (e.g., ` D dir/file` in `--porcelain`, alongside `?? dir`) instead of
+failing with `LBR-IO-001`.
 
 With `core.filemode=true` (the Unix default) a tracked regular file whose
 owner-execute bit differs from the index while its content is unchanged is a

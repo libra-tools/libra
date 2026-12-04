@@ -15,6 +15,271 @@ pub(crate) struct ColorMovedWs {
     pub(crate) allow_indentation_change: bool,
 }
 
+/// Effective whitespace error rules parsed from `core.whitespace` or
+/// `.gitattributes` `whitespace` (`DIFF-33`, `DIFF-35`, `DIFF-37`, `DIFF-38`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WhitespaceRule {
+    pub(crate) blank_at_eol: bool,
+    pub(crate) space_before_tab: bool,
+    pub(crate) indent_with_non_tab: bool,
+    pub(crate) blank_at_eof: bool,
+    pub(crate) cr_at_eol: bool,
+    pub(crate) tab_in_indent: bool,
+    pub(crate) tabwidth: usize,
+    /// True when `.gitattributes` explicitly unsets `-whitespace`.
+    pub(crate) disabled: bool,
+}
+
+impl Default for WhitespaceRule {
+    fn default() -> Self {
+        Self {
+            blank_at_eol: true,
+            space_before_tab: true,
+            indent_with_non_tab: false,
+            blank_at_eof: true,
+            cr_at_eol: false,
+            tab_in_indent: false,
+            tabwidth: 8,
+            disabled: false,
+        }
+    }
+}
+
+/// Parse Git's comma-separated `core.whitespace` / `whitespace=<rules>` value
+/// starting from Git's default rule (`blank-at-eol`, `space-before-tab`,
+/// `blank-at-eof`, `tabwidth=8`).
+pub(crate) fn parse_whitespace_rule(raw: &str) -> WhitespaceRule {
+    let mut rule = WhitespaceRule::default();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (negated, name) = match token.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, token),
+        };
+        match name {
+            "trailing-space" => {
+                rule.blank_at_eol = !negated;
+                rule.blank_at_eof = !negated;
+            }
+            "blank-at-eol" => rule.blank_at_eol = !negated,
+            "blank-at-eof" => rule.blank_at_eof = !negated,
+            "space-before-tab" => rule.space_before_tab = !negated,
+            "indent-with-non-tab" => rule.indent_with_non_tab = !negated,
+            "tab-in-indent" => rule.tab_in_indent = !negated,
+            "cr-at-eol" => rule.cr_at_eol = !negated,
+            _ if !negated => {
+                if let Some(width_str) = name.strip_prefix("tabwidth=")
+                    && let Ok(width) = width_str.parse::<usize>()
+                    && (1..64).contains(&width)
+                {
+                    rule.tabwidth = width;
+                }
+            }
+            _ => {}
+        }
+    }
+    rule
+}
+
+/// Resolve the effective whitespace rule for `path`, applying `.gitattributes`
+/// `whitespace` / `-whitespace` on top of `base` (`core.whitespace`).
+pub(crate) fn resolve_whitespace_rule_for_path(
+    base: WhitespaceRule,
+    path: &std::path::Path,
+) -> WhitespaceRule {
+    use crate::utils::attributes::{AttributeState, whitespace_attr_for_path};
+
+    match whitespace_attr_for_path(path) {
+        None | Some(AttributeState::Unspecified) => base,
+        Some(AttributeState::Unset) => WhitespaceRule {
+            blank_at_eol: false,
+            space_before_tab: false,
+            indent_with_non_tab: false,
+            blank_at_eof: false,
+            cr_at_eol: false,
+            tab_in_indent: false,
+            tabwidth: base.tabwidth,
+            disabled: true,
+        },
+        Some(AttributeState::Set) => WhitespaceRule {
+            blank_at_eol: true,
+            space_before_tab: true,
+            indent_with_non_tab: true,
+            blank_at_eof: true,
+            cr_at_eol: false,
+            tab_in_indent: false,
+            tabwidth: base.tabwidth,
+            disabled: false,
+        },
+        Some(AttributeState::Value(value)) => parse_whitespace_rule(&value),
+    }
+}
+
+/// Which diff line kinds highlight whitespace errors in colored output
+/// (`--ws-error-highlight=<kind>`, `DIFF-36`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WsErrorHighlight {
+    pub(crate) old: bool,
+    pub(crate) new: bool,
+    pub(crate) context: bool,
+}
+
+impl Default for WsErrorHighlight {
+    fn default() -> Self {
+        Self {
+            old: false,
+            new: true,
+            context: false,
+        }
+    }
+}
+
+/// Parse `--ws-error-highlight=<kind>` tokens matching Git's
+/// `parse_ws_error_highlight` (`diff.c`).
+pub(crate) fn parse_ws_error_highlight(values: &[String]) -> Result<WsErrorHighlight, DiffError> {
+    if values.is_empty() {
+        return Ok(WsErrorHighlight::default());
+    }
+    let mut highlight = WsErrorHighlight {
+        old: false,
+        new: false,
+        context: false,
+    };
+    for value in values {
+        for part in value.split(',') {
+            match part {
+                "none" => {
+                    highlight = WsErrorHighlight {
+                        old: false,
+                        new: false,
+                        context: false,
+                    };
+                }
+                "default" => {
+                    highlight = WsErrorHighlight::default();
+                }
+                "all" => {
+                    highlight.old = true;
+                    highlight.new = true;
+                    highlight.context = true;
+                }
+                "new" => highlight.new = true,
+                "old" => highlight.old = true,
+                "context" => highlight.context = true,
+                other => {
+                    return Err(DiffError::InvalidDiffConfig {
+                        key: "ws-error-highlight",
+                        value: other.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(highlight)
+}
+
+/// Resolved ANSI color sequences for diff slots (Git `diff.c:diff_colors`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiffColorPalette {
+    pub(crate) meta: String,
+    pub(crate) frag: String,
+    pub(crate) func: String,
+    pub(crate) context: String,
+    pub(crate) old: String,
+    pub(crate) new: String,
+    pub(crate) whitespace: String,
+    pub(crate) old_moved: String,
+    pub(crate) old_moved_alt: String,
+    pub(crate) new_moved: String,
+    pub(crate) new_moved_alt: String,
+}
+
+impl Default for DiffColorPalette {
+    fn default() -> Self {
+        Self {
+            meta: "\x1b[1m".to_string(),
+            frag: "\x1b[36m".to_string(),
+            func: String::new(),
+            context: String::new(),
+            old: "\x1b[31m".to_string(),
+            new: "\x1b[32m".to_string(),
+            whitespace: "\x1b[41m".to_string(),
+            old_moved: "\x1b[1;35m".to_string(),
+            old_moved_alt: "\x1b[1;34m".to_string(),
+            new_moved: "\x1b[1;36m".to_string(),
+            new_moved_alt: "\x1b[1;33m".to_string(),
+        }
+    }
+}
+
+async fn read_color_slot(keys: &[&'static str], default: &str) -> String {
+    for &key in keys {
+        if let Ok(Some(raw)) = read_diff_config(key).await
+            && let Ok(parsed) = crate::utils::config_color::parse_color_value(&raw)
+        {
+            return parsed;
+        }
+    }
+    default.to_string()
+}
+
+/// Load `color.diff.<slot>` / `diff.color.<slot>` overrides through the
+/// `-c`-aware strict config cascade, falling back to Git's default palette.
+pub(crate) async fn load_diff_color_palette() -> DiffColorPalette {
+    let defaults = DiffColorPalette::default();
+    DiffColorPalette {
+        meta: read_color_slot(&["color.diff.meta", "diff.color.meta"], &defaults.meta).await,
+        frag: read_color_slot(&["color.diff.frag", "diff.color.frag"], &defaults.frag).await,
+        func: read_color_slot(&["color.diff.func", "diff.color.func"], &defaults.func).await,
+        context: read_color_slot(
+            &[
+                "color.diff.context",
+                "color.diff.plain",
+                "diff.color.context",
+                "diff.color.plain",
+            ],
+            &defaults.context,
+        )
+        .await,
+        old: read_color_slot(&["color.diff.old", "diff.color.old"], &defaults.old).await,
+        new: read_color_slot(&["color.diff.new", "diff.color.new"], &defaults.new).await,
+        whitespace: read_color_slot(
+            &["color.diff.whitespace", "diff.color.whitespace"],
+            &defaults.whitespace,
+        )
+        .await,
+        old_moved: read_color_slot(
+            &["color.diff.oldMoved", "diff.color.oldMoved"],
+            &defaults.old_moved,
+        )
+        .await,
+        old_moved_alt: read_color_slot(
+            &[
+                "color.diff.oldMovedAlternative",
+                "diff.color.oldMovedAlternative",
+            ],
+            &defaults.old_moved_alt,
+        )
+        .await,
+        new_moved: read_color_slot(
+            &["color.diff.newMoved", "diff.color.newMoved"],
+            &defaults.new_moved,
+        )
+        .await,
+        new_moved_alt: read_color_slot(
+            &[
+                "color.diff.newMovedAlternative",
+                "diff.color.newMovedAlternative",
+            ],
+            &defaults.new_moved_alt,
+        )
+        .await,
+    }
+}
+
 pub(crate) struct ResolvedDiffConfig {
     pub(super) context: usize,
     pub(super) rename_threshold: Option<u32>,
@@ -29,6 +294,8 @@ pub(crate) struct ResolvedDiffConfig {
     /// fail during config resolution instead of deep in rendering.
     #[allow(dead_code)]
     pub(super) color_moved_ws: ColorMovedWs,
+    pub(super) core_whitespace: WhitespaceRule,
+    pub(super) ws_error_highlight: WsErrorHighlight,
     pub(super) prefixes: DiffPrefixes,
 }
 
@@ -90,14 +357,68 @@ pub(super) async fn resolve_diff_config(args: &DiffArgs) -> Result<ResolvedDiffC
             .unwrap_or(super::DEFAULT_RENAME_LIMIT),
     };
     let rename_comparison_budget = configured_diff_rename_comparison_budget().await?;
+    let core_whitespace = configured_core_whitespace().await?;
     let color_moved_ws = parse_color_moved_ws(&args.color_moved_ws)?;
+    let ws_error_highlight = parse_ws_error_highlight(&args.ws_error_highlight)?;
     Ok(ResolvedDiffConfig {
         context,
         rename_threshold,
         rename_limit,
         rename_comparison_budget,
         color_moved_ws,
+        core_whitespace,
+        ws_error_highlight,
         prefixes,
+    })
+}
+
+/// `core.whitespace`: comma-separated Git whitespace rules read through the
+/// `-c`-aware strict local→global→system cascade (`DIFF-33`, `#557`).
+pub(super) async fn configured_core_whitespace() -> Result<WhitespaceRule, DiffError> {
+    let Some(value) = read_diff_config("core.whitespace").await? else {
+        return Ok(WhitespaceRule::default());
+    };
+    Ok(parse_whitespace_rule(&value))
+}
+
+/// Resolve prefixes for `--no-index` (which may run inside or outside a repo).
+pub(super) async fn resolve_no_index_prefixes(args: &DiffArgs) -> Result<DiffPrefixes, DiffError> {
+    if args.no_prefix || (args.src_prefix.is_some() && args.dst_prefix.is_some()) {
+        let mut source = if args.no_prefix {
+            String::new()
+        } else {
+            args.src_prefix.clone().unwrap_or_else(|| "a/".to_string())
+        };
+        let mut destination = if args.no_prefix {
+            String::new()
+        } else {
+            args.dst_prefix.clone().unwrap_or_else(|| "b/".to_string())
+        };
+        if let Some(explicit) = &args.src_prefix {
+            source.clone_from(explicit);
+        }
+        if let Some(explicit) = &args.dst_prefix {
+            destination.clone_from(explicit);
+        }
+        if args.reverse {
+            std::mem::swap(&mut source, &mut destination);
+        }
+        return Ok(DiffPrefixes {
+            source,
+            destination,
+        });
+    }
+    if crate::utils::util::require_repo().is_ok() {
+        return configured_diff_prefixes(args).await;
+    }
+    let mut source = args.src_prefix.clone().unwrap_or_else(|| "a/".to_string());
+    let mut destination = args.dst_prefix.clone().unwrap_or_else(|| "b/".to_string());
+    if args.reverse {
+        std::mem::swap(&mut source, &mut destination);
+    }
+    Ok(DiffPrefixes {
+        source,
+        destination,
     })
 }
 
@@ -187,6 +508,17 @@ async fn configured_diff_bool(key: &'static str) -> Result<bool, DiffError> {
 }
 
 async fn configured_diff_prefixes(args: &DiffArgs) -> Result<DiffPrefixes, DiffError> {
+    if args.no_prefix {
+        let mut source = args.src_prefix.clone().unwrap_or_default();
+        let mut destination = args.dst_prefix.clone().unwrap_or_default();
+        if args.reverse {
+            std::mem::swap(&mut source, &mut destination);
+        }
+        return Ok(DiffPrefixes {
+            source,
+            destination,
+        });
+    }
     if let (Some(source), Some(destination)) = (&args.src_prefix, &args.dst_prefix) {
         let (mut source, mut destination) = (source.clone(), destination.clone());
         if args.reverse {

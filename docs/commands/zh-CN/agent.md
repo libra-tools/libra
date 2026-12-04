@@ -439,6 +439,27 @@ libra agent mcp --stdio --allow-write --actor workbuddy
 | `libra_checkpoint_show` | 只读 | 显示当前 actor（`mcp~<actor>`）的单个 checkpoint（含 `target_oid`）；不存在或属于其他 actor 时返回 `LBR-AGENT-032`。 |
 | `libra_checkpoint_create` | 写入（`--allow-write`） | 为当前工作树 HEAD 创建幂等 checkpoint（必填 `operation_id`；unborn HEAD 返回 `LBR-AGENT-035`），checkpoint ID 为 `<actor>~ck~<operation_id>`。 |
 | `libra_commit` | 写入（`--allow-write`） | 在原子前提保护下提交当前暂存区：必填 `message`、`expected_head`（提交 OID，或 `null` 表示在未出生分支上创建首个提交）、`expected_head_ref`（分支名，或 `null` 表示 detached HEAD）、`expected_tree`（取自 `libra_status` 或 staged `libra_diff` 的 `index_tree`）、`operation_id`，以及可选 `allow_empty`。服务端自动注入运维审批（`operator:--allow-write:<actor>`）并计入 operation 摘要。同 `operation_id` 同参数重放返回原提交，参数冲突返回 `LBR-AGENT-033`，HEAD、符号引用或暂存树漂移均原子拒绝并返回 `LBR-AGENT-038`。若提交写入后、回执前崩溃，下次启动会将遗留 `pending` 操作标记为 `quarantined`，重放返回 `LBR-AGENT-035`。MCP 绝不执行仓库 hook（原因见 DEFER-MC-09）：存在任一会执行的提交 hook（`pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`，不含 `libra init` 内置空 `pre-commit`）时返回 `LBR-AGENT-035`（`reason = "hooks_present"`）且不执行 hook、不改 HEAD；若预检后才出现 `post-commit`，提交会生效但不会运行该 hook，并在结果中以 `post_commit_skipped = true` 报告。 |
+| `libra_workspace_list` | 只读 | 分页列出仓库的 workspace registry 记录（`state`、`limit`、`cursor`），与 `libra --json agent workspace list` 共用查询与 JSON 结构。 |
+| `libra_workspace_show` | 只读 | 按 `workspace_id` 查看单条 workspace registry 记录，与 `libra --json agent workspace show` 共用查询与稳定错误码。 |
+| `libra_workspace_claim` | 写入（`--allow-write`） | 为当前工作树（含主工作树）原子取得可重放的 linked workspace lease，owner 为 `mcp:mcp~<actor>`（必填 `operation_id`，可选 `lease_ttl_ms`，缺省 `600000` 毫秒）。 |
+| `libra_workspace_renew` | 写入（`--allow-write`） | 续期当前工作树中属于本 actor 的 lease（必填 `operation_id`、`workspace_id`、`lease_fence`，可选 `lease_ttl_ms`；续期不会缩短既有到期时间；单个 lease 至多 16 次 renew，超出返回 `LBR-AGENT-035` `renew_limit`）。 |
+| `libra_workspace_release` | 写入（`--allow-write`） | 释放当前工作树中属于本 actor 的 lease（必填 `operation_id`、`workspace_id`、`lease_fence`；重放返回首次成功结果；不受仓库写配额或 `renew_limit` 阻塞）。 |
+| `libra_trace_session_list` | 只读 | 分页列出已捕获 agent session 的元数据摘要（`agent`、`state`、`limit`、`cursor`），与 `libra --json agent session list` 同源；无表时返回空页，绝不读取 transcript blob。 |
+| `libra_trace_session_show` | 只读 | 按 `session_id` 查看单个已捕获 session 的元数据摘要，与 `libra --json agent session show` 同源，绝不读取 transcript blob。 |
+| `libra_trace_checkpoint_list` | 只读 | 分页列出已捕获 agent checkpoint 的元数据摘要（`session`、`limit`、`cursor`），与 `libra --json agent checkpoint list` 同源；无表时返回空页，绝不读取 transcript blob。 |
+| `libra_trace_checkpoint_show` | 只读 | 按 `checkpoint_id` 查看单个已捕获 checkpoint 的安全元数据摘要，绝不读取 transcript blob。 |
+
+#### `libra_workspace_claim`
+
+为服务端当前所在工作树（含主工作树，使用服务端派生的保留身份，绝不创建 TaskCopy）取得 linked workspace lease。必填 `operation_id`，可选 `lease_ttl_ms`（范围 `1000..=3600000`，缺省 `600000` 毫秒）。lease owner 由服务端派生为 `mcp:mcp~<actor>`。claim 在单个事务内同步写入 `agent_mcp_intent`、`agent_mcp_operation`、`agent_mcp_lease` 与写配额（1 组并预留 34 KiB 结算额度以覆盖 16 次 renew 与 1 次 release）。在同一工作树中以相同 `operation_id` 与参数重放返回首次结果；跨工作树重放返回 `LBR-AGENT-032`，参数不同返回 `LBR-AGENT-033`，其他持有者占有时返回 `LBR-AGENT-022`。
+
+#### `libra_workspace_renew`
+
+续期当前工作树中属于本 actor 的存活 lease。必填 `operation_id`、`workspace_id`、`lease_fence`；可选 `lease_ttl_ms`（范围 `1000..=3600000`），缺省时沿用 claim 记录的 TTL。续期不会缩短既有到期时间（取 `max(ttl, 剩余时间)`）。规范化请求大小上限为 `1 KiB`，超出在记录意图前以 `LBR-AGENT-027` 拒绝。单个 lease 至多允许 16 次成功 renew，第 17 次以 `LBR-AGENT-035`（`reason = "renew_limit"`）拒绝且不写任何行。renew 使用 claim 时预留的结算额度（不受写配额阻塞），工作树或 actor 不匹配返回 `LBR-AGENT-032`，fence 过期或已释放返回 `LBR-AGENT-023`。同工作树重放返回首次结果，跨工作树重放返回 `LBR-AGENT-032`。
+
+#### `libra_workspace_release`
+
+释放当前工作树中属于本 actor 的存活 lease。必填 `operation_id`、`workspace_id`、`lease_fence`。release 在单个事务内执行并使用 claim 预留的结算额度（不受写配额与 `renew_limit` 阻塞）。请求超过 `1 KiB` 返回 `LBR-AGENT-027`，工作树或 actor 不匹配返回 `LBR-AGENT-032`，fence 不匹配或已释放则在写入任何行之前返回 `LBR-AGENT-023`。同工作树内以相同 `operation_id` 与参数重放已成功的 release 返回首次成功结果而非 `LBR-AGENT-023`；跨工作树重放返回 `LBR-AGENT-032`。
 
 ### 升级说明
 

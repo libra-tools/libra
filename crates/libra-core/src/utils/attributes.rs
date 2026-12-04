@@ -1295,11 +1295,32 @@ fn read_regular_beneath_attribute_source(
     Ok((contents, after_fingerprint))
 }
 
+pub const DEFAULT_CONFLICT_MARKER_SIZE: usize = 7;
+
 pub fn diff_driver_for_path(path: &Path) -> Option<String> {
     match attribute_state_for_path("diff", path) {
         Some(AttributeState::Value(driver)) if !driver.is_empty() => Some(driver),
         _ => None,
     }
+}
+
+/// Resolve the effective `conflict-marker-size` attribute for `path`, matching
+/// Git's `ll_merge_marker_size`: unset, unspecified, non-numeric, or
+/// non-positive values fall back to `7` (`DIFF-34`).
+pub fn conflict_marker_size_for_path(path: &Path) -> usize {
+    match attribute_state_for_path("conflict-marker-size", path) {
+        Some(AttributeState::Value(raw)) => match raw.trim().parse::<usize>() {
+            Ok(size) if size > 0 => size,
+            _ => DEFAULT_CONFLICT_MARKER_SIZE,
+        },
+        _ => DEFAULT_CONFLICT_MARKER_SIZE,
+    }
+}
+
+/// Resolve the `whitespace` attribute state for `path` from `.gitattributes`
+/// and standard attribute sources (`DIFF-35`).
+pub fn whitespace_attr_for_path(path: &Path) -> Option<AttributeState> {
+    attribute_state_for_path("whitespace", path)
 }
 
 pub fn is_export_ignored(path: &Path) -> bool {

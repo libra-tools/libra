@@ -4,8 +4,10 @@
 //! internal metadata (`meta_schema`, `meta_generation`,
 //! `queue_highwater_priority`, `queue_highwater_normal`, `capture_dedup_keys`,
 //! `capture_sequences`), and same-transaction secondary indexes
-//! (`sessions_by_time`, `checkpoints_by_session`, `events_by_time`,
-//! `bridge_events_by_seq`) inside `.libra/private/capture.gen-<id>.redb` using
+//! (`sessions_by_time`, `sessions_by_agent_time`, `sessions_by_state_time`,
+//! `sessions_by_agent_state_time`, `checkpoints_by_session`,
+//! `checkpoints_by_time`, `events_by_time`, `bridge_events_by_seq`) inside
+//! `.libra/private/capture.gen-<id>.redb` using
 //! versioned `[schema_ver: u16_le][postcard]` envelopes (`crate::storage::codec`).
 //!
 //! Every read and write transaction validates `META_SCHEMA` (`DatabaseRole::Capture`,
@@ -14,8 +16,9 @@
 //! (`ADR-RB-03` #3, `ADR-RB-04` #4).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, BinaryHeap},
     fmt, fs, io,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -101,6 +104,10 @@ pub const CAPTURE_CODEC_VERSION: u16 = 1;
 
 /// Default bounded write-lock timeout for [`RedbCaptureStore`] (`30s`).
 pub const DEFAULT_CAPTURE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fail-closed row scan budget applied ONLY when a pre-existing legacy
+/// read-only `capture.redb` lacks the new pagination secondary index tables.
+const MAX_UNINDEXED_SCAN_ROWS: usize = 10_000;
 
 const SINGLETON_KEY: &str = "singleton";
 const SEQ_KEY_BRIDGE_EVENT: &str = "agent_bridge_event";
@@ -196,9 +203,28 @@ pub const CAPTURE_SEQUENCES_TABLE: TableDefinition<'static, &str, &[u8]> =
 /// `SESSIONS_BY_TIME`: `(invert_capture_timestamp(started_at), session_id) -> marker`.
 pub const SESSIONS_BY_TIME_TABLE: TableDefinition<'static, (u64, &str), &[u8]> =
     TableDefinition::new("sessions_by_time");
+/// `SESSIONS_BY_AGENT_TIME`: `(agent_kind, invert_capture_timestamp(started_at), session_id) -> ()`
+/// for O(limit * log N) agent-filtered session pagination.
+pub const SESSIONS_BY_AGENT_TIME_TABLE: TableDefinition<'static, (&str, u64, &str), ()> =
+    TableDefinition::new("sessions_by_agent_time");
+/// `SESSIONS_BY_STATE_TIME`: `(state, invert_capture_timestamp(started_at), session_id) -> ()`
+/// for O(limit * log N) state-filtered session pagination.
+pub const SESSIONS_BY_STATE_TIME_TABLE: TableDefinition<'static, (&str, u64, &str), ()> =
+    TableDefinition::new("sessions_by_state_time");
+/// `SESSIONS_BY_AGENT_STATE_TIME`: `(agent_kind, state, invert_capture_timestamp(started_at), session_id) -> ()`
+/// for O(limit * log N) agent+state-filtered session pagination.
+pub const SESSIONS_BY_AGENT_STATE_TIME_TABLE: TableDefinition<
+    'static,
+    (&str, &str, u64, &str),
+    (),
+> = TableDefinition::new("sessions_by_agent_state_time");
 /// `CHECKPOINTS_BY_SESSION`: `(session_id, created_at, checkpoint_id) -> marker`.
 pub const CHECKPOINTS_BY_SESSION_TABLE: TableDefinition<'static, (&str, i64, &str), &[u8]> =
     TableDefinition::new("checkpoints_by_session");
+/// `CHECKPOINTS_BY_TIME`: `(invert_capture_timestamp(created_at), checkpoint_id) -> ()`
+/// yielding `(created_at DESC, checkpoint_id ASC)` for O(limit * log N) cross-session pagination.
+pub const CHECKPOINTS_BY_TIME_TABLE: TableDefinition<'static, (u64, &str), ()> =
+    TableDefinition::new("checkpoints_by_time");
 /// `EVENTS_BY_TIME`: `(created_at, bridge_session_id, event_seq) -> event_id`.
 pub const EVENTS_BY_TIME_TABLE: TableDefinition<'static, (i64, &str, i64), &[u8]> =
     TableDefinition::new("events_by_time");
@@ -324,6 +350,17 @@ impl StoredCaptureSessionState {
                 validate_non_empty_no_nul(&raw, "agent_session.state")?;
                 Ok(raw)
             }
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Condensed => "condensed",
+            Self::Stopped => "stopped",
+            Self::Quarantined => "quarantined",
+            Self::Unknown(raw) => raw.as_str(),
         }
     }
 
@@ -579,8 +616,20 @@ fn open_all_capture_tables_for_init(wtx: &WriteTransaction) -> StorageResult<()>
         .open_table(SESSIONS_BY_TIME_TABLE)
         .map_err(|e| map_redb_table_err(e, "init sessions_by_time"))?;
     let _ = wtx
+        .open_table(SESSIONS_BY_AGENT_TIME_TABLE)
+        .map_err(|e| map_redb_table_err(e, "init sessions_by_agent_time"))?;
+    let _ = wtx
+        .open_table(SESSIONS_BY_STATE_TIME_TABLE)
+        .map_err(|e| map_redb_table_err(e, "init sessions_by_state_time"))?;
+    let _ = wtx
+        .open_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE)
+        .map_err(|e| map_redb_table_err(e, "init sessions_by_agent_state_time"))?;
+    let _ = wtx
         .open_table(CHECKPOINTS_BY_SESSION_TABLE)
         .map_err(|e| map_redb_table_err(e, "init checkpoints_by_session"))?;
+    let _ = wtx
+        .open_table(CHECKPOINTS_BY_TIME_TABLE)
+        .map_err(|e| map_redb_table_err(e, "init checkpoints_by_time"))?;
     let _ = wtx
         .open_table(EVENTS_BY_TIME_TABLE)
         .map_err(|e| map_redb_table_err(e, "init events_by_time"))?;
@@ -783,6 +832,163 @@ fn ensure_tombstone_indexes_synced(db: &Database) -> StorageResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PaginationIndexPresence {
+    checkpoints_by_time: bool,
+    sessions_by_agent_time: bool,
+    sessions_by_state_time: bool,
+    sessions_by_agent_state_time: bool,
+}
+
+impl PaginationIndexPresence {
+    const ALL: Self = Self {
+        checkpoints_by_time: true,
+        sessions_by_agent_time: true,
+        sessions_by_state_time: true,
+        sessions_by_agent_state_time: true,
+    };
+
+    fn from_table_names(present: &BTreeSet<String>) -> Self {
+        Self {
+            checkpoints_by_time: present.contains(CHECKPOINTS_BY_TIME_TABLE.name()),
+            sessions_by_agent_time: present.contains(SESSIONS_BY_AGENT_TIME_TABLE.name()),
+            sessions_by_state_time: present.contains(SESSIONS_BY_STATE_TIME_TABLE.name()),
+            sessions_by_agent_state_time: present
+                .contains(SESSIONS_BY_AGENT_STATE_TIME_TABLE.name()),
+        }
+    }
+
+    fn all_present(self) -> bool {
+        self.checkpoints_by_time
+            && self.sessions_by_agent_time
+            && self.sessions_by_state_time
+            && self.sessions_by_agent_state_time
+    }
+}
+
+fn detect_pagination_indexes_in_wtx(
+    wtx: &WriteTransaction,
+) -> StorageResult<PaginationIndexPresence> {
+    let present: BTreeSet<String> = wtx
+        .list_tables()
+        .map_err(|e| map_redb_storage_err(e, "list redb capture tables for pagination indexes"))?
+        .map(|h| h.name().to_string())
+        .collect();
+    Ok(PaginationIndexPresence::from_table_names(&present))
+}
+
+fn ensure_pagination_indexes_synced(db: &Database) -> StorageResult<()> {
+    let needs_backfill = {
+        let rtx = begin_checked_read(db, DatabaseRole::Capture)?;
+        let present: BTreeSet<String> = rtx
+            .list_tables()
+            .map_err(|e| map_redb_storage_err(e, "list redb capture tables for pagination sync"))?
+            .map(|h| h.name().to_string())
+            .collect();
+        !PaginationIndexPresence::from_table_names(&present).all_present()
+    };
+    if !needs_backfill {
+        return Ok(());
+    }
+
+    let wtx =
+        begin_checked_write_blocking(db, DatabaseRole::Capture, DEFAULT_CAPTURE_WRITE_TIMEOUT)?;
+    let presence = detect_pagination_indexes_in_wtx(&wtx)?;
+    if presence.all_present() {
+        return Ok(());
+    }
+
+    if !presence.checkpoints_by_time {
+        let tbl = wtx
+            .open_table(AGENT_CHECKPOINT_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open agent_checkpoint for time backfill"))?;
+        let mut by_time = wtx
+            .open_table(CHECKPOINTS_BY_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open checkpoints_by_time for backfill"))?;
+        for entry in tbl
+            .iter()
+            .map_err(|e| map_redb_storage_err(e, "iter agent_checkpoint for time backfill"))?
+        {
+            let (_, v) =
+                entry.map_err(|e| map_redb_storage_err(e, "read agent_checkpoint for backfill"))?;
+            let cp: AgentCheckpointRecord = dec(v.value())?;
+            by_time
+                .insert(
+                    (
+                        invert_capture_timestamp(cp.created_at),
+                        cp.checkpoint_id.as_str(),
+                    ),
+                    (),
+                )
+                .map_err(|e| map_redb_storage_err(e, "backfill checkpoints_by_time"))?;
+        }
+    }
+
+    if !presence.sessions_by_agent_time
+        || !presence.sessions_by_state_time
+        || !presence.sessions_by_agent_state_time
+    {
+        let tbl = wtx
+            .open_table(AGENT_SESSION_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open agent_session for filter backfill"))?;
+        let mut by_agent =
+            if !presence.sessions_by_agent_time {
+                Some(wtx.open_table(SESSIONS_BY_AGENT_TIME_TABLE).map_err(|e| {
+                    map_redb_table_err(e, "open sessions_by_agent_time for backfill")
+                })?)
+            } else {
+                None
+            };
+        let mut by_state =
+            if !presence.sessions_by_state_time {
+                Some(wtx.open_table(SESSIONS_BY_STATE_TIME_TABLE).map_err(|e| {
+                    map_redb_table_err(e, "open sessions_by_state_time for backfill")
+                })?)
+            } else {
+                None
+            };
+        let mut by_agent_state = if !presence.sessions_by_agent_state_time {
+            Some(
+                wtx.open_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE)
+                    .map_err(|e| {
+                        map_redb_table_err(e, "open sessions_by_agent_state_time for backfill")
+                    })?,
+            )
+        } else {
+            None
+        };
+        for entry in tbl
+            .iter()
+            .map_err(|e| map_redb_storage_err(e, "iter agent_session for filter backfill"))?
+        {
+            let (_, v) =
+                entry.map_err(|e| map_redb_storage_err(e, "read agent_session for backfill"))?;
+            let sess: StoredAgentSessionRecord = dec(v.value())?;
+            let agent = sess.agent_kind.as_str();
+            let state = sess.state.as_str();
+            let inv_ts = invert_capture_timestamp(sess.started_at);
+            let sid = sess.session_id.as_str();
+            if let Some(ref mut idx) = by_agent {
+                idx.insert((agent, inv_ts, sid), ())
+                    .map_err(|e| map_redb_storage_err(e, "backfill sessions_by_agent_time"))?;
+            }
+            if let Some(ref mut idx) = by_state {
+                idx.insert((state, inv_ts, sid), ())
+                    .map_err(|e| map_redb_storage_err(e, "backfill sessions_by_state_time"))?;
+            }
+            if let Some(ref mut idx) = by_agent_state {
+                idx.insert((agent, state, inv_ts, sid), ()).map_err(|e| {
+                    map_redb_storage_err(e, "backfill sessions_by_agent_state_time")
+                })?;
+            }
+        }
+    }
+
+    wtx.commit()
+        .map_err(|e| map_redb_commit_err(e, "commit pagination index backfill"))?;
+    Ok(())
+}
+
 fn ensure_not_tombstoned_by_provider(
     wtx: &WriteTransaction,
     agent_kind: &str,
@@ -821,16 +1027,32 @@ fn ensure_not_tombstoned_by_session(
 }
 
 fn upsert_session_in_wtx(wtx: &WriteTransaction, rec: &AgentSessionRecord) -> StorageResult<()> {
+    upsert_session_in_wtx_with_indexes(wtx, rec, PaginationIndexPresence::ALL)
+}
+
+fn upsert_session_in_wtx_with_indexes(
+    wtx: &WriteTransaction,
+    rec: &AgentSessionRecord,
+    pagination_indexes: PaginationIndexPresence,
+) -> StorageResult<()> {
     let stored = StoredAgentSessionRecord::from_record(
         rec,
         StoredCaptureSessionState::from_known(rec.state),
     );
-    upsert_stored_session_in_wtx(wtx, &stored)
+    upsert_stored_session_in_wtx_with_indexes(wtx, &stored, pagination_indexes)
 }
 
 fn upsert_stored_session_in_wtx(
     wtx: &WriteTransaction,
     rec: &StoredAgentSessionRecord,
+) -> StorageResult<()> {
+    upsert_stored_session_in_wtx_with_indexes(wtx, rec, PaginationIndexPresence::ALL)
+}
+
+fn upsert_stored_session_in_wtx_with_indexes(
+    wtx: &WriteTransaction,
+    rec: &StoredAgentSessionRecord,
+    pagination_indexes: PaginationIndexPresence,
 ) -> StorageResult<()> {
     // RB-06c AC1: Enforce same-transaction agent_import_tombstone re-import rejection
     // on both (agent_kind, provider_session_id) and erased_session_id.
@@ -908,15 +1130,10 @@ fn upsert_stored_session_in_wtx(
     sessions
         .insert(rec.session_id.as_str(), bytes.as_slice())
         .map_err(|e| map_redb_storage_err(e, "insert agent_session"))?;
+    let new_inv_ts = invert_capture_timestamp(rec.started_at);
     let marker = enc(&MarkerValue)?;
     by_time
-        .insert(
-            (
-                invert_capture_timestamp(rec.started_at),
-                rec.session_id.as_str(),
-            ),
-            marker.as_slice(),
-        )
+        .insert((new_inv_ts, rec.session_id.as_str()), marker.as_slice())
         .map_err(|e| map_redb_storage_err(e, "insert sessions_by_time"))?;
     let provider_idx = enc(&SessionProviderIndexEntry {
         session_id: rec.session_id.clone(),
@@ -924,12 +1141,100 @@ fn upsert_stored_session_in_wtx(
     by_provider
         .insert(new_provider_key, provider_idx.as_slice())
         .map_err(|e| map_redb_storage_err(e, "insert sessions_by_provider"))?;
+
+    drop(sessions);
+    drop(by_time);
+    drop(by_provider);
+
+    if pagination_indexes.sessions_by_agent_time {
+        let mut by_agent = wtx
+            .open_table(SESSIONS_BY_AGENT_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open sessions_by_agent_time"))?;
+        if let Some(old) = &existing
+            && (old.agent_kind != rec.agent_kind || old.started_at != rec.started_at)
+        {
+            by_agent
+                .remove((
+                    old.agent_kind.as_str(),
+                    invert_capture_timestamp(old.started_at),
+                    rec.session_id.as_str(),
+                ))
+                .map_err(|e| map_redb_storage_err(e, "prune stale sessions_by_agent_time"))?;
+        }
+        by_agent
+            .insert(
+                (rec.agent_kind.as_str(), new_inv_ts, rec.session_id.as_str()),
+                (),
+            )
+            .map_err(|e| map_redb_storage_err(e, "insert sessions_by_agent_time"))?;
+    }
+    if pagination_indexes.sessions_by_state_time {
+        let mut by_state = wtx
+            .open_table(SESSIONS_BY_STATE_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open sessions_by_state_time"))?;
+        if let Some(old) = &existing
+            && (old.state != rec.state || old.started_at != rec.started_at)
+        {
+            by_state
+                .remove((
+                    old.state.as_str(),
+                    invert_capture_timestamp(old.started_at),
+                    rec.session_id.as_str(),
+                ))
+                .map_err(|e| map_redb_storage_err(e, "prune stale sessions_by_state_time"))?;
+        }
+        by_state
+            .insert(
+                (rec.state.as_str(), new_inv_ts, rec.session_id.as_str()),
+                (),
+            )
+            .map_err(|e| map_redb_storage_err(e, "insert sessions_by_state_time"))?;
+    }
+    if pagination_indexes.sessions_by_agent_state_time {
+        let mut by_agent_state = wtx
+            .open_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open sessions_by_agent_state_time"))?;
+        if let Some(old) = &existing
+            && (old.agent_kind != rec.agent_kind
+                || old.state != rec.state
+                || old.started_at != rec.started_at)
+        {
+            by_agent_state
+                .remove((
+                    old.agent_kind.as_str(),
+                    old.state.as_str(),
+                    invert_capture_timestamp(old.started_at),
+                    rec.session_id.as_str(),
+                ))
+                .map_err(|e| map_redb_storage_err(e, "prune stale sessions_by_agent_state_time"))?;
+        }
+        by_agent_state
+            .insert(
+                (
+                    rec.agent_kind.as_str(),
+                    rec.state.as_str(),
+                    new_inv_ts,
+                    rec.session_id.as_str(),
+                ),
+                (),
+            )
+            .map_err(|e| map_redb_storage_err(e, "insert sessions_by_agent_state_time"))?;
+    }
+
     Ok(())
 }
 
 fn upsert_checkpoint_in_wtx(
     wtx: &WriteTransaction,
     rec: &AgentCheckpointRecord,
+) -> StorageResult<()> {
+    upsert_checkpoint_in_wtx_with_indexes(wtx, rec, PaginationIndexPresence::ALL)
+}
+
+fn upsert_checkpoint_in_wtx_with_indexes(
+    wtx: &WriteTransaction,
+    rec: &AgentCheckpointRecord,
+    pagination_indexes: PaginationIndexPresence,
 ) -> StorageResult<()> {
     // RB-06c AC1: Enforce same-transaction agent_import_tombstone rejection for
     // checkpoints referencing an erased session.
@@ -970,7 +1275,7 @@ fn upsert_checkpoint_in_wtx(
         .map(|g| dec::<AgentCheckpointRecord>(g.value()))
         .transpose()?;
 
-    if let Some(old) = existing
+    if let Some(old) = &existing
         && (old.session_id != rec.session_id || old.created_at != rec.created_at)
     {
         by_session
@@ -997,6 +1302,34 @@ fn upsert_checkpoint_in_wtx(
             marker.as_slice(),
         )
         .map_err(|e| map_redb_storage_err(e, "insert checkpoints_by_session"))?;
+
+    drop(checkpoints);
+    drop(by_session);
+
+    if pagination_indexes.checkpoints_by_time {
+        let mut by_time = wtx
+            .open_table(CHECKPOINTS_BY_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open checkpoints_by_time"))?;
+        if let Some(old) = &existing
+            && old.created_at != rec.created_at
+        {
+            by_time
+                .remove((
+                    invert_capture_timestamp(old.created_at),
+                    old.checkpoint_id.as_str(),
+                ))
+                .map_err(|e| map_redb_storage_err(e, "prune stale checkpoints_by_time"))?;
+        }
+        by_time
+            .insert(
+                (
+                    invert_capture_timestamp(rec.created_at),
+                    rec.checkpoint_id.as_str(),
+                ),
+                (),
+            )
+            .map_err(|e| map_redb_storage_err(e, "insert checkpoints_by_time"))?;
+    }
     Ok(())
 }
 
@@ -1137,6 +1470,134 @@ fn append_workspace_scope_audit_in_wtx(
     Ok(())
 }
 
+fn list_sessions_page_legacy_fallback(
+    rtx: &ReadTransaction,
+    sessions: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    agent_filter: Option<&str>,
+    state_filter: Option<&str>,
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+    scan_budget: usize,
+) -> StorageResult<Vec<AgentSessionRecord>> {
+    let by_time = rtx
+        .open_table(SESSIONS_BY_TIME_TABLE)
+        .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
+    let iter = match cursor {
+        Some((cursor_ts, cursor_id)) => {
+            let start = (invert_capture_timestamp(*cursor_ts), cursor_id.as_str());
+            by_time
+                .range((Bound::Excluded(start), Bound::Unbounded))
+                .map_err(|e| map_redb_storage_err(e, "range sessions_by_time"))?
+        }
+        None => by_time
+            .range(..)
+            .map_err(|e| map_redb_storage_err(e, "iter sessions_by_time"))?,
+    };
+    let mut scanned = 0usize;
+    let mut out = Vec::with_capacity(limit.min(256));
+    for entry in iter {
+        scanned += 1;
+        if scanned > scan_budget {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "unindexed legacy redb scan on `sessions_by_time` exceeded safety budget of {scan_budget} rows; reopen read-write to build secondary indexes"
+                ),
+            });
+        }
+        let (k, _) = entry.map_err(|e| map_redb_storage_err(e, "read sessions_by_time"))?;
+        let sid = k.value().1;
+        let Some(raw) = sessions
+            .get(sid)
+            .map_err(|e| map_redb_storage_err(e, "get session from index"))?
+        else {
+            continue;
+        };
+        let stored: StoredAgentSessionRecord = dec(raw.value())?;
+        if let Some(agent) = agent_filter
+            && stored.agent_kind.as_str() != agent
+        {
+            continue;
+        }
+        if let Some(st) = state_filter
+            && stored.state.as_str() != st
+        {
+            continue;
+        }
+        out.push(stored.try_into_session_record()?);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn list_checkpoints_page_unindexed_fallback(
+    cps: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    cursor: Option<&(i64, String)>,
+    limit: usize,
+    scan_budget: usize,
+) -> StorageResult<Vec<AgentCheckpointRecord>> {
+    struct HeapCheckpoint(AgentCheckpointRecord);
+    impl PartialEq for HeapCheckpoint {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.created_at == other.0.created_at && self.0.checkpoint_id == other.0.checkpoint_id
+        }
+    }
+    impl Eq for HeapCheckpoint {}
+    impl PartialOrd for HeapCheckpoint {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for HeapCheckpoint {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Smaller means better in `(created_at DESC, checkpoint_id ASC)`
+            // order, so `BinaryHeap::peek()` always holds the worst of the
+            // top-K candidates and `into_sorted_vec()` emits rows in exact
+            // output order.
+            other
+                .0
+                .created_at
+                .cmp(&self.0.created_at)
+                .then_with(|| self.0.checkpoint_id.cmp(&other.0.checkpoint_id))
+        }
+    }
+
+    let mut scanned = 0usize;
+    let mut heap: BinaryHeap<HeapCheckpoint> = BinaryHeap::with_capacity(limit.min(256));
+    for entry in cps
+        .iter()
+        .map_err(|e| map_redb_storage_err(e, "iter agent_checkpoint"))?
+    {
+        scanned += 1;
+        if scanned > scan_budget {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "unindexed legacy redb scan on `agent_checkpoint` exceeded safety budget of {scan_budget} rows; reopen read-write to build secondary indexes"
+                ),
+            });
+        }
+        let (_, raw) = entry.map_err(|e| map_redb_storage_err(e, "read agent_checkpoint"))?;
+        let cp: AgentCheckpointRecord = dec(raw.value())?;
+        if let Some((cursor_ts, cursor_id)) = cursor
+            && !(cp.created_at < *cursor_ts
+                || (cp.created_at == *cursor_ts && cp.checkpoint_id.as_str() > cursor_id.as_str()))
+        {
+            continue;
+        }
+        let candidate = HeapCheckpoint(cp);
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
+    }
+
+    Ok(heap.into_sorted_vec().into_iter().map(|h| h.0).collect())
+}
+
 fn delete_checkpoint_in_wtx(wtx: &WriteTransaction, checkpoint_id: &str) -> StorageResult<bool> {
     let existing = {
         let mut cps = wtx
@@ -1162,6 +1623,17 @@ fn delete_checkpoint_in_wtx(wtx: &WriteTransaction, checkpoint_id: &str) -> Stor
                 cp.checkpoint_id.as_str(),
             ))
             .map_err(|e| map_redb_storage_err(e, "remove checkpoints_by_session entry"))?;
+    }
+    {
+        let mut by_time = wtx
+            .open_table(CHECKPOINTS_BY_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open checkpoints_by_time"))?;
+        by_time
+            .remove((
+                invert_capture_timestamp(cp.created_at),
+                cp.checkpoint_id.as_str(),
+            ))
+            .map_err(|e| map_redb_storage_err(e, "remove checkpoints_by_time entry"))?;
     }
 
     // Cascade delete agent_coverage_conflict rows referencing incumbent_checkpoint_id
@@ -2538,6 +3010,7 @@ impl RedbCaptureStore {
                 verify_required_capture_tables(&rtx)?;
                 drop(rtx);
                 ensure_tombstone_indexes_synced(&db)?;
+                ensure_pagination_indexes_synced(&db)?;
                 Ok(db)
             })
             .await
@@ -2579,6 +3052,7 @@ impl RedbCaptureStore {
                 verify_required_capture_tables(&rtx)?;
                 drop(rtx);
                 ensure_tombstone_indexes_synced(&db)?;
+                ensure_pagination_indexes_synced(&db)?;
                 Ok(db)
             })
             .await
@@ -2617,6 +3091,7 @@ impl RedbCaptureStore {
             verify_required_capture_tables(&rtx)?;
             drop(rtx);
             ensure_tombstone_indexes_synced(&db)?;
+            ensure_pagination_indexes_synced(&db)?;
             Ok(db)
         })
         .await
@@ -3010,6 +3485,7 @@ impl RedbCaptureStore {
         wtx: &WriteTransaction,
         items: &[CaptureBatchItem],
     ) -> StorageResult<(usize, usize)> {
+        let pagination_indexes = detect_pagination_indexes_in_wtx(wtx)?;
         let marker = enc(&MarkerValue)?;
         let mut applied_count = 0usize;
         let mut deduplicated_count = 0usize;
@@ -3038,9 +3514,11 @@ impl RedbCaptureStore {
             }
 
             match &item.payload {
-                CaptureBatchPayload::UpsertSession(rec) => upsert_session_in_wtx(wtx, rec)?,
+                CaptureBatchPayload::UpsertSession(rec) => {
+                    upsert_session_in_wtx_with_indexes(wtx, rec, pagination_indexes)?;
+                }
                 CaptureBatchPayload::UpsertCheckpoint(rec) => {
-                    upsert_checkpoint_in_wtx(wtx, rec)?;
+                    upsert_checkpoint_in_wtx_with_indexes(wtx, rec, pagination_indexes)?;
                 }
                 CaptureBatchPayload::UpsertSessionCommit(rec) => {
                     put_session_commit_in_wtx(wtx, rec)?;
@@ -4179,6 +4657,244 @@ impl CaptureStore for RedbCaptureStore {
         .await
     }
 
+    async fn list_sessions_page(
+        &self,
+        agent_kind: Option<&str>,
+        state: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentSessionRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let agent_owned = agent_kind.map(ToString::to_string);
+        let state_owned = state.map(ToString::to_string);
+        let cursor_owned = cursor.map(|(ts, id)| (ts, id.to_string()));
+        self.read_tx(move |rtx| {
+            let sessions = rtx
+                .open_table(AGENT_SESSION_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
+            let mut out = Vec::with_capacity(limit.min(256));
+
+            match (agent_owned.as_deref(), state_owned.as_deref()) {
+                (None, None) => {
+                    let by_time = rtx
+                        .open_table(SESSIONS_BY_TIME_TABLE)
+                        .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
+                    let iter = match &cursor_owned {
+                        Some((cursor_ts, cursor_id)) => {
+                            let start = (invert_capture_timestamp(*cursor_ts), cursor_id.as_str());
+                            by_time
+                                .range((Bound::Excluded(start), Bound::Unbounded))
+                                .map_err(|e| map_redb_storage_err(e, "range sessions_by_time"))?
+                        }
+                        None => by_time
+                            .range(..)
+                            .map_err(|e| map_redb_storage_err(e, "iter sessions_by_time"))?,
+                    };
+                    for entry in iter {
+                        let (k, _) =
+                            entry.map_err(|e| map_redb_storage_err(e, "read sessions_by_time"))?;
+                        let sid = k.value().1;
+                        let Some(raw) = sessions
+                            .get(sid)
+                            .map_err(|e| map_redb_storage_err(e, "get session from index"))?
+                        else {
+                            continue;
+                        };
+                        let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                        out.push(stored.try_into_session_record()?);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                    Ok(out)
+                }
+                (Some(agent), None) => match rtx.open_table(SESSIONS_BY_AGENT_TIME_TABLE) {
+                    Ok(by_agent) => {
+                        let iter = match &cursor_owned {
+                            Some((cursor_ts, cursor_id)) => by_agent
+                                .range((
+                                    Bound::Excluded((
+                                        agent,
+                                        invert_capture_timestamp(*cursor_ts),
+                                        cursor_id.as_str(),
+                                    )),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "range sessions_by_agent_time")
+                                })?,
+                            None => by_agent
+                                .range((Bound::Included((agent, 0u64, "")), Bound::Unbounded))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "range sessions_by_agent_time")
+                                })?,
+                        };
+                        for entry in iter {
+                            let (k, _) = entry.map_err(|e| {
+                                map_redb_storage_err(e, "read sessions_by_agent_time")
+                            })?;
+                            let (key_agent, _, sid) = k.value();
+                            if key_agent != agent {
+                                break;
+                            }
+                            let Some(raw) = sessions.get(sid).map_err(|e| {
+                                map_redb_storage_err(e, "get session from agent index")
+                            })?
+                            else {
+                                continue;
+                            };
+                            let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                            out.push(stored.try_into_session_record()?);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                        Ok(out)
+                    }
+                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                        list_sessions_page_legacy_fallback(
+                            rtx,
+                            &sessions,
+                            Some(agent),
+                            None,
+                            cursor_owned.as_ref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        )
+                    }
+                    Err(e) => Err(map_redb_table_err(e, "open sessions_by_agent_time")),
+                },
+                (None, Some(st)) => match rtx.open_table(SESSIONS_BY_STATE_TIME_TABLE) {
+                    Ok(by_state) => {
+                        let iter = match &cursor_owned {
+                            Some((cursor_ts, cursor_id)) => by_state
+                                .range((
+                                    Bound::Excluded((
+                                        st,
+                                        invert_capture_timestamp(*cursor_ts),
+                                        cursor_id.as_str(),
+                                    )),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "range sessions_by_state_time")
+                                })?,
+                            None => by_state
+                                .range((Bound::Included((st, 0u64, "")), Bound::Unbounded))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "range sessions_by_state_time")
+                                })?,
+                        };
+                        for entry in iter {
+                            let (k, _) = entry.map_err(|e| {
+                                map_redb_storage_err(e, "read sessions_by_state_time")
+                            })?;
+                            let (key_state, _, sid) = k.value();
+                            if key_state != st {
+                                break;
+                            }
+                            let Some(raw) = sessions.get(sid).map_err(|e| {
+                                map_redb_storage_err(e, "get session from state index")
+                            })?
+                            else {
+                                continue;
+                            };
+                            let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                            out.push(stored.try_into_session_record()?);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                        Ok(out)
+                    }
+                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                        list_sessions_page_legacy_fallback(
+                            rtx,
+                            &sessions,
+                            None,
+                            Some(st),
+                            cursor_owned.as_ref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        )
+                    }
+                    Err(e) => Err(map_redb_table_err(e, "open sessions_by_state_time")),
+                },
+                (Some(agent), Some(st)) => {
+                    match rtx.open_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE) {
+                        Ok(by_agent_state) => {
+                            let iter = match &cursor_owned {
+                                Some((cursor_ts, cursor_id)) => by_agent_state
+                                    .range((
+                                        Bound::Excluded((
+                                            agent,
+                                            st,
+                                            invert_capture_timestamp(*cursor_ts),
+                                            cursor_id.as_str(),
+                                        )),
+                                        Bound::Unbounded,
+                                    ))
+                                    .map_err(|e| {
+                                        map_redb_storage_err(
+                                            e,
+                                            "range sessions_by_agent_state_time",
+                                        )
+                                    })?,
+                                None => by_agent_state
+                                    .range((
+                                        Bound::Included((agent, st, 0u64, "")),
+                                        Bound::Unbounded,
+                                    ))
+                                    .map_err(|e| {
+                                        map_redb_storage_err(
+                                            e,
+                                            "range sessions_by_agent_state_time",
+                                        )
+                                    })?,
+                            };
+                            for entry in iter {
+                                let (k, _) = entry.map_err(|e| {
+                                    map_redb_storage_err(e, "read sessions_by_agent_state_time")
+                                })?;
+                                let (key_agent, key_state, _, sid) = k.value();
+                                if key_agent != agent || key_state != st {
+                                    break;
+                                }
+                                let Some(raw) = sessions.get(sid).map_err(|e| {
+                                    map_redb_storage_err(e, "get session from agent_state index")
+                                })?
+                                else {
+                                    continue;
+                                };
+                                let stored: StoredAgentSessionRecord = dec(raw.value())?;
+                                out.push(stored.try_into_session_record()?);
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                            Ok(out)
+                        }
+                        Err(redb::TableError::TableDoesNotExist(_)) => {
+                            list_sessions_page_legacy_fallback(
+                                rtx,
+                                &sessions,
+                                Some(agent),
+                                Some(st),
+                                cursor_owned.as_ref(),
+                                limit,
+                                MAX_UNINDEXED_SCAN_ROWS,
+                            )
+                        }
+                        Err(e) => Err(map_redb_table_err(e, "open sessions_by_agent_state_time")),
+                    }
+                }
+            }
+        })
+        .await
+    }
+
     async fn list_sessions_for_memory(&self) -> StorageResult<Vec<AgentSessionMemoryRecord>> {
         self.read_tx(|rtx| {
             let by_time = rtx
@@ -4289,13 +5005,45 @@ impl CaptureStore for RedbCaptureStore {
                 return Ok(false);
             };
 
+            let inv_ts = invert_capture_timestamp(sess.started_at);
             {
                 let mut by_time = wtx
                     .open_table(SESSIONS_BY_TIME_TABLE)
                     .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
                 by_time
-                    .remove((invert_capture_timestamp(sess.started_at), sid.as_str()))
+                    .remove((inv_ts, sid.as_str()))
                     .map_err(|e| map_redb_storage_err(e, "remove sessions_by_time entry"))?;
+            }
+            {
+                let mut by_agent = wtx
+                    .open_table(SESSIONS_BY_AGENT_TIME_TABLE)
+                    .map_err(|e| map_redb_table_err(e, "open sessions_by_agent_time"))?;
+                by_agent
+                    .remove((sess.agent_kind.as_str(), inv_ts, sid.as_str()))
+                    .map_err(|e| map_redb_storage_err(e, "remove sessions_by_agent_time entry"))?;
+            }
+            {
+                let mut by_state = wtx
+                    .open_table(SESSIONS_BY_STATE_TIME_TABLE)
+                    .map_err(|e| map_redb_table_err(e, "open sessions_by_state_time"))?;
+                by_state
+                    .remove((sess.state.as_str(), inv_ts, sid.as_str()))
+                    .map_err(|e| map_redb_storage_err(e, "remove sessions_by_state_time entry"))?;
+            }
+            {
+                let mut by_agent_state = wtx
+                    .open_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE)
+                    .map_err(|e| map_redb_table_err(e, "open sessions_by_agent_state_time"))?;
+                by_agent_state
+                    .remove((
+                        sess.agent_kind.as_str(),
+                        sess.state.as_str(),
+                        inv_ts,
+                        sid.as_str(),
+                    ))
+                    .map_err(|e| {
+                        map_redb_storage_err(e, "remove sessions_by_agent_state_time entry")
+                    })?;
             }
             {
                 let mut by_provider = wtx
@@ -4557,6 +5305,212 @@ impl CaptureStore for RedbCaptureStore {
                 }
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn list_checkpoints_page(
+        &self,
+        session_id: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentCheckpointRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(sid) = session_id
+            && (sid.is_empty() || sid.as_bytes().contains(&0))
+        {
+            return Ok(Vec::new());
+        }
+        let session_owned = session_id.map(ToString::to_string);
+        let cursor_owned = cursor.map(|(ts, id)| (ts, id.to_string()));
+        self.read_tx(move |rtx| {
+            let cps = rtx
+                .open_table(AGENT_CHECKPOINT_TABLE)
+                .map_err(|e| map_redb_table_err(e, "open agent_checkpoint"))?;
+
+            if let Some(ref sid) = session_owned {
+                // Indexed bounded scan over `CHECKPOINTS_BY_SESSION_TABLE`
+                // (`(session_id, created_at, checkpoint_id)` ASC) yielding exact
+                // `(created_at DESC, checkpoint_id ASC)` order in O(limit * log N)
+                // time and O(limit) memory.
+                let by_session = rtx
+                    .open_table(CHECKPOINTS_BY_SESSION_TABLE)
+                    .map_err(|e| map_redb_table_err(e, "open checkpoints_by_session"))?;
+                let mut out = Vec::with_capacity(limit.min(256));
+                let mut upper_ts: Option<i64> = None;
+
+                if let Some((cursor_ts, ref cursor_id)) = cursor_owned {
+                    // Drain remaining entries in the cursor's timestamp bucket
+                    // (`created_at == cursor_ts && checkpoint_id > cursor_id`)
+                    // in ascending `checkpoint_id` order.
+                    for entry in by_session
+                        .range((
+                            Bound::Excluded((sid.as_str(), cursor_ts, cursor_id.as_str())),
+                            Bound::Unbounded,
+                        ))
+                        .map_err(|e| {
+                            map_redb_storage_err(e, "range checkpoints_by_session cursor bucket")
+                        })?
+                    {
+                        let (k, _) = entry.map_err(|e| {
+                            map_redb_storage_err(e, "iter checkpoints_by_session cursor bucket")
+                        })?;
+                        let (key_sid, key_ts, cp_id) = k.value();
+                        if key_sid != sid.as_str() || key_ts != cursor_ts {
+                            break;
+                        }
+                        if let Some(raw) = cps
+                            .get(cp_id)
+                            .map_err(|e| map_redb_storage_err(e, "get checkpoint from index"))?
+                        {
+                            out.push(dec(raw.value())?);
+                            if out.len() >= limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    upper_ts = Some(cursor_ts);
+                }
+
+                // `sid` is validated non-empty and NUL-free, so `"{sid}\0"` is
+                // strictly greater than `sid` and strictly smaller than every
+                // valid UTF-8 session id extending `sid` with non-NUL bytes.
+                let sid_upper = format!("{sid}\0");
+                while out.len() < limit {
+                    let prev_ts = match upper_ts {
+                        Some(ts) if ts == i64::MIN => break,
+                        Some(ts) => {
+                            let mut rev = by_session
+                                .range((
+                                    Bound::Included((sid.as_str(), i64::MIN, "")),
+                                    Bound::Excluded((sid.as_str(), ts, "")),
+                                ))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "rev-range checkpoints_by_session")
+                                })?
+                                .rev();
+                            match rev.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|e| {
+                                        map_redb_storage_err(e, "read rev checkpoints_by_session")
+                                    })?;
+                                    let (key_sid, key_ts, _) = k.value();
+                                    if key_sid != sid.as_str() {
+                                        break;
+                                    }
+                                    key_ts
+                                }
+                                None => break,
+                            }
+                        }
+                        None => {
+                            let mut rev = by_session
+                                .range((
+                                    Bound::Included((sid.as_str(), i64::MIN, "")),
+                                    Bound::Excluded((sid_upper.as_str(), i64::MIN, "")),
+                                ))
+                                .map_err(|e| {
+                                    map_redb_storage_err(e, "rev-range checkpoints_by_session")
+                                })?
+                                .rev();
+                            match rev.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|e| {
+                                        map_redb_storage_err(e, "read rev checkpoints_by_session")
+                                    })?;
+                                    let (key_sid, key_ts, _) = k.value();
+                                    if key_sid != sid.as_str() {
+                                        break;
+                                    }
+                                    key_ts
+                                }
+                                None => break,
+                            }
+                        }
+                    };
+
+                    for entry in by_session
+                        .range((
+                            Bound::Included((sid.as_str(), prev_ts, "")),
+                            Bound::Unbounded,
+                        ))
+                        .map_err(|e| {
+                            map_redb_storage_err(e, "range checkpoints_by_session bucket")
+                        })?
+                    {
+                        let (k, _) = entry.map_err(|e| {
+                            map_redb_storage_err(e, "iter checkpoints_by_session bucket")
+                        })?;
+                        let (key_sid, key_ts, cp_id) = k.value();
+                        if key_sid != sid.as_str() || key_ts != prev_ts {
+                            break;
+                        }
+                        if let Some(raw) = cps
+                            .get(cp_id)
+                            .map_err(|e| map_redb_storage_err(e, "get checkpoint from index"))?
+                        {
+                            out.push(dec(raw.value())?);
+                            if out.len() >= limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    upper_ts = Some(prev_ts);
+                }
+
+                return Ok(out);
+            }
+
+            // Cross-session query: O(limit * log N) range scan over
+            // `CHECKPOINTS_BY_TIME_TABLE` (`(invert_capture_timestamp(created_at), checkpoint_id)`
+            // ASC == `(created_at DESC, checkpoint_id ASC)`), fetching ONLY the
+            // `limit` primary rows in the requested page.
+            match rtx.open_table(CHECKPOINTS_BY_TIME_TABLE) {
+                Ok(by_time) => {
+                    let iter = match &cursor_owned {
+                        Some((cursor_ts, cursor_id)) => {
+                            let start = (invert_capture_timestamp(*cursor_ts), cursor_id.as_str());
+                            by_time
+                                .range((Bound::Excluded(start), Bound::Unbounded))
+                                .map_err(|e| map_redb_storage_err(e, "range checkpoints_by_time"))?
+                        }
+                        None => by_time
+                            .range(..)
+                            .map_err(|e| map_redb_storage_err(e, "iter checkpoints_by_time"))?,
+                    };
+                    let mut out = Vec::with_capacity(limit.min(256));
+                    for entry in iter {
+                        let (k, _) = entry
+                            .map_err(|e| map_redb_storage_err(e, "read checkpoints_by_time"))?;
+                        let cp_id = k.value().1;
+                        let Some(raw) = cps.get(cp_id).map_err(|e| {
+                            map_redb_storage_err(e, "get checkpoint from time index")
+                        })?
+                        else {
+                            continue;
+                        };
+                        out.push(dec(raw.value())?);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                    Ok(out)
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {
+                    // Legacy pre-index read-only database: fall back with an
+                    // explicit fail-closed scan budget so unmigrated DBs never
+                    // hang or OOM.
+                    list_checkpoints_page_unindexed_fallback(
+                        &cps,
+                        cursor_owned.as_ref(),
+                        limit,
+                        MAX_UNINDEXED_SCAN_ROWS,
+                    )
+                }
+                Err(e) => Err(map_redb_table_err(e, "open checkpoints_by_time")),
+            }
         })
         .await
     }
@@ -5874,5 +6828,925 @@ mod create_guard_tests {
         assert_eq!(checkpoints[2].scope, "subagent");
         assert_eq!(checkpoints[2].description, None);
         assert_eq!(checkpoints[2].sync_revision, 5);
+    }
+
+    #[tokio::test]
+    async fn bounded_keyset_pagination_sessions_and_checkpoints_avoid_beyond_limit_reads() {
+        use crate::storage::capture_store::CaptureCheckpointScope;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.gen-000001.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let make_session =
+            |id: &str, kind: CaptureAgentKind, state: CaptureSessionState, ts: i64| {
+                AgentSessionRecord {
+                    session_id: id.to_string(),
+                    agent_kind: kind,
+                    provider_session_id: format!("prov-{id}"),
+                    thread_id: None,
+                    state,
+                    working_dir: "/repo".to_string(),
+                    worktree_id: None,
+                    parent_commit: None,
+                    parent_session_id: None,
+                    metadata_json: "{}".to_string(),
+                    redaction_report: "{}".to_string(),
+                    started_at: ts,
+                    last_event_at: ts + 5,
+                    stopped_at: Some(ts + 10),
+                    schema_version: 1,
+                    sync_revision: 1,
+                    repo_id: None,
+                    workspace_id: None,
+                    workspace_fence: None,
+                    scope_state: CaptureScopeState::LegacyUnknown,
+                }
+            };
+        let make_cp = |cp_id: &str, sid: &str, created_at: i64| AgentCheckpointRecord {
+            checkpoint_id: cp_id.to_string(),
+            session_id: sid.to_string(),
+            parent_checkpoint_id: None,
+            scope: CaptureCheckpointScope::Committed,
+            parent_commit: Some("a".repeat(40)),
+            tree_oid: "b".repeat(40),
+            metadata_blob_oid: "c".repeat(40),
+            traces_commit: "d".repeat(40),
+            tool_use_id: None,
+            subagent_session_id: None,
+            description: Some(format!("cp {cp_id}")),
+            created_at,
+            sync_revision: 1,
+        };
+
+        // Prefix-overlapping session ids ("sess" vs "sess-1") + timestamp ties.
+        for (id, kind, state, ts) in [
+            (
+                "sess",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                300,
+            ),
+            (
+                "sess-1",
+                CaptureAgentKind::Cursor,
+                CaptureSessionState::Active,
+                300,
+            ),
+            (
+                "sess-a",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                200,
+            ),
+            (
+                "sess-b",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                200,
+            ),
+            (
+                "sess-old-poison",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                100,
+            ),
+        ] {
+            store
+                .upsert_session(&make_session(id, kind, state, ts))
+                .await
+                .expect("upsert session");
+        }
+
+        // Checkpoints across sessions with ties inside "sess" and cross-session ties.
+        for (cp_id, sid, ts) in [
+            ("cp-01", "sess", 500),
+            ("cp-02", "sess", 500),
+            ("cp-03", "sess", 400),
+            ("cp-04-poison", "sess", 100),
+            ("cp-10", "sess-1", 500),
+            ("cp-11", "sess-1", 450),
+            ("cp-20", "sess-a", 350),
+        ] {
+            store
+                .upsert_checkpoint(&make_cp(cp_id, sid, ts))
+                .await
+                .expect("upsert cp");
+        }
+
+        // Page through all checkpoints unfiltered (`limit = 2`) before poisoning.
+        let mut collected_all = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        loop {
+            let page = store
+                .list_checkpoints_page(None, cursor.as_ref().map(|(t, id)| (*t, id.as_str())), 3)
+                .await
+                .expect("unfiltered checkpoint page");
+            let has_more = page.len() > 2;
+            for row in page.into_iter().take(2) {
+                collected_all.push((row.created_at, row.checkpoint_id));
+            }
+            if has_more {
+                cursor = collected_all.last().cloned();
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            collected_all,
+            vec![
+                (500, "cp-01".to_string()),
+                (500, "cp-02".to_string()),
+                (500, "cp-10".to_string()),
+                (450, "cp-11".to_string()),
+                (400, "cp-03".to_string()),
+                (350, "cp-20".to_string()),
+                (100, "cp-04-poison".to_string()),
+            ]
+        );
+
+        // Edge cases: limit == 0 and empty session filter return empty without error.
+        assert!(
+            store
+                .list_sessions_page(None, None, None, 0)
+                .await
+                .expect("zero limit sessions")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_checkpoints_page(Some(""), None, 5)
+                .await
+                .expect("empty session filter")
+                .is_empty()
+        );
+
+        // Poison the oldest session row AND oldest checkpoint in "sess".
+        // Full materialization (`list_sessions_by_started_desc` /
+        // `list_checkpoints_by_session`) must fail on the poisoned rows, while
+        // bounded indexed page queries stopping before them MUST succeed!
+        drop(store);
+        {
+            let db = redb::Database::open(&db_path).expect("reopen raw redb");
+            let wtx = db.begin_write().expect("begin poison write");
+            {
+                let mut sess_tbl = wtx.open_table(AGENT_SESSION_TABLE).expect("open sessions");
+                sess_tbl
+                    .insert("sess-old-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison session");
+                let mut cp_tbl = wtx.open_table(AGENT_CHECKPOINT_TABLE).expect("open cps");
+                cp_tbl
+                    .insert("cp-04-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison cp");
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbCaptureStore::open_read_only(&db_path)
+            .await
+            .expect("open ro");
+        assert!(
+            ro.list_sessions_by_started_desc().await.is_err(),
+            "full session materialization must hit poisoned beyond-limit row"
+        );
+        assert!(
+            ro.list_checkpoints_by_session("sess").await.is_err(),
+            "full session checkpoint materialization must hit poisoned beyond-limit row"
+        );
+
+        // Bounded session pagination (`limit = 2`) with ties and cursor:
+        let p1 = ro
+            .list_sessions_page(None, None, None, 2)
+            .await
+            .expect("bounded session page 1 must never read poisoned row");
+        assert_eq!(
+            p1.iter().map(|r| r.session_id.as_str()).collect::<Vec<_>>(),
+            vec!["sess", "sess-1"]
+        );
+        let p2 = ro
+            .list_sessions_page(None, None, Some((300, "sess-1")), 2)
+            .await
+            .expect("bounded session page 2 must never read poisoned row");
+        assert_eq!(
+            p2.iter().map(|r| r.session_id.as_str()).collect::<Vec<_>>(),
+            vec!["sess-a", "sess-b"]
+        );
+        let filtered = ro
+            .list_sessions_page(Some("claude_code"), Some("stopped"), None, 2)
+            .await
+            .expect("filtered bounded session page must never read poisoned row");
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sess", "sess-a"]
+        );
+
+        // Bounded per-session checkpoint pagination (`session = "sess"`):
+        // Must NOT leak "sess-1" checkpoints AND must never read `cp-04-poison`.
+        let cp_p1 = ro
+            .list_checkpoints_page(Some("sess"), None, 2)
+            .await
+            .expect("bounded checkpoint page 1");
+        assert_eq!(
+            cp_p1
+                .iter()
+                .map(|r| r.checkpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cp-01", "cp-02"]
+        );
+        let cp_p2 = ro
+            .list_checkpoints_page(Some("sess"), Some((500, "cp-01")), 2)
+            .await
+            .expect("bounded checkpoint cursor within tied timestamp bucket");
+        assert_eq!(
+            cp_p2
+                .iter()
+                .map(|r| r.checkpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cp-02", "cp-03"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_session_checkpoint_page_index_never_reads_poisoned_out_of_page_rows() {
+        use crate::storage::capture_store::CaptureCheckpointScope;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.gen-000001.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let make_session = |id: &str, ts: i64| AgentSessionRecord {
+            session_id: id.to_string(),
+            agent_kind: CaptureAgentKind::ClaudeCode,
+            provider_session_id: format!("prov-{id}"),
+            thread_id: None,
+            state: CaptureSessionState::Active,
+            working_dir: "/repo".to_string(),
+            worktree_id: None,
+            parent_commit: None,
+            parent_session_id: None,
+            metadata_json: "{}".to_string(),
+            redaction_report: "{}".to_string(),
+            started_at: ts,
+            last_event_at: ts + 5,
+            stopped_at: None,
+            schema_version: 1,
+            sync_revision: 1,
+            repo_id: None,
+            workspace_id: None,
+            workspace_fence: None,
+            scope_state: CaptureScopeState::LegacyUnknown,
+        };
+        let make_cp = |cp_id: &str, sid: &str, created_at: i64| AgentCheckpointRecord {
+            checkpoint_id: cp_id.to_string(),
+            session_id: sid.to_string(),
+            parent_checkpoint_id: None,
+            scope: CaptureCheckpointScope::Committed,
+            parent_commit: Some("a".repeat(40)),
+            tree_oid: "b".repeat(40),
+            metadata_blob_oid: "c".repeat(40),
+            traces_commit: "d".repeat(40),
+            tool_use_id: None,
+            subagent_session_id: None,
+            description: Some(format!("cp {cp_id}")),
+            created_at,
+            sync_revision: 1,
+        };
+
+        for (sid, ts) in [("s-1", 100), ("s-2", 200), ("s-3", 300), ("s-cascade", 400)] {
+            store
+                .upsert_session(&make_session(sid, ts))
+                .await
+                .expect("upsert session");
+        }
+
+        for (cp_id, sid, ts) in [
+            ("cp-top-poison", "s-1", 900),
+            ("cp-moved", "s-2", 600),
+            ("cp-deleted", "s-3", 550),
+            ("cp-cascaded", "s-cascade", 540),
+            ("cp-a1", "s-1", 500),
+            ("cp-a2", "s-2", 500),
+            ("cp-b1", "s-3", 400),
+            ("cp-b2", "s-1", 300),
+            ("cp-bot-poison", "s-2", 100),
+        ] {
+            store
+                .upsert_checkpoint(&make_cp(cp_id, sid, ts))
+                .await
+                .expect("upsert checkpoint");
+        }
+
+        // Move `cp-moved` timestamp from 600 -> 250 (must prune old 600 key),
+        // explicitly delete `cp-deleted`, and cascade-delete `s-cascade` (`cp-cascaded`).
+        store
+            .upsert_checkpoint(&make_cp("cp-moved", "s-2", 250))
+            .await
+            .expect("move checkpoint timestamp");
+        assert!(
+            store
+                .delete_checkpoint("cp-deleted")
+                .await
+                .expect("delete checkpoint")
+        );
+        assert!(
+            store
+                .delete_session("s-cascade")
+                .await
+                .expect("cascade delete session")
+        );
+
+        // Poison BOTH the newest checkpoint (before cursor) and oldest checkpoint (beyond limit).
+        drop(store);
+        {
+            let db = redb::Database::open(&db_path).expect("reopen raw redb");
+            let wtx = db.begin_write().expect("begin poison write");
+            {
+                let mut cp_tbl = wtx.open_table(AGENT_CHECKPOINT_TABLE).expect("open cps");
+                cp_tbl
+                    .insert("cp-top-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison top cp");
+                cp_tbl
+                    .insert("cp-bot-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison bottom cp");
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbCaptureStore::open_read_only(&db_path)
+            .await
+            .expect("open ro");
+
+        // Cursor after `cp-top-poison` and limit stopping before `cp-bot-poison`
+        // must NEVER decode either poisoned row, and must not emit stale/deleted keys.
+        let p1 = ro
+            .list_checkpoints_page(None, Some((900, "cp-top-poison")), 2)
+            .await
+            .expect("cross-session page 1 must never read poisoned rows");
+        assert_eq!(
+            p1.iter()
+                .map(|r| (r.created_at, r.checkpoint_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "cp-a1"), (500, "cp-a2")]
+        );
+
+        let p2 = ro
+            .list_checkpoints_page(None, Some((500, "cp-a1")), 3)
+            .await
+            .expect("cross-session page 2 with tie cursor");
+        assert_eq!(
+            p2.iter()
+                .map(|r| (r.created_at, r.checkpoint_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(500, "cp-a2"), (400, "cp-b1"), (300, "cp-b2")]
+        );
+
+        let p3 = ro
+            .list_checkpoints_page(None, Some((300, "cp-b2")), 1)
+            .await
+            .expect("cross-session page 3 sees moved checkpoint at new timestamp");
+        assert_eq!(
+            p3.iter()
+                .map(|r| (r.created_at, r.checkpoint_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(250, "cp-moved")]
+        );
+
+        // An existing EMPTY `CHECKPOINTS_BY_TIME_TABLE` must NEVER fall back to
+        // scanning `AGENT_CHECKPOINT_TABLE`.
+        let empty_db_path = dir.path().join("capture.empty_idx.redb");
+        let empty_store = RedbCaptureStore::create(&empty_db_path)
+            .await
+            .expect("create empty store");
+        drop(empty_store);
+        {
+            let db = redb::Database::open(&empty_db_path).expect("open empty raw");
+            let wtx = db.begin_write().expect("begin raw write");
+            {
+                let mut cp_tbl = wtx.open_table(AGENT_CHECKPOINT_TABLE).expect("open cps");
+                cp_tbl
+                    .insert("cp-orphan-poison", [0xFFu8; 8].as_slice())
+                    .expect("insert raw poisoned cp");
+            }
+            wtx.commit().expect("commit raw poison");
+        }
+        let empty_ro = RedbCaptureStore::open_read_only(&empty_db_path)
+            .await
+            .expect("open empty ro");
+        assert!(
+            empty_ro
+                .list_checkpoints_page(None, None, 5)
+                .await
+                .expect("empty existing checkpoints_by_time must not fall back")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_session_pages_never_read_poisoned_non_matching_or_transitioned_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.gen-000001.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let make_session =
+            |id: &str, kind: CaptureAgentKind, state: CaptureSessionState, ts: i64| {
+                AgentSessionRecord {
+                    session_id: id.to_string(),
+                    agent_kind: kind,
+                    provider_session_id: format!("prov-{id}"),
+                    thread_id: None,
+                    state,
+                    working_dir: "/repo".to_string(),
+                    worktree_id: None,
+                    parent_commit: None,
+                    parent_session_id: None,
+                    metadata_json: "{}".to_string(),
+                    redaction_report: "{}".to_string(),
+                    started_at: ts,
+                    last_event_at: ts + 5,
+                    stopped_at: (state == CaptureSessionState::Stopped).then_some(ts + 10),
+                    schema_version: 1,
+                    sync_revision: 1,
+                    repo_id: None,
+                    workspace_id: None,
+                    workspace_fence: None,
+                    scope_state: CaptureScopeState::LegacyUnknown,
+                }
+            };
+
+        for (id, kind, state, ts) in [
+            // Non-matching high-timestamp rows that will be poisoned (sort BEFORE matches!)
+            (
+                "s-poison-cursor-active",
+                CaptureAgentKind::Cursor,
+                CaptureSessionState::Active,
+                999,
+            ),
+            (
+                "s-poison-codex-stopped",
+                CaptureAgentKind::Codex,
+                CaptureSessionState::Stopped,
+                998,
+            ),
+            (
+                "s-poison-claude-pending",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Pending,
+                997,
+            ),
+            // Transitioned row: starts `(ClaudeCode, Active)` -> transitions to `Quarantined`,
+            // then gets poisoned so any stale `Active` index key would immediately fail!
+            (
+                "s-trans-poison",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                950,
+            ),
+            // Deleted row: starts `(ClaudeCode, Active)` -> deleted via `delete_session`.
+            (
+                "s-deleted",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                940,
+            ),
+            // Clean transition: starts `(ClaudeCode, Active)` at ts=600 -> moves to `Stopped` at ts=450.
+            (
+                "s-trans-clean",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                600,
+            ),
+            // Clean matching rows (including tie at ts=400).
+            (
+                "s-ca-1",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                500,
+            ),
+            (
+                "s-ca-2",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                400,
+            ),
+            (
+                "s-ca-3",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                400,
+            ),
+            (
+                "s-cs-1",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                350,
+            ),
+            (
+                "s-xa-1",
+                CaptureAgentKind::Codex,
+                CaptureSessionState::Active,
+                480,
+            ),
+            // Beyond-limit matching tail row that will also be poisoned.
+            (
+                "s-ca-tail-poison",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                50,
+            ),
+        ] {
+            store
+                .upsert_session(&make_session(id, kind, state, ts))
+                .await
+                .expect("upsert session");
+        }
+
+        // Apply transitions & deletion.
+        store
+            .upsert_session(&make_session(
+                "s-trans-poison",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Quarantined,
+                950,
+            ))
+            .await
+            .expect("transition s-trans-poison to quarantined");
+        store
+            .upsert_session(&make_session(
+                "s-trans-clean",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Stopped,
+                450,
+            ))
+            .await
+            .expect("transition s-trans-clean to stopped");
+        assert!(
+            store
+                .delete_session("s-deleted")
+                .await
+                .expect("delete s-deleted")
+        );
+
+        // Poison ALL non-matching high-timestamp rows, the transitioned-away row, and the tail row.
+        drop(store);
+        {
+            let db = redb::Database::open(&db_path).expect("reopen raw redb");
+            let wtx = db.begin_write().expect("begin poison write");
+            {
+                let mut sess_tbl = wtx.open_table(AGENT_SESSION_TABLE).expect("open sessions");
+                for pid in [
+                    "s-poison-cursor-active",
+                    "s-poison-codex-stopped",
+                    "s-poison-claude-pending",
+                    "s-trans-poison",
+                    "s-ca-tail-poison",
+                ] {
+                    sess_tbl
+                        .insert(pid, [0xFFu8; 8].as_slice())
+                        .expect("poison session");
+                }
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbCaptureStore::open_read_only(&db_path)
+            .await
+            .expect("open ro");
+
+        // 1. `agent + state` filter (`claude_code` + `active`): skips ALL poisoned non-matching
+        //    rows, skips `s-trans-poison` (transitioned to Quarantined), skips `s-trans-clean`
+        //    (transitioned to Stopped), skips `s-deleted`, and stops before `s-ca-tail-poison`.
+        let both_p1 = ro
+            .list_sessions_page(Some("claude_code"), Some("active"), None, 2)
+            .await
+            .expect("agent+state page 1 must never read poisoned rows");
+        assert_eq!(
+            both_p1
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-ca-1", "s-ca-2"]
+        );
+        let both_p2 = ro
+            .list_sessions_page(
+                Some("claude_code"),
+                Some("active"),
+                Some((400, "s-ca-2")),
+                1,
+            )
+            .await
+            .expect("agent+state page 2 with tie cursor");
+        assert_eq!(
+            both_p2
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-ca-3"]
+        );
+
+        // 2. `agent + state` filter (`claude_code` + `stopped`): finds `s-trans-clean` at its
+        //    new timestamp 450 and skips `s-poison-codex-stopped` at ts=998!
+        let claude_stopped = ro
+            .list_sessions_page(Some("claude_code"), Some("stopped"), None, 2)
+            .await
+            .expect("claude_code + stopped must skip codex poisoned row");
+        assert_eq!(
+            claude_stopped
+                .iter()
+                .map(|r| (r.started_at, r.session_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(450, "s-trans-clean"), (350, "s-cs-1")]
+        );
+
+        // 3. `agent`-only filter (`claude_code`, cursor after the two poisoned claude rows):
+        //    must NEVER touch `s-poison-cursor-active` (ts=999) or `s-poison-codex-stopped` (ts=998).
+        let agent_only = ro
+            .list_sessions_page(Some("claude_code"), None, Some((950, "s-trans-poison")), 3)
+            .await
+            .expect("agent-only page must skip other-agent poisoned rows");
+        assert_eq!(
+            agent_only
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-ca-1", "s-trans-clean", "s-ca-2"]
+        );
+
+        // 4. `state`-only filter (`active`, cursor after `s-poison-cursor-active`):
+        //    must NEVER touch `s-poison-codex-stopped`, `s-poison-claude-pending`,
+        //    `s-trans-poison` (old Active key pruned!), or `s-ca-tail-poison`.
+        let state_only = ro
+            .list_sessions_page(
+                None,
+                Some("active"),
+                Some((999, "s-poison-cursor-active")),
+                3,
+            )
+            .await
+            .expect("state-only page must skip non-active and transitioned poisoned rows");
+        assert_eq!(
+            state_only
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-ca-1", "s-xa-1", "s-ca-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_capture_db_readonly_fallback_budget_and_rw_upgrade_backfill() {
+        use crate::storage::capture_store::CaptureCheckpointScope;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("capture.legacy.redb");
+        let store = RedbCaptureStore::create(&db_path)
+            .await
+            .expect("create capture store");
+
+        let make_session =
+            |id: &str, kind: CaptureAgentKind, state: CaptureSessionState, ts: i64| {
+                AgentSessionRecord {
+                    session_id: id.to_string(),
+                    agent_kind: kind,
+                    provider_session_id: format!("prov-{id}"),
+                    thread_id: None,
+                    state,
+                    working_dir: "/repo".to_string(),
+                    worktree_id: None,
+                    parent_commit: None,
+                    parent_session_id: None,
+                    metadata_json: "{}".to_string(),
+                    redaction_report: "{}".to_string(),
+                    started_at: ts,
+                    last_event_at: ts + 5,
+                    stopped_at: (state == CaptureSessionState::Stopped).then_some(ts + 10),
+                    schema_version: 1,
+                    sync_revision: 1,
+                    repo_id: None,
+                    workspace_id: None,
+                    workspace_fence: None,
+                    scope_state: CaptureScopeState::LegacyUnknown,
+                }
+            };
+        let make_cp = |cp_id: &str, sid: &str, created_at: i64| AgentCheckpointRecord {
+            checkpoint_id: cp_id.to_string(),
+            session_id: sid.to_string(),
+            parent_checkpoint_id: None,
+            scope: CaptureCheckpointScope::Committed,
+            parent_commit: Some("a".repeat(40)),
+            tree_oid: "b".repeat(40),
+            metadata_blob_oid: "c".repeat(40),
+            traces_commit: "d".repeat(40),
+            tool_use_id: None,
+            subagent_session_id: None,
+            description: Some(format!("cp {cp_id}")),
+            created_at,
+            sync_revision: 1,
+        };
+
+        store
+            .upsert_session(&make_session(
+                "s-cursor",
+                CaptureAgentKind::Cursor,
+                CaptureSessionState::Stopped,
+                900,
+            ))
+            .await
+            .expect("upsert s-cursor");
+        store
+            .upsert_session(&make_session(
+                "s-claude-1",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                500,
+            ))
+            .await
+            .expect("upsert s-claude-1");
+        store
+            .upsert_session(&make_session(
+                "s-claude-2",
+                CaptureAgentKind::ClaudeCode,
+                CaptureSessionState::Active,
+                400,
+            ))
+            .await
+            .expect("upsert s-claude-2");
+        // Include a forward-compatible unknown state row to verify backfill preserves it cleanly.
+        store
+            .upsert_session_with_raw_state(
+                &make_session(
+                    "s-future",
+                    CaptureAgentKind::Codex,
+                    CaptureSessionState::Active,
+                    100,
+                ),
+                "future_state_v9",
+            )
+            .await
+            .expect("upsert unknown future state");
+
+        store
+            .upsert_checkpoint(&make_cp("cp-1", "s-cursor", 800))
+            .await
+            .expect("upsert cp-1");
+        store
+            .upsert_checkpoint(&make_cp("cp-2", "s-claude-1", 600))
+            .await
+            .expect("upsert cp-2");
+        store
+            .upsert_checkpoint(&make_cp("cp-3", "s-claude-2", 300))
+            .await
+            .expect("upsert cp-3");
+        drop(store);
+
+        // Simulate a legacy DB created before the 4 pagination index tables existed.
+        {
+            let db = redb::Database::open(&db_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin delete index tables");
+            assert!(
+                wtx.delete_table(CHECKPOINTS_BY_TIME_TABLE)
+                    .expect("delete checkpoints_by_time")
+            );
+            assert!(
+                wtx.delete_table(SESSIONS_BY_AGENT_TIME_TABLE)
+                    .expect("delete sessions_by_agent_time")
+            );
+            assert!(
+                wtx.delete_table(SESSIONS_BY_STATE_TIME_TABLE)
+                    .expect("delete sessions_by_state_time")
+            );
+            assert!(
+                wtx.delete_table(SESSIONS_BY_AGENT_STATE_TIME_TABLE)
+                    .expect("delete sessions_by_agent_state_time")
+            );
+            wtx.commit().expect("commit legacy downgrade");
+        }
+
+        // 1. Read-only open on legacy DB works via bounded fallback.
+        let ro_legacy = RedbCaptureStore::open_read_only(&db_path)
+            .await
+            .expect("open legacy ro");
+        let legacy_cps = ro_legacy
+            .list_checkpoints_page(None, None, 2)
+            .await
+            .expect("legacy ro checkpoint page");
+        assert_eq!(
+            legacy_cps
+                .iter()
+                .map(|r| r.checkpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cp-1", "cp-2"]
+        );
+        let legacy_sess = ro_legacy
+            .list_sessions_page(Some("claude_code"), Some("active"), None, 2)
+            .await
+            .expect("legacy ro filtered session page");
+        assert_eq!(
+            legacy_sess
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-claude-1", "s-claude-2"]
+        );
+
+        // Verify fail-closed scan budget enforcement on the unindexed fallback helpers.
+        {
+            let rtx = ro_legacy.begin_checked_read_tx().expect("begin rtx");
+            let cps_tbl = rtx.open_table(AGENT_CHECKPOINT_TABLE).expect("open cps");
+            let cp_err = list_checkpoints_page_unindexed_fallback(&cps_tbl, None, 2, 1)
+                .expect_err("checkpoint unindexed fallback must fail closed over budget");
+            assert!(
+                cp_err.to_string().contains("exceeded safety budget"),
+                "unexpected budget error: {cp_err}"
+            );
+            let sess_tbl = rtx.open_table(AGENT_SESSION_TABLE).expect("open sess");
+            let sess_err = list_sessions_page_legacy_fallback(
+                &rtx,
+                &sess_tbl,
+                Some("claude_code"),
+                Some("active"),
+                None,
+                2,
+                1,
+            )
+            .expect_err("session unindexed fallback must fail closed over budget");
+            assert!(
+                sess_err.to_string().contains("exceeded safety budget"),
+                "unexpected budget error: {sess_err}"
+            );
+        }
+        drop(ro_legacy);
+
+        // 2. RW open backfills all 4 new pagination secondary index tables cleanly!
+        let rw_upgraded =
+            RedbCaptureStore::open_read_write(&db_path, RedbRepairContext::WriteCommand)
+                .await
+                .expect("rw open must backfill missing pagination indexes");
+        let live_tables = rw_upgraded
+            .list_live_table_names()
+            .expect("list live tables");
+        for expected in [
+            CHECKPOINTS_BY_TIME_TABLE.name(),
+            SESSIONS_BY_AGENT_TIME_TABLE.name(),
+            SESSIONS_BY_STATE_TIME_TABLE.name(),
+            SESSIONS_BY_AGENT_STATE_TIME_TABLE.name(),
+        ] {
+            assert!(
+                live_tables.contains(expected),
+                "RW open must create and backfill `{expected}`"
+            );
+        }
+        drop(rw_upgraded);
+
+        // 3. Poison non-matching `s-cursor` (ts=900) and tail `cp-3` (ts=300), reopen RO,
+        //    and prove the backfilled indexes are actively used without scanning poisoned rows!
+        {
+            let db = redb::Database::open(&db_path).expect("reopen upgraded raw");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut sess_tbl = wtx.open_table(AGENT_SESSION_TABLE).expect("open sess");
+                sess_tbl
+                    .insert("s-cursor", [0xFFu8; 8].as_slice())
+                    .expect("poison s-cursor");
+                let mut cp_tbl = wtx.open_table(AGENT_CHECKPOINT_TABLE).expect("open cps");
+                cp_tbl
+                    .insert("cp-3", [0xFFu8; 8].as_slice())
+                    .expect("poison cp-3");
+            }
+            wtx.commit().expect("commit poison");
+        }
+        let ro_upgraded = RedbCaptureStore::open_read_only(&db_path)
+            .await
+            .expect("open upgraded ro");
+        let backfilled_sess = ro_upgraded
+            .list_sessions_page(Some("claude_code"), Some("active"), None, 2)
+            .await
+            .expect("backfilled index must skip poisoned non-matching s-cursor");
+        assert_eq!(
+            backfilled_sess
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-claude-1", "s-claude-2"]
+        );
+        let backfilled_cps = ro_upgraded
+            .list_checkpoints_page(None, None, 2)
+            .await
+            .expect("backfilled checkpoints_by_time must skip poisoned cp-3");
+        assert_eq!(
+            backfilled_cps
+                .iter()
+                .map(|r| r.checkpoint_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cp-1", "cp-2"]
+        );
     }
 }

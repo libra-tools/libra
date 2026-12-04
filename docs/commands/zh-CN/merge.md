@@ -209,7 +209,7 @@ Libra 仍未实现外部 merge strategy、`subtree`、显式 `-s octopus` 或上
 其余形态是 Git 的路径级改名冲突：
 
 * **rename/rename**——两侧把同一文件改名到*不同*路径。两个目标都保留，通常写入**同一份**合并结果；部分未解决的二进制冲突会让两个目标各保留本侧原条目：仅当未干净合并结果的 hash 和 mode 均等于 ours 原条目时，才触发 Git 的此项回退。选择内容不会丢弃独立合并出的可执行位。合并报告 `CONFLICT (rename/rename): <old> renamed to <a> in HEAD and to <b> in <branch>.`，**原路径按删除收口**。git 则把 merge base 以未合并状态留在原路径的 stage 1——git 自己的源码注释说那是只为兼容其回归测试而保留的历史行为、「一致的做法」是删掉它。Libra 采纳一致的做法。保留它还会让该冲突脱离常规暂存流程——原路径没有工作区文件，而 `libra add`、`libra rm`、`libra restore --staged` 都按已暂存条目匹配路径，没有一条够得着它。它并非**不可解决**：`libra read-tree HEAD` 后接 `libra add -A .`，或 `libra update-index --cacheinfo`，都能清掉；但两者都很粗暴——前者整体替换索引、丢弃此前已暂存的全部解决成果，后者属 plumbing 层。
-* **rename/delete**——一侧改名、另一侧删除。新路径保留改名侧的内容，base 记在其旁，合并报告 `CONFLICT (rename/delete): <old> renamed to <new> in HEAD, but deleted in <branch>.` 即使改名没有改动任何内容，这仍然是冲突。
+* **rename/delete**——一侧改名、另一侧删除。新路径保留改名侧的内容，base 记在其旁，合并报告 `CONFLICT (rename/delete): <old> renamed to <new> in HEAD, but deleted in <branch>.` 即使改名没有改动任何内容，这仍然是冲突。当该改名目标同时遭遇存活目录的 D/F 碰撞（例如目录 `destdir/` 挡住改名后的 `destdir`）时，文件会移位到 `<path>~HEAD`（如 `destdir~HEAD`）并在索引同时记录 stage 1（base）与 stage 2（ours），且不再额外输出冗余的 `CONFLICT (modify/delete): destdir~HEAD ...` 行；常规 modify/delete 冲突继续按 Git 输出 `CONFLICT (modify/delete)` 诊断。
 * **rename/add**，以及改名目标被另一次改名占用——先跑改名自身的三路合并，其结果再与对侧放在该路径上的内容相撞，于是目标路径以**无共同祖先的 add/add** 冲突呈现。当改名自身的合并不干净时，还会额外报告 `CONFLICT (rename involved in collision): rename of <old> -> <new> has content conflicts AND collides with another path; this may result in nested conflict markers.`
 
 改名相关合并写出的冲突标记比普通内容冲突**长一个字符**，且每一侧的标签为 `<分支>:<路径>` 而非仅分支名——只有真正做了改名的那一侧用目标路径，另一侧仍用源路径。两者均与 Git 一致。`merge.conflictStyle=diff3` 下共同祖先的标记同样带源路径限定；Libra 写作 `base:<路径>`，沿用其 diff3 输出一贯的 `base` 标签，而 Git 在该位置写的是祖先提交的缩写，这是有意保留的输出差异。

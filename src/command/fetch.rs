@@ -6539,13 +6539,15 @@ async fn prune_stale_remote_refs(
             .split_once(':')
             .map(|(_, destination)| destination.to_string())
     });
+    let remote_prefix = format!("refs/remotes/{remote_name}/");
     let pruned: Vec<FetchPruneEntry> =
         classify_stale_tracking_branches(remote_name, remote_branch_names, &local)
             .into_iter()
             .map(|entry: RemotePruneEntry| {
+                let short_name = entry.remote_ref.strip_prefix(&remote_prefix);
                 let old_oid = local
                     .iter()
-                    .find(|b| b.name == entry.remote_ref)
+                    .find(|b| b.name == entry.remote_ref || short_name == Some(b.name.as_str()))
                     .map(|b| b.commit.to_string());
                 FetchPruneEntry {
                     remote_ref: entry.remote_ref,
@@ -6586,23 +6588,52 @@ async fn prune_stale_remote_refs(
                     message: error.to_string(),
                 })?;
             for entry in &to_delete {
-                let key = RefKey::RemoteBranch {
+                let (short, full) = crate::internal::branch::remote_branch_name_variants(
+                    &entry.remote_ref,
+                    &remote_owned,
+                )
+                .map_err(|source| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect stale remote-tracking ref '{}': {source}",
+                        entry.remote_ref
+                    ),
+                })?;
+                let short_key = RefKey::RemoteBranch {
                     remote: remote_owned.clone(),
-                    name: entry.remote_ref.clone(),
+                    name: short,
                 };
-                let existing =
-                    git_store
-                        .get_ref(&key)
-                        .await
-                        .map_err(|source| FetchError::UpdateRefs {
+                let full_key = RefKey::RemoteBranch {
+                    remote: remote_owned.clone(),
+                    name: full.clone(),
+                };
+                let short_existing = git_store.get_ref(&short_key).await.map_err(|source| {
+                    FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to inspect stale remote-tracking ref '{}': {source}",
+                            entry.remote_ref
+                        ),
+                    }
+                })?;
+                let full_existing = git_store.get_ref(&full_key).await.map_err(|source| {
+                    FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to inspect stale remote-tracking ref '{}': {source}",
+                            entry.remote_ref
+                        ),
+                    }
+                })?;
+                let (key, existing) = match (short_existing, full_existing) {
+                    (Some(_), Some(_)) => {
+                        return Err(FetchError::UpdateRefs {
                             message: format!(
-                                "failed to inspect stale remote-tracking ref '{}': {source}",
-                                entry.remote_ref
+                                "corrupt reference store: duplicate short and full remote branch entries for '{full}'"
                             ),
-                        })?;
-                if existing.is_none() {
-                    continue;
-                }
+                        });
+                    }
+                    (Some(val), None) => (short_key, Some(val)),
+                    (None, Some(val)) => (full_key, Some(val)),
+                    (None, None) => continue,
+                };
                 let context = ReflogContext {
                     old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
                     new_oid: zero.clone(),

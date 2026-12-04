@@ -4184,12 +4184,12 @@ async fn operation_class_for_command(
     if matches!(command, Commands::Mega2(_)) {
         return MutationClass::ExternalOrUnknown;
     }
-    // `commit --dry-run` and `commit --porcelain` are previews: the command
-    // deliberately uses ephemeral blob/cache state and promises not to
-    // publish an operation or durable snapshot of its own.
+    // `commit --dry-run`, `--porcelain`, `--short`, and `--long` are previews:
+    // the command deliberately uses ephemeral blob/cache state and promises not
+    // to publish an operation or durable snapshot of its own.
     if matches!(
         command,
-        Commands::Commit(args) if args.dry_run || args.porcelain
+        Commands::Commit(args) if args.dry_run || args.porcelain || args.short || args.long
     ) {
         return MutationClass::ReadOnly;
     }
@@ -4408,7 +4408,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::SymbolicRef(args) => args.target.is_some(),
 
         // ── Composite / sequencer / remote sync ───────────────────────────
-        Commands::Commit(args) => !(args.dry_run || args.porcelain),
+        Commands::Commit(args) => !(args.dry_run || args.porcelain || args.short || args.long),
         Commands::Merge(args) => !args.dry_run,
         Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Revert(_) | Commands::Am(_) => {
             true

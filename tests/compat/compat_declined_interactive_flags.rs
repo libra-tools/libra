@@ -174,16 +174,27 @@ fn help_does_not_advertise_declined_flags() {
             );
         }
         // HF-24 / ADR-HF-19 §7: rebase -i/--interactive is a public surface.
-        // add -i remains declined (D15). --rebase-merges stays declined (D16).
-        if command != "rebase" {
-            assert!(
-                !text.contains("--interactive") && !text.contains(" -i,"),
-                "{command} --help must not advertise -i/--interactive"
-            );
-        } else {
+        // CS-15a: commit -i/--include is Git's partial-commit include flag (not
+        // --interactive). add -i remains declined (D15). --rebase-merges stays
+        // declined (D16).
+        if command == "rebase" {
             assert!(
                 text.contains("--interactive") && text.contains(" -i,"),
                 "rebase --help must advertise -i/--interactive after HF-24"
+            );
+        } else if command == "commit" {
+            assert!(
+                !text.contains("--interactive"),
+                "commit --help must not advertise --interactive"
+            );
+            assert!(
+                text.contains("-i, --include"),
+                "commit --help must advertise -i, --include after CS-15a"
+            );
+        } else {
+            assert!(
+                !text.contains("--interactive") && !text.contains(" -i,"),
+                "{command} --help must not advertise -i/--interactive"
             );
         }
         assert!(

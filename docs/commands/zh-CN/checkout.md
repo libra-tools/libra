@@ -6,12 +6,12 @@
 ## 概要
 
 ```
-libra checkout [<branch>]
+libra checkout [-f | --force | -m | --merge] [<branch>]
 libra checkout -
 libra checkout -b <name> [--track[=direct|inherit] | --no-track] [<start-point>]
 libra checkout -B <name> [--track[=direct|inherit] | --no-track] [<start-point>]
 libra checkout --track <remote>/<branch>
-libra checkout --orphan <name>
+libra checkout --orphan <new-branch> [<start-point>]
 libra checkout [<tree-ish>] [--] <pathspec>...
 libra checkout [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
@@ -24,13 +24,15 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 
 `libra checkout` 是一个 Git 兼容表面，内部委托给 `switch` 和 `restore`。它支持最常见的 `git checkout` 模式：显示当前分支、切换到已有分支、用 `-` 返回上一个 checkout 目标、用 `-b` 从 HEAD 或显式 start-point 创建新分支、用 `-B` 从 HEAD 或显式 start-point 强制创建/重置分支、用 `--orphan` 创建 unborn orphan 分支、自动跟踪远程分支，以及在存在显式 `--` 分隔符时恢复路径。
 
-在本地分支或 detached checkout 中，包括显式创建/重置分支（`-b` / `-B`），Libra 不管理子模块内容。如果目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。`--force` 也不能绕过此检查。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。远程自动跟踪是独立的组合操作：其后续 `pull` 有自己的失败行为，不受上述前置检查保证覆盖。
+在本地分支或 detached checkout 中，包括显式创建/重置分支（`-b` / `-B`），Libra 不管理子模块内容。如果目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。`--force` 也不能绕过此检查。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。对于普通已跟踪目录（例如 `destdir/`），当目录内所有条目都将被切换移除时，普通 `checkout` 允许用目标跟踪文件替换非空目录，若目录内存在未跟踪文件则以 `LBR-CONFLICT-002` 拒绝并保留内容；`checkout --force` 会清理 `destdir/` 中的残留条目并替换为目标文件。
 
 `libra checkout -` 与 `switch -` 共享当前 worktree 的 HEAD 导航历史。本地分支来源跟随该分支当前 tip；detached 来源返回 reflog 中保存的完整 commit ID。重复执行会在两个目标间切换；缺少记录、最新来源分支已删除或记录损坏时，会在移动 HEAD 或更改索引/工作树前 fail-closed。
 
 该命令存在的目的是让从 Git 迁移的开发者可以使用熟悉的肌肉记忆。对于新工作流，优先使用 `libra switch`（分支操作）和 `libra restore`（文件操作），它们提供更丰富的错误消息、结构化 JSON 输出和更清晰的语义。
 
-当 checkout 一个本地不存在、但匹配远程跟踪分支（例如 `origin/feature`）的分支名时，Libra 会自动创建本地 tracking 分支，设置 upstream，并执行 pull；这比 Git 的 auto-track 更进一步，会立即同步内容。
+当 checkout 一个本地不存在的裸分支名时，Libra 会与 `switch` 和 Git 一致地执行全远端 DWIM 匹配：当恰好唯一匹配某个远程跟踪分支（或由 `checkout.defaultRemote` 消歧选中）时，直接以本地已有远程跟踪引用创建并追踪本地分支，不再执行 `pull`（`--json` 中 `pulled: false`）。若多个远端均有同名远程跟踪分支且未被 `checkout.defaultRemote` 消歧，`checkout <name>` 会以 `LBR-CONFLICT-002`（`'<name>' matched multiple (<N>) remote tracking branches`）失败，不再回退为 pathspec 覆盖同名文件；如需显式恢复文件，请使用 `checkout -- <name>`。
+
+普通 `checkout HEAD` 为无副作用操作，保留被普通文件替换的目录与本地编辑并保持 `HEAD` 附着在当前分支。传入 `--force`（`-f`）会丢弃已跟踪修改、删除挡路的普通文件或前导目录符号链接（不触碰符号链接目标），并在删除目标树中缺失的路径时逐组件检查、绝不经前导符号链接删除外部内容。
 
 路径恢复**有、无** `--` 分隔符都可以，与 Git 一致：
 
@@ -55,10 +57,12 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
 | | `<branch>` | 位置参数（可选） | 要切换到的目标分支，或表示上一 checkout 目标的 `-`。省略时显示当前分支。 |
-| `-b` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 创建新分支并切换到它 |
-| `-B` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 强制创建/重置分支并切换到它；已有分支会被重置到该提交 |
-| | `[<start-point>]` | 位置参数 | 与 `-b` / `-B` 搭配使用的可选提交、标签或分支，作为新分支 tip |
-| | `--orphan` | `<name>` | 创建 unborn orphan 分支，保留索引/工作树，并把 HEAD 切到该分支。不支持额外 start-point。工作树有本地修改时原样带过去（Git 的 `--orphan` 不会切换工作树，因此不做 clean 检查；`-f` 被接受但非必需）。 |
+| `-b` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 创建新分支并切换到它。在尚无提交的 unborn orphan 分支上且未给 `<start-point>` 时，只将 unborn `HEAD` 改指向 `<name>` 并保留索引与工作树，原 unborn 分支不留引用。 |
+| `-B` | | `<name>` | 从 `[<start-point>]` 或当前 HEAD 强制创建/重置分支并切换到它；已有分支会被重置到该提交，并保留可与目标树安全合并的已暂存/未暂存改动（冲突时以 `LBR-CONFLICT-002` 拒绝）。 |
+| | `[<start-point>]` | 位置参数 | 与 `-b`、`-B` 或 `--orphan` 搭配使用的可选提交、标签或分支 |
+| | `--orphan` | `<new-branch> [<start-point>]` | 创建 unborn orphan 分支并把 `HEAD` 切到该分支（首个提交无 parent）。不带 `<start-point>` 时保留当前索引与工作树；带 `<start-point>` 时按起点树填充索引与工作树（无效起点返回 `LBR-CLI-003`），覆盖保护会在已暂存/未暂存/未跟踪冲突时以 `LBR-CONFLICT-002` 拒绝并列出冲突路径，写入中途失败时原子回滚（`LBR-IO-002`）。 |
+| `-f` | `--force` | | 即使索引或工作树与 `HEAD` 有差异仍强制切换：丢弃已跟踪修改、删除挡路普通文件或前导目录符号链接（不触碰符号链接目标）、替换含未跟踪文件的非空普通目录（如 `destdir/`），并将未合并冲突阶段消解为 stage 0。删除路径时绝不跟随前导符号链接。与 `-m`/`--merge` 互斥（`LBR-CLI-002`）。 |
+| `-m` | `--merge` | | 切换分支时对当前分支、工作树/索引与目标分支执行三方合并。无冲突时直接切换并保留合并结果；有冲突时切换到目标分支、写入冲突标记并在索引记录 stage 1/2/3（可用 `checkout -f <branch>` 消解为 stage 0）。写入失败时原子回滚（`LBR-IO-002`）。与 `-f`/`--force` 互斥（`LBR-CLI-002`）。 |
 | `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128）。与 `-b/-B/--orphan` 及 `--pathspec-from-file` 互斥（`LBR-CLI-002`）。不输出上游追踪状态。 |
 | `-t` | `--track` | `[=direct\|inherit]` | 通过 `-b` / `-B` 创建或重置分支时设置上游追踪，或在不带 `-b` / `-B` 时从 `<remote>/<branch>` 自动推导本地分支名并创建切换（如 `libra checkout --track origin/main`）。不带值的 `-t` / `--track` 等同 `--track=direct`（直接追踪起点，本地分支使用 `remote = .`）；`--track=inherit` 复制本地起点分支的上游配置；非法值以 `LBR-CLI-002` 拒绝。未显式指定 `--track` 或 `--no-track` 时按 `branch.autoSetupMerge`（默认 `true`，支持 `always`/`inherit`/`false`/`simple`）决定是否自动配置上游。与 `--no-track` 互覆盖（后出现者生效）。 |
 | | `--no-track` | | 创建或重置分支时不设置上游追踪配置，覆盖 `branch.autoSetupMerge` 及更早出现的 `--track`。 |
@@ -190,10 +194,9 @@ Switched to a new branch 'fresh-start'
 ```text
 branch 'feature' set up to track 'origin/feature'.
 Switched to a new branch 'feature'
-Branch 'feature' set up to track remote branch 'origin/feature'
 ```
 
-根据远程状态，后续 `pull` 步骤可能发出额外同步输出。
+Libra 直接基于本地已有远程跟踪引用创建分支并设置上游（支持非 `origin` 远端及 `checkout.defaultRemote` 消歧），不执行 `pull`。
 
 已经在目标分支上（no-op）：
 
@@ -241,11 +244,11 @@ Updated 1 path(s) from HEAD
 | `show-current` | 不带分支的 `libra checkout` |
 | `already-on` | 目标分支已经 checkout |
 | `switch` | Checkout 已有本地分支 |
-| `create` | `checkout -b <branch> [<start-point>]`、`checkout -B <branch> [<start-point>]` 或 `checkout --orphan <branch>` |
-| `track` | 从 `origin/<branch>` 创建本地分支并尝试 pull |
+| `create` | `checkout -b <branch> [<start-point>]`、`checkout -B <branch> [<start-point>]` 或 `checkout --orphan <new-branch> [<start-point>]` |
+| `track` | 从唯一匹配的本地远程跟踪引用（或 `checkout.defaultRemote`）创建本地分支，不执行 pull |
 | `restore-paths` | 显式 `checkout [<tree-ish>] -- <pathspec>...` 路径恢复 |
 
-远程 auto-track 输出会设置 `created: true`、`pulled: true`，并包含 `tracking.remote` 和 `tracking.remote_branch`。
+远程 auto-track 输出会设置 `created: true`、`pulled: false`，并包含 `tracking.remote` 和 `tracking.remote_branch`。
 
 对于 `checkout --orphan`，`action` 为 `create`，`created` 为 `true`，`branch` 是 unborn 分支名，首个用户提交创建分支 ref 前 `commit` / `short_commit` 为 `null`。
 
@@ -290,13 +293,13 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 - 拼写错误时的模糊分支建议
 - 显式语义（不会在“切换分支”和“恢复文件”之间产生歧义）
 
-### 为什么远程分支自动 pull？
+### 为什么远程分支 DWIM 直接使用本地引用而不自动 pull？
 
-当 `libra checkout feature` 找到 `origin/feature` 但没有本地 `feature` 分支时，它会创建本地分支，设置 upstream tracking，并立即 pull。这超出了 Git 行为（Git 只创建 tracking 分支而不 pull）。理由：
+当 `libra checkout feature` 在所有已配置远端中唯一命中某个远程跟踪分支（或经 `checkout.defaultRemote` 消歧选中）且本地尚无 `feature` 分支时，会直接以本地已有远程跟踪提交创建跟踪分支而不执行 `pull`（`--json` 中 `pulled: false`），与 Git DWIM 行为一致：
 
-- **Trunk-based 开发**：在 Libra 的目标工作流中，checkout 远程分支意味着打算在其上工作，因此几乎总是希望拥有最新内容。
-- **代理命令更少**：checkout 远程分支的 AI 代理希望立即获得工作内容，而不是得到一个需要额外 `pull` 的空 tracking 分支。
-- **快速失败**：如果 pull 失败（网络错误、合并冲突），用户会立即知道，而不是之后才发现内容过时。
+- **离线可复现**：checkout 不会隐式联网或推进远程跟踪引用。
+- **多远端支持**：支持非 `origin` 远端（如 `upstream/feature`），多远端歧义时以 `LBR-CONFLICT-002`（`'<name>' matched multiple (<N>) remote tracking branches`）fail-closed，不回退为 pathspec。
+- **显式同步**：需要更新远程跟踪引用时显式运行 `libra fetch` / `libra pull`。
 
 ## 参数对比：Libra vs Git vs jj
 
@@ -308,7 +311,7 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 | 创建并切换 | `git checkout -b feature` | `libra checkout -b feature` | `jj new` + `jj branch create` |
 | 从提交创建 | `git checkout -b fix abc1234` | `libra checkout -b fix abc1234` | `jj new abc1234` + `jj branch create fix` |
 | 强制创建 / 重置分支 | `git checkout -B feature main` | `libra checkout -B feature main` | N/A |
-| 自动跟踪远程 | `git checkout feature`（创建 tracking） | `libra checkout feature`（创建 tracking + pull） | N/A |
+| 自动跟踪远程 | `git checkout feature`（创建 tracking） | `libra checkout feature`（按本地远程跟踪引用创建 tracking；支持 `checkout.defaultRemote`） | N/A |
 | 恢复文件 | `git checkout -- file` | `libra checkout -- file`（优先 `libra restore file`） | `jj restore` |
 | 从修订恢复文件 | `git checkout HEAD -- file` | `libra checkout HEAD -- file`（优先 `libra restore --source HEAD -S -W file`） | `jj restore --from <revision>` |
 | Detach HEAD | `git checkout <commit>` / `git checkout --detach <branch>` | `libra checkout <commit>` / `libra checkout -d`/`--detach <branch>` | `jj edit <rev>` |

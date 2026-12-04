@@ -3681,14 +3681,15 @@ pub(crate) async fn merge_rebase_trees(
             &mut virtual_blobs,
         ),
     )?;
-    for (path, kind) in &rename_report.forced {
-        if options.dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
-            continue;
-        }
-        merge_result.merged_items.remove(path);
-        merge_result.conflicts.retain(|(other, _)| other != path);
-        merge_result.conflicts.push((path.clone(), *kind));
-    }
+    apply_forced_rename_conflicts(
+        &rename_report.forced,
+        options.dry_run,
+        &base_items,
+        &our_items,
+        &their_items,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
     for (path, gitlink) in &passthrough_gitlinks {
         merge_result.merged_items.insert(
             path.clone(),
@@ -4227,14 +4228,15 @@ async fn perform_three_way_merge(
     // changed like a clean delete too — all three are PATH-level conflicts for
     // Git. Applied after the match so the paths carry the rename pass's
     // verdict, exactly as the pruned walk's `settle` does.
-    for (path, kind) in &rename_report.forced {
-        if options.dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
-            continue;
-        }
-        merge_result.merged_items.remove(path);
-        merge_result.conflicts.retain(|(other, _)| other != path);
-        merge_result.conflicts.push((path.clone(), *kind));
-    }
+    apply_forced_rename_conflicts(
+        &rename_report.forced,
+        options.dry_run,
+        &base_items,
+        &our_items,
+        &their_items,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
     let merge_result = merge_result;
     // A rename THEIRS made moves a file ours still had at the old path: the
     // remapped comparison sees the same entry on both sides, so the move
@@ -4425,6 +4427,7 @@ async fn perform_three_way_merge(
         // and Git prints nothing when it does. The rename notices wait for the
         // same moment and print first, so the decision that shaped the conflict
         // is read before the conflict itself.
+        let rename_delete_dests = rename_delete_destinations(&rename_report.notes);
         announce_resolve_rename_notices(&resolve_rename_notices, upstream, options.output);
         announce_rename_notices(
             &rename_report.notes,
@@ -4432,8 +4435,8 @@ async fn perform_three_way_merge(
             upstream,
             options.output,
         );
-        announce_df_conflicts(&placements, upstream, options.output);
-        announce_content_conflicts(&placements, options.output);
+        announce_df_conflicts(&placements, upstream, &rename_delete_dests, options.output);
+        announce_content_conflicts(&placements, upstream, &rename_delete_dests, options.output);
         // rerere: record the preimage of each merge conflict just written and
         // replay a recorded resolution if one matches. A no-op unless
         // `rerere.enabled`; an explicit per-invocation choice overrides config.
@@ -4479,20 +4482,7 @@ async fn perform_three_way_merge(
         options.output,
     );
 
-    let prefix_files: Vec<PathBuf> = merge_result
-        .merged_items
-        .keys()
-        .filter(|path| {
-            merge_result
-                .merged_items
-                .keys()
-                .any(|other| other != *path && other.starts_with(path))
-        })
-        .cloned()
-        .collect();
-    for path in prefix_files {
-        merge_result.merged_items.remove(&path);
-    }
+    remove_prefix_files(&mut merge_result.merged_items);
     let tree_id = create_tree_from_items_map(&merge_result.merged_items)
         .map_err(PullMergeError::TreeCreate)?;
 
@@ -4690,6 +4680,56 @@ pub(crate) async fn conflict_style_from_config() -> Result<ConflictStyle, Confli
         Some("zdiff3") => Ok(ConflictStyle::ZDiff3),
         Some(other) => Err(ConflictStyleError::Invalid(other.to_string())),
     }
+}
+
+/// Three-way content merge helper shared with `checkout -m` (`CSR-12`, GC-02).
+///
+/// Reuses `merge`'s refined text merge implementation and honors
+/// `merge.conflictStyle`, returning `(merged_bytes, is_clean)`.
+pub(crate) async fn merge_checkout_bytes(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    ours_label: &str,
+    theirs_label: &str,
+) -> Result<(Vec<u8>, bool), CliError> {
+    let style = match conflict_style_from_config().await {
+        Ok(style) => style,
+        Err(ConflictStyleError::Invalid(value)) => {
+            return Err(CliError::fatal(format!(
+                "invalid value '{value}' for 'merge.conflictStyle'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        Err(ConflictStyleError::Read(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to read merge.conflictStyle: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+    };
+    let outcome = merge_bytes_with_refined_driver_labeled(
+        BuiltinMergeDriver::Text,
+        base,
+        ours,
+        theirs,
+        None,
+        style,
+        0,
+        ConflictMarkerLabels {
+            ours: ours_label,
+            base: "base",
+            theirs: theirs_label,
+        },
+    )
+    .map_err(|detail| {
+        CliError::fatal(format!("failed to merge file contents: {detail}"))
+            .with_stable_code(StableErrorCode::InternalInvariant)
+    })?;
+    Ok(match outcome {
+        BuiltinMergeOutcome::Clean(bytes) => (bytes, true),
+        BuiltinMergeOutcome::Conflict(bytes) => (bytes, false),
+    })
 }
 
 fn pull_conflict_style_error(error: ConflictStyleError) -> PullMergeError {
@@ -9679,7 +9719,17 @@ fn resolve_df_conflicts(
                 .get(&path)
                 .is_some_and(|entry| entry.mode != TreeItemMode::Tree)
             {
-                merged.retain(|other, _| other == &path || !other.starts_with(&path));
+                let start =
+                    entries.partition_point(|(candidate, _)| candidate.as_path() < path.as_path());
+                for (entry_path, _) in &entries[start..] {
+                    if entry_path == &path {
+                        continue;
+                    }
+                    if !entry_path.starts_with(&path) {
+                        break;
+                    }
+                    merged.remove(entry_path);
+                }
             }
             continue;
         }
@@ -9707,6 +9757,162 @@ fn resolve_df_conflicts(
         }
     }
     Ok(delta)
+}
+
+/// Remove any entry from `merged_items` whose path is a strict directory
+/// ancestor of another entry in `merged_items`, in O(total path components)
+/// time rather than O(N²).
+fn remove_prefix_files(merged_items: &mut HashMap<PathBuf, MergeTreeEntry>) {
+    if merged_items.len() < 2 {
+        return;
+    }
+    let mut strict_ancestors: HashSet<&Path> = HashSet::new();
+    for path in merged_items.keys() {
+        for ancestor in path.ancestors().skip(1) {
+            if !strict_ancestors.insert(ancestor) {
+                // Every ancestor of `ancestor` is already present.
+                break;
+            }
+        }
+    }
+    let prefix_files: Vec<PathBuf> = merged_items
+        .keys()
+        .filter(|path| strict_ancestors.contains(path.as_path()))
+        .cloned()
+        .collect();
+    for path in prefix_files {
+        merged_items.remove(&path);
+    }
+}
+
+/// Apply forced rename conflicts (`rename_report.forced`) onto `merged_items`
+/// and `conflicts` in O(N + F) time instead of rescanning all merged and
+/// conflicted paths per forced conflict.
+fn apply_forced_rename_conflicts(
+    forced: &[(PathBuf, ConflictKind)],
+    dry_run: bool,
+    base_items: &HashMap<PathBuf, MergeTreeEntry>,
+    our_items: &HashMap<PathBuf, MergeTreeEntry>,
+    their_items: &HashMap<PathBuf, MergeTreeEntry>,
+    merged_items: &mut HashMap<PathBuf, MergeTreeEntry>,
+    conflicts: &mut Vec<(PathBuf, ConflictKind)>,
+) {
+    if forced.is_empty() {
+        return;
+    }
+
+    // Track every strict directory ancestor of all paths present in
+    // `merged_items` or `conflicts`. Each non-skipped forced conflict moves
+    // `path` into `conflicts` (even if removed from `merged_items`), so the
+    // set of occupied paths only grows during the pass.
+    let mut strict_ancestors: HashSet<PathBuf> = HashSet::new();
+    let record_ancestors = |strict_ancestors: &mut HashSet<PathBuf>, path: &Path| {
+        for ancestor in path.ancestors().skip(1) {
+            if !strict_ancestors.insert(ancestor.to_path_buf()) {
+                break;
+            }
+        }
+    };
+    for path in merged_items.keys() {
+        record_ancestors(&mut strict_ancestors, path);
+    }
+    for (path, _) in conflicts.iter() {
+        record_ancestors(&mut strict_ancestors, path);
+    }
+
+    let mut slots: Vec<Option<(PathBuf, ConflictKind)>> = conflicts.drain(..).map(Some).collect();
+    let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::with_capacity(slots.len());
+    for (idx, slot) in slots.iter().enumerate() {
+        if let Some((path, _)) = slot {
+            by_path.entry(path.clone()).or_default().push(idx);
+        }
+    }
+
+    let replace_conflict = |path: &PathBuf,
+                            kind: ConflictKind,
+                            merged_items: &mut HashMap<PathBuf, MergeTreeEntry>,
+                            slots: &mut Vec<Option<(PathBuf, ConflictKind)>>,
+                            by_path: &mut HashMap<PathBuf, Vec<usize>>,
+                            strict_ancestors: &mut HashSet<PathBuf>| {
+        merged_items.remove(path);
+        if let Some(existing_indices) = by_path.remove(path) {
+            for idx in existing_indices {
+                slots[idx] = None;
+            }
+        }
+        let new_idx = slots.len();
+        slots.push(Some((path.clone(), kind)));
+        by_path.insert(path.clone(), vec![new_idx]);
+        record_ancestors(strict_ancestors, path);
+    };
+
+    for (path, kind) in forced {
+        if dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
+            continue;
+        }
+        // CSR-21 (#1008): a forced rename/delete (or type-changed) conflict
+        // whose destination path is blocked by a surviving directory in the
+        // merge result must relocate to `<path>~<side>` (`FileDirectory`) with
+        // both stage 1 (`base_file`) and stage 2/3 (`file`), matching the
+        // incremental walk and Git's `merge-ort`.
+        if matches!(
+            kind,
+            ConflictKind::OursModifiedTheirsDeleted { .. }
+                | ConflictKind::TheirsModifiedOursDeleted { .. }
+        ) {
+            let already_df = by_path.get(path).is_some_and(|indices| {
+                indices
+                    .iter()
+                    .any(|&idx| matches!(slots[idx], Some((_, ConflictKind::FileDirectory { .. }))))
+            });
+            if already_df {
+                continue;
+            }
+            let dir_in_way = strict_ancestors.contains(path.as_path());
+            if dir_in_way {
+                let (file_side, side_items) = match kind {
+                    ConflictKind::OursModifiedTheirsDeleted { .. } => (MergeSide::Ours, our_items),
+                    ConflictKind::TheirsModifiedOursDeleted { .. } => {
+                        (MergeSide::Theirs, their_items)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(&file) = side_items
+                    .get(path)
+                    .filter(|entry| entry.mode != TreeItemMode::Tree)
+                {
+                    let base_file = base_items
+                        .get(path)
+                        .copied()
+                        .filter(|entry| entry.mode != TreeItemMode::Tree);
+                    replace_conflict(
+                        path,
+                        ConflictKind::FileDirectory {
+                            file,
+                            file_side,
+                            base_file,
+                            modify_delete: true,
+                        },
+                        merged_items,
+                        &mut slots,
+                        &mut by_path,
+                        &mut strict_ancestors,
+                    );
+                    continue;
+                }
+            }
+        }
+        replace_conflict(
+            path,
+            *kind,
+            merged_items,
+            &mut slots,
+            &mut by_path,
+            &mut strict_ancestors,
+        );
+    }
+
+    conflicts.extend(slots.into_iter().flatten());
 }
 
 /// Open just enough of a carried subtree that CONTAINS one of `paths` for a
@@ -9960,14 +10166,26 @@ fn conflict_reports(
         .collect()
 }
 
+fn rename_delete_destinations(notes: &[RenameConflictNote]) -> HashSet<&Path> {
+    notes
+        .iter()
+        .filter_map(|note| match note {
+            RenameConflictNote::RenameDelete { new, .. } => Some(new.as_path()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Git's messages for a D/F collision, printed once per moved file — the
-/// file/directory line and, when the moved entry is a modify/delete conflict,
+/// file/directory line and, when the moved entry is a modify/delete conflict
+/// that was not already announced as `CONFLICT (rename/delete)` (`CSR-21`),
 /// Git's modify/delete line for the MOVED name (`merge-ort.c:4374`; verified
 /// against `git merge`). Human output only: `--json`/`--machine` keep stdout
 /// machine-clean and report the conflict through the error envelope.
 fn announce_df_conflicts(
     placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
     upstream: &str,
+    rename_delete_dests: &HashSet<&Path>,
     output: &OutputConfig,
 ) {
     if output.is_json() {
@@ -9987,6 +10205,12 @@ fn announce_df_conflicts(
             df_branch_label(file_side, upstream),
             target.display()
         );
+        if rename_delete_dests.contains(original.as_path()) {
+            // `announce_rename_notices` already emitted `CONFLICT (rename/delete)`
+            // for this path; Git does not emit an additional `modify/delete` line
+            // for the relocated name (`CSR-21`, #1008).
+            continue;
+        }
         let (deleted_in, modified_in) = match (kind, file_side) {
             (
                 ConflictKind::FileDirectory {
@@ -10101,17 +10325,42 @@ fn ensure_no_overlapping_unstaged(
     ))
 }
 
-/// Git's human progress for ordinary content conflicts. Conflicts are an
-/// error outcome, so this runs before the typed error is returned rather than
-/// in `render_merge_output`; `--json`/`-q` stay silent.
+/// Git's human progress for ordinary content and modify/delete conflicts.
+/// Conflicts are an error outcome, so this runs before the typed error is
+/// returned rather than in `render_merge_output`; `--json`/`-q` stay silent.
 fn announce_content_conflicts(
     placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
+    upstream: &str,
+    rename_delete_dests: &HashSet<&Path>,
     output: &OutputConfig,
 ) {
     if output.quiet || output.is_json() {
         return;
     }
     for (path, kind, _) in placements {
+        match kind {
+            ConflictKind::OursModifiedTheirsDeleted { .. }
+                if !rename_delete_dests.contains(path.as_path()) =>
+            {
+                info_println!(
+                    output,
+                    "CONFLICT (modify/delete): {path} deleted in {upstream} and modified in HEAD.  Version HEAD of {path} left in tree.",
+                    path = path.display()
+                );
+                continue;
+            }
+            ConflictKind::TheirsModifiedOursDeleted { .. }
+                if !rename_delete_dests.contains(path.as_path()) =>
+            {
+                info_println!(
+                    output,
+                    "CONFLICT (modify/delete): {path} deleted in HEAD and modified in {upstream}.  Version {upstream} of {path} left in tree.",
+                    path = path.display()
+                );
+                continue;
+            }
+            _ => {}
+        }
         if conflict_kind_name(kind) != "content" {
             continue;
         }
@@ -10331,9 +10580,55 @@ async fn perform_incremental_three_way_merge(
         })
         .flatten()
         .collect();
+    // CSR-21 (#1008): when a declined rename/delete (or source type-change)
+    // collides with a directory at the destination path, carry the renamed
+    // source's base entry onto the D/F candidate so `<dest>~<side>` records
+    // both stage 1 (base) and stage 2/3 (file) just like Git.
+    let mut rename_source_bases: HashMap<&Path, MergeTreeEntry> = HashMap::new();
+    let has_declined_source_conflict = rename_decisions.decisions.iter().any(|decision| {
+        matches!(
+            decision.declined,
+            Some(RenameDeclined::SourceDeleted | RenameDeclined::SourceTypeChanged)
+        )
+    });
+    if has_declined_source_conflict {
+        let source_maps: [HashMap<&Path, MergeTreeEntry>; 2] = [
+            walk.rename_sources[0]
+                .iter()
+                .map(|(path, base_entry, _)| (path.as_path(), *base_entry))
+                .collect(),
+            walk.rename_sources[1]
+                .iter()
+                .map(|(path, base_entry, _)| (path.as_path(), *base_entry))
+                .collect(),
+        ];
+        for decision in &rename_decisions.decisions {
+            if !matches!(
+                decision.declined,
+                Some(RenameDeclined::SourceDeleted | RenameDeclined::SourceTypeChanged)
+            ) {
+                continue;
+            }
+            let side_idx = match decision.side {
+                MergeSide::Ours => 0,
+                MergeSide::Theirs => 1,
+            };
+            if let Some(&base_entry) = source_maps[side_idx].get(decision.old.as_path()) {
+                rename_source_bases.insert(decision.new.as_path(), base_entry);
+            }
+        }
+    }
     let df_candidates: Vec<DfCandidate> = df_candidates
         .into_iter()
         .filter(|candidate| !renamed_paths.contains(candidate.path.as_path()))
+        .map(|mut candidate| {
+            if candidate.base_file.is_none()
+                && let Some(&base_entry) = rename_source_bases.get(candidate.path.as_path())
+            {
+                candidate.base_file = Some(base_entry);
+            }
+            candidate
+        })
         .collect();
     settle_incremental_df_conflicts(
         &mut source,
@@ -10510,27 +10805,18 @@ async fn perform_incremental_three_way_merge(
                 &mut virtual_blobs,
             ),
         )?;
+        let mut conflict_paths_seen: HashSet<PathBuf> =
+            conflicts.iter().map(|(path, _)| path.clone()).collect();
         for (path, kind) in &replayed_forced {
             if options.dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
                 continue;
             }
-            if !conflicts.iter().any(|(other, _)| other == path) {
+            if conflict_paths_seen.insert(path.clone()) {
                 merged_items.remove(path);
                 conflicts.push((path.clone(), *kind));
             }
         }
-        let prefix_files: Vec<PathBuf> = merged_items
-            .keys()
-            .filter(|path| {
-                merged_items
-                    .keys()
-                    .any(|other| other != *path && other.starts_with(path))
-            })
-            .cloned()
-            .collect();
-        for path in prefix_files {
-            merged_items.remove(&path);
-        }
+        remove_prefix_files(&mut merged_items);
         conflicts.sort_by(|(left, _), (right, _)| left.cmp(right));
         let placements = conflict_placements(
             &conflicts,
@@ -10570,14 +10856,15 @@ async fn perform_incremental_three_way_merge(
         // Announced only now: the writer's preflight (untracked collisions,
         // symlink traversal, directory takeover) may still refuse the merge,
         // and Git prints nothing when it does. Same for the rename notices.
+        let rename_delete_dests = rename_delete_destinations(&rename_decisions.notes);
         announce_rename_notices(
             &rename_decisions.notes,
             &rename_decisions.limited,
             upstream,
             options.output,
         );
-        announce_df_conflicts(&placements, upstream, options.output);
-        announce_content_conflicts(&placements, options.output);
+        announce_df_conflicts(&placements, upstream, &rename_delete_dests, options.output);
+        announce_content_conflicts(&placements, upstream, &rename_delete_dests, options.output);
         if let Err(error) = crate::command::rerere::auto_update(options.rerere_autoupdate).await {
             tracing::warn!("rerere auto-update after merge conflict failed: {error}");
         }
@@ -15985,6 +16272,148 @@ mod df {
         assert_eq!(conflicts.len(), N);
         assert_eq!(delta, N as isize);
         assert_eq!(merged.len(), N, "only the leaves remain");
+    }
+
+    /// Wave-V Finding #15: `remove_prefix_files` strips file entries that are
+    /// strict directory ancestors of another entry in O(total path components)
+    /// time rather than an O(N²) nested scan, while keeping non-prefix siblings
+    /// (e.g. `d0` vs `d00`, `foo` vs `foobar`) intact.
+    #[test]
+    fn remove_prefix_files_scales_linearly_and_preserves_non_prefix_siblings() {
+        const N: usize = 3000;
+        let leaf_entry = file("leaf\n");
+        let mut merged = HashMap::with_capacity(N * 5);
+        for i in 0..N {
+            merged.insert(PathBuf::from(format!("d{i}")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}/sub")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}/sub/leaf.txt")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}extra")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}_sibling")), leaf_entry);
+        }
+
+        remove_prefix_files(&mut merged);
+
+        assert_eq!(merged.len(), N * 3);
+        for i in 0..N {
+            assert!(!merged.contains_key(Path::new(&format!("d{i}"))));
+            assert!(!merged.contains_key(Path::new(&format!("d{i}/sub"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}/sub/leaf.txt"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}extra"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}_sibling"))));
+        }
+    }
+
+    /// Wave-V Finding #15: forced rename/delete conflict D/F relocation runs in
+    /// linear time across thousands of merged paths and preserves stage 1+2
+    /// `FileDirectory` semantics (`CSR-21`) as well as dry-run filtering.
+    #[test]
+    fn apply_forced_rename_conflicts_scales_linearly_and_relocates_df() {
+        const N: usize = 2000;
+        let mut base = HashMap::with_capacity(N);
+        let mut ours = HashMap::with_capacity(N);
+        let theirs = HashMap::new();
+        let mut merged = HashMap::with_capacity(N * 2);
+        let mut forced = Vec::with_capacity(N * 2);
+
+        for i in 0..N {
+            let base_entry = file(&format!("base-{i}\n"));
+            let our_entry = file(&format!("ours-{i}\n"));
+            let dir_path = PathBuf::from(format!("destdir_{i}"));
+            let child_path = PathBuf::from(format!("destdir_{i}/child.txt"));
+            let plain_path = PathBuf::from(format!("plain_{i}"));
+
+            base.insert(dir_path.clone(), base_entry);
+            ours.insert(dir_path.clone(), our_entry);
+            merged.insert(child_path, file("child\n"));
+            merged.insert(plain_path.clone(), our_entry);
+
+            forced.push((
+                dir_path,
+                ConflictKind::OursModifiedTheirsDeleted {
+                    ours: our_entry.hash,
+                },
+            ));
+            forced.push((
+                plain_path,
+                ConflictKind::OursModifiedTheirsDeleted {
+                    ours: our_entry.hash,
+                },
+            ));
+            forced.push((
+                PathBuf::from(format!("src_{i}")),
+                ConflictKind::RenameSourceOnly { entry: base_entry },
+            ));
+        }
+
+        let mut conflicts = Vec::new();
+        apply_forced_rename_conflicts(
+            &forced,
+            true,
+            &base,
+            &ours,
+            &theirs,
+            &mut merged,
+            &mut conflicts,
+        );
+
+        assert_eq!(conflicts.len(), N * 2);
+        assert_eq!(merged.len(), N, "all surviving child files stay in merged");
+
+        let df_count = conflicts
+            .iter()
+            .filter(|(p, kind)| {
+                p.to_string_lossy().starts_with("destdir_")
+                    && matches!(
+                        kind,
+                        ConflictKind::FileDirectory {
+                            file_side: MergeSide::Ours,
+                            base_file: Some(_),
+                            modify_delete: true,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert_eq!(df_count, N);
+
+        let plain_count = conflicts
+            .iter()
+            .filter(|(p, kind)| {
+                p.to_string_lossy().starts_with("plain_")
+                    && matches!(kind, ConflictKind::OursModifiedTheirsDeleted { .. })
+            })
+            .count();
+        assert_eq!(plain_count, N);
+    }
+
+    /// Wave-V Finding #15: non-colliding D/F candidates prune empty-directory
+    /// markers beneath them via sorted range lookup without rescanning `merged`.
+    #[test]
+    fn resolve_df_conflicts_non_colliding_pruning_scales_linearly() {
+        const N: usize = 3000;
+        let mut merged = HashMap::with_capacity(N * 2);
+        let mut candidates = Vec::with_capacity(N);
+        for i in 0..N {
+            let entry = file(&format!("keep-{i}\n"));
+            merged.insert(PathBuf::from(format!("f{i}")), entry);
+            merged.insert(PathBuf::from(format!("f{i}/empty")), marker(i as u8));
+            candidates.push(DfCandidate {
+                path: PathBuf::from(format!("f{i}")),
+                file_side: MergeSide::Ours,
+                file: entry,
+                base_file: None,
+                base_present: true,
+            });
+        }
+        let mut conflicts = Vec::new();
+        let delta = resolve(&mut merged, &mut conflicts, candidates);
+        assert_eq!(delta, 0);
+        assert!(conflicts.is_empty());
+        assert_eq!(merged.len(), N);
+        for i in 0..N {
+            assert!(merged.contains_key(Path::new(&format!("f{i}"))));
+            assert!(!merged.contains_key(Path::new(&format!("f{i}/empty"))));
+        }
     }
 
     /// The post-pass moves a file only when the directory is in the way, and

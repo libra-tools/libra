@@ -22,7 +22,7 @@ libra status [OPTIONS] [pathspec]...
 
 在 merge、rebase、cherry-pick 冲突期间，未合并的 index stage 条目会按冲突输出，而不会被误报为未跟踪文件。porcelain v1/短格式使用 Git 风格 XY 码（例如 `UU conflict.txt`）；porcelain v2 输出带 stage mode 与 object id 的 `u <XY> ...` 记录。默认长格式在 `Unmerged paths:` 标题下列出冲突路径，并带人类可读标签（`both modified:`、`deleted by them:`、`both added:` 等）与继续/中止提示。
 
-已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。
+已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。当已跟踪目录在工作树中被普通文件替换时（例如 `dir` 变成普通文件而 `dir/file` 仍被跟踪），`libra status` 正常退出 0 并将被遮蔽的已跟踪路径（如 `dir/file`）报告为已删除（`--porcelain` 输出 ` D dir/file` 与 `?? dir`），不再以 `LBR-IO-001` 失败。
 
 当 `core.filemode=true`（Unix 默认）时，已跟踪普通文件的 owner-execute 位与索引不同而内容未变，属于仅 mode 变化，会在所有输出格式（short、long、porcelain v2、JSON）中被报告为修改；当 `core.filemode=false` 时忽略仅 mode 的差异，但条目类型变化（如普通文件被替换为符号链接）始终会被报告。非法的 `core.filemode` 值会在任何输出前使 `status` fail-closed。
 

@@ -33,6 +33,7 @@ impl CliFixture {
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let config_home = self.home.join(".config");
         let global_db = self.home.join(".libra").join("config.db");
+        let system_db = self.home.join(".libra").join("system-config.db");
         fs::create_dir_all(&config_home).expect("create isolated config dir");
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_libra"));
@@ -45,6 +46,7 @@ impl CliFixture {
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LIBRA_TEST", "1")
             .env("LANG", "C")
             .env("LC_ALL", "C");
@@ -250,5 +252,209 @@ fn clean_amend_no_edit_rewrites_head_and_refreshes_committer_date() {
     assert!(
         signature_timestamp(amended_committer) > future_timestamp,
         "clean amend should refresh the committer date beyond the replaced commit\nparent: {future_committer}\namended: {amended_committer}"
+    );
+}
+
+fn verify_head_gpgsig_with_vault_pubkey(fixture: &CliFixture) {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+
+    let pubkey_out = fixture.success(&fixture.repo, &["config", "get", "vault.gpg.pubkey"]);
+    let pubkey_armor = String::from_utf8(pubkey_out.stdout).expect("utf8 pubkey");
+    let (pubkey, _) = SignedPublicKey::from_armor_single(pubkey_armor.as_bytes())
+        .expect("parse vault.gpg.pubkey");
+
+    let raw_out = fixture.success(&fixture.repo, &["cat-file", "commit", "HEAD"]);
+    let raw_commit = String::from_utf8(raw_out.stdout).expect("utf8 commit");
+    let (headers, body) = raw_commit
+        .split_once("\n\n")
+        .expect("commit object has headers and body");
+
+    let mut unsigned_headers: Vec<&str> = Vec::new();
+    let mut armor_lines: Vec<&str> = Vec::new();
+    let mut in_gpgsig = false;
+    for line in headers.lines() {
+        if let Some(first) = line.strip_prefix("gpgsig ") {
+            in_gpgsig = true;
+            armor_lines.push(first);
+        } else if in_gpgsig {
+            if let Some(cont) = line.strip_prefix(' ') {
+                armor_lines.push(cont);
+            } else {
+                in_gpgsig = false;
+                unsigned_headers.push(line);
+            }
+        } else {
+            unsigned_headers.push(line);
+        }
+    }
+    assert!(
+        !armor_lines.is_empty(),
+        "expected gpgsig header in amended commit:\n{raw_commit}"
+    );
+    let armor = format!("{}\n", armor_lines.join("\n"));
+    let payload = format!("{}\n\n{}", unsigned_headers.join("\n"), body);
+    let (sig, _) =
+        DetachedSignature::from_armor_single(armor.as_bytes()).expect("parse embedded gpgsig");
+    let ok = sig.verify(&pubkey, payload.as_bytes()).is_ok()
+        || pubkey
+            .public_subkeys
+            .iter()
+            .any(|sub| sig.verify(sub, payload.as_bytes()).is_ok());
+    assert!(
+        ok,
+        "amended commit gpgsig must verify against repository vault.gpg.pubkey"
+    );
+}
+
+/// CS-04 AC1–AC4, AC8 (#770): `--amend` always drops the replaced commit's
+/// `gpgsig` header and only re-signs when the current invocation's signing
+/// decision is enabled (`-S`, `commit.gpgSign=true`, or `vault.signing=true`).
+#[test]
+fn amend_drops_old_gpgsig_unless_resigned() {
+    let fixture = CliFixture::new();
+    fs::create_dir_all(&fixture.repo).expect("create repo dir");
+    fixture.success(
+        &fixture.root,
+        &["init", fixture.repo.to_str().expect("utf8 repo")],
+    );
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "Amend Test"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "amend@example.com"],
+    );
+    fixture.success(&fixture.repo, &["config", "set", "vault.signing", "true"]);
+
+    fs::write(fixture.repo.join("file.txt"), "hello\n").expect("write file");
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
+    fixture.success(&fixture.repo, &["commit", "-m", "initial signed"]);
+    verify_head_gpgsig_with_vault_pubkey(&fixture);
+
+    // Unset vault.signing so signing is not active by default.
+    fixture.success(&fixture.repo, &["config", "unset", "vault.signing"]);
+
+    // AC1: unsigned amend drops old gpgsig.
+    fixture.success(&fixture.repo, &["commit", "--amend", "-m", "x"]);
+    let raw_ac1 = fixture.cat_file("HEAD");
+    assert!(
+        !raw_ac1.contains("\ngpgsig ") && !raw_ac1.starts_with("gpgsig "),
+        "AC1: unsigned amend must drop old gpgsig:\n{raw_ac1}"
+    );
+
+    // Re-seed signed HEAD, then AC2: vault.signing=true with --no-gpg-sign drops old gpgsig.
+    fixture.success(&fixture.repo, &["config", "set", "vault.signing", "true"]);
+    fixture.success(&fixture.repo, &["commit", "--amend", "-m", "resigned"]);
+    verify_head_gpgsig_with_vault_pubkey(&fixture);
+    fixture.success(
+        &fixture.repo,
+        &["commit", "--amend", "--no-gpg-sign", "-m", "y"],
+    );
+    let raw_ac2 = fixture.cat_file("HEAD");
+    assert!(
+        !raw_ac2.contains("\ngpgsig ") && !raw_ac2.starts_with("gpgsig "),
+        "AC2: --amend --no-gpg-sign must drop old gpgsig even with vault.signing=true:\n{raw_ac2}"
+    );
+
+    // AC3: unset vault.signing + --amend -S signs the new payload.
+    fixture.success(&fixture.repo, &["config", "unset", "vault.signing"]);
+    fixture.success(&fixture.repo, &["commit", "--amend", "-S", "-m", "z"]);
+    verify_head_gpgsig_with_vault_pubkey(&fixture);
+
+    // AC4: commit.gpgSign=true + --amend signs the new payload.
+    fixture.success(&fixture.repo, &["config", "set", "commit.gpgSign", "true"]);
+    fixture.success(&fixture.repo, &["commit", "--amend", "-m", "w"]);
+    verify_head_gpgsig_with_vault_pubkey(&fixture);
+
+    // AC8: unset commit.gpgSign, set vault.signing=true + --amend signs the new payload.
+    fixture.success(&fixture.repo, &["config", "unset", "commit.gpgSign"]);
+    fixture.success(&fixture.repo, &["config", "set", "vault.signing", "true"]);
+    fixture.success(&fixture.repo, &["commit", "--amend", "-m", "v"]);
+    verify_head_gpgsig_with_vault_pubkey(&fixture);
+}
+
+/// CS-04 AC5–AC7 (#770): `--amend --no-edit --date=<newtick>` matches Git's
+/// `t7501-commit-basic-functionality.sh` "amend commit to fix date" — only the
+/// author timestamp/timezone changes, committer reflects current env, and all
+/// other commit object bytes stay identical.
+#[test]
+fn amend_date_matches_t7501_fix_date() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+
+    fs::write(fixture.repo.join("a.txt"), "initial\n").expect("write a.txt");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+
+    let init_commit = fixture
+        .command(
+            &fixture.repo,
+            &["commit", "-m", "fix date base", "--no-verify"],
+        )
+        .env("GIT_AUTHOR_NAME", "Author Original")
+        .env("GIT_AUTHOR_EMAIL", "author.orig@example.com")
+        .env("GIT_AUTHOR_DATE", "1112911993 -0700")
+        .env("GIT_COMMITTER_NAME", "Committer Initial")
+        .env("GIT_COMMITTER_EMAIL", "committer.init@example.com")
+        .env("GIT_COMMITTER_DATE", "1112912053 -0700")
+        .output()
+        .expect("initial commit");
+    assert!(
+        init_commit.status.success(),
+        "initial commit failed: {}",
+        String::from_utf8_lossy(&init_commit.stderr)
+    );
+    let raw_before = fixture.cat_file("HEAD");
+
+    let new_tick = "1112912653 -0700";
+    let amend = fixture
+        .command(
+            &fixture.repo,
+            &[
+                "commit",
+                "--amend",
+                "--no-edit",
+                "--no-verify",
+                "--date",
+                new_tick,
+            ],
+        )
+        // Supply a distinct GIT_AUTHOR_* to prove `--amend --date` keeps original author name/email.
+        .env("GIT_AUTHOR_NAME", "Wrong Env Author")
+        .env("GIT_AUTHOR_EMAIL", "wrong@example.com")
+        .env("GIT_AUTHOR_DATE", "1112999999 +0000")
+        .env("GIT_COMMITTER_NAME", "Committer Amended")
+        .env("GIT_COMMITTER_EMAIL", "committer.amend@example.com")
+        .env("GIT_COMMITTER_DATE", "1112912713 -0700")
+        .output()
+        .expect("amend commit with --date");
+    assert!(
+        amend.status.success(),
+        "amend --no-edit --date failed: {}",
+        String::from_utf8_lossy(&amend.stderr)
+    );
+    let raw_after = fixture.cat_file("HEAD");
+
+    // AC5: author line keeps original name/email and replaces timestamp + tz with new_tick.
+    assert_eq!(
+        first_line_with(&raw_after, "author "),
+        format!("author Author Original <author.orig@example.com> {new_tick}"),
+        "AC5: author line mismatch\nbefore:\n{raw_before}\nafter:\n{raw_after}"
+    );
+
+    // AC6: committer line equals current fixed GIT_COMMITTER_*.
+    assert_eq!(
+        first_line_with(&raw_after, "committer "),
+        "committer Committer Amended <committer.amend@example.com> 1112912713 -0700",
+        "AC6: committer line mismatch\nafter:\n{raw_after}"
+    );
+
+    // AC7: commit objects minus author and committer lines are byte-for-byte identical.
+    let strip_ident_lines = |raw: &str| -> String {
+        raw.split_inclusive('\n')
+            .filter(|line| !line.starts_with("author ") && !line.starts_with("committer "))
+            .collect()
+    };
+    assert_eq!(
+        strip_ident_lines(&raw_after),
+        strip_ident_lines(&raw_before),
+        "AC7: commit object outside author/committer lines must be byte-identical"
     );
 }

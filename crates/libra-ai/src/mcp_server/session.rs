@@ -153,7 +153,17 @@ pub struct McpStoreSnapshot {
     pub checkpoints: Vec<McpCheckpointEntry>,
     pub links: Vec<McpLinkRecord>,
     pub intents: Vec<McpIntentRecord>,
+    pub leases: Vec<McpLeaseRecord>,
     pub usage: Option<McpUsageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpLeaseRecord {
+    pub workspace_id: String,
+    pub actor: String,
+    pub claim_operation_id: String,
+    pub lease_ttl_ms: i64,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,6 +353,36 @@ impl McpWriteSession {
                     )
                     .await
                 }
+                "libra_workspace_claim" => {
+                    execute_workspace_claim(
+                        &pinned_storage,
+                        &repository_id,
+                        &actor,
+                        &bridge_session_id,
+                        &args,
+                    )
+                    .await
+                }
+                "libra_workspace_renew" => {
+                    execute_workspace_renew(
+                        &pinned_storage,
+                        &repository_id,
+                        &actor,
+                        &bridge_session_id,
+                        &args,
+                    )
+                    .await
+                }
+                "libra_workspace_release" => {
+                    execute_workspace_release(
+                        &pinned_storage,
+                        &repository_id,
+                        &actor,
+                        &bridge_session_id,
+                        &args,
+                    )
+                    .await
+                }
                 #[cfg(debug_assertions)]
                 "libra_test_repo_write"
                     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") =>
@@ -459,6 +499,39 @@ fn maybe_trigger_crash_point(point: &str) {
     {
         let _ = point;
     }
+}
+
+#[cfg(feature = "storage-redb")]
+fn maybe_fail_redb_lease_settlement(action: &str) -> Result<(), ToolInvokeError> {
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {
+        if let Ok(target) = std::env::var("LIBRA_MCP_TEST_FAIL_LEASE_SETTLE")
+            && (target == action || target == "all")
+        {
+            return Err(ToolInvokeError::internal(format!(
+                "injected Redb lease {action} settlement failure"
+            )));
+        }
+        if let Ok(target) = std::env::var("LIBRA_MCP_TEST_FAIL_LEASE_SETTLE_ONCE")
+            && (target == action || target == "all")
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static FIRED: AtomicBool = AtomicBool::new(false);
+            if FIRED
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err(ToolInvokeError::internal(format!(
+                    "injected one-shot Redb lease {action} settlement failure"
+                )));
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = action;
+    }
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -1137,6 +1210,1826 @@ async fn execute_test_repo_write(
 }
 
 // ---------------------------------------------------------------------------
+// Workspace lease write tools (MC-11, MC-38, MC-41, MC-40)
+// ---------------------------------------------------------------------------
+
+fn mcp_lease_owner(actor: &str) -> String {
+    format!("mcp:{}", bridge_session_id_for_actor(actor))
+}
+
+fn bridge_error_to_tool_error(
+    err: crate::internal::ai::agent_bridge::protocol::BridgeError,
+) -> ToolInvokeError {
+    ToolInvokeError {
+        stable_code: err.stable_code,
+        message: err.message,
+        retryable: err.retryable,
+        reason: None,
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn map_workspace_store_error(
+    err: crate::internal::workspace::WorkspaceError,
+    action: &str,
+) -> ToolInvokeError {
+    use crate::internal::workspace::WorkspaceError;
+    match err {
+        WorkspaceError::LeaseHeld(_) => ToolInvokeError::workspace_lease_held(format!(
+            "{action} refused: another owner holds this workspace lease; retry after it is released or expires"
+        )),
+        WorkspaceError::LeaseLost { .. } => ToolInvokeError::workspace_lease_lost(format!(
+            "{action} refused: this workspace lease is no longer held by the current owner at the presented fence"
+        )),
+        WorkspaceError::NotFound(_) => ToolInvokeError::scope_mismatch(format!(
+            "{action} refused: workspace does not exist in this repository"
+        )),
+        WorkspaceError::Invalid(detail) => {
+            ToolInvokeError::invalid_params(format!("{action} invalid request: {detail}"))
+        }
+        other => ToolInvokeError::internal(format!("{action} storage failure: {other}")),
+    }
+}
+
+fn parse_optional_lease_ttl_ms(arguments: &Value) -> Result<Option<i64>, ToolInvokeError> {
+    use super::tools::workspace::{MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS};
+    match arguments.get("lease_ttl_ms") {
+        None => Ok(None),
+        Some(value) => {
+            let Some(ttl) = value.as_i64() else {
+                return Err(ToolInvokeError::invalid_params(
+                    "lease_ttl_ms must be an integer",
+                ));
+            };
+            if !(MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS).contains(&ttl) {
+                return Err(ToolInvokeError::invalid_params(format!(
+                    "lease_ttl_ms must be within {MIN_LEASE_TTL_MS}..={MAX_LEASE_TTL_MS}"
+                )));
+            }
+            Ok(Some(ttl))
+        }
+    }
+}
+
+fn parse_required_workspace_id(arguments: &Value) -> Result<String, ToolInvokeError> {
+    let Some(ws_id) = arguments.get("workspace_id").and_then(Value::as_str) else {
+        return Err(ToolInvokeError::invalid_params(
+            "workspace_id is required and must be a string",
+        ));
+    };
+    if ws_id.is_empty() {
+        return Err(ToolInvokeError::invalid_params(
+            "workspace_id must be a non-empty string",
+        ));
+    }
+    Ok(ws_id.to_string())
+}
+
+fn parse_required_lease_fence(arguments: &Value) -> Result<i64, ToolInvokeError> {
+    let Some(fence) = arguments.get("lease_fence").and_then(Value::as_i64) else {
+        return Err(ToolInvokeError::invalid_params(
+            "lease_fence is required and must be an integer",
+        ));
+    };
+    if fence < 1 {
+        return Err(ToolInvokeError::invalid_params(
+            "lease_fence must be a positive integer",
+        ));
+    }
+    Ok(fence)
+}
+
+async fn resolve_current_lease_worktree_id(
+    storage: &Path,
+    wt_ctx: &super::tools::workspace::McpWorktreeContext,
+) -> Result<String, ToolInvokeError> {
+    match crate::storage::runtime::detect_repo_backend(storage)
+        .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?
+    {
+        StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let store = crate::storage::runtime::open_git_state_store_read_only(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+                super::tools::workspace::mcp_lease_worktree_id_with_store(wt_ctx, store.as_ref())
+                    .await
+                    .map_err(bridge_error_to_tool_error)
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = wt_ctx;
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-redb`",
+                ))
+            }
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db_path = storage.join(crate::utils::util::DATABASE);
+                let conn = crate::internal::db::open_cached_repository(&db_path)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open repository DB: {err}"))
+                    })?;
+                super::tools::workspace::mcp_lease_worktree_id(wt_ctx, &conn)
+                    .await
+                    .map_err(bridge_error_to_tool_error)
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = wt_ctx;
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-sqlite`",
+                ))
+            }
+        }
+    }
+}
+
+fn build_lease_request_json(
+    method: &str,
+    arguments: &Value,
+    lease_id: &str,
+    root_sha256: &str,
+) -> Result<String, ToolInvokeError> {
+    let request_value = json!({
+        "client_args": arguments,
+        "method": method,
+        "worktree": {
+            "lease_id": lease_id,
+            "root_sha256": root_sha256,
+        }
+    });
+    serde_json::to_string(&request_value)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize canonical lease request"))
+}
+
+fn verify_lease_replay(
+    existing: ExistingOperationAndIntent,
+    expected_tool: &str,
+    arguments: &Value,
+    current_lease_id: &str,
+    current_root_sha256: &str,
+) -> Result<Value, ToolInvokeError> {
+    if existing.operation.status == "quarantined" {
+        return Err(ToolInvokeError::denied(
+            "operation is quarantined after an interrupted write; inspect repository state and issue a new operation_id",
+        ));
+    }
+    let Some(intent) = existing.intent else {
+        return Err(ToolInvokeError::denied(
+            "operation exists without an intent record; issue a new operation_id",
+        ));
+    };
+    if intent.tool != expected_tool {
+        return Err(ToolInvokeError::digest_conflict(
+            "operation_id was previously used with a different tool",
+        ));
+    }
+    let intent_value: Value = serde_json::from_str(&intent.request_json).map_err(|_| {
+        ToolInvokeError::internal("stored MCP lease intent request_json is not valid JSON")
+    })?;
+    let stored_lease_id = intent_value["worktree"]["lease_id"].as_str();
+    let stored_root_sha256 = intent_value["worktree"]["root_sha256"].as_str();
+    if stored_lease_id != Some(current_lease_id) || stored_root_sha256 != Some(current_root_sha256)
+    {
+        return Err(ToolInvokeError::scope_mismatch(
+            "operation_id belongs to a different worktree and cannot be replayed here",
+        ));
+    }
+    let stored_client_args = intent_value
+        .get("client_args")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if &stored_client_args != arguments {
+        return Err(ToolInvokeError::digest_conflict(
+            "operation_id was previously used with different parameters",
+        ));
+    }
+    if existing.operation.status == "applied"
+        && let Some(result_json) = intent.result_json
+    {
+        let value: Value = serde_json::from_str(&result_json).map_err(|_| {
+            ToolInvokeError::internal("stored MCP lease intent result_json is not valid JSON")
+        })?;
+        return Ok(value);
+    }
+    Err(ToolInvokeError::denied(
+        "operation is not replayable in its current state; issue a new operation_id",
+    ))
+}
+
+async fn execute_workspace_claim(
+    pinned_storage: &PinnedStorageRoot,
+    repository_id: &str,
+    actor: &str,
+    bridge_session_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    use super::tools::workspace::{
+        DEFAULT_LEASE_TTL_MS, LEASE_SETTLEMENT_RESERVATION_BYTES, McpWorktreeContext,
+    };
+
+    let storage = pinned_storage.path();
+    let client_op_id = parse_client_operation_id(arguments)?;
+    let lease_ttl_ms = parse_optional_lease_ttl_ms(arguments)?.unwrap_or(DEFAULT_LEASE_TTL_MS);
+    let durable_op_id = durable_operation_id(actor, &client_op_id);
+
+    let wt_ctx = McpWorktreeContext::from_current_worktree(repository_id.to_string())
+        .map_err(bridge_error_to_tool_error)?;
+    let root_sha256 = wt_ctx.root_sha256().map_err(bridge_error_to_tool_error)?;
+    let lease_id = resolve_current_lease_worktree_id(storage, &wt_ctx).await?;
+
+    // Replay check BEFORE taking repo lock or checking quota (MC-11 AC-4/5/6/13).
+    // If an identical op is still `pending` (e.g., same-session retry after a
+    // transient Redb settlement error), fall through under `_repo_lock` so the
+    // durable WAL is reconciled against `git_store` before evaluating replay.
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await?
+        && existing.operation.status != "pending"
+    {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_claim",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    let request_json =
+        build_lease_request_json("workspace.claim", arguments, &lease_id, &root_sha256)?;
+    if request_json.len() > MAX_INTENT_PAYLOAD_BYTES {
+        return Err(ToolInvokeError::payload_too_large(format!(
+            "canonical MCP lease claim request exceeds {MAX_INTENT_PAYLOAD_BYTES} UTF-8 bytes"
+        )));
+    }
+    let params_digest = sha256_hex(request_json.as_bytes());
+    let lease_owner = mcp_lease_owner(actor);
+
+    let _repo_lock = acquire_repo_lock_for_storage(pinned_storage)?;
+    let backend_kind = crate::storage::runtime::detect_repo_backend(storage)
+        .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?;
+    #[cfg(feature = "storage-redb")]
+    if backend_kind == StorageBackendKind::Redb {
+        reconcile_pending_redb_lease_wals(storage, repository_id).await?;
+    }
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await? {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_claim",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    match backend_kind {
+        StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use crate::storage::{
+                    WorkspaceLeaseAcquireOutcome, WorkspaceRecordKind, WorkspaceRecordOwnerKind,
+                    WorkspaceRecordRow, WorkspaceRecordState,
+                };
+
+                let git_store_ro = crate::storage::runtime::open_git_state_store_read_only(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+                let lease_id = super::tools::workspace::mcp_lease_worktree_id_with_store(
+                    &wt_ctx,
+                    git_store_ro.as_ref(),
+                )
+                .await
+                .map_err(bridge_error_to_tool_error)?;
+                let canonical_root_str = wt_ctx
+                    .canonical_root_str()
+                    .map_err(bridge_error_to_tool_error)?;
+                let existing_rows = git_store_ro
+                    .list_workspace_records(repository_id, None)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("list redb workspaces: {err}"))
+                    })?;
+                drop(git_store_ro);
+                for row in &existing_rows {
+                    if !row.state.holds_identity() {
+                        continue;
+                    }
+                    let id_conflict = row.kind == WorkspaceRecordKind::Linked
+                        && row.worktree_id.as_deref() == Some(lease_id.as_str());
+                    let path_conflict = row.path == canonical_root_str;
+                    if id_conflict || path_conflict {
+                        return Err(ToolInvokeError::workspace_lease_held(
+                            "workspace.claim refused: another owner holds this workspace lease; retry after it is released or expires",
+                        ));
+                    }
+                }
+
+                let ts = now_ms();
+                let expires_at = ts
+                    .checked_add(lease_ttl_ms)
+                    .ok_or_else(|| ToolInvokeError::invalid_params("lease TTL overflows clock"))?;
+                let workspace_id = uuid::Uuid::new_v4().to_string();
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": workspace_id,
+                    "worktree_id": lease_id,
+                    "lease_owner": lease_owner,
+                    "lease_fence": 1i64,
+                    "lease_expires_at": expires_at,
+                });
+                let result_json = serde_json::to_string(&result_val).map_err(|_| {
+                    ToolInvokeError::internal("failed to serialize workspace claim result")
+                })?;
+
+                // Validate write quota BEFORE mutating either redb store.
+                let storage_check = storage.to_path_buf();
+                let req_len = request_json.len() as i64;
+                tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::check_claim_quota(
+                        &storage_check,
+                        req_len,
+                        LEASE_SETTLEMENT_RESERVATION_BYTES,
+                    )
+                })
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("quota check join: {err}")))??;
+
+                // Crash failpoint before opening git.redb read-write or preparing MCP WAL.
+                maybe_trigger_crash_point("before_lease_claim_commit");
+
+                // Phase 1 (WAL Prepare): durably persist Pending intent + quota
+                // reservation in `mcp/store.redb` BEFORE mutating `git_store`.
+                {
+                    let storage_prep = storage.to_path_buf();
+                    let prep_repo_id = repository_id.to_string();
+                    let prep_actor = actor.to_string();
+                    let prep_sid = bridge_session_id.to_string();
+                    let prep_op_id = durable_op_id.clone();
+                    let prep_ws_id = workspace_id.clone();
+                    let prep_owner = lease_owner.clone();
+                    let prep_digest = params_digest.clone();
+                    let prep_req = request_json.clone();
+                    let prep_res = result_json.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let input = redb_mcp_store::PrepareLeaseClaimInput {
+                            repository_id: &prep_repo_id,
+                            actor: &prep_actor,
+                            bridge_session_id: &prep_sid,
+                            durable_op_id: &prep_op_id,
+                            workspace_id: &prep_ws_id,
+                            lease_owner: &prep_owner,
+                            params_digest: &prep_digest,
+                            request_json: &prep_req,
+                            intended_result_json: &prep_res,
+                            target_expires_at: expires_at,
+                            lease_ttl_ms,
+                            settlement_reservation_bytes: LEASE_SETTLEMENT_RESERVATION_BYTES,
+                            ts,
+                        };
+                        redb_mcp_store::prepare_lease_claim(&storage_prep, &input)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("claim prepare join: {err}"))
+                    })??;
+                }
+
+                maybe_trigger_crash_point("before_redb_lease_claim_git_write");
+
+                // Phase 2 (Apply): commit authoritative workspace lease in `git_store`.
+                let git_store = crate::storage::runtime::open_git_state_store_read_write(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+
+                let row = WorkspaceRecordRow {
+                    workspace_id: workspace_id.clone(),
+                    repo_id: repository_id.to_string(),
+                    kind: WorkspaceRecordKind::Linked,
+                    worktree_id: Some(lease_id.clone()),
+                    path: canonical_root_str,
+                    owner_kind: WorkspaceRecordOwnerKind::Agent,
+                    owner_id: Some(actor.to_string()),
+                    task_id: None,
+                    session_id: Some(bridge_session_id.to_string()),
+                    base_commit: None,
+                    branch: None,
+                    state: WorkspaceRecordState::Active,
+                    lease_owner: Some(lease_owner.clone()),
+                    lease_fence: 1,
+                    lease_expires_at: Some(expires_at),
+                    created_at: ts,
+                    updated_at: ts,
+                };
+                match git_store
+                    .acquire_workspace_lease(&row)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("acquire redb workspace lease: {err}"))
+                    })? {
+                    WorkspaceLeaseAcquireOutcome::Acquired(_) => {}
+                    WorkspaceLeaseAcquireOutcome::Conflict { .. } => {
+                        drop(git_store);
+                        let storage_abort = storage.to_path_buf();
+                        let abort_op_id = durable_op_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            redb_mcp_store::abort_pending_lease_op(&storage_abort, &abort_op_id)
+                        })
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("claim abort join: {err}"))
+                        })??;
+                        return Err(ToolInvokeError::workspace_lease_held(
+                            "workspace.claim refused: another owner holds this workspace lease; retry after it is released or expires",
+                        ));
+                    }
+                }
+                drop(git_store);
+
+                maybe_trigger_crash_point("after_redb_lease_claim_git_write");
+
+                // Phase 3 (Settle): transition Pending -> applied and record
+                // `MCP_LEASES` in `mcp/store.redb`. Any error propagates without
+                // mutating `git_store`; the durable WAL ensures deterministic
+                // forward recovery on restart or retry of `operation_id`.
+                maybe_fail_redb_lease_settlement("claim")?;
+                let storage_commit = storage.to_path_buf();
+                let commit_op_id = durable_op_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::settle_pending_lease_op(&storage_commit, &commit_op_id, ts)
+                })
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("claim settle join: {err}")))??;
+
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    lease_ttl_ms,
+                    params_digest,
+                    lease_owner,
+                    LEASE_SETTLEMENT_RESERVATION_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-redb`",
+                ))
+            }
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::internal::workspace::{
+                    AcquireRequest, RepoIdentity, WorkspaceOwnerKind, WorkspaceStore,
+                };
+
+                let db_path = storage.join(crate::utils::util::DATABASE);
+                let conn = crate::internal::db::open_cached_repository(&db_path)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open repository DB: {err}"))
+                    })?;
+                let txn = crate::internal::db::begin_write_transaction(&conn)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("begin lease claim txn: {err}"))
+                    })?;
+
+                let lease_id =
+                    match super::tools::workspace::mcp_lease_worktree_id(&wt_ctx, &txn).await {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(bridge_error_to_tool_error(err));
+                        }
+                    };
+                let repo_identity = match RepoIdentity::resolve(&txn).await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(map_workspace_store_error(err, "workspace.claim"));
+                    }
+                };
+
+                // Quota admission inside the same transaction (group + request + result reserve + 34 KiB settlement).
+                let max_groups = max_groups_quota();
+                let max_bytes = max_payload_bytes_quota();
+                let reserve_bytes = (request_json.len() as i64)
+                    .saturating_add(RESULT_RESERVATION_BYTES)
+                    .saturating_add(LEASE_SETTLEMENT_RESERVATION_BYTES);
+                let usage_row = match txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT groups, payload_bytes, typeof(groups) AS groups_type, \
+                                typeof(payload_bytes) AS payload_bytes_type \
+                         FROM agent_mcp_usage WHERE id = 1",
+                        [],
+                    ))
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(format!(
+                            "read agent_mcp_usage: {err}"
+                        )));
+                    }
+                };
+                record_quota_read_rows(1);
+                let (current_groups, current_bytes) = match usage_row {
+                    Some(row) => match decode_sqlite_usage_row(&row, "lease claim usage") {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(err);
+                        }
+                    },
+                    None => (0, 0),
+                };
+                let next_groups = current_groups.saturating_add(1);
+                let admitted_bytes = current_bytes.saturating_add(reserve_bytes);
+                if next_groups > max_groups || admitted_bytes > max_bytes {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::denied_reason(
+                        "write_quota",
+                        format!(
+                            "MCP repository write quota exceeded (groups {next_groups}/{max_groups}, payload bytes {admitted_bytes}/{max_bytes})"
+                        ),
+                    ));
+                }
+
+                let ts = now_ms();
+                if let Err(err) = bridge_storage::open_session_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    bridge_session_id,
+                    repository_id,
+                    None,
+                    None,
+                    None,
+                    Some(actor),
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "open MCP session: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO agent_mcp_intent (operation_id, tool, request_json, created_at, result_json) \
+                         VALUES (?, ?, ?, ?, NULL)",
+                        [
+                            durable_op_id.clone().into(),
+                            "libra_workspace_claim".into(),
+                            request_json.clone().into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert agent_mcp_intent: {err}"
+                    )));
+                }
+                if let Err(err) = bridge_storage::upsert_operation_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    &durable_op_id,
+                    bridge_session_id,
+                    "workspace.claim",
+                    &params_digest,
+                    repository_id,
+                    None,
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert agent_mcp_operation: {err}"
+                    )));
+                }
+
+                let acquire = AcquireRequest::linked(
+                    lease_id.clone(),
+                    wt_ctx.canonical_root.clone(),
+                    &lease_owner,
+                    lease_ttl_ms,
+                )
+                .with_association(None, Some(bridge_session_id.to_string()))
+                .with_owner(WorkspaceOwnerKind::Agent, Some(actor.to_string()));
+
+                let lease =
+                    match WorkspaceStore::acquire_with_conn(&txn, &repo_identity, &acquire, ts)
+                        .await
+                    {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(map_workspace_store_error(err, "workspace.claim"));
+                        }
+                    };
+                let expires_at = lease
+                    .expires_at
+                    .unwrap_or_else(|| ts.saturating_add(lease_ttl_ms));
+
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO agent_mcp_lease (workspace_id, actor, claim_operation_id, lease_ttl_ms, created_at) \
+                         VALUES (?, ?, ?, ?, ?)",
+                        [
+                            lease.workspace_id.clone().into(),
+                            actor.into(),
+                            durable_op_id.clone().into(),
+                            lease_ttl_ms.into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert agent_mcp_lease: {err}"
+                    )));
+                }
+
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": lease.workspace_id,
+                    "worktree_id": lease_id,
+                    "lease_owner": lease.owner,
+                    "lease_fence": lease.fence,
+                    "lease_expires_at": expires_at,
+                });
+                let result_json = match serde_json::to_string(&result_val) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(
+                            "failed to serialize workspace claim result",
+                        ));
+                    }
+                };
+
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_operation \
+                         SET status = 'applied', workspace_id = ?, result_digest = ?, completed_at = ? \
+                         WHERE operation_id = ?",
+                        [
+                            lease.workspace_id.clone().into(),
+                            lease.workspace_id.clone().into(),
+                            ts.into(),
+                            durable_op_id.clone().into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "mark claim op applied: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_intent SET result_json = ? WHERE operation_id = ?",
+                        [result_json.clone().into(), durable_op_id.clone().into()],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "update claim intent result_json: {err}"
+                    )));
+                }
+
+                let final_bytes = current_bytes
+                    .saturating_add(request_json.len() as i64)
+                    .saturating_add(result_json.len() as i64)
+                    .saturating_add(LEASE_SETTLEMENT_RESERVATION_BYTES);
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO agent_mcp_usage (id, groups, payload_bytes) VALUES (1, ?, ?) \
+                         ON CONFLICT(id) DO UPDATE SET groups = excluded.groups, payload_bytes = excluded.payload_bytes",
+                        [next_groups.into(), final_bytes.into()],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "update agent_mcp_usage: {err}"
+                    )));
+                }
+
+                // Crash failpoint strictly AFTER all store/table writes and BEFORE txn commit.
+                maybe_trigger_crash_point("before_lease_claim_commit");
+
+                txn.commit().await.map_err(|err| {
+                    ToolInvokeError::internal(format!("commit lease claim txn: {err}"))
+                })?;
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    lease_ttl_ms,
+                    params_digest,
+                    lease_owner,
+                    LEASE_SETTLEMENT_RESERVATION_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-sqlite`",
+                ))
+            }
+        }
+    }
+}
+
+async fn execute_workspace_renew(
+    pinned_storage: &PinnedStorageRoot,
+    repository_id: &str,
+    actor: &str,
+    bridge_session_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    use super::tools::workspace::{
+        DEFAULT_LEASE_TTL_MS, MAX_LEASE_RENEWS, MAX_LEASE_SETTLEMENT_REQUEST_BYTES,
+        MAX_LEASE_SETTLEMENT_RESULT_BYTES, McpWorktreeContext,
+    };
+
+    let storage = pinned_storage.path();
+    let client_op_id = parse_client_operation_id(arguments)?;
+    let workspace_id = parse_required_workspace_id(arguments)?;
+    let lease_fence = parse_required_lease_fence(arguments)?;
+    let explicit_ttl = parse_optional_lease_ttl_ms(arguments)?;
+
+    // Reject requests whose serialized arguments alone exceed 1 KiB BEFORE any DB work (MC-38 AC-15).
+    let raw_args_json = serde_json::to_string(arguments)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize renew arguments"))?;
+    if raw_args_json.len() > MAX_LEASE_SETTLEMENT_REQUEST_BYTES {
+        return Err(ToolInvokeError::invalid_params(format!(
+            "libra_workspace_renew request exceeds {MAX_LEASE_SETTLEMENT_REQUEST_BYTES} UTF-8 bytes"
+        )));
+    }
+
+    let durable_op_id = durable_operation_id(actor, &client_op_id);
+    let wt_ctx = McpWorktreeContext::from_current_worktree(repository_id.to_string())
+        .map_err(bridge_error_to_tool_error)?;
+    let root_sha256 = wt_ctx.root_sha256().map_err(bridge_error_to_tool_error)?;
+    let lease_id = resolve_current_lease_worktree_id(storage, &wt_ctx).await?;
+    let request_json =
+        build_lease_request_json("workspace.renew", arguments, &lease_id, &root_sha256)?;
+    if request_json.len() > MAX_LEASE_SETTLEMENT_REQUEST_BYTES {
+        return Err(ToolInvokeError::invalid_params(format!(
+            "libra_workspace_renew canonical request exceeds {MAX_LEASE_SETTLEMENT_REQUEST_BYTES} UTF-8 bytes"
+        )));
+    }
+
+    // Replay check BEFORE taking repo lock or checking renew_limit (MC-38 AC-4/11).
+    // If an identical op is still `pending`, fall through under `_repo_lock` so
+    // the durable WAL is reconciled against `git_store` before evaluating replay.
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await?
+        && existing.operation.status != "pending"
+    {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_renew",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    let params_digest = sha256_hex(request_json.as_bytes());
+    let expected_owner = mcp_lease_owner(actor);
+
+    let _repo_lock = acquire_repo_lock_for_storage(pinned_storage)?;
+    let backend_kind = crate::storage::runtime::detect_repo_backend(storage)
+        .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?;
+    #[cfg(feature = "storage-redb")]
+    if backend_kind == StorageBackendKind::Redb {
+        reconcile_pending_redb_lease_wals(storage, repository_id).await?;
+    }
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await? {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_renew",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    match backend_kind {
+        StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use crate::storage::{WorkspaceLeaseMutationOutcome, WorkspaceRecordKind};
+
+                let git_store_ro = crate::storage::runtime::open_git_state_store_read_only(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+                let lease_id = super::tools::workspace::mcp_lease_worktree_id_with_store(
+                    &wt_ctx,
+                    git_store_ro.as_ref(),
+                )
+                .await
+                .map_err(bridge_error_to_tool_error)?;
+                let canonical_root_str = wt_ctx
+                    .canonical_root_str()
+                    .map_err(bridge_error_to_tool_error)?;
+
+                let record = git_store_ro
+                    .get_workspace_record(&workspace_id)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("read redb workspace record: {err}"))
+                    })?
+                    .filter(|rec| rec.repo_id == repository_id)
+                    .ok_or_else(|| {
+                        ToolInvokeError::scope_mismatch(format!(
+                            "workspace '{workspace_id}' does not exist in this repository"
+                        ))
+                    })?;
+                drop(git_store_ro);
+                if record.kind != WorkspaceRecordKind::Linked
+                    || record.worktree_id.as_deref() != Some(lease_id.as_str())
+                    || record.path != canonical_root_str
+                    || record.lease_owner.as_deref() != Some(expected_owner.as_str())
+                {
+                    return Err(ToolInvokeError::scope_mismatch(
+                        "workspace.renew refused: lease does not belong to the current worktree and actor",
+                    ));
+                }
+                if !record.state.holds_identity() || record.lease_fence != lease_fence {
+                    return Err(ToolInvokeError::workspace_lease_lost(
+                        "workspace.renew refused: this workspace lease is no longer active at the presented fence",
+                    ));
+                }
+
+                // Check renew limit & lookup claim TTL BEFORE mutating either store.
+                let storage_check = storage.to_path_buf();
+                let ws_check = workspace_id.clone();
+                let (renew_count, claim_ttl_opt) = tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::read_renew_state(&storage_check, &ws_check)
+                })
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("renew state join: {err}")))??;
+                if renew_count >= MAX_LEASE_RENEWS {
+                    return Err(ToolInvokeError::denied_reason(
+                        "renew_limit",
+                        format!(
+                            "workspace lease '{workspace_id}' reached the maximum of {MAX_LEASE_RENEWS} renews; release and claim a fresh lease"
+                        ),
+                    ));
+                }
+
+                let ts = now_ms();
+                let write_updated_at = ts.max(record.updated_at.saturating_add(1));
+                let requested_ttl = explicit_ttl
+                    .or(claim_ttl_opt)
+                    .unwrap_or(DEFAULT_LEASE_TTL_MS);
+                let remaining = record
+                    .lease_expires_at
+                    .map(|exp| exp.saturating_sub(ts))
+                    .unwrap_or(0)
+                    .max(0);
+                let effective_ttl = requested_ttl.max(remaining).max(1);
+                let new_expires_at = ts
+                    .checked_add(effective_ttl)
+                    .ok_or_else(|| ToolInvokeError::invalid_params("lease TTL overflows clock"))?;
+
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": workspace_id,
+                    "lease_owner": expected_owner,
+                    "lease_fence": lease_fence,
+                    "lease_expires_at": new_expires_at,
+                });
+                let result_json = serde_json::to_string(&result_val).map_err(|_| {
+                    ToolInvokeError::internal("failed to serialize workspace renew result")
+                })?;
+                if result_json.len() > MAX_LEASE_SETTLEMENT_RESULT_BYTES {
+                    return Err(ToolInvokeError::internal(
+                        "workspace renew result exceeds settlement reservation budget",
+                    ));
+                }
+
+                maybe_trigger_crash_point("before_lease_renew_commit");
+
+                // Phase 1 (WAL Prepare): durably persist Pending intent + WAL
+                // entry in `mcp/store.redb` BEFORE mutating `git_store`.
+                {
+                    let storage_prep = storage.to_path_buf();
+                    let prep_repo_id = repository_id.to_string();
+                    let prep_actor = actor.to_string();
+                    let prep_sid = bridge_session_id.to_string();
+                    let prep_op_id = durable_op_id.clone();
+                    let prep_ws_id = workspace_id.clone();
+                    let prep_owner = expected_owner.clone();
+                    let prep_digest = params_digest.clone();
+                    let prep_req = request_json.clone();
+                    let prep_res = result_json.clone();
+                    let prior_expires_at = record.lease_expires_at;
+                    let prior_updated_at = record.updated_at;
+                    tokio::task::spawn_blocking(move || {
+                        let input = redb_mcp_store::PrepareLeaseSettlementInput {
+                            repository_id: &prep_repo_id,
+                            actor: &prep_actor,
+                            bridge_session_id: &prep_sid,
+                            durable_op_id: &prep_op_id,
+                            action: redb_mcp_store::RedbLeaseWalAction::Renew,
+                            tool: "libra_workspace_renew",
+                            method: "workspace.renew",
+                            workspace_id: &prep_ws_id,
+                            lease_owner: &prep_owner,
+                            expected_prior_fence: lease_fence,
+                            target_fence: lease_fence,
+                            prior_expires_at,
+                            target_expires_at: Some(new_expires_at),
+                            prior_updated_at,
+                            target_updated_at: write_updated_at,
+                            params_digest: &prep_digest,
+                            request_json: &prep_req,
+                            intended_result_json: &prep_res,
+                            ts,
+                        };
+                        redb_mcp_store::prepare_lease_settlement(&storage_prep, &input)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("renew prepare join: {err}"))
+                    })??;
+                }
+
+                maybe_trigger_crash_point("before_redb_lease_renew_git_write");
+
+                // Phase 2 (Apply): update authoritative lease expiry in `git_store`.
+                let git_store = crate::storage::runtime::open_git_state_store_read_write(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+
+                match git_store
+                    .renew_workspace_lease(
+                        &workspace_id,
+                        &expected_owner,
+                        lease_fence,
+                        Some(new_expires_at),
+                        write_updated_at,
+                    )
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("renew redb workspace lease: {err}"))
+                    })? {
+                    WorkspaceLeaseMutationOutcome::Updated(_) => {}
+                    WorkspaceLeaseMutationOutcome::LeaseLost { .. }
+                    | WorkspaceLeaseMutationOutcome::NotFound => {
+                        drop(git_store);
+                        let storage_abort = storage.to_path_buf();
+                        let abort_op_id = durable_op_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            redb_mcp_store::abort_pending_lease_op(&storage_abort, &abort_op_id)
+                        })
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("renew abort join: {err}"))
+                        })??;
+                        return Err(ToolInvokeError::workspace_lease_lost(
+                            "workspace.renew refused: this workspace lease is no longer active at the presented fence",
+                        ));
+                    }
+                }
+                drop(git_store);
+
+                maybe_trigger_crash_point("after_redb_lease_renew_git_write");
+
+                // Phase 3 (Settle): mark Pending -> applied in `mcp/store.redb`.
+                maybe_fail_redb_lease_settlement("renew")?;
+                let storage_commit = storage.to_path_buf();
+                let commit_op_id = durable_op_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::settle_pending_lease_op(&storage_commit, &commit_op_id, ts)
+                })
+                .await
+                .map_err(|err| ToolInvokeError::internal(format!("renew settle join: {err}")))??;
+
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    workspace_id,
+                    lease_fence,
+                    explicit_ttl,
+                    params_digest,
+                    expected_owner,
+                    DEFAULT_LEASE_TTL_MS,
+                    MAX_LEASE_RENEWS,
+                    MAX_LEASE_SETTLEMENT_RESULT_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-redb`",
+                ))
+            }
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::internal::workspace::{WorkspaceKind, WorkspaceLease, WorkspaceStore};
+
+                let db_path = storage.join(crate::utils::util::DATABASE);
+                let conn = crate::internal::db::open_cached_repository(&db_path)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open repository DB: {err}"))
+                    })?;
+                let txn = crate::internal::db::begin_write_transaction(&conn)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("begin lease renew txn: {err}"))
+                    })?;
+
+                let lease_id =
+                    match super::tools::workspace::mcp_lease_worktree_id(&wt_ctx, &txn).await {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(bridge_error_to_tool_error(err));
+                        }
+                    };
+                let canonical_root_str = match wt_ctx.canonical_root_str() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(bridge_error_to_tool_error(err));
+                    }
+                };
+
+                // All refusal conditions evaluated BEFORE inserting intent/operation (MC-38 AC-14).
+                let record = match WorkspaceStore::get_with_conn(&txn, &workspace_id).await {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::scope_mismatch(format!(
+                            "workspace '{workspace_id}' does not exist in this repository"
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(map_workspace_store_error(err, "workspace.renew"));
+                    }
+                };
+                if record.kind != WorkspaceKind::Linked
+                    || record.worktree_id.as_deref() != Some(lease_id.as_str())
+                    || record.path != canonical_root_str
+                    || record.lease_owner.as_deref() != Some(expected_owner.as_str())
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::scope_mismatch(
+                        "workspace.renew refused: lease does not belong to the current worktree and actor",
+                    ));
+                }
+                if !record.state.holds_identity() || record.lease_fence != lease_fence {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::workspace_lease_lost(
+                        "workspace.renew refused: this workspace lease is no longer active at the presented fence",
+                    ));
+                }
+
+                let renew_count_row = match txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT COUNT(*) AS cnt FROM agent_mcp_operation \
+                         WHERE workspace_id = ? AND method = 'workspace.renew' AND status = 'applied'",
+                        [workspace_id.clone().into()],
+                    ))
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(format!(
+                            "count lease renews: {err}"
+                        )));
+                    }
+                };
+                let renew_count = renew_count_row
+                    .and_then(|r| r.try_get::<i64>("", "cnt").ok())
+                    .unwrap_or(0) as usize;
+                if renew_count >= MAX_LEASE_RENEWS {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::denied_reason(
+                        "renew_limit",
+                        format!(
+                            "workspace lease '{workspace_id}' reached the maximum of {MAX_LEASE_RENEWS} renews; release and claim a fresh lease"
+                        ),
+                    ));
+                }
+
+                let lease_meta_row = match txn
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "SELECT lease_ttl_ms FROM agent_mcp_lease WHERE workspace_id = ?",
+                        [workspace_id.clone().into()],
+                    ))
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(format!(
+                            "read agent_mcp_lease: {err}"
+                        )));
+                    }
+                };
+                let claim_ttl_opt =
+                    lease_meta_row.and_then(|r| r.try_get::<i64>("", "lease_ttl_ms").ok());
+
+                let ts = now_ms();
+                let requested_ttl = explicit_ttl
+                    .or(claim_ttl_opt)
+                    .unwrap_or(DEFAULT_LEASE_TTL_MS);
+                let remaining = record
+                    .lease_expires_at
+                    .map(|exp| exp.saturating_sub(ts))
+                    .unwrap_or(0)
+                    .max(0);
+                let effective_ttl = requested_ttl.max(remaining).max(1);
+
+                if let Err(err) = bridge_storage::open_session_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    bridge_session_id,
+                    repository_id,
+                    None,
+                    None,
+                    None,
+                    Some(actor),
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "open MCP session: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO agent_mcp_intent (operation_id, tool, request_json, created_at, result_json) \
+                         VALUES (?, ?, ?, ?, NULL)",
+                        [
+                            durable_op_id.clone().into(),
+                            "libra_workspace_renew".into(),
+                            request_json.clone().into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert renew intent: {err}"
+                    )));
+                }
+                if let Err(err) = bridge_storage::upsert_operation_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    &durable_op_id,
+                    bridge_session_id,
+                    "workspace.renew",
+                    &params_digest,
+                    repository_id,
+                    Some(&workspace_id),
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!("insert renew op: {err}")));
+                }
+
+                let lease_token = WorkspaceLease {
+                    workspace_id: workspace_id.clone(),
+                    owner: expected_owner.clone(),
+                    fence: lease_fence,
+                    expires_at: record.lease_expires_at,
+                };
+                let renewed =
+                    match WorkspaceStore::renew_with_conn(&txn, &lease_token, effective_ttl, ts)
+                        .await
+                    {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(map_workspace_store_error(err, "workspace.renew"));
+                        }
+                    };
+                let new_expires_at = renewed
+                    .expires_at
+                    .unwrap_or_else(|| ts.saturating_add(effective_ttl));
+
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": workspace_id,
+                    "lease_owner": expected_owner,
+                    "lease_fence": renewed.fence,
+                    "lease_expires_at": new_expires_at,
+                });
+                let result_json = match serde_json::to_string(&result_val) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(
+                            "failed to serialize workspace renew result",
+                        ));
+                    }
+                };
+                if result_json.len() > MAX_LEASE_SETTLEMENT_RESULT_BYTES {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(
+                        "workspace renew result exceeds settlement reservation budget",
+                    ));
+                }
+
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_operation \
+                         SET status = 'applied', result_digest = ?, completed_at = ? \
+                         WHERE operation_id = ?",
+                        [
+                            workspace_id.clone().into(),
+                            ts.into(),
+                            durable_op_id.clone().into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "mark renew op applied: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_intent SET result_json = ? WHERE operation_id = ?",
+                        [result_json.into(), durable_op_id.into()],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "update renew intent result_json: {err}"
+                    )));
+                }
+
+                // Uses settlement reservation already charged at claim time; agent_mcp_usage unchanged.
+                maybe_trigger_crash_point("before_lease_renew_commit");
+
+                txn.commit().await.map_err(|err| {
+                    ToolInvokeError::internal(format!("commit lease renew txn: {err}"))
+                })?;
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    workspace_id,
+                    lease_fence,
+                    explicit_ttl,
+                    params_digest,
+                    expected_owner,
+                    DEFAULT_LEASE_TTL_MS,
+                    MAX_LEASE_RENEWS,
+                    MAX_LEASE_SETTLEMENT_RESULT_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-sqlite`",
+                ))
+            }
+        }
+    }
+}
+
+async fn execute_workspace_release(
+    pinned_storage: &PinnedStorageRoot,
+    repository_id: &str,
+    actor: &str,
+    bridge_session_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolInvokeError> {
+    use super::tools::workspace::{
+        MAX_LEASE_SETTLEMENT_REQUEST_BYTES, MAX_LEASE_SETTLEMENT_RESULT_BYTES, McpWorktreeContext,
+    };
+
+    let storage = pinned_storage.path();
+    let client_op_id = parse_client_operation_id(arguments)?;
+    let workspace_id = parse_required_workspace_id(arguments)?;
+    let lease_fence = parse_required_lease_fence(arguments)?;
+
+    let raw_args_json = serde_json::to_string(arguments)
+        .map_err(|_| ToolInvokeError::internal("failed to serialize release arguments"))?;
+    if raw_args_json.len() > MAX_LEASE_SETTLEMENT_REQUEST_BYTES {
+        return Err(ToolInvokeError::invalid_params(format!(
+            "libra_workspace_release request exceeds {MAX_LEASE_SETTLEMENT_REQUEST_BYTES} UTF-8 bytes"
+        )));
+    }
+
+    let durable_op_id = durable_operation_id(actor, &client_op_id);
+    let wt_ctx = McpWorktreeContext::from_current_worktree(repository_id.to_string())
+        .map_err(bridge_error_to_tool_error)?;
+    let root_sha256 = wt_ctx.root_sha256().map_err(bridge_error_to_tool_error)?;
+    let lease_id = resolve_current_lease_worktree_id(storage, &wt_ctx).await?;
+    let request_json =
+        build_lease_request_json("workspace.release", arguments, &lease_id, &root_sha256)?;
+    if request_json.len() > MAX_LEASE_SETTLEMENT_REQUEST_BYTES {
+        return Err(ToolInvokeError::invalid_params(format!(
+            "libra_workspace_release canonical request exceeds {MAX_LEASE_SETTLEMENT_REQUEST_BYTES} UTF-8 bytes"
+        )));
+    }
+
+    // Replay check BEFORE checking whether lease is still live (MC-41 AC-3/7).
+    // If an identical op is still `pending`, fall through under `_repo_lock` so
+    // the durable WAL is reconciled against `git_store` before evaluating replay.
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await?
+        && existing.operation.status != "pending"
+    {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_release",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    let params_digest = sha256_hex(request_json.as_bytes());
+    let expected_owner = mcp_lease_owner(actor);
+
+    let _repo_lock = acquire_repo_lock_for_storage(pinned_storage)?;
+    let backend_kind = crate::storage::runtime::detect_repo_backend(storage)
+        .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?;
+    #[cfg(feature = "storage-redb")]
+    if backend_kind == StorageBackendKind::Redb {
+        reconcile_pending_redb_lease_wals(storage, repository_id).await?;
+    }
+    if let Some(existing) = lookup_existing_operation(storage, &durable_op_id).await? {
+        return verify_lease_replay(
+            existing,
+            "libra_workspace_release",
+            arguments,
+            &lease_id,
+            &root_sha256,
+        );
+    }
+
+    match backend_kind {
+        StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use crate::storage::{
+                    WorkspaceLeaseMutationOutcome, WorkspaceRecordKind, WorkspaceRecordState,
+                };
+
+                let git_store_ro = crate::storage::runtime::open_git_state_store_read_only(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+                let lease_id = super::tools::workspace::mcp_lease_worktree_id_with_store(
+                    &wt_ctx,
+                    git_store_ro.as_ref(),
+                )
+                .await
+                .map_err(bridge_error_to_tool_error)?;
+                let canonical_root_str = wt_ctx
+                    .canonical_root_str()
+                    .map_err(bridge_error_to_tool_error)?;
+
+                let record = git_store_ro
+                    .get_workspace_record(&workspace_id)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("read redb workspace record: {err}"))
+                    })?
+                    .filter(|rec| rec.repo_id == repository_id)
+                    .ok_or_else(|| {
+                        ToolInvokeError::scope_mismatch(format!(
+                            "workspace '{workspace_id}' does not exist in this repository"
+                        ))
+                    })?;
+                drop(git_store_ro);
+                if record.kind != WorkspaceRecordKind::Linked
+                    || record.worktree_id.as_deref() != Some(lease_id.as_str())
+                    || record.path != canonical_root_str
+                    || record.lease_owner.as_deref() != Some(expected_owner.as_str())
+                {
+                    return Err(ToolInvokeError::scope_mismatch(
+                        "workspace.release refused: lease does not belong to the current worktree and actor",
+                    ));
+                }
+                if !record.state.holds_identity() || record.lease_fence != lease_fence {
+                    return Err(ToolInvokeError::workspace_lease_lost(
+                        "workspace.release refused: this workspace lease is no longer active at the presented fence",
+                    ));
+                }
+
+                let ts = now_ms();
+                let write_updated_at = ts.max(record.updated_at.saturating_add(1));
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": workspace_id,
+                    "lease_fence": lease_fence,
+                    "released": true,
+                });
+                let result_json = serde_json::to_string(&result_val).map_err(|_| {
+                    ToolInvokeError::internal("failed to serialize workspace release result")
+                })?;
+                if result_json.len() > MAX_LEASE_SETTLEMENT_RESULT_BYTES {
+                    return Err(ToolInvokeError::internal(
+                        "workspace release result exceeds settlement reservation budget",
+                    ));
+                }
+
+                maybe_trigger_crash_point("before_lease_release_commit");
+
+                // Phase 1 (WAL Prepare): durably persist Pending intent + WAL
+                // entry in `mcp/store.redb` BEFORE mutating `git_store`.
+                {
+                    let storage_prep = storage.to_path_buf();
+                    let prep_repo_id = repository_id.to_string();
+                    let prep_actor = actor.to_string();
+                    let prep_sid = bridge_session_id.to_string();
+                    let prep_op_id = durable_op_id.clone();
+                    let prep_ws_id = workspace_id.clone();
+                    let prep_owner = expected_owner.clone();
+                    let prep_digest = params_digest.clone();
+                    let prep_req = request_json.clone();
+                    let prep_res = result_json.clone();
+                    let prior_expires_at = record.lease_expires_at;
+                    let prior_updated_at = record.updated_at;
+                    tokio::task::spawn_blocking(move || {
+                        let input = redb_mcp_store::PrepareLeaseSettlementInput {
+                            repository_id: &prep_repo_id,
+                            actor: &prep_actor,
+                            bridge_session_id: &prep_sid,
+                            durable_op_id: &prep_op_id,
+                            action: redb_mcp_store::RedbLeaseWalAction::Release,
+                            tool: "libra_workspace_release",
+                            method: "workspace.release",
+                            workspace_id: &prep_ws_id,
+                            lease_owner: &prep_owner,
+                            expected_prior_fence: lease_fence,
+                            target_fence: lease_fence,
+                            prior_expires_at,
+                            target_expires_at: None,
+                            prior_updated_at,
+                            target_updated_at: write_updated_at,
+                            params_digest: &prep_digest,
+                            request_json: &prep_req,
+                            intended_result_json: &prep_res,
+                            ts,
+                        };
+                        redb_mcp_store::prepare_lease_settlement(&storage_prep, &input)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("release prepare join: {err}"))
+                    })??;
+                }
+
+                maybe_trigger_crash_point("before_redb_lease_release_git_write");
+
+                // Phase 2 (Apply): transition lease to Released in `git_store`.
+                let git_store = crate::storage::runtime::open_git_state_store_read_write(storage)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                    })?;
+
+                match git_store
+                    .transition_workspace_lease(
+                        &workspace_id,
+                        &expected_owner,
+                        lease_fence,
+                        WorkspaceRecordState::Released,
+                        write_updated_at,
+                    )
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("release redb workspace lease: {err}"))
+                    })? {
+                    WorkspaceLeaseMutationOutcome::Updated(_) => {}
+                    WorkspaceLeaseMutationOutcome::LeaseLost { .. }
+                    | WorkspaceLeaseMutationOutcome::NotFound => {
+                        drop(git_store);
+                        let storage_abort = storage.to_path_buf();
+                        let abort_op_id = durable_op_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            redb_mcp_store::abort_pending_lease_op(&storage_abort, &abort_op_id)
+                        })
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("release abort join: {err}"))
+                        })??;
+                        return Err(ToolInvokeError::workspace_lease_lost(
+                            "workspace.release refused: this workspace lease is no longer active at the presented fence",
+                        ));
+                    }
+                }
+                drop(git_store);
+
+                maybe_trigger_crash_point("after_redb_lease_release_git_write");
+
+                // Phase 3 (Settle): mark Pending -> applied in `mcp/store.redb`.
+                maybe_fail_redb_lease_settlement("release")?;
+                let storage_commit = storage.to_path_buf();
+                let commit_op_id = durable_op_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    redb_mcp_store::settle_pending_lease_op(&storage_commit, &commit_op_id, ts)
+                })
+                .await
+                .map_err(|err| {
+                    ToolInvokeError::internal(format!("release settle join: {err}"))
+                })??;
+
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    workspace_id,
+                    lease_fence,
+                    params_digest,
+                    expected_owner,
+                    MAX_LEASE_SETTLEMENT_RESULT_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-redb`",
+                ))
+            }
+        }
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::internal::workspace::{WorkspaceKind, WorkspaceLease, WorkspaceStore};
+
+                let db_path = storage.join(crate::utils::util::DATABASE);
+                let conn = crate::internal::db::open_cached_repository(&db_path)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("open repository DB: {err}"))
+                    })?;
+                let txn = crate::internal::db::begin_write_transaction(&conn)
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("begin lease release txn: {err}"))
+                    })?;
+
+                let lease_id =
+                    match super::tools::workspace::mcp_lease_worktree_id(&wt_ctx, &txn).await {
+                        Ok(id) => id,
+                        Err(err) => {
+                            let _ = txn.rollback().await;
+                            return Err(bridge_error_to_tool_error(err));
+                        }
+                    };
+                let canonical_root_str = match wt_ctx.canonical_root_str() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(bridge_error_to_tool_error(err));
+                    }
+                };
+
+                // All refusal conditions evaluated BEFORE inserting intent/operation (MC-41 AC-9).
+                let record = match WorkspaceStore::get_with_conn(&txn, &workspace_id).await {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::scope_mismatch(format!(
+                            "workspace '{workspace_id}' does not exist in this repository"
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = txn.rollback().await;
+                        return Err(map_workspace_store_error(err, "workspace.release"));
+                    }
+                };
+                if record.kind != WorkspaceKind::Linked
+                    || record.worktree_id.as_deref() != Some(lease_id.as_str())
+                    || record.path != canonical_root_str
+                    || record.lease_owner.as_deref() != Some(expected_owner.as_str())
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::scope_mismatch(
+                        "workspace.release refused: lease does not belong to the current worktree and actor",
+                    ));
+                }
+                if !record.state.holds_identity() || record.lease_fence != lease_fence {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::workspace_lease_lost(
+                        "workspace.release refused: this workspace lease is no longer active at the presented fence",
+                    ));
+                }
+
+                let ts = now_ms();
+                if let Err(err) = bridge_storage::open_session_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    bridge_session_id,
+                    repository_id,
+                    None,
+                    None,
+                    None,
+                    Some(actor),
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "open MCP session: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT INTO agent_mcp_intent (operation_id, tool, request_json, created_at, result_json) \
+                         VALUES (?, ?, ?, ?, NULL)",
+                        [
+                            durable_op_id.clone().into(),
+                            "libra_workspace_release".into(),
+                            request_json.clone().into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert release intent: {err}"
+                    )));
+                }
+                if let Err(err) = bridge_storage::upsert_operation_for_source(
+                    &txn,
+                    BridgeSource::Mcp,
+                    &durable_op_id,
+                    bridge_session_id,
+                    "workspace.release",
+                    &params_digest,
+                    repository_id,
+                    Some(&workspace_id),
+                    ts,
+                )
+                .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "insert release op: {err}"
+                    )));
+                }
+
+                let lease_token = WorkspaceLease {
+                    workspace_id: workspace_id.clone(),
+                    owner: expected_owner.clone(),
+                    fence: lease_fence,
+                    expires_at: record.lease_expires_at,
+                };
+                if let Err(err) = WorkspaceStore::release_with_conn(&txn, &lease_token, ts).await {
+                    let _ = txn.rollback().await;
+                    return Err(map_workspace_store_error(err, "workspace.release"));
+                }
+
+                let result_val = json!({
+                    "operation_id": client_op_id,
+                    "session_id": bridge_session_id,
+                    "workspace_id": workspace_id,
+                    "lease_fence": lease_fence,
+                    "released": true,
+                });
+                let result_json = match serde_json::to_string(&result_val) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = txn.rollback().await;
+                        return Err(ToolInvokeError::internal(
+                            "failed to serialize workspace release result",
+                        ));
+                    }
+                };
+                if result_json.len() > MAX_LEASE_SETTLEMENT_RESULT_BYTES {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(
+                        "workspace release result exceeds settlement reservation budget",
+                    ));
+                }
+
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_operation \
+                         SET status = 'applied', result_digest = ?, completed_at = ? \
+                         WHERE operation_id = ?",
+                        [
+                            workspace_id.clone().into(),
+                            ts.into(),
+                            durable_op_id.clone().into(),
+                        ],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "mark release op applied: {err}"
+                    )));
+                }
+                if let Err(err) = txn
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "UPDATE agent_mcp_intent SET result_json = ? WHERE operation_id = ?",
+                        [result_json.into(), durable_op_id.into()],
+                    ))
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(ToolInvokeError::internal(format!(
+                        "update release intent result_json: {err}"
+                    )));
+                }
+
+                // Uses settlement reservation already charged at claim time; agent_mcp_usage unchanged.
+                maybe_trigger_crash_point("before_lease_release_commit");
+
+                txn.commit().await.map_err(|err| {
+                    ToolInvokeError::internal(format!("commit lease release txn: {err}"))
+                })?;
+                Ok(result_val)
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (
+                    repository_id,
+                    actor,
+                    bridge_session_id,
+                    workspace_id,
+                    lease_fence,
+                    params_digest,
+                    expected_owner,
+                    MAX_LEASE_SETTLEMENT_RESULT_BYTES,
+                );
+                Err(ToolInvokeError::internal(
+                    "this Libra binary was compiled without `storage-sqlite`",
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dual-backend store layer (SQLite + Redb)
 // ---------------------------------------------------------------------------
 
@@ -1159,16 +3052,22 @@ struct AdmitWriteInput<'a> {
 
 #[cfg(feature = "storage-redb")]
 mod redb_mcp_store {
-    use std::path::{Path, PathBuf};
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+    };
 
     use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
     use super::*;
     use crate::{
         internal::db::schema::DatabaseRole,
-        storage::opener::{
-            RedbRepairContext, begin_write_bounded_blocking, create_redb_writable,
-            open_redb_read_only,
+        storage::{
+            WorkspaceRecordRow, WorkspaceRecordState,
+            opener::{
+                RedbRepairContext, begin_write_bounded_blocking, create_redb_writable,
+                open_redb_read_only,
+            },
         },
     };
 
@@ -1179,7 +3078,78 @@ mod redb_mcp_store {
         TableDefinition::new("agent_mcp_checkpoint");
     const MCP_LINKS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_mcp_link");
     const MCP_INTENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_mcp_intent");
+    const MCP_LEASES: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_mcp_lease");
+    const MCP_LEASE_WAL: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_mcp_lease_wal");
     const MCP_USAGE: TableDefinition<u8, &[u8]> = TableDefinition::new("agent_mcp_usage");
+
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub(super) enum RedbLeaseWalAction {
+        Claim,
+        Renew,
+        Release,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub(super) struct RedbPendingLeaseWalRecord {
+        pub(super) operation_id: String,
+        pub(super) repository_id: String,
+        pub(super) actor: String,
+        pub(super) bridge_session_id: String,
+        pub(super) action: RedbLeaseWalAction,
+        pub(super) tool: String,
+        pub(super) method: String,
+        pub(super) workspace_id: String,
+        pub(super) lease_owner: String,
+        pub(super) expected_prior_fence: Option<i64>,
+        pub(super) target_fence: i64,
+        pub(super) prior_expires_at: Option<i64>,
+        pub(super) target_expires_at: Option<i64>,
+        pub(super) prior_updated_at: Option<i64>,
+        pub(super) target_updated_at: i64,
+        pub(super) lease_ttl_ms: Option<i64>,
+        pub(super) reserved_group: bool,
+        pub(super) reserved_bytes: i64,
+        pub(super) intended_result_json: String,
+        pub(super) created_at: i64,
+    }
+
+    pub(super) struct PrepareLeaseClaimInput<'a> {
+        pub(super) repository_id: &'a str,
+        pub(super) actor: &'a str,
+        pub(super) bridge_session_id: &'a str,
+        pub(super) durable_op_id: &'a str,
+        pub(super) workspace_id: &'a str,
+        pub(super) lease_owner: &'a str,
+        pub(super) params_digest: &'a str,
+        pub(super) request_json: &'a str,
+        pub(super) intended_result_json: &'a str,
+        pub(super) target_expires_at: i64,
+        pub(super) lease_ttl_ms: i64,
+        pub(super) settlement_reservation_bytes: i64,
+        pub(super) ts: i64,
+    }
+
+    pub(super) struct PrepareLeaseSettlementInput<'a> {
+        pub(super) repository_id: &'a str,
+        pub(super) actor: &'a str,
+        pub(super) bridge_session_id: &'a str,
+        pub(super) durable_op_id: &'a str,
+        pub(super) action: RedbLeaseWalAction,
+        pub(super) tool: &'a str,
+        pub(super) method: &'a str,
+        pub(super) workspace_id: &'a str,
+        pub(super) lease_owner: &'a str,
+        pub(super) expected_prior_fence: i64,
+        pub(super) target_fence: i64,
+        pub(super) prior_expires_at: Option<i64>,
+        pub(super) target_expires_at: Option<i64>,
+        pub(super) prior_updated_at: i64,
+        pub(super) target_updated_at: i64,
+        pub(super) params_digest: &'a str,
+        pub(super) request_json: &'a str,
+        pub(super) intended_result_json: &'a str,
+        pub(super) ts: i64,
+    }
 
     pub(super) fn store_path(storage: &Path) -> PathBuf {
         storage.join("mcp").join("store.redb")
@@ -1213,10 +3183,335 @@ mod redb_mcp_store {
         Ok(())
     }
 
+    fn lease_wal_applied_in_git_store(
+        wal: &RedbPendingLeaseWalRecord,
+        observed: Option<&WorkspaceRecordRow>,
+    ) -> bool {
+        let Some(rec) = observed else {
+            return false;
+        };
+        if rec.repo_id != wal.repository_id {
+            return false;
+        }
+        match wal.action {
+            RedbLeaseWalAction::Claim => {
+                // `workspace_id` is a freshly generated UUIDv4 created solely
+                // by this claim and failed settlements never mutate `git_store`
+                // back to a synthetic Released row.
+                (rec.state.holds_identity()
+                    && rec.lease_owner.as_deref() == Some(wal.lease_owner.as_str())
+                    && rec.lease_fence == wal.target_fence)
+                    || (rec.created_at == wal.created_at && rec.lease_fence >= wal.target_fence)
+            }
+            RedbLeaseWalAction::Renew => {
+                rec.state.holds_identity()
+                    && rec.lease_owner.as_deref() == Some(wal.lease_owner.as_str())
+                    && rec.lease_fence == wal.target_fence
+                    && rec.updated_at >= wal.target_updated_at
+                    && rec.lease_expires_at.is_some_and(|exp| {
+                        wal.target_expires_at.is_some_and(|target| exp >= target)
+                    })
+            }
+            RedbLeaseWalAction::Release => {
+                rec.state == WorkspaceRecordState::Released
+                    && rec.lease_owner.as_deref() == Some(wal.lease_owner.as_str())
+                    && rec.lease_fence == wal.target_fence
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_lease_wal_commit_in_wtx(
+        wal: &RedbPendingLeaseWalRecord,
+        op_opt: Option<McpOperationRecord>,
+        intent_opt: Option<McpIntentRecord>,
+        ops_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        intents_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        leases_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        wal_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        usage: &mut McpUsageRecord,
+        usage_changed: &mut bool,
+        ts: i64,
+    ) -> Result<(), ToolInvokeError> {
+        let mut op = op_opt.ok_or_else(|| {
+            ToolInvokeError::internal(format!(
+                "missing pending operation '{}' for Redb lease WAL",
+                wal.operation_id
+            ))
+        })?;
+        op.status = "applied".to_string();
+        op.workspace_id = Some(wal.workspace_id.clone());
+        op.result_digest = Some(wal.workspace_id.clone());
+        op.completed_at = Some(ts);
+        let obytes = serde_json::to_vec(&op)
+            .map_err(|err| ToolInvokeError::internal(format!("encode op: {err}")))?;
+        ops_tbl
+            .insert(wal.operation_id.as_str(), obytes.as_slice())
+            .map_err(|err| ToolInvokeError::internal(format!("update op: {err}")))?;
+
+        let mut intent = intent_opt.ok_or_else(|| {
+            ToolInvokeError::internal(format!(
+                "missing pending intent '{}' for Redb lease WAL",
+                wal.operation_id
+            ))
+        })?;
+        intent.result_json = Some(wal.intended_result_json.clone());
+        let ibytes = serde_json::to_vec(&intent)
+            .map_err(|err| ToolInvokeError::internal(format!("encode intent: {err}")))?;
+        intents_tbl
+            .insert(wal.operation_id.as_str(), ibytes.as_slice())
+            .map_err(|err| ToolInvokeError::internal(format!("update intent: {err}")))?;
+
+        if wal.action == RedbLeaseWalAction::Claim {
+            let lease_rec = McpLeaseRecord {
+                workspace_id: wal.workspace_id.clone(),
+                actor: wal.actor.clone(),
+                claim_operation_id: wal.operation_id.clone(),
+                lease_ttl_ms: wal
+                    .lease_ttl_ms
+                    .unwrap_or(super::super::tools::workspace::DEFAULT_LEASE_TTL_MS),
+                created_at: wal.created_at,
+            };
+            let lbytes = serde_json::to_vec(&lease_rec)
+                .map_err(|err| ToolInvokeError::internal(format!("encode lease: {err}")))?;
+            leases_tbl
+                .insert(wal.workspace_id.as_str(), lbytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert lease: {err}")))?;
+
+            usage.payload_bytes = usage
+                .payload_bytes
+                .saturating_sub(RESULT_RESERVATION_BYTES)
+                .saturating_add(wal.intended_result_json.len() as i64)
+                .max(0);
+            *usage_changed = true;
+        }
+
+        wal_tbl
+            .remove(wal.operation_id.as_str())
+            .map_err(|err| ToolInvokeError::internal(format!("remove lease wal: {err}")))?;
+        Ok(())
+    }
+
+    fn abort_lease_wal_in_wtx(
+        wal: &RedbPendingLeaseWalRecord,
+        ops_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        intents_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        wal_tbl: &mut redb::Table<'_, &str, &[u8]>,
+        usage: &mut McpUsageRecord,
+        usage_changed: &mut bool,
+    ) -> Result<(), ToolInvokeError> {
+        ops_tbl
+            .remove(wal.operation_id.as_str())
+            .map_err(|err| ToolInvokeError::internal(format!("abort remove op: {err}")))?;
+        intents_tbl
+            .remove(wal.operation_id.as_str())
+            .map_err(|err| ToolInvokeError::internal(format!("abort remove intent: {err}")))?;
+        wal_tbl
+            .remove(wal.operation_id.as_str())
+            .map_err(|err| ToolInvokeError::internal(format!("abort remove lease wal: {err}")))?;
+        if wal.reserved_group {
+            usage.groups = usage.groups.saturating_sub(1).max(0);
+            *usage_changed = true;
+        }
+        if wal.reserved_bytes > 0 {
+            usage.payload_bytes = usage
+                .payload_bytes
+                .saturating_sub(wal.reserved_bytes)
+                .max(0);
+            *usage_changed = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_pending_lease_wals(
+        storage: &Path,
+        repository_id: &str,
+        bridge_session_id: Option<&str>,
+    ) -> Result<Vec<RedbPendingLeaseWalRecord>, ToolInvokeError> {
+        let path = store_path(storage);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let db = open_redb_read_only(&path, DatabaseRole::Repository)
+            .map_err(|err| ToolInvokeError::internal(format!("open MCP redb ro: {err}")))?;
+        let rtx = db
+            .begin_read()
+            .map_err(|err| ToolInvokeError::internal(format!("redb read tx: {err}")))?;
+        let tbl = match rtx.open_table(MCP_LEASE_WAL) {
+            Ok(tbl) => tbl,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(ToolInvokeError::internal(format!(
+                    "redb open lease wal: {err}"
+                )));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in tbl
+            .iter()
+            .map_err(|err| ToolInvokeError::internal(format!("redb iter lease wal: {err}")))?
+        {
+            let (_, raw) = entry
+                .map_err(|err| ToolInvokeError::internal(format!("redb read lease wal: {err}")))?;
+            let wal: RedbPendingLeaseWalRecord = serde_json::from_slice(raw.value())
+                .map_err(|err| ToolInvokeError::internal(format!("decode lease wal: {err}")))?;
+            if wal.repository_id != repository_id {
+                continue;
+            }
+            if let Some(sid) = bridge_session_id
+                && wal.bridge_session_id != sid
+            {
+                continue;
+            }
+            out.push(wal);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn reconcile_pending_lease_wals(
+        storage: &Path,
+        repository_id: &str,
+        observed_workspaces: &HashMap<String, Option<WorkspaceRecordRow>>,
+    ) -> Result<(), ToolInvokeError> {
+        let path = store_path(storage);
+        if !path.exists() {
+            return Ok(());
+        }
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| {
+                    ToolInvokeError::internal(format!("redb reconcile lease wal tx: {err}"))
+                })?;
+
+        let wals: Vec<RedbPendingLeaseWalRecord> = {
+            let mut out = Vec::new();
+            let tbl = wtx
+                .open_table(MCP_LEASE_WAL)
+                .map_err(|err| ToolInvokeError::internal(format!("redb open lease wal: {err}")))?;
+            for entry in tbl
+                .iter()
+                .map_err(|err| ToolInvokeError::internal(format!("redb iter lease wal: {err}")))?
+            {
+                let (_, raw) = entry.map_err(|err| {
+                    ToolInvokeError::internal(format!("redb read lease wal: {err}"))
+                })?;
+                let wal: RedbPendingLeaseWalRecord = serde_json::from_slice(raw.value())
+                    .map_err(|err| ToolInvokeError::internal(format!("decode lease wal: {err}")))?;
+                if wal.repository_id == repository_id {
+                    out.push(wal);
+                }
+            }
+            out
+        };
+
+        if wals.is_empty() {
+            drop(wtx);
+            return Ok(());
+        }
+
+        let mut ops_tbl = wtx
+            .open_table(MCP_OPERATIONS)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open ops: {err}")))?;
+        let mut intents_tbl = wtx
+            .open_table(MCP_INTENTS)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open intents: {err}")))?;
+        let mut leases_tbl = wtx
+            .open_table(MCP_LEASES)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open leases: {err}")))?;
+        let mut wal_tbl = wtx
+            .open_table(MCP_LEASE_WAL)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open lease wal: {err}")))?;
+        let mut usage_tbl = wtx
+            .open_table(MCP_USAGE)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open usage: {err}")))?;
+
+        let (mut usage, usage_existed) = match usage_tbl
+            .get(1u8)
+            .map_err(|err| ToolInvokeError::internal(format!("redb get usage: {err}")))?
+        {
+            Some(raw) => {
+                let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
+                    .map_err(|err| ToolInvokeError::internal(format!("decode usage: {err}")))?;
+                validate_usage_record(&decoded, "reconcile lease wal agent_mcp_usage")?;
+                (decoded, true)
+            }
+            None => (
+                McpUsageRecord {
+                    groups: 0,
+                    payload_bytes: 0,
+                },
+                false,
+            ),
+        };
+        let mut usage_changed = false;
+        let ts = now_ms();
+
+        for wal in wals {
+            let observed = observed_workspaces
+                .get(&wal.workspace_id)
+                .and_then(|opt| opt.as_ref());
+            if lease_wal_applied_in_git_store(&wal, observed) {
+                let op_opt = ops_tbl
+                    .get(wal.operation_id.as_str())
+                    .map_err(|err| ToolInvokeError::internal(format!("redb get op: {err}")))?
+                    .map(|raw| serde_json::from_slice::<McpOperationRecord>(raw.value()))
+                    .transpose()
+                    .map_err(|err| ToolInvokeError::internal(format!("decode op: {err}")))?;
+                let intent_opt = intents_tbl
+                    .get(wal.operation_id.as_str())
+                    .map_err(|err| ToolInvokeError::internal(format!("redb get intent: {err}")))?
+                    .map(|raw| serde_json::from_slice::<McpIntentRecord>(raw.value()))
+                    .transpose()
+                    .map_err(|err| ToolInvokeError::internal(format!("decode intent: {err}")))?;
+                apply_lease_wal_commit_in_wtx(
+                    &wal,
+                    op_opt,
+                    intent_opt,
+                    &mut ops_tbl,
+                    &mut intents_tbl,
+                    &mut leases_tbl,
+                    &mut wal_tbl,
+                    &mut usage,
+                    &mut usage_changed,
+                    ts,
+                )?;
+            } else {
+                abort_lease_wal_in_wtx(
+                    &wal,
+                    &mut ops_tbl,
+                    &mut intents_tbl,
+                    &mut wal_tbl,
+                    &mut usage,
+                    &mut usage_changed,
+                )?;
+            }
+        }
+
+        if usage_changed && (usage_existed || usage.groups > 0) {
+            let ubytes = serde_json::to_vec(&usage)
+                .map_err(|err| ToolInvokeError::internal(format!("encode usage: {err}")))?;
+            usage_tbl
+                .insert(1u8, ubytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("update usage: {err}")))?;
+        }
+
+        drop(usage_tbl);
+        drop(wal_tbl);
+        drop(leases_tbl);
+        drop(intents_tbl);
+        drop(ops_tbl);
+        wtx.commit().map_err(|err| {
+            ToolInvokeError::internal(format!("redb reconcile lease wal commit: {err}"))
+        })?;
+        Ok(())
+    }
+
     pub(super) fn reconcile_pending(
         storage: &Path,
         repository_id: &str,
         bridge_session_id: &str,
+        observed_workspaces: &HashMap<String, Option<WorkspaceRecordRow>>,
     ) -> Result<(), ToolInvokeError> {
         let path = store_path(storage);
         if !path.exists() {
@@ -1267,11 +3562,17 @@ mod redb_mcp_store {
         let mut intents_tbl = wtx
             .open_table(MCP_INTENTS)
             .map_err(|err| ToolInvokeError::internal(format!("redb open intents: {err}")))?;
+        let mut leases_tbl = wtx
+            .open_table(MCP_LEASES)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open leases: {err}")))?;
+        let mut wal_tbl = wtx
+            .open_table(MCP_LEASE_WAL)
+            .map_err(|err| ToolInvokeError::internal(format!("redb open lease wal: {err}")))?;
         let mut usage_tbl = wtx
             .open_table(MCP_USAGE)
             .map_err(|err| ToolInvokeError::internal(format!("redb open usage: {err}")))?;
 
-        let mut usage = match usage_tbl
+        let (mut usage, usage_existed) = match usage_tbl
             .get(1u8)
             .map_err(|err| ToolInvokeError::internal(format!("redb get usage: {err}")))?
         {
@@ -1279,12 +3580,15 @@ mod redb_mcp_store {
                 let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
                     .map_err(|err| ToolInvokeError::internal(format!("decode usage: {err}")))?;
                 validate_usage_record(&decoded, "reconcile agent_mcp_usage")?;
-                decoded
+                (decoded, true)
             }
-            None => McpUsageRecord {
-                groups: 0,
-                payload_bytes: 0,
-            },
+            None => (
+                McpUsageRecord {
+                    groups: 0,
+                    payload_bytes: 0,
+                },
+                false,
+            ),
         };
         let mut usage_changed = false;
 
@@ -1301,6 +3605,48 @@ mod redb_mcp_store {
                 ),
                 None => None,
             };
+
+            let lease_wal_opt = match wal_tbl
+                .get(op.operation_id.as_str())
+                .map_err(|err| ToolInvokeError::internal(format!("redb get lease wal: {err}")))?
+            {
+                Some(raw) => Some(
+                    serde_json::from_slice::<RedbPendingLeaseWalRecord>(raw.value()).map_err(
+                        |err| ToolInvokeError::internal(format!("decode lease wal: {err}")),
+                    )?,
+                ),
+                None => None,
+            };
+
+            if let Some(wal) = lease_wal_opt {
+                let observed = observed_workspaces
+                    .get(&wal.workspace_id)
+                    .and_then(|opt| opt.as_ref());
+                if lease_wal_applied_in_git_store(&wal, observed) {
+                    apply_lease_wal_commit_in_wtx(
+                        &wal,
+                        Some(op),
+                        intent_opt,
+                        &mut ops_tbl,
+                        &mut intents_tbl,
+                        &mut leases_tbl,
+                        &mut wal_tbl,
+                        &mut usage,
+                        &mut usage_changed,
+                        ts,
+                    )?;
+                } else {
+                    abort_lease_wal_in_wtx(
+                        &wal,
+                        &mut ops_tbl,
+                        &mut intents_tbl,
+                        &mut wal_tbl,
+                        &mut usage,
+                        &mut usage_changed,
+                    )?;
+                }
+                continue;
+            }
 
             if op.method == "checkpoint.create" {
                 let (checkpoint_id, client_op_id, target_oid) =
@@ -1374,7 +3720,7 @@ mod redb_mcp_store {
                 .map_err(|err| ToolInvokeError::internal(format!("update op: {err}")))?;
         }
 
-        if usage_changed && usage.groups > 0 {
+        if usage_changed && (usage_existed || usage.groups > 0) {
             let ubytes = serde_json::to_vec(&usage)
                 .map_err(|err| ToolInvokeError::internal(format!("encode usage: {err}")))?;
             usage_tbl
@@ -1383,6 +3729,8 @@ mod redb_mcp_store {
         }
 
         drop(usage_tbl);
+        drop(wal_tbl);
+        drop(leases_tbl);
         drop(intents_tbl);
         drop(links_tbl);
         drop(ck_tbl);
@@ -2032,6 +4380,19 @@ mod redb_mcp_store {
                 );
             }
         }
+        if let Ok(tbl) = rtx.open_table(MCP_LEASES) {
+            for entry in tbl
+                .iter()
+                .map_err(|err| ToolInvokeError::internal(format!("iter leases: {err}")))?
+            {
+                let (_, raw) =
+                    entry.map_err(|err| ToolInvokeError::internal(format!("read lease: {err}")))?;
+                snap.leases
+                    .push(serde_json::from_slice(raw.value()).map_err(|err| {
+                        ToolInvokeError::internal(format!("decode lease: {err}"))
+                    })?);
+            }
+        }
         match rtx.open_table(MCP_USAGE) {
             Ok(tbl) => {
                 if let Some(raw) = tbl
@@ -2229,6 +4590,596 @@ mod redb_mcp_store {
         }
         wtx.commit()
             .map_err(|err| ToolInvokeError::internal(format!("redb seed ck commit: {err}")))?;
+        Ok(())
+    }
+
+    pub(super) fn check_claim_quota(
+        storage: &Path,
+        request_bytes: i64,
+        settlement_reservation_bytes: i64,
+    ) -> Result<(), ToolInvokeError> {
+        let max_groups = max_groups_quota();
+        let max_bytes = max_payload_bytes_quota();
+        let reserve_bytes = request_bytes
+            .saturating_add(RESULT_RESERVATION_BYTES)
+            .saturating_add(settlement_reservation_bytes);
+        let path = store_path(storage);
+        let current = if path.exists() {
+            let db = open_redb_read_only(&path, DatabaseRole::Repository)
+                .map_err(|err| ToolInvokeError::internal(format!("open MCP redb ro: {err}")))?;
+            let rtx = db
+                .begin_read()
+                .map_err(|err| ToolInvokeError::internal(format!("redb read tx: {err}")))?;
+            match rtx.open_table(MCP_USAGE) {
+                Ok(tbl) => match tbl
+                    .get(1u8)
+                    .map_err(|err| ToolInvokeError::internal(format!("redb get usage: {err}")))?
+                {
+                    Some(raw) => {
+                        let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
+                            .map_err(|err| {
+                                ToolInvokeError::internal(format!("decode usage: {err}"))
+                            })?;
+                        validate_usage_record(&decoded, "check claim agent_mcp_usage")?;
+                        decoded
+                    }
+                    None => McpUsageRecord {
+                        groups: 0,
+                        payload_bytes: 0,
+                    },
+                },
+                Err(redb::TableError::TableDoesNotExist(_)) => McpUsageRecord {
+                    groups: 0,
+                    payload_bytes: 0,
+                },
+                Err(err) => {
+                    return Err(ToolInvokeError::internal(format!("redb open usage: {err}")));
+                }
+            }
+        } else {
+            McpUsageRecord {
+                groups: 0,
+                payload_bytes: 0,
+            }
+        };
+        record_quota_read_rows(1);
+        let next_groups = current.groups.saturating_add(1);
+        let next_bytes = current.payload_bytes.saturating_add(reserve_bytes);
+        if next_groups > max_groups || next_bytes > max_bytes {
+            return Err(ToolInvokeError::denied_reason(
+                "write_quota",
+                format!(
+                    "MCP repository write quota exceeded (groups {next_groups}/{max_groups}, payload bytes {next_bytes}/{max_bytes})"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_lease_claim(
+        storage: &Path,
+        input: &PrepareLeaseClaimInput<'_>,
+    ) -> Result<(), ToolInvokeError> {
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| {
+                    ToolInvokeError::internal(format!("redb claim prepare tx: {err}"))
+                })?;
+
+        let max_groups = max_groups_quota();
+        let max_bytes = max_payload_bytes_quota();
+        let reserve_bytes = (input.request_json.len() as i64)
+            .saturating_add(RESULT_RESERVATION_BYTES)
+            .saturating_add(input.settlement_reservation_bytes);
+
+        {
+            let mut usage_tbl = wtx
+                .open_table(MCP_USAGE)
+                .map_err(|err| ToolInvokeError::internal(format!("open usage: {err}")))?;
+            let current = match usage_tbl
+                .get(1u8)
+                .map_err(|err| ToolInvokeError::internal(format!("get usage: {err}")))?
+            {
+                Some(raw) => {
+                    let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
+                        .map_err(|err| ToolInvokeError::internal(format!("decode usage: {err}")))?;
+                    validate_usage_record(&decoded, "claim prepare agent_mcp_usage")?;
+                    decoded
+                }
+                None => McpUsageRecord {
+                    groups: 0,
+                    payload_bytes: 0,
+                },
+            };
+            let next_groups = current.groups.saturating_add(1);
+            let next_bytes = current.payload_bytes.saturating_add(reserve_bytes);
+            if next_groups > max_groups || next_bytes > max_bytes {
+                drop(usage_tbl);
+                drop(wtx);
+                return Err(ToolInvokeError::denied_reason(
+                    "write_quota",
+                    format!(
+                        "MCP repository write quota exceeded (groups {next_groups}/{max_groups}, payload bytes {next_bytes}/{max_bytes})"
+                    ),
+                ));
+            }
+            let updated_usage = McpUsageRecord {
+                groups: next_groups,
+                payload_bytes: next_bytes,
+            };
+            let ubytes = serde_json::to_vec(&updated_usage)
+                .map_err(|err| ToolInvokeError::internal(format!("encode usage: {err}")))?;
+            usage_tbl
+                .insert(1u8, ubytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert usage: {err}")))?;
+
+            let mut sessions_tbl = wtx
+                .open_table(MCP_SESSIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open sessions: {err}")))?;
+            if sessions_tbl
+                .get(input.bridge_session_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get session: {err}")))?
+                .is_none()
+            {
+                let session = McpSessionRecord {
+                    bridge_session_id: input.bridge_session_id.to_string(),
+                    source: "mcp".to_string(),
+                    repository_id: input.repository_id.to_string(),
+                    worktree_id: None,
+                    workspace_id: None,
+                    parent_session_id: None,
+                    agent_id: Some(input.actor.to_string()),
+                    session_state: "open".to_string(),
+                    created_at: input.ts,
+                    updated_at: input.ts,
+                };
+                let sbytes = serde_json::to_vec(&session)
+                    .map_err(|err| ToolInvokeError::internal(format!("encode session: {err}")))?;
+                sessions_tbl
+                    .insert(input.bridge_session_id, sbytes.as_slice())
+                    .map_err(|err| ToolInvokeError::internal(format!("insert session: {err}")))?;
+            }
+
+            let mut intents_tbl = wtx
+                .open_table(MCP_INTENTS)
+                .map_err(|err| ToolInvokeError::internal(format!("open intents: {err}")))?;
+            let intent = McpIntentRecord {
+                operation_id: input.durable_op_id.to_string(),
+                tool: "libra_workspace_claim".to_string(),
+                request_json: input.request_json.to_string(),
+                created_at: input.ts,
+                result_json: None,
+            };
+            let ibytes = serde_json::to_vec(&intent)
+                .map_err(|err| ToolInvokeError::internal(format!("encode intent: {err}")))?;
+            intents_tbl
+                .insert(input.durable_op_id, ibytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert intent: {err}")))?;
+
+            let mut ops_tbl = wtx
+                .open_table(MCP_OPERATIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open ops: {err}")))?;
+            let op = McpOperationRecord {
+                operation_id: input.durable_op_id.to_string(),
+                bridge_session_id: input.bridge_session_id.to_string(),
+                method: "workspace.claim".to_string(),
+                params_digest: input.params_digest.to_string(),
+                repository_id: input.repository_id.to_string(),
+                workspace_id: Some(input.workspace_id.to_string()),
+                status: "pending".to_string(),
+                result_digest: None,
+                created_at: input.ts,
+                completed_at: None,
+            };
+            let obytes = serde_json::to_vec(&op)
+                .map_err(|err| ToolInvokeError::internal(format!("encode op: {err}")))?;
+            ops_tbl
+                .insert(input.durable_op_id, obytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert op: {err}")))?;
+
+            let mut wal_tbl = wtx
+                .open_table(MCP_LEASE_WAL)
+                .map_err(|err| ToolInvokeError::internal(format!("open lease wal: {err}")))?;
+            let wal = RedbPendingLeaseWalRecord {
+                operation_id: input.durable_op_id.to_string(),
+                repository_id: input.repository_id.to_string(),
+                actor: input.actor.to_string(),
+                bridge_session_id: input.bridge_session_id.to_string(),
+                action: RedbLeaseWalAction::Claim,
+                tool: "libra_workspace_claim".to_string(),
+                method: "workspace.claim".to_string(),
+                workspace_id: input.workspace_id.to_string(),
+                lease_owner: input.lease_owner.to_string(),
+                expected_prior_fence: None,
+                target_fence: 1,
+                prior_expires_at: None,
+                target_expires_at: Some(input.target_expires_at),
+                prior_updated_at: None,
+                target_updated_at: input.ts,
+                lease_ttl_ms: Some(input.lease_ttl_ms),
+                reserved_group: true,
+                reserved_bytes: reserve_bytes,
+                intended_result_json: input.intended_result_json.to_string(),
+                created_at: input.ts,
+            };
+            let wbytes = serde_json::to_vec(&wal)
+                .map_err(|err| ToolInvokeError::internal(format!("encode lease wal: {err}")))?;
+            wal_tbl
+                .insert(input.durable_op_id, wbytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert lease wal: {err}")))?;
+        }
+
+        wtx.commit().map_err(|err| {
+            ToolInvokeError::internal(format!("redb claim prepare commit: {err}"))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn read_renew_state(
+        storage: &Path,
+        workspace_id: &str,
+    ) -> Result<(usize, Option<i64>), ToolInvokeError> {
+        let path = store_path(storage);
+        if !path.exists() {
+            return Ok((0, None));
+        }
+        let db = open_redb_read_only(&path, DatabaseRole::Repository)
+            .map_err(|err| ToolInvokeError::internal(format!("open MCP redb ro: {err}")))?;
+        let rtx = db
+            .begin_read()
+            .map_err(|err| ToolInvokeError::internal(format!("redb read tx: {err}")))?;
+        let mut renew_count = 0usize;
+        if let Ok(tbl) = rtx.open_table(MCP_OPERATIONS) {
+            for entry in tbl
+                .iter()
+                .map_err(|err| ToolInvokeError::internal(format!("iter ops: {err}")))?
+            {
+                let (_, raw) =
+                    entry.map_err(|err| ToolInvokeError::internal(format!("read op: {err}")))?;
+                let op: McpOperationRecord = serde_json::from_slice(raw.value())
+                    .map_err(|err| ToolInvokeError::internal(format!("decode op: {err}")))?;
+                if op.workspace_id.as_deref() == Some(workspace_id)
+                    && op.method == "workspace.renew"
+                    && op.status == "applied"
+                {
+                    renew_count += 1;
+                }
+            }
+        }
+        let claim_ttl = match rtx.open_table(MCP_LEASES) {
+            Ok(tbl) => match tbl
+                .get(workspace_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get lease: {err}")))?
+            {
+                Some(raw) => {
+                    let rec: McpLeaseRecord = serde_json::from_slice(raw.value())
+                        .map_err(|err| ToolInvokeError::internal(format!("decode lease: {err}")))?;
+                    Some(rec.lease_ttl_ms)
+                }
+                None => None,
+            },
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => {
+                return Err(ToolInvokeError::internal(format!(
+                    "open leases table: {err}"
+                )));
+            }
+        };
+        Ok((renew_count, claim_ttl))
+    }
+
+    pub(super) fn prepare_lease_settlement(
+        storage: &Path,
+        input: &PrepareLeaseSettlementInput<'_>,
+    ) -> Result<(), ToolInvokeError> {
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| {
+                    ToolInvokeError::internal(format!("redb settlement prepare tx: {err}"))
+                })?;
+        {
+            let mut sessions_tbl = wtx
+                .open_table(MCP_SESSIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open sessions: {err}")))?;
+            if sessions_tbl
+                .get(input.bridge_session_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get session: {err}")))?
+                .is_none()
+            {
+                let session = McpSessionRecord {
+                    bridge_session_id: input.bridge_session_id.to_string(),
+                    source: "mcp".to_string(),
+                    repository_id: input.repository_id.to_string(),
+                    worktree_id: None,
+                    workspace_id: None,
+                    parent_session_id: None,
+                    agent_id: Some(input.actor.to_string()),
+                    session_state: "open".to_string(),
+                    created_at: input.ts,
+                    updated_at: input.ts,
+                };
+                let sbytes = serde_json::to_vec(&session)
+                    .map_err(|err| ToolInvokeError::internal(format!("encode session: {err}")))?;
+                sessions_tbl
+                    .insert(input.bridge_session_id, sbytes.as_slice())
+                    .map_err(|err| ToolInvokeError::internal(format!("insert session: {err}")))?;
+            }
+
+            let mut intents_tbl = wtx
+                .open_table(MCP_INTENTS)
+                .map_err(|err| ToolInvokeError::internal(format!("open intents: {err}")))?;
+            let intent = McpIntentRecord {
+                operation_id: input.durable_op_id.to_string(),
+                tool: input.tool.to_string(),
+                request_json: input.request_json.to_string(),
+                created_at: input.ts,
+                result_json: None,
+            };
+            let ibytes = serde_json::to_vec(&intent)
+                .map_err(|err| ToolInvokeError::internal(format!("encode intent: {err}")))?;
+            intents_tbl
+                .insert(input.durable_op_id, ibytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert intent: {err}")))?;
+
+            let mut ops_tbl = wtx
+                .open_table(MCP_OPERATIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open ops: {err}")))?;
+            let op = McpOperationRecord {
+                operation_id: input.durable_op_id.to_string(),
+                bridge_session_id: input.bridge_session_id.to_string(),
+                method: input.method.to_string(),
+                params_digest: input.params_digest.to_string(),
+                repository_id: input.repository_id.to_string(),
+                workspace_id: Some(input.workspace_id.to_string()),
+                status: "pending".to_string(),
+                result_digest: None,
+                created_at: input.ts,
+                completed_at: None,
+            };
+            let obytes = serde_json::to_vec(&op)
+                .map_err(|err| ToolInvokeError::internal(format!("encode op: {err}")))?;
+            ops_tbl
+                .insert(input.durable_op_id, obytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert op: {err}")))?;
+
+            let mut wal_tbl = wtx
+                .open_table(MCP_LEASE_WAL)
+                .map_err(|err| ToolInvokeError::internal(format!("open lease wal: {err}")))?;
+            let wal = RedbPendingLeaseWalRecord {
+                operation_id: input.durable_op_id.to_string(),
+                repository_id: input.repository_id.to_string(),
+                actor: input.actor.to_string(),
+                bridge_session_id: input.bridge_session_id.to_string(),
+                action: input.action,
+                tool: input.tool.to_string(),
+                method: input.method.to_string(),
+                workspace_id: input.workspace_id.to_string(),
+                lease_owner: input.lease_owner.to_string(),
+                expected_prior_fence: Some(input.expected_prior_fence),
+                target_fence: input.target_fence,
+                prior_expires_at: input.prior_expires_at,
+                target_expires_at: input.target_expires_at,
+                prior_updated_at: Some(input.prior_updated_at),
+                target_updated_at: input.target_updated_at,
+                lease_ttl_ms: None,
+                reserved_group: false,
+                reserved_bytes: 0,
+                intended_result_json: input.intended_result_json.to_string(),
+                created_at: input.ts,
+            };
+            let wbytes = serde_json::to_vec(&wal)
+                .map_err(|err| ToolInvokeError::internal(format!("encode lease wal: {err}")))?;
+            wal_tbl
+                .insert(input.durable_op_id, wbytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert lease wal: {err}")))?;
+        }
+        // Uses settlement reservation charged at claim time; agent_mcp_usage unchanged.
+        wtx.commit().map_err(|err| {
+            ToolInvokeError::internal(format!("redb settlement prepare commit: {err}"))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn settle_pending_lease_op(
+        storage: &Path,
+        durable_op_id: &str,
+        ts: i64,
+    ) -> Result<(), ToolInvokeError> {
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| ToolInvokeError::internal(format!("redb lease settle tx: {err}")))?;
+        {
+            let mut ops_tbl = wtx
+                .open_table(MCP_OPERATIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open ops: {err}")))?;
+            let mut intents_tbl = wtx
+                .open_table(MCP_INTENTS)
+                .map_err(|err| ToolInvokeError::internal(format!("open intents: {err}")))?;
+            let mut leases_tbl = wtx
+                .open_table(MCP_LEASES)
+                .map_err(|err| ToolInvokeError::internal(format!("open leases: {err}")))?;
+            let mut wal_tbl = wtx
+                .open_table(MCP_LEASE_WAL)
+                .map_err(|err| ToolInvokeError::internal(format!("open lease wal: {err}")))?;
+            let mut usage_tbl = wtx
+                .open_table(MCP_USAGE)
+                .map_err(|err| ToolInvokeError::internal(format!("open usage: {err}")))?;
+
+            let wal = wal_tbl
+                .get(durable_op_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get lease wal: {err}")))?
+                .map(|raw| serde_json::from_slice::<RedbPendingLeaseWalRecord>(raw.value()))
+                .transpose()
+                .map_err(|err| ToolInvokeError::internal(format!("decode lease wal: {err}")))?
+                .ok_or_else(|| {
+                    ToolInvokeError::internal(format!(
+                        "missing Redb lease WAL entry for operation '{durable_op_id}'"
+                    ))
+                })?;
+            let op_opt = ops_tbl
+                .get(durable_op_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get op: {err}")))?
+                .map(|raw| serde_json::from_slice::<McpOperationRecord>(raw.value()))
+                .transpose()
+                .map_err(|err| ToolInvokeError::internal(format!("decode op: {err}")))?;
+            let intent_opt = intents_tbl
+                .get(durable_op_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get intent: {err}")))?
+                .map(|raw| serde_json::from_slice::<McpIntentRecord>(raw.value()))
+                .transpose()
+                .map_err(|err| ToolInvokeError::internal(format!("decode intent: {err}")))?;
+            let (mut usage, usage_existed) = match usage_tbl
+                .get(1u8)
+                .map_err(|err| ToolInvokeError::internal(format!("get usage: {err}")))?
+            {
+                Some(raw) => {
+                    let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
+                        .map_err(|err| ToolInvokeError::internal(format!("decode usage: {err}")))?;
+                    validate_usage_record(&decoded, "lease settle agent_mcp_usage")?;
+                    (decoded, true)
+                }
+                None => (
+                    McpUsageRecord {
+                        groups: 0,
+                        payload_bytes: 0,
+                    },
+                    false,
+                ),
+            };
+            let mut usage_changed = false;
+
+            apply_lease_wal_commit_in_wtx(
+                &wal,
+                op_opt,
+                intent_opt,
+                &mut ops_tbl,
+                &mut intents_tbl,
+                &mut leases_tbl,
+                &mut wal_tbl,
+                &mut usage,
+                &mut usage_changed,
+                ts,
+            )?;
+
+            if usage_changed && (usage_existed || usage.groups > 0) {
+                let ubytes = serde_json::to_vec(&usage)
+                    .map_err(|err| ToolInvokeError::internal(format!("encode usage: {err}")))?;
+                usage_tbl
+                    .insert(1u8, ubytes.as_slice())
+                    .map_err(|err| ToolInvokeError::internal(format!("update usage: {err}")))?;
+            }
+        }
+        wtx.commit()
+            .map_err(|err| ToolInvokeError::internal(format!("redb lease settle commit: {err}")))?;
+        Ok(())
+    }
+
+    pub(super) fn abort_pending_lease_op(
+        storage: &Path,
+        durable_op_id: &str,
+    ) -> Result<(), ToolInvokeError> {
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| ToolInvokeError::internal(format!("redb lease abort tx: {err}")))?;
+        {
+            let mut ops_tbl = wtx
+                .open_table(MCP_OPERATIONS)
+                .map_err(|err| ToolInvokeError::internal(format!("open ops: {err}")))?;
+            let mut intents_tbl = wtx
+                .open_table(MCP_INTENTS)
+                .map_err(|err| ToolInvokeError::internal(format!("open intents: {err}")))?;
+            let mut wal_tbl = wtx
+                .open_table(MCP_LEASE_WAL)
+                .map_err(|err| ToolInvokeError::internal(format!("open lease wal: {err}")))?;
+            let mut usage_tbl = wtx
+                .open_table(MCP_USAGE)
+                .map_err(|err| ToolInvokeError::internal(format!("open usage: {err}")))?;
+
+            let wal_opt = wal_tbl
+                .get(durable_op_id)
+                .map_err(|err| ToolInvokeError::internal(format!("get lease wal: {err}")))?
+                .map(|raw| serde_json::from_slice::<RedbPendingLeaseWalRecord>(raw.value()))
+                .transpose()
+                .map_err(|err| ToolInvokeError::internal(format!("decode lease wal: {err}")))?;
+
+            if let Some(wal) = wal_opt {
+                let (mut usage, usage_existed) = match usage_tbl
+                    .get(1u8)
+                    .map_err(|err| ToolInvokeError::internal(format!("get usage: {err}")))?
+                {
+                    Some(raw) => {
+                        let decoded = serde_json::from_slice::<McpUsageRecord>(raw.value())
+                            .map_err(|err| {
+                                ToolInvokeError::internal(format!("decode usage: {err}"))
+                            })?;
+                        validate_usage_record(&decoded, "lease abort agent_mcp_usage")?;
+                        (decoded, true)
+                    }
+                    None => (
+                        McpUsageRecord {
+                            groups: 0,
+                            payload_bytes: 0,
+                        },
+                        false,
+                    ),
+                };
+                let mut usage_changed = false;
+                abort_lease_wal_in_wtx(
+                    &wal,
+                    &mut ops_tbl,
+                    &mut intents_tbl,
+                    &mut wal_tbl,
+                    &mut usage,
+                    &mut usage_changed,
+                )?;
+                if usage_changed && (usage_existed || usage.groups > 0) {
+                    let ubytes = serde_json::to_vec(&usage)
+                        .map_err(|err| ToolInvokeError::internal(format!("encode usage: {err}")))?;
+                    usage_tbl
+                        .insert(1u8, ubytes.as_slice())
+                        .map_err(|err| ToolInvokeError::internal(format!("update usage: {err}")))?;
+                }
+            }
+        }
+        wtx.commit()
+            .map_err(|err| ToolInvokeError::internal(format!("redb lease abort commit: {err}")))?;
+        Ok(())
+    }
+
+    pub(super) fn seed_lease_fixture(
+        storage: &Path,
+        workspace_id: &str,
+        actor: &str,
+        claim_operation_id: &str,
+        lease_ttl_ms: i64,
+        ts: i64,
+    ) -> Result<(), ToolInvokeError> {
+        let db = open_rw(storage)?;
+        let wtx =
+            begin_write_bounded_blocking(&db, DatabaseRole::Repository, Duration::from_secs(10))
+                .map_err(|err| ToolInvokeError::internal(format!("redb seed lease tx: {err}")))?;
+        {
+            let mut tbl = wtx
+                .open_table(MCP_LEASES)
+                .map_err(|err| ToolInvokeError::internal(format!("open leases: {err}")))?;
+            let rec = McpLeaseRecord {
+                workspace_id: workspace_id.to_string(),
+                actor: actor.to_string(),
+                claim_operation_id: claim_operation_id.to_string(),
+                lease_ttl_ms,
+                created_at: ts,
+            };
+            let bytes = serde_json::to_vec(&rec)
+                .map_err(|err| ToolInvokeError::internal(format!("encode lease: {err}")))?;
+            tbl.insert(workspace_id, bytes.as_slice())
+                .map_err(|err| ToolInvokeError::internal(format!("insert lease: {err}")))?;
+        }
+        wtx.commit()
+            .map_err(|err| ToolInvokeError::internal(format!("redb seed lease commit: {err}")))?;
         Ok(())
     }
 }
@@ -3010,6 +5961,38 @@ async fn inspect_snapshot_sqlite_with_conn(
             .push(decode_sqlite_intent_row(&r, "inspect intents")?);
     }
 
+    let leases = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT workspace_id, actor, claim_operation_id, lease_ttl_ms, created_at \
+             FROM agent_mcp_lease",
+        ))
+        .await
+        .map_err(|err| ToolInvokeError::internal(format!("inspect leases: {err}")))?;
+    for r in leases {
+        snap.leases.push(McpLeaseRecord {
+            workspace_id: r.try_get::<String>("", "workspace_id").map_err(|err| {
+                ToolInvokeError::internal(format!("inspect lease: decode workspace_id: {err}"))
+            })?,
+            actor: r.try_get::<String>("", "actor").map_err(|err| {
+                ToolInvokeError::internal(format!("inspect lease: decode actor: {err}"))
+            })?,
+            claim_operation_id: r
+                .try_get::<String>("", "claim_operation_id")
+                .map_err(|err| {
+                    ToolInvokeError::internal(format!(
+                        "inspect lease: decode claim_operation_id: {err}"
+                    ))
+                })?,
+            lease_ttl_ms: r.try_get::<i64>("", "lease_ttl_ms").map_err(|err| {
+                ToolInvokeError::internal(format!("inspect lease: decode lease_ttl_ms: {err}"))
+            })?,
+            created_at: r.try_get::<i64>("", "created_at").map_err(|err| {
+                ToolInvokeError::internal(format!("inspect lease: decode created_at: {err}"))
+            })?,
+        });
+    }
+
     if let Some(u) = conn
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -3111,6 +6094,73 @@ async fn seed_usage_sqlite_with_conn(
 // Backend dispatchers (paired StorageBackendKind::Redb / Sqlite for RB-29b)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "storage-redb")]
+async fn load_observed_workspaces_for_wals(
+    storage: &Path,
+    wals: &[redb_mcp_store::RedbPendingLeaseWalRecord],
+) -> Result<
+    std::collections::HashMap<String, Option<crate::storage::WorkspaceRecordRow>>,
+    ToolInvokeError,
+> {
+    let mut observed = std::collections::HashMap::new();
+    if wals.is_empty() {
+        return Ok(observed);
+    }
+    // Open read-write during `--allow-write` crash recovery so an unrecovered
+    // `git.gen-*.redb` left behind by a hard process crash is repaired before
+    // reading the authoritative workspace lease rows.
+    let git_store = crate::storage::runtime::open_git_state_store_read_write(storage)
+        .await
+        .map_err(|err| {
+            ToolInvokeError::internal(format!(
+                "open redb git state store for lease recovery: {err}"
+            ))
+        })?;
+    for wal in wals {
+        if observed.contains_key(&wal.workspace_id) {
+            continue;
+        }
+        let rec = git_store
+            .get_workspace_record(&wal.workspace_id)
+            .await
+            .map_err(|err| {
+                ToolInvokeError::internal(format!(
+                    "read redb workspace '{}' for lease recovery: {err}",
+                    wal.workspace_id
+                ))
+            })?;
+        observed.insert(wal.workspace_id.clone(), rec);
+    }
+    Ok(observed)
+}
+
+#[cfg(feature = "storage-redb")]
+async fn reconcile_pending_redb_lease_wals(
+    storage: &Path,
+    repository_id: &str,
+) -> Result<(), ToolInvokeError> {
+    let pending_wals = {
+        let storage = storage.to_path_buf();
+        let repository_id = repository_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            redb_mcp_store::list_pending_lease_wals(&storage, &repository_id, None)
+        })
+        .await
+        .map_err(|err| ToolInvokeError::internal(format!("list lease wal join: {err}")))??
+    };
+    if pending_wals.is_empty() {
+        return Ok(());
+    }
+    let observed_workspaces = load_observed_workspaces_for_wals(storage, &pending_wals).await?;
+    let storage = storage.to_path_buf();
+    let repository_id = repository_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        redb_mcp_store::reconcile_pending_lease_wals(&storage, &repository_id, &observed_workspaces)
+    })
+    .await
+    .map_err(|err| ToolInvokeError::internal(format!("reconcile lease wal join: {err}")))?
+}
+
 async fn reconcile_pending_for_actor(
     storage: &Path,
     repository_id: &str,
@@ -3122,11 +6172,34 @@ async fn reconcile_pending_for_actor(
         StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
+                let pending_wals = {
+                    let storage = storage.to_path_buf();
+                    let repository_id = repository_id.to_string();
+                    let bridge_session_id = bridge_session_id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        redb_mcp_store::list_pending_lease_wals(
+                            &storage,
+                            &repository_id,
+                            Some(&bridge_session_id),
+                        )
+                    })
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("list lease wal join: {err}"))
+                    })??
+                };
+                let observed_workspaces =
+                    load_observed_workspaces_for_wals(storage, &pending_wals).await?;
                 let storage = storage.to_path_buf();
                 let repository_id = repository_id.to_string();
                 let bridge_session_id = bridge_session_id.to_string();
                 tokio::task::spawn_blocking(move || {
-                    redb_mcp_store::reconcile_pending(&storage, &repository_id, &bridge_session_id)
+                    redb_mcp_store::reconcile_pending(
+                        &storage,
+                        &repository_id,
+                        &bridge_session_id,
+                        &observed_workspaces,
+                    )
                 })
                 .await
                 .map_err(|err| ToolInvokeError::internal(format!("reconcile join: {err}")))?
@@ -4038,6 +7111,311 @@ pub fn seed_checkpoint_for_fixture(
             }
         }
     })
+}
+
+/// Seed one `workspace_record` row for GC-MC-10 conformance fixtures across
+/// SQLite and Redb (`libra_workspace_show`, `libra_workspace_renew`, `libra_workspace_release`).
+#[doc(hidden)]
+pub fn seed_workspace_record_for_fixture(
+    storage: &Path,
+    workspace_id: &str,
+    path: &Path,
+    worktree_id: &str,
+    state_released: bool,
+    lease_owner: Option<&str>,
+    lease_ttl_ms: Option<i64>,
+) -> Result<(), ToolInvokeError> {
+    let storage = storage.to_path_buf();
+    let workspace_id = workspace_id.to_string();
+    let path_str = path.to_string_lossy().into_owned();
+    let worktree_id = worktree_id.to_string();
+    let lease_owner = lease_owner.map(ToString::to_string);
+    run_async_in_write_context(move || async move {
+        let repository_id = super::stdio::repository_id_for_storage(&storage).await;
+        if repository_id == "unavailable" {
+            return Err(ToolInvokeError::internal(
+                "repository identity unavailable while seeding workspace fixture",
+            ));
+        }
+        let ts = now_ms();
+        let expires_at = if state_released {
+            None
+        } else {
+            Some(ts.saturating_add(lease_ttl_ms.unwrap_or(600_000)))
+        };
+        match crate::storage::runtime::detect_repo_backend(&storage)
+            .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?
+        {
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    use crate::storage::{
+                        WorkspaceRecordKind, WorkspaceRecordOwnerKind, WorkspaceRecordRow,
+                        WorkspaceRecordState,
+                    };
+                    let store = crate::storage::runtime::open_git_state_store_read_write(&storage)
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("open redb git state store: {err}"))
+                        })?;
+                    if store
+                        .get_workspace_record(&workspace_id)
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("get redb workspace: {err}"))
+                        })?
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    let row = WorkspaceRecordRow {
+                        workspace_id,
+                        repo_id: repository_id,
+                        kind: WorkspaceRecordKind::Linked,
+                        worktree_id: Some(worktree_id),
+                        path: path_str,
+                        owner_kind: WorkspaceRecordOwnerKind::Agent,
+                        owner_id: Some("conformance".to_string()),
+                        task_id: None,
+                        session_id: Some("mcp~conformance".to_string()),
+                        base_commit: None,
+                        branch: None,
+                        state: if state_released {
+                            WorkspaceRecordState::Released
+                        } else {
+                            WorkspaceRecordState::Active
+                        },
+                        lease_owner,
+                        lease_fence: 1,
+                        lease_expires_at: expires_at,
+                        created_at: ts,
+                        updated_at: ts,
+                    };
+                    let _ = store.acquire_workspace_lease(&row).await.map_err(|err| {
+                        ToolInvokeError::internal(format!("seed redb workspace: {err}"))
+                    })?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    let _ = (
+                        workspace_id,
+                        path_str,
+                        worktree_id,
+                        state_released,
+                        lease_owner,
+                        expires_at,
+                        ts,
+                    );
+                    Err(ToolInvokeError::internal(
+                        "this Libra binary was compiled without `storage-redb`",
+                    ))
+                }
+            }
+            StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    let db_path = storage.join(crate::utils::util::DATABASE);
+                    let conn = crate::internal::db::open_cached_repository(&db_path)
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("open repository DB: {err}"))
+                        })?;
+                    let state = if state_released { "released" } else { "active" };
+                    conn.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT OR IGNORE INTO workspace_record ( \
+                             workspace_id, repo_id, kind, worktree_id, path, \
+                             owner_kind, owner_id, task_id, session_id, base_commit, branch, \
+                             state, lease_owner, lease_fence, lease_expires_at, created_at, updated_at \
+                         ) VALUES (?, ?, 'linked', ?, ?, 'agent', 'conformance', NULL, 'mcp~conformance', NULL, NULL, ?, ?, 1, ?, ?, ?)",
+                        [
+                            workspace_id.into(),
+                            repository_id.into(),
+                            worktree_id.into(),
+                            path_str.into(),
+                            state.into(),
+                            lease_owner.into(),
+                            expires_at.into(),
+                            ts.into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("seed sqlite workspace: {err}"))
+                    })?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    let _ = (
+                        workspace_id,
+                        path_str,
+                        worktree_id,
+                        state_released,
+                        lease_owner,
+                        expires_at,
+                        ts,
+                    );
+                    Err(ToolInvokeError::internal(
+                        "this Libra binary was compiled without `storage-sqlite`",
+                    ))
+                }
+            }
+        }
+    })
+}
+
+/// Seed an `agent_mcp_lease` row for GC-MC-10 conformance fixtures across SQLite and Redb.
+#[doc(hidden)]
+pub fn seed_mcp_lease_for_fixture(
+    storage: &Path,
+    workspace_id: &str,
+    actor: &str,
+    claim_operation_id: &str,
+    lease_ttl_ms: i64,
+) -> Result<(), ToolInvokeError> {
+    let storage = storage.to_path_buf();
+    let workspace_id = workspace_id.to_string();
+    let actor = actor.to_string();
+    let claim_operation_id = claim_operation_id.to_string();
+    run_async_in_write_context(move || async move {
+        let ts = now_ms();
+        match crate::storage::runtime::detect_repo_backend(&storage)
+            .map_err(|err| ToolInvokeError::internal(format!("detect repo backend: {err}")))?
+        {
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let storage = storage.clone();
+                    tokio::task::spawn_blocking(move || {
+                        redb_mcp_store::seed_lease_fixture(
+                            &storage,
+                            &workspace_id,
+                            &actor,
+                            &claim_operation_id,
+                            lease_ttl_ms,
+                            ts,
+                        )
+                    })
+                    .await
+                    .map_err(|err| ToolInvokeError::internal(format!("seed lease join: {err}")))?
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    let _ = (workspace_id, actor, claim_operation_id, lease_ttl_ms, ts);
+                    Err(ToolInvokeError::internal(
+                        "this Libra binary was compiled without `storage-redb`",
+                    ))
+                }
+            }
+            StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    let db_path = storage.join(crate::utils::util::DATABASE);
+                    let conn = crate::internal::db::open_cached_repository(&db_path)
+                        .await
+                        .map_err(|err| {
+                            ToolInvokeError::internal(format!("open repository DB: {err}"))
+                        })?;
+                    conn.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "INSERT OR IGNORE INTO agent_mcp_lease \
+                         (workspace_id, actor, claim_operation_id, lease_ttl_ms, created_at) \
+                         VALUES (?, ?, ?, ?, ?)",
+                        [
+                            workspace_id.into(),
+                            actor.into(),
+                            claim_operation_id.into(),
+                            lease_ttl_ms.into(),
+                            ts.into(),
+                        ],
+                    ))
+                    .await
+                    .map_err(|err| {
+                        ToolInvokeError::internal(format!("seed sqlite lease: {err}"))
+                    })?;
+                    Ok(())
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    let _ = (workspace_id, actor, claim_operation_id, lease_ttl_ms, ts);
+                    Err(ToolInvokeError::internal(
+                        "this Libra binary was compiled without `storage-sqlite`",
+                    ))
+                }
+            }
+        }
+    })
+}
+
+/// Best-effort cleanup releasing any live workspace leases owned by `mcp:mcp~<actor>`
+/// between conformance fixture runs on both SQLite and Redb.
+#[doc(hidden)]
+pub fn cleanup_mcp_leases_for_fixture(storage: &Path, actor: &str) {
+    let storage = storage.to_path_buf();
+    let expected_owner = mcp_lease_owner(actor);
+    let _ = run_async_in_write_context(move || async move {
+        let Ok(backend) = crate::storage::runtime::detect_repo_backend(&storage) else {
+            return Ok(());
+        };
+        let ts = now_ms();
+        match backend {
+            StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let repo_id = super::stdio::repository_id_for_storage(&storage).await;
+                    if let Ok(store) =
+                        crate::storage::runtime::open_git_state_store_read_write(&storage).await
+                        && let Ok(rows) = store.list_workspace_records(&repo_id, None).await
+                    {
+                        for row in rows {
+                            if row.state.holds_identity()
+                                && row.lease_owner.as_deref() == Some(expected_owner.as_str())
+                            {
+                                let _ = store
+                                    .transition_workspace_lease(
+                                        &row.workspace_id,
+                                        &expected_owner,
+                                        row.lease_fence,
+                                        crate::storage::WorkspaceRecordState::Released,
+                                        ts,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    let _ = (expected_owner, ts);
+                }
+            }
+            StorageBackendKind::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    let db_path = storage.join(crate::utils::util::DATABASE);
+                    if let Ok(conn) = crate::internal::db::open_cached_repository(&db_path).await {
+                        let _ = conn
+                            .execute_raw(Statement::from_sql_and_values(
+                                DatabaseBackend::Sqlite,
+                                "UPDATE workspace_record \
+                                 SET state = 'released', lease_expires_at = NULL, updated_at = ? \
+                                 WHERE lease_owner = ? AND state IN ('provisioning', 'active', 'releasing')",
+                                [ts.into(), expected_owner.into()],
+                            ))
+                            .await;
+                    }
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    let _ = (expected_owner, ts);
+                }
+            }
+        }
+        Ok(())
+    });
 }
 
 #[cfg(test)]

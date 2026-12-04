@@ -121,6 +121,37 @@ pub struct ToolInvokeError {
 }
 
 impl ToolInvokeError {
+    pub fn with_stable_code(
+        stable_code: &'static str,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            stable_code,
+            message: message.into(),
+            retryable,
+            reason: None,
+        }
+    }
+
+    pub fn workspace_lease_held(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-022",
+            message: message.into(),
+            retryable: true,
+            reason: None,
+        }
+    }
+
+    pub fn workspace_lease_lost(message: impl Into<String>) -> Self {
+        Self {
+            stable_code: "LBR-AGENT-023",
+            message: message.into(),
+            retryable: false,
+            reason: None,
+        }
+    }
+
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self {
             stable_code: "LBR-AGENT-027",

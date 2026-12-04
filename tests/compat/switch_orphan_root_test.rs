@@ -230,21 +230,42 @@ fn switch_orphan_rejects_startpoint_without_moving_head() {
 }
 
 #[test]
-fn checkout_orphan_rejects_startpoint_without_moving_head() {
+fn checkout_orphan_accepts_startpoint_and_leaves_head_unborn() {
     let fixture = repo_with_base();
     let main_oid = fixture.rev_parse("HEAD");
     let original_head = fixture.symbolic_head();
 
-    let output = fixture.run(&fixture.repo, &["checkout", "--orphan", "fresh", "main"]);
-
+    // Invalid start-point still fails closed without moving HEAD (`CSR-15` AC5).
+    let bad = fixture.run(&fixture.repo, &["checkout", "--orphan", "bad", "nosuch"]);
     assert!(
-        !output.status.success(),
-        "checkout --orphan start-point is unsupported and must fail closed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !bad.status.success(),
+        "checkout --orphan with invalid start-point must fail closed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
     );
     assert_eq!(fixture.symbolic_head(), original_head);
     assert_eq!(fixture.rev_parse("HEAD"), main_oid);
+
+    // Valid start-point populates index/worktree and leaves HEAD unborn (`CSR-15` AC1-AC4).
+    let output = fixture.run(&fixture.repo, &["checkout", "--orphan", "fresh", "main"]);
+    assert!(
+        output.status.success(),
+        "checkout --orphan <new> <start-point> must succeed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.symbolic_head(), "refs/heads/fresh");
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["rev-parse", "HEAD"])
+            .status
+            .success(),
+        "checkout --orphan <new> <start-point> must leave HEAD unborn"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("file.txt")).expect("read file.txt"),
+        "base\n"
+    );
 }
 
 #[test]

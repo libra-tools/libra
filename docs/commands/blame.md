@@ -7,6 +7,7 @@ Trace each line of a file to the commit that last introduced it.
 ```
 libra blame [<options>] [<rev>] [^<rev>] [--] <file> [-L <range>]...
 libra blame [<options>] <file> <commit> [-L <range>]...
+libra blame --reverse [--first-parent] [<options>] <start>[..<end>] [--] <file>
 ```
 
 ## Description
@@ -43,7 +44,8 @@ For large files, the `-L` option restricts output to a specific line range, redu
 | Annotate layout | `-c` | | Use `git annotate`-compatible tab-separated layout (`<hash>\t(<author right-aligned to 10>\t<date>\t<line>)<content>`); omits `^` boundary prefixes and filename columns (matching Git) and combines with `-e` / `--show-email`, `-l`, `-b`, `--root`. Ignored when `--porcelain`, `--line-porcelain`, `--incremental`, or `--json` is active. |
 | Ignore revision | | `--ignore-rev <REV>` | Ignore changes made by a single non-merge commit on linear history when attributing lines (modified replacement hunks map to parent lines via fuzzy bigram similarity; unmappable pure insertions retain the ignored commit OID). Fuzzy hunk matching enforces pre-allocation and work safety budgets (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative per invocation, 64M bigram-merge ops per hunk; failing closed with `LBR-REPO-003`, exit 128). Non-commit objects (e.g. `X^{tree}`), missing revisions, merge commits, repeated `--ignore-rev`, annotated tags (`DEFER-548-04`), and combining with `--ignore-revs-file` fail closed with zero stdout. |
 | Ignore revisions file | | `--ignore-revs-file <FILE>` | Ignore commits listed in `<FILE>` (must resolve to a regular file — symlinks to regular files are followed, while directories, FIFOs, and other non-regular files fail closed without blocking via `O_NONBLOCK` + `fstat` on Unix; one full-length repository OID per line; `#` comments and blank lines are skipped; tree/blob OIDs are silently skipped matching Git; annotated tag OIDs are peeled to commits; bounded read up to 16 MiB / 100,000 entries). Embedded NUL bytes (`invalid object name:`, `LBR-CLI-002`), invalid revisions, missing objects, merge commits, unreadable or non-regular files, oversized ignored hunks (`LBR-REPO-003`), multiple `--ignore-revs-file`, and combining with `--ignore-rev` fail closed with zero stdout (and structured JSON errors under `--json`). |
-| First parent | | `--first-parent` | Follow only the first parent commit upon seeing a merge commit (side-branch changes stay attributed to the merge commit; respects `.libra/shallow` boundaries). |
+| First parent | | `--first-parent` | Follow only the first parent commit upon seeing a merge commit (side-branch changes stay attributed to the merge commit; respects `.libra/shallow` boundaries). Also unlocks `--reverse --first-parent <start>..<end>` along merge histories. |
+| Reverse | | `--reverse` | Walk history forward instead of backward over `<start>..<end>` (or `<start>` as shorthand for `<start>..HEAD`) to report the last revision in which each line of `<start>` still existed (surviving lines are attributed to `<end>`; lines that last existed in `<start>` are marked as boundaries with `^` / `boundary`, matching Git). Output line count and line content always come from `<start>`. Supports default human output, `--porcelain`, and `--json` for both SHA-1 and SHA-256. Non-linear merge graphs require `--first-parent` (failing closed if `<start>` is not on `<end>`'s first-parent chain). Invalid/reversed/missing ranges, missing/corrupt objects, and unsupported modifiers (`-L`, `-M`, `-C`, `--incremental`, `--line-porcelain`, `--ignore-rev`, `--ignore-revs-file`, `-c`, `--root`, `-b`) fail closed with zero stdout and structured `--json` errors. Respects `.libra/shallow` and enforces cycle, walk-step, blob-size (16 MiB), line-count (200,000), and cumulative scan (256 MiB) safety budgets. |
 | Date mode | | `--date=<MODE>` | Date rendering mode for the author column (`default` / `short` / `iso` / `iso-strict` / `rfc` / `relative` / `local` / `unix` / `raw` / `format:<strftime>`). |
 | Incremental | | `--incremental` | Emit Git's incremental format: `<oid> <orig-line> <final-line> <count>` headers (with true original line numbers and contiguous group splitting), commit metadata, `boundary`, `previous`, and a trailing `filename`; no content lines. Supports staged-only uncommitted lines for both SHA-1 (40-zero OID) and SHA-256 (64-zero OID) with synthetic `Not Committed Yet` metadata while omitting `boundary` and `previous` without loading a commit object. |
 | Porcelain | `-p` | `--porcelain` | Machine-readable porcelain output with true `<orig-line> <final-line> [<group-size>]` headers; groups split whenever OID, source file, original line number, or final line number is non-contiguous (commit metadata once per commit, re-emitting `filename` when a commit's source file changes). Supports uncommitted lines in staged-only files with all-zero OIDs (40 zeros for SHA-1, 64 zeros for SHA-256) and synthetic `Not Committed Yet` metadata (also supported by `--line-porcelain`). |
@@ -129,8 +131,14 @@ libra blame --ignore-revs-file .git-blame-ignore-revs src/main.rs
 # Follow only the first parent across merges
 libra blame --first-parent src/main.rs
 
+# Reverse blame: find the last revision each line existed in (linear or first-parent merge history)
+libra blame --reverse A0..A3 -- src/main.rs
+libra blame --reverse A0 src/main.rs
+libra blame --porcelain --reverse --first-parent A0..A3 -- src/main.rs
+
 # JSON output for agents
 libra --json blame src/main.rs
+libra --json blame --reverse A0..A3 -- src/main.rs
 ```
 
 ## Human Output
@@ -181,9 +189,14 @@ When the file is empty, the `lines` array is empty and human output shows "File 
 
 ## Design Rationale
 
-### Why no `--reverse`?
+### Reverse blame (`--reverse`)
 
-Git's `blame --reverse` shows the last revision in which a line existed, walking forward in history instead of backward. This is useful for finding when a line was *removed*, but it requires forward-history traversal which is computationally expensive and architecturally different from normal blame. Libra omits this to keep the blame implementation simple and fast. To find when a line was removed, use `libra log -p -- <file>` and search for the deletion.
+`libra blame --reverse` walks history *forward* over a bounded revision chain `<start>..<end>` (or `<start>` as shorthand for `<start>..HEAD`) rather than backward, annotating every line of `<start>`'s file with the **last** revision in which that line still existed (useful for finding when a line was modified or deleted). Surviving lines are attributed to `<end>` (without `boundary` or `previous`), lines that last existed in `<start>` are marked as boundary commits (`^` in human output, `boundary` in `--porcelain`), and any commit before `<end>` emits `previous <next-commit> <file>` in `--porcelain` when the file exists in its successor commit — matching Git byte-for-byte.
+
+To keep forward traversal deterministic and bounded:
+- Linear histories work directly with `--reverse <start>..<end>`; merge graphs require `--reverse --first-parent <start>..<end>`, following only the first-parent chain from `<end>` back to `<start>` (failing closed with zero stdout if `<start>` is not on `<end>`'s first-parent chain or if a merge commit is encountered without `--first-parent`).
+- Unsupported modifier combinations (`-L`, `-M`, `-C`, `--incremental`, `--line-porcelain`, `--ignore-rev`, `--ignore-revs-file`, `-c`, `--root`, `-b`) fail closed with `cannot use <flag> with --reverse` (`LBR-CLI-002`, exit 129, zero stdout).
+- Traversal respects `.libra/shallow`, detects commit cycles, and enforces hard walk-step, blob-size (16 MiB), line-count (200,000), and cumulative scan (256 MiB) budgets (`LBR-REPO-003`, exit 128).
 
 ### Line range formats
 
@@ -213,7 +226,7 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Line range (numeric) | `-L N,M` / `-L N,+C` / `-L N,-M` / `-L N` (repeatable) | `-L <start>,<end>` | N/A |
 | Line range (regex) | `-L /regex/` / `-L /start/,/end/` | `-L /regex/` | N/A |
 | Line range (funcname) | Not supported | `-L :<funcname>` | N/A |
-| Reverse blame | Not supported | `--reverse` | N/A |
+| Reverse blame | `--reverse <start>[..<end>]` (linear history & `--first-parent` merge chains; default, `--porcelain`, and `--json` for SHA-1/SHA-256; non-first-parent merge graphs and `-L`/`-M`/`-C`/`--incremental`/`--line-porcelain`/`--ignore-rev`/`--ignore-revs-file`/`-c`/`--root`/`-b` fail closed) | `--reverse` | N/A |
 | Show email | `-e` / `--show-email` (default human output & `-c -e`) | `-e` / `--show-email` | N/A |
 | Annotate layout | `-c` (tab-separated layout, `-c -e` supported) | `-c` | N/A |
 | Long hash | `-l` | `-l` | N/A |
@@ -243,7 +256,8 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Scenario | StableErrorCode | Exit |
 |----------|-----------------|------|
 | Outside a repository | `LBR-REPO-001` | 128 |
-| Missing path, extra positionals (`-- a b`, `a b c`), or unsupported revision syntax (`^A ^B`, `^`, `<file> ^<rev>`, `A..B`) | `LBR-CLI-002` | 129 |
+| Missing path, extra positionals (`-- a b`, `a b c`), or unsupported revision syntax (`^A ^B`, `^`, `<file> ^<rev>`, `A..B` without `--reverse`) | `LBR-CLI-002` | 129 |
+| Unsupported `--reverse` modifiers (`-L`, `-M`, `-C`, `--incremental`, `--line-porcelain`, `--ignore-rev`, `--ignore-revs-file`, `-c`, `--root`, `-b`), non-linear merge graph without `--first-parent`, invalid/missing/reversed reverse range, or `<start>` not on `<end>`'s first-parent chain | `LBR-CLI-002` | 129 |
 | Invalid revision or missing file | `LBR-CLI-003` | 129 |
 | Invalid `-L` syntax or non-numeric count | `LBR-CLI-002` | 129 |
 | Empty `-L` range (`+0`/`-0`) or invalid line number (`0` / negative start) | `LBR-CLI-002` | 128 |
@@ -252,5 +266,5 @@ When **no** explicit positive revision is given and `<file>` is absent from `HEA
 | Mixing `--ignore-rev` + `--ignore-revs-file`, repeated `--ignore-rev`/`--ignore-revs-file`, ignoring merge commits or direct annotated tags (`DEFER-548-04`), embedded NUL bytes (`invalid object name:`), invalid OID syntax, or oversized `--ignore-revs-file` | `LBR-CLI-002` | 129 |
 | Unreadable or non-regular `--ignore-revs-file` (missing file, directory, FIFO, or device) | `LBR-IO-001` | 128 |
 | Non-existent or non-commit `--ignore-rev` (e.g. `X^{tree}`), or missing object OID in `--ignore-revs-file` | `LBR-CLI-003` | 129 |
-| History walk, copy-scan, tree enumeration, or ignored-hunk fuzzy matching budget exceeded (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative, 64M similarity ops) | `LBR-REPO-003` | 128 |
+| History walk, copy-scan, tree enumeration, reverse traversal (16 MiB/blob, 200,000 lines, 256 MiB cumulative scan), or ignored-hunk fuzzy matching budget exceeded (64 KiB/line, 4 MiB / 16,384 lines per hunk, 16 MiB cumulative, 64M similarity ops) | `LBR-REPO-003` | 128 |
 | Failed to read the commit, tree, index, tag, or staged blob object | `LBR-REPO-002` | 128 |

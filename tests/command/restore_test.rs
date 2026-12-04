@@ -4133,3 +4133,108 @@ fn lf08_icase_restore_regression() {
         "foo/BAR.txt outside literal cwd must remain untouched"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn restore_pinned_descriptor_publication_handles_all_modes_and_refuses_symlink_ancestors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = tempdir().expect("create restore pinned tempdir");
+    let root = repo.path();
+    let outside = tempdir().expect("create outside tempdir");
+    let outside_secret = outside.path().join("plain.txt");
+    fs::write(&outside_secret, "outside-untouched\n").expect("write outside secret");
+
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::write(root.join("sub/plain.txt"), "plain v1\n").expect("write plain");
+    let script = root.join("sub/run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    symlink("plain.txt", root.join("sub/link.txt")).expect("create tracked symlink");
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "sub/plain.txt", "sub/run.sh", "sub/link.txt"],
+            root,
+        ),
+        "add regular, exec, symlink",
+    );
+    let gitlink_oid = "0123456789abcdef0123456789abcdef01234567";
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{gitlink_oid},sub/submod"),
+            ],
+            root,
+        ),
+        "add gitlink sub/submod",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "all modes", "--no-verify"], root),
+        "commit all modes",
+    );
+
+    // 1. Delete `sub` and restore all entry kinds (regular, executable, symlink, gitlink).
+    fs::remove_dir_all(root.join("sub")).expect("remove sub");
+    let restore_ok = run_libra_command(
+        &[
+            "restore",
+            "--worktree",
+            "--source",
+            "HEAD",
+            "sub/plain.txt",
+            "sub/run.sh",
+            "sub/link.txt",
+            "sub/submod",
+        ],
+        root,
+    );
+    assert_cli_success(&restore_ok, "restore all modes via pinned dirfd");
+    assert_eq!(
+        fs::read_to_string(root.join("sub/plain.txt")).expect("read restored plain"),
+        "plain v1\n"
+    );
+    assert_ne!(
+        fs::symlink_metadata(root.join("sub/run.sh"))
+            .expect("stat restored script")
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "restored script must retain executable mode"
+    );
+    assert!(
+        fs::symlink_metadata(root.join("sub/link.txt"))
+            .expect("stat restored symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(root.join("sub/link.txt")).expect("readlink"),
+        PathBuf::from("plain.txt")
+    );
+    let submod_meta = fs::symlink_metadata(root.join("sub/submod")).expect("stat gitlink");
+    assert!(submod_meta.is_dir() && !submod_meta.file_type().is_symlink());
+
+    // 2. Replace `sub` with a symlink pointing outside the worktree and verify
+    //    `restore` refuses without touching `outside/plain.txt`.
+    fs::remove_dir_all(root.join("sub")).expect("remove sub for symlink attack");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside");
+    let restore_err = run_libra_command(
+        &["restore", "--worktree", "--source", "HEAD", "sub/plain.txt"],
+        root,
+    );
+    assert!(
+        !restore_err.status.success(),
+        "restore through symlink ancestor must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("read outside secret"),
+        "outside-untouched\n",
+        "restore must never write through symlink ancestor into outside directory"
+    );
+}

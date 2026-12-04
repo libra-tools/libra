@@ -1734,3 +1734,225 @@ fn commit_cleanup_scissors_squash_msg() {
         "AC6 MSG mismatch"
     );
 }
+
+/// CS-10 AC1–AC5 (#760, #761): `commit -v` / `commit --amend -v` appends the
+/// exact staged diff once below the scissors cut-line, strips everything from
+/// the scissors line down without introducing trailing blank lines, and
+/// truncates at the scissors line even under `--cleanup=verbatim -v` while
+/// preserving exact bytes above the cut-line.
+#[cfg(unix)]
+#[test]
+fn commit_verbose_template_and_trailing_lines() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn head_raw_body(repo: &Path, env: &[(&str, &str)]) -> Vec<u8> {
+        let out = run_libra_env(&["cat-file", "commit", "HEAD"], repo, env);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cat-file commit HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = out.stdout;
+        let sep = raw
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .expect("commit object contains header/body separator");
+        raw[sep + 2..].to_vec()
+    }
+
+    fn write_script(dir: &Path, name: &str, script: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let global_db = temp.path().join("global.db");
+    let system_db = temp.path().join("system.db");
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let base_env: Vec<(&str, &str)> = vec![
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+
+    init_repo(&repo);
+    stage_file(&repo, "a.txt", "a-base\n");
+    stage_file(&repo, "b.txt", "b-base\n");
+    assert!(
+        run_libra_env(&["commit", "--no-verify", "-m", "base"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    // Stage distinct edits to both files for AC1, AC2, AC4.
+    stage_file(&repo, "a.txt", "a-base\na-next\n");
+    stage_file(&repo, "b.txt", "b-base\nb-next\n");
+
+    let diff_cached = run_libra_env(&["diff", "--cached"], &repo, &base_env);
+    assert_eq!(diff_cached.status.code(), Some(0));
+    let expected_diff_cached = diff_cached.stdout;
+
+    let captured_v = temp.path().join("captured-v.txt");
+    let editor_v = write_script(
+        temp.path(),
+        "editor-v.sh",
+        &format!(
+            "#!/bin/sh\ncp \"$1\" \"{}\"\ntmp=\"$1.tmp\"\nprintf 'verbose body line 1\\n\\nverbose body line 2\\n' > \"$tmp\"\ncat \"$1\" >> \"$tmp\"\nmv \"$tmp\" \"$1\"\n",
+            captured_v.display()
+        ),
+    );
+    let mut env_v = base_env.clone();
+    env_v.push(("GIT_EDITOR", &editor_v));
+
+    let out_v = run_libra_env(&["commit", "--no-verify", "-v"], &repo, &env_v);
+    assert_eq!(
+        out_v.status.code(),
+        Some(0),
+        "commit -v failed: {}",
+        String::from_utf8_lossy(&out_v.stderr)
+    );
+    let msg_v = head_raw_body(&repo, &base_env);
+
+    // AC1: template contains the scissors marker line.
+    let template_v = fs::read(&captured_v).expect("read captured -v template");
+    let template_v_str = String::from_utf8_lossy(&template_v);
+    let scissors = "# ------------------------ >8 ------------------------";
+    assert!(
+        template_v_str.lines().any(|line| line == scissors),
+        "AC1: template must contain scissors line:\n{template_v_str}"
+    );
+
+    // AC2: slice from first `diff --git` after scissors to EOF == `libra diff --cached` stdout.
+    let scissors_pos = template_v_str
+        .find(scissors)
+        .expect("scissors position in -v template");
+    let after_scissors = &template_v[scissors_pos + scissors.len()..];
+    let diff_start = after_scissors
+        .windows(b"diff --git".len())
+        .position(|w| w == b"diff --git")
+        .expect("diff --git after scissors");
+    let template_diff_slice = &after_scissors[diff_start..];
+    assert_eq!(
+        template_diff_slice,
+        expected_diff_cached.as_slice(),
+        "AC2: -v template diff must match `libra diff --cached` byte-for-byte"
+    );
+
+    // AC4: compare persisted message of `-v` commit against a non-`-v` commit with identical body.
+    let repo_plain = temp.path().join("repo-plain");
+    init_repo(&repo_plain);
+    stage_file(&repo_plain, "a.txt", "a-base\n");
+    assert!(
+        run_libra_env(
+            &["commit", "--no-verify", "-m", "base"],
+            &repo_plain,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    stage_file(&repo_plain, "a.txt", "a-base\na-next\n");
+    let editor_plain = write_script(
+        temp.path(),
+        "editor-plain.sh",
+        "#!/bin/sh\ntmp=\"$1.tmp\"\nprintf 'verbose body line 1\\n\\nverbose body line 2\\n' > \"$tmp\"\ncat \"$1\" >> \"$tmp\"\nmv \"$tmp\" \"$1\"\n",
+    );
+    let mut env_plain = base_env.clone();
+    env_plain.push(("GIT_EDITOR", &editor_plain));
+    let out_plain = run_libra_env(&["commit", "--no-verify"], &repo_plain, &env_plain);
+    assert_eq!(
+        out_plain.status.code(),
+        Some(0),
+        "plain commit failed: {}",
+        String::from_utf8_lossy(&out_plain.stderr)
+    );
+    let msg_plain = head_raw_body(&repo_plain, &base_env);
+    assert_eq!(
+        msg_v, msg_plain,
+        "AC4: `-v` persisted message must match non-`-v` commit byte-for-byte (no extra trailing blank lines)"
+    );
+
+    // AC3: `commit --amend -v` template diff slice == `libra diff --cached HEAD^` stdout.
+    stage_file(&repo, "c.txt", "c-added-for-amend\n");
+    let diff_amend = run_libra_env(&["diff", "--cached", "HEAD^"], &repo, &base_env);
+    assert_eq!(diff_amend.status.code(), Some(0));
+    let expected_diff_amend = diff_amend.stdout;
+
+    let captured_amend = temp.path().join("captured-amend-v.txt");
+    let editor_amend = write_script(
+        temp.path(),
+        "editor-amend-v.sh",
+        &format!("#!/bin/sh\ncp \"$1\" \"{}\"\n", captured_amend.display()),
+    );
+    let mut env_amend = base_env.clone();
+    env_amend.push(("GIT_EDITOR", &editor_amend));
+    let out_amend = run_libra_env(
+        &["commit", "--no-verify", "--amend", "-v"],
+        &repo,
+        &env_amend,
+    );
+    assert_eq!(
+        out_amend.status.code(),
+        Some(0),
+        "commit --amend -v failed: {}",
+        String::from_utf8_lossy(&out_amend.stderr)
+    );
+    let template_amend = fs::read(&captured_amend).expect("read captured --amend -v template");
+    let template_amend_str = String::from_utf8_lossy(&template_amend);
+    let amend_scissors_pos = template_amend_str
+        .find(scissors)
+        .expect("scissors position in --amend -v template");
+    let amend_after_scissors = &template_amend[amend_scissors_pos + scissors.len()..];
+    let amend_diff_start = amend_after_scissors
+        .windows(b"diff --git".len())
+        .position(|w| w == b"diff --git")
+        .expect("diff --git after scissors in --amend -v");
+    let amend_template_diff_slice = &amend_after_scissors[amend_diff_start..];
+    assert_eq!(
+        amend_template_diff_slice,
+        expected_diff_amend.as_slice(),
+        "AC3: --amend -v template diff must match `libra diff --cached HEAD^` byte-for-byte"
+    );
+
+    // AC5: `--cleanup=verbatim -v` truncates at scissors and preserves exact bytes above cut-line.
+    stage_file(&repo, "d.txt", "d-verbatim\n");
+    let above_scissors = "verbatim subject  \n\n# comment kept above scissors\n\n";
+    let written_back = temp.path().join("verbatim-written.txt");
+    let editor_verbatim = write_script(
+        temp.path(),
+        "editor-verbatim-v.sh",
+        &format!(
+            "#!/bin/sh\ntmp=\"$1.tmp\"\nprintf 'verbatim subject  \\n\\n# comment kept above scissors\\n\\n' > \"$tmp\"\nsed -n '/^# ------------------------ >8 ------------------------/,$p' \"$1\" >> \"$tmp\"\ncp \"$tmp\" \"{}\"\nmv \"$tmp\" \"$1\"\n",
+            written_back.display()
+        ),
+    );
+    let mut env_verbatim = base_env.clone();
+    env_verbatim.push(("GIT_EDITOR", &editor_verbatim));
+    let out_verbatim = run_libra_env(
+        &["commit", "--no-verify", "--cleanup=verbatim", "-v"],
+        &repo,
+        &env_verbatim,
+    );
+    assert_eq!(
+        out_verbatim.status.code(),
+        Some(0),
+        "commit --cleanup=verbatim -v failed: {}",
+        String::from_utf8_lossy(&out_verbatim.stderr)
+    );
+    let written_bytes = fs::read(&written_back).expect("read verbatim written file");
+    let cut_offset = written_bytes
+        .windows(scissors.len())
+        .position(|w| w == scissors.as_bytes())
+        .expect("written file contains scissors line");
+    let expected_verbatim = &written_bytes[..cut_offset];
+    assert_eq!(expected_verbatim, above_scissors.as_bytes());
+    let actual_verbatim = head_raw_body(&repo, &base_env);
+    assert_eq!(
+        actual_verbatim, expected_verbatim,
+        "AC5: --cleanup=verbatim -v must persist exact bytes above the scissors line"
+    );
+}

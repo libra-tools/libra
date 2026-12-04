@@ -66,6 +66,8 @@ EXAMPLES:
     libra blame --ignore-rev abc1234 src/main.rs   Ignore a commit when attributing lines
     libra blame --ignore-revs-file .git-blame-ignore-revs src/main.rs  Ignore revisions listed in a file
     libra blame --first-parent src/main.rs Follow only the first parent at merge commits
+    libra blame --reverse A0..A3 -- src/main.rs  Find the last revision in which each line existed
+    libra blame --reverse --first-parent A0..A3 -- src/main.rs  Reverse blame along first-parent history
     libra blame -l src/main.rs             Show full commit hashes
     libra blame -s src/main.rs             Suppress the author and date columns
     libra blame -w src/main.rs             Ignore whitespace-only changes when attributing lines
@@ -189,6 +191,11 @@ pub struct BlameArgs {
     /// Follow only the first parent commit upon seeing a merge commit.
     #[clap(long = "first-parent")]
     pub first_parent: bool,
+
+    /// Walk history forward instead of backward to find the last revision in
+    /// which each line existed.
+    #[clap(long = "reverse")]
+    pub reverse: bool,
 }
 
 /// Strip every whitespace character from a line for `-w` comparison, mirroring
@@ -330,6 +337,10 @@ pub struct BlameOutput {
     /// (absent from `HEAD` with no explicit positive revision).
     #[serde(skip)]
     pub is_staged_only: bool,
+    /// In `--reverse` mode, maps each commit along the forward chain to its
+    /// immediate successor commit (used by `--porcelain` to emit `previous`).
+    #[serde(skip)]
+    pub reverse_next: Option<std::collections::HashMap<ObjectHash, ObjectHash>>,
 }
 
 /// Internal mutable state for one source line during the back-walk.
@@ -419,6 +430,11 @@ enum BlameError {
     #[error("blame ignore-revision fuzzy matching exceeded limit: {0}")]
     IgnoreHunkLimitExceeded(String),
 
+    /// Reverse blame traversal exceeded its blob-size, line-count, or
+    /// cumulative scan budget.
+    #[error("blame reverse traversal exceeded limit: {0}")]
+    ReverseLimitExceeded(String),
+
     /// Staged-only worktree/index target failed validation or concurrent-race
     /// verification (mapped to `CliInvalidTarget`).
     #[error("{0}")]
@@ -491,6 +507,10 @@ impl From<BlameError> for CliError {
                 .with_hint(
                     "narrow the line range with -L or remove the oversized commit from --ignore-rev/--ignore-revs-file",
                 ),
+            BlameError::ReverseLimitExceeded(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(128)
+                .with_hint("narrow the reverse revision range <start>..<end>"),
             BlameError::StagedTargetInvalid(_) => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidTarget)
             }
@@ -647,8 +667,13 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         return Ok(());
     }
 
-    // Boundary behaviour: defaults come from `blame.showRoot`/`blame.blankBoundary`.
-    let show_root = args.root || blame_config_bool("blame.showRoot").await;
+    // Boundary behaviour: defaults come from `blame.showRoot`/`blame.blankBoundary`
+    // (disabled under `--reverse`, where `--root` and `-b` are unsupported).
+    let show_root = if args.reverse {
+        false
+    } else {
+        args.root || blame_config_bool("blame.showRoot").await
+    };
 
     if args.incremental && !args.porcelain && !args.line_porcelain {
         return render_blame_incremental(&result, show_root);
@@ -662,7 +687,11 @@ pub async fn execute_safe(args: BlameArgs, out_config: &OutputConfig) -> CliResu
         return Ok(());
     }
 
-    let blank_boundary = args.blank_boundary || blame_config_bool("blame.blankBoundary").await;
+    let blank_boundary = if args.reverse {
+        false
+    } else {
+        args.blank_boundary || blame_config_bool("blame.blankBoundary").await
+    };
     let hash_style = HashColumnStyle {
         has_caret_boundary: !blank_boundary
             && !args.annotate_compat
@@ -1516,6 +1545,9 @@ const MAX_IGNORE_HUNK_FINGERPRINT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IGNORE_HUNK_LINES: usize = 16_384;
 const MAX_IGNORE_TOTAL_FINGERPRINT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IGNORE_HUNK_SIMILARITY_OPS: usize = 64_000_000;
+const MAX_REVERSE_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REVERSE_LINES: usize = 200_000;
+const MAX_REVERSE_SCAN_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Resource limits enforced during `blame` execution.
 #[derive(Debug, Clone, Copy)]
@@ -1533,6 +1565,9 @@ struct BlameLimits {
     max_ignore_hunk_lines: usize,
     max_ignore_total_fingerprint_bytes: usize,
     max_ignore_hunk_similarity_ops: usize,
+    max_reverse_blob_bytes: usize,
+    max_reverse_lines: usize,
+    max_reverse_scan_bytes: usize,
 }
 
 impl Default for BlameLimits {
@@ -1551,6 +1586,9 @@ impl Default for BlameLimits {
             max_ignore_hunk_lines: MAX_IGNORE_HUNK_LINES,
             max_ignore_total_fingerprint_bytes: MAX_IGNORE_TOTAL_FINGERPRINT_BYTES,
             max_ignore_hunk_similarity_ops: MAX_IGNORE_HUNK_SIMILARITY_OPS,
+            max_reverse_blob_bytes: MAX_REVERSE_BLOB_BYTES,
+            max_reverse_lines: MAX_REVERSE_LINES,
+            max_reverse_scan_bytes: MAX_REVERSE_SCAN_TOTAL_BYTES,
         }
     }
 }
@@ -4063,6 +4101,643 @@ pub fn staged_worktree_windows_fail_closed_error(path: &str) -> CliError {
     CliError::from(staged_worktree_unsupported_on_windows_error(path))
 }
 
+/// Parsed target specification for `libra blame --reverse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReverseTargetSpec {
+    start_rev: String,
+    end_rev: String,
+    path: String,
+}
+
+/// Permanently reject unsupported modifier flags combined with `--reverse`
+/// before touching positional parsing or repository state.
+fn validate_reverse_options(args: &BlameArgs) -> Result<(), BlameError> {
+    if !args.reverse {
+        return Ok(());
+    }
+    if !args.line_range.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "cannot use -L with --reverse".to_string(),
+        ));
+    }
+    if args.detect_moves.is_some() {
+        return Err(BlameError::InvalidArguments(
+            "cannot use -M with --reverse".to_string(),
+        ));
+    }
+    if !args.detect_copies.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "cannot use -C with --reverse".to_string(),
+        ));
+    }
+    if args.incremental {
+        return Err(BlameError::InvalidArguments(
+            "cannot use --incremental with --reverse".to_string(),
+        ));
+    }
+    if args.line_porcelain {
+        return Err(BlameError::InvalidArguments(
+            "cannot use --line-porcelain with --reverse".to_string(),
+        ));
+    }
+    if !args.ignore_rev.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "cannot use --ignore-rev with --reverse".to_string(),
+        ));
+    }
+    if !args.ignore_revs_file.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "cannot use --ignore-revs-file with --reverse".to_string(),
+        ));
+    }
+    if args.annotate_compat {
+        return Err(BlameError::InvalidArguments(
+            "cannot use -c with --reverse".to_string(),
+        ));
+    }
+    if args.root {
+        return Err(BlameError::InvalidArguments(
+            "cannot use --root with --reverse".to_string(),
+        ));
+    }
+    if args.blank_boundary {
+        return Err(BlameError::InvalidArguments(
+            "cannot use -b with --reverse".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a `--reverse` revision argument into `(start_rev, end_rev)`:
+/// - `<start>..<end>` -> `(start, end)` (`<start>..` defaults end to `HEAD`;
+///   `..<end>` defaults start to `HEAD`).
+/// - `<start>` -> `(start, "HEAD")` (Git's `--reverse <start>` shorthand).
+/// - `..`, `...`, multiple `..`, NUL bytes, or `^`-prefixed expressions fail
+///   closed with `BlameError::InvalidArguments`.
+fn parse_reverse_range_token(tok: &str) -> Result<(String, String), BlameError> {
+    if tok.is_empty() || tok.contains('\0') {
+        return Err(BlameError::InvalidArguments(
+            "invalid reverse revision range".to_string(),
+        ));
+    }
+    if tok.contains("...") {
+        return Err(BlameError::InvalidArguments(format!(
+            "invalid reverse revision range '{tok}'"
+        )));
+    }
+    if let Some((left, right)) = tok.split_once("..") {
+        if right.contains("..") {
+            return Err(BlameError::InvalidArguments(format!(
+                "invalid reverse revision range '{tok}'"
+            )));
+        }
+        if left.is_empty() && right.is_empty() {
+            return Err(BlameError::InvalidArguments(
+                "invalid reverse revision range '..'".to_string(),
+            ));
+        }
+        if left.starts_with('^') || right.starts_with('^') {
+            return Err(BlameError::InvalidArguments(format!(
+                "invalid reverse revision range '{tok}'"
+            )));
+        }
+        let start = if left.is_empty() { "HEAD" } else { left };
+        let end = if right.is_empty() { "HEAD" } else { right };
+        return Ok((start.to_string(), end.to_string()));
+    }
+    if tok.starts_with('^') {
+        return Err(BlameError::InvalidArguments(format!(
+            "unsupported reverse revision syntax '{tok}'"
+        )));
+    }
+    Ok((tok.to_string(), "HEAD".to_string()))
+}
+
+/// Parse `--reverse` positionals (`<start>[..<end>] [--] <file>`) fail-closed.
+fn resolve_reverse_target_spec(
+    positionals: &[String],
+    after_dash_dash: &[String],
+) -> Result<ReverseTargetSpec, BlameError> {
+    if after_dash_dash.len() > 1 {
+        return Err(BlameError::InvalidArguments(
+            "expected a single file path after '--'".to_string(),
+        ));
+    }
+    if positionals.is_empty() && after_dash_dash.is_empty() {
+        return Err(BlameError::InvalidArguments(
+            "missing file path; usage: libra blame --reverse <start>[..<end>] [--] <file>"
+                .to_string(),
+        ));
+    }
+
+    if let [path] = after_dash_dash {
+        return match positionals {
+            [] => Err(BlameError::InvalidArguments(
+                "no revision range specified for --reverse; expected <start>[..<end>]".to_string(),
+            )),
+            [rev_tok] => {
+                let (start_rev, end_rev) = parse_reverse_range_token(rev_tok)?;
+                Ok(ReverseTargetSpec {
+                    start_rev,
+                    end_rev,
+                    path: path.clone(),
+                })
+            }
+            _ => Err(BlameError::InvalidArguments(
+                "too many revision arguments for --reverse".to_string(),
+            )),
+        };
+    }
+
+    match positionals {
+        [only] => {
+            if only.contains("..") || only.starts_with('^') {
+                Err(BlameError::InvalidArguments(
+                    "missing file path; usage: libra blame --reverse <start>[..<end>] [--] <file>"
+                        .to_string(),
+                ))
+            } else {
+                Err(BlameError::InvalidArguments(
+                    "no revision range specified for --reverse; expected <start>[..<end>]"
+                        .to_string(),
+                ))
+            }
+        }
+        [first, second] => {
+            if second.contains("..") || second.starts_with('^') {
+                return Err(BlameError::InvalidArguments(format!(
+                    "revision range '{second}' must precede file path (or use '-- <file>')"
+                )));
+            }
+            let (start_rev, end_rev) = parse_reverse_range_token(first)?;
+            Ok(ReverseTargetSpec {
+                start_rev,
+                end_rev,
+                path: second.clone(),
+            })
+        }
+        _ => Err(BlameError::InvalidArguments(format!(
+            "too many positional arguments for --reverse (expected <start>[..<end>] <file>, got {})",
+            positionals.len()
+        ))),
+    }
+}
+
+/// Cumulative byte budget enforced across blob reads in a `--reverse` walk.
+#[derive(Debug, Clone, Copy)]
+struct ReverseScanBudget {
+    used_bytes: usize,
+    limit_bytes: usize,
+}
+
+impl ReverseScanBudget {
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            limit_bytes,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), BlameError> {
+        let next = self.used_bytes.saturating_add(bytes);
+        if next > self.limit_bytes {
+            return Err(BlameError::ReverseLimitExceeded(format!(
+                "cumulative reverse scan budget of {} bytes exceeded",
+                self.limit_bytes
+            )));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+}
+
+/// Build the bounded, cycle-free forward commit chain `[start_id, ..., end_id]`
+/// for `--reverse` by walking backwards from `end_id` via
+/// `ShallowSet::parents_for_walk`.
+fn collect_reverse_chain(
+    store: &dyn BlameObjectStore,
+    start_id: ObjectHash,
+    end_id: ObjectHash,
+    first_parent: bool,
+    shallow: &ShallowSet,
+    max_walk_steps: usize,
+) -> Result<Vec<ObjectHash>, BlameError> {
+    use std::collections::HashSet;
+
+    // Validate both endpoint commit objects exist and can be decoded.
+    let _start_commit = store.load_commit(&start_id)?;
+    if start_id == end_id {
+        return Ok(vec![start_id]);
+    }
+    let mut cur_id = end_id;
+    let mut cur_commit = store.load_commit(&cur_id)?;
+    let mut reverse_chain: Vec<ObjectHash> = Vec::new();
+    let mut visited: HashSet<ObjectHash> = HashSet::new();
+    visited.insert(cur_id);
+    let mut steps: usize = 0;
+
+    loop {
+        reverse_chain.push(cur_id);
+        if cur_id == start_id {
+            break;
+        }
+        steps = steps.saturating_add(1);
+        if steps > max_walk_steps {
+            return Err(BlameError::WalkLimitExceeded(max_walk_steps));
+        }
+
+        let parents = shallow.parents_for_walk(&cur_commit.id, &cur_commit.parent_commit_ids);
+        if !first_parent && parents.len() > 1 {
+            return Err(BlameError::InvalidArguments(
+                "non-linear merge graph is not supported with --reverse without --first-parent"
+                    .to_string(),
+            ));
+        }
+        let Some(&parent_id) = parents.first() else {
+            return Err(BlameError::InvalidArguments(if first_parent {
+                format!(
+                    "start revision '{start_id}' is not on the first-parent chain of '{end_id}'"
+                )
+            } else {
+                format!("invalid reverse range: '{start_id}' is not an ancestor of '{end_id}'")
+            }));
+        };
+        if !visited.insert(parent_id) {
+            return Err(BlameError::ObjectLoad {
+                kind: "commit",
+                object_id: parent_id.to_string(),
+                detail: "cycle detected in commit parent graph".to_string(),
+            });
+        }
+        cur_id = parent_id;
+        cur_commit = store.load_commit(&cur_id)?;
+    }
+
+    reverse_chain.reverse();
+    Ok(reverse_chain)
+}
+
+/// Count the exact number of lines that `String::from_utf8_lossy(data).lines()`
+/// will yield without allocating any `String`s.
+///
+/// Rust's `str::lines()` splits solely on `\n` (stripping an optional preceding
+/// `\r`), and `String::from_utf8_lossy` never introduces or consumes ASCII
+/// `0x0A` (`\n`), so a non-empty buffer has `newlines` lines when it ends with
+/// `\n` and `newlines + 1` lines otherwise.
+fn count_lossy_utf8_lines(data: &[u8]) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+    let newlines = data.iter().filter(|&&b| b == b'\n').count();
+    if data.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// Load a blob's decoded lines for `--reverse` while enforcing pre-read
+/// per-blob byte limits, line-count limits, and cumulative scan byte budgets.
+fn load_reverse_blob_lines(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    blob_id: &ObjectHash,
+    limits: BlameLimits,
+    scan_budget: &mut ReverseScanBudget,
+    ignore_whitespace: bool,
+) -> Result<Arc<[String]>, BlameError> {
+    let charge_cost = |raw_bytes: usize| -> usize {
+        if ignore_whitespace {
+            raw_bytes.saturating_mul(2).max(1)
+        } else {
+            raw_bytes.max(1)
+        }
+    };
+
+    if let Some(cached) = cache.blobs.get(blob_id) {
+        if cached.raw_bytes > limits.max_reverse_blob_bytes {
+            return Err(BlameError::ReverseLimitExceeded(format!(
+                "blob '{blob_id}' exceeds reverse size limit of {} bytes",
+                limits.max_reverse_blob_bytes
+            )));
+        }
+        if cached.lines.len() > limits.max_reverse_lines {
+            return Err(BlameError::ReverseLimitExceeded(format!(
+                "blob '{blob_id}' has {} lines (limit {})",
+                cached.lines.len(),
+                limits.max_reverse_lines
+            )));
+        }
+        scan_budget.charge(charge_cost(cached.raw_bytes))?;
+        return Ok(Arc::clone(&cached.lines));
+    }
+
+    let remaining_scan = scan_budget
+        .limit_bytes
+        .saturating_sub(scan_budget.used_bytes);
+    if remaining_scan == 0 {
+        return Err(BlameError::ReverseLimitExceeded(format!(
+            "cumulative reverse scan budget of {} bytes exceeded",
+            scan_budget.limit_bytes
+        )));
+    }
+    let read_cap = if ignore_whitespace {
+        limits.max_reverse_blob_bytes.min(remaining_scan / 2)
+    } else {
+        limits.max_reverse_blob_bytes.min(remaining_scan)
+    };
+    let Some(blob) = store.load_blob_bounded(blob_id, read_cap)? else {
+        return Err(BlameError::ReverseLimitExceeded(format!(
+            "blob '{blob_id}' exceeds reverse size/scan limit ({read_cap} bytes remaining)"
+        )));
+    };
+    let raw_bytes = blob.data.len();
+    if raw_bytes > limits.max_reverse_blob_bytes {
+        return Err(BlameError::ReverseLimitExceeded(format!(
+            "blob '{blob_id}' exceeds reverse size limit of {} bytes",
+            limits.max_reverse_blob_bytes
+        )));
+    }
+    scan_budget.charge(charge_cost(raw_bytes))?;
+
+    let line_count = count_lossy_utf8_lines(&blob.data);
+    if line_count > limits.max_reverse_lines {
+        return Err(BlameError::ReverseLimitExceeded(format!(
+            "blob '{blob_id}' has {line_count} lines (limit {})",
+            limits.max_reverse_lines
+        )));
+    }
+
+    let is_binary = blob.data.contains(&0);
+    let text = String::from_utf8_lossy(&blob.data);
+    let mut lines_vec = Vec::with_capacity(line_count);
+    for line in text.lines() {
+        if lines_vec.len() >= limits.max_reverse_lines {
+            return Err(BlameError::ReverseLimitExceeded(format!(
+                "blob '{blob_id}' exceeds reverse line limit ({})",
+                limits.max_reverse_lines
+            )));
+        }
+        lines_vec.push(line.to_string());
+    }
+    let lines: Arc<[String]> = lines_vec.into();
+    let retained_bytes = estimate_lines_bytes(&lines, raw_bytes);
+    cache.insert_blob(
+        *blob_id,
+        CachedBlob {
+            lines: Arc::clone(&lines),
+            raw_bytes,
+            is_binary,
+            retained_bytes,
+        },
+    );
+    Ok(lines)
+}
+
+/// Walk forward along a validated linear / first-parent reverse chain
+/// `[start_id, ..., end_id]`, starting from `start_id`'s exact file content
+/// and propagating each line forward until the last commit in which it still
+/// existed (marking lines attributed to `start_id` as boundary, matching Git's
+/// `--reverse`).
+#[allow(clippy::too_many_arguments)]
+fn walk_reverse_blame_chain(
+    store: &dyn BlameObjectStore,
+    cache: &mut BlameObjectCache,
+    chain: &[ObjectHash],
+    start_rev_label: &str,
+    target_file: &str,
+    ignore_whitespace: bool,
+    minimal: bool,
+    limits: BlameLimits,
+) -> Result<
+    (
+        Vec<LineBlame>,
+        std::collections::HashMap<ObjectHash, ObjectHash>,
+    ),
+    BlameError,
+> {
+    let Some(&start_id) = chain.first() else {
+        return Err(BlameError::InvalidArguments(
+            "empty reverse commit chain".to_string(),
+        ));
+    };
+
+    let start_commit = store.load_commit(&start_id)?;
+    let Some(start_blob_id) =
+        cache.lookup_blob_in_tree(store, &start_commit.tree_id, target_file)?
+    else {
+        return Err(BlameError::FileNotFound {
+            path: target_file.to_string(),
+            revision: start_rev_label.to_string(),
+        });
+    };
+
+    let mut scan_budget = ReverseScanBudget::new(limits.max_reverse_scan_bytes);
+    let mut cur_lines = load_reverse_blob_lines(
+        store,
+        cache,
+        &start_blob_id,
+        limits,
+        &mut scan_budget,
+        ignore_whitespace,
+    )?;
+
+    let mut reverse_next: std::collections::HashMap<ObjectHash, ObjectHash> =
+        std::collections::HashMap::with_capacity(chain.len().saturating_sub(1));
+    for pair in chain.windows(2) {
+        reverse_next.insert(pair[0], pair[1]);
+    }
+
+    if cur_lines.is_empty() {
+        return Ok((Vec::new(), reverse_next));
+    }
+
+    let mut blame_lines: Vec<LineBlame> = cur_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, content)| LineBlame {
+            line_number: idx + 1,
+            orig_line_number: idx + 1,
+            origin: LineOrigin::Committed(start_id),
+            author: start_commit.author.name.clone(),
+            author_email: start_commit.author.email.clone(),
+            author_tz: start_commit.author.timezone.clone(),
+            timestamp: start_commit.author.timestamp as i64,
+            content: content.clone(),
+            boundary: false,
+            excluded_boundary: false,
+            source_file: target_file.to_string(),
+        })
+        .collect();
+
+    for pair in chain.windows(2) {
+        let cur_id = pair[0];
+        let next_id = pair[1];
+        let cur_origin = LineOrigin::Committed(cur_id);
+        if !blame_lines.iter().any(|b| b.origin == cur_origin) {
+            break;
+        }
+
+        let next_commit = store.load_commit(&next_id)?;
+        let Some(next_blob_id) =
+            cache.lookup_blob_in_tree(store, &next_commit.tree_id, target_file)?
+        else {
+            // File was deleted in `next_commit`; remaining lines last existed in `cur_id`.
+            break;
+        };
+        let next_lines = load_reverse_blob_lines(
+            store,
+            cache,
+            &next_blob_id,
+            limits,
+            &mut scan_budget,
+            ignore_whitespace,
+        )?;
+        if next_lines.is_empty() {
+            break;
+        }
+
+        let owned_diff_next: Vec<String>;
+        let owned_diff_cur: Vec<String>;
+        let (diff_next, diff_cur): (&[String], &[String]) = if ignore_whitespace {
+            owned_diff_next = next_lines
+                .iter()
+                .map(|l| normalize_for_whitespace(l))
+                .collect();
+            owned_diff_cur = cur_lines
+                .iter()
+                .map(|l| normalize_for_whitespace(l))
+                .collect();
+            (&owned_diff_next, &owned_diff_cur)
+        } else {
+            (&next_lines, &cur_lines)
+        };
+
+        // Match Git's `blame.c` reverse diff direction (`file_p = next`, `file_o = cur`).
+        let equal_pairs = if minimal {
+            raw_myers_equal_pairs(diff_next, diff_cur)
+        } else {
+            compute_equal_pairs(compute_diff(diff_next, diff_cur))
+        };
+
+        let mut cur_to_final: Vec<Vec<usize>> = vec![Vec::new(); cur_lines.len()];
+        for (final_idx, blame) in blame_lines.iter().enumerate() {
+            if blame.origin == cur_origin
+                && let Some(line_idx) = blame.orig_line_number.checked_sub(1)
+                && let Some(slot) = cur_to_final.get_mut(line_idx)
+            {
+                slot.push(final_idx);
+            }
+        }
+
+        for &(next_line_1, cur_line_1) in &equal_pairs {
+            let Some(final_indices) = cur_line_1
+                .checked_sub(1)
+                .and_then(|idx| cur_to_final.get(idx))
+            else {
+                continue;
+            };
+            let next_valid = next_line_1
+                .checked_sub(1)
+                .is_some_and(|idx| idx < next_lines.len());
+            if !next_valid {
+                continue;
+            }
+            for &final_idx in final_indices {
+                if let Some(blame) = blame_lines.get_mut(final_idx)
+                    && blame.origin == cur_origin
+                {
+                    blame.origin = LineOrigin::Committed(next_id);
+                    blame.orig_line_number = next_line_1;
+                    blame.author = next_commit.author.name.clone();
+                    blame.author_email = next_commit.author.email.clone();
+                    blame.author_tz = next_commit.author.timezone.clone();
+                    blame.timestamp = next_commit.author.timestamp as i64;
+                }
+            }
+        }
+
+        cur_lines = next_lines;
+    }
+
+    for line in &mut blame_lines {
+        line.excluded_boundary = false;
+        line.boundary = line.origin == LineOrigin::Committed(start_id);
+    }
+
+    Ok((blame_lines, reverse_next))
+}
+
+async fn run_reverse_blame_with_limits(
+    args: &BlameArgs,
+    limits: BlameLimits,
+) -> Result<BlameOutput, BlameError> {
+    let spec = resolve_reverse_target_spec(&args.positionals, &args.after_dash_dash)?;
+    util::require_repo().map_err(|_| BlameError::NotInRepo)?;
+    let shallow = ShallowSet::load().map_err(|error| BlameError::Shallow(error.to_string()))?;
+
+    let start_id = get_target_commit(&spec.start_rev)
+        .await
+        .map_err(|_| BlameError::InvalidRevision(spec.start_rev.clone()))?;
+    let end_id = get_target_commit(&spec.end_rev)
+        .await
+        .map_err(|_| BlameError::InvalidRevision(spec.end_rev.clone()))?;
+
+    let store = RepoObjectStore;
+    let chain = collect_reverse_chain(
+        &store,
+        start_id,
+        end_id,
+        args.first_parent,
+        &shallow,
+        limits.max_walk_steps,
+    )?;
+
+    let mut cache = BlameObjectCache::with_limits(limits);
+    let (blame_lines, reverse_next) = walk_reverse_blame_chain(
+        &store,
+        &mut cache,
+        &chain,
+        &spec.start_rev,
+        &spec.path,
+        args.ignore_whitespace,
+        args.minimal,
+        limits,
+    )?;
+
+    Ok(BlameOutput {
+        file: spec.path,
+        revision: start_id.to_string(),
+        is_staged_only: false,
+        reverse_next: Some(reverse_next),
+        lines: blame_lines
+            .into_iter()
+            .filter_map(|line| {
+                let LineOrigin::Committed(oid) = line.origin else {
+                    return None;
+                };
+                let hash = oid.to_string();
+                Some(BlameLine {
+                    line_number: line.line_number,
+                    short_hash: hash.chars().take(8).collect(),
+                    hash,
+                    author: line.author,
+                    author_email: line.author_email,
+                    date: format_blame_date(line.timestamp, args.date.as_deref()),
+                    timestamp: line.timestamp,
+                    content: line.content,
+                    orig_line_number: line.orig_line_number,
+                    author_tz: line.author_tz,
+                    boundary: line.boundary,
+                    excluded_boundary: line.excluded_boundary,
+                    source_file: line.source_file,
+                    uncommitted: false,
+                })
+            })
+            .collect(),
+    })
+}
+
 /// Compute the per-line attribution.
 ///
 /// Functional scope:
@@ -4086,6 +4761,11 @@ async fn run_blame_with_limits(
     args: &BlameArgs,
     limits: BlameLimits,
 ) -> Result<BlameOutput, BlameError> {
+    validate_reverse_options(args)?;
+    if args.reverse {
+        return run_reverse_blame_with_limits(args, limits).await;
+    }
+
     validate_ignore_options(args)?;
 
     let maybe_stolen_score = args.positionals.is_empty()
@@ -4155,6 +4835,7 @@ async fn run_blame_with_limits(
             revision: commit_id.to_string(),
             lines: Vec::new(),
             is_staged_only,
+            reverse_next: None,
         });
     }
 
@@ -4295,6 +4976,7 @@ async fn run_blame_with_limits(
         file: display_file,
         revision: commit_id.to_string(),
         is_staged_only,
+        reverse_next: None,
         lines: blame_lines
             .into_iter()
             .map(|line| {
@@ -4413,7 +5095,20 @@ fn render_blame_porcelain_with_store(
                 let effective_boundary = is_effective_boundary(line, show_root);
                 if effective_boundary {
                     buf.push_str("boundary\n");
-                } else if !line.boundary
+                }
+                if let Some(reverse_next) = &result.reverse_next {
+                    if let Some(prev_id) = reverse_next.get(&hash) {
+                        let prev_commit = store.load_commit(prev_id).map_err(CliError::from)?;
+                        let target_path = store.resolve_tree_path(&line.source_file);
+                        if lookup_blob_in_tree_direct(store, &prev_commit.tree_id, &target_path)
+                            .map_err(CliError::from)?
+                            .is_some()
+                        {
+                            buf.push_str(&format!("previous {prev_id} {}\n", line.source_file));
+                        }
+                    }
+                } else if !effective_boundary
+                    && !line.boundary
                     && let Some(parent_id) = shallow
                         .parents_for_walk(&commit.id, &commit.parent_commit_ids)
                         .first()
@@ -4539,7 +5234,20 @@ fn render_blame_incremental_with_store(
                 let effective_boundary = is_effective_boundary(line, show_root);
                 if effective_boundary {
                     buf.push_str("boundary\n");
-                } else if !line.boundary
+                }
+                if let Some(reverse_next) = &result.reverse_next {
+                    if let Some(prev_id) = reverse_next.get(&hash) {
+                        let prev_commit = store.load_commit(prev_id).map_err(CliError::from)?;
+                        let target_path = store.resolve_tree_path(&line.source_file);
+                        if lookup_blob_in_tree_direct(store, &prev_commit.tree_id, &target_path)
+                            .map_err(CliError::from)?
+                            .is_some()
+                        {
+                            buf.push_str(&format!("previous {prev_id} {}\n", line.source_file));
+                        }
+                    }
+                } else if !effective_boundary
+                    && !line.boundary
                     && let Some(parent_id) = shallow
                         .parents_for_walk(&commit.id, &commit.parent_commit_ids)
                         .first()
@@ -6656,6 +7364,7 @@ mod tests {
                 file: "horse".to_string(),
                 revision: c5.id.to_string(),
                 is_staged_only: true,
+                reverse_next: None,
                 lines: vec![
                     BlameLine {
                         line_number: 1,
@@ -7340,5 +8049,472 @@ mod tests {
             BlameError::IgnoreRevsFileUnreadable { detail, .. }
                 if detail.contains("not a regular file")
         ));
+    }
+
+    fn base_reverse_args() -> BlameArgs {
+        BlameArgs {
+            positionals: vec!["A0..A3".into()],
+            after_dash_dash: vec!["file.t".into()],
+            line_range: Vec::new(),
+            porcelain: false,
+            line_porcelain: false,
+            show_email: false,
+            long: false,
+            no_abbrev: false,
+            minimal: false,
+            no_minimal: false,
+            suppress: false,
+            raw_timestamp: false,
+            abbrev: None,
+            root: false,
+            blank_boundary: false,
+            detect_moves: None,
+            detect_copies: Vec::new(),
+            date: None,
+            incremental: false,
+            show_name: false,
+            ignore_whitespace: false,
+            annotate_compat: false,
+            ignore_rev: Vec::new(),
+            ignore_revs_file: Vec::new(),
+            first_parent: false,
+            reverse: true,
+        }
+    }
+
+    #[test]
+    fn reverse_option_validation_rejects_all_ten_forbidden_modifiers() {
+        // Allowed combinations succeed.
+        let mut allowed = base_reverse_args();
+        allowed.porcelain = true;
+        allowed.first_parent = true;
+        allowed.ignore_whitespace = true;
+        allowed.minimal = true;
+        allowed.show_email = true;
+        allowed.long = true;
+        assert!(validate_reverse_options(&allowed).is_ok());
+
+        // Non-reverse ignores reverse checks completely.
+        let mut non_rev = base_reverse_args();
+        non_rev.reverse = false;
+        non_rev.line_range.push("1,2".into());
+        non_rev.root = true;
+        assert!(validate_reverse_options(&non_rev).is_ok());
+
+        type ReverseModifierCase = (&'static str, fn(&mut BlameArgs));
+        let cases: [ReverseModifierCase; 10] = [
+            ("cannot use -L with --reverse", |a| {
+                a.line_range.push("1,2".into());
+            }),
+            ("cannot use -M with --reverse", |a| {
+                a.detect_moves = Some(String::new());
+            }),
+            ("cannot use -C with --reverse", |a| {
+                a.detect_copies.push(String::new());
+            }),
+            ("cannot use --incremental with --reverse", |a| {
+                a.incremental = true;
+            }),
+            ("cannot use --line-porcelain with --reverse", |a| {
+                a.line_porcelain = true;
+            }),
+            ("cannot use --ignore-rev with --reverse", |a| {
+                a.ignore_rev.push("HEAD".into());
+            }),
+            ("cannot use --ignore-revs-file with --reverse", |a| {
+                a.ignore_revs_file.push("ignore".into());
+            }),
+            ("cannot use -c with --reverse", |a| {
+                a.annotate_compat = true;
+            }),
+            ("cannot use --root with --reverse", |a| {
+                a.root = true;
+            }),
+            ("cannot use -b with --reverse", |a| {
+                a.blank_boundary = true;
+            }),
+        ];
+        for (expected, mutate) in cases {
+            let mut args = base_reverse_args();
+            mutate(&mut args);
+            let err = validate_reverse_options(&args).expect_err(expected);
+            assert_eq!(err.to_string(), expected);
+            let cli = CliError::from(err);
+            assert_eq!(cli.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert_eq!(cli.exit_code(), 129);
+            assert_eq!(cli.to_string(), format!("error: {expected}"));
+        }
+    }
+
+    #[test]
+    fn reverse_range_parser_handles_valid_and_invalid_forms() {
+        assert_eq!(
+            resolve_reverse_target_spec(&["A0..A3".into()], &["file.t".into()]).expect("A0..A3 --"),
+            ReverseTargetSpec {
+                start_rev: "A0".into(),
+                end_rev: "A3".into(),
+                path: "file.t".into(),
+            }
+        );
+        assert_eq!(
+            resolve_reverse_target_spec(&["A0..A3".into(), "file.t".into()], &[])
+                .expect("A0..A3 file"),
+            ReverseTargetSpec {
+                start_rev: "A0".into(),
+                end_rev: "A3".into(),
+                path: "file.t".into(),
+            }
+        );
+        assert_eq!(
+            resolve_reverse_target_spec(&["A0".into(), "file.t".into()], &[])
+                .expect("single rev defaults end to HEAD"),
+            ReverseTargetSpec {
+                start_rev: "A0".into(),
+                end_rev: "HEAD".into(),
+                path: "file.t".into(),
+            }
+        );
+        assert_eq!(
+            resolve_reverse_target_spec(&["A0..".into()], &["file.t".into()]).expect("A0.."),
+            ReverseTargetSpec {
+                start_rev: "A0".into(),
+                end_rev: "HEAD".into(),
+                path: "file.t".into(),
+            }
+        );
+        assert_eq!(
+            resolve_reverse_target_spec(&["..A3".into()], &["file.t".into()]).expect("..A3"),
+            ReverseTargetSpec {
+                start_rev: "HEAD".into(),
+                end_rev: "A3".into(),
+                path: "file.t".into(),
+            }
+        );
+
+        for (pos, dd) in [
+            (vec![], vec![]),
+            (vec![], vec!["a", "b"]),
+            (vec!["file.t"], vec![]),
+            (vec![], vec!["file.t"]),
+            (vec!["A0..A3"], vec![]),
+            (vec!["A0...A3"], vec!["file.t"]),
+            (vec![".."], vec!["file.t"]),
+            (vec!["A0..A1..A2"], vec!["file.t"]),
+            (vec!["^A0"], vec!["file.t"]),
+            (vec!["^A0..A3"], vec!["file.t"]),
+            (vec!["A0..^A3"], vec!["file.t"]),
+            (vec!["file.t", "A0..A3"], vec![]),
+            (vec!["A0..A3", "extra"], vec!["file.t"]),
+            (vec!["A0\0..A3"], vec!["file.t"]),
+        ] {
+            let pos_vec: Vec<String> = pos.into_iter().map(str::to_string).collect();
+            let dd_vec: Vec<String> = dd.into_iter().map(str::to_string).collect();
+            assert!(
+                matches!(
+                    resolve_reverse_target_spec(&pos_vec, &dd_vec),
+                    Err(BlameError::InvalidArguments(_))
+                ),
+                "expected InvalidArguments for pos={pos_vec:?} dd={dd_vec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_reverse_chain_enforces_merge_first_parent_shallow_cycle_and_step_bounds() {
+        let mut store = MockObjectStore::default();
+        let b = store.insert_blob(1, b"x\n".to_vec());
+        let t = store.insert_tree(10, vec![("f", b)]);
+
+        let a0 = store.insert_commit("A0", t, vec![], "A0");
+        let b1 = store.insert_commit("B1", t, vec![a0.id], "B1");
+        let a1 = store.insert_commit("A1", t, vec![a0.id], "A1");
+        let a2 = store.insert_commit("A2", t, vec![a1.id, b1.id], "A2");
+        let a3 = store.insert_commit("A3", t, vec![a2.id], "A3");
+        let shallow = ShallowSet::empty();
+
+        // Linear sub-chain A0..A1 works without --first-parent.
+        assert_eq!(
+            collect_reverse_chain(&store, a0.id, a1.id, false, &shallow, MAX_WALK_STEPS)
+                .expect("linear A0..A1"),
+            vec![a0.id, a1.id]
+        );
+        // Same-commit A0..A0 returns [A0].
+        assert_eq!(
+            collect_reverse_chain(&store, a0.id, a0.id, false, &shallow, MAX_WALK_STEPS)
+                .expect("A0..A0"),
+            vec![a0.id]
+        );
+        // Merge graph A0..A3 without --first-parent fails closed (B548-25).
+        assert!(matches!(
+            collect_reverse_chain(&store, a0.id, a3.id, false, &shallow, MAX_WALK_STEPS),
+            Err(BlameError::InvalidArguments(msg)) if msg.contains("--first-parent")
+        ));
+        // Merge graph A0..A3 WITH --first-parent yields exact first-parent chain (B548-14).
+        assert_eq!(
+            collect_reverse_chain(&store, a0.id, a3.id, true, &shallow, MAX_WALK_STEPS)
+                .expect("first-parent A0..A3"),
+            vec![a0.id, a1.id, a2.id, a3.id]
+        );
+        // Off-first-parent-chain B1..A3 WITH --first-parent fails closed (B548-27).
+        assert!(matches!(
+            collect_reverse_chain(&store, b1.id, a3.id, true, &shallow, MAX_WALK_STEPS),
+            Err(BlameError::InvalidArguments(msg)) if msg.contains("first-parent")
+        ));
+        // Reversed range A1..A0 fails closed (B548-43).
+        assert!(matches!(
+            collect_reverse_chain(&store, a1.id, a0.id, false, &shallow, MAX_WALK_STEPS),
+            Err(BlameError::InvalidArguments(_))
+        ));
+        // Walk step bound fails closed with WalkLimitExceeded.
+        assert!(matches!(
+            collect_reverse_chain(&store, a0.id, a3.id, true, &shallow, 2),
+            Err(BlameError::WalkLimitExceeded(2))
+        ));
+        // Shallow boundary at A2 cuts off parents so A0..A3 cannot reach A0.
+        let shallow_dir = tempfile::tempdir().expect("tempdir for shallow");
+        let shallow_file = shallow_dir.path().join("shallow");
+        std::fs::write(&shallow_file, format!("{}\n", a2.id)).expect("write shallow file");
+        let shallow_a2 =
+            ShallowSet::load_at_for_kind(&shallow_file, HashKind::Sha1).expect("load shallow_a2");
+        assert!(matches!(
+            collect_reverse_chain(&store, a0.id, a3.id, true, &shallow_a2, MAX_WALK_STEPS),
+            Err(BlameError::InvalidArguments(_))
+        ));
+        // Cycle detection fails closed as ObjectLoad (RepoCorrupt).
+        let cyc_id = MockObjectStore::oid(0xC001);
+        let mut cyc = store.insert_commit("Cyc", t, vec![cyc_id], "cyc");
+        cyc.id = cyc_id;
+        store.commits.insert(cyc_id, cyc);
+        assert!(matches!(
+            collect_reverse_chain(&store, a0.id, cyc_id, false, &shallow, MAX_WALK_STEPS),
+            Err(BlameError::ObjectLoad { kind: "commit", .. })
+        ));
+    }
+
+    #[test]
+    fn walk_reverse_blame_chain_enforces_budgets_deletion_and_porcelain_previous() {
+        let mut store = MockObjectStore::default();
+        let b0 = store.insert_blob(1, b"l1\nl2\nl3\n".to_vec());
+        let b1 = store.insert_blob(2, b"l2\nl3\n".to_vec());
+        let b2 = store.insert_blob(3, b"l2-changed\nl3\n".to_vec());
+        let t0 = store.insert_tree(10, vec![("f", b0)]);
+        let t1 = store.insert_tree(11, vec![("f", b1)]);
+        let t2 = store.insert_tree(12, vec![("f", b2)]);
+        let t_del = store.insert_tree(13, vec![]);
+
+        let c0 = store.insert_commit("A0", t0, vec![], "A0");
+        let c1 = store.insert_commit("A1", t1, vec![c0.id], "A1");
+        let c2 = store.insert_commit("A2", t2, vec![c1.id], "A2");
+        let c3_del = store.insert_commit("A3", t_del, vec![c2.id], "A3");
+
+        let limits = BlameLimits::default();
+        let mut cache = BlameObjectCache::with_limits(limits);
+        let (lines, reverse_next) = walk_reverse_blame_chain(
+            &store,
+            &mut cache,
+            &[c0.id, c1.id, c2.id],
+            "A0",
+            "f",
+            false,
+            false,
+            limits,
+        )
+        .expect("reverse walk");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].origin, LineOrigin::Committed(c0.id));
+        assert!(lines[0].boundary);
+        assert_eq!(lines[1].origin, LineOrigin::Committed(c1.id));
+        assert_eq!(lines[1].orig_line_number, 1);
+        assert_eq!(lines[1].line_number, 2);
+        assert!(!lines[1].boundary);
+        assert_eq!(lines[2].origin, LineOrigin::Committed(c2.id));
+        assert_eq!(lines[2].orig_line_number, 2);
+        assert_eq!(lines[2].line_number, 3);
+        assert!(!lines[2].boundary);
+        assert_eq!(reverse_next.get(&c0.id), Some(&c1.id));
+        assert_eq!(reverse_next.get(&c1.id), Some(&c2.id));
+        assert_eq!(reverse_next.get(&c2.id), None);
+
+        // Porcelain rendering emits `previous <c1>` for c0, `previous <c2>` for c1, and `boundary` for c2.
+        let output = BlameOutput {
+            file: "f".to_string(),
+            revision: c0.id.to_string(),
+            is_staged_only: false,
+            reverse_next: Some(reverse_next),
+            lines: lines
+                .into_iter()
+                .map(|l| {
+                    let LineOrigin::Committed(oid) = l.origin else {
+                        unreachable!()
+                    };
+                    let hash = oid.to_string();
+                    BlameLine {
+                        line_number: l.line_number,
+                        short_hash: hash[..8].to_string(),
+                        hash,
+                        author: l.author,
+                        author_email: l.author_email,
+                        date: String::new(),
+                        timestamp: l.timestamp,
+                        content: l.content,
+                        orig_line_number: l.orig_line_number,
+                        author_tz: l.author_tz,
+                        boundary: l.boundary,
+                        excluded_boundary: false,
+                        source_file: l.source_file,
+                        uncommitted: false,
+                    }
+                })
+                .collect(),
+        };
+        let porcelain =
+            render_blame_porcelain_with_store(&store, &ShallowSet::empty(), &output, false, false)
+                .expect("porcelain render");
+        assert!(porcelain.contains(&format!("previous {} f\n", c1.id)));
+        assert!(porcelain.contains(&format!("previous {} f\n", c2.id)));
+        assert!(porcelain.contains("boundary\n"));
+
+        // File deleted at c3_del: line 3 stops at c2 (NOT boundary c3_del) and porcelain omits `previous` for c2.
+        let (del_lines, _) = walk_reverse_blame_chain(
+            &store,
+            &mut cache,
+            &[c0.id, c1.id, c2.id, c3_del.id],
+            "A0",
+            "f",
+            false,
+            false,
+            limits,
+        )
+        .expect("file deletion reverse walk");
+        assert_eq!(del_lines[2].origin, LineOrigin::Committed(c2.id));
+        assert!(!del_lines[2].boundary);
+
+        // Per-blob size budget fails closed BEFORE allocating oversized payload.
+        let tight_blob_limits = BlameLimits {
+            max_reverse_blob_bytes: 4,
+            ..BlameLimits::default()
+        };
+        let mut tight_cache = BlameObjectCache::with_limits(tight_blob_limits);
+        assert!(matches!(
+            walk_reverse_blame_chain(
+                &store,
+                &mut tight_cache,
+                &[c0.id, c1.id],
+                "A0",
+                "f",
+                false,
+                false,
+                tight_blob_limits,
+            ),
+            Err(BlameError::ReverseLimitExceeded(_))
+        ));
+
+        // Line-count budget fails closed.
+        let tight_line_limits = BlameLimits {
+            max_reverse_lines: 2,
+            ..BlameLimits::default()
+        };
+        let mut line_cache = BlameObjectCache::with_limits(tight_line_limits);
+        assert!(matches!(
+            walk_reverse_blame_chain(
+                &store,
+                &mut line_cache,
+                &[c0.id, c1.id],
+                "A0",
+                "f",
+                false,
+                false,
+                tight_line_limits,
+            ),
+            Err(BlameError::ReverseLimitExceeded(_))
+        ));
+
+        // Cumulative scan byte budget fails closed across commits.
+        let tight_scan_limits = BlameLimits {
+            max_reverse_scan_bytes: 10,
+            ..BlameLimits::default()
+        };
+        let mut scan_cache = BlameObjectCache::with_limits(tight_scan_limits);
+        assert!(matches!(
+            walk_reverse_blame_chain(
+                &store,
+                &mut scan_cache,
+                &[c0.id, c1.id, c2.id],
+                "A0",
+                "f",
+                false,
+                false,
+                tight_scan_limits,
+            ),
+            Err(BlameError::ReverseLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn count_lossy_utf8_lines_matches_from_utf8_lossy_lines() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"a",
+            b"a\n",
+            b"a\r\n",
+            b"a\nb",
+            b"a\nb\n",
+            b"a\r\nb\r",
+            b"\n\n\n",
+            b"\xff\n\xfe",
+            b"\xff\n",
+            b"\xf0\x28\x8c\x28\n\x80",
+            b"\x00\n\x00\n",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                count_lossy_utf8_lines(bytes),
+                String::from_utf8_lossy(bytes).lines().count(),
+                "mismatch for {bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_blame_rejects_newline_heavy_blob_before_allocating_lines() {
+        let mut store = MockObjectStore::default();
+        let newline_count = MAX_REVERSE_LINES + 5;
+        let heavy_id = store.insert_blob(1, vec![b'\n'; newline_count]);
+        let t0 = store.insert_tree(10, vec![("heavy.txt", heavy_id)]);
+        let c0 = store.insert_commit("H0", t0, vec![], "heavy");
+
+        let limits = BlameLimits::default();
+        assert!(
+            newline_count < limits.max_reverse_blob_bytes,
+            "fixture must stay under the byte cap so the line cap is the active guard"
+        );
+        let mut cache = BlameObjectCache::with_limits(limits);
+        match walk_reverse_blame_chain(
+            &store,
+            &mut cache,
+            &[c0.id],
+            "HEAD",
+            "heavy.txt",
+            false,
+            false,
+            limits,
+        ) {
+            Err(BlameError::ReverseLimitExceeded(msg)) => {
+                assert!(
+                    msg.contains(&format!("{newline_count} lines"))
+                        && msg.contains(&format!("limit {}", limits.max_reverse_lines)),
+                    "unexpected reverse line-limit message: {msg}"
+                );
+            }
+            Err(other) => panic!("expected ReverseLimitExceeded, got {other:?}"),
+            Ok(_) => panic!("newline-heavy blob exceeding max_reverse_lines must fail closed"),
+        }
+        assert!(
+            !cache.blobs.contains_key(&heavy_id),
+            "rejected blob must not be inserted into blame blob cache"
+        );
     }
 }

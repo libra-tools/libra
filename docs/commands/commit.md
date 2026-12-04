@@ -131,13 +131,22 @@ applied. `--amend` during a merge is refused (exit 128). `--dry-run` writes
 nothing, keeps merge state, and prints a preview instead of a fake
 `[branch hash]` line. After `merge --squash`, the following commit is
 single-parent, prefills `SQUASH_MSG`, and deletes that file. Partial commits
-(`libra commit [OPTIONS] [-o|--only] -- <pathspec>...`) build an isolated
-temporary index from `HEAD` plus the working-tree content of the selected
-tracked paths so the new commit includes only those paths, while updating only
-the selected paths in the main index after commit and preserving all other
-staged entries; if a hook or commit step fails, `HEAD` and the main index remain
-unchanged. Bare `--only` without pathspecs, `--pathspec-from-file`, partial
-preview modes, and partial commits during a merge remain refused with
+(`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` and
+`libra commit [OPTIONS] -i|--include -- <pathspec>...`) build an isolated
+temporary index — seeded from `HEAD` for `<pathspec>...`/`--only`, or from a
+copy of the live main index for `-i`/`--include` — then apply the selected
+tracked paths from the working tree (including tracked files deleted in the
+working tree). After a real commit succeeds, only the selected paths are
+mirrored into the main index (leaving unselected staged entries and metadata
+untouched); if a hook or commit step fails, `HEAD` and the main index remain
+unchanged. Partial preview modes (`--dry-run`, `--porcelain`, `--short`,
+`--long`) write nothing to `.libra/objects` or `.libra/index`. Unmatched or
+untracked pathspecs fail with `LBR-CLI-003`; partial commits during an
+in-progress merge fail with `cannot do a partial commit during a merge.`
+(`LBR-REPO-003`). Bare `--only` without pathspecs is rejected with
+`No paths with --include/--only does not make sense.` unless `--allow-empty` or
+`--amend` (without plain `--fixup`) is given; bare `-i`/`--include` without
+pathspecs is always rejected. `--pathspec-from-file` remains refused with
 `LBR-UNSUPPORTED-001` (exit 128).
 
 For a deleted conflict, use `commit -a` only when all tracked changes belong in
@@ -157,11 +166,17 @@ lower-priority fallbacks for older automation.
 
 ### `-m, --message <MESSAGE>`
 
-Use the given message as the commit message. When omitted (and no `-F`/`-C`/`--no-edit`
-source is given), the editor is opened to compose the message.
+Use the given message as the commit message. May be specified multiple times:
+multiple `-m` values are concatenated as separate paragraphs separated by blank
+lines. May be combined with `--fixup <COMMIT>` or `--squash <COMMIT>` to supply
+body paragraphs after the `fixup! <subject>` / `squash! <subject>` header.
+Mutually exclusive with `-F`, `-C`, and `-c` (`LBR-CLI-002`). When omitted (and
+no `-F`/`-C`/`--no-edit` source is given), the editor is opened to compose the
+message.
 
 ```bash
 libra commit -m "Add new feature"
+libra commit -m "Title paragraph" -m "Detailed body paragraph"
 ```
 
 ### `-e, --edit`
@@ -200,8 +215,13 @@ libra commit -t .libra/commit-template.txt
 
 ### `-v, --verbose`
 
-Show the staged diff in the editor template (below a scissors line, stripped on save) or, when
-no editor is opened, on stderr. The diff never enters the commit message.
+Show the staged diff in the editor template (below a `# ------------------------ >8 ------------------------`
+scissors line, truncated and stripped on save without introducing extra trailing
+blank lines) or, when no editor is opened, on stderr. For `--amend -v`, the
+appended diff compares the staged tree against `HEAD^` (or the empty tree when
+amending a root commit), matching `libra diff --cached HEAD^`. Under
+`--cleanup=verbatim -v`, Libra still truncates at the scissors line while
+preserving the exact bytes above it. The diff never enters the commit message.
 
 Setting the `commit.verbose` config to true makes `-v` the default (an explicit `-v` on the
 command line still forces it on). The value is a Git `bool-or-int`, so `commit.verbose=2` is
@@ -210,12 +230,13 @@ level (no unstaged-diff rendering) and no `--no-verbose` to force it off for a s
 
 ```bash
 libra commit -v
+libra commit --amend -v
 libra config commit.verbose true   # make -v the default
 ```
 
 ### `--no-edit`
 
-Reuse the existing message (the `--amend` parent's, or the one from `-m`/`-F`) without opening
+Reuse the existing message (the `--amend` parent's, or the one from `-m`/`-F`/`-C`) without opening
 the editor. Conflicts with `--edit`.
 
 ```bash
@@ -223,40 +244,61 @@ libra commit --amend --no-edit
 libra commit --no-edit -m "msg"
 ```
 
-### `-F, --file <FILE>`
+### `-F, --file <FILE>` / `-F -`
 
-Read the commit message from the given file. If both `-m` and `-F` are supplied,
-`-m` takes precedence. With `--amend --no-edit`, the original commit message is
-reused instead.
+Read the commit message from `<FILE>`, or from **standard input** when `<FILE>`
+is `-` (both file paths and standard input are bounded to 16 MiB). Mutually
+exclusive with `-m`, `-C`, and `-c` (`LBR-CLI-002`). May be combined with
+`--fixup <COMMIT>` or `--squash <COMMIT>`.
+Non-conforming UTF-8 bytes and Unicode non-characters (`U+xxFFFE`, `U+xxFFFF`,
+and `U+FDD0..=U+FDEF`) are mapped byte-by-byte from Latin-1 to UTF-8 (matching
+Git's `ensure_utf8`) while emitting
+`Warning: commit message did not conform to UTF-8.` on stderr (even under
+`--json` and `--quiet`). Valid UTF-8 is stored unchanged without a warning. The
+message is cleaned according to `--cleanup` and the `commit-msg` hook still runs.
 
 ```bash
 libra commit -F message.txt
+printf 'Subject\n' | libra commit -F -
 ```
-
-### `-F <file>` / `-F -`
-
-Read the commit message from `<file>`; `-F -` reads it from **standard input**
-(Git semantics: the whole stream). The message is cleaned according to
-`--cleanup` and the `commit-msg` hook still runs.
 
 ### `-S[<keyid>]` / `--gpg-sign[=<keyid>]`
 
 Force signing with the configured signing source (the generated repository
-vault key or an imported key), even when `commit.gpgSign=false` or
-`vault.signing=false`. Signing fails if that key cannot be unlocked. Attached
-`-S<keyid>` and `--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and
-`--gpg-sign` do not consume a following separated argument (so `-S <path>`
-leaves `<path>` as a positional pathspec). When `<keyid>` is given, Libra
-selects among the repository's existing signing keys (vault-generated key and
-ADR-VG-12 imported key) by full fingerprint or 16-hex long key id
-(case-insensitive); an unknown `<keyid>` fails closed with `LBR-AUTH-001`
-instead of falling back to the default key. If combined with `--no-gpg-sign`,
-the last flag wins.
+vault key, an imported OpenPGP key, or SSH signing when `gpg.format=ssh`), even
+when `commit.gpgSign=false` or `vault.signing=false`. Signing fails closed if
+that key cannot be unlocked or configured. Attached `-S<keyid>` and
+`--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and `--gpg-sign` do not
+consume a following separated argument (so `-S <path>` leaves `<path>` as a
+positional pathspec). When `<keyid>` is given under `openpgp`, Libra selects
+among the repository's existing signing keys (vault-generated key and ADR-VG-12
+imported key) by full fingerprint or 16-hex long key id (case-insensitive); an
+unknown `<keyid>` fails closed with `LBR-AUTH-001` instead of falling back to
+the default key.
+
+`gpg.format` (read lazily via the strict `-c` → local → global → system cascade
+only when signing is active) is **case-sensitive** (matching Git): only exact
+lowercase `openpgp`, `ssh`, and `x509` are recognized. `x509` is refused with
+`LBR-UNSUPPORTED-001`, invalid casing (such as `OpEnPgP`) or unknown values
+fail closed with `LBR-CLI-002` (`invalid value for 'gpg.format': '<value>'`),
+and `ssh` routes to SSH signing without ever falling back to vault OpenPGP.
+When signing is not active, `gpg.format` is not read. If combined with
+`--no-gpg-sign`, the last flag wins.
+
+### `--long`
+
+Print the long-format status preview (matching `--dry-run` output). Like
+`--dry-run`, `--short`, and `--porcelain`, `--long` implies `--dry-run`, runs
+as read-only (`MutationClass::ReadOnly`, zero operation-log writes), and does
+not create a commit or change HEAD/index. When combined with `--short` or
+`--porcelain`, the last format flag wins.
 
 ### `--short`
 
-Print the short status preview (`A  path`, `M  path`, …). Like `--porcelain`,
-`--short` implies `--dry-run`: it does not create a commit or change HEAD/index.
+Print the short status preview (`A  path`, `M  path`, …). Like `--porcelain`
+and `--long`, `--short` implies `--dry-run`, runs as read-only, and does not
+create a commit or change HEAD/index. When combined with `--long` or
+`--porcelain`, the last format flag wins.
 
 ### `-u[=<mode>]` / `--untracked-files[=<mode>]`
 
@@ -264,17 +306,39 @@ Control untracked paths in the status preview: `no` hides them, `normal`
 collapses untracked directories (the default), and `all` lists individual
 files. A bare `-u` or `--untracked-files` means `all`; invalid modes fail.
 
-### Partial commit (`-o` / `--only`, `--pathspec-from-file`, `commit <path>`)
+### Partial commit (`<pathspec>...`, `-o` / `--only`, `-i` / `--include`, `--pathspec-from-file`)
 
-**Not implemented** — Libra commits the whole index. These spellings are
-recognised and refused with `LBR-UNSUPPORTED-001`, naming the missing feature and
-suggesting `libra add <path>` followed by `libra commit`, instead of failing as
-unknown options.
+- **`<pathspec>...` / `-o`, `--only <pathspec>...`**: build an isolated index
+  from `HEAD` plus the working-tree content (or deletion) of the matched tracked
+  paths, commit that tree, and mirror only the selected paths into the main
+  index on success (unselected staged changes stay intact). Supports preview
+  flags (`--dry-run`, `--porcelain`, `--short`, `--long`) with zero object or
+  index writes. Unmatched or untracked paths fail with `LBR-CLI-003`. Bare
+  `--only` without pathspecs is rejected with
+  `No paths with --include/--only does not make sense.` unless `--allow-empty`
+  (commits `HEAD`'s tree as an empty commit without touching the main index) or
+  `--amend` without plain `--fixup` (rewrites the commit message while keeping
+  the amended tree and main index intact) is supplied.
+- **`-i`, `--include <pathspec>...`**: stage the matched tracked paths from
+  the working tree on top of the current main index and commit both together,
+  updating the main index only after hooks and commit creation succeed.
+  Requires at least one pathspec (`No paths with --include/--only does not make sense.`)
+  and conflicts with `-o`/`--only` and `-a`/`--all` (`LBR-CLI-002`).
+- **During a merge**: partial commits are refused with
+  `cannot do a partial commit during a merge.` (`LBR-REPO-003`).
+- **`--pathspec-from-file`**: not yet implemented; refused with
+  `LBR-UNSUPPORTED-001`.
 
 ### `--amend`
 
 Replace the tip of the current branch by creating a new commit. The new commit has the same
 parent(s) as the replaced commit. Cannot amend merge commits (commits with multiple parents).
+Matching Git, `--amend` always drops the replaced commit's `gpgsig` header and
+only re-signs the replacement commit when signing is active for the current
+invocation (`-S`, `commit.gpgSign=true`, or explicit `vault.signing=true`).
+`--amend --no-edit --date=<DATE>` replaces only the author timestamp/timezone
+while preserving the replaced commit's author name and email (committer reflects
+current identity/date or `GIT_COMMITTER_*`).
 When the index tree and message are unchanged, `--amend --no-edit` still rewrites the commit
 and refreshes committer metadata; it never reports a successful amend while leaving `HEAD`
 unchanged.
@@ -286,6 +350,7 @@ replaced commit keeps its own local link rows.
 ```bash
 libra commit --amend
 libra commit --amend -m "Updated message"
+libra commit --amend --no-edit --date="1112912653 -0700"
 ```
 
 ### `--conventional`
@@ -604,18 +669,30 @@ libra commit --no-gpg-sign -m "message"
 
 ### `--fixup <COMMIT>`
 
-Create a fixup commit whose message is `fixup! <target subject>`.
+Create a fixup commit whose message starts with `fixup! <target subject>`. May
+be combined with one or more `-m` flags or `-F <FILE>` to append body
+paragraphs after a blank line (`--fixup=amend:<c>` and `--fixup=reword:<c>`
+reject `-m`). Mutually exclusive with `--squash`, `-C`, and `-c` (`LBR-CLI-002`).
 
 ```bash
 libra commit --fixup HEAD~1
+libra commit --fixup HEAD~1 -m "extra context"
 ```
 
 ### `--squash <COMMIT>`
 
-Create a squash commit whose message is `squash! <target subject>`.
+Create a squash commit whose message starts with `squash! <target subject>`.
+May be combined with `-m` (repeatable), `-F <FILE>`, `-C <COMMIT>`, or
+`-c <COMMIT>`. When `-C`/`-c` receives the exact same raw commit-spec string as
+`--squash`, only the `squash! ` prefix is prepended so the target subject is
+not duplicated (matching Git); otherwise `squash! <target subject>\n\n` is
+prepended before the body. Without `-m`/`-F`/`-C`/`--no-edit` (or whenever
+`-c` is given), the editor opens with the seeded message and writes back edited
+changes. Mutually exclusive with `--fixup` (`LBR-CLI-002`).
 
 ```bash
 libra commit --squash abc1234
+libra commit --squash abc1234 -m "why this should be squashed"
 ```
 
 ### `-C <COMMIT>`, `--reuse-message <COMMIT>`

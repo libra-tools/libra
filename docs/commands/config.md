@@ -560,6 +560,8 @@ Import an existing OpenPGP signing key from the local GnuPG home or an armored f
 
 **`libra init` already mints an active vault GPG key** (`source: generated`, with `vault.signing` left unset so commits are unsigned until opted in), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
 
+GnuPG home discovery (`import-gpg-key --list` and `--key`) resolves `gpg.program` via the strict `-c` → local → global → system cascade: an unset or blank value defaults to `"gpg"` (looked up on `$PATH`), a leading `~/` is expanded against `$HOME`, and an unreadable local or global config store fails closed with `LBR-IO-001` instead of silently falling back to `"gpg"`. Commit signing also validates `gpg.format` strictly and case-sensitively when signing is active (accepting exact lowercase `openpgp`, `ssh`, and `x509` where `x509` returns `LBR-UNSUPPORTED-001`; invalid casing or unknown values fail closed with `LBR-CLI-002`).
+
 ```bash
 libra config import-gpg-key --list                                   # discover candidates (no writes)
 libra config import-gpg-key --key ABCDEF... --replace                # adopt one by fingerprint

@@ -6231,6 +6231,10 @@ mod tests {
                 "scratch directory for commit previews",
             ),
             (
+                "switch-orphan-recovery",
+                "ephemeral rollback snapshot directory for `switch --orphan` (`CSR-18`); deleted on completion and its pre-orphan objects remain reachable via refs/reflog",
+            ),
+            (
                 "switch-orphan-staging",
                 "ephemeral same-filesystem worktree staging directory used for lossless clean `switch --orphan` rollback; holds raw worktree files and no object ids",
             ),

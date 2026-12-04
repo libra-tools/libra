@@ -103,3 +103,7 @@ flowchart TD
 `status` 对已跟踪路径执行 `has_symlink_leading_path` 语义：前导分量为符号链接即视为工作区删除，不遍历链接。
 
 `-v`/`-vv` 追加 staged / staged+unstaged diff（`c/`、`i/`、`w/` 前缀），只读。
+
+## 跟踪目录被普通文件替换时的宽容处理（CSR-13 / #714）
+
+`reconcile_df_replaced_blocked_paths` 在全部 4 个 `status` 采集入口对 `io_blocked` 进行后处理：当 `IoBlockedReason::IoError` 路径满足 `fs::symlink_metadata` 返回 `ErrorKind::NotADirectory` 且存在为普通文件的前导组件（例如已跟踪 `dir/file` 的父目录 `dir` 被普通文件替换）时，将该事件及其对应 `WorktreeReadFailed` 警告移除、将路径归入 `unstaged.deleted`（`--porcelain` 输出 ` D dir/file`），并在 `io_blocked` 清空后复位 `base_scan_blocked` / 刷新 `rename_scan_blocked`，避免误报 `LBR-IO-001`。回归：`checkout_test::tracked_dir_replaced_by_file_status_and_noop`。
