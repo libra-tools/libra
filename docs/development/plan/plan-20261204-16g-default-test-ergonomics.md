@@ -111,7 +111,7 @@ flowchart LR
 - **Release boundary:** `none`（若 `DEP-MEM16-01` 批准变更 `default` feature，须同步验证 `release.yml` 显式 `--features gui`） | **Version increment:** `none` | **Release write set:** `none`（仅构型 B 时增补 `.github/workflows/release.yml`）
 - **Current evidence:** Exp A/B 实测表明 `CARGO_BUILD_JOBS=2` 将 16 GB 限流从 `12,571,502` 次降至 `< 9,500` 次且 0 OOM；`.cargo/config.toml` 当前无 `[build] jobs` 和 `RUST_TEST_THREADS`；`tests/NEXTEST_GROUPS.sh` 当前不输出 `test-threads`。
 - **Dependencies:** `DEP-MEM16-01`（仅 `gui` default 部分；`.cargo/config.toml` 与 `nextest.toml` 并发兜底无前置卡阻塞）
-- **Write Set:** `.cargo/config.toml`、`tests/NEXTEST_GROUPS.sh`、`.config/nextest.toml`、`tests/compat/serial_registry.rs`、`AGENTS.md`（若 `DEP-MEM16-01` 选构型 B，再纳入 `Cargo.toml`、`.github/workflows/release.yml`、`.github/workflows/base.yml` 与 UI 文档）
+- **Write Set:** `.cargo/config.toml`、`tests/NEXTEST_GROUPS.sh`、`.config/nextest.toml`、`tests/compat/serial_registry.rs`、`.github/workflows/base.yml`（为高配 CI runner 显式设置 `NEXTEST_TEST_THREADS` / `RUST_TEST_THREADS`，保持本地保守、CI 激进）、`AGENTS.md`（若 `DEP-MEM16-01` 选构型 B，再纳入 `Cargo.toml`、`.github/workflows/release.yml` 与 UI 文档）
 - **Docs and compatibility impact:** 更新 `AGENTS.md` 说明默认并发与高配机/CI 覆盖方式（`CARGO_BUILD_JOBS`、`RUST_TEST_THREADS`、`--test-threads`）；不改变任何 CLI 命令或错误码（构型 B 下须确保 `libra ui --help` 与非 GUI 提示不变）。
 - **Deliverables:**
   1. 在 `.cargo/config.toml` 新增 `[build] jobs = 2` 及 `[env] RUST_TEST_THREADS = "4"`（不加 `force = true`）。
