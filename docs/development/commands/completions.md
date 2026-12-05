@@ -2,56 +2,66 @@
 
 ## 命令实现目标
 
-`libra completions <shell>` 为 `libra` CLI 生成 shell 补全脚本，对齐 Lore
-`completions` 命令与 `git completion` contrib 脚本的人体工学（`lore.md` §3.1
-Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真实子命令/参数面，无需
-手工维护补全表。纯 CLI 元命令，不读写仓库状态、不需要仓库。
+`libra completions [--bin-name <NAME>] [--dynamic] <shell>` 为 `libra` CLI 生成 shell 补全脚本，对齐 Lore `completions` 命令与 `git completion` contrib 脚本的人体工学（`lore.md` §3.1 Phase 0 编号 0.1），并按照 `docs/development/plan/plan-20260923.md` 提供「默认静态 AOT + 按需 `--dynamic` 动态只读值补全」双模式架构。脚本与动态回调均直接驱动同一份实时编译的 clap 命令树，无需手工维护第二套 CLI 解析器。
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`intentionally-different`。Git 无 `git completions` 子命令（补全脚本
-  在 `contrib/completion` 手动 source）；Libra 直接把生成器暴露为一级命令。
-- 已支持：`completions [--bin-name <NAME>] <shell>`，`<shell>` ∈ `bash|zsh|fish|powershell|elvish`
-  （`clap_complete::Shell`）；`--bin-name` 默认 `libra`，仅接受 1..=64 位 shell 安全 ASCII 字符（`A-Z`/`a-z`/`0-9`/`_`/`-` 且不以 `-` 开头，支持 `lba` 等二进制别名）；`--json`/`--machine` 仍保持 `{ shell, script }` 输出契约。
+- 兼容级别：`intentionally-different`。Git 无 `git completions` 子命令（补全脚本在 `contrib/completion` 手动 source）；Libra 直接把生成器暴露为一级命令。
+- 已支持：`completions [--bin-name <NAME>] [--dynamic] <shell>`，`<shell>` ∈ `bash|zsh|fish|powershell|elvish`（`clap_complete::Shell`）；`--bin-name` 默认 `libra`，仅接受 1..=64 位 shell 安全 ASCII 字符（`A-Z`/`a-z`/`0-9`/`_`/`-` 且不以 `-` 开头，支持 `lba` 等二进制别名）；默认保持静态 AOT 行为，`--dynamic` 输出按需动态注册脚本；`--json`/`--machine` 在两种模式下均保持 `{ shell, script }` 输出契约。
 - 未知/缺省 shell 或非法 `--bin-name` → clap usage error（Git 风格退出码 129）。
 
 ## 设计方案
 
-- 入口与分发：`src/cli.rs::Commands::Completions` → `command::completions::execute_safe`。
-  分发处传入 `Cli::command()`（clap 根命令），使 completions 模块与私有 `Cli`
-  结构体解耦。
-- preflight：列入 `command_preflight` 的 `CommandPreflight::none()` 组——不做
-  hash-kind preflight、不需要仓库。
-- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `validate_bin_name` / `build_static_completion_command` / `generate_static_script` / `generate_static_script_for_bin`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`StaticMetadataHint::{Grammar, FixedValues, FilePath, DirPath}`、`SECRET_EXCLUDED_ARG_KEYS` / `CREATION_NAME_ARG_KEYS` / `NON_PATH_EXCLUDED_ARG_KEYS` 排除守卫、`validate_registrations` 未知键/布尔标志/禁止附加 fail-closed 覆盖守卫、`apply_static_metadata` 仅面向补全命令树附加 `PossibleValuesParser` 与 `clap::ValueHint::{FilePath, DirPath}`、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
-- 生成：`internal::completion::generate_static_script_for_bin(args.shell, cmd, &args.bin_name)` 先通过 `validate_bin_name` 校验二进制名称（1..=64 位 ASCII 字母/数字/`_`/`-`、不以 `-` 开头），再校验静态元数据注册键与实时 clap 命令树一致并在补全命令树副本上附加经消费端 handler 核实的编译期固定候选值与静态文件/目录路径提示（`FilePath` / `DirPath`），最后调用 `clap_complete::generate(shell, &mut cmd, bin_name, &mut buf)`；默认 `bin_name` 恒为 `libra`（与 crate 名无关），指定 `--bin-name lba` 时注册 `lba`；不改变任何运行时 CLI 参数解析行为，拒绝为密钥或新建名称参数附加固定枚举，拒绝为 revision/自由文本或布尔标志附加路径提示。
-- 输出契约：默认把脚本原样写 stdout（不加/删尾换行，便于重定向或 `eval`）；
-  `--json`/`--machine` 走 `emit_json_data("completions", { shell, script })`。
-- 底层操作对象：无。不触碰对象库/index/refs/SQLite/网络。
+- 入口与分发：
+  - 脚本生成：`src/cli.rs::Commands::Completions` → `command::completions::execute_safe`，传入 `Cli::command()`，使 completions 模块与私有 `Cli` 结构体解耦。`command_preflight` 列入 `CommandPreflight::none()` 组——不做 hash-kind preflight、不需要仓库。
+  - 动态回调拦截：`src/main.rs` 在安装 broken-pipe hook、初始化 tracing/trace2、自动升级恢复、数据库迁移、hooks 或 command preflight **之前**调用 `libra::internal::completion::maybe_run_dynamic_completion()`。仅当环境变量 `COMPLETE` 为受支持的 5 种 shell 之一时进入动态协议；未设置 `COMPLETE` 时 100% 保持正常 CLI 路径不变。
+- 源码分层：
+  - `src/internal/completion/mod.rs`：静态生成（`validate_bin_name`、`build_static_completion_command`、`generate_static_script_for_bin`）、动态注册脚本生成（`generate_dynamic_registration_script_for_bin`，基于 `clap_complete::CompleteEnv::with_factory`）、动态命令树构建（`build_dynamic_completion_command`，在静态元数据之上挂载 `ArgValueCompleter` 与补全专用隐藏 `--git-dir`/`--work-tree` 根参数）以及 250 ms 进程级有界工作线程拦截器（`maybe_run_dynamic_completion`）。
+  - `src/internal/completion/static_metadata.rs`：静态元数据边界（`StaticMetadataHint::{Grammar, FixedValues, FilePath, DirPath}`）、排除守卫（`SECRET_EXCLUDED_ARG_KEYS`、`CREATION_NAME_ARG_KEYS`、`NON_PATH_EXCLUDED_ARG_KEYS`）、fail-closed 覆盖校验（`validate_registrations`）与命令树收集器。
+  - `src/internal/completion/context.rs`：严格只读上下文（`CompletionContext`），负责：
+    - 按 `-C`、`--git-dir`、`--work-tree`、`--bare`、`GIT_DIR`、`GIT_WORK_TREE` 与 linked-worktree 规则只读发现仓库；
+    - 复用实时 clap 命令树解析光标前同级选项与位置参数；
+    - 严格只读打开 SQLite（`read_only(true)`、`create_if_missing(false)`、25 ms `busy_timeout` 与 `schema_versions` 检查，遇到未知/未来 schema 版本 fail closed）与 Redb（`redb::ReadOnlyDatabase` 与 `storage-format.json` schema 版本检查）；
+    - 全局配置只读路径解析（直接复用 `config::global_config_resolution()`，绝不触发 `global_migration`）；
+    - 100 ms provider 超时、250 ms 进程超时、SQL `LIKE` 元字符转义与字面前缀过滤后 500 条确定性上限。
+  - `src/internal/completion/registry.rs`：所有动态提供者注册表（`registered_dynamic_entries()`）、创建目标排除守卫（`DYNAMIC_EXCLUDED_ARG_KEYS`）、fail-closed 校验（`validate_dynamic_registrations`）及 `ArgValueCompleter` 挂载（`apply_dynamic_completers`）。
+  - `src/internal/completion/providers/`（11 个只读领域提供者）：
+    - `refs.rs`（CP-07/08）：全 CLI tree 引用/版本消费者（按命令区分分支/标签/远端跟踪/特殊引用/notes/reflog/范围表达式，歧义短引用规范展开，排除创建目标）。
+    - `remotes.rs`（CP-09）：已配置远端与本地 refspec 组件（无网络、无凭据 URL、legacy 全局配置字节不变）。
+    - `worktrees.rs`（CP-10）：已注册工作树名称与路径（按 lock/unlock/remove/move/repair/doctor/umount 过滤，支持含空格路径与 linked-worktree 作用域）。
+    - `stash.rs`（CP-11）：直接有界只读解析 `<common_storage>/logs/refs/stash`（不获取 `stash-stack.lock`，不泄露文件内容或自定义消息）。
+    - `agents.rs`（CP-12）：区分受支持/已启用/已观测/可导入/可启动/skill/RPC agent 选择器（零外部二进制执行）。
+    - `sessions.rs`（CP-13）：按工作树作用域与生命周期过滤捕获会话及 JSONL 会话目录（输出完整 ID，不泄露对话或提示词）。
+    - `checkpoints.rs`（CP-14）：按可见性与 rewind 资格列出检查点 ID（零物化/导出，不泄露描述或转录载荷）。
+    - `workspaces.rs`（CP-15）：区分 `agent workspace show`（当前 `repo_id` 作用域）与 `worktree doctor`（跨 `repo_id` 诊断作用域），零修复/收养写入。
+    - `automation.rs`（CP-16）：从作用域 `automations.toml`（linked-worktree 整文件覆盖优先）读取规则名（配置畸形时返回空，零执行）。
+    - `operations.rs`（CP-17）：按最新优先顺序输出 `@{N}` 与完整 `op_id`（不反序列化快照载荷，不触发恢复）。
+    - `layers.rs`（CP-18）：按工作树作用域列出已注册 layer 名称，保持 `layer add <name>` 为新建参数与 `--source` 文件路径提示。
+- 输出契约：默认把脚本原样写 stdout；`--json`/`--machine` 走 `emit_json_data("completions", { shell, script })`；动态回调异常/超时/无数据时均以退出码 `0` 与空 stderr 返回空候选。
 
 ## 实现历史
 
-- 2026-07-02（`lore.md` Phase 0 / 0.1）：Lore→Libra 能力差距补齐计划首个落地项；
-  新增 `clap_complete` 依赖；独立 PR。
-- 2026-12-01（`plan-20260923.md` CP-05）：在 `install.sh`（`print_completion_guidance`）与 `install.ps1`（`Write-CompletionGuidance`）安装成功/已安装分支打印各 shell 静态 AOT 补全安装指引及 `--bin-name lba` 别名指引，保持 Windows PowerShell 与 POSIX 语法分离，绝不自动写入任何补全或 shell 启动文件。回归：`tests/command/completions_test.rs::completions_install_guidance_*` 与 `compat_install_alias`。
+- 2026-07-02（`lore.md` Phase 0 / 0.1）：Lore→Libra 能力差距补齐计划首个落地项；新增 `clap_complete` 依赖。
+- 2026-11-30 ~ 2026-12-01（`plan-20260923.md` CP-00..05）：落地静态元数据边界（`static_metadata.rs`）、编译期固定值与文件/目录路径提示、`--bin-name` 别名支持，以及 `install.sh` / `install.ps1` 静态补全指引。
+- 2026-12-05（`plan-20260923.md` CP-07..19）：启用 `clap_complete` `unstable-dynamic` 特性，新增 `--dynamic` 开关与 `src/main.rs` 早期 `COMPLETE=<shell>` 拦截器，建成支持 SQLite 与纯 Redb 双后端的严格只读 `context.rs`、`registry.rs` 与 11 个领域提供者（`providers/{refs,remotes,worktrees,stash,agents,sessions,checkpoints,workspaces,automation,operations,layers}.rs`），并对账覆盖台账 `plan-20260923-coverage.tsv`。
 
 ## 当前状态
 
-- 公开状态：已公开（`Commands::Completions`）。
-- 依赖：新增 `clap_complete = "4.6.6"`（与 `clap 4.6` 对齐）。
-- 测试：`tests/command/completions_test.rs`（各 shell 生成非空脚本、bash 脚本
-  含 `libra`、`--json` 信封、未知 shell 退出码 129、仓库外可运行）+
-  `completions.rs` 单测（bash 脚本含 binary、五种 shell 均非空）。
-- 用户文档：`docs/commands/completions.md`。
+- 公开状态：已公开（`Commands::Completions`），静态 AOT 默认不变，动态补全通过 `--dynamic` 按需启用。
+- 依赖：`clap_complete = { version = "4.6.6", features = ["unstable-dynamic"] }`（与 `clap 4.6` 对齐）。
+- 测试：`src/internal/completion/` 单元测试 + `tests/command/completions_test.rs`（静态语法/固定值/路径/别名/安装指引 + 全部 12 组动态提供者与零写入/超时/大仓性能测试 + 覆盖台账对账守卫），覆盖 SQLite 与纯 Redb 双后端以及 GNU bash 5.3.20 / PowerShell 7.7.0 真 shell 行为回归与 5-shell `COMPLETE=<shell>` 协议验证。
+- 用户文档：`docs/commands/completions.md`、`docs/commands/zh-CN/completions.md`。
 
 ## 还未实现的功能
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| shell 覆盖 | nushell 等 clap_complete 生态外 shell | 仅覆盖 clap_complete 内置五种；有需求再评估 `clap_complete_nushell`。 |
-| 动态补全 | 运行时值补全（分支名/远端名等） | 延后；当前为静态语法补全，与 Git contrib 脚本一致。 |
+| shell 覆盖 | nushell 等 clap_complete 生态外 shell | 仅覆盖 clap_complete 内置五种（`DEFER-CP-01`）；有需求再评估 `clap_complete_nushell`。 |
+| 远端网络补全 | 实时查询远端分支/云端对象 | 明确列为非目标（`DEFER-CP-02`）；补全保持纯本地只读与有界延迟。 |
 
 ## 维护要求
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
-- 新增/改名任何子命令或参数会自动反映到补全脚本；无需手工同步补全表。
+- 新增/改名/移除子命令或参数时，必须同步检查 `static_metadata.rs`、`registry.rs` 与 `docs/development/plan/plan-20260923-coverage.tsv`（回归守卫会在编译命令树与台账不一致时失败）。
 - 分发处必须传入 `Cli::command()`，不得在模块内重建命令树。
+- 任何动态提供者绝不允许产生持久化写入、触发数据库迁移、执行外部二进制或突破 100 ms / 250 ms 有界超时。

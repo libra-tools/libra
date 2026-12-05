@@ -407,7 +407,8 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
-        .env(LIBRA_TEST_ENV, "1");
+        .env(LIBRA_TEST_ENV, "1")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
     if let Some(llvm_profile_file) = llvm_profile_file {
         // Preserve the llvm-cov profile target for child CLI processes so they
         // do not fall back to writing `default.profraw` inside the temp repo.

@@ -10176,6 +10176,7 @@ fn cln08_last_negative_wins() {
 // URM-05: clone setup remote HEAD error propagation (zero writes on corrupt)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn urm05_corrupt_remote_head_error() {
     use libra::{

@@ -4822,7 +4822,7 @@ mod tests {
         let repo_id = ensure_repo_id().await;
         let frozen_a = index_local_object(b"pi-09 frozen a\n").await;
         let frozen_b = index_local_object(b"pi-09 frozen b\n").await;
-        insert_branch_ref("refs/heads/frozen").await;
+        insert_branch_ref("frozen").await;
         ConfigKv::set("cloud.name", "pi09-frozen-name", false)
             .await
             .expect("set cloud.name");
@@ -4833,7 +4833,7 @@ mod tests {
             after_freeze: Some(recording_hook(seen.clone(), || {
                 Box::pin(async {
                     index_local_object(b"pi-09 late\n").await;
-                    insert_branch_ref("refs/heads/late").await;
+                    insert_branch_ref("late").await;
                     ConfigKv::set("cloud.name", "pi09-late-name", false)
                         .await
                         .expect("change cloud.name after the freeze");
@@ -4871,9 +4871,9 @@ mod tests {
         );
         let metadata = String::from_utf8(remote.get_metadata().await.expect("read metadata"))
             .expect("utf-8 metadata");
-        assert!(metadata.contains("refs/heads/frozen"), "{metadata}");
+        assert!(metadata.contains("\"frozen\""), "{metadata}");
         assert!(
-            !metadata.contains("refs/heads/late"),
+            !metadata.contains("\"late\""),
             "a ref written after the freeze must wait for the next sync: {metadata}"
         );
 
@@ -6202,7 +6202,7 @@ mod tests {
 
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..30 {
-            insert_branch_ref(&format!("refs/heads/pi-09-ref-{n:02}")).await;
+            insert_branch_ref(&format!("pi-09-ref-{n:02}")).await;
         }
         let db_path = util::storage_path().join(util::DATABASE);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6226,10 +6226,7 @@ mod tests {
                     )
                     .await
                     .expect("open a second connection");
-                    let name = format!(
-                        "refs/heads/pi-09-concurrent-{}",
-                        recorded.lock().unwrap().len()
-                    );
+                    let name = format!("pi-09-concurrent-{}", recorded.lock().unwrap().len());
                     let result = reference::ActiveModel {
                         name: Set(Some(name.clone())),
                         kind: Set(ConfigKind::Branch),
@@ -6290,7 +6287,7 @@ mod tests {
             .filter_map(|row| row["name"].as_str())
             .collect();
         for n in 0..30 {
-            let name = format!("refs/heads/pi-09-ref-{n:02}");
+            let name = format!("pi-09-ref-{n:02}");
             assert!(names.contains(&name.as_str()), "{name} missing: {names:?}");
         }
         for name in writes.iter().flatten() {
@@ -6305,7 +6302,7 @@ mod tests {
         let _repo = enter_isolated_libra_repo().await;
         index_local_object(b"pi-09 ref churn object\n").await;
         for n in 0..3 {
-            insert_branch_ref(&format!("refs/heads/pi-09-churn-{n}")).await;
+            insert_branch_ref(&format!("pi-09-churn-{n}")).await;
         }
         let inserted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = inserted.clone();
@@ -6319,7 +6316,7 @@ mod tests {
                 let counter = counter.clone();
                 Box::pin(async move {
                     let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    insert_branch_ref(&format!("refs/heads/pi-09-churn-writer-{n}")).await;
+                    insert_branch_ref(&format!("pi-09-churn-writer-{n}")).await;
                 })
             })),
             ..Default::default()
@@ -7422,7 +7419,7 @@ mod tests {
                 } else {
                     format!("{failure} (no objects)")
                 };
-                insert_branch_ref("refs/heads/pi-28").await;
+                insert_branch_ref("pi-28").await;
                 let pending = {
                     use sea_orm::PaginatorTrait;
                     object_index::Entity::find()
@@ -7696,7 +7693,7 @@ mod tests {
 
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..25 {
-            insert_branch_ref(&format!("refs/heads/pi-27-stream-{n:02}")).await;
+            insert_branch_ref(&format!("pi-27-stream-{n:02}")).await;
         }
         let total = reference::Entity::find()
             .count(&db::get_db_conn_instance().await)
@@ -7766,15 +7763,10 @@ mod tests {
         // a remote/local split of one name, a tag, and two detached HEADs of
         // linked worktrees that tie on the sort key (inserted out of
         // worktree order, so only the id breaks the tie).
-        for name in [
-            "refs/heads/b",
-            "refs/heads/a",
-            "refs/heads/a/b",
-            "refs/heads/B",
-        ] {
+        for name in ["b", "a", "a/b", "B"] {
             insert_branch_ref(name).await;
         }
-        insert_branch_ref("refs/heads/\u{e9}t\u{e9}").await;
+        insert_branch_ref("\u{e9}t\u{e9}").await;
         insert_ref_row(Some("main"), ConfigKind::Branch, Some("upstream"), None).await;
         insert_ref_row(Some("main"), ConfigKind::Branch, Some("origin"), None).await;
         insert_ref_row(Some("v1.0"), ConfigKind::Tag, None, None).await;
@@ -7900,7 +7892,7 @@ mod tests {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|elapsed| elapsed.as_nanos())
                         .unwrap_or_default();
-                    insert_branch_ref(&format!("refs/heads/pi-27-churn-{n}")).await;
+                    insert_branch_ref(&format!("pi-27-churn-{n}")).await;
                 })
             })),
             ..Default::default()
@@ -7932,7 +7924,7 @@ mod tests {
         for window in ["mark", "copy setup"] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..4 {
-                insert_branch_ref(&format!("refs/heads/pi-27-setup-{n}")).await;
+                insert_branch_ref(&format!("pi-27-setup-{n}")).await;
             }
             let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded = attempts.clone();
@@ -7978,7 +7970,7 @@ mod tests {
         // the missing table, and that is retried like any other change.
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..10 {
-            insert_branch_ref(&format!("refs/heads/pi-27-replaced-{n}")).await;
+            insert_branch_ref(&format!("pi-27-replaced-{n}")).await;
         }
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = attempts.clone();
@@ -8050,7 +8042,7 @@ mod tests {
         // so the next sync uploads the metadata again instead of skipping on
         // a stale hash.
         let _repo = enter_isolated_libra_repo().await;
-        insert_branch_ref("refs/heads/pi-27-hash").await;
+        insert_branch_ref("pi-27-hash").await;
         ConfigKv::set("cloud.metadata_hash", "1", false)
             .await
             .expect("store an old hash");
@@ -8109,7 +8101,7 @@ mod tests {
         for (case, change) in [("truncated", -1i64), ("extended", 1), ("rewritten", 0)] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..3 {
-                insert_branch_ref(&format!("refs/heads/pi-27-length-{n}")).await;
+                insert_branch_ref(&format!("pi-27-length-{n}")).await;
             }
             let tuning = super::snapshot::SnapshotTuning {
                 after_freeze: Some(Arc::new(move |dir| {
@@ -8160,7 +8152,7 @@ mod tests {
         for chunk in [None, Some(16)] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..3 {
-                insert_branch_ref(&format!("refs/heads/pi-27-late-{n}")).await;
+                insert_branch_ref(&format!("pi-27-late-{n}")).await;
             }
             let tuning = super::snapshot::SnapshotTuning {
                 metadata_chunk_size: chunk,

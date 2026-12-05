@@ -2365,9 +2365,15 @@ async fn stale_hook_repo() -> (HookRepo, StaleSchemaFixture) {
     let repo = HookRepo::init();
     let migrations = builtin_migrations();
     let migration = |name| migrations.iter().find(|m| m.name == name).expect(name);
+    let ns_ref = migration("namespace_reference");
+    let sym_ref = migration("symbolic_reference");
     let newest = migration("agent_session_commit");
     let layout = migration("worktree_layout_capability");
-    assert!(newest.down.is_none() && layout.down.is_none());
+    assert!(ns_ref.down.is_none() && newest.down.is_none() && layout.down.is_none());
+    assert!(
+        newest.version < sym_ref.version && sym_ref.version < ns_ref.version,
+        "reversible migrations (including symbolic_reference) sit between agent_session_commit and namespace_reference"
+    );
     let previous = migration("memory_path_search").version;
     let runner = builtin_runner().expect("built-in migration registry");
     let conn = repo.db().await;
@@ -2377,12 +2383,39 @@ async fn stale_hook_repo() -> (HookRepo, StaleSchemaFixture) {
         "fixture precondition: init writes the current schema"
     );
     let current = physical_repository_schema(&conn).await;
-    // `rollback_to` refuses any irreversible migration in its range, so the
-    // reversible migrations above the forward-only pair go first.
+    // `rollback_to` refuses any irreversible migration in its range, so roll back
+    // the reversible migrations above each forward-only barrier step-by-step on
+    // this empty disposable repository:
+    //   1. Roll back reversible migrations above `namespace_reference` (2026120102).
+    //   2. Drop disposable empty `namespace_reference` and its receipt, leaving
+    //      `symbolic_reference` (2026120101) as the current schema version.
+    //   3. Roll back the reversible migrations between `agent_session_commit`
+    //      (2026102201) and `symbolic_reference` (2026120101).
     runner
-        .rollback_to(&conn, newest.version)
+        .rollback_to(&conn, ns_ref.version)
         .await
-        .expect("roll the newest reversible migrations back");
+        .expect("roll back reversible migrations above namespace_reference");
+    assert_eq!(
+        max_repository_schema_receipt(&conn).await,
+        Some(ns_ref.version)
+    );
+    conn.execute_unprepared("DROP TABLE namespace_reference")
+        .await
+        .expect("remove disposable empty namespace_reference table");
+    conn.execute_unprepared(&format!(
+        "DELETE FROM schema_versions WHERE version = {}",
+        ns_ref.version
+    ))
+    .await
+    .expect("remove disposable namespace_reference receipt");
+    assert_eq!(
+        max_repository_schema_receipt(&conn).await,
+        Some(sym_ref.version),
+        "after clearing namespace_reference, symbolic_reference (2026120101) is the highest remaining receipt"
+    );
+    runner.rollback_to(&conn, newest.version).await.expect(
+        "roll back reversible migrations (2026103001..2026120101) down to agent_session_commit",
+    );
     assert_eq!(
         max_repository_schema_receipt(&conn).await,
         Some(newest.version)

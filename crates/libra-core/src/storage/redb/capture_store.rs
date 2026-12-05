@@ -16,7 +16,7 @@
 //! (`ADR-RB-03` #3, `ADR-RB-04` #4).
 
 use std::{
-    collections::{BTreeSet, BinaryHeap},
+    collections::{BTreeSet, BinaryHeap, HashSet},
     fmt, fs, io,
     ops::Bound,
     path::{Path, PathBuf},
@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[cfg(unix)]
 use std::{
@@ -3329,6 +3329,342 @@ impl RedbCaptureStore {
             RedbCaptureHandle::ReadOnly(db) => {
                 begin_checked_read(db.as_ref(), DatabaseRole::Capture)
             }
+        }
+    }
+
+    /// Synchronously list captured sessions matching `prefix` and `predicate` inside a
+    /// `META_SCHEMA`-checked read transaction without spawning a blocking worker.
+    ///
+    /// When `exclude_tombstones` is `true`, uses `IMPORT_TOMBSTONES_BY_SESSION_TABLE` in O(log N)
+    /// per candidate (or fails closed via deadline-checked fallback on legacy pre-index DBs);
+    /// any tombstone read error returns `Err` rather than failing open.
+    /// Returns `Ok(None)` if `deadline` expires before `limit` eligible sessions are gathered.
+    pub fn list_sessions_matching_bounded_sync(
+        &self,
+        prefix: &str,
+        exclude_tombstones: bool,
+        limit: usize,
+        deadline: Instant,
+        mut predicate: impl FnMut(&AgentSessionRecord) -> bool,
+    ) -> StorageResult<Option<Vec<AgentSessionRecord>>> {
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let rtx = self.begin_checked_read_tx()?;
+        let sessions = rtx
+            .open_table(AGENT_SESSION_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
+
+        // Prepare fail-closed tombstone check when `exclude_tombstones` is requested.
+        let tombstone_index = if exclude_tombstones {
+            match rtx.open_table(IMPORT_TOMBSTONES_BY_SESSION_TABLE) {
+                Ok(tbl) => Some(tbl),
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(e) => return Err(map_redb_table_err(e, "open import_tombstones_by_session")),
+            }
+        } else {
+            None
+        };
+        let mut legacy_tombstones: Option<HashSet<String>> = None;
+        if exclude_tombstones && tombstone_index.is_none() {
+            let tbl = match rtx.open_table(AGENT_IMPORT_TOMBSTONE_TABLE) {
+                Ok(tbl) => tbl,
+                Err(redb::TableError::TableDoesNotExist(_)) => {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail:
+                            "missing required agent_import_tombstone table in redb capture store"
+                                .to_string(),
+                    });
+                }
+                Err(e) => return Err(map_redb_table_err(e, "open agent_import_tombstone")),
+            };
+            let mut set = HashSet::new();
+            for entry in tbl
+                .iter()
+                .map_err(|e| map_redb_storage_err(e, "iter legacy agent_import_tombstone"))?
+            {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (_, v) = entry
+                    .map_err(|e| map_redb_storage_err(e, "read legacy agent_import_tombstone"))?;
+                let row: AgentImportTombstoneRecord = dec(v.value())?;
+                set.insert(row.erased_session_id);
+            }
+            legacy_tombstones = Some(set);
+        }
+
+        let is_tombstoned = |sid: &str| -> StorageResult<bool> {
+            if !exclude_tombstones {
+                return Ok(false);
+            }
+            if let Some(ref idx) = tombstone_index {
+                return Ok(idx
+                    .get(sid)
+                    .map_err(|e| map_redb_storage_err(e, "lookup import_tombstones_by_session"))?
+                    .is_some());
+            }
+            Ok(legacy_tombstones
+                .as_ref()
+                .is_some_and(|set| set.contains(sid)))
+        };
+
+        let mut out = Vec::with_capacity(limit.min(64));
+        if !prefix.is_empty() {
+            let iter = sessions
+                .range(prefix..)
+                .map_err(|e| map_redb_storage_err(e, "range agent_session prefix"))?;
+            for entry in iter {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, v) =
+                    entry.map_err(|e| map_redb_storage_err(e, "read agent_session prefix"))?;
+                let sid = k.value();
+                if !sid.starts_with(prefix) {
+                    break;
+                }
+                if is_tombstoned(sid)? {
+                    continue;
+                }
+                let stored: StoredAgentSessionRecord = dec(v.value())?;
+                let rec = stored.try_into_session_record()?;
+                if predicate(&rec) {
+                    out.push(rec);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        let by_time = rtx
+            .open_table(SESSIONS_BY_TIME_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open sessions_by_time"))?;
+        let iter = by_time
+            .range(..)
+            .map_err(|e| map_redb_storage_err(e, "iter sessions_by_time"))?;
+        for entry in iter {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let (k, _) = entry.map_err(|e| map_redb_storage_err(e, "read sessions_by_time"))?;
+            let sid = k.value().1;
+            if is_tombstoned(sid)? {
+                continue;
+            }
+            let Some(raw) = sessions
+                .get(sid)
+                .map_err(|e| map_redb_storage_err(e, "get session from time index"))?
+            else {
+                continue;
+            };
+            let stored: StoredAgentSessionRecord = dec(raw.value())?;
+            let rec = stored.try_into_session_record()?;
+            if predicate(&rec) {
+                out.push(rec);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Synchronously list captured checkpoints matching `prefix` and `predicate` inside a
+    /// `META_SCHEMA`-checked read transaction without spawning a blocking worker.
+    ///
+    /// Applies `prefix` and `predicate` before counting toward `limit` so ineligible rows never
+    /// starve eligible candidates. Returns `Ok(None)` if `deadline` expires.
+    pub fn list_checkpoints_matching_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+        mut predicate: impl FnMut(&AgentCheckpointRecord) -> bool,
+    ) -> StorageResult<Option<Vec<AgentCheckpointRecord>>> {
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let rtx = self.begin_checked_read_tx()?;
+        let cps = rtx
+            .open_table(AGENT_CHECKPOINT_TABLE)
+            .map_err(|e| map_redb_table_err(e, "open agent_checkpoint"))?;
+
+        let mut out = Vec::with_capacity(limit.min(64));
+        if !prefix.is_empty() {
+            let iter = cps
+                .range(prefix..)
+                .map_err(|e| map_redb_storage_err(e, "range agent_checkpoint prefix"))?;
+            for entry in iter {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, v) =
+                    entry.map_err(|e| map_redb_storage_err(e, "read agent_checkpoint prefix"))?;
+                let cp_id = k.value();
+                if !cp_id.starts_with(prefix) {
+                    break;
+                }
+                let rec: AgentCheckpointRecord = dec(v.value())?;
+                if predicate(&rec) {
+                    out.push(rec);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        match rtx.open_table(CHECKPOINTS_BY_TIME_TABLE) {
+            Ok(by_time) => {
+                let iter = by_time
+                    .range(..)
+                    .map_err(|e| map_redb_storage_err(e, "iter checkpoints_by_time"))?;
+                for entry in iter {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) =
+                        entry.map_err(|e| map_redb_storage_err(e, "read checkpoints_by_time"))?;
+                    let cp_id = k.value().1;
+                    let Some(raw) = cps
+                        .get(cp_id)
+                        .map_err(|e| map_redb_storage_err(e, "get checkpoint from time index"))?
+                    else {
+                        continue;
+                    };
+                    let rec: AgentCheckpointRecord = dec(raw.value())?;
+                    if predicate(&rec) {
+                        out.push(rec);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                let iter = cps
+                    .iter()
+                    .map_err(|e| map_redb_storage_err(e, "iter agent_checkpoint fallback"))?;
+                for entry in iter {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (_, v) = entry
+                        .map_err(|e| map_redb_storage_err(e, "read agent_checkpoint fallback"))?;
+                    let rec: AgentCheckpointRecord = dec(v.value())?;
+                    if predicate(&rec) {
+                        out.push(rec);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(map_redb_table_err(e, "open checkpoints_by_time")),
+        }
+        Ok(Some(out))
+    }
+
+    /// Synchronously list distinct `agent_kind` values observed in `agent_session` by jumping
+    /// between distinct agent partitions in `SESSIONS_BY_AGENT_TIME_TABLE` (O(distinct * log N))
+    /// with cooperative deadline checks and zero `spawn_blocking`.
+    pub fn list_distinct_session_agents_bounded_sync(
+        &self,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<String>>> {
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let rtx = self.begin_checked_read_tx()?;
+        match rtx.open_table(SESSIONS_BY_AGENT_TIME_TABLE) {
+            Ok(by_agent) => {
+                let mut out = Vec::new();
+                let mut cursor: Option<String> = None;
+                while out.len() < limit {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let next_agent = match cursor.as_deref() {
+                        None => {
+                            let mut iter = by_agent.range(("", 0u64, "")..).map_err(|e| {
+                                map_redb_storage_err(e, "range sessions_by_agent_time")
+                            })?;
+                            match iter.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|e| {
+                                        map_redb_storage_err(e, "read sessions_by_agent_time")
+                                    })?;
+                                    Some(k.value().0.to_string())
+                                }
+                                None => None,
+                            }
+                        }
+                        Some(prev) => {
+                            let start = format!("{prev}\0");
+                            let mut iter =
+                                by_agent.range((start.as_str(), 0u64, "")..).map_err(|e| {
+                                    map_redb_storage_err(e, "jump sessions_by_agent_time")
+                                })?;
+                            match iter.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|e| {
+                                        map_redb_storage_err(
+                                            e,
+                                            "read jumped sessions_by_agent_time",
+                                        )
+                                    })?;
+                                    Some(k.value().0.to_string())
+                                }
+                                None => None,
+                            }
+                        }
+                    };
+                    let Some(agent) = next_agent else {
+                        break;
+                    };
+                    out.push(agent.clone());
+                    cursor = Some(agent);
+                }
+                Ok(Some(out))
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                let sessions = rtx
+                    .open_table(AGENT_SESSION_TABLE)
+                    .map_err(|e| map_redb_table_err(e, "open agent_session"))?;
+                let mut set = BTreeSet::new();
+                for entry in sessions
+                    .iter()
+                    .map_err(|e| map_redb_storage_err(e, "iter agent_session agents"))?
+                {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (_, v) =
+                        entry.map_err(|e| map_redb_storage_err(e, "read agent_session agents"))?;
+                    let stored: StoredAgentSessionRecord = dec(v.value())?;
+                    let rec = stored.try_into_session_record()?;
+                    set.insert(rec.agent_kind.as_str().to_string());
+                    if set.len() >= limit {
+                        break;
+                    }
+                }
+                Ok(Some(set.into_iter().collect()))
+            }
+            Err(e) => Err(map_redb_table_err(e, "open sessions_by_agent_time")),
         }
     }
 

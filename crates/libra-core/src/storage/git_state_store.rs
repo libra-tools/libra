@@ -42,7 +42,9 @@ pub mod redb;
 pub mod sqlite;
 
 #[cfg(feature = "storage-redb")]
-pub use redb::RedbGitStateStore;
+pub use redb::{
+    RedbCompletionLayerRow, RedbCompletionOpFilter, RedbCompletionOpHistory, RedbGitStateStore,
+};
 #[cfg(feature = "storage-sqlite")]
 pub use sqlite::SqliteGitStateStore;
 
@@ -170,6 +172,16 @@ pub const WORKSPACES_BY_REPO_INDEX_NAME: &str = "workspaces_by_repo";
 /// Canonical same-transaction redb secondary index name for `workspace_record`
 /// lookups ordered by `(repo_id, state, workspace_id)` ASC.
 pub const WORKSPACES_BY_REPO_STATE_INDEX_NAME: &str = "workspaces_by_repo_state";
+
+/// Canonical same-transaction redb secondary index name for `operation` lookups
+/// ordered by `(repo_id, has_end_ts, end_ts, start_ts, op_id)` so reverse scans yield
+/// canonical `(end_ts DESC, start_ts DESC, op_id DESC)` in O(limit * log N).
+pub const OPERATIONS_BY_REPO_TIME_INDEX_NAME: &str = "operations_by_repo_time";
+
+/// Canonical same-transaction redb secondary index name for `layer_path` lookups
+/// ordered by `(worktree_id, layer_name, path)` ASC so distinct materialized layer names
+/// jump in O(distinct_layers * log N).
+pub const LAYER_PATHS_BY_LAYER_INDEX_NAME: &str = "layer_paths_by_layer";
 
 /// Returns the deduplicated, lexicographically sorted manifest of all 61 active
 /// persistent Repository source tables across `ConfigStore`, `GitStore`, and
@@ -5656,6 +5668,8 @@ mod tests {
             "git_state_sequences",
             WORKSPACES_BY_REPO_INDEX_NAME,
             WORKSPACES_BY_REPO_STATE_INDEX_NAME,
+            OPERATIONS_BY_REPO_TIME_INDEX_NAME,
+            LAYER_PATHS_BY_LAYER_INDEX_NAME,
             MEMORY_BY_PATH_INDEX_NAME,
         ] {
             assert!(
@@ -5794,6 +5808,8 @@ mod tests {
                 "git_state_sequences",
                 WORKSPACES_BY_REPO_INDEX_NAME,
                 WORKSPACES_BY_REPO_STATE_INDEX_NAME,
+                OPERATIONS_BY_REPO_TIME_INDEX_NAME,
+                LAYER_PATHS_BY_LAYER_INDEX_NAME,
                 MEMORY_BY_PATH_INDEX_NAME,
             ]
             .into_iter()

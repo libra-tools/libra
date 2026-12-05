@@ -107,8 +107,6 @@ pub use cross_store::{
     reconcile_pending_intents, snapshot_consistent_read_only_blocking,
 };
 pub use error::{StorageBackendError, StorageResult};
-#[cfg(feature = "storage-redb")]
-pub use git_state_store::RedbGitStateStore;
 #[cfg(feature = "storage-sqlite")]
 pub use git_state_store::SqliteGitStateStore;
 pub use git_state_store::{
@@ -140,7 +138,9 @@ pub use git_state_store::{
     repository_active_source_tables,
 };
 #[cfg(feature = "storage-redb")]
-pub use git_store::RedbGitStore;
+pub use git_state_store::{
+    RedbCompletionLayerRow, RedbCompletionOpFilter, RedbCompletionOpHistory, RedbGitStateStore,
+};
 #[cfg(feature = "storage-sqlite")]
 pub use git_store::SqliteGitStore;
 pub use git_store::{
@@ -154,6 +154,8 @@ pub use git_store::{
     UpdateRefBatchRequest, UpdateRefBatchTarget, UpdateRefCommandOutcome, UpdateRefExpected,
     UpdateRefLogMeta, is_obliteration_fenced_error, is_valid_bridge_operation_id,
 };
+#[cfg(feature = "storage-redb")]
+pub use git_store::{RedbCompletionRefsQuery, RedbCompletionRefsSnapshot, RedbGitStore};
 pub use manifest::{
     INITIAL_STORAGE_GENERATION, LEGACY_SQLITE_DB_FILE, ManifestOrigin, PRIVATE_SUBDIR,
     Phase2DbState, Phase2Progress, REDB_SUBDIR, RedbGenerationPaths, ResolvedStorageLayout,

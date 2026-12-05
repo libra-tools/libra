@@ -9,6 +9,7 @@
 
 use std::{
     fs::File,
+    ops::ControlFlow,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -1387,6 +1388,120 @@ impl RedbConfigStore {
                 detail: "cannot mutate a read-only config store".to_string(),
             }),
         }
+    }
+
+    fn run_checked_read_sync<T>(
+        &self,
+        op: impl FnOnce(&ReadTransaction) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let rtx = match &self.handle {
+            RedbHandle::ReadWrite(db) => begin_checked_read(db.as_ref(), self.role)?,
+            RedbHandle::ReadOnly(db) => begin_checked_read(db.as_ref(), self.role)?,
+        };
+        verify_required_tables_read(&rtx, self.role)?;
+        op(&rtx)
+    }
+
+    /// Synchronously look up the latest value for `key` inside a `META_SCHEMA`-checked
+    /// read transaction without spawning a blocking worker.
+    pub fn get_sync(&self, key: &str) -> StorageResult<Option<ConfigEntry>> {
+        self.run_checked_read_sync(|rtx| {
+            let index = open_required_read_table(
+                rtx,
+                CONFIG_KV_BY_KEY_INDEX,
+                "open required config_kv_by_key",
+            )?;
+            let primary =
+                open_required_read_table(rtx, CONFIG_KV_TABLE, "open required config_kv")?;
+            let mut range = index
+                .range((key, 0u64)..=(key, u64::MAX))
+                .map_err(|err| map_redb_storage_err(err, "range config_kv_by_key get sync"))?;
+            let Some(last_item) = range.next_back() else {
+                return Ok(None);
+            };
+            let (k_guard, v_guard) = last_item
+                .map_err(|err| map_redb_storage_err(err, "read last config_kv id sync"))?;
+            verify_index_marker(v_guard.value())?;
+            let (_, id) = k_guard.value();
+            let raw = primary
+                .get(id)
+                .map_err(|err| map_redb_storage_err(err, "read config_kv row sync"))?
+                .ok_or_else(|| StorageBackendError::BackendInternal {
+                    detail: "config_kv secondary index points to missing primary row".to_string(),
+                })?;
+            decode_config_row(raw.value()).map(Some)
+        })
+    }
+
+    /// Synchronously visit distinct config keys starting with `prefix` by jumping directly
+    /// across distinct key prefixes in `CONFIG_KV_BY_KEY_INDEX`, checking `deadline` before
+    /// every jump without decoding primary row values or spawning a blocking worker.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the visitor stops or exhausts `prefix`.
+    pub fn scan_distinct_keys_by_prefix_sync(
+        &self,
+        prefix: &str,
+        deadline: Instant,
+        mut visit: impl FnMut(&str) -> ControlFlow<()>,
+    ) -> StorageResult<Option<()>> {
+        self.run_checked_read_sync(|rtx| {
+            let index = open_required_read_table(
+                rtx,
+                CONFIG_KV_BY_KEY_INDEX,
+                "open required config_kv_by_key",
+            )?;
+            let mut cursor: Option<String> = None;
+            loop {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let next_key = match cursor.as_deref() {
+                    None => {
+                        let mut iter = index.range((prefix, 0u64)..).map_err(|err| {
+                            map_redb_storage_err(err, "range config_kv_by_key prefix sync")
+                        })?;
+                        match iter.next() {
+                            Some(entry) => {
+                                let (k_guard, _) = entry.map_err(|err| {
+                                    map_redb_storage_err(err, "read config_kv_by_key prefix sync")
+                                })?;
+                                Some(k_guard.value().0.to_string())
+                            }
+                            None => None,
+                        }
+                    }
+                    Some(prev) => {
+                        let start = format!("{prev}\0");
+                        let mut iter = index.range((start.as_str(), 0u64)..).map_err(|err| {
+                            map_redb_storage_err(err, "jump config_kv_by_key prefix sync")
+                        })?;
+                        match iter.next() {
+                            Some(entry) => {
+                                let (k_guard, _) = entry.map_err(|err| {
+                                    map_redb_storage_err(
+                                        err,
+                                        "read jumped config_kv_by_key prefix sync",
+                                    )
+                                })?;
+                                Some(k_guard.value().0.to_string())
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                let Some(key) = next_key else {
+                    break;
+                };
+                if !prefix.is_empty() && !key.starts_with(prefix) {
+                    break;
+                }
+                if visit(&key).is_break() {
+                    break;
+                }
+                cursor = Some(key);
+            }
+            Ok(Some(()))
+        })
     }
 
     async fn run_read<T, F>(&self, op: F) -> StorageResult<T>

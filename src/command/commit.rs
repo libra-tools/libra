@@ -69,6 +69,71 @@ mod config;
 // Cross-Cutting G.
 const ISSUE_URL: &str = "https://github.com/libra-tools/libra/issues";
 
+/// Environment variable that disables post-commit automatic maintenance
+/// (`ADR-CS-03` / `CS-25b`).
+pub const LIBRA_NO_AUTO_MAINTENANCE_ENV: &str = "LIBRA_NO_AUTO_MAINTENANCE";
+
+/// Environment variable set by `cargo-nextest` for every test process; when
+/// present and non-empty, post-commit automatic maintenance is suppressed
+/// unless explicitly unset by targeted tests (`ADR-CS-03` / `CS-25b`).
+pub const NEXTEST_RUN_ID_ENV: &str = "NEXTEST_RUN_ID";
+
+/// Post-commit automatic maintenance request registered by a successful
+/// non-preview `libra commit` and consumed by `src/cli.rs` after releasing the
+/// command-level shared `MaintenanceLock` and `ScopeLease` (`ADR-CS-03` /
+/// `CS-25a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoMaintenanceRequest {
+    pub quiet: bool,
+}
+
+tokio::task_local! {
+    static AUTO_MAINTENANCE_REQUEST_SLOT: std::sync::Arc<std::sync::Mutex<Option<AutoMaintenanceRequest>>>;
+}
+
+/// Bind a per-invocation auto-maintenance request slot for `fut` so `src/cli.rs`
+/// can observe whether `commit` requested post-commit automatic maintenance
+/// without relying on process-global mutable state.
+pub(crate) async fn with_auto_maintenance_request_slot<F>(
+    slot: std::sync::Arc<std::sync::Mutex<Option<AutoMaintenanceRequest>>>,
+    fut: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    AUTO_MAINTENANCE_REQUEST_SLOT.scope(slot, fut).await
+}
+
+fn is_auto_maintenance_suppressed_by_env_values(
+    no_auto_maintenance: Option<&str>,
+    nextest_run_id: Option<&std::ffi::OsStr>,
+) -> bool {
+    if no_auto_maintenance == Some("1") {
+        return true;
+    }
+    if nextest_run_id.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when post-commit automatic maintenance is suppressed by
+/// test/CI isolation environment variables (`CS-25b`).
+pub(crate) fn is_auto_maintenance_suppressed_by_env() -> bool {
+    is_auto_maintenance_suppressed_by_env_values(
+        std::env::var(LIBRA_NO_AUTO_MAINTENANCE_ENV).ok().as_deref(),
+        std::env::var_os(NEXTEST_RUN_ID_ENV).as_deref(),
+    )
+}
+
+fn register_auto_maintenance_request(request: AutoMaintenanceRequest) {
+    let _ = AUTO_MAINTENANCE_REQUEST_SLOT.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(request);
+        }
+    });
+}
+
 /// `--help` examples shown in `libra commit --help` output.
 ///
 /// Per `docs/development/commands/commit.md`, the commit command exposes nine
@@ -5703,6 +5768,11 @@ pub async fn execute_safe(mut args: CommitArgs, output: &OutputConfig) -> CliRes
     }
     if !preview {
         dispatch_current_repo_vcs_event_to_history(VCS_EVENT_POST_COMMIT).await;
+        if !is_auto_maintenance_suppressed_by_env() {
+            register_auto_maintenance_request(AutoMaintenanceRequest {
+                quiet: output.quiet,
+            });
+        }
     }
     Ok(())
 }
@@ -11638,5 +11708,28 @@ mod tests {
             format_ssh_verify_time(bad_payload, 0).is_err(),
             "out-of-range committer timestamp must fail closed"
         );
+    }
+
+    #[test]
+    fn auto_maintenance_env_suppression_matrix() {
+        use std::ffi::OsStr;
+
+        assert!(!is_auto_maintenance_suppressed_by_env_values(None, None));
+        assert!(!is_auto_maintenance_suppressed_by_env_values(
+            Some("0"),
+            Some(OsStr::new(""))
+        ));
+        assert!(is_auto_maintenance_suppressed_by_env_values(
+            Some("1"),
+            None
+        ));
+        assert!(is_auto_maintenance_suppressed_by_env_values(
+            None,
+            Some(OsStr::new("run-1234"))
+        ));
+        assert!(is_auto_maintenance_suppressed_by_env_values(
+            Some("1"),
+            Some(OsStr::new("run-1234"))
+        ));
     }
 }

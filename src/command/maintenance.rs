@@ -489,6 +489,59 @@ async fn acquire_auto_maintenance_lock(
     }
 }
 
+/// Strict closed allowlist of non-sensitive `-c` config keys safe to forward to a
+/// maintenance child process via argv (preventing auth headers, credentials, hooks, or
+/// arbitrary user overrides from leaking into `/proc/<pid>/cmdline`).
+pub(crate) fn is_safe_maintenance_forwarded_config_key(raw_key: &str) -> bool {
+    let lower = raw_key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "maintenance.auto"
+            | "maintenance.autodetach"
+            | "maintenance.enabled"
+            | "maintenance.strategy"
+            | "maintenance.schedule"
+            | "maintenance.commit-graph.auto"
+            | "maintenance.commit-graph.enabled"
+            | "maintenance.gc.auto"
+            | "maintenance.gc.enabled"
+            | "maintenance.incremental-repack.auto"
+            | "maintenance.incremental-repack.enabled"
+            | "maintenance.loose-objects.auto"
+            | "maintenance.loose-objects.enabled"
+            | "maintenance.pack-refs.auto"
+            | "maintenance.pack-refs.enabled"
+            | "maintenance.prefetch.auto"
+            | "maintenance.prefetch.enabled"
+            | "gc.auto"
+            | "gc.autodetach"
+            | "gc.autopacklimit"
+            | "gc.pruneexpire"
+            | "gc.reflogexpire"
+            | "gc.reflogexpireunreachable"
+            | "gc.aggressivedepth"
+            | "gc.aggressivewindow"
+            | "gc.packrefs"
+            | "gc.writecommitgraph"
+            | "pack.window"
+            | "pack.depth"
+            | "pack.compression"
+            | "pack.threads"
+            | "pack.packsizelimit"
+            | "pack.writebitmaps"
+            | "repack.writebitmaps"
+            | "repack.packkeptobjects"
+            | "repack.usedeltabaseoffset"
+            | "commitgraph.generationversion"
+            | "commitgraph.changedpaths"
+            | "commitgraph.readchangedpaths"
+            | "core.commitgraph"
+            | "core.compression"
+            | "core.loosecompression"
+            | "core.multipackindex"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_detached_maintenance_args(
     git_dir: Option<&Path>,
@@ -515,6 +568,9 @@ fn build_detached_maintenance_args(
 
     if let Some(overrides) = config_overrides {
         for entry in overrides.entries() {
+            if !is_safe_maintenance_forwarded_config_key(&entry.raw_key) {
+                continue;
+            }
             args.push(std::ffi::OsString::from("-c"));
             args.push(std::ffi::OsString::from(format!(
                 "{}={}",
@@ -7735,9 +7791,13 @@ mod tests {
 
     #[test]
     fn detached_maintenance_args_forward_repo_overrides_and_config() {
-        let overrides =
-            crate::internal::config::CliConfigOverrides::parse_all(&["gc.auto=256".to_string()])
-                .expect("parse cli config override");
+        let overrides = crate::internal::config::CliConfigOverrides::parse_all(&[
+            "gc.auto=256".to_string(),
+            "http.extraHeader=Authorization: Bearer super-secret-token".to_string(),
+            "credential.helper=store".to_string(),
+            "core.hooksPath=/tmp/evil".to_string(),
+        ])
+        .expect("parse cli config override");
         let args = build_detached_maintenance_args(
             Some(Path::new("/abs/repo/.libra")),
             Some(Path::new("/abs/worktree")),
@@ -7752,6 +7812,13 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        assert!(
+            strings.iter().all(|a| !a.contains("super-secret-token")
+                && !a.contains("extraHeader")
+                && !a.contains("credential.helper")
+                && !a.contains("hooksPath")),
+            "detached maintenance argv must never forward non-allowlisted or sensitive -c overrides: {strings:?}"
+        );
         assert_eq!(
             strings,
             vec![

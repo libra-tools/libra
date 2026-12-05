@@ -13,14 +13,14 @@
 //! cache, `MultiWriter`, zero write upgrades).
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -2461,6 +2461,986 @@ impl RedbGitStore {
         })
         .await
     }
+
+    fn run_checked_read_sync<T>(
+        &self,
+        op: impl FnOnce(&ReadTransaction) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let rtx = match &self.handle {
+            RedbGitHandle::ReadWrite(db) => {
+                begin_checked_read(db.as_ref(), DatabaseRole::Repository)?
+            }
+            RedbGitHandle::ReadOnly(db) => {
+                begin_checked_read(db.as_ref(), DatabaseRole::Repository)?
+            }
+        };
+        let _ = verify_required_tables_read(&rtx)?;
+        op(&rtx)
+    }
+
+    /// Synchronously list local branch names (excluding custom `refs/...` entries) matching
+    /// `prefix` using a bounded B-tree range scan with cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_local_branches_prefix_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<String>>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            scan_local_branches_bounded(&table, prefix, limit, deadline)
+        })
+    }
+
+    /// Synchronously list short tag names matching `prefix` using bounded B-tree range scans
+    /// across both bare and `refs/tags/`-prefixed rows with cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_tags_prefix_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<String>>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            scan_tags_bounded(&table, prefix, limit, deadline)
+        })
+    }
+
+    /// Synchronously list `(remote, short_branch)` remote-tracking pairs whose `<remote>/<short>`
+    /// starts with `qual_prefix`, using bounded B-tree range scans and cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_remote_branches_qualified_bounded_sync(
+        &self,
+        qual_prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<(String, String)>>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            scan_remote_branches_qualified_bounded(&table, qual_prefix, limit, deadline)
+        })
+    }
+
+    /// Synchronously list cached remote-tracking branch short names for a single `remote`
+    /// matching `prefix`, using bounded B-tree range scans and cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_remote_branches_for_remote_bounded_sync(
+        &self,
+        remote: &str,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<String>>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            Ok(
+                scan_remote_branches_for_remote_bounded(&table, remote, prefix, limit, deadline)?
+                    .map(|(branches, _)| branches),
+            )
+        })
+    }
+
+    /// Synchronously list `(short_branch, sole_remote)` DWIM remote-tracking branches matching
+    /// `prefix` that exist on exactly one remote, using remote-jumping B-tree seeks and
+    /// point-lookup collision verification for any remote whose scan hit its bound.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_unique_dwim_remote_branches_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<(String, String)>>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            scan_unique_dwim_remote_branches_bounded(&table, prefix, limit, deadline)
+        })
+    }
+
+    /// Synchronously list local branches and tags matching `prefix` inside a single checked
+    /// read transaction with bounded B-tree range scans and cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_local_branches_and_tags_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<(Vec<String>, Vec<String>)>> {
+        self.run_checked_read_sync(|rtx| {
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            let Some(branches) = scan_local_branches_bounded(&table, prefix, limit, deadline)?
+            else {
+                return Ok(None);
+            };
+            let Some(tags) = scan_tags_bounded(&table, prefix, limit, deadline)? else {
+                return Ok(None);
+            };
+            Ok(Some((branches, tags)))
+        })
+    }
+
+    /// Synchronously list distinct notes reference names from `NOTES_TABLE` matching `prefix`
+    /// by jumping between distinct `notes_ref` B-tree key prefixes (O(limit * log N)).
+    ///
+    /// When `prefix` starts with `"refs/"`, emits full canonical `notes_ref` names.
+    /// Otherwise normalizes canonical `"refs/notes/<short>"` names to `<short>` BEFORE
+    /// deduplicating and capping across both the canonical `"refs/notes/"` namespace and any
+    /// bare non-canonical ranges, so bare/canonical aliases or a saturated canonical prefix can
+    /// never crowd out valid lower-sorting bare or later distinct candidates.
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn list_distinct_notes_refs_bounded_sync(
+        &self,
+        prefix: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<String>>> {
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let want_full = prefix.starts_with("refs/");
+        self.run_checked_read_sync(|rtx| {
+            let table = match rtx.open_table(NOTES_TABLE) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(Vec::new())),
+                Err(err) => return Err(map_redb_table_err(err, "open notes table")),
+            };
+            // Each stream is already sorted ascending by its emitted candidate value:
+            // - Canonical `"refs/notes/<short>"` rows sort ascending by `<short>`.
+            // - Bare rows `< "refs/notes/"` sort ascending by `<short>`.
+            // - Bare rows `>= "refs/notes0"` sort ascending by `<short>`.
+            // Collecting up to `limit` distinct normalized candidates independently from each
+            // stream and merging in a `BTreeSet` before taking `limit` guarantees that every
+            // member of the global top-`limit` distinct candidates is included.
+            let jump_range = |pfx: &str,
+                              start_key: &str,
+                              end_exclusive: Option<&str>,
+                              strip_canonical_prefix: bool,
+                              out: &mut BTreeSet<String>|
+             -> StorageResult<Option<()>> {
+                let mut cursor: Option<String> = None;
+                let mut collected_in_range = 0usize;
+                while collected_in_range < limit {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let next_ref = match cursor.as_deref() {
+                        None => {
+                            let mut iter = table
+                                .range((start_key, "")..)
+                                .map_err(|err| map_redb_storage_err(err, "range notes table"))?;
+                            match iter.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|err| {
+                                        map_redb_storage_err(err, "read notes table entry")
+                                    })?;
+                                    Some(k.value().0.to_string())
+                                }
+                                None => None,
+                            }
+                        }
+                        Some(prev) => {
+                            let start = format!("{prev}\0");
+                            let mut iter = table
+                                .range((start.as_str(), "")..)
+                                .map_err(|err| map_redb_storage_err(err, "jump notes table"))?;
+                            match iter.next() {
+                                Some(entry) => {
+                                    let (k, _) = entry.map_err(|err| {
+                                        map_redb_storage_err(err, "read jumped notes table entry")
+                                    })?;
+                                    Some(k.value().0.to_string())
+                                }
+                                None => None,
+                            }
+                        }
+                    };
+                    let Some(notes_ref) = next_ref else {
+                        break;
+                    };
+                    if let Some(upper) = end_exclusive
+                        && notes_ref.as_str() >= upper
+                    {
+                        break;
+                    }
+                    if !pfx.is_empty() && !notes_ref.starts_with(pfx) {
+                        break;
+                    }
+                    cursor = Some(notes_ref.clone());
+                    let emitted = if strip_canonical_prefix {
+                        notes_ref
+                            .strip_prefix("refs/notes/")
+                            .unwrap_or(&notes_ref)
+                            .to_string()
+                    } else {
+                        notes_ref
+                    };
+                    out.insert(emitted);
+                    collected_in_range += 1;
+                }
+                Ok(Some(()))
+            };
+
+            let mut out = BTreeSet::new();
+            if want_full {
+                if jump_range(prefix, prefix, None, false, &mut out)?.is_none() {
+                    return Ok(None);
+                }
+            } else {
+                // Stream 1: canonical `refs/notes/<prefix>...` normalized to `<short>`.
+                let canonical = format!("refs/notes/{prefix}");
+                if jump_range(&canonical, &canonical, Some("refs/notes0"), true, &mut out)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                // Streams 2 & 3: bare non-canonical rows matching `prefix`, skipping the
+                // canonical ASCII interval `["refs/notes/", "refs/notes0")` in O(log N)
+                // whenever `prefix` is empty or overlaps `"refs/notes/"`.
+                if "refs/notes/".starts_with(prefix) {
+                    if jump_range(prefix, prefix, Some("refs/notes/"), false, &mut out)?.is_none() {
+                        return Ok(None);
+                    }
+                    if jump_range(prefix, "refs/notes0", None, false, &mut out)?.is_none() {
+                        return Ok(None);
+                    }
+                } else if jump_range(prefix, prefix, None, false, &mut out)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(out.into_iter().take(limit).collect()))
+        })
+    }
+
+    /// Synchronously load a bounded completion snapshot of refs and symbolic refs inside a single
+    /// checked read transaction with B-tree range scans and cooperative deadline checks.
+    ///
+    /// Returns `Ok(None)` if `deadline` expires before the bounded scan completes.
+    pub fn load_completion_refs_snapshot_bounded_sync(
+        &self,
+        query: &RedbCompletionRefsQuery<'_>,
+        deadline: Instant,
+    ) -> StorageResult<Option<RedbCompletionRefsSnapshot>> {
+        self.run_checked_read_sync(|rtx| {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let table = rtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table"))?;
+            let mut snap = RedbCompletionRefsSnapshot::default();
+
+            let head_key = RefKey::LocalHead {
+                worktree_id: query.worktree_id.map(str::to_string),
+            };
+            snap.has_head = table
+                .get(encode_ref_key(&head_key))
+                .map_err(|err| map_redb_storage_err(err, "lookup local HEAD"))?
+                .is_some();
+
+            if let Some(pfx) = query.branch_prefix {
+                let Some(branches) =
+                    scan_local_branches_bounded(&table, pfx, query.ref_limit, deadline)?
+                else {
+                    return Ok(None);
+                };
+                snap.local_branches = branches;
+            }
+            if let Some(pfx) = query.tag_prefix {
+                let Some(tags) = scan_tags_bounded(&table, pfx, query.ref_limit, deadline)? else {
+                    return Ok(None);
+                };
+                snap.tags = tags;
+            }
+            if let Some(pfx) = query.remote_prefix {
+                let Some(remotes) =
+                    scan_remote_branches_qualified_bounded(&table, pfx, query.ref_limit, deadline)?
+                else {
+                    return Ok(None);
+                };
+                snap.remote_branches = remotes;
+            }
+            let Some(remote_heads) = scan_remote_heads_bounded(&table, query.aux_limit, deadline)?
+            else {
+                return Ok(None);
+            };
+            snap.remote_heads = remote_heads;
+
+            let Some(custom_refs) =
+                scan_custom_refs_bounded(&table, query.custom_prefix, query.aux_limit, deadline)?
+            else {
+                return Ok(None);
+            };
+            snap.custom_refs = custom_refs;
+
+            let Some(symbolic_refs) = scan_symbolic_refs_bounded(
+                rtx,
+                query.worktree_id.unwrap_or(""),
+                query.symbolic_prefix,
+                query.aux_limit,
+                deadline,
+            )?
+            else {
+                return Ok(None);
+            };
+            snap.symbolic_refs = symbolic_refs;
+
+            Ok(Some(snap))
+        })
+    }
+}
+
+/// Bounded prefix-scoped query parameters for
+/// [`RedbGitStore::load_completion_refs_snapshot_bounded_sync`].
+#[derive(Debug, Clone, Copy)]
+pub struct RedbCompletionRefsQuery<'a> {
+    pub worktree_id: Option<&'a str>,
+    pub branch_prefix: Option<&'a str>,
+    pub tag_prefix: Option<&'a str>,
+    pub remote_prefix: Option<&'a str>,
+    pub custom_prefix: Option<&'a str>,
+    pub symbolic_prefix: Option<&'a str>,
+    pub ref_limit: usize,
+    pub aux_limit: usize,
+}
+
+/// Bounded read-only snapshot of Git references collected from `git.redb` for shell completion.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RedbCompletionRefsSnapshot {
+    pub has_head: bool,
+    pub local_branches: Vec<String>,
+    pub tags: Vec<String>,
+    pub remote_branches: Vec<(String, String)>,
+    pub remote_heads: Vec<String>,
+    pub custom_refs: Vec<String>,
+    pub symbolic_refs: Vec<String>,
+}
+
+fn normalize_remote_branch_short_ref(remote: &str, raw_name: &str) -> String {
+    let legacy_prefix = format!("refs/remotes/{remote}/");
+    raw_name
+        .strip_prefix(&legacy_prefix)
+        .unwrap_or(raw_name)
+        .to_string()
+}
+
+fn scan_local_branches_bounded<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    table: &T,
+    prefix: &str,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<String>>> {
+    if limit == 0 || prefix.starts_with("refs/") {
+        return Ok(Some(Vec::new()));
+    }
+    let mut out = Vec::with_capacity(limit.min(64));
+    // ASCII `'/' == 0x2f`, `'0' == 0x30`, so `"refs/"..="refs/..."` lies strictly in
+    // `["refs/", "refs0")`. Splitting around that interval skips any number of custom
+    // `refs/...` rows in O(log N) time.
+    if "refs/".starts_with(prefix) {
+        let iter1 = table
+            .range((REF_TAG_LOCAL_BRANCH, "", prefix)..(REF_TAG_LOCAL_BRANCH, "", "refs/"))
+            .map_err(|err| map_redb_storage_err(err, "range local branches before refs/"))?;
+        for entry in iter1 {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read local branch key"))?;
+            let (_, _, name) = k.value();
+            if !name.starts_with(prefix) {
+                break;
+            }
+            out.push(name.to_string());
+            if out.len() >= limit {
+                return Ok(Some(out));
+            }
+        }
+        let iter2 = table
+            .range((REF_TAG_LOCAL_BRANCH, "", "refs0")..(REF_TAG_REMOTE_BRANCH, "", ""))
+            .map_err(|err| map_redb_storage_err(err, "range local branches after refs/"))?;
+        for entry in iter2 {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read local branch key"))?;
+            let (_, _, name) = k.value();
+            if !name.starts_with(prefix) {
+                break;
+            }
+            out.push(name.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    } else {
+        let iter = table
+            .range((REF_TAG_LOCAL_BRANCH, "", prefix)..(REF_TAG_REMOTE_BRANCH, "", ""))
+            .map_err(|err| map_redb_storage_err(err, "range local branches"))?;
+        for entry in iter {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read local branch key"))?;
+            let (_, _, name) = k.value();
+            if !name.starts_with(prefix) {
+                break;
+            }
+            out.push(name.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn scan_tags_bounded<T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>>(
+    table: &T,
+    tag_prefix: &str,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<String>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let tag_upper = REF_TAG_TAG + 1;
+    let mut set = BTreeSet::new();
+
+    // Stream 1: canonical `refs/tags/<tag_prefix>...` rows, normalized by stripping
+    // `"refs/tags/"`, independently capped at `limit` before merging with bare rows.
+    let full_pfx = format!("refs/tags/{tag_prefix}");
+    let mut canonical_seen = 0usize;
+    let iter_full = table
+        .range((REF_TAG_TAG, "", full_pfx.as_str())..(REF_TAG_TAG, "", "refs/tags0"))
+        .map_err(|err| map_redb_storage_err(err, "range canonical refs/tags/"))?;
+    for entry in iter_full {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read canonical tag key"))?;
+        let (_, _, name) = k.value();
+        if !name.starts_with(&full_pfx) {
+            break;
+        }
+        let short = name.strip_prefix("refs/tags/").unwrap_or(name);
+        set.insert(short.to_string());
+        canonical_seen += 1;
+        if canonical_seen >= limit {
+            break;
+        }
+    }
+
+    // Streams 2 & 3: bare non-canonical tag rows matching `tag_prefix`, independently
+    // capped at `limit` (tracked separately from `set.len()` so canonical saturation
+    // never suppresses lower-sorting bare tags after normalization).
+    if !tag_prefix.starts_with("refs/tags/") {
+        let mut bare_seen = 0usize;
+        if "refs/tags/".starts_with(tag_prefix) {
+            let iter_before = table
+                .range((REF_TAG_TAG, "", tag_prefix)..(REF_TAG_TAG, "", "refs/tags/"))
+                .map_err(|err| map_redb_storage_err(err, "range short tags before refs/tags/"))?;
+            for entry in iter_before {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read tag key"))?;
+                let (_, _, name) = k.value();
+                if !name.starts_with(tag_prefix) {
+                    break;
+                }
+                set.insert(name.to_string());
+                bare_seen += 1;
+                if bare_seen >= limit {
+                    break;
+                }
+            }
+            if bare_seen < limit {
+                let iter_after = table
+                    .range((REF_TAG_TAG, "", "refs/tags0")..(tag_upper, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "range short tags after refs/tags/")
+                    })?;
+                for entry in iter_after {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read tag key"))?;
+                    let (_, _, name) = k.value();
+                    if !name.starts_with(tag_prefix) {
+                        break;
+                    }
+                    set.insert(name.to_string());
+                    bare_seen += 1;
+                    if bare_seen >= limit {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let iter = table
+                .range((REF_TAG_TAG, "", tag_prefix)..(tag_upper, "", ""))
+                .map_err(|err| map_redb_storage_err(err, "range short tags"))?;
+            for entry in iter {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read tag key"))?;
+                let (_, _, name) = k.value();
+                if !name.starts_with(tag_prefix) {
+                    break;
+                }
+                set.insert(name.to_string());
+                bare_seen += 1;
+                if bare_seen >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(Some(set.into_iter().take(limit).collect()))
+}
+
+fn scan_remote_branches_for_remote_bounded<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    table: &T,
+    remote: &str,
+    branch_prefix: &str,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<(Vec<String>, bool)>> {
+    if limit == 0 {
+        return Ok(Some((Vec::new(), false)));
+    }
+    let mut set = BTreeSet::new();
+    let mut truncated = false;
+    let legacy_root = format!("refs/remotes/{remote}/");
+    let legacy_root_end = format!("refs/remotes/{remote}0");
+
+    // Stream 1: legacy/canonical `refs/remotes/<remote>/<branch_prefix>...` rows,
+    // independently bounded to `limit` before merging with bare rows.
+    let full_pfx = format!("{legacy_root}{branch_prefix}");
+    let iter_full = table
+        .range(
+            (REF_TAG_REMOTE_BRANCH, remote, full_pfx.as_str())
+                ..(REF_TAG_REMOTE_BRANCH, remote, legacy_root_end.as_str()),
+        )
+        .map_err(|err| map_redb_storage_err(err, "range legacy remote branches"))?;
+    for (canonical_seen, entry) in iter_full.enumerate() {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read legacy remote branch"))?;
+        let (_, r, name) = k.value();
+        if r != remote || !name.starts_with(&full_pfx) {
+            break;
+        }
+        if canonical_seen >= limit {
+            truncated = true;
+            break;
+        }
+        let short = normalize_remote_branch_short_ref(r, name);
+        set.insert(short);
+    }
+
+    // Streams 2 & 3: bare short remote branch names for `remote`, independently
+    // bounded to `limit` so canonical saturation never hides lower-sorting bare rows.
+    if !branch_prefix.starts_with(&legacy_root) {
+        let mut bare_seen = 0usize;
+        let mut bare_truncated = false;
+        if legacy_root.starts_with(branch_prefix) {
+            let iter1 = table
+                .range(
+                    (REF_TAG_REMOTE_BRANCH, remote, branch_prefix)
+                        ..(REF_TAG_REMOTE_BRANCH, remote, legacy_root.as_str()),
+                )
+                .map_err(|err| map_redb_storage_err(err, "range remote branches before legacy"))?;
+            for entry in iter1 {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, _) =
+                    entry.map_err(|err| map_redb_storage_err(err, "read remote branch"))?;
+                let (_, r, name) = k.value();
+                if r != remote || !name.starts_with(branch_prefix) {
+                    break;
+                }
+                if bare_seen >= limit {
+                    bare_truncated = true;
+                    break;
+                }
+                set.insert(name.to_string());
+                bare_seen += 1;
+            }
+            if !bare_truncated {
+                let iter2 = table
+                    .range(
+                        (REF_TAG_REMOTE_BRANCH, remote, legacy_root_end.as_str())
+                            ..(REF_TAG_TAG, "", ""),
+                    )
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "range remote branches after legacy")
+                    })?;
+                for entry in iter2 {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) =
+                        entry.map_err(|err| map_redb_storage_err(err, "read remote branch"))?;
+                    let (_, r, name) = k.value();
+                    if r != remote || !name.starts_with(branch_prefix) {
+                        break;
+                    }
+                    if bare_seen >= limit {
+                        bare_truncated = true;
+                        break;
+                    }
+                    set.insert(name.to_string());
+                    bare_seen += 1;
+                }
+            }
+        } else {
+            let iter = table
+                .range((REF_TAG_REMOTE_BRANCH, remote, branch_prefix)..(REF_TAG_TAG, "", ""))
+                .map_err(|err| map_redb_storage_err(err, "range remote branches by prefix"))?;
+            for entry in iter {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, _) =
+                    entry.map_err(|err| map_redb_storage_err(err, "read remote branch"))?;
+                let (_, r, name) = k.value();
+                if r != remote || !name.starts_with(branch_prefix) {
+                    break;
+                }
+                if bare_seen >= limit {
+                    bare_truncated = true;
+                    break;
+                }
+                set.insert(name.to_string());
+                bare_seen += 1;
+            }
+        }
+        truncated |= bare_truncated;
+    }
+
+    if set.len() > limit {
+        truncated = true;
+    }
+    Ok(Some((set.into_iter().take(limit).collect(), truncated)))
+}
+
+fn scan_remote_branches_qualified_bounded<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    table: &T,
+    qual_prefix: &str,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<(String, String)>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if qual_prefix.is_empty() {
+        let mut out = Vec::with_capacity(limit.min(64));
+        let iter = table
+            .range((REF_TAG_REMOTE_BRANCH, "", "")..(REF_TAG_TAG, "", ""))
+            .map_err(|err| map_redb_storage_err(err, "range all remote branches"))?;
+        for entry in iter {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read remote branch"))?;
+            let (_, r, name) = k.value();
+            out.push((r.to_string(), normalize_remote_branch_short_ref(r, name)));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    if let Some((rem, branch_pfx)) = qual_prefix.split_once('/') {
+        let Some((branches, _)) =
+            scan_remote_branches_for_remote_bounded(table, rem, branch_pfx, limit, deadline)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            branches
+                .into_iter()
+                .map(|short| (rem.to_string(), short))
+                .collect(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(limit.min(64));
+    let iter = table
+        .range((REF_TAG_REMOTE_BRANCH, qual_prefix, "")..(REF_TAG_TAG, "", ""))
+        .map_err(|err| map_redb_storage_err(err, "range remote branches by remote prefix"))?;
+    for entry in iter {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read remote branch"))?;
+        let (_, r, name) = k.value();
+        if !r.starts_with(qual_prefix) {
+            break;
+        }
+        out.push((r.to_string(), normalize_remote_branch_short_ref(r, name)));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+fn remote_has_branch<T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>>(
+    table: &T,
+    remote: &str,
+    short: &str,
+) -> StorageResult<bool> {
+    if table
+        .get((REF_TAG_REMOTE_BRANCH, remote, short))
+        .map_err(|err| map_redb_storage_err(err, "point-check remote branch"))?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let legacy = format!("refs/remotes/{remote}/{short}");
+    Ok(table
+        .get((REF_TAG_REMOTE_BRANCH, remote, legacy.as_str()))
+        .map_err(|err| map_redb_storage_err(err, "point-check legacy remote branch"))?
+        .is_some())
+}
+
+fn scan_unique_dwim_remote_branches_bounded<
+    T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>,
+>(
+    table: &T,
+    branch_prefix: &str,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<(String, String)>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let per_remote_limit = (limit * 2) + 16;
+    let max_remotes = limit.max(512);
+    let mut counts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut truncated_remotes: Vec<String> = Vec::new();
+    let mut cursor_remote: Option<String> = None;
+    let mut remotes_scanned = 0usize;
+
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let next_remote = match cursor_remote.as_deref() {
+            None => {
+                let mut iter = table
+                    .range((REF_TAG_REMOTE_BRANCH, "", "")..(REF_TAG_TAG, "", ""))
+                    .map_err(|err| map_redb_storage_err(err, "seek first remote"))?;
+                match iter.next() {
+                    Some(entry) => {
+                        let (k, _) =
+                            entry.map_err(|err| map_redb_storage_err(err, "read remote key"))?;
+                        Some(k.value().1.to_string())
+                    }
+                    None => None,
+                }
+            }
+            Some(prev) => {
+                let next_start = format!("{prev}\0");
+                let mut iter = table
+                    .range((REF_TAG_REMOTE_BRANCH, next_start.as_str(), "")..(REF_TAG_TAG, "", ""))
+                    .map_err(|err| map_redb_storage_err(err, "jump next remote"))?;
+                match iter.next() {
+                    Some(entry) => {
+                        let (k, _) =
+                            entry.map_err(|err| map_redb_storage_err(err, "read next remote"))?;
+                        Some(k.value().1.to_string())
+                    }
+                    None => None,
+                }
+            }
+        };
+        let Some(remote) = next_remote else {
+            break;
+        };
+        remotes_scanned += 1;
+        if remotes_scanned > max_remotes {
+            // Uniqueness cannot be established when more than `max_remotes` remotes exist
+            // without inspecting every remaining remote; fail closed and suppress DWIM guesses.
+            return Ok(Some(Vec::new()));
+        }
+        let Some((branches, was_truncated)) = scan_remote_branches_for_remote_bounded(
+            table,
+            &remote,
+            branch_prefix,
+            per_remote_limit,
+            deadline,
+        )?
+        else {
+            return Ok(None);
+        };
+        if was_truncated {
+            truncated_remotes.push(remote.clone());
+        }
+        for short in branches {
+            counts
+                .entry(short)
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some(remote.clone()));
+        }
+        cursor_remote = Some(remote);
+    }
+
+    let mut unique = Vec::new();
+    for (short, sole) in counts {
+        let Some(sole_remote) = sole else {
+            continue;
+        };
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let mut ambiguous = false;
+        for other_remote in &truncated_remotes {
+            if other_remote != &sole_remote && remote_has_branch(table, other_remote, &short)? {
+                ambiguous = true;
+                break;
+            }
+        }
+        if !ambiguous {
+            unique.push((short, sole_remote));
+            if unique.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(Some(unique))
+}
+
+fn scan_remote_heads_bounded<T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>>(
+    table: &T,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<String>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut out = Vec::new();
+    let iter = table
+        .range((REF_TAG_REMOTE_HEAD, "", "")..(REF_TAG_LOCAL_BRANCH, "", ""))
+        .map_err(|err| map_redb_storage_err(err, "range remote HEAD rows"))?;
+    for entry in iter {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read remote HEAD key"))?;
+        let (_, remote, _) = k.value();
+        out.push(remote.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+fn scan_custom_refs_bounded<T: ReadableTable<(u8, &'static str, &'static str), &'static [u8]>>(
+    table: &T,
+    prefix_hint: Option<&str>,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<String>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let start_prefix = match prefix_hint {
+        Some(p) if p.starts_with("refs/") => p,
+        _ => "refs/",
+    };
+    let mut out = Vec::new();
+    let iter = table
+        .range((REF_TAG_LOCAL_BRANCH, "", start_prefix)..(REF_TAG_LOCAL_BRANCH, "", "refs0"))
+        .map_err(|err| map_redb_storage_err(err, "range custom refs"))?;
+    for entry in iter {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read custom ref key"))?;
+        let (_, _, name) = k.value();
+        if !name.starts_with(start_prefix) {
+            break;
+        }
+        out.push(name.to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+fn scan_symbolic_refs_bounded(
+    rtx: &ReadTransaction,
+    active_worktree_scope: &str,
+    prefix_hint: Option<&str>,
+    limit: usize,
+    deadline: Instant,
+) -> StorageResult<Option<Vec<String>>> {
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let tbl = match rtx.open_table(SYMBOLIC_REFERENCE_TABLE) {
+        Ok(tbl) => tbl,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some(Vec::new())),
+        Err(err) => return Err(map_redb_table_err(err, "open symbolic_reference table")),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let prefix = prefix_hint.unwrap_or("");
+    let iter = tbl
+        .range((prefix, "")..)
+        .map_err(|err| map_redb_storage_err(err, "range symbolic_reference table"))?;
+    for entry in iter {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let (k, _) = entry.map_err(|err| map_redb_storage_err(err, "read symbolic ref key"))?;
+        let (sym_name, sym_scope) = k.value();
+        if !prefix.is_empty() && !sym_name.starts_with(prefix) {
+            break;
+        }
+        if (sym_scope.is_empty() || sym_scope == active_worktree_scope)
+            && out.last().map(String::as_str) != Some(sym_name)
+        {
+            out.push(sym_name.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 #[async_trait]

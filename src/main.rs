@@ -657,6 +657,12 @@ fn main() {
     if let Some(exit_code) = run_status_io_worker_if_requested() {
         std::process::exit(exit_code);
     }
+    if let Some(exit_code) = libra::internal::completion::maybe_run_dynamic_completion() {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return;
+    }
     install_broken_pipe_panic_hook();
     init_tracing();
 

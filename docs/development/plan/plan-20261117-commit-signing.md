@@ -4274,7 +4274,7 @@
 ### Task CS-25a: 在 `libra commit` 接入自动维护派生（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-05 Wave-Z `Z1-A`：在 `commit::execute_safe` 经 per-invocation `tokio::task_local!` 槽位登记自动维护请求，在 `src/cli.rs` 释放 `ScopeLease` 与共享 `MaintenanceLock` 后按 Git `maintenance.auto` / `gc.auto` 条件经 `trace2::run_traced_git_child` 派生 `libra maintenance run --auto` 且不传播失败；验证 `commit_auto_maintenance_trace2`（SQLite & Pure-Redb PASS）与 `command::commit_test::` 136/136 PASS。）
 **Description:** 自 `CS-25` 拆出：按 `ADR-CS-03`，`commit` 成功写入提交后登记自动维护请求，`src/cli.rs` 在 `_maintenance_lock`（`src/cli.rs:3768-3770`）作用域结束后，若启用条件成立（`maintenance.auto` 为真；未设置时 `gc.auto` 未设置或 `> 0`，Git `run-command.c:1961-1966`）则派生 `maintenance run --auto (--quiet|--no-quiet) (--detach|--no-detach)` 并等待其返回：`commit --quiet` 时传 `--quiet`（未传 `--quiet` 时补 `--no-quiet` 由同家族 `CS-25e` 实现）；`maintenance.autoDetach` 为假时传 `--no-detach`（AC5 以超阈值仓库在 commit 返回时已完成打包间接验证），为真或未设置时传 `--detach`（未设置时回退 `gc.autoDetach` 由同家族 `CS-25e` 承接，Git `run-command.c:1974-1982`）；围绕派生写 `CS-24` 的 `child_start`/`child_exit`。测试与 CI 隔离由同家族 `CS-25b` 承接，四卡经 `REL-CS-06` 同版发布，避免先启用后隔离。与 Git `builtin/commit.c:1965`（不检查 `run_auto_maintenance` 返回值）一致，维护子进程执行失败不影响已写入提交的命令结果；默认分离时 commit 不等待维护工作的时序与子进程无法派生时的不传播由同家族 `CS-25i` 验收。测试钩子 `LIBRA_TEST_MAINTENANCE_FORCE_FAIL=1` 只在 `LIBRA_TEST=1` 时读取，令 `maintenance run --auto` 以非零退出。
 **Out of scope:** `maintenance run --auto` 自身（由 `CS-25`、`CS-25d`、`CS-25c`、`CS-25h`、`CS-25f` 承接）；`--no-quiet` 与 `gc.autoDetach` 回退（由 `CS-25e` 承接）；`LIBRA_NO_AUTO_MAINTENANCE` 与测试 harness 隔离（由 `CS-25b` 承接）。
 
@@ -4290,21 +4290,21 @@
 **夹具（FX-BASE 之外的差异化条件）:** 用例经 `libra` 二进制子进程运行（移除继承的 `LIBRA_NO_AUTO_MAINTENANCE` 与 `NEXTEST_RUN_ID`），`GIT_TRACE2_EVENT` 指向本用例独占的临时文件；配置组合逐一对应 t7900 用例；AC5–AC6 另用 loose 对象总数 120（60 个 mtime 回拨到两周之前）的超阈值仓库并设 `LIBRA_TEST=1`、`LIBRA_TEST_MAINTENANCE_PAUSE_FILE=<p>`（`CS-25d` 交付的钩子：维护进程在开始打包前写 `<p>.pid` 并等待 `<p>` 被删除）；失败注入场景设 `maintenance.autoDetach=false`、`LIBRA_TEST=1` 与 `LIBRA_TEST_MAINTENANCE_FORCE_FAIL=1`。时序断言完成之后才做清理阶段的进程等待。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：默认配置下 `libra commit --quiet --allow-empty -m 1` 的 trace 含 argv 为 `["git","maintenance","run","--auto","--quiet","--detach"]` 的 `child_start`。
-- [ ] AC2：`maintenance.auto=false` 时 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC3：`maintenance.auto` 未设置且 `gc.auto=0` 时 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC4：`maintenance.auto=true` 且 `gc.auto=0` 时 trace 含 AC1 的 `child_start`。
-- [ ] AC5：超阈值仓库上 `maintenance.autoDetach=false` 且 `<p>` 存在时，`<p>.pid` 出现后 `libra commit --allow-empty -m 2` 子进程尚未退出（commit 同步等待前台维护）。
-- [ ] AC6：随后删除 `<p>` 并等待 commit 退出后，60 个已老化对象均不再以 loose 形式存在（commit 退出码 0 为执行条件）。
-- [ ] AC7：失败注入场景中，`libra commit --allow-empty -m 4` 的 trace 里与维护 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 非零（失败确已发生；该事件存在是执行条件）。
-- [ ] AC8：同一失败注入场景中 `libra commit --allow-empty -m 4` 的退出码为 0（维护失败不传播；HEAD 已指向新提交为执行条件）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：默认配置下 `libra commit --quiet --allow-empty -m 1` 的 trace 含 argv 为 `["git","maintenance","run","--auto","--quiet","--detach"]` 的 `child_start`。
+- [x] AC2：`maintenance.auto=false` 时 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC3：`maintenance.auto` 未设置且 `gc.auto=0` 时 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC4：`maintenance.auto=true` 且 `gc.auto=0` 时 trace 含 AC1 的 `child_start`。
+- [x] AC5：超阈值仓库上 `maintenance.autoDetach=false` 且 `<p>` 存在时，`<p>.pid` 出现后 `libra commit --allow-empty -m 2` 子进程尚未退出（commit 同步等待前台维护）。
+- [x] AC6：随后删除 `<p>` 并等待 commit 退出后，60 个已老化对象均不再以 loose 形式存在（commit 退出码 0 为执行条件）。
+- [x] AC7：失败注入场景中，`libra commit --allow-empty -m 4` 的 trace 里与维护 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 非零（失败确已发生；该事件存在是执行条件）。
+- [x] AC8：同一失败注入场景中 `libra commit --allow-empty -m 4` 的退出码为 0（维护失败不传播；HEAD 已指向新提交为执行条件）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_trace2)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_trace2)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-06` 的 `T-2` 覆盖）
 **Dependencies:** `CS-25f`, `DEP-CS-07`
@@ -4325,7 +4325,7 @@
 ### Task CS-25i: commit 自动维护的默认分离时序与派生失败不传播（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-05 Wave-Z `Z1-A`：默认 `--detach` 下 `commit` 以 `Stdio::null()` 仅等待启动器子进程返回而非后台工作进程；支持 `LIBRA_TEST=1` 守卫的 `LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM` 钩子，派生失败记录 `child_start` + `child_exit(code=-1)` 且不传播至 `commit`；验证 `commit_auto_maintenance_detach_and_spawn_failure`（SQLite & Pure-Redb PASS）。）
 **Description:** 自 `CS-25a` 拆出：按 `ADR-CS-03` 与 Git `run-command.c:1974-1982`，`maintenance.autoDetach` 与 `gc.autoDetach` 均未设置时 commit 派生 `maintenance run --auto --detach`，该子进程在条件判定后自行分离（`CS-25d`），commit 只等待该子进程返回、不等待分离出的维护工作；与 Git `builtin/commit.c:1965`（不检查 `run_auto_maintenance` 返回值）一致，维护子进程无法派生（如程序路径不存在）时 commit 仍以成功退出、已写入的提交保留。测试钩子 `LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM=<路径>` 只在测试哨兵 `LIBRA_TEST=1` 时读取（生产环境忽略），令派生改用该路径作为程序。
 **Out of scope:** 启用条件、参数映射与前台等待（由 `CS-25a` 承接）；`gc.autoDetach` 回退与 `--no-quiet`（由 `CS-25e` 承接）；测试与 CI 隔离（由 `CS-25b` 承接）；`maintenance run --detach` 自身的分离实现（由 `CS-25d` 承接）。
 
@@ -4340,19 +4340,19 @@
 **夹具（FX-BASE 之外的差异化条件）:** 用例经 `libra` 二进制子进程运行（移除继承的 `LIBRA_NO_AUTO_MAINTENANCE` 与 `NEXTEST_RUN_ID`）并设 `LIBRA_TEST=1`；分离场景用 loose 对象总数 120（60 个 mtime 回拨到两周之前）的超阈值仓库，`maintenance.autoDetach` 与 `gc.autoDetach` 均未设置，`LIBRA_TEST_MAINTENANCE_PAUSE_FILE=<p>`（`CS-25d` 交付的钩子：维护进程在开始打包前写 `<p>.pid` 并等待 `<p>` 被删除）；派生失败场景设 `LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM=<本用例独占目录内保证不存在的路径>`，`GIT_TRACE2_EVENT` 指向本用例独占的临时文件。各等待上限均为 30 秒，超时即用例失败；清理阶段删除 `<p>` 并等待维护进程退出。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：分离场景中 `<p>` 存在时，`libra commit --allow-empty -m d` 在测试不删除 `<p>` 的情况下以退出码 0 返回（commit 不等待被暂停的维护工作）。
-- [ ] AC2：commit 返回后 `<p>.pid` 出现时，60 个已老化对象仍全部以 loose 形式存在（`<p>.pid` 出现为执行条件，证明维护已派生并处于暂停）。
-- [ ] AC3：随后删除 `<p>` 并等待 `<p>.pid` 所记进程退出后，60 个已老化对象均不再以 loose 形式存在。
-- [ ] AC4：派生失败场景中 `libra commit --allow-empty -m s` 的退出码为 0（维护派生失败不传播；HEAD 已指向本次生成的新提交为执行条件）。
-- [ ] AC5：派生失败场景的 trace 含 `maintenance` 的 `child_start`（证明确实尝试派生）。
-- [ ] AC6：与该 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 `-1`（与 Git `run-command.c:740,965-967` 一致；该事件存在为执行条件）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：分离场景中 `<p>` 存在时，`libra commit --allow-empty -m d` 在测试不删除 `<p>` 的情况下以退出码 0 返回（commit 不等待被暂停的维护工作）。
+- [x] AC2：commit 返回后 `<p>.pid` 出现时，60 个已老化对象仍全部以 loose 形式存在（`<p>.pid` 出现为执行条件，证明维护已派生并处于暂停）。
+- [x] AC3：随后删除 `<p>` 并等待 `<p>.pid` 所记进程退出后，60 个已老化对象均不再以 loose 形式存在。
+- [x] AC4：派生失败场景中 `libra commit --allow-empty -m s` 的退出码为 0（维护派生失败不传播；HEAD 已指向本次生成的新提交为执行条件）。
+- [x] AC5：派生失败场景的 trace 含 `maintenance` 的 `child_start`（证明确实尝试派生）。
+- [x] AC6：与该 `child_start` 同 `child_id` 的 `child_exit` 事件的 `code` 为 `-1`（与 Git `run-command.c:740,965-967` 一致；该事件存在为执行条件）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_detach_and_spawn_failure)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_detach_and_spawn_failure)'`（V-2；new；覆盖 AC1–AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-06` 的 `T-2` 覆盖）
 **Dependencies:** `CS-25a`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-06`）, `DEP-CS-07`
@@ -4373,7 +4373,7 @@
 ### Task CS-25e: commit 自动维护的参数映射：`--no-quiet` 与 `gc.autoDetach` 回退（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-05 Wave-Z `Z1-A`：按 Git `run-command.c:1974-1982` 映射 `--quiet`/`--no-quiet` 与 `maintenance.autoDetach` > `gc.autoDetach` > `--detach`；验证 `commit_auto_maintenance_autodetach_fallback`（SQLite & Pure-Redb PASS）。）
 **Description:** 自 `CS-25a` 拆出：按 Git `run-command.c:1974-1982`，派生参数在 `commit` 未传 `--quiet` 时为 `--no-quiet`；`maintenance.autoDetach` 未设置时以 `gc.autoDetach` 决定 `--detach`/`--no-detach`，二者都未设置时为 `--detach`；`maintenance.autoDetach` 已设置时优先于 `gc.autoDetach`。
 **Out of scope:** 启用条件、`--[no-]quiet` 与 `maintenance.autoDetach`（由 `CS-25a` 承接）；默认分离时序与派生失败（由 `CS-25i` 承接）；测试隔离（由 `CS-25b` 承接）。
 
@@ -4386,17 +4386,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** 用例经 `libra` 二进制子进程运行（移除继承的 `LIBRA_NO_AUTO_MAINTENANCE` 与 `NEXTEST_RUN_ID`），`GIT_TRACE2_EVENT` 指向本用例独占的临时文件，断言前等待所有派生的维护进程退出。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`maintenance.autoDetach` 未设置且 `gc.autoDetach=false` 时 `libra commit --quiet --allow-empty -m a` 的 `child_start` argv 末项为 `--no-detach`。
-- [ ] AC2：`maintenance.autoDetach=false` 且 `gc.autoDetach=true` 时 argv 末项为 `--no-detach`。
-- [ ] AC3：`maintenance.autoDetach=true` 且 `gc.autoDetach=false` 时 argv 末项为 `--detach`。
-- [ ] AC4：未传 `--quiet` 的 `libra commit --allow-empty -m b` 的 `child_start` argv 含 `--no-quiet`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`maintenance.autoDetach` 未设置且 `gc.autoDetach=false` 时 `libra commit --quiet --allow-empty -m a` 的 `child_start` argv 末项为 `--no-detach`。
+- [x] AC2：`maintenance.autoDetach=false` 且 `gc.autoDetach=true` 时 argv 末项为 `--no-detach`。
+- [x] AC3：`maintenance.autoDetach=true` 且 `gc.autoDetach=false` 时 argv 末项为 `--detach`。
+- [x] AC4：未传 `--quiet` 的 `libra commit --allow-empty -m b` 的 `child_start` argv 含 `--no-quiet`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_autodetach_fallback)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_autodetach_fallback)'`（V-2；new；覆盖 AC1–AC4）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-06` 的 `T-2` 覆盖）
 **Dependencies:** `CS-25i`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-06`）, `DEP-CS-07`
@@ -4417,7 +4417,7 @@
 ### Task CS-25b: `commit` 自动维护的测试与 CI 隔离（#759）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-05 Wave-Z `Z1-A`：`LIBRA_NO_AUTO_MAINTENANCE=1`、非空 `NEXTEST_RUN_ID` 与预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不登记自动维护；共享 harness（`tests/command/mod.rs::base_libra_command` 与 `tests/helpers/config_repair.rs`）默认注入 `LIBRA_NO_AUTO_MAINTENANCE=1` 并同步 `.env.test.example`；验证 `commit_auto_maintenance_isolation` 与 `commit_auto_maintenance_isolation_harness_without_nextest`（SQLite & Pure-Redb PASS）。）
 **Description:** 自 `CS-25a` 拆出：`commit` 在以下任一条件下不登记自动维护请求：`LIBRA_NO_AUTO_MAINTENANCE=1`；进程环境含 nextest 设置的 `NEXTEST_RUN_ID`（覆盖 nextest 下任何直接或经 harness 派生的 `libra` 子进程，包括 `tests/command/commit_editor_test.rs:13`、`tests/command/commit_json_test.rs:21` 一类直接启动器）；预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`，`src/command/commit.rs:3019` 的 `preview`）。公共 harness 另对其派生的子进程注入 `LIBRA_NO_AUTO_MAINTENANCE=1`，覆盖诊断用的 `cargo test`。专项用例（`CS-25a`）显式移除这两个变量。
 **Out of scope:** 派生条件与参数（由 `CS-25a`、`CS-25e` 承接）；派生时序与派生失败（由 `CS-25i` 承接）；`.github/workflows/**` 改动（不需要：CI 全量门以 nextest 运行）。
 
@@ -4431,22 +4431,22 @@
 **夹具（FX-BASE 之外的差异化条件）:** AC1–AC7 以直接派生的 `libra` 子进程运行并设置 `GIT_TRACE2_EVENT`（指向用例 tempdir 内的文件），除被测变量外移除 `LIBRA_NO_AUTO_MAINTENANCE` 与 `NEXTEST_RUN_ID`；AC8 经公共 harness 启动，只移除 `NEXTEST_RUN_ID`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：仅设置 `LIBRA_NO_AUTO_MAINTENANCE=1` 时 `libra commit -m x` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC2：仅设置 `NEXTEST_RUN_ID` 时 `libra commit -m y` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC3：两者均未设置时 `libra commit -m z` 的 trace 含 `maintenance` 的 `child_start`（对照）。
-- [ ] AC4：两者均未设置时 `libra commit --dry-run` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC5：两者均未设置时 `libra commit --porcelain` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC6：两者均未设置时 `libra commit --short` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC7：两者均未设置时 `libra commit --long` 的 trace 不含 `maintenance` 的 `child_start`。
-- [ ] AC8：经公共 harness（`tests/command/mod.rs` 的 `base_libra_command`）启动、且显式移除 `NEXTEST_RUN_ID`（模拟诊断用 `cargo test`）、调用方未设置 `LIBRA_NO_AUTO_MAINTENANCE` 的 `libra commit -m w` 的 trace 不含 `maintenance` 的 `child_start`（由 harness 注入的变量抑制）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：仅设置 `LIBRA_NO_AUTO_MAINTENANCE=1` 时 `libra commit -m x` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC2：仅设置 `NEXTEST_RUN_ID` 时 `libra commit -m y` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC3：两者均未设置时 `libra commit -m z` 的 trace 含 `maintenance` 的 `child_start`（对照）。
+- [x] AC4：两者均未设置时 `libra commit --dry-run` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC5：两者均未设置时 `libra commit --porcelain` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC6：两者均未设置时 `libra commit --short` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC7：两者均未设置时 `libra commit --long` 的 trace 不含 `maintenance` 的 `child_start`。
+- [x] AC8：经公共 harness（`tests/command/mod.rs` 的 `base_libra_command`）启动、且显式移除 `NEXTEST_RUN_ID`（模拟诊断用 `cargo test`）、调用方未设置 `LIBRA_NO_AUTO_MAINTENANCE` 的 `libra commit -m w` 的 trace 不含 `maintenance` 的 `child_start`（由 harness 注入的变量抑制）。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_isolation)'`（V-2；new；覆盖 AC1–AC7）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_isolation_harness_without_nextest)'`（V-2；new；覆盖 AC8；trace 文件位于用例 tempdir，属测试夹具，随 tempdir 删除）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_isolation)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_auto_maintenance_isolation_harness_without_nextest)'`（V-2；new；覆盖 AC8；trace 文件位于用例 tempdir，属测试夹具，随 tempdir 删除）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-06` 的 `T-2` 覆盖）
 **Dependencies:** `CS-25e`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-06`）, `DEP-CS-07`

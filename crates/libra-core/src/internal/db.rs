@@ -889,6 +889,65 @@ pub fn sqlite_readonly_url(db_path: &str) -> String {
     format!("sqlite://{normalized_path}?mode=ro")
 }
 
+/// Open an existing SQLite database strictly read-only (`SQLITE_OPEN_READONLY`,
+/// `create_if_missing(false)`, literal path binding immune to URI `?`/`#`
+/// injection, bounded `busy_timeout`, and no WAL/migration side effects) and
+/// verify its schema version against `role`.
+///
+/// Returns `None` on any missing file, non-regular file, lock timeout, corrupt
+/// database, or unsupported future schema version.
+pub async fn open_sqlite_readonly_checked_with_timeout(
+    db_path: &Path,
+    role: schema::DatabaseRole,
+    busy_timeout: std::time::Duration,
+) -> Option<DatabaseConnection> {
+    let meta = std::fs::metadata(db_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let filename = std::path::absolute(db_path).ok()?;
+    filename.to_str()?;
+    let mut options = ConnectOptions::new("sqlite://completion-readonly");
+    options.max_connections(1);
+    options.sqlx_logging(false);
+    options.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
+    options.map_sqlx_sqlite_opts(move |opts| {
+        opts.filename(&filename)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(busy_timeout)
+    });
+    let conn = Database::connect(options).await.ok()?;
+    let valid = match role {
+        schema::DatabaseRole::Repository => matches!(
+            schema::inspect_schema_for_connection(&conn, schema::DatabaseRole::Repository).await,
+            Ok(SchemaCompatibility::Compatible { .. }
+                | SchemaCompatibility::UpgradeRequired { .. })
+        ),
+        schema::DatabaseRole::Capture => {
+            match schema::current_schema_version_for_role(&conn, schema::DatabaseRole::Capture)
+                .await
+            {
+                Ok(Some(version)) if version > schema::CAPTURE_SCHEMA_VERSION => false,
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        schema::DatabaseRole::GlobalConfig | schema::DatabaseRole::SystemConfig => {
+            matches!(
+                schema::inspect_configuration_schema(&conn, role).await,
+                Ok(inspection) if inspection.issue.is_none()
+            )
+        }
+        schema::DatabaseRole::Derived => false,
+    };
+    if !valid {
+        let _ = conn.close().await;
+        return None;
+    }
+    Some(conn)
+}
+
 /// Open an existing SQLite database strictly read-only (`mode=ro`) without
 /// running schema migrations or creating the file if missing.
 pub async fn open_database_readonly_without_migrations(

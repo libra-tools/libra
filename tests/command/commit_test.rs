@@ -12371,3 +12371,1208 @@ fn commit_prepare_commit_msg_hook_args() {
         "AC5/AC6: --amend --no-edit must pass 'commit' and literal 'HEAD' (not parent OID {head_before})"
     );
 }
+
+// ===========================================================================
+// CS-25a / CS-25i / CS-25e / CS-25b: Post-commit automatic maintenance
+// ===========================================================================
+
+mod commit_auto_maint_helpers {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::{Child, Command, Output, Stdio},
+        time::{Duration, Instant, SystemTime},
+    };
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::types::ObjectType,
+    };
+    use libra::utils::storage::{Storage, local::LocalStorage};
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    const TWO_WEEKS_PLUS_SECS: u64 = 15 * 24 * 60 * 60;
+
+    pub struct IsolatedAutoMaintEnv {
+        pub _dir: TempDir,
+        pub root: PathBuf,
+    }
+
+    impl IsolatedAutoMaintEnv {
+        pub fn new() -> Self {
+            let dir = TempDir::new().expect("create isolated auto-maint env");
+            let root = dir.path().to_path_buf();
+            fs::create_dir_all(root.join("home/.config")).expect("create isolated home");
+            Self { _dir: dir, root }
+        }
+    }
+
+    /// Build a direct `libra` child command with FX-BASE isolation and WITHOUT
+    /// `LIBRA_NO_AUTO_MAINTENANCE` or `NEXTEST_RUN_ID` unless explicitly given
+    /// in `extra_env`.
+    pub fn build_direct_libra_command(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Command {
+        let home = env_root.join("home");
+        let config_home = home.join(".config");
+        let global_db = env_root.join("global.db");
+        let system_db = env_root.join("system.db");
+        let _ = fs::create_dir_all(&config_home);
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env_remove("LIBRA_NO_AUTO_MAINTENANCE")
+            .env_remove("NEXTEST_RUN_ID")
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_COMMITTER_NAME", "Commit Auto Maint")
+            .env("LIBRA_COMMITTER_EMAIL", "commit-maint@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        if let Some(llvm_profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", llvm_profile);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    pub fn run_direct(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        build_direct_libra_command(args, cwd, env_root, extra_env)
+            .output()
+            .expect("execute direct libra command")
+    }
+
+    pub fn spawn_direct(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Child {
+        build_direct_libra_command(args, cwd, env_root, extra_env)
+            .spawn()
+            .expect("spawn direct libra command")
+    }
+
+    pub fn init_repo_with_identity(env_root: &Path) -> TempDir {
+        let repo = TempDir::new().expect("create repo tempdir");
+        let out = run_direct(
+            &["init"],
+            repo.path(),
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for (key, val) in [
+            ("user.name", "Commit Auto Maint"),
+            ("user.email", "commit-maint@example.com"),
+        ] {
+            let out = run_direct(
+                &["config", key, val],
+                repo.path(),
+                env_root,
+                &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+            );
+            assert!(
+                out.status.success(),
+                "config {key} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        repo
+    }
+
+    pub fn set_config(repo: &Path, env_root: &Path, key: &str, value: &str) {
+        let out = run_direct(
+            &["config", key, value],
+            repo,
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "config {key}={value} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    pub fn rev_parse_head(repo: &Path, env_root: &Path) -> String {
+        let out = run_direct(
+            &["rev-parse", "HEAD"],
+            repo,
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    pub fn head_subject(repo: &Path, env_root: &Path) -> String {
+        let out = run_direct(
+            &["log", "-1", "--format=%s"],
+            repo,
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "log -1 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    pub fn read_trace2_events(path: &Path) -> Vec<Value> {
+        let content = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read trace2 file '{}': {e}", path.display()));
+        content
+            .lines()
+            .enumerate()
+            .map(|(idx, line)| {
+                serde_json::from_str::<Value>(line).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid JSONL on line {} of '{}': {e}\nline={line:?}",
+                        idx + 1,
+                        path.display()
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub fn maintenance_child_starts(events: &[Value]) -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|ev| {
+                ev.get("event").and_then(Value::as_str) == Some("child_start")
+                    && ev
+                        .get("argv")
+                        .and_then(Value::as_array)
+                        .is_some_and(|argv| {
+                            argv.iter()
+                                .filter_map(Value::as_str)
+                                .any(|arg| arg == "maintenance")
+                        })
+            })
+            .collect()
+    }
+
+    pub fn child_start_argv_strings(event: &Value) -> Vec<String> {
+        event
+            .get("argv")
+            .and_then(Value::as_array)
+            .expect("child_start must carry argv array")
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .expect("child_start argv item must be string")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    pub fn matching_child_exit<'a>(events: &'a [Value], start: &Value) -> Option<&'a Value> {
+        let sid = start.get("sid").and_then(Value::as_str)?;
+        let child_id = start.get("child_id").and_then(Value::as_u64)?;
+        events.iter().find(|ev| {
+            ev.get("event").and_then(Value::as_str) == Some("child_exit")
+                && ev.get("sid").and_then(Value::as_str) == Some(sid)
+                && ev.get("child_id").and_then(Value::as_u64) == Some(child_id)
+        })
+    }
+
+    pub fn loose_object_path(repo_root: &Path, oid: &str) -> PathBuf {
+        repo_root
+            .join(".libra")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..])
+    }
+
+    pub fn list_loose_object_map(repo_root: &Path) -> BTreeMap<String, PathBuf> {
+        let objects_dir = repo_root.join(".libra").join("objects");
+        let mut out = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&objects_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if dir_name.len() != 2 || dir_name == "pack" || dir_name == "info" {
+                continue;
+            }
+            if let Ok(subs) = fs::read_dir(&path) {
+                for sub in subs.flatten() {
+                    let sub_path = sub.path();
+                    if sub_path.is_file()
+                        && let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str())
+                    {
+                        out.insert(format!("{dir_name}{file_name}"), sub_path);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn set_file_mtime(path: &Path, mtime: SystemTime) {
+        #[cfg(unix)]
+        let orig_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path)
+                .expect("stat loose file for mtime")
+                .permissions()
+                .mode();
+            if mode & 0o200 == 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))
+                    .expect("make loose file temporarily writable");
+            }
+            mode
+        };
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open loose file for set_modified");
+        file.set_modified(mtime).expect("set loose file mtime");
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if orig_mode & 0o200 == 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(orig_mode))
+                    .expect("restore original loose file mode");
+            }
+        }
+    }
+
+    pub struct OverThresholdFixture {
+        pub repo: TempDir,
+        pub aged_oids: Vec<String>,
+    }
+
+    /// Build a fresh repo with `total_loose` loose objects, of which `aged_count`
+    /// have mtime backdated more than 2 weeks.
+    pub async fn build_over_threshold_fixture(
+        env_root: &Path,
+        total_loose: usize,
+        aged_count: usize,
+        seed: &str,
+    ) -> OverThresholdFixture {
+        let repo = init_repo_with_identity(env_root);
+        let existing = list_loose_object_map(repo.path()).len();
+        assert!(
+            total_loose >= existing + aged_count,
+            "total_loose={total_loose} must accommodate existing={existing} + aged={aged_count}"
+        );
+        let to_create = total_loose - existing;
+        let storage =
+            LocalStorage::try_new(repo.path().join(".libra/objects")).expect("open LocalStorage");
+        let aged_mtime = SystemTime::now() - Duration::from_secs(TWO_WEEKS_PLUS_SECS);
+        let mut aged_oids = Vec::with_capacity(aged_count);
+        for idx in 0..to_create {
+            let payload = format!("commit-auto-maint-{seed}-{idx:04}\n").into_bytes();
+            let oid =
+                ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, &payload)
+                    .expect("hash fixture blob");
+            let oid_hex = oid.to_string();
+            storage
+                .put(&oid, &payload, ObjectType::Blob)
+                .await
+                .expect("write loose fixture blob");
+            let path = loose_object_path(repo.path(), &oid_hex);
+            assert!(path.exists(), "written loose object must exist");
+            if idx < aged_count {
+                set_file_mtime(&path, aged_mtime);
+                aged_oids.push(oid_hex);
+            }
+        }
+        assert_eq!(
+            list_loose_object_map(repo.path()).len(),
+            total_loose,
+            "fixture loose object count must match target"
+        );
+        OverThresholdFixture { repo, aged_oids }
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            if let Some((_, rest)) = stat.rsplit_once(") ")
+                && rest.starts_with('Z')
+            {
+                return false;
+            }
+            true
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    pub fn wait_for_pid_file(pid_path: &Path, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(text) = fs::read_to_string(pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pause pid file '{}'",
+                pid_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while is_pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for process {pid} to exit"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn wait_for_child_with_timeout(child: &mut Child, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if child
+                .try_wait()
+                .expect("poll child process status")
+                .is_some()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for child process to exit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// RAII guard for `<p>` / `<p>.pid` pause hooks: ensures the pause file is
+    /// removed and any paused maintenance worker finishes before tempdir drop.
+    pub struct PauseGuard {
+        pub pause_path: PathBuf,
+        pub pid_path: PathBuf,
+    }
+
+    impl PauseGuard {
+        pub fn new(dir: &Path, name: &str) -> Self {
+            let pause_path = dir.join(name);
+            let mut pid_os = pause_path.as_os_str().to_os_string();
+            pid_os.push(".pid");
+            let pid_path = PathBuf::from(pid_os);
+            fs::write(&pause_path, b"paused\n").expect("create pause file");
+            Self {
+                pause_path,
+                pid_path,
+            }
+        }
+
+        pub fn release(&self) {
+            let _ = fs::remove_file(&self.pause_path);
+        }
+    }
+
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.pause_path);
+            if let Ok(text) = fs::read_to_string(&self.pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while is_pid_alive(pid) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                #[cfg(unix)]
+                if is_pid_alive(pid) {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Backend-agnostic preview snapshot (V-6 FAIL-ATOMIC): verifies full
+    /// SNAP ①–⑨ on SQLite repos AND verifies refs, index, loose/pack objects,
+    /// and op-log bytes on both SQLite and pure-Redb repos.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct PortablePreviewSnap {
+        pub head: String,
+        pub refs_stdout: Vec<u8>,
+        pub index_bytes: Option<Vec<u8>>,
+        pub loose_files: BTreeMap<String, Vec<u8>>,
+        pub pack_files: BTreeMap<String, Vec<u8>>,
+        pub op_log_stdout: Vec<u8>,
+    }
+
+    pub struct PreviewSnap {
+        #[cfg(feature = "storage-sqlite")]
+        pub sqlite: Option<super::super::snapshot::RepoSnapshot>,
+        pub portable: PortablePreviewSnap,
+    }
+
+    pub async fn capture_preview_snap(repo: &Path, env_root: &Path) -> PreviewSnap {
+        #[cfg(feature = "storage-sqlite")]
+        let sqlite = super::cs_capture_snap_if_sqlite(repo).await;
+
+        let head = rev_parse_head(repo, env_root);
+        let refs_out = run_direct(
+            &["show-ref"],
+            repo,
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(refs_out.status.success(), "show-ref failed");
+        let op_out = run_direct(
+            &["op", "log", "--json"],
+            repo,
+            env_root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert!(
+            op_out.status.success(),
+            "op log --json failed: {}",
+            String::from_utf8_lossy(&op_out.stderr)
+        );
+        let index_bytes = fs::read(repo.join(".libra/index")).ok();
+        let loose_files = list_loose_object_map(repo)
+            .into_iter()
+            .map(|(oid, path)| (oid, fs::read(path).expect("read loose file")))
+            .collect();
+        let mut pack_files = BTreeMap::new();
+        let pack_dir = repo.join(".libra/objects/pack");
+        if pack_dir.exists() {
+            for entry in fs::read_dir(&pack_dir).expect("read pack dir").flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    pack_files.insert(name, fs::read(&path).expect("read pack file"));
+                }
+            }
+        }
+        PreviewSnap {
+            #[cfg(feature = "storage-sqlite")]
+            sqlite,
+            portable: PortablePreviewSnap {
+                head,
+                refs_stdout: refs_out.stdout,
+                index_bytes,
+                loose_files,
+                pack_files,
+                op_log_stdout: op_out.stdout,
+            },
+        }
+    }
+
+    pub fn assert_preview_snap_eq(before: &PreviewSnap, after: &PreviewSnap, context: &str) {
+        #[cfg(feature = "storage-sqlite")]
+        if let (Some(b), Some(a)) = (&before.sqlite, &after.sqlite) {
+            super::super::snapshot::assert_snap_eq(
+                b,
+                a,
+                &super::super::snapshot::SnapCompareOptions::strict(),
+            );
+        }
+        assert_eq!(
+            before.portable, after.portable,
+            "{context}: preview command must preserve repository state (SNAP-EQ)"
+        );
+    }
+}
+
+/// CS-25a AC1–AC8 (#759): `libra commit` spawns post-commit automatic
+/// maintenance after releasing the shared maintenance lock, following Git's
+/// `maintenance.auto` / `gc.auto` enable rules, synchronous foreground waiting
+/// under `maintenance.autoDetach=false`, trace2 `child_start`/`child_exit`, and
+/// non-propagation of maintenance child failures.
+#[tokio::test]
+async fn commit_auto_maintenance_trace2() {
+    use std::time::Duration;
+
+    use commit_auto_maint_helpers::*;
+
+    let env = IsolatedAutoMaintEnv::new();
+    let trace_dir = tempdir().expect("create trace dir");
+    let pause_dir = tempdir().expect("create pause dir");
+
+    // AC1: default config -> `libra commit --quiet --allow-empty -m 1` emits
+    // `child_start` with exact argv `["git","maintenance","run","--auto","--quiet","--detach"]`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        let trace = trace_dir.path().join("ac1.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "1"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC1 commit --quiet --allow-empty -m 1");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(
+            starts.len(),
+            1,
+            "AC1 expected exactly one maintenance child_start, got: {events:?}"
+        );
+        assert_eq!(
+            child_start_argv_strings(starts[0]),
+            vec!["git", "maintenance", "run", "--auto", "--quiet", "--detach"],
+            "AC1 child_start argv must match Git t7900"
+        );
+        let exit = matching_child_exit(&events, starts[0]).expect("AC1 matching child_exit");
+        assert_eq!(exit["code"].as_i64(), Some(0), "AC1 child_exit code == 0");
+    }
+
+    // AC2: `maintenance.auto=false` -> trace contains NO `maintenance` `child_start`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "maintenance.auto", "false");
+        let trace = trace_dir.path().join("ac2.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "1"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC2 commit with maintenance.auto=false");
+        let events = read_trace2_events(&trace);
+        assert!(
+            maintenance_child_starts(&events).is_empty(),
+            "AC2 maintenance.auto=false must not spawn maintenance: {events:?}"
+        );
+    }
+
+    // AC3: `maintenance.auto` unset and `gc.auto=0` -> trace contains NO `maintenance` `child_start`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "gc.auto", "0");
+        let trace = trace_dir.path().join("ac3.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "1"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC3 commit with gc.auto=0");
+        let events = read_trace2_events(&trace);
+        assert!(
+            maintenance_child_starts(&events).is_empty(),
+            "AC3 gc.auto=0 with unset maintenance.auto must not spawn maintenance: {events:?}"
+        );
+    }
+
+    // AC4: `maintenance.auto=true` and `gc.auto=0` -> trace contains AC1's `child_start`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "maintenance.auto", "true");
+        set_config(repo.path(), &env.root, "gc.auto", "0");
+        let trace = trace_dir.path().join("ac4.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "1"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC4 commit with maintenance.auto=true gc.auto=0");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(
+            starts.len(),
+            1,
+            "AC4 maintenance.auto=true must override gc.auto=0: {events:?}"
+        );
+        assert_eq!(
+            child_start_argv_strings(starts[0]),
+            vec!["git", "maintenance", "run", "--auto", "--quiet", "--detach"],
+            "AC4 child_start argv must match AC1"
+        );
+    }
+
+    // AC5 & AC6: Over-threshold repo (120 loose objects, 60 aged) with
+    // `maintenance.autoDetach=false` and pause hook -> `commit` blocks until
+    // pause file is removed, then returns 0 with all 60 aged objects packed.
+    {
+        let fixture = build_over_threshold_fixture(&env.root, 120, 60, "cs25a-fg").await;
+        set_config(
+            fixture.repo.path(),
+            &env.root,
+            "maintenance.autoDetach",
+            "false",
+        );
+        let pause = PauseGuard::new(pause_dir.path(), "cs25a-ac5-pause");
+        let pause_str = pause.pause_path.to_string_lossy().into_owned();
+
+        let mut commit_child = spawn_direct(
+            &["commit", "--allow-empty", "-m", "2"],
+            fixture.repo.path(),
+            &env.root,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause_str),
+            ],
+        );
+
+        let _maint_pid = wait_for_pid_file(&pause.pid_path, Duration::from_secs(30));
+
+        // AC5: while `<p>` exists after `<p>.pid` appeared, `commit` must still be running.
+        assert!(
+            commit_child
+                .try_wait()
+                .expect("poll commit child")
+                .is_none(),
+            "AC5: commit must wait synchronously for foreground maintenance when maintenance.autoDetach=false"
+        );
+
+        // AC6: release pause, wait for commit to finish (exit 0), verify all 60 aged objects packed.
+        pause.release();
+        wait_for_child_with_timeout(&mut commit_child, Duration::from_secs(30));
+        let commit_out = commit_child
+            .wait_with_output()
+            .expect("collect commit output");
+        assert_cli_success(&commit_out, "AC6 foreground auto-maintenance commit");
+        for oid in &fixture.aged_oids {
+            assert!(
+                !loose_object_path(fixture.repo.path(), oid).exists(),
+                "AC6: aged object {oid} must no longer exist as loose after foreground commit returns"
+            );
+        }
+    }
+
+    // AC7 & AC8: Forced maintenance failure (`LIBRA_TEST_MAINTENANCE_FORCE_FAIL=1`)
+    // emits non-zero `child_exit` for the maintenance `child_id`, while `commit`
+    // still exits 0 and advances HEAD.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        let seed_out = run_direct(
+            &["commit", "--allow-empty", "-m", "seed"],
+            repo.path(),
+            &env.root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert_cli_success(&seed_out, "seed commit for AC7/AC8");
+        let head_before = rev_parse_head(repo.path(), &env.root);
+        set_config(repo.path(), &env.root, "maintenance.autoDetach", "false");
+
+        let trace = trace_dir.path().join("ac78.jsonl");
+        let out = run_direct(
+            &["commit", "--allow-empty", "-m", "4"],
+            repo.path(),
+            &env.root,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_MAINTENANCE_FORCE_FAIL", "1"),
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ],
+        );
+
+        // AC8: commit exits 0 and HEAD points to the newly created commit.
+        assert_cli_success(&out, "AC8 commit must succeed despite maintenance failure");
+        let head_after = rev_parse_head(repo.path(), &env.root);
+        assert_ne!(
+            head_after, head_before,
+            "AC8: HEAD must advance to new commit"
+        );
+        assert_eq!(
+            head_subject(repo.path(), &env.root),
+            "4",
+            "AC8: HEAD must point to commit '4'"
+        );
+
+        // AC7: trace has matching `child_exit` with non-zero `code`.
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(
+            starts.len(),
+            1,
+            "AC7 expected maintenance child_start, got: {events:?}"
+        );
+        let exit = matching_child_exit(&events, starts[0])
+            .expect("AC7 matching child_exit event must exist");
+        let code = exit["code"]
+            .as_i64()
+            .expect("AC7 child_exit must carry integer code");
+        assert_ne!(
+            code, 0,
+            "AC7 maintenance child_exit code must be non-zero under LIBRA_TEST_MAINTENANCE_FORCE_FAIL=1: {exit}"
+        );
+    }
+}
+
+/// CS-25i AC1–AC6 (#759): default detached auto-maintenance returns immediately
+/// without waiting for the detached background worker, and spawn failure emits
+/// `child_start` + `child_exit` with `code: -1` while `commit` still exits 0
+/// with HEAD pointing to the new commit.
+#[tokio::test]
+async fn commit_auto_maintenance_detach_and_spawn_failure() {
+    use std::time::Duration;
+
+    use commit_auto_maint_helpers::*;
+
+    let env = IsolatedAutoMaintEnv::new();
+    let trace_dir = tempdir().expect("create trace dir");
+    let pause_dir = tempdir().expect("create pause dir");
+
+    // AC1–AC3: Default detach (`maintenance.autoDetach` & `gc.autoDetach` unset)
+    // on an over-threshold repo (120 loose objects, 60 aged).
+    {
+        let fixture = build_over_threshold_fixture(&env.root, 120, 60, "cs25i-detach").await;
+        let pause = PauseGuard::new(pause_dir.path(), "cs25i-ac1-pause");
+        let pause_str = pause.pause_path.to_string_lossy().into_owned();
+
+        let mut commit_child = spawn_direct(
+            &["commit", "--allow-empty", "-m", "d"],
+            fixture.repo.path(),
+            &env.root,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause_str),
+            ],
+        );
+
+        // AC1: `commit` returns with exit code 0 while `<p>` still exists.
+        wait_for_child_with_timeout(&mut commit_child, Duration::from_secs(30));
+        let commit_out = commit_child
+            .wait_with_output()
+            .expect("collect detached commit output");
+        assert_cli_success(
+            &commit_out,
+            "AC1 detached commit must return 0 without deleting pause file",
+        );
+
+        // AC2: once `<p>.pid` appears, all 60 aged objects are still loose.
+        let worker_pid = wait_for_pid_file(&pause.pid_path, Duration::from_secs(30));
+        for oid in &fixture.aged_oids {
+            assert!(
+                loose_object_path(fixture.repo.path(), oid).exists(),
+                "AC2: aged object {oid} must still be loose while detached maintenance worker is paused"
+            );
+        }
+
+        // AC3: delete `<p>` and wait for detached worker to exit -> all 60 aged objects packed.
+        pause.release();
+        wait_for_pid_exit(worker_pid, Duration::from_secs(30));
+        for oid in &fixture.aged_oids {
+            assert!(
+                !loose_object_path(fixture.repo.path(), oid).exists(),
+                "AC3: aged object {oid} must no longer be loose after detached maintenance worker exits"
+            );
+        }
+    }
+
+    // AC4–AC6: Spawn failure via `LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM` under
+    // `LIBRA_TEST=1` does not fail `commit` and records `child_start` +
+    // matching `child_exit` with `code: -1`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        let seed_out = run_direct(
+            &["commit", "--allow-empty", "-m", "seed"],
+            repo.path(),
+            &env.root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert_cli_success(&seed_out, "seed commit for AC4-AC6");
+        let head_before = rev_parse_head(repo.path(), &env.root);
+
+        let missing_program = trace_dir.path().join("definitely-nonexistent-maint-binary");
+        assert!(!missing_program.exists());
+        let trace = trace_dir.path().join("spawn-fail.jsonl");
+
+        let out = run_direct(
+            &["commit", "--allow-empty", "-m", "s"],
+            repo.path(),
+            &env.root,
+            &[
+                ("LIBRA_TEST", "1"),
+                (
+                    "LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM",
+                    missing_program.to_str().unwrap(),
+                ),
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ],
+        );
+
+        // AC4: commit exits 0 and HEAD points to the new commit.
+        assert_cli_success(&out, "AC4 commit must exit 0 when maintenance spawn fails");
+        let head_after = rev_parse_head(repo.path(), &env.root);
+        assert_ne!(
+            head_after, head_before,
+            "AC4: HEAD must advance on spawn failure"
+        );
+        assert_eq!(
+            head_subject(repo.path(), &env.root),
+            "s",
+            "AC4: HEAD must point to commit 's'"
+        );
+
+        // AC5: trace contains `child_start` for `maintenance`.
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(
+            starts.len(),
+            1,
+            "AC5 spawn failure trace must contain maintenance child_start: {events:?}"
+        );
+
+        // AC6: matching `child_exit` has `code == -1`.
+        let exit = matching_child_exit(&events, starts[0])
+            .expect("AC6 matching child_exit event must exist on spawn failure");
+        assert_eq!(
+            exit["code"].as_i64(),
+            Some(-1),
+            "AC6 spawn failure child_exit code must be -1: {exit}"
+        );
+
+        // Production safety: without `LIBRA_TEST=1`, `LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM`
+        // is ignored and real maintenance runs with exit code 0.
+        let prod_trace = trace_dir.path().join("spawn-prod-ignores-hook.jsonl");
+        let prod_out = run_direct(
+            &["commit", "--allow-empty", "-m", "prod-check"],
+            repo.path(),
+            &env.root,
+            &[
+                (
+                    "LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM",
+                    missing_program.to_str().unwrap(),
+                ),
+                ("GIT_TRACE2_EVENT", prod_trace.to_str().unwrap()),
+            ],
+        );
+        assert_cli_success(&prod_out, "production commit ignores spawn hook");
+        let prod_events = read_trace2_events(&prod_trace);
+        let prod_starts = maintenance_child_starts(&prod_events);
+        assert_eq!(prod_starts.len(), 1);
+        let prod_exit = matching_child_exit(&prod_events, prod_starts[0]).expect("prod child_exit");
+        assert_eq!(
+            prod_exit["code"].as_i64(),
+            Some(0),
+            "without LIBRA_TEST=1, spawn program hook must be ignored"
+        );
+    }
+}
+
+/// CS-25e AC1–AC4 (#759): post-commit auto-maintenance argument mapping for
+/// `--no-quiet` and `maintenance.autoDetach` -> `gc.autoDetach` fallback.
+#[tokio::test]
+async fn commit_auto_maintenance_autodetach_fallback() {
+    use commit_auto_maint_helpers::*;
+
+    let env = IsolatedAutoMaintEnv::new();
+    let trace_dir = tempdir().expect("create trace dir");
+
+    // AC1: `maintenance.autoDetach` unset & `gc.autoDetach=false` -> last argv item is `--no-detach`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "gc.autoDetach", "false");
+        let trace = trace_dir.path().join("ac1.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "a"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC1 gc.autoDetach=false");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(starts.len(), 1, "AC1 expected maintenance child_start");
+        let argv = child_start_argv_strings(starts[0]);
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("--no-detach"),
+            "AC1 last argv item must be --no-detach: {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "git",
+                "maintenance",
+                "run",
+                "--auto",
+                "--quiet",
+                "--no-detach"
+            ]
+        );
+    }
+
+    // AC2: `maintenance.autoDetach=false` & `gc.autoDetach=true` -> last argv item is `--no-detach`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "maintenance.autoDetach", "false");
+        set_config(repo.path(), &env.root, "gc.autoDetach", "true");
+        let trace = trace_dir.path().join("ac2.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "a2"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC2 maintenance.autoDetach=false wins");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(starts.len(), 1, "AC2 expected maintenance child_start");
+        let argv = child_start_argv_strings(starts[0]);
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("--no-detach"),
+            "AC2 last argv item must be --no-detach: {argv:?}"
+        );
+    }
+
+    // AC3: `maintenance.autoDetach=true` & `gc.autoDetach=false` -> last argv item is `--detach`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        set_config(repo.path(), &env.root, "maintenance.autoDetach", "true");
+        set_config(repo.path(), &env.root, "gc.autoDetach", "false");
+        let trace = trace_dir.path().join("ac3.jsonl");
+        let out = run_direct(
+            &["commit", "--quiet", "--allow-empty", "-m", "a3"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC3 maintenance.autoDetach=true wins");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(starts.len(), 1, "AC3 expected maintenance child_start");
+        let argv = child_start_argv_strings(starts[0]);
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("--detach"),
+            "AC3 last argv item must be --detach: {argv:?}"
+        );
+    }
+
+    // AC4: `commit` without `--quiet` -> `child_start` argv contains `--no-quiet`.
+    {
+        let repo = init_repo_with_identity(&env.root);
+        let trace = trace_dir.path().join("ac4.jsonl");
+        let out = run_direct(
+            &["commit", "--allow-empty", "-m", "b"],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, "AC4 commit without --quiet");
+        let events = read_trace2_events(&trace);
+        let starts = maintenance_child_starts(&events);
+        assert_eq!(starts.len(), 1, "AC4 expected maintenance child_start");
+        let argv = child_start_argv_strings(starts[0]);
+        assert!(
+            argv.iter().any(|a| a == "--no-quiet"),
+            "AC4 argv must contain --no-quiet: {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "git",
+                "maintenance",
+                "run",
+                "--auto",
+                "--no-quiet",
+                "--detach"
+            ]
+        );
+    }
+}
+
+/// CS-25b AC1–AC7 (#759) + V-6 SNAP-EQ: post-commit auto-maintenance is
+/// suppressed by `LIBRA_NO_AUTO_MAINTENANCE=1`, `NEXTEST_RUN_ID`, and all
+/// preview modes (`--dry-run`, `--porcelain`, `--short`, `--long`).
+#[tokio::test]
+async fn commit_auto_maintenance_isolation() {
+    use commit_auto_maint_helpers::*;
+
+    let env = IsolatedAutoMaintEnv::new();
+    let repo = init_repo_with_identity(&env.root);
+    let trace_dir = tempdir().expect("create trace dir");
+
+    let stage_file = |name: &str, body: &str| {
+        fs::write(repo.path().join(name), body).expect("write fixture file");
+        let add_out = run_direct(
+            &["add", name],
+            repo.path(),
+            &env.root,
+            &[("LIBRA_NO_AUTO_MAINTENANCE", "1")],
+        );
+        assert_cli_success(&add_out, &format!("add {name}"));
+    };
+
+    // AC1: Only `LIBRA_NO_AUTO_MAINTENANCE=1` set -> NO maintenance `child_start`.
+    stage_file("ac1.txt", "ac1\n");
+    let trace1 = trace_dir.path().join("ac1.jsonl");
+    let out1 = run_direct(
+        &["commit", "--no-verify", "-m", "x"],
+        repo.path(),
+        &env.root,
+        &[
+            ("LIBRA_NO_AUTO_MAINTENANCE", "1"),
+            ("GIT_TRACE2_EVENT", trace1.to_str().unwrap()),
+        ],
+    );
+    assert_cli_success(&out1, "AC1 commit with LIBRA_NO_AUTO_MAINTENANCE=1");
+    let events1 = read_trace2_events(&trace1);
+    assert!(
+        maintenance_child_starts(&events1).is_empty(),
+        "AC1 LIBRA_NO_AUTO_MAINTENANCE=1 must suppress maintenance: {events1:?}"
+    );
+
+    // AC2: Only `NEXTEST_RUN_ID` set -> NO maintenance `child_start`.
+    stage_file("ac2.txt", "ac2\n");
+    let trace2 = trace_dir.path().join("ac2.jsonl");
+    let out2 = run_direct(
+        &["commit", "--no-verify", "-m", "y"],
+        repo.path(),
+        &env.root,
+        &[
+            ("NEXTEST_RUN_ID", "test-nextest-run-id"),
+            ("GIT_TRACE2_EVENT", trace2.to_str().unwrap()),
+        ],
+    );
+    assert_cli_success(&out2, "AC2 commit with NEXTEST_RUN_ID");
+    let events2 = read_trace2_events(&trace2);
+    assert!(
+        maintenance_child_starts(&events2).is_empty(),
+        "AC2 NEXTEST_RUN_ID must suppress maintenance: {events2:?}"
+    );
+
+    // AC3: Neither set -> maintenance `child_start` IS present (control).
+    stage_file("ac3.txt", "ac3\n");
+    let trace3 = trace_dir.path().join("ac3.jsonl");
+    let out3 = run_direct(
+        &["commit", "--no-verify", "-m", "z"],
+        repo.path(),
+        &env.root,
+        &[("GIT_TRACE2_EVENT", trace3.to_str().unwrap())],
+    );
+    assert_cli_success(&out3, "AC3 control commit without suppression vars");
+    let events3 = read_trace2_events(&trace3);
+    assert_eq!(
+        maintenance_child_starts(&events3).len(),
+        1,
+        "AC3 control commit must spawn maintenance: {events3:?}"
+    );
+
+    // AC4–AC7: Stage a change and run each preview mode without suppression vars;
+    // every preview mode must emit NO maintenance `child_start` AND preserve SNAP-EQ (V-6).
+    stage_file("preview.txt", "preview content\n");
+    for (label, flag) in [
+        ("AC4 --dry-run", "--dry-run"),
+        ("AC5 --porcelain", "--porcelain"),
+        ("AC6 --short", "--short"),
+        ("AC7 --long", "--long"),
+    ] {
+        let snap_before = capture_preview_snap(repo.path(), &env.root).await;
+        let trace = trace_dir
+            .path()
+            .join(format!("preview-{}.jsonl", flag.trim_start_matches('-')));
+        let out = run_direct(
+            &["commit", flag],
+            repo.path(),
+            &env.root,
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        );
+        assert_cli_success(&out, label);
+        let events = read_trace2_events(&trace);
+        assert!(
+            maintenance_child_starts(&events).is_empty(),
+            "{label} must not spawn maintenance: {events:?}"
+        );
+        let snap_after = capture_preview_snap(repo.path(), &env.root).await;
+        assert_preview_snap_eq(&snap_before, &snap_after, label);
+    }
+}
+
+/// CS-25b AC8 (#759): commits spawned through the shared `base_libra_command`
+/// test harness suppress auto-maintenance even when `NEXTEST_RUN_ID` is
+/// explicitly removed (simulating standalone `cargo test`).
+#[test]
+fn commit_auto_maintenance_isolation_harness_without_nextest() {
+    use commit_auto_maint_helpers::*;
+
+    let repo = tempdir().expect("create repo tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    fs::write(repo.path().join("w.txt"), "harness\n").expect("write w.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "w.txt"], repo.path()),
+        "add w.txt",
+    );
+
+    let trace_dir = tempdir().expect("create trace dir");
+    let trace_path = trace_dir.path().join("harness-ac8.jsonl");
+
+    // Caller explicitly removes `NEXTEST_RUN_ID` and does NOT set
+    // `LIBRA_NO_AUTO_MAINTENANCE`; suppression must come from `base_libra_command`.
+    let mut cmd = base_libra_command(&["commit", "--no-verify", "-m", "w"], repo.path());
+    cmd.env_remove("NEXTEST_RUN_ID")
+        .env("GIT_TRACE2_EVENT", trace_path.to_str().unwrap());
+    let output = cmd.output().expect("execute commit via base_libra_command");
+    assert_cli_success(&output, "AC8 commit via base_libra_command");
+
+    let events = read_trace2_events(&trace_path);
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["event"] == "cmd_name" && ev["name"] == "commit"),
+        "AC8 trace must contain cmd_name=commit: {events:?}"
+    );
+    assert!(
+        maintenance_child_starts(&events).is_empty(),
+        "AC8 base_libra_command must inject LIBRA_NO_AUTO_MAINTENANCE=1 to suppress maintenance: {events:?}"
+    );
+}

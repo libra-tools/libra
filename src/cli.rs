@@ -7454,7 +7454,8 @@ async fn parse_async_scoped_inner(
         } else {
             None
         };
-        let command_future = Box::pin(async {
+        let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let raw_command_future = async {
             match args.command {
                 Commands::Init(cmd_args) => {
                     let original_dir = utils::util::cur_dir();
@@ -7809,7 +7810,11 @@ async fn parse_async_scoped_inner(
                 }
             }
             Ok(())
-        });
+        };
+        let command_future = Box::pin(command::commit::with_auto_maintenance_request_slot(
+            auto_maintenance_slot.clone(),
+            raw_command_future,
+        ));
         let command_result: CliResult<()> = if let Some(scope) =
             crate::internal::worktree_scope::WorktreeScope::request_scope()
             && !matches!(
@@ -7846,6 +7851,21 @@ async fn parse_async_scoped_inner(
 
         command_result?;
 
+        // ADR-CS-03 (CS-25a / CS-25i / CS-25e / CS-25b): Release the
+        // command-level shared maintenance lock before spawning post-commit
+        // automatic maintenance so the child `maintenance run --auto` can
+        // immediately acquire `MaintenanceLock::exclusive` without deadlocking
+        // against its parent. `run_with_operation` has already finished, so
+        // `ScopeLease` is released too.
+        let pending_auto_maintenance = auto_maintenance_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(request) = pending_auto_maintenance {
+            maintenance_lock.take();
+            run_post_commit_auto_maintenance(request).await;
+        }
+
         // Check only after the queue outcome has been recorded, so
         // --exit-code-on-warning also covers durable pending index repair.
         if output.exit_code_on_warning && utils::output::warning_was_emitted() {
@@ -7863,6 +7883,241 @@ async fn parse_async_scoped_inner(
             dispatch_future,
         )
         .await
+    }
+}
+
+const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";
+const TEST_MAINTENANCE_SPAWN_PROGRAM_ENV: &str = "LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM";
+
+/// Decide whether post-commit automatic maintenance is enabled according to
+/// Git `run-command.c:1961-1966` (`ADR-CS-03` / `CS-25a`).
+///
+/// - If `maintenance.auto` is configured, its boolean value decides (ignoring
+///   `gc.auto`).
+/// - Otherwise, enabled iff `gc.auto` is unset or parses to an integer `> 0`.
+async fn is_post_commit_auto_maintenance_enabled() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, parse_git_config_int,
+        read_cascaded_config_value_strict,
+    };
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "maintenance.auto")
+        .await
+    {
+        Ok(Some(raw)) => match parse_git_config_bool(&raw) {
+            Some(enabled) => return enabled,
+            None => {
+                tracing::debug!(
+                    value = %raw,
+                    "ignoring invalid boolean value for maintenance.auto during post-commit auto-maintenance"
+                );
+                return false;
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.auto during post-commit auto-maintenance"
+            );
+            return false;
+        }
+    }
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.auto").await {
+        Ok(Some(raw)) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match parse_git_config_int(&normalized) {
+                Some(threshold) => threshold > 0,
+                None => {
+                    tracing::debug!(
+                        value = %raw,
+                        "ignoring invalid integer value for gc.auto during post-commit auto-maintenance"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(None) => true,
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.auto during post-commit auto-maintenance"
+            );
+            false
+        }
+    }
+}
+
+/// Resolve whether post-commit automatic maintenance should pass `--detach` or
+/// `--no-detach`, following Git `run-command.c:1974-1982` (`CS-25a`, `CS-25i`,
+/// `CS-25e`):
+///
+/// 1. `maintenance.autoDetach` (wins when configured)
+/// 2. `gc.autoDetach` (fallback when `maintenance.autoDetach` is unset)
+/// 3. default `true` (`--detach`)
+async fn resolve_post_commit_auto_detach() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict,
+    };
+
+    match read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "maintenance.autoDetach",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for maintenance.autoDetach during post-commit auto-maintenance"
+            );
+            return true;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.autoDetach").await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    true
+}
+
+fn resolve_auto_maintenance_program_from(
+    test_sentinel: Option<&str>,
+    override_program: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::path::PathBuf> {
+    if test_sentinel == Some("1")
+        && let Some(program) = override_program
+        && !program.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(program));
+    }
+    std::env::current_exe()
+}
+
+fn resolve_auto_maintenance_program() -> std::io::Result<std::path::PathBuf> {
+    resolve_auto_maintenance_program_from(
+        std::env::var(TEST_ENV_SENTINEL).ok().as_deref(),
+        std::env::var_os(TEST_MAINTENANCE_SPAWN_PROGRAM_ENV).as_deref(),
+    )
+}
+
+fn build_auto_maintenance_command_args(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    bare: bool,
+    config_overrides: Option<&crate::internal::config::CliConfigOverrides>,
+    quiet: bool,
+    detach: bool,
+) -> (Vec<std::ffi::OsString>, [&'static str; 5]) {
+    let quiet_flag = if quiet { "--quiet" } else { "--no-quiet" };
+    let detach_flag = if detach { "--detach" } else { "--no-detach" };
+    let git_args = ["maintenance", "run", "--auto", quiet_flag, detach_flag];
+
+    let mut args = Vec::with_capacity(git_args.len() + 8);
+    if let Some(git_dir) = git_dir {
+        args.push(std::ffi::OsString::from("--git-dir"));
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push(std::ffi::OsString::from("--work-tree"));
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    if bare {
+        args.push(std::ffi::OsString::from("--bare"));
+    }
+    if let Some(overrides) = config_overrides {
+        for entry in overrides.entries() {
+            if !command::maintenance::is_safe_maintenance_forwarded_config_key(&entry.raw_key) {
+                continue;
+            }
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(std::ffi::OsString::from(format!(
+                "{}={}",
+                entry.raw_key, entry.value
+            )));
+        }
+    }
+    for arg in git_args {
+        args.push(std::ffi::OsString::from(arg));
+    }
+    (args, git_args)
+}
+
+/// Spawn `libra maintenance run --auto` after a successful non-preview commit
+/// (`ADR-CS-03`, `CS-25a`, `CS-25i`, `CS-25e`).
+///
+/// Mirrors Git `builtin/commit.c:1965`: neither spawn failure nor a non-zero
+/// maintenance exit status ever propagates to `libra commit`'s exit code.
+async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintenanceRequest) {
+    if !is_post_commit_auto_maintenance_enabled().await {
+        return;
+    }
+
+    let detach = resolve_post_commit_auto_detach().await;
+    let program = match resolve_auto_maintenance_program() {
+        Ok(program) => program,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to resolve executable for post-commit auto-maintenance"
+            );
+            return;
+        }
+    };
+
+    let overrides = crate::internal::config::current_cli_config_overrides();
+    let (cmd_args, git_args) = build_auto_maintenance_command_args(
+        crate::utils::util::global_git_dir_override(),
+        crate::utils::util::global_work_tree_override(),
+        crate::utils::util::global_bare_context_active(),
+        overrides.as_deref(),
+        request.quiet,
+        detach,
+    );
+
+    let mut cmd = std::process::Command::new(&program);
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.current_dir(cwd);
+    }
+    cmd.args(cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
+        tracing::debug!(
+            program = %program.display(),
+            error = %err,
+            "post-commit auto-maintenance subprocess failed to spawn"
+        );
     }
 }
 
@@ -12100,6 +12355,90 @@ mod tests {
             false,
         );
         check(&["libra", "--machine", "am", "--no-quiet"], true);
+    }
+
+    #[test]
+    fn auto_maintenance_program_override_requires_libra_test_sentinel() {
+        use std::ffi::OsStr;
+
+        let current = std::env::current_exe().expect("current_exe");
+        let custom = OsStr::new("/nonexistent/test-maintenance-program");
+
+        assert_eq!(
+            resolve_auto_maintenance_program_from(None, Some(custom)).expect("no sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("0"), Some(custom)).expect("zero sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(OsStr::new("")))
+                .expect("empty override"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(custom))
+                .expect("active sentinel + override"),
+            std::path::PathBuf::from(custom)
+        );
+    }
+
+    #[test]
+    fn auto_maintenance_command_args_forward_repo_context_and_keep_trace_argv_git_compatible() {
+        let overrides = crate::internal::config::CliConfigOverrides::parse_all(&[
+            "gc.auto=1".to_string(),
+            "http.extraHeader=Authorization: Bearer super-secret-token".to_string(),
+            "credential.helper=store".to_string(),
+            "core.sshCommand=evil".to_string(),
+            "maintenance.autoDetach=false".to_string(),
+        ])
+        .expect("parse overrides");
+        let (args, git_args) = build_auto_maintenance_command_args(
+            Some(Path::new("/repo/.libra")),
+            Some(Path::new("/repo")),
+            true,
+            Some(&overrides),
+            false,
+            false,
+        );
+        assert!(
+            args.iter().all(|a| {
+                let s = a.to_string_lossy();
+                !s.contains("super-secret-token")
+                    && !s.contains("extraHeader")
+                    && !s.contains("credential.helper")
+                    && !s.contains("sshCommand")
+            }),
+            "auto-maintenance child argv must never expose non-allowlisted or sensitive -c values: {args:?}"
+        );
+        assert_eq!(
+            git_args,
+            ["maintenance", "run", "--auto", "--no-quiet", "--no-detach"]
+        );
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "--git-dir",
+                "/repo/.libra",
+                "--work-tree",
+                "/repo",
+                "--bare",
+                "-c",
+                "gc.auto=1",
+                "-c",
+                "maintenance.autoDetach=false",
+                "maintenance",
+                "run",
+                "--auto",
+                "--no-quiet",
+                "--no-detach",
+            ]
+        );
     }
 }
 

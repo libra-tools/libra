@@ -884,6 +884,45 @@ pub fn load_state_readonly_at(path: &std::path::Path) -> WorktreeResult<Worktree
     Ok(state)
 }
 
+/// Strictly bounded, non-blocking, symlink-refusing read-only registry loader for shell
+/// completion and other latency-bounded callers.
+///
+/// Unlike [`load_state_readonly_at`], this helper never calls ambient `util::storage_path()`,
+/// refuses symlinks and FIFOs via `worktree_layout::read_regular_metadata`,
+/// caps the read at `max_bytes`, and returns `Ok(None)` when `worktrees.json` does not exist.
+pub fn load_state_readonly_bounded_at(
+    common: &Path,
+    max_bytes: usize,
+) -> WorktreeResult<Option<WorktreeState>> {
+    let path = common.join("worktrees.json");
+    let raw = match crate::utils::worktree_layout::read_regular_metadata(
+        common,
+        Path::new("worktrees.json"),
+        max_bytes,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(WorktreeError::StateRead { path, source }),
+    };
+    if raw.is_empty() {
+        return Err(WorktreeError::StateCorrupt {
+            path,
+            source: "registry file exists but is EMPTY".to_string(),
+        });
+    }
+    let (state, shape) =
+        WorktreeState::parse_document(&raw).map_err(|source| WorktreeError::StateCorrupt {
+            path: path.clone(),
+            source,
+        })?;
+    if matches!(shape, RegistryShape::V2)
+        && let Err(source) = state.validate_v2()
+    {
+        return Err(WorktreeError::StateCorrupt { path, source });
+    }
+    Ok(Some(state))
+}
+
 /// Restore the v2 identity invariants after an in-memory repair mutated
 /// `is_main` flags or upgraded a v1 file: main carries no id, every linked
 /// entry gets its stable id backfilled from the gitdir (or the
@@ -1313,22 +1352,21 @@ pub struct FuseWorktreeBinding {
 
 /// Never follow registry links or block on a FIFO; only an absent directory
 /// entry means there is no registry. Bound corrupt input before allocating it.
-fn read_registry_bytes(common: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    match crate::utils::worktree_layout::read_regular_metadata(
-        common,
-        Path::new(name),
-        16 * 1024 * 1024,
-    ) {
+fn read_registry_bytes(common: &Path, name: &str, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    match crate::utils::worktree_layout::read_regular_metadata(common, Path::new(name), max_bytes) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-fn read_fuse_worktree_bindings(common: &Path) -> WorktreeResult<Vec<FuseWorktreeBinding>> {
+fn read_fuse_worktree_bindings_bounded(
+    common: &Path,
+    max_bytes: usize,
+) -> WorktreeResult<Vec<FuseWorktreeBinding>> {
     let mut bindings = Vec::new();
     let fuse_path = common.join("worktrees-fuse.json");
-    let raw = read_registry_bytes(common, "worktrees-fuse.json").map_err(|source| {
+    let raw = read_registry_bytes(common, "worktrees-fuse.json", max_bytes).map_err(|source| {
         WorktreeError::StateRead {
             path: fuse_path.clone(),
             source,
@@ -1442,8 +1480,22 @@ fn read_fuse_worktree_bindings(common: &Path) -> WorktreeResult<Vec<FuseWorktree
     Ok(bindings)
 }
 
+fn read_fuse_worktree_bindings(common: &Path) -> WorktreeResult<Vec<FuseWorktreeBinding>> {
+    read_fuse_worktree_bindings_bounded(common, 16 * 1024 * 1024)
+}
+
 pub fn registered_fuse_worktree_paths(common: &Path) -> WorktreeResult<Vec<PathBuf>> {
     read_fuse_worktree_bindings(common)
+        .map(|bindings| bindings.into_iter().map(|binding| binding.path).collect())
+}
+
+/// Bounded read-only variant of [`registered_fuse_worktree_paths`] for latency-bounded callers
+/// such as shell completion.
+pub fn registered_fuse_worktree_paths_bounded(
+    common: &Path,
+    max_bytes: usize,
+) -> WorktreeResult<Vec<PathBuf>> {
+    read_fuse_worktree_bindings_bounded(common, max_bytes)
         .map(|bindings| bindings.into_iter().map(|binding| binding.path).collect())
 }
 

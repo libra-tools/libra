@@ -28,7 +28,7 @@ pub mod redb;
 pub mod sqlite;
 
 #[cfg(feature = "storage-redb")]
-pub use redb::RedbGitStore;
+pub use redb::{RedbCompletionRefsQuery, RedbCompletionRefsSnapshot, RedbGitStore};
 #[cfg(feature = "storage-sqlite")]
 pub use sqlite::SqliteGitStore;
 

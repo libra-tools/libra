@@ -120,7 +120,8 @@ impl RepairFixture {
             .env("XDG_CONFIG_HOME", self.root.join("home/.config"))
             .env("LIBRA_CONFIG_GLOBAL_DB", &self.db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &self.system)
-            .env("LIBRA_TEST", "1");
+            .env("LIBRA_TEST", "1")
+            .env("LIBRA_NO_AUTO_MAINTENANCE", "1");
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile);
         }
