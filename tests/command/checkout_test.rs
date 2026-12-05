@@ -10274,3 +10274,437 @@ fn checkout_merge_blob_reads_enforce_aggregate_budget_with_tiny_local_files() {
         "aggregate blob budget refusal must leave HEAD/index/worktree untouched"
     );
 }
+
+/// CSR2-05 (#704 / TC-2130 / `t/t5150-request-pull.sh#3-#4`):
+/// `libra checkout <annotated-tag>` from a detached HEAD (without `--no-overlay`)
+/// peels the annotated tag to its target commit, exits 0, detaches HEAD at the
+/// peeled commit, and restores worktree & index matching Git 2.56.0. Also covers
+/// lightweight tags, nested annotated tags (tag -> tag -> commit), and tags
+/// sharing a prefix with existing tracked files.
+#[test]
+fn checkout_annotated_tag_from_detached_head_tc2130() {
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    assert!(
+        csr_run_git_bytes(gp, &["init", "-b", "main"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.name", "Test User"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.email", "test@example.com"], None)
+            .status
+            .success()
+    );
+
+    // Commit 1 (C1) with a file sharing the prefix of tag `initial`.
+    for root in [lp, gp] {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.txt"), "v1\n").unwrap();
+        fs::write(root.join("initial.txt"), "prefix-file\n").unwrap();
+        fs::write(root.join("sub/only-v1.txt"), "only-v1\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "."], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C1"], None)
+            .status
+            .success()
+    );
+
+    let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    let g_c1 = String::from_utf8_lossy(&csr_run_git_bytes(gp, &["rev-parse", "HEAD"], None).stdout)
+        .trim()
+        .to_string();
+
+    // Create lightweight tag `lt-initial`, annotated tag `initial`, and nested
+    // annotated tag `nested-initial` pointing to `initial`.
+    assert_cli_success(
+        &run_libra_command(&["tag", "lt-initial"], lp),
+        "libra tag lt-initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "initial tag", "initial"], lp),
+        "libra tag -a initial",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "nested tag", "nested-initial", "initial"],
+            lp,
+        ),
+        "libra tag -a nested-initial",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["tag", "lt-initial"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["tag", "-a", "-m", "initial tag", "initial"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(
+            gp,
+            &["tag", "-a", "-m", "nested tag", "nested-initial", "initial"],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Confirm annotated and nested tag object OIDs differ from C1 commit OID.
+    let l_initial_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "initial"], lp).stdout)
+            .trim()
+            .to_string();
+    let l_nested_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "nested-initial"], lp).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(
+        l_initial_oid, l_c1,
+        "annotated tag 'initial' OID must differ from C1"
+    );
+    assert_ne!(
+        l_nested_oid, l_initial_oid,
+        "nested tag 'nested-initial' OID must differ from 'initial'"
+    );
+    assert_ne!(
+        l_nested_oid, l_c1,
+        "nested tag 'nested-initial' OID must differ from C1"
+    );
+
+    // Commit 2 (C2) and Commit 3 (C3).
+    for root in [lp, gp] {
+        fs::write(root.join("file.txt"), "v2\n").unwrap();
+        fs::remove_file(root.join("sub/only-v1.txt")).unwrap();
+        fs::write(root.join("extra.txt"), "v2-extra\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C2"], None)
+            .status
+            .success()
+    );
+
+    for root in [lp, gp] {
+        fs::write(root.join("file.txt"), "v3\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add C3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C3", "--no-verify"], lp),
+        "libra commit C3",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C3"], None)
+            .status
+            .success()
+    );
+
+    for (label, detach_from, tag_name) in [
+        ("annotated tag (TC-2130 / t5150#4)", "HEAD^", "initial"),
+        ("lightweight tag from detached HEAD", "main", "lt-initial"),
+        (
+            "nested annotated tag from detached HEAD",
+            "main",
+            "nested-initial",
+        ),
+    ] {
+        // First detach HEAD (mirroring t5150#3 before #4).
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--detach", detach_from], lp),
+            &format!("{label}: libra detach"),
+        );
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "--detach", detach_from], None)
+                .status
+                .success(),
+            "{label}: git detach"
+        );
+
+        let l_out = run_libra_command(&["checkout", tag_name], lp);
+        assert_cli_success(&l_out, &format!("{label}: libra checkout {tag_name}"));
+        let g_out = csr_run_git_bytes(gp, &["checkout", tag_name], None);
+        assert!(g_out.status.success(), "{label}: git checkout {tag_name}");
+
+        // HEAD must remain detached and resolve to peeled commit C1.
+        let l_sym = run_libra_command(&["symbolic-ref", "HEAD"], lp);
+        assert!(
+            !l_sym.status.success(),
+            "{label}: HEAD must be detached after checking out tag"
+        );
+        let l_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        let g_head =
+            String::from_utf8_lossy(&csr_run_git_bytes(gp, &["rev-parse", "HEAD"], None).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(l_head, l_c1, "{label}: libra HEAD must peel to C1");
+        assert_eq!(g_head, g_c1, "{label}: git HEAD must peel to C1");
+
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "{label}: worktree snapshot must match Git 2.56"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "{label}: index snapshot must match Git 2.56"
+        );
+
+        // Return to `main` so next sub-case starts from a clean known state.
+        assert_cli_success(&run_libra_command(&["checkout", "main"], lp), "return main");
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "main"], None)
+                .status
+                .success()
+        );
+    }
+}
+
+/// GIC-08 (#717 / TC-0357 / `t/t2017-checkout-orphan.sh#6`):
+/// verifies `config --default ""` implicit get AND confirms that
+/// `checkout --orphan gamma` and `checkout --orphan eta <start-point>` ignore
+/// `branch.autosetupmerge=always`, point `symbolic-ref HEAD` to the new orphan
+/// ref, and leave `HEAD^` unresolvable on both SQLite and pure-Redb.
+#[test]
+fn issue_717_checkout_orphan_ignores_autosetupmerge_and_config_default() {
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert!(
+        csr_run_git_bytes(gp, &["init", "-b", "main"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.name", "Test User"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.email", "test@example.com"], None)
+            .status
+            .success()
+    );
+
+    // Commit 1 on `main`, Commit 2 on `alpha`, then return to `main`.
+    for root in [lp, gp] {
+        fs::write(root.join("a.txt"), "c1\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+        "libra commit c1",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "c1"], None)
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "alpha"], lp),
+        "libra branch alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-b", "alpha"], None)
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        fs::write(root.join("a.txt"), "c2\n").unwrap();
+        fs::write(root.join("b.txt"), "alpha\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+        "libra commit c2",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "."], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "c2"], None)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "libra back to main",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "main"], None)
+            .status
+            .success()
+    );
+
+    // Enable `branch.autoSetupMerge=always` (and also verify lowercase
+    // `branch.autosetupmerge` lookup via `config --default ""`).
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.autoSetupMerge", "always"], lp),
+        "libra set branch.autoSetupMerge",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "branch.autosetupmerge", "always"], None)
+            .status
+            .success()
+    );
+
+    // AC1 positive control: `config --default ""` returns existing value when present.
+    let l_asm = run_libra_command(&["config", "--default", "", "branch.autoSetupMerge"], lp);
+    assert_cli_success(&l_asm, "libra config --default existing key");
+    assert_eq!(String::from_utf8_lossy(&l_asm.stdout), "always\n");
+
+    let assert_orphan_state = |branch: &str| {
+        for key in [
+            format!("branch.{branch}.merge"),
+            format!("branch.{branch}.remote"),
+        ] {
+            let l_cfg = run_libra_command(&["config", "--default", "", &key], lp);
+            assert_cli_success(&l_cfg, &format!("libra config --default '' {key}"));
+            let g_cfg = csr_run_git_bytes(gp, &["config", "--default", "", &key], None);
+            assert!(g_cfg.status.success(), "git config --default '' {key}");
+            assert_eq!(
+                String::from_utf8_lossy(&l_cfg.stdout),
+                "\n",
+                "libra {key} must default to empty line"
+            );
+            assert_eq!(
+                l_cfg.stdout, g_cfg.stdout,
+                "libra config --default '' {key} must match Git"
+            );
+        }
+
+        let l_sym = run_libra_command(&["symbolic-ref", "HEAD"], lp);
+        assert_cli_success(&l_sym, &format!("libra symbolic-ref HEAD ({branch})"));
+        let g_sym = csr_run_git_bytes(gp, &["symbolic-ref", "HEAD"], None);
+        assert!(g_sym.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_sym.stdout).trim(),
+            format!("refs/heads/{branch}")
+        );
+        assert_eq!(l_sym.stdout, g_sym.stdout);
+
+        let l_parent = run_libra_command(&["rev-parse", "--verify", "HEAD^"], lp);
+        let g_parent = csr_run_git_bytes(gp, &["rev-parse", "--verify", "HEAD^"], None);
+        assert!(
+            !l_parent.status.success(),
+            "libra rev-parse --verify HEAD^ must fail on unborn {branch}"
+        );
+        assert!(
+            !g_parent.status.success(),
+            "git rev-parse --verify HEAD^ must fail on unborn {branch}"
+        );
+    };
+
+    // AC2/AC3 step 1: `checkout --orphan gamma` (no start-point).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "gamma"], lp),
+        "libra checkout --orphan gamma",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "--orphan", "gamma"], None)
+            .status
+            .success(),
+        "git checkout --orphan gamma"
+    );
+    assert_orphan_state("gamma");
+
+    // AC2/AC3 step 2: return to `main`, then `checkout --orphan eta alpha` (with start-point).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], lp),
+        "libra checkout -f main",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-f", "main"], None)
+            .status
+            .success(),
+        "git checkout -f main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "eta", "alpha"], lp),
+        "libra checkout --orphan eta alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "--orphan", "eta", "alpha"], None)
+            .status
+            .success(),
+        "git checkout --orphan eta alpha"
+    );
+    assert_orphan_state("eta");
+    assert_eq!(
+        csr_worktree_snapshot(lp),
+        csr_worktree_snapshot(gp),
+        "checkout --orphan eta alpha worktree must match Git"
+    );
+
+    // Positive control: `checkout -b tracked-control alpha` DOES record tracking
+    // under `branch.autosetupmerge=always`, proving only `--orphan` skips it.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], lp),
+        "libra checkout -f main before positive control",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-f", "main"], None)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "tracked-control", "alpha"], lp),
+        "libra checkout -b tracked-control alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-b", "tracked-control", "alpha"], None)
+            .status
+            .success()
+    );
+    for (key, expected) in [
+        ("branch.tracked-control.merge", "refs/heads/alpha\n"),
+        ("branch.tracked-control.remote", ".\n"),
+    ] {
+        let l_cfg = run_libra_command(&["config", "--default", "", key], lp);
+        assert_cli_success(&l_cfg, &format!("libra config --default '' {key}"));
+        let g_cfg = csr_run_git_bytes(gp, &["config", "--default", "", key], None);
+        assert!(g_cfg.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_cfg.stdout),
+            expected,
+            "positive control {key} must be set by branch.autosetupmerge=always"
+        );
+        assert_eq!(l_cfg.stdout, g_cfg.stdout);
+    }
+}

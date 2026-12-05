@@ -3463,206 +3463,365 @@ fn tag_target_missing_object_e1_no_writes() {
     assert_eq!(tag_write_snapshot(p), before);
 }
 
-// G54–G68: E2 — blob, tree, and a tag chain ending at a tree.
+// RBT-13 (#1020): Git-parity lightweight, annotated, and signed tags on
+// non-commit objects (blobs, trees, and tags pointing to trees/blobs),
+// superseding the former `NonCommitTarget` (`ADR-TT-01` / `ADR-PM-05`) refusal.
+// Covers TC-1956, TC-2857, TC-2961, TC-2962, TC-2999, and TC-3507.
 #[test]
-fn tag_target_blob_e2_human() {
+fn tag_target_blob_lightweight_and_cat_file_tc1956() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", "HEAD:file.txt"], p);
+    let blob_oid = tag_rev_parse(p, "HEAD:file.txt");
+
+    let out = run_libra_command(&["tag", "blob-lw", "HEAD:file.txt"], p);
+    assert_cli_success(&out, "tag blob-lw HEAD:file.txt");
+    assert_eq!(tag_rev_parse(p, "blob-lw"), blob_oid);
+
+    let cat_t = run_libra_command(&["cat-file", "-t", "blob-lw"], p);
+    assert_cli_success(&cat_t, "cat-file -t blob-lw");
+    assert_eq!(String::from_utf8_lossy(&cat_t.stdout), "blob\n");
+
+    // Raw blob OID target works too (TC-2857 / TC-2999).
+    let out_oid = run_libra_command(&["tag", "blob-by-oid", &blob_oid], p);
+    assert_cli_success(&out_oid, "tag blob-by-oid <blob-oid>");
+    assert_eq!(tag_rev_parse(p, "blob-by-oid"), blob_oid);
+}
+
+#[test]
+fn tag_target_blob_json_and_machine() {
+    let fx = tag_target_fixture();
+    let p = fx.repo.path();
+    let blob_oid = tag_rev_parse(p, "HEAD:file.txt");
+
+    let json_out = run_libra_command(&["--json", "tag", "blob-json", "HEAD:file.txt"], p);
+    assert_cli_success(&json_out, "--json tag blob-json HEAD:file.txt");
+    let json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json tag output");
+    assert_eq!(json["data"]["name"], "blob-json");
+    assert_eq!(json["data"]["hash"], blob_oid);
+    assert_eq!(json["data"]["tag_type"], "lightweight");
+
+    let machine_out = run_libra_command(&["--machine", "tag", "blob-machine", "HEAD:file.txt"], p);
+    assert_cli_success(&machine_out, "--machine tag blob-machine HEAD:file.txt");
+    let machine: serde_json::Value =
+        serde_json::from_slice(&machine_out.stdout).expect("parse --machine tag output");
+    assert_eq!(machine["data"]["name"], "blob-machine");
+    assert_eq!(machine["data"]["hash"], blob_oid);
+}
+
+#[test]
+fn tag_target_tree_lightweight_and_cat_file() {
+    let fx = tag_target_fixture();
+    let p = fx.repo.path();
+    let tree_oid = tag_rev_parse(p, "HEAD^{tree}");
+
+    let out = run_libra_command(&["tag", "tree-lw", "HEAD^{tree}"], p);
+    assert_cli_success(&out, "tag tree-lw HEAD^{tree}");
+    assert_eq!(tag_rev_parse(p, "tree-lw"), tree_oid);
+
+    let cat_t = run_libra_command(&["cat-file", "-t", "tree-lw"], p);
+    assert_cli_success(&cat_t, "cat-file -t tree-lw");
+    assert_eq!(String::from_utf8_lossy(&cat_t.stdout), "tree\n");
+}
+
+#[test]
+fn tag_target_tag_of_tree_lightweight_and_annotated() {
+    let fx = tag_target_fixture();
+    let p = fx.repo.path();
+
+    // Lightweight tag pointing directly to an annotated tag of a tree (`fx.x_tree`).
+    let lw = run_libra_command(&["tag", "lw-of-tree-tag", fx.x_tree.as_str()], p);
+    assert_cli_success(&lw, "tag lw-of-tree-tag <x_tree>");
+    assert_eq!(tag_rev_parse(p, "lw-of-tree-tag"), fx.x_tree);
+
+    let cat_t = run_libra_command(&["cat-file", "-t", "lw-of-tree-tag"], p);
+    assert_cli_success(&cat_t, "cat-file -t lw-of-tree-tag");
+    assert_eq!(String::from_utf8_lossy(&cat_t.stdout), "tag\n");
+
+    // Annotated tag pointing to an annotated tag of a tree.
+    let ann = run_libra_command(
+        &[
+            "tag",
+            "-a",
+            "-m",
+            "tag of tree tag",
+            "ann-of-tree-tag",
+            fx.x_tree.as_str(),
+        ],
+        p,
+    );
+    assert_cli_success(&ann, "tag -a ann-of-tree-tag <x_tree>");
     assert_eq!(
-        error_human(&out.stderr),
-        format!(
-            "fatal: cannot tag '{x}': it resolves to a blob object, not a commit\nError-Code: LBR-CLI-003\n\nHint: only a commit, or a tag that peels to a commit, can be tagged\n",
-            x = "HEAD:file.txt"
-        )
+        tag_object_header(p, "ann-of-tree-tag"),
+        format!("object {}\ntype tag", fx.x_tree)
     );
 }
 
+/// RBT-13 AC2: annotated and signed tags on trees (`TC-2961`, `TC-3507`) and
+/// blobs (`TC-2962`, `TC-1956`), verifying headers and `tag -v`.
 #[test]
-fn tag_target_blob_e2_json() {
+fn tag_target_annotated_and_signed_tree_and_blob_tc2961_tc2962_tc3507() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "t", "HEAD:file.txt"], p);
+    let tree_oid = tag_rev_parse(p, "HEAD^{tree}");
+    let blob_oid = tag_rev_parse(p, "HEAD:file.txt");
+
+    // Annotated tree tag (TC-3507 / t6102#22).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "tag",
+                "-a",
+                "-m",
+                "annotated tree",
+                "ann-tree",
+                "HEAD^{tree}",
+            ],
+            p,
+        ),
+        "tag -a ann-tree HEAD^{tree}",
+    );
     assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a blob object, not a commit",
-                x = "HEAD:file.txt"
-            )
-        )
+        tag_object_header(p, "ann-tree"),
+        format!("object {tree_oid}\ntype tree")
+    );
+
+    // Annotated blob tag (TC-1956).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "tag",
+                "-a",
+                "-m",
+                "annotated blob",
+                "ann-blob",
+                "HEAD:file.txt",
+            ],
+            p,
+        ),
+        "tag -a ann-blob HEAD:file.txt",
+    );
+    assert_eq!(
+        tag_object_header(p, "ann-blob"),
+        format!("object {blob_oid}\ntype blob")
+    );
+
+    // Signed tree tag (TC-2961 / t7004#124) + `tag -v`.
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-s", "-m", "signed tree", "sig-tree", "HEAD^{tree}"],
+            p,
+        ),
+        "tag -s sig-tree HEAD^{tree}",
+    );
+    assert_eq!(
+        tag_object_header(p, "sig-tree"),
+        format!("object {tree_oid}\ntype tree")
+    );
+    let verify_tree = run_libra_command(&["tag", "-v", "sig-tree"], p);
+    assert_cli_success(&verify_tree, "tag -v sig-tree");
+    assert_eq!(
+        String::from_utf8_lossy(&verify_tree.stdout),
+        "Good signature for tag 'sig-tree'\n"
+    );
+
+    // Signed blob tag (TC-2962 / t7004#125) + `tag -v`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "tag",
+                "-s",
+                "-m",
+                "signed blob",
+                "sig-blob",
+                "HEAD:file.txt",
+            ],
+            p,
+        ),
+        "tag -s sig-blob HEAD:file.txt",
+    );
+    assert_eq!(
+        tag_object_header(p, "sig-blob"),
+        format!("object {blob_oid}\ntype blob")
+    );
+    let verify_blob = run_libra_command(&["tag", "-v", "sig-blob"], p);
+    assert_cli_success(&verify_blob, "tag -v sig-blob");
+    assert_eq!(
+        String::from_utf8_lossy(&verify_blob.stdout),
+        "Good signature for tag 'sig-blob'\n"
     );
 }
 
+/// RBT-13 AC3 & AC5: list, `-n`, `--format`, `--sort`, `--points-at`,
+/// `--contains`/`--no-contains`/`--merged`/`--no-merged`, `-d`, `--create-reflog`,
+/// and `show-ref`/`for-each-ref`/`rev-list --objects` interoperability for
+/// blob and tree tags.
 #[test]
-fn tag_target_blob_e2_machine() {
+fn tag_target_non_commit_list_filters_delete_and_plumbing_interop() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "t", "HEAD:file.txt"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a blob object, not a commit",
-                x = "HEAD:file.txt"
-            )
-        )
+    let tree_oid = tag_rev_parse(p, "HEAD^{tree}");
+    let blob_oid = tag_rev_parse(p, "HEAD:file.txt");
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "--create-reflog", "lw-blob", "HEAD:file.txt"], p),
+        "tag lw-blob",
     );
-}
-
-#[test]
-fn tag_target_blob_e2_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", "HEAD:file.txt"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
-
-#[test]
-fn tag_target_blob_e2_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "t", "HEAD:file.txt"], p);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
-fn tag_target_tree_e2_human() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", "HEAD^{tree}"], p);
-    assert_eq!(
-        error_human(&out.stderr),
-        format!(
-            "fatal: cannot tag '{x}': it resolves to a tree object, not a commit\nError-Code: LBR-CLI-003\n\nHint: only a commit, or a tag that peels to a commit, can be tagged\n",
-            x = "HEAD^{tree}"
-        )
+    assert_cli_success(
+        &run_libra_command(&["tag", "--create-reflog", "lw-tree", "HEAD^{tree}"], p),
+        "tag lw-tree",
     );
-}
-
-#[test]
-fn tag_target_tree_e2_json() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "t", "HEAD^{tree}"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a tree object, not a commit",
-                x = "HEAD^{tree}"
-            )
-        )
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "blob note", "ann-blob", "HEAD:file.txt"],
+            p,
+        ),
+        "tag -a ann-blob",
     );
-}
-
-#[test]
-fn tag_target_tree_e2_machine() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "t", "HEAD^{tree}"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a tree object, not a commit",
-                x = "HEAD^{tree}"
-            )
-        )
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "tree note", "ann-tree", "HEAD^{tree}"],
+            p,
+        ),
+        "tag -a ann-tree",
     );
-}
 
-#[test]
-fn tag_target_tree_e2_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", "HEAD^{tree}"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
+    // Default listing and `-n` include all blob/tree tags cleanly.
+    let list_n = run_libra_command(&["tag", "-n"], p);
+    assert_cli_success(&list_n, "tag -n");
+    let list_n_text = String::from_utf8_lossy(&list_n.stdout);
+    assert!(list_n_text.contains("ann-blob"), "{list_n_text}");
+    assert!(list_n_text.contains("blob note"), "{list_n_text}");
+    assert!(list_n_text.contains("ann-tree"), "{list_n_text}");
+    assert!(list_n_text.contains("tree note"), "{list_n_text}");
+    assert!(list_n_text.contains("lw-blob"), "{list_n_text}");
+    assert!(list_n_text.contains("lw-tree"), "{list_n_text}");
 
-#[test]
-fn tag_target_tree_e2_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "t", "HEAD^{tree}"], p);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
-fn tag_target_tag_of_tree_e2_human() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", fx.x_tree.as_str()], p);
-    assert_eq!(
-        error_human(&out.stderr),
-        format!(
-            "fatal: cannot tag '{x}': it resolves to a tree object, not a commit\nError-Code: LBR-CLI-003\n\nHint: only a commit, or a tag that peels to a commit, can be tagged\n",
-            x = fx.x_tree
-        )
+    // `--format` and `--sort=objecttype` report exact object types.
+    let fmt = run_libra_command(
+        &[
+            "tag",
+            "-l",
+            "--sort=objecttype",
+            "--format=%(refname:short) %(objecttype) %(objectname)",
+            "lw-*",
+            "ann-*",
+        ],
+        p,
     );
-}
-
-#[test]
-fn tag_target_tag_of_tree_e2_json() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "t", fx.x_tree.as_str()], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a tree object, not a commit",
-                x = fx.x_tree
-            )
-        )
+    assert_cli_success(&fmt, "tag --format --sort=objecttype");
+    let fmt_text = String::from_utf8_lossy(&fmt.stdout);
+    assert!(
+        fmt_text.contains(&format!("lw-blob blob {blob_oid}")),
+        "{fmt_text}"
     );
-}
-
-#[test]
-fn tag_target_tag_of_tree_e2_machine() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "t", fx.x_tree.as_str()], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-003".to_string(),
-            129,
-            format!(
-                "cannot tag '{x}': it resolves to a tree object, not a commit",
-                x = fx.x_tree
-            )
-        )
+    assert!(
+        fmt_text.contains(&format!("lw-tree tree {tree_oid}")),
+        "{fmt_text}"
     );
-}
+    assert!(fmt_text.contains("ann-blob tag "), "{fmt_text}");
+    assert!(fmt_text.contains("ann-tree tag "), "{fmt_text}");
 
-#[test]
-fn tag_target_tag_of_tree_e2_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "t", fx.x_tree.as_str()], p);
-    assert_eq!(out.status.code(), Some(129));
-}
+    // `--points-at` matches both lightweight and annotated tags pointing at the
+    // blob or tree.
+    let pa_blob = run_libra_command(&["tag", "--points-at", "HEAD:file.txt"], p);
+    assert_cli_success(&pa_blob, "tag --points-at HEAD:file.txt");
+    assert_eq!(
+        String::from_utf8_lossy(&pa_blob.stdout),
+        "ann-blob\nlw-blob\n"
+    );
 
-#[test]
-fn tag_target_tag_of_tree_e2_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "t", fx.x_tree.as_str()], p);
-    assert_eq!(tag_write_snapshot(p), before);
+    let pa_tree = run_libra_command(&["tag", "--points-at", "HEAD^{tree}"], p);
+    assert_cli_success(&pa_tree, "tag --points-at HEAD^{tree}");
+    assert_eq!(
+        String::from_utf8_lossy(&pa_tree.stdout),
+        "ann-tree\nlw-tree\n"
+    );
+
+    // Commit reachability filters exclude blob/tree tags cleanly without error.
+    for filter_flag in ["--contains", "--no-contains", "--merged", "--no-merged"] {
+        let filtered = run_libra_command(&["tag", filter_flag, "HEAD"], p);
+        assert_cli_success(&filtered, filter_flag);
+        let text = String::from_utf8_lossy(&filtered.stdout);
+        for non_commit_tag in ["lw-blob", "lw-tree", "ann-blob", "ann-tree"] {
+            assert!(
+                !text.lines().any(|line| line == non_commit_tag),
+                "{filter_flag} must exclude {non_commit_tag}, got:\n{text}"
+            );
+        }
+    }
+
+    // Plumbing interop: `show-ref -d --tags`, `for-each-ref refs/tags`, and
+    // `rev-list --objects ann-tree` (TC-3507) all succeed cleanly.
+    let show_ref = run_libra_command(&["show-ref", "-d", "--tags"], p);
+    assert_cli_success(&show_ref, "show-ref -d --tags");
+    let show_ref_text = String::from_utf8_lossy(&show_ref.stdout);
+    assert!(
+        show_ref_text.contains(&format!("{blob_oid} refs/tags/lw-blob\n")),
+        "{show_ref_text}"
+    );
+    assert!(
+        show_ref_text.contains(&format!("{blob_oid} refs/tags/ann-blob^{{}}\n")),
+        "{show_ref_text}"
+    );
+    assert!(
+        show_ref_text.contains(&format!("{tree_oid} refs/tags/ann-tree^{{}}\n")),
+        "{show_ref_text}"
+    );
+
+    let fer = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(objecttype) %(refname)",
+            "refs/tags",
+        ],
+        p,
+    );
+    assert_cli_success(&fer, "for-each-ref refs/tags");
+    let fer_text = String::from_utf8_lossy(&fer.stdout);
+    assert!(
+        fer_text.contains(&format!("{blob_oid} blob refs/tags/lw-blob\n")),
+        "{fer_text}"
+    );
+    assert!(
+        fer_text.contains(&format!("{tree_oid} tree refs/tags/lw-tree\n")),
+        "{fer_text}"
+    );
+
+    let fer_deref = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(*objecttype)",
+            "refs/tags",
+        ],
+        p,
+    );
+    assert_cli_success(&fer_deref, "for-each-ref *objecttype");
+    let fer_deref_text = String::from_utf8_lossy(&fer_deref.stdout);
+    assert!(
+        fer_deref_text.contains("ann-blob blob\n"),
+        "{fer_deref_text}"
+    );
+    assert!(
+        fer_deref_text.contains("ann-tree tree\n"),
+        "{fer_deref_text}"
+    );
+
+    let rev_list = run_libra_command(&["rev-list", "--objects", "ann-tree"], p);
+    assert_cli_success(&rev_list, "rev-list --objects ann-tree");
+    let rev_list_text = String::from_utf8_lossy(&rev_list.stdout);
+    assert!(rev_list_text.contains(&tree_oid), "{rev_list_text}");
+    assert!(rev_list_text.contains(&blob_oid), "{rev_list_text}");
+
+    // Deletion works cleanly for lightweight and annotated blob/tree tags.
+    let del = run_libra_command(
+        &["tag", "-d", "lw-blob", "lw-tree", "ann-blob", "ann-tree"],
+        p,
+    );
+    assert_cli_success(&del, "tag -d non-commit tags");
+    let after = run_libra_command(&["tag", "-l", "lw-*", "ann-*"], p);
+    assert_cli_success(&after, "tag -l after delete");
+    assert!(after.stdout.is_empty());
 }
 
 // G69–G84: E3 — `<commit>` outside create mode, and a third positional.
@@ -9635,6 +9794,7 @@ async fn assert_concurrent_tag_force_updates_reflog_chain(extra_env: &[(&str, &s
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn tg15_concurrent_force_updates_preserve_reflog_chain_sqlite() {

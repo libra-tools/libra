@@ -32,9 +32,12 @@ libra show --no-textconv HEAD
 `show` colours moved lines like `libra diff --color-moved` (removed side bold
 magenta, added side bold cyan); `--no-color-moved` countermands an earlier flag and
 the later one wins, and `--color-moved-ws` selects the whitespace rules used while
-matching moved lines. Colouring is a post-processing step, so it composes with
-`--word-diff`/`--color-words` and the diff section stays byte-identical to
-`libra diff` with the same options.
+matching moved lines. Both `--color-moved` and `--color-moved-ws` are validated
+upfront before rendering, rejecting unknown values with `LBR-CLI-002`. When
+`--word-diff`, `--color-words`, or `--word-diff-regex` is active, `--color-moved`
+has no effect across normal commits, root commits, and pathspec-filtered calls
+(`show --color-moved --word-diff` is byte-identical to `show --word-diff`,
+matching Git).
 
 ```bash
 libra show --color=always --color-moved HEAD
@@ -46,8 +49,9 @@ libra show --color=always --color-moved --word-diff HEAD
 `show` renders its patch body as a word-level diff with the same options as
 `libra log -p`: `plain` by default, `porcelain`/`color`/`none` modes, an explicit
 `--word-diff-regex=<re>`, and the coloured `--color-words[=<re>]` shorthand (which
-wins over `--word-diff=plain`). All reuse the shared diff renderer, so the bytes
-match `libra diff`; an invalid mode is `LBR-CLI-002`.
+wins over `--word-diff=plain`). All reuse the shared diff renderer across normal,
+root, and pathspec-filtered commits, so the bytes match `libra diff`; an invalid
+mode is `LBR-CLI-002`.
 
 ```bash
 libra show --word-diff HEAD
@@ -56,14 +60,16 @@ libra show --color=always --color-words HEAD
 
 ### `--patience` / `--anchored=<text>`
 
-`--patience` renders the patch with the patience diff algorithm and
+`--patience` renders the patch with the patience diff algorithm and repeatable
 `--anchored=<text>` anchors hunks on lines containing TEXT. Both are forwarded to
-the shared `libra diff` engine, so the patch body matches
-`libra diff --patience` / `--anchored=<text>` for the same commit.
+the shared `libra diff` engine across normal commits, root commits, and
+pathspec-filtered calls (`libra show --patience --anchored=<text> <rev> -- <path>`),
+so the patch body matches `libra diff --patience` / `--anchored=<text>` for the
+same commit.
 
 ```bash
 libra show --patience HEAD
-libra show --anchored=keep HEAD
+libra show --patience --anchored=keep HEAD -- src/
 ```
 
 ## Synopsis

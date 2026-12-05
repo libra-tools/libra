@@ -193,11 +193,11 @@ pub struct DiffArgs {
     pub word_diff_regex: Option<String>,
 
     /// Show insertion/deletion counts in a machine-friendly format
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["numstat", "no_patch"])]
     pub numstat: bool,
 
     /// Show diff statistics
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["stat", "no_patch"])]
     pub stat: bool,
 
     /// Generate the patch with `<n>` lines of context (default 3). Changes only
@@ -254,12 +254,12 @@ pub struct DiffArgs {
 
     /// Show a condensed summary of created/deleted files, detected renames, and
     /// mode changes. Plain content-only edits produce no line.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["summary", "no_patch"])]
     pub summary: bool,
 
     /// Show raw object/mode/status records for scripts. Use `-z` for arbitrary
     /// path names and unambiguous rename fields.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["raw", "no_patch"])]
     pub raw: bool,
 
     /// Synonym for `-p --raw`: emit raw records, a blank line, and the unified patch.
@@ -278,7 +278,10 @@ pub struct DiffArgs {
 
     /// Add creation, deletion, symlink, and executable-mode metadata to the
     /// diffstat. Implies `--stat`.
-    #[clap(long = "compact-summary")]
+    #[clap(
+        long = "compact-summary",
+        overrides_with_all = ["compact_summary", "no_patch"]
+    )]
     pub compact_summary: bool,
 
     /// Select change kinds by Git status letters. Uppercase letters include;
@@ -312,7 +315,14 @@ pub struct DiffArgs {
     /// Show a per-directory change distribution counted by FILE rather than by
     /// changed line (`git diff --dirstat-by-file[=<pct>][,cumulative]`). The
     /// optional value is the same parameter list `--dirstat` accepts.
-    #[clap(long = "dirstat-by-file", value_name = "PARAM", num_args = 0..=1, require_equals = true, default_missing_value = "", conflicts_with = "stat")]
+    #[clap(
+        long = "dirstat-by-file",
+        value_name = "PARAM",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        overrides_with_all = ["dirstat_by_file", "no_patch"]
+    )]
     pub dirstat_by_file: Option<String>,
 
     /// Limit `--stat` output to at most `<N>` files, printing a ` ...` line when
@@ -368,7 +378,7 @@ pub struct DiffArgs {
         value_name = "PARAM",
         num_args = 0..=1,
         default_missing_value = "",
-        overrides_with = "dirstat"
+        overrides_with_all = ["dirstat", "no_patch"]
     )]
     pub dirstat: Option<String>,
 
@@ -391,7 +401,7 @@ pub struct DiffArgs {
 
     /// Output only the last line of `--stat`: the files-changed / insertions /
     /// deletions summary.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["shortstat", "no_patch"])]
     pub shortstat: bool,
 
     /// Exit with code 1 when there are differences, 0 when there are none
@@ -429,7 +439,20 @@ pub struct DiffArgs {
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch_with_raw", "patch_with_stat", "cumulative", "no_patch"]
+        overrides_with_all = [
+            "patch_with_raw",
+            "patch_with_stat",
+            "raw",
+            "stat",
+            "numstat",
+            "shortstat",
+            "summary",
+            "compact_summary",
+            "dirstat",
+            "cumulative",
+            "dirstat_by_file",
+            "no_patch",
+        ]
     )]
     pub no_patch: bool,
 
@@ -760,6 +783,19 @@ impl DiffArgs {
             ..Self::default()
         }
     }
+
+    /// Whether an outside-repo `libra diff` invocation qualifies for Git's
+    /// implicit `--no-index` routing (DFP-18 / #849): no repository-scoped
+    /// selectors (`--old`, `--new`, `--staged`, combined revisions) and exactly
+    /// two positional filesystem paths.
+    pub(crate) fn is_implicit_outside_repo_no_index(&self) -> bool {
+        !self.no_index
+            && self.old.is_none()
+            && self.new.is_none()
+            && !self.staged
+            && self.combined_revisions.is_empty()
+            && self.pathspec.len() + self.after_dashdash.len() == 2
+    }
 }
 
 impl DiffFileStat {
@@ -1030,20 +1066,6 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         .with_hint("drop the option, or run 'git diff' for this comparison"));
     }
 
-    if args.no_index {
-        if args.combined_diff {
-            return Err(CliError::fatal(
-                "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
-            )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("drop the option, or run 'git diff' for this comparison"));
-        }
-        return execute_no_index_safe(&args, output).await;
-    }
-    if util::require_repo().is_err() {
-        return Err(CliError::from(DiffError::NotInRepo));
-    }
-    crate::command::status::warn_sparse_checkout_unsupported_once().await;
     let mut args = args;
     // `--dirstat-by-file[=<param>]` is `--dirstat=files[,<param>]`.
     if let Some(param) = args.dirstat_by_file.clone() {
@@ -1062,6 +1084,22 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         };
         args.dirstat = Some(merged);
     }
+
+    let outside_repo = !args.no_index && util::require_repo().is_err();
+    if args.no_index || (outside_repo && args.is_implicit_outside_repo_no_index()) {
+        if args.combined_diff {
+            return Err(CliError::fatal(
+                "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint("drop the option, or run 'git diff' for this comparison"));
+        }
+        return execute_no_index_safe(&args, output).await;
+    }
+    if outside_repo {
+        return Err(CliError::from(DiffError::NotInRepo));
+    }
+    crate::command::status::warn_sparse_checkout_unsupported_once().await;
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
@@ -4906,6 +4944,12 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         {
             saw_break_flag = true;
             last_break_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "-s" || arg == "--no-patch" {
+            saw_dirstat_flag = false;
+            dirstat_parts.clear();
             idx += 1;
             continue;
         }

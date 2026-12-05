@@ -9,15 +9,30 @@ use std::process::{Child, Command, Stdio};
 use std::{
     env,
     io::{self, IsTerminal, Write},
+    path::Path,
 };
 
-use crate::utils::{
-    error::{CliError, CliResult, StableErrorCode},
-    output::OutputConfig,
+use crate::{
+    internal::{
+        config::{
+            read_config_entry_from_db_path_case_insensitive, skip_global_scope_if_schema_future,
+        },
+        db::DatabaseRole,
+        scoped_config::ConfigScope,
+    },
+    storage::runtime::open_repo_config_store_read_only,
+    utils::{
+        error::{CliError, CliResult, StableErrorCode},
+        output::OutputConfig,
+        util,
+    },
 };
 
 pub const LIBRA_PAGER_ENV: &str = "LIBRA_PAGER";
 pub const LIBRA_TEST_ENV: &str = "LIBRA_TEST";
+pub const DEFAULT_PAGER: &str = "less";
+pub const DEFAULT_LESS_ENV: &str = "FRX";
+pub const DEFAULT_LV_ENV: &str = "-c";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PagerMode {
@@ -47,6 +62,249 @@ enum OutputTarget {
     Finished,
 }
 
+/// Resolve the effective pager command following Git's precedence:
+/// `LIBRA_PAGER=never` override -> `GIT_PAGER` env -> CLI `-c core.pager` ->
+/// cascaded `core.pager` config (worktree -> local -> global -> system, on both
+/// SQLite & Redb) -> `PAGER` env -> [`DEFAULT_PAGER`] (`less`). Explicitly
+/// empty values return `"cat"`, matching `git var GIT_PAGER`.
+///
+/// Real configuration read/corruption errors in worktree, local, or global
+/// scopes fail closed with [`StableErrorCode::IoReadFailed`] instead of
+/// silently falling back to `PAGER`/`less`.
+pub async fn resolve_pager_command() -> CliResult<String> {
+    if PagerMode::from_env() == PagerMode::Never {
+        return Ok("cat".to_string());
+    }
+    if let Ok(value) = env::var("GIT_PAGER") {
+        return Ok(normalize_pager_value(value));
+    }
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("core.pager") {
+        return Ok(normalize_pager_value(entry.value));
+    }
+    let core_pager = read_core_pager_fresh_conn().await?;
+    Ok(resolve_pager_after_git_pager(core_pager))
+}
+
+fn normalize_pager_value(value: String) -> String {
+    if value.is_empty() {
+        "cat".to_string()
+    } else {
+        value
+    }
+}
+
+fn resolve_pager_after_git_pager(core_pager: Option<String>) -> String {
+    if let Some(value) = core_pager {
+        return normalize_pager_value(value);
+    }
+    if let Ok(value) = env::var("PAGER") {
+        return normalize_pager_value(value);
+    }
+    DEFAULT_PAGER.to_string()
+}
+
+/// Synchronous pager command resolver safe to invoke from inside both sync
+/// callers and single-threaded tokio runtimes without touching cached SQLite
+/// connection pools.
+fn resolve_pager_command_sync() -> CliResult<String> {
+    if PagerMode::from_env() == PagerMode::Never {
+        return Ok("cat".to_string());
+    }
+    if let Ok(value) = env::var("GIT_PAGER") {
+        return Ok(normalize_pager_value(value));
+    }
+    let core_pager = read_core_pager_sync()?;
+    Ok(resolve_pager_after_git_pager(core_pager))
+}
+
+fn read_core_pager_sync() -> CliResult<Option<String>> {
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("core.pager") {
+        return Ok(Some(entry.value));
+    }
+    let override_lease = crate::internal::config::capture_cli_config_override_lease();
+    let request_scope = crate::internal::worktree_scope::WorktreeScope::request_scope();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                CliError::fatal(format!(
+                    "failed to initialize runtime to read 'core.pager': {err}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let read_fut = crate::internal::config::with_cli_config_override_lease(
+            override_lease,
+            read_core_pager_fresh_conn(),
+        );
+        match request_scope {
+            Some(scope) => runtime.block_on(crate::internal::worktree_scope::with_request_scope(
+                Some(scope),
+                read_fut,
+            )),
+            None => runtime.block_on(read_fut),
+        }
+    })
+    .join()
+    .map_err(|_| {
+        CliError::fatal("failed to read 'core.pager': config reader thread panicked")
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?
+}
+
+fn pager_config_read_error(scope_label: &str, err: impl std::fmt::Display) -> CliError {
+    CliError::fatal(format!(
+        "failed to read {scope_label} config 'core.pager': {err}"
+    ))
+    .with_stable_code(StableErrorCode::IoReadFailed)
+}
+
+fn git_config_global_disabled() -> bool {
+    env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|v| v.is_empty())
+}
+
+fn git_config_system_disabled() -> bool {
+    env::var_os("GIT_CONFIG_SYSTEM").is_some_and(|v| v.is_empty())
+        || env::var("GIT_CONFIG_NOSYSTEM")
+            .ok()
+            .and_then(|raw| crate::internal::config::parse_git_config_bool(&raw))
+            .unwrap_or(false)
+}
+
+async fn read_worktree_core_pager_fresh() -> CliResult<Option<String>> {
+    let Some(worktree_path) = ConfigScope::Worktree.get_config_path() else {
+        return Ok(None);
+    };
+    read_scope_config_key_fresh(
+        &worktree_path,
+        ConfigScope::Worktree.database_role(),
+        "core.pager",
+        "worktree",
+    )
+    .await
+}
+
+async fn read_core_pager_fresh_conn() -> CliResult<Option<String>> {
+    if let Some(value) = read_worktree_core_pager_fresh().await? {
+        return Ok(Some(value));
+    }
+
+    if let Ok(storage) = util::try_get_storage_path(None) {
+        let store = open_repo_config_store_read_only(&storage)
+            .await
+            .map_err(|err| pager_config_read_error("local", err))?;
+        let entries = store
+            .list_all()
+            .await
+            .map_err(|err| pager_config_read_error("local", err))?;
+        if let Some(entry) = entries
+            .into_iter()
+            .rev()
+            .find(|entry| entry.key.eq_ignore_ascii_case("core.pager"))
+        {
+            return Ok((!entry.encrypted).then_some(entry.value));
+        }
+    }
+
+    if !git_config_global_disabled() {
+        let global_path = crate::internal::config::global_config_path_without_creation()
+            .map_err(|err| pager_config_read_error("global", format!("{err:#}")))?;
+        if let Some(global_path) = global_path {
+            match read_config_entry_from_db_path_case_insensitive(
+                &global_path,
+                "core.pager",
+                DatabaseRole::GlobalConfig,
+            )
+            .await
+            {
+                Ok(Some(entry)) => return Ok((!entry.encrypted).then_some(entry.value)),
+                Ok(None) => {}
+                Err(error) => {
+                    skip_global_scope_if_schema_future(&global_path, error)
+                        .await
+                        .map_err(|err| pager_config_read_error("global", format!("{err:#}")))?;
+                }
+            }
+        }
+    }
+
+    if !git_config_system_disabled()
+        && let Some(system_path) = ConfigScope::System.get_config_path()
+        && let Some(value) = read_scope_config_key_fresh(
+            &system_path,
+            DatabaseRole::SystemConfig,
+            "core.pager",
+            "system",
+        )
+        .await?
+    {
+        return Ok(Some(value));
+    }
+
+    Ok(None)
+}
+
+async fn read_scope_config_key_fresh(
+    config_path: &Path,
+    role: DatabaseRole,
+    key: &str,
+    scope_label: &str,
+) -> CliResult<Option<String>> {
+    let entry = read_config_entry_from_db_path_case_insensitive(config_path, key, role)
+        .await
+        .map_err(|err| pager_config_read_error(scope_label, format!("{err:#}")))?;
+    Ok(entry.and_then(|e| (!e.encrypted).then_some(e.value)))
+}
+
+#[cfg(unix)]
+fn pager_needs_shell(command_str: &str) -> bool {
+    command_str.chars().any(|ch| {
+        matches!(
+            ch,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '|'
+                | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '$'
+                | '`'
+                | '\\'
+                | '"'
+                | '\''
+                | '*'
+                | '?'
+                | '['
+                | '#'
+                | '~'
+                | '='
+                | '%'
+        )
+    })
+}
+
+#[cfg(unix)]
+fn build_pager_command(command_str: &str) -> Command {
+    let mut cmd = if pager_needs_shell(command_str) {
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c").arg(command_str);
+        sh
+    } else {
+        Command::new(command_str)
+    };
+    if env::var_os("LESS").is_none() {
+        cmd.env("LESS", DEFAULT_LESS_ENV);
+    }
+    if env::var_os("LV").is_none() {
+        cmd.env("LV", DEFAULT_LV_ENV);
+    }
+    cmd
+}
+
 /// Writer that targets either stdout or a pager process.
 #[derive(Debug)]
 pub struct Pager {
@@ -61,10 +319,14 @@ impl Pager {
 
         match mode {
             PagerMode::Never => Ok(Self::stdout()),
-            PagerMode::Always => Self::spawn_pager(),
+            PagerMode::Always => {
+                let resolved = resolve_pager_command_sync()?;
+                Self::spawn_pager_resolved(&resolved)
+            }
             PagerMode::Auto => {
                 if should_use_pager() {
-                    Self::spawn_pager().or_else(|_| Ok(Self::stdout()))
+                    let resolved = resolve_pager_command_sync()?;
+                    Ok(Self::spawn_pager_resolved(&resolved).unwrap_or_else(|_| Self::stdout()))
                 } else {
                     Ok(Self::stdout())
                 }
@@ -92,14 +354,13 @@ impl Pager {
     }
 
     #[cfg(unix)]
-    fn spawn_pager() -> CliResult<Self> {
-        let child = Command::new("less")
-            .arg("-R")
-            .arg("-F")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .spawn()
-            .map_err(pager_spawn_error)?;
+    fn spawn_pager_resolved(resolved: &str) -> CliResult<Self> {
+        if resolved.is_empty() || resolved == "cat" {
+            return Ok(Self::stdout());
+        }
+        let mut cmd = build_pager_command(resolved);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
+        let child = cmd.spawn().map_err(pager_spawn_error)?;
         Ok(Self {
             target: OutputTarget::Pager(child),
             closed: false,
@@ -107,7 +368,7 @@ impl Pager {
     }
 
     #[cfg(not(unix))]
-    fn spawn_pager() -> CliResult<Self> {
+    fn spawn_pager_resolved(_resolved: &str) -> CliResult<Self> {
         Ok(Self::stdout())
     }
 
@@ -213,7 +474,10 @@ mod tests {
 
     use serial_test::serial;
 
-    use super::{LIBRA_PAGER_ENV, LIBRA_TEST_ENV, PagerMode, should_use_pager};
+    use super::{
+        DEFAULT_LESS_ENV, DEFAULT_LV_ENV, DEFAULT_PAGER, LIBRA_PAGER_ENV, LIBRA_TEST_ENV,
+        PagerMode, resolve_pager_command_sync, should_use_pager,
+    };
 
     struct EnvGuard {
         key: &'static str,
@@ -226,6 +490,15 @@ mod tests {
             // SAFETY: these tests run under `serial` and do not share env access.
             unsafe {
                 std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: these tests run under `serial` and do not share env access.
+            unsafe {
+                std::env::remove_var(key);
             }
             Self { key, previous }
         }
@@ -257,5 +530,153 @@ mod tests {
         let _test = EnvGuard::set(LIBRA_TEST_ENV, "1");
         let _pager = EnvGuard::set(LIBRA_PAGER_ENV, "auto");
         assert!(!should_use_pager());
+    }
+
+    #[test]
+    #[serial(env)]
+    fn resolve_pager_precedence_respects_git_env_and_libra_override() {
+        let _libra_pager = EnvGuard::remove(LIBRA_PAGER_ENV);
+        let _git_pager = EnvGuard::remove("GIT_PAGER");
+        let _pager = EnvGuard::remove("PAGER");
+
+        // GIT_PAGER beats PAGER.
+        {
+            let _g = EnvGuard::set("GIT_PAGER", "most");
+            let _p = EnvGuard::set("PAGER", "more");
+            assert_eq!(
+                resolve_pager_command_sync().expect("resolve GIT_PAGER"),
+                "most"
+            );
+        }
+
+        // Empty GIT_PAGER returns "cat" without falling through to PAGER.
+        {
+            let _g = EnvGuard::set("GIT_PAGER", "");
+            let _p = EnvGuard::set("PAGER", "more");
+            assert_eq!(
+                resolve_pager_command_sync().expect("resolve empty GIT_PAGER"),
+                "cat"
+            );
+        }
+
+        // LIBRA_PAGER=never overrides GIT_PAGER.
+        {
+            let _l = EnvGuard::set(LIBRA_PAGER_ENV, "never");
+            let _g = EnvGuard::set("GIT_PAGER", "most");
+            assert_eq!(
+                resolve_pager_command_sync().expect("resolve LIBRA_PAGER=never"),
+                "cat"
+            );
+        }
+
+        // Default pager is `less` when neither env nor core.pager is set.
+        assert_eq!(DEFAULT_PAGER, "less");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(env)]
+    fn pager_spawn_injects_default_less_and_lv_without_overwriting_user_values() {
+        use super::Pager;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_file = dir.path().join("env.txt");
+        let capture_cmd = format!(
+            "cat >/dev/null; printf 'LESS=%s LV=%s' \"$LESS\" \"$LV\" > \"{}\"",
+            out_file.display()
+        );
+
+        let _libra_pager = EnvGuard::set(LIBRA_PAGER_ENV, "always");
+        let _git_pager = EnvGuard::set("GIT_PAGER", &capture_cmd);
+
+        {
+            let _less = EnvGuard::remove("LESS");
+            let _lv = EnvGuard::remove("LV");
+            let mut pager = Pager::new().expect("spawn pager with defaults");
+            pager.write_line("hello").expect("write");
+            pager.finish().expect("finish");
+            let content = std::fs::read_to_string(&out_file).expect("read captured env");
+            assert_eq!(
+                content,
+                format!("LESS={DEFAULT_LESS_ENV} LV={DEFAULT_LV_ENV}")
+            );
+        }
+
+        {
+            let _less = EnvGuard::set("LESS", "S");
+            let _lv = EnvGuard::set("LV", "-x");
+            let mut pager = Pager::new().expect("spawn pager with preset env");
+            pager.write_line("hello").expect("write");
+            pager.finish().expect("finish");
+            let content = std::fs::read_to_string(&out_file).expect("read captured env");
+            assert_eq!(content, "LESS=S LV=-x");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(cwd, env)]
+    fn forced_pager_preserves_cat_and_empty_git_pager() {
+        use super::{OutputTarget, Pager, StableErrorCode};
+
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(empty_dir.path());
+        let missing_global = empty_dir.path().join("missing-global.db");
+        let missing_system = empty_dir.path().join("missing-system.db");
+        let _global_db = EnvGuard::set(
+            "LIBRA_CONFIG_GLOBAL_DB",
+            missing_global.to_str().expect("utf8 global path"),
+        );
+        let _system_db = EnvGuard::set(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            missing_system.to_str().expect("utf8 system path"),
+        );
+        let _path = EnvGuard::set("PATH", empty_dir.path().to_str().expect("utf8 empty path"));
+        let _libra_pager = EnvGuard::set(LIBRA_PAGER_ENV, "always");
+
+        // Explicit GIT_PAGER=cat must stay stdout and never fall back to `less`.
+        {
+            let _git_pager = EnvGuard::set("GIT_PAGER", "cat");
+            let _pager = EnvGuard::set("PAGER", "less");
+            assert_eq!(resolve_pager_command_sync().expect("resolve cat"), "cat");
+            let pager = Pager::new().expect("forced pager with GIT_PAGER=cat must not spawn less");
+            assert!(
+                matches!(pager.target, OutputTarget::Stdout(_)),
+                "GIT_PAGER=cat should resolve to stdout target"
+            );
+            pager.finish().expect("finish stdout pager");
+        }
+
+        // Empty GIT_PAGER disables paging -> resolves to `cat` and must not fall back to `less`.
+        {
+            let _git_pager = EnvGuard::set("GIT_PAGER", "");
+            let _pager = EnvGuard::set("PAGER", "less");
+            assert_eq!(resolve_pager_command_sync().expect("resolve empty"), "cat");
+            let pager =
+                Pager::new().expect("forced pager with empty GIT_PAGER must not spawn less");
+            assert!(
+                matches!(pager.target, OutputTarget::Stdout(_)),
+                "empty GIT_PAGER should resolve to stdout target"
+            );
+            pager.finish().expect("finish stdout pager");
+        }
+
+        // With GIT_PAGER and PAGER unset (and no core.pager), LIBRA_PAGER=always
+        // still resolves to DEFAULT_PAGER (`less`) and fails closed on empty PATH.
+        {
+            let _git_pager = EnvGuard::remove("GIT_PAGER");
+            let _pager = EnvGuard::remove("PAGER");
+            assert_eq!(
+                resolve_pager_command_sync().expect("resolve default"),
+                DEFAULT_PAGER
+            );
+            let err = Pager::new().expect_err("forced default pager must fail on empty PATH");
+            assert_eq!(err.stable_code(), StableErrorCode::IoWriteFailed);
+            assert!(
+                err.message().contains("failed to execute pager"),
+                "unexpected pager error: {}",
+                err.message()
+            );
+        }
     }
 }

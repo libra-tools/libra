@@ -34,10 +34,15 @@
   `editor::resolve_sequence_editor` and the same fallback. Tests:
   `var_sequence_editor_variable` (AC1–AC5). `var -l` now lists four rows; the
   full Git table is still PM-25.
-- 2026-11-23 (PM-25 / #995): `GIT_PAGER` (pager.rs policy: `less -R -F`, `cat`
-  for `LIBRA_PAGER=never`; Git's pager env is deliberately ignored, DEFER-PM-05),
+- 2026-11-23 (PM-25 / #995): `GIT_PAGER` (initial pager.rs policy, later superseded by PLM-11),
   `GIT_DEFAULT_BRANCH` (`init.defaultBranch` else `main`), `GIT_ATTR_GLOBAL`
   (`util::optional_cascaded_config_path("core.attributesFile")` else
   XDG/HOME `git/attributes`), `GIT_ATTR_SYSTEM` (always exit 1, empty; no system
   attributes file, DEFER-PM-06). `-l` covers all eight rows in Git's order and
   skips unresolvable ones. Tests: `var_misc_variables_and_list_order` (AC1–AC8).
+- 2026-12-05 (PLM-11 / #995, Wave AA): unified `crates/libra-core/src/utils/pager.rs`
+  with Git pager precedence (`LIBRA_PAGER=never` > `GIT_PAGER` > cascaded `core.pager`
+  > `PAGER` > `less`, empty/`cat` -> `cat`, default `LESS=FRX`/`LV=-c` on spawn;
+  closes `DEFER-PM-05`); added `GIT_SHELL_PATH`, `GIT_CONFIG_SYSTEM` (honoring
+  `GIT_CONFIG_NOSYSTEM`), `GIT_CONFIG_GLOBAL`, cascaded config entries in `var -l`,
+  and Git usage diagnostic `usage: git var (-l | <variable>)` (`LBR-CLI-002`).

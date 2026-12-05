@@ -107,6 +107,9 @@ jobs:
 
   test:
     name: compat-offline-core
+    # Wait for the fast static checks so heavy clippy builds do not contend
+    # with the full 21k-test offline suite on co-located self-hosted runners.
+    needs: [format, clippy, redundancy]
 
     runs-on: [self-hosted]
 
@@ -321,6 +324,10 @@ jobs:
 
   compat-redb-queue:
     name: compat-redb-queue
+    # Serialize the two full-suite nextest jobs: running both 21k-test suites
+    # concurrently on co-located self-hosted runners oversubscribes CPU/disk
+    # and pushes both jobs past GitHub's 360-minute ceiling.
+    needs: [test]
 
     runs-on: [self-hosted]
 

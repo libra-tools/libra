@@ -90,9 +90,7 @@ rm 'tests/old_test.rs'
 
 **`--pathspec-from-file`**
 
-Reads shared-matcher pathspecs from a file instead of command-line arguments.
-Combined with `--pathspec-file-nul`, this supports filenames containing
-newlines or other special characters:
+Reads shared-matcher pathspecs from a file (or `-` for standard input) instead of command-line arguments. Both file and standard input are bounded at 16 MiB (`16777216` bytes); inputs exceeding that limit fail closed with `LBR-IO-001` (exit `128`) before reading or mutating the index or working tree. Line-delimited records decode Git C-quoted strings (`"..."`), while `--pathspec-file-nul` reads raw NUL-delimited records for filenames containing newlines or special characters. Combining `--pathspec-from-file` with positional pathspecs exits `128` (`LBR-CLI-002`) with `'--pathspec-from-file' and pathspec arguments cannot be used together`, passing `--pathspec-file-nul` without `--pathspec-from-file` exits `128` (`LBR-CLI-002`) with `the option '--pathspec-file-nul' requires '--pathspec-from-file'`, and an empty file/stdin fails with zero index or worktree writes:
 
 ```bash
 $ libra rm --pathspec-from-file files-to-remove.txt

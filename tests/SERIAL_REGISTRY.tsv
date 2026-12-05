@@ -1382,3 +1382,4 @@ refuse_scope_does_not_spawn_hook	lane:cwd	classifier-derived cwd lane for MC-23 
 refuse_scope_rejects_custom_pre_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
 refuse_scope_skips_advisory_post_commit	lane:cwd	classifier-derived cwd lane for MC-23 MCP repo hook policy test
 commit_partial_head_update_failure_rolls_back_live_index	lane:cwd+env	classifier-derived cwd/env lane for CS-15a partial commit fenced HEAD-update rollback test
+reconcile_unmerged_dir_bounded_budget_retains_marker_and_records_io_blocked	lane:cwd	classifier-derived cwd lane for MP2-13 bounded status unmerged-dir reconciliation test

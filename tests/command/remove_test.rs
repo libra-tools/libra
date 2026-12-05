@@ -1422,10 +1422,186 @@ fn remove_pathspec_from_file_stdin_and_validation() {
     assert_cli_success(&nul, "rm nul stdin");
     assert!(!repo.path().join("c").exists());
 
-    let conflict = run_libra_command(&["rm", "--pathspec-from-file=-", "a"], repo.path());
-    assert!(!conflict.status.success());
-    let bare_nul = run_libra_command(&["rm", "--pathspec-file-nul", "a"], repo.path());
-    assert!(!bare_nul.status.success());
+    // Re-seed committed files for TC-2678 / WC-12 validation and empty-input checks.
+    for (name, body) in [("fileA.t", "A\n"), ("fileB.t", "B\n")] {
+        fs::write(repo.path().join(name), body).unwrap();
+    }
+    fs::write(repo.path().join("list"), "fileB.t\n").unwrap();
+    fs::write(repo.path().join("empty.list"), "").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "fileB.t"], repo.path()),
+        "add fileA.t fileB.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "seed tc2678", "--no-verify"], repo.path()),
+        "commit seed tc2678",
+    );
+
+    let ls_before = libra_stdout(&["ls-files", "-s"], repo.path());
+    let assert_unchanged = |label: &str| {
+        assert_eq!(
+            fs::read_to_string(repo.path().join("fileA.t")).unwrap(),
+            "A\n",
+            "{label}: fileA.t must remain unchanged"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("fileB.t")).unwrap(),
+            "B\n",
+            "{label}: fileB.t must remain unchanged"
+        );
+        assert_eq!(
+            libra_stdout(&["ls-files", "-s"], repo.path()),
+            ls_before,
+            "{label}: index must remain unchanged"
+        );
+    };
+
+    // WC-12 AC3/AC4 / TC-2678 (t3601#5): --pathspec-from-file + positional pathspec.
+    for (label, argv) in [
+        (
+            "file + positional after --",
+            &["rm", "--pathspec-from-file=list", "--", "fileA.t"][..],
+        ),
+        (
+            "stdin + positional",
+            &["rm", "--pathspec-from-file=-", "fileA.t"][..],
+        ),
+    ] {
+        let out = run_libra_command(argv, repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label}: expected exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr
+                .contains("'--pathspec-from-file' and pathspec arguments cannot be used together"),
+            "{label}: unexpected stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: expected LBR-CLI-002 in stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("fatal: fatal:"),
+            "{label}: must not double fatal prefix: {stderr}"
+        );
+        assert_unchanged(label);
+    }
+
+    // WC-12 AC5 / TC-2678 (t3601#5): --pathspec-file-nul without --pathspec-from-file.
+    let bare_nul = run_libra_command(&["rm", "--pathspec-file-nul", "fileA.t"], repo.path());
+    assert_eq!(
+        bare_nul.status.code(),
+        Some(128),
+        "bare --pathspec-file-nul expected exit 128, stderr={}",
+        String::from_utf8_lossy(&bare_nul.stderr)
+    );
+    let bare_nul_stderr = String::from_utf8_lossy(&bare_nul.stderr);
+    assert!(
+        bare_nul_stderr
+            .contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'"),
+        "unexpected bare_nul stderr: {bare_nul_stderr}"
+    );
+    assert!(
+        bare_nul_stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected LBR-CLI-002 in bare_nul stderr: {bare_nul_stderr}"
+    );
+    assert!(
+        !bare_nul_stderr.contains("fatal: fatal:"),
+        "must not double fatal prefix: {bare_nul_stderr}"
+    );
+    assert_unchanged("bare --pathspec-file-nul");
+
+    // WC-12 AC6/AC7 / GAW-14 AC3: empty stdin and empty file (line & NUL modes).
+    for (label, out) in [
+        (
+            "empty stdin line mode",
+            run_libra_command_with_stdin(&["rm", "--pathspec-from-file=-"], repo.path(), ""),
+        ),
+        (
+            "empty stdin nul mode",
+            run_libra_command_with_stdin(
+                &["rm", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                repo.path(),
+                "",
+            ),
+        ),
+        (
+            "empty file line mode",
+            run_libra_command(&["rm", "--pathspec-from-file=empty.list"], repo.path()),
+        ),
+        (
+            "empty file nul mode",
+            run_libra_command(
+                &[
+                    "rm",
+                    "--pathspec-from-file=empty.list",
+                    "--pathspec-file-nul",
+                ],
+                repo.path(),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label}: expected exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("No pathspec was given. Which files should I remove?"),
+            "{label}: expected empty-pathspec diagnostic, got: {stderr}"
+        );
+        assert_unchanged(label);
+    }
+
+    // Badly quoted line fails closed with exit 128 and zero mutations.
+    let bad_quote = run_libra_command_with_stdin(
+        &["rm", "--pathspec-from-file=-"],
+        repo.path(),
+        "\"unterminated\n",
+    );
+    assert_eq!(
+        bad_quote.status.code(),
+        Some(128),
+        "bad quote expected exit 128, stderr={}",
+        String::from_utf8_lossy(&bad_quote.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_quote.stderr)
+            .contains("line is badly quoted in --pathspec-from-file"),
+        "expected badly quoted diagnostic, got: {}",
+        String::from_utf8_lossy(&bad_quote.stderr)
+    );
+    assert_unchanged("badly quoted line");
+
+    // C-quoted line mode path (e.g., spaces / escaped quotes) decodes cleanly per t3601.
+    fs::write(repo.path().join("space file.t"), "sp\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "space file.t"], repo.path()),
+        "add space file",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "add space file", "--no-verify"],
+            repo.path(),
+        ),
+        "commit space file",
+    );
+    let quoted_out = run_libra_command_with_stdin(
+        &["rm", "--pathspec-from-file=-"],
+        repo.path(),
+        "\"space file.t\"\r\n",
+    );
+    assert_cli_success(&quoted_out, "rm C-quoted line from stdin");
+    assert!(
+        !repo.path().join("space file.t").exists(),
+        "C-quoted path must be removed"
+    );
 }
 
 #[test]
@@ -1674,4 +1850,69 @@ fn lf08a_read_only_probe() {
         index_before, index_after,
         "rm --dry-run must not mutate index bytes"
     );
+}
+
+/// Codex Round 6 P1: `rm --pathspec-from-file` must bound both file and stdin
+/// inputs to 16 MiB and fail closed (`LBR-IO-001`, exit 128) without mutating
+/// the index or working tree.
+#[test]
+fn rm_pathspec_from_file_enforces_size_limit_for_file_and_stdin() {
+    let repo = setup_lf08a_rm_repo();
+    let root = repo.path();
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+
+    // 1. Oversized file (> 16 MiB) fails closed before any mutation.
+    let big_dir = tempdir().expect("big pathspec dir");
+    let big_file = big_dir.path().join("huge.list");
+    fs::write(&big_file, vec![b'a'; 16 * 1024 * 1024 + 1]).expect("write oversized file");
+    let file_out = run_libra_command(
+        &[
+            "rm",
+            "--pathspec-from-file",
+            big_file.to_str().expect("utf8 path"),
+        ],
+        root,
+    );
+    assert_eq!(
+        file_out.status.code(),
+        Some(128),
+        "oversized --pathspec-from-file must exit 128: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let file_stderr = String::from_utf8_lossy(&file_out.stderr);
+    assert!(
+        file_stderr.contains("LBR-IO-001") && file_stderr.contains("exceeds"),
+        "expected LBR-IO-001 size-limit diagnostic for file: {file_stderr}"
+    );
+    assert!(root.join("fOo/SubDir/a.txt").exists());
+    assert_eq!(
+        fs::read(root.join(".libra/index")).expect("read index after file err"),
+        index_before
+    );
+
+    // 2. Unending stdin stream (`/dev/zero`) fails closed promptly without OOM.
+    #[cfg(unix)]
+    {
+        let dev_zero = fs::File::open("/dev/zero").expect("open /dev/zero");
+        let stdin_out = super::base_libra_command(&["rm", "--pathspec-from-file=-"], root)
+            .stdin(std::process::Stdio::from(dev_zero))
+            .output()
+            .expect("run rm --pathspec-from-file=- with /dev/zero");
+        assert_eq!(
+            stdin_out.status.code(),
+            Some(128),
+            "unbounded stdin --pathspec-from-file=- must exit 128: {}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        let stdin_stderr = String::from_utf8_lossy(&stdin_out.stderr);
+        assert!(
+            stdin_stderr.contains("LBR-IO-001") && stdin_stderr.contains("exceeds"),
+            "expected LBR-IO-001 size-limit diagnostic for stdin: {stdin_stderr}"
+        );
+        assert!(root.join("fOo/SubDir/a.txt").exists());
+        assert_eq!(
+            fs::read(root.join(".libra/index")).expect("read index after stdin err"),
+            index_before
+        );
+    }
 }

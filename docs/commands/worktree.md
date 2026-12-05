@@ -50,7 +50,7 @@ Create a named linked worktree in the managed directory, or at an explicit desti
 
 | Argument / Flag | Description |
 |-----------------|-------------|
-| `<NAME>` | Stable worktree name. By default creates `.libra/worktree/linked/<NAME>` under common storage. |
+| `<NAME>` | Stable worktree name (or a path-shaped destination such as `../other-wt`, `./wt`, `sub/wt`, or `/abs/path/wt`). Bare single-component names default to `.libra/worktree/linked/<NAME>` under common storage; path-shaped arguments derive the registered name from the final path component and place the worktree at that path automatically (mutually exclusive with `--path`). |
 | `[TARGET]` | Optional branch or commit-ish. An existing branch is checked out attached, unless any worktree already has it checked out. Other commit-ish targets create a detached worktree. Unknown targets fail before creation; remote-branch guessing and `--track`/`--no-track` are not supported. |
 | `--path <PATH>` | Complete external destination, absolute or relative to the caller. It must be absent or an empty directory unless `--force` is used in a standard build; it cannot be a symlink and may enter common storage only at this name's own managed default. It is not a parent directory to which the name is appended. |
 | `-d, --detach` | Detach HEAD even when `TARGET` names a branch. |
@@ -763,16 +763,8 @@ Note: jj uses the term "workspace" instead of "worktree". Each workspace automat
 
 A build that supports managed worktrees records the `2026101902` worktree-layout capability marker when it first opens a repository. Libra 0.30.66 and older then refuse every command in that repository, including commands unrelated to worktrees. Published binaries first support this marker in v0.30.67 on Linux and v0.30.68 on macOS/Windows, but the marker alone does not make intermediate builds safe for named worktrees. Any registry mutation by v0.30.85 writes schema 4, even without named entries. After such a mutation, use v0.30.85 or a subsequent release containing its registry and identity-safety fixes for worktree commands; v0.31.0 predates those fixes. Existing worktree directories are not moved.
 
-## Conditional Git Path-First Compatibility (`--git-compat`)
+## Git Path-First Compatibility (`--git-compat` and Default Path-Shaped `add`)
 
-without --git-compat, path-shaped worktree add is rejected and hints libra worktree add other-wt other --path ../other-wt
+Unflagged path-shaped `libra worktree add ../other-wt [target]` (first positional arguments containing `/` or `\`, or `.`/`..`) is accepted by default: Libra derives the registered worktree name from the final path component, places the worktree at that destination, and checks out `[target]`. Bare single-component names (`libra worktree add my-wt [target]`) remain on the managed default `.libra/worktree/linked/<NAME>`.
 
-worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
-
-git-compat rejects a derived name before the database opens
-
-git-compat with an explicit path flag exits 129 before the database opens
-
-git-compat with fuse exits 129 before a FUSE mount
-
-Invalid `worktree add` names and `--git-compat` conflicts are validated before opening the repository database, running schema migrations, or creating `worktrees.lock`, exiting with status `129`.
+`--git-compat` remains supported for backward compatibility (for example, routing bare single-component paths such as `libra worktree add --git-compat other-wt other` to `./other-wt`). Combining a path-shaped destination or `--git-compat` with `--path` (`LBR-CLI-002`), supplying an invalid/un-derivable path (`../`, `..`, `.`, `/`) or invalid derived name (`LBR-CLI-003`), or combining `--git-compat` with `--fuse` fails closed before opening the repository database, running schema migrations, creating `worktrees.lock`, or mounting FUSE, exiting with status `129`.

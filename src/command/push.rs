@@ -1545,7 +1545,16 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         // `--force` overrides a stale lease (Git marks the update forced instead
         // of refusing); without it the lease keeps its full strength.
         let lease = resolve_lease_expectation(lease).await?;
-        if !args.force {
+        if args.force {
+            let stale_refs = stale_lease_refs(&lease, &plans, &tracking);
+            for plan in &mut plans {
+                if plan.update.kind == PushRefUpdateKind::Update
+                    && stale_refs.contains(&plan.update.remote_ref)
+                {
+                    plan.update.forced = true;
+                }
+            }
+        } else {
             validate_force_with_lease(&lease, &plans, &tracking)?;
         }
         // `--force-if-includes` (lore.md 2.10): a lease REFINEMENT — beyond
@@ -2582,6 +2591,61 @@ fn lease_oid_matches(expected: Option<&str>, server: Option<&str>) -> bool {
     }
 }
 
+/// Check a single ref update plan against the active lease.
+fn check_plan_lease(
+    lease: &ForceWithLease,
+    plan: &RefUpdatePlan,
+    tracking: &HashMap<String, Option<String>>,
+) -> Result<(), PushError> {
+    let remote_ref = &plan.update.remote_ref;
+    let expected: Option<String> = match lease {
+        ForceWithLease::All => tracking.get(remote_ref).cloned().flatten(),
+        ForceWithLease::Ref(name) => {
+            if !lease_ref_matches(remote_ref, name) {
+                return Ok(());
+            }
+            tracking.get(remote_ref).cloned().flatten()
+        }
+        ForceWithLease::Exact { refname, expect } => {
+            if !lease_ref_matches(remote_ref, refname) {
+                return Ok(());
+            }
+            Some(expect.clone())
+        }
+    };
+    if !lease_oid_matches(expected.as_deref(), plan.update.old_oid.as_deref()) {
+        return Err(PushError::StaleLease {
+            remote_ref: remote_ref.clone(),
+            // An empty expectation means "must not exist".
+            expected: match expected.as_deref() {
+                None | Some("") => "(absent)".to_string(),
+                Some(value) => value.to_string(),
+            },
+            found: plan
+                .update
+                .old_oid
+                .clone()
+                .unwrap_or_else(|| "(absent)".to_string()),
+        });
+    }
+    Ok(())
+}
+
+/// Return the remote ref names whose lease expectation does not match the
+/// server's advertised OID. Used under `--force` so overridden stale leases
+/// still mark their updates as forced (matching Git `set_ref_status_for_push`).
+fn stale_lease_refs(
+    lease: &ForceWithLease,
+    plans: &[RefUpdatePlan],
+    tracking: &HashMap<String, Option<String>>,
+) -> HashSet<String> {
+    plans
+        .iter()
+        .filter(|plan| check_plan_lease(lease, plan, tracking).is_err())
+        .map(|plan| plan.update.remote_ref.clone())
+        .collect()
+}
+
 /// Validate the lease against the build plans: the server's currently-advertised
 /// OID (`plan.update.old_oid`) must equal the expected OID (the local tracking
 /// ref OID for `All`/`Ref`, or the explicit OID for `Exact`). A mismatch means
@@ -2594,37 +2658,7 @@ fn validate_force_with_lease(
     tracking: &HashMap<String, Option<String>>,
 ) -> Result<(), PushError> {
     for plan in plans {
-        let remote_ref = &plan.update.remote_ref;
-        let expected: Option<String> = match lease {
-            ForceWithLease::All => tracking.get(remote_ref).cloned().flatten(),
-            ForceWithLease::Ref(name) => {
-                if !lease_ref_matches(remote_ref, name) {
-                    continue;
-                }
-                tracking.get(remote_ref).cloned().flatten()
-            }
-            ForceWithLease::Exact { refname, expect } => {
-                if !lease_ref_matches(remote_ref, refname) {
-                    continue;
-                }
-                Some(expect.clone())
-            }
-        };
-        if !lease_oid_matches(expected.as_deref(), plan.update.old_oid.as_deref()) {
-            return Err(PushError::StaleLease {
-                remote_ref: remote_ref.clone(),
-                // An empty expectation means "must not exist".
-                expected: match expected.as_deref() {
-                    None | Some("") => "(absent)".to_string(),
-                    Some(value) => value.to_string(),
-                },
-                found: plan
-                    .update
-                    .old_oid
-                    .clone()
-                    .unwrap_or_else(|| "(absent)".to_string()),
-            });
-        }
+        check_plan_lease(lease, plan, tracking)?;
     }
     Ok(())
 }
@@ -5117,6 +5151,36 @@ mod test {
             validate_force_with_lease(&ForceWithLease::Ref("dev".to_string()), &plans, &tracking)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn stale_lease_refs_identifies_mismatched_refs() {
+        let plans = vec![
+            lease_plan("refs/heads/main", Some("cccc")),
+            lease_plan("refs/heads/dev", Some("dddd")),
+        ];
+        let mut tracking = HashMap::new();
+        tracking.insert("refs/heads/main".to_string(), Some("aaaa".to_string()));
+        tracking.insert("refs/heads/dev".to_string(), Some("dddd".to_string()));
+
+        // Exact lease mismatch marks only the mismatched ref stale.
+        let exact_stale = stale_lease_refs(
+            &ForceWithLease::Exact {
+                refname: "main".to_string(),
+                expect: "eeee".to_string(),
+            },
+            &plans,
+            &tracking,
+        );
+        assert_eq!(exact_stale, HashSet::from(["refs/heads/main".to_string()]));
+
+        // All lease marks only refs whose remote tip differs from tracking.
+        let all_stale = stale_lease_refs(&ForceWithLease::All, &plans, &tracking);
+        assert_eq!(all_stale, HashSet::from(["refs/heads/main".to_string()]));
+
+        // Matching lease produces an empty stale set.
+        let ok = stale_lease_refs(&ForceWithLease::Ref("dev".to_string()), &plans, &tracking);
+        assert!(ok.is_empty());
     }
 
     #[test]

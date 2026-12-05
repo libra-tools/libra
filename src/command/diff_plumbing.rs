@@ -52,21 +52,29 @@ pub struct DiffTreeArgs {
     #[clap(short = 't')]
     pub tree_entries: bool,
     /// Emit a patch instead of the default raw record.
-    #[clap(short = 'p', long = "patch")]
+    #[clap(
+        short = 'p',
+        long = "patch",
+        overrides_with_all = ["patch", "no_patch"]
+    )]
     pub patch: bool,
     /// Generate a diffstat (`--stat`). Combined with `-p`, emits the diffstat,
     /// a blank line, and the patch from a single diff pass.
-    #[clap(long = "stat")]
+    #[clap(long = "stat", overrides_with_all = ["stat", "no_patch"])]
     pub stat: bool,
     /// Show the full pre- and post-image blob object names on the `index` line
     /// instead of abbreviated hashes (patch output only).
     #[clap(long = "full-index")]
     pub full_index: bool,
     /// Suppress the diff body (raw/patch) entirely.
-    #[clap(short = 's', long = "no-patch")]
+    #[clap(
+        short = 's',
+        long = "no-patch",
+        overrides_with_all = ["patch", "stat", "raw", "no_patch"]
+    )]
     pub no_patch: bool,
     /// Force the raw record (the default when no output-mode flag is given).
-    #[clap(long = "raw")]
+    #[clap(long = "raw", overrides_with_all = ["raw", "no_patch"])]
     pub raw: bool,
     /// Show only changed path names.
     #[clap(long = "name-only")]
@@ -130,13 +138,21 @@ pub struct DiffIndexArgs {
     #[clap(long, visible_alias = "cached")]
     pub cached: bool,
     /// Emit a patch instead of the default raw record.
-    #[clap(short = 'p', long = "patch")]
+    #[clap(
+        short = 'p',
+        long = "patch",
+        overrides_with_all = ["patch", "no_patch"]
+    )]
     pub patch: bool,
     /// Suppress the diff body (raw/patch) entirely.
-    #[clap(short = 's', long = "no-patch")]
+    #[clap(
+        short = 's',
+        long = "no-patch",
+        overrides_with_all = ["patch", "raw", "no_patch"]
+    )]
     pub no_patch: bool,
     /// Force the raw record (the default when no output-mode flag is given).
-    #[clap(long = "raw")]
+    #[clap(long = "raw", overrides_with_all = ["raw", "no_patch"])]
     pub raw: bool,
     /// Show only changed path names.
     #[clap(long = "name-only")]
@@ -185,23 +201,40 @@ pub struct DiffFilesArgs {
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch", "patch_with_raw", "patch_with_stat", "raw", "no_patch"]
+        overrides_with_all = [
+            "patch",
+            "patch_with_raw",
+            "patch_with_stat",
+            "raw",
+            "stat",
+            "numstat",
+            "shortstat",
+            "summary",
+            "compact_summary",
+            "dirstat",
+            "cumulative",
+            "dirstat_by_file",
+            "no_patch",
+        ]
     )]
     pub no_patch: bool,
     /// Generate a diffstat (`--stat`).
-    #[clap(long = "stat")]
+    #[clap(long = "stat", overrides_with_all = ["stat", "no_patch"])]
     pub stat: bool,
     /// Generate machine-readable insertion/deletion counts per file (`--numstat`).
-    #[clap(long = "numstat")]
+    #[clap(long = "numstat", overrides_with_all = ["numstat", "no_patch"])]
     pub numstat: bool,
     /// Output only the last line of `--stat` (`--shortstat`).
-    #[clap(long = "shortstat")]
+    #[clap(long = "shortstat", overrides_with_all = ["shortstat", "no_patch"])]
     pub shortstat: bool,
     /// Output a condensed summary of extended header information (`--summary`).
-    #[clap(long = "summary")]
+    #[clap(long = "summary", overrides_with_all = ["summary", "no_patch"])]
     pub summary: bool,
     /// Output a condensed summary of extended header information in diffstat (`--compact-summary`).
-    #[clap(long = "compact-summary")]
+    #[clap(
+        long = "compact-summary",
+        overrides_with_all = ["compact_summary", "no_patch"]
+    )]
     pub compact_summary: bool,
     /// Show a per-directory change distribution (`--dirstat[=<param>,...]`, `-X`).
     #[clap(
@@ -210,11 +243,12 @@ pub struct DiffFilesArgs {
         value_name = "PARAM",
         num_args = 0..=1,
         default_missing_value = "",
-        require_equals = true
+        require_equals = true,
+        overrides_with_all = ["dirstat", "no_patch"]
     )]
     pub dirstat: Option<String>,
     /// Synonym for `--dirstat=cumulative` (`--cumulative`).
-    #[clap(long = "cumulative")]
+    #[clap(long = "cumulative", overrides_with_all = ["cumulative", "no_patch"])]
     pub cumulative: bool,
     /// Show a per-directory change distribution counted by file (`--dirstat-by-file[=<param>,...]`).
     #[clap(
@@ -223,7 +257,7 @@ pub struct DiffFilesArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "",
-        conflicts_with = "stat"
+        overrides_with_all = ["dirstat_by_file", "no_patch"]
     )]
     pub dirstat_by_file: Option<String>,
     /// Force the raw record (the default when no output-mode flag is given; repeatable).
@@ -267,8 +301,10 @@ struct PlumbingOutputMode {
 
 /// Append the output-mode flags shared by the diff plumbing wrappers. Git's
 /// plumbing default is raw, so raw is selected unless an explicit mode flag
-/// asks for patch, stat, summary, names, or no output at all. `--no-patch`
-/// suppresses only the patch/raw body and leaves stat/summary formats active.
+/// asks for patch, stat, summary, names, or no output at all. Left-to-right
+/// CLI overrides ensure `-s`/`--no-patch` clears all prior format flags
+/// (matching Git's `DIFF_FORMAT_NO_OUTPUT` reset) and any subsequent format
+/// flag re-enables only that format.
 fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
     let has_dirstat = mode.dirstat.is_some() || mode.cumulative || mode.dirstat_by_file.is_some();
     let has_stat_summary = mode.numstat
@@ -1401,5 +1437,84 @@ mod tests {
         let signature = "-----BEGIN PGP SIGNATURE-----\nabcDEF123\n-----END PGP SIGNATURE-----";
         let message = format!("gpgsig {signature}\n\nfirst\nsecond\n\nbody");
         assert_eq!(commit_subject(&message), "first second");
+    }
+
+    #[test]
+    fn diff_files_no_patch_clears_all_prior_formats_before_patch() {
+        let formats = [
+            "--stat",
+            "--raw",
+            "--numstat",
+            "--shortstat",
+            "--summary",
+            "--dirstat",
+            "--cumulative",
+            "--dirstat-by-file",
+            "--patch-with-raw",
+            "--patch-with-stat",
+            "--compact-summary",
+        ];
+        for fmt in formats {
+            let parsed_sp = DiffFilesArgs::try_parse_from(["diff-files", fmt, "-s", "-p"])
+                .unwrap_or_else(|e| panic!("failed to parse {fmt} -s -p: {e}"));
+            assert!(parsed_sp.patch, "{fmt} -s -p must keep patch=true");
+            assert!(!parsed_sp.no_patch, "{fmt} -s -p must clear no_patch");
+            assert!(!parsed_sp.stat, "{fmt} -s -p must clear stat");
+            assert!(!parsed_sp.numstat, "{fmt} -s -p must clear numstat");
+            assert!(!parsed_sp.shortstat, "{fmt} -s -p must clear shortstat");
+            assert!(!parsed_sp.summary, "{fmt} -s -p must clear summary");
+            assert!(
+                !parsed_sp.compact_summary,
+                "{fmt} -s -p must clear compact_summary"
+            );
+            assert!(
+                parsed_sp.dirstat.is_none(),
+                "{fmt} -s -p must clear dirstat"
+            );
+            assert!(!parsed_sp.cumulative, "{fmt} -s -p must clear cumulative");
+            assert!(
+                parsed_sp.dirstat_by_file.is_none(),
+                "{fmt} -s -p must clear dirstat_by_file"
+            );
+            assert!(
+                !parsed_sp.patch_with_raw,
+                "{fmt} -s -p must clear patch_with_raw"
+            );
+            assert!(
+                !parsed_sp.patch_with_stat,
+                "{fmt} -s -p must clear patch_with_stat"
+            );
+            assert_eq!(parsed_sp.raw, 0, "{fmt} -s -p must clear raw");
+
+            let parsed_s = DiffFilesArgs::try_parse_from(["diff-files", fmt, "-s"])
+                .unwrap_or_else(|e| panic!("failed to parse {fmt} -s: {e}"));
+            assert!(parsed_s.no_patch, "{fmt} -s must set no_patch=true");
+            assert!(!parsed_s.stat);
+            assert!(!parsed_s.numstat);
+            assert!(!parsed_s.shortstat);
+            assert!(!parsed_s.summary);
+            assert!(!parsed_s.compact_summary);
+            assert!(parsed_s.dirstat.is_none());
+            assert!(!parsed_s.cumulative);
+            assert!(parsed_s.dirstat_by_file.is_none());
+            assert!(!parsed_s.patch_with_raw);
+            assert!(!parsed_s.patch_with_stat);
+            assert_eq!(parsed_s.raw, 0);
+
+            let parsed_np_fmt = DiffFilesArgs::try_parse_from(["diff-files", "--no-patch", fmt])
+                .unwrap_or_else(|e| panic!("failed to parse --no-patch {fmt}: {e}"));
+            assert!(
+                !parsed_np_fmt.no_patch,
+                "--no-patch {fmt} must clear no_patch"
+            );
+        }
+
+        // `--dirstat-by-file -s --stat` must also parse cleanly without false conflict.
+        let reset_to_stat =
+            DiffFilesArgs::try_parse_from(["diff-files", "--dirstat-by-file", "-s", "--stat"])
+                .expect("--dirstat-by-file -s --stat must parse");
+        assert!(reset_to_stat.stat);
+        assert!(reset_to_stat.dirstat_by_file.is_none());
+        assert!(!reset_to_stat.no_patch);
     }
 }

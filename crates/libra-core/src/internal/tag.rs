@@ -172,6 +172,8 @@ pub async fn create_with_target(
 /// `builtin/tag.c` (ADR-TG-10):
 /// - commit target: `tagging <7-char> (<subject>, <UTC YYYY-MM-DD>)`
 /// - tag target: `tagging <7-char> (other tag object)`
+/// - tree target: `tagging <7-char> (tree object)`
+/// - blob target: `tagging <7-char> (blob object)`
 fn format_tag_reflog_message(target: TagTarget) -> Result<String, CreateTagError> {
     let id_str = target.id.to_string();
     let abbrev = id_str.get(..7).unwrap_or(id_str.as_str());
@@ -190,7 +192,9 @@ fn format_tag_reflog_message(target: TagTarget) -> Result<String, CreateTagError
             Ok(format!("tagging {abbrev} ({subject}, {date})"))
         }
         ObjectType::Tag => Ok(format!("tagging {abbrev} (other tag object)")),
-        other => Ok(format!("tagging {abbrev} (other {other} object)")),
+        ObjectType::Tree => Ok(format!("tagging {abbrev} (tree object)")),
+        ObjectType::Blob => Ok(format!("tagging {abbrev} (blob object)")),
+        other => Ok(format!("tagging {abbrev} ({other} object)")),
     }
 }
 

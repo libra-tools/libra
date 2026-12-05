@@ -604,7 +604,7 @@ refuses a local upstream (`branch.<name>.remote=.`)
 
 initial pull into an unborn branch records initial pull.
 
-merge and pull ff-only print git's diverging advice.
+merge and pull ff-only print git's diverging advice unless `advice.diverging=false` is configured (via config or `-c advice.diverging=false`), which suppresses the diverging advice block while preserving `fatal: Not possible to fast-forward, aborting.` (exit 128). The merge phase also inherits overlap-only dirty-worktree checks and Git-exact staged/overlap refusal messages (`Merge with strategy <strategy> failed.`, empty stdout, no `--continue`/`--abort` hints).
 
 Integration precedence: `--ff-only` wins over `--rebase`; `--rebase` wins over `--ff`/`--no-ff`; configured `pull.ff=only` wins over configured `pull.rebase`; configured `pull.rebase=true` wins over CLI `--ff`/`--no-ff`; configured `pull.rebase=false` lets the ff flags decide.
 

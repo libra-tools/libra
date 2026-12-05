@@ -89,11 +89,14 @@ pub struct ShowArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "default",
-        overrides_with = "no_color_moved"
+        overrides_with_all = ["color_moved", "no_color_moved"]
     )]
     pub color_moved: Option<String>,
     /// Do not colour moved lines (last of `--color-moved`/`--no-color-moved` wins)
-    #[clap(long = "no-color-moved", overrides_with = "color_moved")]
+    #[clap(
+        long = "no-color-moved",
+        overrides_with_all = ["color_moved", "no_color_moved"]
+    )]
     pub no_color_moved: bool,
     /// Whitespace rules for moved-line matching (`--color-moved-ws=<modes>`)
     #[clap(long = "color-moved-ws", value_name = "modes", value_delimiter = ',')]
@@ -123,8 +126,12 @@ pub struct ShowArgs {
     #[clap(long = "patience")]
     pub patience: bool,
     /// Anchor diff hunks on lines containing TEXT (`--anchored=<text>`)
-    #[clap(long = "anchored", value_name = "TEXT")]
-    pub anchored: Option<String>,
+    #[clap(
+        long = "anchored",
+        value_name = "TEXT",
+        action = clap::ArgAction::Append
+    )]
+    pub anchored: Vec<String>,
     /// Object name (commit, tag, etc.) or `<object>:<path>`. Defaults to `HEAD`.
     #[clap(value_name = "OBJECT")]
     pub object: Option<String>,
@@ -391,6 +398,7 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
     if let Some(date) = args.date.take() {
         args.date = Some(resolve_cli_date(&date)?);
     }
+    validate_color_moved_args(&args)?;
 
     if output.is_json() {
         let result = run_show(&args).await?;
@@ -797,7 +805,7 @@ async fn show_commit(
             if !diffstat.is_empty() {
                 output.push_str(&diffstat);
             }
-            let diff_output = show_patch(&commit, paths, args, color_enabled).await?;
+            let diff_output = show_patch(&commit, args, color_enabled).await?;
             if !diff_output.is_empty() {
                 output.push('\n');
                 output.push_str(&diff_output);
@@ -811,7 +819,7 @@ async fn show_commit(
         } else if args.summary {
             // Show only the created/deleted-file summary, parsed out of the
             // commit's unified diff (the same text the patch view renders).
-            let diff_output = show_patch(&commit, paths, args, color_enabled).await?;
+            let diff_output = show_patch(&commit, args, color_enabled).await?;
             let summary = format_show_summary(&diff_output);
             if !summary.is_empty() {
                 output.push('\n');
@@ -857,7 +865,7 @@ async fn show_commit(
             }
         } else {
             // Show the full patch.
-            let diff_output = show_patch(&commit, paths, args, color_enabled).await?;
+            let diff_output = show_patch(&commit, args, color_enabled).await?;
             if !diff_output.is_empty() {
                 output.push('\n');
                 output.push_str(&diff_output);
@@ -1405,46 +1413,51 @@ fn display_commit_info(
     }
 }
 
-/// Renders a simple diffstat summary.
-/// Render a commit's patch, honouring `--patience`/`--anchored` through the
-/// shared diff engine (path-limited patches keep the log renderer).
-/// Diff-engine output for a commit (helper for `--diff-filter` checks).
-async fn commit_diff_output_for_show(
+/// Validate `--color-moved` and `--color-moved-ws` upfront before any commit
+/// walk or rendering so invalid modes fail deterministically with `LBR-CLI-002`.
+fn validate_color_moved_args(args: &ShowArgs) -> CliResult<()> {
+    if let Some(mode) = args.color_moved.as_deref()
+        && !matches!(
+            mode,
+            "no" | "default" | "plain" | "blocks" | "zebra" | "dimmed-zebra" | "dimmed_zebra"
+        )
+    {
+        return Err(CliError::command_usage(format!(
+            "color moved setting must be one of 'no', 'default', 'blocks', 'zebra', 'dimmed-zebra', 'plain'; bad --color-moved argument: {mode}"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws).map_err(|error| {
+        CliError::command_usage(error.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    Ok(())
+}
+
+/// Build unified [`DiffArgs`] for `show` commit patches, forwarding
+/// `--[no-]textconv`, `--diff-filter`, `--patience`, repeatable `--anchored`,
+/// optional word-diff flags, root-commit empty-tree comparison, and pathspecs.
+fn build_show_diff_args(
     commit: &Commit,
     args: &ShowArgs,
-) -> CliResult<Option<crate::command::diff::DiffOutput>> {
-    let Some(parent) = commit.parent_commit_ids.first() else {
-        return Ok(None);
-    };
+    include_word_diff: bool,
+) -> CliResult<crate::command::diff::DiffArgs> {
     let mut argv = vec!["diff".to_string()];
-    if args.no_textconv {
-        argv.push("--no-textconv".to_string());
+    argv.push(if args.no_textconv {
+        "--no-textconv".to_string()
     } else {
-        argv.push("--textconv".to_string());
-    }
+        "--textconv".to_string()
+    });
     if let Some(filter) = &args.diff_filter {
         argv.push(format!("--diff-filter={filter}"));
     }
-    argv.push(parent.to_string());
-    argv.push(commit.id.to_string());
-    let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
-        .map_err(|error| CliError::command_usage(error.to_string()))?;
-    Ok(Some(
-        crate::command::diff::run_diff_for_service(diff_args).await?,
-    ))
-}
-
-async fn show_patch(
-    commit: &Commit,
-    paths: Vec<PathBuf>,
-    args: &ShowArgs,
-    color_enabled: bool,
-) -> Result<String, CliError> {
-    if (args.word_diff.is_some() || args.color_words.is_some() || args.word_diff_regex.is_some())
-        && paths.is_empty()
-        && let Some(parent) = commit.parent_commit_ids.first()
-    {
-        let mut argv = vec!["diff".to_string()];
+    if args.patience {
+        argv.push("--patience".to_string());
+    }
+    for anchor in &args.anchored {
+        argv.push(format!("--anchored={anchor}"));
+    }
+    if include_word_diff {
         if let Some(mode) = &args.word_diff {
             argv.push(format!("--word-diff={mode}"));
         }
@@ -1458,84 +1471,103 @@ async fn show_patch(
                 argv.push(format!("--color-words={regex}"));
             }
         }
-        argv.push(parent.to_string());
-        argv.push(commit.id.to_string());
-        let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
-            .map_err(|error| CliError::command_usage(error.to_string()))?;
-        let output =
-            crate::command::diff::run_diff_for_service_word_diff(diff_args, color_enabled).await?;
-        let mut patch = crate::command::diff::render::format_unified_diff(&output);
-        if !patch.is_empty() && !patch.ends_with('\n') {
-            patch.push('\n');
-        }
-        return Ok(patch);
     }
-    // Moved-line colouring is a post-processing step over the rendered patch so
-    // it composes with `--word-diff`/`--color-words` exactly like `libra diff`.
-    let moved_active = args.color_moved.as_deref().is_some_and(|mode| mode != "no");
-    let colorize = |patch: String| -> String {
-        if moved_active && color_enabled && !patch.is_empty() {
-            let ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
-                .unwrap_or_default();
-            let mut colored =
-                crate::command::diff::render::maybe_colorize_diff(&patch, true, true, ws);
-            // `libra diff` terminates the patch block with a blank line; match it
-            // so the diff section is byte-identical.
-            if !colored.ends_with("\n\n") {
-                colored.push('\n');
-            }
-            return colored;
-        }
-        patch
+    if !args.pathspec.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(args.pathspec.iter().cloned());
+    }
+    let mut diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
+        .map_err(|error| CliError::command_usage(error.to_string()))?;
+    if let Some(parent) = commit.parent_commit_ids.first() {
+        diff_args.old = Some(parent.to_string());
+    } else {
+        diff_args.old = None;
+        diff_args.plumbing_empty_old = true;
+    }
+    diff_args.new = Some(commit.id.to_string());
+    Ok(diff_args)
+}
+
+/// Diff-engine output for a commit (helper for `--diff-filter` checks).
+async fn commit_diff_output_for_show(
+    commit: &Commit,
+    args: &ShowArgs,
+) -> CliResult<Option<crate::command::diff::DiffOutput>> {
+    if commit.parent_commit_ids.is_empty() {
+        return Ok(None);
+    }
+    let diff_args = build_show_diff_args(commit, args, false)?;
+    Ok(Some(
+        crate::command::diff::run_diff_for_service(diff_args).await?,
+    ))
+}
+
+/// Map `DiffError` into `CliError` while preserving `show`'s existing
+/// `"failed to load blob object"` wording on missing/corrupt blobs.
+fn map_show_diff_error(error: crate::command::diff::DiffError) -> CliError {
+    let cli_err = CliError::from(error);
+    if cli_err.stable_code() == StableErrorCode::RepoCorrupt
+        && cli_err.message().starts_with("failed to load blob '")
+    {
+        return CliError::fatal(cli_err.message().replacen(
+            "failed to load blob '",
+            "failed to load blob object '",
+            1,
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)
+        .with_hint("the object store may be corrupted; try 'libra status' to verify");
+    }
+    cli_err
+}
+
+/// Render a commit's patch through the shared diff engine, handling normal
+/// commits, root commits, pathspec filters, `--patience`/`--anchored`,
+/// `--[no-]textconv`, `--diff-filter`, `--word-diff`, and `--color-moved`.
+async fn show_patch(
+    commit: &Commit,
+    args: &ShowArgs,
+    color_enabled: bool,
+) -> Result<String, CliError> {
+    let word_diff_requested =
+        args.word_diff.is_some() || args.color_words.is_some() || args.word_diff_regex.is_some();
+    let word_diff_active = args.color_words.is_some()
+        || args.word_diff_regex.is_some()
+        || matches!(args.word_diff.as_deref(), Some(mode) if mode != "none");
+
+    let diff_args = build_show_diff_args(commit, args, word_diff_requested)?;
+    let output = if word_diff_requested {
+        crate::command::diff::run_diff_for_service_word_diff(diff_args, color_enabled).await?
+    } else {
+        crate::command::diff::run_diff_for_service(diff_args)
+            .await
+            .map_err(map_show_diff_error)?
     };
-    // Commit diffs enable textconv by default; `--no-textconv` opts out. Both go
-    // through the diff engine so the filters behave exactly like `libra diff`.
-    if paths.is_empty()
-        && let Some(parent) = commit.parent_commit_ids.first()
-    {
-        let mut argv = vec!["diff".to_string()];
-        argv.push(if args.no_textconv {
-            "--no-textconv".to_string()
-        } else {
-            "--textconv".to_string()
-        });
-        if let Some(filter) = &args.diff_filter {
-            argv.push(format!("--diff-filter={filter}"));
-        }
-        argv.push(parent.to_string());
-        argv.push(commit.id.to_string());
-        let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
-            .map_err(|error| CliError::command_usage(error.to_string()))?;
-        let output = crate::command::diff::run_diff_for_service(diff_args).await?;
-        let mut patch = crate::command::diff::render::format_unified_diff(&output);
-        if !patch.is_empty() && !patch.ends_with('\n') {
-            patch.push('\n');
-        }
-        return Ok(colorize(patch));
+    let mut patch = crate::command::diff::render::format_unified_diff(&output);
+    if !patch.is_empty() && !patch.ends_with('\n') {
+        patch.push('\n');
     }
-    if (args.patience || args.anchored.is_some())
-        && paths.is_empty()
-        && let Some(parent) = commit.parent_commit_ids.first()
-    {
-        let mut argv = vec!["diff".to_string()];
-        if args.patience {
-            argv.push("--patience".to_string());
+
+    // `--color-moved` is inert whenever word-diff rendering is active
+    // (`t/t4015-diff-whitespace.sh#119`, LS-24).
+    let moved_active = !word_diff_active
+        && !args.no_color_moved
+        && args.color_moved.as_deref().is_some_and(|mode| mode != "no");
+    if moved_active && color_enabled && !patch.is_empty() {
+        let ws = crate::command::diff::options::parse_color_moved_ws(&args.color_moved_ws)
+            .map_err(|error| {
+                CliError::command_usage(error.to_string())
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+        let mut colored = crate::command::diff::render::maybe_colorize_diff(&patch, true, true, ws);
+        // `libra diff` terminates the patch block with a blank line; match it
+        // so the diff section is byte-identical.
+        if !colored.ends_with("\n\n") {
+            colored.push('\n');
         }
-        if let Some(text) = &args.anchored {
-            argv.push(format!("--anchored={text}"));
-        }
-        argv.push(parent.to_string());
-        argv.push(commit.id.to_string());
-        let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
-            .map_err(|error| CliError::command_usage(error.to_string()))?;
-        let output = crate::command::diff::run_diff_for_service(diff_args).await?;
-        let mut patch = crate::command::diff::render::format_unified_diff(&output);
-        if !patch.is_empty() && !patch.ends_with('\n') {
-            patch.push('\n');
-        }
-        return Ok(colorize(patch));
+        return Ok(colored);
     }
-    Ok(colorize(generate_diff(commit, paths).await?))
+
+    Ok(patch)
 }
 
 async fn show_diffstat(commit: &Commit, paths: Vec<PathBuf>) -> CliResult<String> {

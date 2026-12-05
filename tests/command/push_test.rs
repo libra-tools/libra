@@ -4508,6 +4508,232 @@ fn test_push_force_overrides_force_with_lease() {
 }
 
 #[test]
+fn push_force_overrides_force_with_lease_rejection() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    // Fixture isomorphic to `t/t5533-push-cas.sh` `setup_srcdst_basic`:
+    // `tpl` commits A->B->C; `src` clones `tpl` and detaches HEAD (so `main`
+    // is not checked out); `dst` clones `src` (`refs/remotes/origin/main` = C).
+    let setup_fixture = || {
+        let work = tempfile::tempdir().expect("work dir");
+        let tpl = work.path().join("tpl");
+        std::fs::create_dir_all(&tpl).expect("mkdir tpl");
+        assert_cli_success(&run_libra_command(&["init"], &tpl), "init tpl");
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &tpl);
+        }
+        let mut commits = Vec::new();
+        for name in ["A", "B", "C"] {
+            std::fs::write(tpl.join("f.txt"), format!("{name}\n")).expect("write f");
+            assert_cli_success(&run_libra_command(&["add", "f.txt"], &tpl), "stage");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", name, "--no-verify"], &tpl),
+                "commit",
+            );
+            let oid =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &tpl).stdout)
+                    .trim()
+                    .to_string();
+            commits.push(oid);
+        }
+
+        let src = work.path().join("src");
+        assert_cli_success(
+            &run_libra_command(&["clone", "./tpl", "src"], work.path()),
+            "clone src",
+        );
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &src);
+        }
+        assert_cli_success(
+            &run_libra_command(&["switch", "--detach", "HEAD"], &src),
+            "detach src HEAD",
+        );
+
+        let dst = work.path().join("dst");
+        assert_cli_success(
+            &run_libra_command(&["clone", "./src", "dst"], work.path()),
+            "clone dst",
+        );
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &dst);
+        }
+        (work, src, dst, commits[1].clone(), commits[2].clone())
+    };
+    let ref_of = |repo: &std::path::Path, name: &str| {
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], repo).stdout)
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(name))
+            .and_then(|line| line.split_whitespace().next())
+            .map(str::to_string)
+    };
+
+    // AC1 & AC2 (TC-2215 / t5533#3): fast-forward push with a stale lease under
+    // `--force` overrides the stale lease AND emits `(forced update)`.
+    let (_work1, src1, dst1, _b1, c1) = setup_fixture();
+    std::fs::write(dst1.join("f.txt"), "D\n").expect("write D");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst1), "stage D");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D", "--no-verify"], &dst1),
+        "commit D",
+    );
+    let d1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst1).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_command(
+        &[
+            "push",
+            "--force",
+            &format!("--force-with-lease=main:{d1}"),
+            "origin",
+            "main",
+        ],
+        &dst1,
+    );
+    assert_cli_success(
+        &out,
+        "AC1: --force overrides stale lease on fast-forward push",
+    );
+    assert_eq!(
+        ref_of(&src1, "refs/heads/main"),
+        Some(d1.clone()),
+        "AC1: src main updated to D"
+    );
+    let stdout1 = String::from_utf8_lossy(&out.stdout);
+    let expected_forced_line = format!(
+        " + {}...{} main -> main (forced update)",
+        &c1[..7],
+        &d1[..7]
+    );
+    assert!(
+        stdout1.contains(&expected_forced_line),
+        "AC2: fast-forward stale-lease override must emit forced update line\nexpected: {expected_forced_line}\nactual:\n{stdout1}"
+    );
+
+    // AC5 & AC6: omitting `--force` rejects the exact same fast-forward stale
+    // lease with LBR-CONFLICT-002 + `stale info` and leaves remote refs intact.
+    let (_work5, src5, dst5, _b5, _c5) = setup_fixture();
+    std::fs::write(dst5.join("f.txt"), "D\n").expect("write D");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst5), "stage D");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D", "--no-verify"], &dst5),
+        "commit D",
+    );
+    let d5 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst5).stdout)
+        .trim()
+        .to_string();
+    let src5_refs_before = run_libra_command(&["show-ref"], &src5).stdout;
+    let refused = run_libra_command(
+        &[
+            "push",
+            &format!("--force-with-lease=main:{d5}"),
+            "origin",
+            "main",
+        ],
+        &dst5,
+    );
+    assert!(
+        !refused.status.success(),
+        "AC5: stale lease without --force must fail"
+    );
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_stderr.contains("LBR-CONFLICT-002"),
+        "AC5: expected LBR-CONFLICT-002: {refused_stderr}"
+    );
+    assert!(
+        refused_stderr.contains("stale info"),
+        "AC5: expected stale info diagnostic: {refused_stderr}"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &src5).stdout,
+        src5_refs_before,
+        "AC6: remote refs must be unchanged"
+    );
+
+    // AC3 (TC-2216 / t5533#5): stale tracking ref overridden by `--force`.
+    let (_work3, src3, dst3, _b3, _c3) = setup_fixture();
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src3),
+        "switch src main",
+    );
+    std::fs::write(src3.join("f.txt"), "D-prime\n").expect("write D'");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src3), "stage D'");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D-prime", "--no-verify"], &src3),
+        "commit D'",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &src3),
+        "detach src HEAD again",
+    );
+    std::fs::write(dst3.join("f.txt"), "E\n").expect("write E");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst3), "stage E");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "E", "--no-verify"], &dst3),
+        "commit E",
+    );
+    let e3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst3).stdout)
+        .trim()
+        .to_string();
+    let out3 = run_libra_command(
+        &[
+            "push",
+            "--force",
+            "--force-with-lease=main",
+            "origin",
+            "main",
+        ],
+        &dst3,
+    );
+    assert_cli_success(&out3, "AC3: --force overrides stale tracking lease");
+    assert_eq!(
+        ref_of(&src3, "refs/heads/main"),
+        Some(e3),
+        "AC3: src main moved to E"
+    );
+    assert!(
+        String::from_utf8_lossy(&out3.stdout).contains("(forced update)"),
+        "AC3: forced update marker expected: {}",
+        String::from_utf8_lossy(&out3.stdout)
+    );
+
+    // AC4 (TC-2217 / t5533#10): stale lease force-delete deletes remote main.
+    let (_work4, src4, dst4, b4, _c4) = setup_fixture();
+    let out4 = run_libra_command(
+        &[
+            "push",
+            "--force",
+            &format!("--force-with-lease=main:{b4}"),
+            "origin",
+            ":main",
+        ],
+        &dst4,
+    );
+    assert_cli_success(&out4, "AC4: --force overrides stale lease on delete");
+    assert_eq!(
+        ref_of(&src4, "refs/heads/main"),
+        None,
+        "AC4: remote main deleted"
+    );
+}
+
+#[test]
 fn test_push_force_with_lease_resolves_rev_expressions() {
     use crate::command::{assert_cli_success, run_libra_command};
 
@@ -4652,6 +4878,55 @@ fn test_push_force_with_lease_resolves_rev_expressions() {
             .to_string();
     assert_eq!(remote_main, d, "AC6: the remote main moved to D");
     assert_ne!(remote_main, c, "AC6: it left C behind");
+
+    // AC7 (TC-2225 / t5533#8): `reset --hard HEAD^` + new commit D2 creates a
+    // non-fast-forward update; without `--force`, `--force-with-lease=main`
+    // succeeds because local tracking `origin/main` matches remote D.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], &w),
+        "AC7: reset --hard HEAD^",
+    );
+    std::fs::write(w.join("f.txt"), "d2\n").expect("write d2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &w), "stage D2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D2", "--no-verify"], &w),
+        "commit D2",
+    );
+    let d2 = {
+        let out = run_libra_command(&["rev-parse", "main"], &w);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_cli_success(
+        &run_libra_command(&["push", "--force-with-lease=main", "origin", "main"], &w),
+        "AC7: non-ff push allowed when tracking lease matches remote",
+    );
+    let remote_main =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], &o).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(remote_main, d2, "AC7: remote main moved to D2");
+
+    // AC8: commit E on top of D2 so `main^` resolves to D2 == remote; deleting
+    // `:main` with `--force-with-lease=main:main^` succeeds without `--force`.
+    std::fs::write(w.join("f.txt"), "e\n").expect("write e");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &w), "stage E");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "E", "--no-verify"], &w),
+        "commit E",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", "--force-with-lease=main:main^", "origin", ":main"],
+            &w,
+        ),
+        "AC8: delete succeeds when rev-expr lease matches remote",
+    );
+    let remote_refs =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &o).stdout).into_owned();
+    assert!(
+        !remote_refs.contains("refs/heads/main"),
+        "AC8: remote main deleted, got: {remote_refs}"
+    );
 }
 
 #[test]
@@ -5710,14 +5985,10 @@ fn ps01_bare_name_tracking_row_like_dot_slash() {
     );
     let rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
         .into_iter()
-        .filter(|row| {
-            row.name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("refs/remotes/"))
-        })
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
         .collect();
     assert_eq!(rows.len(), 1, "expected 1 remote tracking row: {rows:?}");
-    assert_eq!(rows[0].name.as_deref(), Some("refs/remotes/dst/main"));
+    assert_eq!(rows[0].name.as_deref(), Some("main"));
     assert_eq!(rows[0].remote.as_deref(), Some("dst"));
 }
 

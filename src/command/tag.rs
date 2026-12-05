@@ -778,9 +778,6 @@ enum TagError {
     #[error("{0}")]
     AmbiguousTarget(#[source] crate::utils::error::CliError),
 
-    #[error("cannot tag '{spec}': it resolves to a {kind} object, not a commit")]
-    NonCommitTarget { spec: String, kind: String },
-
     #[error("failed to resolve '{0}': the object store could not be read")]
     TargetReadFailed(String),
 
@@ -1005,9 +1002,6 @@ impl From<TagError> for CliError {
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_hint("use 'libra log --oneline' to see available commits."),
             TagError::AmbiguousTarget(error) => error,
-            TagError::NonCommitTarget { .. } => CliError::fatal(message)
-                .with_stable_code(StableErrorCode::CliInvalidTarget)
-                .with_hint("only a commit, or a tag that peels to a commit, can be tagged"),
             TagError::TargetReadFailed(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("check that the repository is readable and retry."),
@@ -1501,12 +1495,12 @@ async fn load_previous_annotated_tag_body(
     }
 }
 
-/// Resolve `tag <name> <commit>`'s target the way `git tag` does: any
-/// commit-ish, recorded unpeeled, so naming an annotated tag points the new
-/// tag at that tag object. An object whose tag chain ends at a tree or blob
-/// is refused: Libra cannot transfer tags of trees or blobs yet. The messages
-/// never embed the storage error, which can carry local object paths; that
-/// detail is only logged.
+/// Resolve `tag <name> <object>`'s target the way `git tag` does: any valid
+/// object (commit, tree, blob, or annotated tag), recorded unpeeled so naming
+/// an annotated tag points the new tag at that tag object while still verifying
+/// any tag peel chain fail-closed against missing/corrupt/cyclic objects. The
+/// messages never embed the storage error, which can carry local object paths;
+/// that detail is only logged.
 async fn resolve_tag_target(spec: &str) -> Result<tag::TagTarget, TagError> {
     let resolved = if tag_target_read_failpoint() {
         Err(CommitBaseError::ReadFailure(
@@ -1542,18 +1536,9 @@ async fn resolve_tag_target(spec: &str) -> Result<tag::TagTarget, TagError> {
             TagError::TargetCorrupt(spec.to_string())
         }
     })?;
-    if end_type != ObjectType::Commit {
-        return Err(TagError::NonCommitTarget {
-            spec: spec.to_string(),
-            kind: end_type.to_string(),
-        });
-    }
-    // A target that peels to a commit through tags is itself a tag object.
-    let kind = if end == id {
-        ObjectType::Commit
-    } else {
-        ObjectType::Tag
-    };
+    // A target that peels through one or more tags is itself a tag object;
+    // otherwise its direct object type is `end_type` (Commit, Tree, or Blob).
+    let kind = if end == id { end_type } else { ObjectType::Tag };
     Ok(tag::TagTarget { id, kind })
 }
 

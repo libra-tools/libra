@@ -652,7 +652,10 @@ impl HttpsClient {
                 res.status()
             )));
         }
-        let result = res.bytes_stream().map_err(std::io::Error::other).boxed();
+        let result = res
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(redact_url_credentials(&e.to_string())))
+            .boxed();
 
         Ok(result)
     }

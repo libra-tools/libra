@@ -73,10 +73,14 @@ Removing notes.txt
 
 **`-e` / `--exclude <pattern>`**
 
-为本次调用添加额外排除模式（使用 Git ignore 语法）。可多次传递以叠加模式：
+为本次调用添加额外的忽略规则（Git `EXC_CMDL` 语义，使用 Git ignore 语法）。可多次传递以叠加规则，`!` 否定模式遵循 Git 的最后匹配优先规则：
+
+- 在默认模式或 `-x` 下，命中 `-e` 的路径会被排除在删除集之外。
+- 在 `-X`（仅删除被忽略文件）下，`-e` 会将命中的未跟踪文件/目录**加入**待清理的忽略集合（同时继续保护已跟踪文件、单 `-f` 下的嵌套仓库以及 `libra layer` overlay）。
 
 ```bash
 libra clean -f --exclude '*.log' --exclude 'tmp/**'
+libra clean -f -d -X -e src
 ```
 
 **组合 `-n` 和 `-f`**：两个标志都传递时，dry-run 优先，不会删除文件。

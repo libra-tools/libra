@@ -4676,7 +4676,7 @@ fn fetch_dry_run_leaves_the_repository_unchanged() {
 
 #[test]
 fn fetch_human_report_on_stderr_with_fetch_head_plan() {
-    use crate::command::{run_libra_command, run_libra_command_with_env};
+    use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
     let root = tempdir().unwrap();
     let src = root.path().join("s");
@@ -4699,14 +4699,33 @@ fn fetch_human_report_on_stderr_with_fetch_head_plan() {
             .success()
     );
 
+    // CFP-21 AC1 (TC-1391 / t5510#78): `libra fetch --dry-run .` prints `From .`
+    // and ` * branch            HEAD       -> FETCH_HEAD` to stderr, leaves
+    // stdout empty, and does not create `.libra/FETCH_HEAD`.
+    let src_fetch_head = src.join(".libra/FETCH_HEAD");
+    assert!(!src_fetch_head.exists());
+    let dot_dry = run_libra_command(&["fetch", "--dry-run", "."], &src);
+    assert_cli_success(&dot_dry, "CFP-21 AC1: fetch --dry-run .");
+    assert!(dot_dry.stdout.is_empty(), "AC1: stdout must be empty");
+    assert_eq!(
+        String::from_utf8_lossy(&dot_dry.stderr),
+        "From .\n * branch            HEAD       -> FETCH_HEAD\n",
+        "CFP-21 AC1: exact stderr for fetch --dry-run ."
+    );
+    assert!(
+        !src_fetch_head.exists(),
+        "CFP-21 AC1: --dry-run . must not create FETCH_HEAD"
+    );
+
     let c = root.path().join("c");
     assert!(
         run_libra_command(&["init", c.to_str().unwrap()], root.path())
             .status
             .success()
     );
+    let src_url = src.to_str().unwrap().to_string();
     assert!(
-        run_libra_command(&["remote", "add", "origin", src.to_str().unwrap()], &c)
+        run_libra_command(&["remote", "add", "origin", &src_url], &c)
             .status
             .success()
     );
@@ -4733,28 +4752,163 @@ fn fetch_human_report_on_stderr_with_fetch_head_plan() {
         .trim()
         .to_string();
 
+    // FP-13 AC1 & AC2: human output on stderr with exact 4-line Git layout
+    // (no `objects fetched` footer, no `/.libra` suffix on URL).
     let out = run_libra_command(&["fetch", "origin"], &c);
-    assert!(out.status.success(), "fetch");
+    assert_cli_success(&out, "FP-13 AC1/AC2: fetch origin");
     assert!(
         out.stdout.is_empty(),
         "AC1: human output must not use stdout"
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut lines = stderr.lines();
-    assert!(
-        lines.next().is_some_and(|line| line.starts_with("From ")),
-        "AC2: the report starts with `From <url>`: {stderr}"
-    );
     let expected = format!(
-        "   {}..{}  main       -> origin/main\n * [new branch]      side       -> origin/side\n * [new tag]         t1         -> t1\n 3 objects fetched",
+        "From {src_url}\n   {}..{}  main       -> origin/main\n * [new branch]      side       -> origin/side\n * [new tag]         t1         -> t1\n",
         &old[..7],
         &new[..7]
     );
-    let rest: Vec<&str> = lines.collect();
     assert_eq!(
-        rest.join("\n"),
+        String::from_utf8_lossy(&out.stderr),
         expected,
-        "AC2: exact git display_ref_update layout"
+        "AC2: exact git display_ref_update layout without legacy footer"
+    );
+
+    // FP-13 AC3: repeating configured fetch when up to date is silent on both
+    // stdout and stderr (no `Already up to date`).
+    let noop = run_libra_command(&["fetch", "origin"], &c);
+    assert_cli_success(&noop, "FP-13 AC3: repeat no-op fetch");
+    assert!(noop.stdout.is_empty(), "AC3: stdout empty");
+    assert!(
+        noop.stderr.is_empty(),
+        "AC3: up-to-date configured fetch must be silent on stderr: {:?}",
+        String::from_utf8_lossy(&noop.stderr)
+    );
+
+    // FP-13 AC4 (up-to-date CLI refspec): `libra fetch origin main` prints
+    // ` * branch            main       -> FETCH_HEAD` even when already up to date.
+    let up_to_date_cli = run_libra_command(&["fetch", "origin", "main"], &c);
+    assert_cli_success(&up_to_date_cli, "AC4: fetch origin main up-to-date");
+    assert!(up_to_date_cli.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&up_to_date_cli.stderr),
+        format!("From {src_url}\n * branch            main       -> FETCH_HEAD\n"),
+        "AC4: up-to-date CLI refspec still reports FETCH_HEAD"
+    );
+
+    // Advance `src` to S3 and delete FETCH_HEAD to exercise AC4-AC8 + #878 AC2.
+    std::fs::write(src.join("a.txt"), "3\n").unwrap();
+    assert!(run_libra_command(&["add", "a.txt"], &src).status.success());
+    assert!(
+        run_libra_command_with_env(&["commit", "--no-gpg-sign", "-m", "c3"], &src, identity)
+            .status
+            .success()
+    );
+    let s3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    let c_fetch_head = c.join(".libra/FETCH_HEAD");
+    let _ = std::fs::remove_file(&c_fetch_head);
+    let refs_before = run_libra_command(&["for-each-ref"], &c).stdout;
+
+    // Issue #878 AC2: `libra fetch --dry-run origin` (no CLI refspec) prints
+    // BOTH the `-> FETCH_HEAD` plan line(s) and planned tracking updates on
+    // stderr, while leaving FETCH_HEAD absent and refs unchanged.
+    let dry_remote = run_libra_command(&["fetch", "--dry-run", "origin"], &c);
+    assert_cli_success(&dry_remote, "#878 AC2: fetch --dry-run origin");
+    assert!(dry_remote.stdout.is_empty());
+    let dry_remote_err = String::from_utf8_lossy(&dry_remote.stderr);
+    assert!(
+        dry_remote_err.contains(&format!("From {src_url}\n")),
+        "#878 AC2: missing From line: {dry_remote_err}"
+    );
+    assert!(
+        dry_remote_err.contains(" * branch            main       -> FETCH_HEAD\n"),
+        "#878 AC2: missing FETCH_HEAD line: {dry_remote_err}"
+    );
+    assert!(
+        dry_remote_err.contains(&format!(
+            "   {}..{}  main       -> origin/main\n",
+            &new[..7],
+            &s3[..7]
+        )),
+        "#878 AC2: missing tracking update preview: {dry_remote_err}"
+    );
+    assert!(!c_fetch_head.exists(), "#878 AC2: FETCH_HEAD stays absent");
+    assert_eq!(
+        run_libra_command(&["for-each-ref"], &c).stdout,
+        refs_before,
+        "#878 AC2: refs unchanged"
+    );
+
+    // FP-13 AC5: `--dry-run --no-write-fetch-head origin main` STILL prints the
+    // `-> FETCH_HEAD` line (`write_fetch_head || dry_run`).
+    let dry_no_write = run_libra_command(
+        &[
+            "fetch",
+            "--dry-run",
+            "--no-write-fetch-head",
+            "origin",
+            "main",
+        ],
+        &c,
+    );
+    assert_cli_success(&dry_no_write, "AC5: --dry-run --no-write-fetch-head");
+    assert!(dry_no_write.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&dry_no_write.stderr)
+            .contains(" * branch            main       -> FETCH_HEAD\n"),
+        "AC5: {}",
+        String::from_utf8_lossy(&dry_no_write.stderr)
+    );
+    assert!(!c_fetch_head.exists(), "AC5: FETCH_HEAD stays absent");
+    assert_eq!(
+        run_libra_command(&["for-each-ref"], &c).stdout,
+        refs_before,
+        "AC5: refs unchanged"
+    );
+
+    // FP-13 AC6 & AC7: `--dry-run origin main` prints `-> FETCH_HEAD` + tracking
+    // preview and leaves repository state unchanged.
+    let dry_cli = run_libra_command(&["fetch", "--dry-run", "origin", "main"], &c);
+    assert_cli_success(&dry_cli, "AC6: --dry-run origin main");
+    assert!(dry_cli.stdout.is_empty());
+    let dry_cli_err = String::from_utf8_lossy(&dry_cli.stderr);
+    assert!(
+        dry_cli_err.contains(" * branch            main       -> FETCH_HEAD\n"),
+        "AC6: {dry_cli_err}"
+    );
+    assert!(!c_fetch_head.exists(), "AC7: FETCH_HEAD stays absent");
+    assert_eq!(
+        run_libra_command(&["for-each-ref"], &c).stdout,
+        refs_before,
+        "AC7: refs unchanged"
+    );
+
+    // FP-13 AC8: non-dry-run `--no-write-fetch-head origin main` suppresses
+    // both the file write AND the `FETCH_HEAD` stderr line.
+    let no_write = run_libra_command(&["fetch", "--no-write-fetch-head", "origin", "main"], &c);
+    assert_cli_success(&no_write, "AC8: --no-write-fetch-head origin main");
+    assert!(no_write.stdout.is_empty());
+    let no_write_err = String::from_utf8_lossy(&no_write.stderr);
+    assert!(
+        !no_write_err.contains("FETCH_HEAD"),
+        "AC8: stderr must not mention FETCH_HEAD: {no_write_err}"
+    );
+    assert!(
+        no_write_err.contains(&format!(
+            "   {}..{}  main       -> origin/main\n",
+            &new[..7],
+            &s3[..7]
+        )),
+        "AC8: tracking update still reported: {no_write_err}"
+    );
+    assert!(!c_fetch_head.exists(), "AC8: FETCH_HEAD was not created");
+
+    // Unmapped CLI refspec (`--refmap=`) also prints `-> FETCH_HEAD`.
+    let unmapped = run_libra_command(&["fetch", "--refmap=", "origin", "main"], &c);
+    assert_cli_success(&unmapped, "unmapped --refmap= fetch");
+    assert!(unmapped.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&unmapped.stderr),
+        format!("From {src_url}\n * branch            main       -> FETCH_HEAD\n")
     );
 }
 
@@ -4829,6 +4983,210 @@ fn fetch_no_porcelain_overrides_porcelain() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("LBR-CLI-002"),
         "AC5: expected LBR-CLI-002"
+    );
+}
+
+#[test]
+fn fetch_porcelain_emits_rejection_lines() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    for (k, v) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        run_libra_command(&["config", "set", k, v], &src);
+    }
+
+    std::fs::write(src.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    std::fs::write(src.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["tag", "t1"], &src), "tag t1 at c2");
+
+    let client = root.path().join("client");
+    assert_cli_success(
+        &run_libra_command(&["clone", "./src", "client"], root.path()),
+        "clone client",
+    );
+    for (k, v) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        run_libra_command(&["config", "set", k, v], &client);
+    }
+
+    // Rewrite `src/main` to a diverged commit `c3`, force-move tag `t1` to `c3`,
+    // and add a fresh tag `t2` at `c3`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], &src),
+        "reset src to c1",
+    );
+    std::fs::write(src.join("f.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &src),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c2, c3);
+    assert_cli_success(
+        &run_libra_command(&["tag", "-f", "t1"], &src),
+        "move tag t1 to c3",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "t2"], &src), "tag t2 at c3");
+
+    // 1. Non-fast-forward branch rejection (no `+` in remote.origin.fetch):
+    //    stdout emits `! <old> <new> refs/remotes/origin/main` and exits nonzero.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.origin.fetch",
+                "refs/heads/*:refs/remotes/origin/*",
+            ],
+            &client,
+        ),
+        "remove + from fetch refspec",
+    );
+    let non_ff = run_libra_command(&["fetch", "--porcelain", "origin"], &client);
+    assert!(!non_ff.status.success(), "non-ff fetch must fail");
+    let non_ff_stdout = String::from_utf8_lossy(&non_ff.stdout);
+    assert_eq!(
+        non_ff_stdout,
+        format!("! {c2} {c3} refs/remotes/origin/main\n"),
+        "porcelain must emit ! line for non-ff rejection: stdout={non_ff_stdout:?}, stderr={}",
+        String::from_utf8_lossy(&non_ff.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &client).stdout
+        )
+        .trim(),
+        c2,
+        "rejected tracking ref must remain at c2"
+    );
+
+    // 2. Checked-out local branch rejection without `--update-head-ok`:
+    //    stdout emits `! <old> <new> refs/heads/main` and exits nonzero.
+    let checked_out = run_libra_command(
+        &[
+            "fetch",
+            "--porcelain",
+            "origin",
+            "+refs/heads/main:refs/heads/main",
+        ],
+        &client,
+    );
+    assert!(
+        !checked_out.status.success(),
+        "fetch into checked-out branch without --update-head-ok must fail"
+    );
+    let checked_out_stdout = String::from_utf8_lossy(&checked_out.stdout);
+    assert_eq!(
+        checked_out_stdout,
+        format!("! {c2} {c3} refs/heads/main\n"),
+        "porcelain must emit ! line for checked-out branch rejection: {checked_out_stdout:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/main"], &client).stdout
+        )
+        .trim(),
+        c2,
+        "checked-out local branch must remain at c2"
+    );
+
+    // 3. Explicit conflicting tag refspec without `+`/`--force`:
+    let tag_refspec = run_libra_command(
+        &[
+            "fetch",
+            "--porcelain",
+            "origin",
+            "refs/tags/t1:refs/tags/t1",
+        ],
+        &client,
+    );
+    assert!(
+        !tag_refspec.status.success(),
+        "conflicting tag refspec without force must fail"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tag_refspec.stdout),
+        format!("! {c2} {c3} refs/tags/t1\n"),
+        "porcelain must emit ! line for conflicting tag refspec"
+    );
+
+    // 4. Conflicting tag via `--tags` alongside accepted branch + new tag updates:
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            &client,
+        ),
+        "restore + in fetch refspec",
+    );
+    let tag_conflict = run_libra_command(&["fetch", "--porcelain", "--tags", "origin"], &client);
+    assert!(
+        !tag_conflict.status.success(),
+        "fetch --porcelain --tags with clobbering tag must fail"
+    );
+    let tag_stdout = String::from_utf8_lossy(&tag_conflict.stdout);
+    let zero = "0".repeat(c3.len());
+    assert!(
+        tag_stdout
+            .lines()
+            .any(|line| line == format!("+ {c2} {c3} refs/remotes/origin/main")),
+        "accepted forced branch update must appear in porcelain stdout: {tag_stdout:?}"
+    );
+    assert!(
+        tag_stdout
+            .lines()
+            .any(|line| line == format!("* {zero} {c3} refs/tags/t2")),
+        "accepted new tag must appear in porcelain stdout: {tag_stdout:?}"
+    );
+    assert!(
+        tag_stdout
+            .lines()
+            .any(|line| line == format!("! {c2} {c3} refs/tags/t1")),
+        "rejected conflicting tag must appear as ! line in porcelain stdout: {tag_stdout:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/t1"], &client).stdout)
+            .trim(),
+        c2,
+        "conflicting local tag t1 must not be clobbered"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/t2"], &client).stdout)
+            .trim(),
+        c3,
+        "non-conflicting tag t2 must be created"
     );
 }
 
@@ -6027,39 +6385,42 @@ fn test_fetch_multiple_continues_after_remote_failure() {
             .to_string()
     };
     let o1 = make_source("one");
-    make_source("two");
-    make_source("three");
+    let t1 = make_source("two");
+    let h1 = make_source("three");
 
     let w = work.path().join("w");
     std::fs::create_dir_all(&w).expect("mkdir w");
     assert_cli_success(&run_libra_command(&["init"], &w), "init w");
     run_libra_command(&["config", "set", "user.name", "t"], &w);
     run_libra_command(&["config", "set", "user.email", "t@t"], &w);
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "bad", "../non-existing"], &w),
+        "add the broken remote",
+    );
     for remote in ["one", "two", "three"] {
         assert_cli_success(
             &run_libra_command(&["remote", "add", remote, &format!("../{remote}")], &w),
             "add remote",
         );
     }
-    assert_cli_success(
-        &run_libra_command(&["remote", "add", "bad", "../non-existing"], &w),
-        "add the broken remote",
-    );
     let tracked = |repo: &std::path::Path| {
         String::from_utf8_lossy(&run_libra_command(&["show-ref"], repo).stdout)
             .lines()
             .filter(|line| line.contains("refs/remotes/") && !line.ends_with("/HEAD"))
             .map(|line| {
-                line.split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_string()
+                let mut parts = line.split_whitespace();
+                let oid = parts.next().unwrap_or_default().to_string();
+                let name = parts.next().unwrap_or_default().to_string();
+                (name, oid)
             })
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<std::collections::BTreeMap<_, _>>()
     };
 
-    // AC1–AC3: `--all` keeps fetching after the broken remote and fails overall
-    // with that remote's stable code.
+    // AC1–AC3 & AC6: `--all` keeps fetching after the broken remote, fails
+    // overall with `LBR-REPO-001`, writes `FETCH_HEAD` for succeeding remotes,
+    // releases pack `.keep` pins, and renders succeeding remotes' output.
+    let fetch_head_w = w.join(".libra/FETCH_HEAD");
+    let _ = std::fs::remove_file(&fetch_head_w);
     let out = run_libra_command(&["fetch", "--all"], &w);
     assert!(!out.status.success(), "AC2: --all fails overall");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -6073,16 +6434,51 @@ fn test_fetch_multiple_continues_after_remote_failure() {
             .any(|line| line == "error: could not fetch 'bad' (exit code: 128)"),
         "AC3: {stderr}"
     );
+    for remote in ["one", "two", "three"] {
+        assert!(
+            stderr.contains(&format!("-> {remote}/main")),
+            "AC6: succeeding remote '{remote}' must appear in human output: {stderr}"
+        );
+    }
     assert_eq!(
         tracked(&w),
-        ["one", "two", "three"]
-            .into_iter()
-            .map(|name| format!("refs/remotes/{name}/main"))
-            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeMap::from([
+            ("refs/remotes/one/main".to_string(), o1.clone()),
+            ("refs/remotes/two/main".to_string(), t1.clone()),
+            ("refs/remotes/three/main".to_string(), h1.clone()),
+        ]),
         "AC1: every good remote was still fetched"
     );
+    assert!(
+        fetch_head_w.exists(),
+        "AC6: FETCH_HEAD must be written for succeeding remotes after --all partial failure"
+    );
+    let mut fh_oids: Vec<String> = std::fs::read_to_string(&fetch_head_w)
+        .expect("read FETCH_HEAD")
+        .lines()
+        .map(|line| line.split('\t').next().unwrap_or_default().to_string())
+        .collect();
+    fh_oids.sort();
+    let mut expected_fh_oids = vec![o1.clone(), t1.clone(), h1.clone()];
+    expected_fh_oids.sort();
+    assert_eq!(
+        fh_oids, expected_fh_oids,
+        "AC6: FETCH_HEAD first column must contain exact tips of one, two, three only"
+    );
+    let pack_dir = w.join(".libra/objects/pack");
+    if pack_dir.exists() {
+        let leaked_keeps: Vec<_> = std::fs::read_dir(&pack_dir)
+            .expect("read pack dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("keep"))
+            .collect();
+        assert!(
+            leaked_keeps.is_empty(),
+            "AC6: pack .keep pins must be released for succeeding remotes: {leaked_keeps:?}"
+        );
+    }
 
-    // AC4: `--multiple` behaves the same way.
+    // AC4: `--multiple` behaves the same way and writes FETCH_HEAD for `one`.
     let w2 = work.path().join("w2");
     std::fs::create_dir_all(&w2).expect("mkdir w2");
     assert_cli_success(&run_libra_command(&["init"], &w2), "init w2");
@@ -6107,6 +6503,87 @@ fn test_fetch_multiple_continues_after_remote_failure() {
     .trim()
     .to_string();
     assert_eq!(resolved, o1, "AC4: the good remote was still fetched");
+    assert!(
+        std::fs::read_to_string(w2.join(".libra/FETCH_HEAD"))
+            .expect("AC4 FETCH_HEAD")
+            .contains(&o1),
+        "AC4: FETCH_HEAD records succeeding remote"
+    );
+
+    // AC5: `--jobs=2 --multiple one two` where both remotes are unreachable
+    // emits exactly two `error: could not fetch '<remote>' (exit code: 128)`
+    // lines and does not create FETCH_HEAD.
+    let w3 = work.path().join("w3");
+    std::fs::create_dir_all(&w3).expect("mkdir w3");
+    assert_cli_success(&run_libra_command(&["init"], &w3), "init w3");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "one", "./bogus1"], &w3),
+        "add bogus1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "two", "./bogus2"], &w3),
+        "add bogus2",
+    );
+    let out3 = run_libra_command(&["fetch", "--jobs=2", "--multiple", "one", "two"], &w3);
+    assert!(!out3.status.success(), "AC5: all unreachable must fail");
+    let mut err_lines: Vec<String> = String::from_utf8_lossy(&out3.stderr)
+        .lines()
+        .filter(|line| line.starts_with("error: could not fetch '"))
+        .map(str::to_string)
+        .collect();
+    err_lines.sort();
+    assert_eq!(
+        err_lines,
+        vec![
+            "error: could not fetch 'one' (exit code: 128)".to_string(),
+            "error: could not fetch 'two' (exit code: 128)".to_string(),
+        ],
+        "AC5: exact two diagnostic lines expected"
+    );
+    assert!(
+        !w3.join(".libra/FETCH_HEAD").exists(),
+        "AC5: total failure must not create FETCH_HEAD"
+    );
+
+    // AC7 & AC8: invalid `remote.two.prune=maybe` fails closed with LBR-CLI-002
+    // BEFORE any remote transfer, leaving repo state completely unchanged.
+    let w4 = work.path().join("w4");
+    std::fs::create_dir_all(&w4).expect("mkdir w4");
+    assert_cli_success(&run_libra_command(&["init"], &w4), "init w4");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "bad", "../non-existing"], &w4),
+        "add bad",
+    );
+    for remote in ["one", "two", "three"] {
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", remote, &format!("../{remote}")], &w4),
+            "add remote",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "remote.two.prune", "maybe"], &w4),
+        "set invalid remote.two.prune",
+    );
+    let refs_before_w4 = run_libra_command(&["show-ref"], &w4).stdout;
+    let out4 = run_libra_command(&["fetch", "--all"], &w4);
+    assert!(
+        !out4.status.success(),
+        "AC7: invalid prune config must fail"
+    );
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(
+        stderr4.contains("LBR-CLI-002"),
+        "AC7: expected LBR-CLI-002: {stderr4}"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &w4).stdout,
+        refs_before_w4,
+        "AC8: invalid prune config must fail closed before any fetch"
+    );
+    assert!(
+        !w4.join(".libra/FETCH_HEAD").exists(),
+        "AC8: FETCH_HEAD must remain absent"
+    );
 }
 
 #[test]
@@ -6559,7 +7036,7 @@ fn fetch_explicit_refspec_enables_merge_fetch_head() {
         "expected exactly 1 mergeable line in FETCH_HEAD: {body:?}"
     );
     assert!(
-        mergeable_lines[0].contains("\t\tbranch 'left' of "),
+        mergeable_lines[0].contains("\t\tbranch 'left' of ."),
         "unexpected mergeable line shape: {:?}",
         mergeable_lines[0]
     );
@@ -6569,6 +7046,205 @@ fn fetch_explicit_refspec_enables_merge_fetch_head() {
     assert_eq!(
         fs::read_to_string(repo.path().join("f")).expect("read f"),
         "left\n"
+    );
+}
+
+#[test]
+fn fetch_head_excludes_autofollow_tags_and_preserves_remote_spelling() {
+    // CFP-23 (Issue #976):
+    // 1. Auto-followed tags update `refs/tags/*` without appending tag lines to
+    //    `.libra/FETCH_HEAD`.
+    // 2. Anonymous CLI fetches preserve `.` / `../repo2` spelling instead of
+    //    resolved `.libra` store paths.
+    // 3. Explicit `--tags` / explicit tag CLI refspecs keep tag entries in
+    //    `FETCH_HEAD`.
+    // 4. `merge --no-ff FETCH_HEAD` (TC-1865) and
+    //    `merge --allow-unrelated-histories FETCH_HEAD` (TC-2025) succeed.
+    let work = tempdir().expect("tempdir");
+    let configure_repo = |dir: &Path| {
+        for (k, v) in [
+            ("user.name", "Test Author"),
+            ("user.email", "author@example.com"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            assert_cli_success(
+                &run_libra_command(&["config", "set", k, v], dir),
+                "configure repo",
+            );
+        }
+    };
+
+    // Repo 1 (`main` with tag `one`, `left` with tag `two`).
+    let repo1 = work.path().join("repo1");
+    fs::create_dir_all(&repo1).expect("mkdir repo1");
+    assert_cli_success(&run_libra_command(&["init"], &repo1), "init repo1");
+    configure_repo(&repo1);
+    fs::write(repo1.join("f"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "f"], &repo1), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo1),
+        "commit init",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "one"], &repo1), "tag one");
+    let main_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo1).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], &repo1),
+        "switch -c left",
+    );
+    fs::write(repo1.join("left.txt"), "left\n").expect("write left");
+    assert_cli_success(&run_libra_command(&["add", "left.txt"], &repo1), "add left");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Left #1", "--no-verify"], &repo1),
+        "commit left",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "two"], &repo1), "tag two");
+    let left_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo1).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &repo1),
+        "switch main",
+    );
+
+    // AC1 & AC3 (TC-1865 / t6433#9): `fetch . left` produces EXACTLY one line
+    // `<left_oid>\t\tbranch 'left' of .\n` with ZERO tag lines while tags exist.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left"], &repo1),
+        "fetch . left",
+    );
+    let body = fs::read_to_string(repo1.join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert_eq!(
+        body,
+        format!("{left_oid}\t\tbranch 'left' of .\n"),
+        "AC1/AC3: FETCH_HEAD must have exact single mergeable line with '.' spelling: {body:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/one"], &repo1).stdout)
+            .trim(),
+        main_before
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/two"], &repo1).stdout)
+            .trim(),
+        left_oid
+    );
+
+    // AC4 (TC-1865): `merge --no-ff FETCH_HEAD` creates a 2-parent merge commit.
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-ff", "FETCH_HEAD", "-m", "Merge left"],
+            &repo1,
+        ),
+        "AC4: merge --no-ff FETCH_HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^1"], &repo1).stdout).trim(),
+        main_before,
+        "AC4: first parent is previous main"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^2"], &repo1).stdout).trim(),
+        left_oid,
+        "AC4: second parent is fetched left"
+    );
+
+    // AC2 (explicit tag CLI refspec): `fetch . refs/tags/one:refs/tags/one_copy`
+    // records the explicit tag as a mergeable entry in FETCH_HEAD.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "refs/tags/one:refs/tags/one_copy"], &repo1),
+        "AC2: fetch explicit tag refspec",
+    );
+    assert_eq!(
+        fs::read_to_string(repo1.join(".libra/FETCH_HEAD")).expect("read explicit tag FETCH_HEAD"),
+        format!("{main_before}\t\ttag 'one' of .\n"),
+        "AC2: explicit tag refspec recorded in FETCH_HEAD"
+    );
+
+    // Repo 2 (`../repo2`): unrelated history with branch `main` and tag `v2`.
+    let repo2 = work.path().join("repo2");
+    fs::create_dir_all(&repo2).expect("mkdir repo2");
+    assert_cli_success(&run_libra_command(&["init"], &repo2), "init repo2");
+    configure_repo(&repo2);
+    fs::write(repo2.join("other.txt"), "from repo2\n").expect("write other");
+    assert_cli_success(
+        &run_libra_command(&["add", "other.txt"], &repo2),
+        "add other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Repo2 root", "--no-verify"], &repo2),
+        "commit repo2",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v2"], &repo2), "tag v2");
+    let repo2_main =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo2).stdout)
+            .trim()
+            .to_string();
+
+    // AC1 & AC3: `fetch ../repo2 main` auto-follows `refs/tags/v2` into
+    // `refs/tags/v2`, excludes `v2` from FETCH_HEAD, and preserves `../repo2`.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "../repo2", "main"], &repo1),
+        "fetch ../repo2 main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/v2"], &repo1).stdout)
+            .trim(),
+        repo2_main,
+        "AC1: auto-followed tag v2 must still be persisted in refs/tags/v2"
+    );
+    assert_eq!(
+        fs::read_to_string(repo1.join(".libra/FETCH_HEAD")).expect("read repo2 FETCH_HEAD"),
+        format!("{repo2_main}\t\tbranch 'main' of ../repo2\n"),
+        "AC1/AC3: FETCH_HEAD excludes auto-followed tag and preserves ../repo2 spelling"
+    );
+
+    // AC4 (TC-2025): `merge --allow-unrelated-histories FETCH_HEAD` succeeds.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "merge",
+                "--allow-unrelated-histories",
+                "FETCH_HEAD",
+                "-m",
+                "Merge repo2",
+            ],
+            &repo1,
+        ),
+        "AC4: merge --allow-unrelated-histories FETCH_HEAD",
+    );
+    assert_eq!(
+        fs::read_to_string(repo1.join("other.txt")).expect("read merged other.txt"),
+        "from repo2\n"
+    );
+
+    // AC2 (explicit `--tags` on configured remote): writes `not-for-merge` tag
+    // entries alongside `not-for-merge` branch entries in FETCH_HEAD.
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "r2", "../repo2"], &repo1),
+        "remote add r2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "r2", "--tags"], &repo1),
+        "AC2: fetch r2 --tags",
+    );
+    let tags_fh = fs::read_to_string(repo1.join(".libra/FETCH_HEAD")).expect("read --tags FH");
+    assert!(
+        tags_fh
+            .lines()
+            .any(|line| line == format!("{repo2_main}\tnot-for-merge\tbranch 'main' of ../repo2")),
+        "AC2: configured branch stays not-for-merge: {tags_fh:?}"
+    );
+    assert!(
+        tags_fh
+            .lines()
+            .any(|line| line == format!("{repo2_main}\tnot-for-merge\ttag 'v2' of ../repo2")),
+        "AC2: explicit --tags records not-for-merge tag line: {tags_fh:?}"
     );
 }
 
@@ -7531,4 +8207,1236 @@ fn skip_fetch_all() {
         three_tip,
         "AC4"
     );
+}
+
+#[test]
+fn test_fetch_atomic_tags_conflict_leaves_all_state_unchanged() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    for (k, v) in [
+        ("user.name", "Atomic Tester"),
+        ("user.email", "atomic@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(&run_libra_command(&["config", "set", k, v], &src), k);
+    }
+
+    fs::write(src.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &src),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "feature"], &src),
+        "branch feature at c1",
+    );
+
+    fs::write(src.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &src),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["tag", "t1"], &src), "tag t1 at c2");
+
+    let client = root.path().join("client");
+    assert_cli_success(
+        &run_libra_command(&["clone", "./src", "client"], root.path()),
+        "clone client",
+    );
+    for (k, v) in [
+        ("user.name", "Atomic Tester"),
+        ("user.email", "atomic@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(&run_libra_command(&["config", "set", k, v], &client), k);
+    }
+    // Seed FETCH_HEAD and initial tracking reflogs.
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &client),
+        "seed fetch origin",
+    );
+
+    // Advance `main` to `c3`, advance `feature` to `f2`, add new branch `topic`,
+    // switch remote HEAD from `main` to `feature`, force-move conflicting tag
+    // `t1` to `c3`, and add non-conflicting tag `t2` at `f2`.
+    fs::write(src.join("f.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &src),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-f", "t1"], &src),
+        "force-move tag t1 to c3",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "feature"], &src),
+        "checkout feature on src",
+    );
+    fs::write(src.join("feature.txt"), "f2\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "feature.txt"], &src), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "f2", "--no-verify"], &src),
+        "commit f2",
+    );
+    let f2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], &src),
+        "create branch topic at f2",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "t2"], &src), "tag t2 at f2");
+
+    let rev_parse = |refname: &str| {
+        let out = run_libra_command(&["rev-parse", "--verify", refname], &client);
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let remote_head_line = || {
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname)|%(symref)",
+                "refs/remotes/origin/HEAD",
+            ],
+            &client,
+        );
+        assert_cli_success(&out, "for-each-ref remote HEAD");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let fetch_head_path = client.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head_path).expect("read FETCH_HEAD before");
+    let before_main_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &client);
+    assert_cli_success(&before_main_reflog, "reflog main before");
+    let before_feature_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/feature"], &client);
+    assert_cli_success(&before_feature_reflog, "reflog feature before");
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(c2.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/feature"), Some(c1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/topic"), None);
+    assert_eq!(rev_parse("refs/tags/t1"), Some(c2.clone()));
+    assert_eq!(rev_parse("refs/tags/t2"), None);
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main"
+    );
+
+    // 1. `fetch --atomic --tags` hitting conflicting tag `t1` must fail and leave
+    //    tracking refs, tags, remote HEAD, reflogs, and FETCH_HEAD untouched.
+    let atomic_out = run_libra_command(&["fetch", "--atomic", "--tags", "origin"], &client);
+    assert!(
+        !atomic_out.status.success(),
+        "fetch --atomic --tags with conflicting tag must fail"
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/main"),
+        Some(c2.clone()),
+        "tracking ref origin/main must remain unchanged"
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/feature"),
+        Some(c1.clone()),
+        "tracking ref origin/feature must remain unchanged"
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/topic"),
+        None,
+        "new tracking ref origin/topic must not be created"
+    );
+    assert_eq!(
+        rev_parse("refs/tags/t1"),
+        Some(c2.clone()),
+        "conflicting tag t1 must remain unchanged"
+    );
+    assert_eq!(
+        rev_parse("refs/tags/t2"),
+        None,
+        "non-conflicting tag t2 must not be created under --atomic"
+    );
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main",
+        "remote HEAD must remain unchanged under failed --atomic --tags"
+    );
+    let after_main_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &client);
+    assert_cli_success(&after_main_reflog, "reflog main after");
+    assert_eq!(
+        after_main_reflog.stdout, before_main_reflog.stdout,
+        "origin/main reflog must remain unchanged"
+    );
+    let after_feature_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/feature"], &client);
+    assert_cli_success(&after_feature_reflog, "reflog feature after");
+    assert_eq!(
+        after_feature_reflog.stdout, before_feature_reflog.stdout,
+        "origin/feature reflog must remain unchanged"
+    );
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after"),
+        before_fetch_head,
+        "FETCH_HEAD must remain unchanged"
+    );
+
+    // 2. `fetch --atomic --porcelain --tags` must emit only the rejection line
+    //    and likewise leave every ref, tag, remote HEAD, and reflog untouched.
+    let atomic_porcelain = run_libra_command(
+        &["fetch", "--atomic", "--porcelain", "--tags", "origin"],
+        &client,
+    );
+    assert!(
+        !atomic_porcelain.status.success(),
+        "fetch --atomic --porcelain --tags with conflicting tag must fail"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&atomic_porcelain.stdout),
+        format!("! {c2} {c3} refs/tags/t1\n"),
+        "atomic porcelain must not report unwritten tracking refs or tags"
+    );
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(c2.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/feature"), Some(c1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/topic"), None);
+    assert_eq!(rev_parse("refs/tags/t1"), Some(c2));
+    assert_eq!(rev_parse("refs/tags/t2"), None);
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main"
+    );
+
+    // 3. With `--force`, the atomic fetch commits tracking refs, tags, and
+    //    remote HEAD together.
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--atomic", "--tags", "--force", "origin"],
+            &client,
+        ),
+        "fetch --atomic --tags --force",
+    );
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(c3.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/feature"), Some(f2.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/topic"), Some(f2.clone()));
+    assert_eq!(rev_parse("refs/tags/t1"), Some(c3));
+    assert_eq!(rev_parse("refs/tags/t2"), Some(f2));
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/feature"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn test_fetch_atomic_write_failure_rolls_back_all_refs_and_reflogs_sqlite() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    let sqlite_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &src, &sqlite_env),
+        "init src sqlite",
+    );
+    for (k, v) in [
+        ("user.name", "SQLite Atomic"),
+        ("user.email", "sqlite-atomic@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, &sqlite_env),
+            k,
+        );
+    }
+
+    fs::write(src.join("base.txt"), "m1\n").expect("write m1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &src, &sqlite_env),
+        "add m1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m1", "--no-verify"], &src, &sqlite_env),
+        "commit m1",
+    );
+    let m1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, &sqlite_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "-b", "aa"], &src, &sqlite_env),
+        "branch aa",
+    );
+    fs::write(src.join("aa.txt"), "a1\n").expect("write a1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "aa.txt"], &src, &sqlite_env),
+        "add a1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "a1", "--no-verify"], &src, &sqlite_env),
+        "commit a1",
+    );
+    let a1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, &sqlite_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "-b", "zz", "main"], &src, &sqlite_env),
+        "branch zz",
+    );
+    fs::write(src.join("zz.txt"), "z1\n").expect("write z1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "zz.txt"], &src, &sqlite_env),
+        "add z1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "z1", "--no-verify"], &src, &sqlite_env),
+        "commit z1",
+    );
+    let z1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, &sqlite_env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "main"], &src, &sqlite_env),
+        "checkout main on src",
+    );
+
+    let client = root.path().join("client");
+    assert_cli_success(
+        &run_libra_command_with_env(&["clone", "./src", "client"], root.path(), &sqlite_env),
+        "clone client sqlite",
+    );
+    let db_path = client.join(".libra").join("libra.db");
+    assert!(
+        db_path.exists(),
+        "expected SQLite db at {}",
+        db_path.display()
+    );
+
+    // Deterministic refspec order: `aa` -> `main` -> `zz`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "remote.origin.fetch",
+                "+refs/heads/aa:refs/remotes/origin/aa",
+            ],
+            &client,
+            &sqlite_env,
+        ),
+        "set fetch refspec aa",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+            &client,
+            &sqlite_env,
+        ),
+        "set fetch refspec main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/zz:refs/remotes/origin/zz",
+            ],
+            &client,
+            &sqlite_env,
+        ),
+        "set fetch refspec zz",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["fetch", "origin"], &client, &sqlite_env),
+        "seed fetch sqlite",
+    );
+
+    // Advance all three branches on `src`, switch remote HEAD to `zz`, and add tag `t2`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "aa"], &src, &sqlite_env),
+        "checkout aa",
+    );
+    fs::write(src.join("aa.txt"), "a2\n").expect("write a2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "aa.txt"], &src, &sqlite_env),
+        "add a2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "a2", "--no-verify"], &src, &sqlite_env),
+        "commit a2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "main"], &src, &sqlite_env),
+        "checkout main",
+    );
+    fs::write(src.join("base.txt"), "m2\n").expect("write m2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &src, &sqlite_env),
+        "add m2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m2", "--no-verify"], &src, &sqlite_env),
+        "commit m2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "zz"], &src, &sqlite_env),
+        "checkout zz",
+    );
+    fs::write(src.join("zz.txt"), "z2\n").expect("write z2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "zz.txt"], &src, &sqlite_env),
+        "add z2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "z2", "--no-verify"], &src, &sqlite_env),
+        "commit z2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "t2"], &src, &sqlite_env),
+        "tag t2 on src",
+    );
+
+    let rev_parse = |refname: &str| {
+        let out =
+            run_libra_command_with_env(&["rev-parse", "--verify", refname], &client, &sqlite_env);
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let reflog_stdout = |refname: &str| {
+        let out = run_libra_command_with_env(&["reflog", "show", refname], &client, &sqlite_env);
+        assert_cli_success(&out, &format!("reflog {refname}"));
+        out.stdout
+    };
+    let remote_head_line = || {
+        let out = run_libra_command_with_env(
+            &[
+                "for-each-ref",
+                "--format=%(refname)|%(symref)",
+                "refs/remotes/origin/HEAD",
+            ],
+            &client,
+            &sqlite_env,
+        );
+        assert_cli_success(&out, "for-each-ref remote HEAD");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let fetch_head_path = client.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head_path).expect("read FETCH_HEAD before");
+    let before_aa_reflog = reflog_stdout("refs/remotes/origin/aa");
+    let before_main_reflog = reflog_stdout("refs/remotes/origin/main");
+    let before_zz_reflog = reflog_stdout("refs/remotes/origin/zz");
+
+    let run_sql = |sql: &str| {
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let stmt = sql.to_string();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let mut opts = sea_orm::ConnectOptions::new(url);
+                opts.sqlx_logging(false);
+                let db = Database::connect(opts).await.expect("connect sqlite");
+                db.execute_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    stmt,
+                ))
+                .await
+                .expect("execute sqlite statement");
+                let _ = db.close().await;
+            });
+    };
+
+    // Case A: Mid-transaction write failure on the third tracking ref (`zz`)
+    // after `aa` and `main` + their reflogs were written inside the transaction.
+    run_sql(
+        "CREATE TRIGGER fetch_atomic_zz_fail BEFORE UPDATE ON reference \
+         WHEN NEW.kind = 'Branch' AND NEW.remote = 'origin' \
+           AND NEW.name IN ('zz', 'refs/remotes/origin/zz') \
+         BEGIN SELECT RAISE(ABORT, 'injected-fetch-zz-write-fail'); END;",
+    );
+    let out_a = run_libra_command_with_env(
+        &["fetch", "--atomic", "--tags", "origin"],
+        &client,
+        &sqlite_env,
+    );
+    run_sql("DROP TRIGGER fetch_atomic_zz_fail;");
+    assert!(
+        !out_a.status.success(),
+        "atomic fetch must fail under mid-transaction ref write failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a.stderr).contains("injected-fetch-zz-write-fail"),
+        "expected trigger error in stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(rev_parse("refs/remotes/origin/aa"), Some(a1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(m1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/zz"), Some(z1.clone()));
+    assert_eq!(rev_parse("refs/tags/t2"), None);
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main"
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/aa"), before_aa_reflog);
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/main"),
+        before_main_reflog
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/zz"), before_zz_reflog);
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after case A"),
+        before_fetch_head
+    );
+
+    // Case B: Mid-transaction write failure on tag `refs/tags/t2` AFTER all
+    // three tracking refs and their reflogs were written inside the transaction.
+    run_sql(
+        "CREATE TRIGGER fetch_atomic_tag_fail BEFORE INSERT ON reference \
+         WHEN NEW.kind = 'Tag' AND NEW.name = 'refs/tags/t2' \
+         BEGIN SELECT RAISE(ABORT, 'injected-fetch-tag-write-fail'); END;",
+    );
+    let out_b = run_libra_command_with_env(
+        &["fetch", "--atomic", "--tags", "origin"],
+        &client,
+        &sqlite_env,
+    );
+    run_sql("DROP TRIGGER fetch_atomic_tag_fail;");
+    assert!(
+        !out_b.status.success(),
+        "atomic fetch must fail under mid-transaction tag write failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_b.stderr).contains("injected-fetch-tag-write-fail"),
+        "expected tag trigger error in stderr: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(rev_parse("refs/remotes/origin/aa"), Some(a1));
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(m1));
+    assert_eq!(rev_parse("refs/remotes/origin/zz"), Some(z1));
+    assert_eq!(rev_parse("refs/tags/t2"), None);
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main"
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/aa"), before_aa_reflog);
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/main"),
+        before_main_reflog
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/zz"), before_zz_reflog);
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after case B"),
+        before_fetch_head
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_fetch_atomic_cas_conflict_rolls_back_all_refs_and_reflogs_redb() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], &src, &redb_env),
+        "init src redb",
+    );
+    for (k, v) in [
+        ("user.name", "Redb Atomic"),
+        ("user.email", "redb-atomic@example.com"),
+        ("commit.gpgSign", "false"),
+        ("vault.signing", "false"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "set", k, v], &src, &redb_env),
+            k,
+        );
+    }
+
+    fs::write(src.join("base.txt"), "m1\n").expect("write m1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &src, &redb_env),
+        "add m1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m1", "--no-verify"], &src, &redb_env),
+        "commit m1",
+    );
+    let m1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "-b", "aa"], &src, &redb_env),
+        "branch aa",
+    );
+    fs::write(src.join("aa.txt"), "a1\n").expect("write a1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "aa.txt"], &src, &redb_env),
+        "add a1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "a1", "--no-verify"], &src, &redb_env),
+        "commit a1",
+    );
+    let a1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], &src, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "-b", "zz", "main"], &src, &redb_env),
+        "branch zz",
+    );
+    fs::write(src.join("zz.txt"), "z1\n").expect("write z1");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "zz.txt"], &src, &redb_env),
+        "add z1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "z1", "--no-verify"], &src, &redb_env),
+        "commit z1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "main"], &src, &redb_env),
+        "checkout main on src",
+    );
+
+    let client = root.path().join("client");
+    assert_cli_success(
+        &run_libra_command_with_env(&["clone", "./src", "client"], root.path(), &redb_env),
+        "clone client redb",
+    );
+    let git_redb = libra::storage::runtime::resolve_repo_git_redb_path(&client.join(".libra"))
+        .expect("resolve Redb git store path");
+    assert!(
+        git_redb.exists(),
+        "expected Redb git store at {}",
+        git_redb.display()
+    );
+
+    // Deterministic refspec order: `aa` -> `main` -> `zz`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "remote.origin.fetch",
+                "+refs/heads/aa:refs/remotes/origin/aa",
+            ],
+            &client,
+            &redb_env,
+        ),
+        "set fetch refspec aa",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+            &client,
+            &redb_env,
+        ),
+        "set fetch refspec main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "set",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/zz:refs/remotes/origin/zz",
+            ],
+            &client,
+            &redb_env,
+        ),
+        "set fetch refspec zz",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["fetch", "origin"], &client, &redb_env),
+        "seed fetch redb",
+    );
+
+    // Advance all three branches on `src`, switch remote HEAD to `zz`, and add tag `t2`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "aa"], &src, &redb_env),
+        "checkout aa",
+    );
+    fs::write(src.join("aa.txt"), "a2\n").expect("write a2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "aa.txt"], &src, &redb_env),
+        "add a2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "a2", "--no-verify"], &src, &redb_env),
+        "commit a2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "main"], &src, &redb_env),
+        "checkout main",
+    );
+    fs::write(src.join("base.txt"), "m2\n").expect("write m2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], &src, &redb_env),
+        "add m2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "m2", "--no-verify"], &src, &redb_env),
+        "commit m2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["checkout", "zz"], &src, &redb_env),
+        "checkout zz",
+    );
+    fs::write(src.join("zz.txt"), "z2\n").expect("write z2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "zz.txt"], &src, &redb_env),
+        "add z2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "z2", "--no-verify"], &src, &redb_env),
+        "commit z2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "t2"], &src, &redb_env),
+        "tag t2 on src",
+    );
+
+    let rev_parse = |refname: &str| {
+        let out =
+            run_libra_command_with_env(&["rev-parse", "--verify", refname], &client, &redb_env);
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let reflog_stdout = |refname: &str| {
+        let out = run_libra_command_with_env(&["reflog", "show", refname], &client, &redb_env);
+        assert_cli_success(&out, &format!("reflog {refname}"));
+        out.stdout
+    };
+    let remote_head_line = || {
+        let out = run_libra_command_with_env(
+            &[
+                "for-each-ref",
+                "--format=%(refname)|%(symref)",
+                "refs/remotes/origin/HEAD",
+            ],
+            &client,
+            &redb_env,
+        );
+        assert_cli_success(&out, "for-each-ref remote HEAD");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let fetch_head_path = client.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head_path).expect("read FETCH_HEAD before");
+    let before_aa_reflog = reflog_stdout("refs/remotes/origin/aa");
+    let before_main_reflog = reflog_stdout("refs/remotes/origin/main");
+    let before_zz_reflog = reflog_stdout("refs/remotes/origin/zz");
+
+    // Case A: Mid-batch CAS conflict on `refs/remotes/origin/zz` after `aa` and
+    // `main` (+ their reflogs) ran inside the single Redb write transaction.
+    let race_zz_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        (
+            "LIBRA_TEST_FETCH_CAS_CONFLICT_REF",
+            "refs/remotes/origin/zz",
+        ),
+        ("LIBRA_TEST_FETCH_CAS_CONFLICT_OID", m1.as_str()),
+    ];
+    let out_a = run_libra_command_with_env(
+        &["fetch", "--atomic", "--tags", "origin"],
+        &client,
+        &race_zz_env,
+    );
+    assert!(
+        !out_a.status.success(),
+        "atomic fetch must fail under Redb CAS conflict on tracking ref"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a.stderr).contains(
+            "concurrent modification while persisting fetch destination 'refs/remotes/origin/zz'"
+        ),
+        "expected CAS conflict error in stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/aa"),
+        Some(a1.clone()),
+        "op 0 (origin/aa) must roll back completely on op 2 CAS conflict"
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/main"),
+        Some(m1.clone()),
+        "op 1 (origin/main) must roll back completely on op 2 CAS conflict"
+    );
+    assert_eq!(
+        rev_parse("refs/remotes/origin/zz"),
+        Some(m1.clone()),
+        "origin/zz must retain the concurrent writer's OID"
+    );
+    assert_eq!(
+        rev_parse("refs/tags/t2"),
+        None,
+        "fetched tag t2 must not be written when batch aborts"
+    );
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main",
+        "remote HEAD must remain unchanged when batch aborts"
+    );
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/aa"),
+        before_aa_reflog,
+        "op 0 reflog must be rolled back completely (no leaked reflog entries)"
+    );
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/main"),
+        before_main_reflog,
+        "op 1 reflog must be rolled back completely (no leaked reflog entries)"
+    );
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/zz"),
+        before_zz_reflog,
+        "origin/zz reflog must have no fetch entry"
+    );
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after case A"),
+        before_fetch_head
+    );
+
+    // Case B: Mid-batch CAS conflict on tag `refs/tags/t2` AFTER all three
+    // tracking refs + their reflogs ran inside the single Redb write transaction.
+    let race_tag_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_FETCH_CAS_CONFLICT_REF", "refs/tags/t2"),
+        ("LIBRA_TEST_FETCH_CAS_CONFLICT_OID", a1.as_str()),
+    ];
+    let out_b = run_libra_command_with_env(
+        &["fetch", "--atomic", "--tags", "origin"],
+        &client,
+        &race_tag_env,
+    );
+    assert!(
+        !out_b.status.success(),
+        "atomic fetch must fail under Redb CAS conflict on tag"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_b.stderr)
+            .contains("concurrent modification while persisting tag 'refs/tags/t2'"),
+        "expected tag CAS conflict error in stderr: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(rev_parse("refs/remotes/origin/aa"), Some(a1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/main"), Some(m1.clone()));
+    assert_eq!(rev_parse("refs/remotes/origin/zz"), Some(m1));
+    assert_eq!(
+        rev_parse("refs/tags/t2"),
+        Some(a1),
+        "refs/tags/t2 must retain the concurrent writer's OID"
+    );
+    assert_eq!(
+        remote_head_line(),
+        "refs/remotes/origin/HEAD|refs/remotes/origin/main"
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/aa"), before_aa_reflog);
+    assert_eq!(
+        reflog_stdout("refs/remotes/origin/main"),
+        before_main_reflog
+    );
+    assert_eq!(reflog_stdout("refs/remotes/origin/zz"), before_zz_reflog);
+    assert_eq!(
+        fs::read(&fetch_head_path).expect("read FETCH_HEAD after case B"),
+        before_fetch_head
+    );
+}
+
+/// Codex Round 4 P1: `libra fetch` must redact URL userinfo, query, and
+/// fragment credentials across stderr (`From ...`), `.libra/FETCH_HEAD`, and
+/// `--json` output on both SQLite and pure-Redb.
+#[test]
+fn test_fetch_redacts_url_query_and_fragment_credentials_in_text_json_and_fetch_head() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let client = tmp.path().join("client");
+    fs::create_dir_all(&client).expect("mkdir client");
+    assert_cli_success(&run_libra_command(&["init"], &client), "init client");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &client),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &client),
+        "config user.email",
+    );
+    fs::write(client.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &client), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &client),
+        "commit initial",
+    );
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &client).stdout)
+            .trim()
+            .to_string();
+
+    // Serve smart-HTTP info/refs advertising the commit already in `client` so
+    // `fetch` completes cleanly with no pack transfer needed.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let advertised = head_oid.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let pkt = |payload: &str| -> String { format!("{:04x}{payload}", payload.len() + 4) };
+        let body = format!(
+            "{}0000{}{}0000",
+            pkt("# service=git-upload-pack\n"),
+            pkt(&format!(
+                "{advertised} HEAD\0symref=HEAD:refs/heads/main multi_ack_detailed side-band-64k ofs-delta agent=git/2.56.0\n"
+            )),
+            pkt(&format!("{advertised} refs/heads/main\n"))
+        );
+        while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let secret_url = format!(
+        "http://alice:pw-secret-1@127.0.0.1:{port}/repo.git?access_token=q-secret-2&ref=main#refresh_token=f-secret-3&state=ok"
+    );
+    let expected_url = format!(
+        "http://127.0.0.1:{port}/repo.git?access_token=<REDACTED>&ref=main#refresh_token=<REDACTED>&state=ok"
+    );
+    let forbidden = ["pw-secret-1", "q-secret-2", "f-secret-3"];
+    let no_proxy_env = [
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("http_proxy", ""),
+        ("HTTPS_PROXY", ""),
+        ("https_proxy", ""),
+        ("ALL_PROXY", ""),
+        ("all_proxy", ""),
+    ];
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &secret_url], &client),
+        "add origin with credential query/fragment",
+    );
+
+    // 1. Text fetch -> checks stderr `From ...` and `.libra/FETCH_HEAD`.
+    let text_out = run_libra_command_with_env(&["fetch", "origin", "main"], &client, &no_proxy_env);
+    assert_cli_success(&text_out, "text fetch with credential query/fragment");
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    for secret in forbidden {
+        assert!(!stderr.contains(secret), "stderr leaked {secret}: {stderr}");
+    }
+    assert!(
+        stderr.contains(&format!("From {expected_url}")),
+        "expected redacted From line in stderr:\n{stderr}"
+    );
+    let fetch_head =
+        fs::read_to_string(client.join(".libra").join("FETCH_HEAD")).expect("read FETCH_HEAD");
+    for secret in forbidden {
+        assert!(
+            !fetch_head.contains(secret),
+            "FETCH_HEAD leaked {secret}: {fetch_head}"
+        );
+    }
+    assert!(
+        fetch_head.contains(&expected_url),
+        "expected redacted URL in FETCH_HEAD:\n{fetch_head}"
+    );
+
+    // 2. JSON fetch -> checks `--json` stdout `data.url`.
+    let json_out = run_libra_command_with_env(
+        &["--json", "fetch", "origin", "main"],
+        &client,
+        &no_proxy_env,
+    );
+    assert_cli_success(&json_out, "json fetch with credential query/fragment");
+    let raw_json = String::from_utf8_lossy(&json_out.stdout);
+    for secret in forbidden {
+        assert!(
+            !raw_json.contains(secret),
+            "JSON fetch leaked {secret}: {raw_json}"
+        );
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json fetch output");
+    assert_eq!(
+        parsed["data"]["remotes"][0]["url"].as_str(),
+        Some(expected_url.as_str()),
+        "JSON data.remotes[0].url must be redacted: {parsed}"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+}
+
+/// Codex Round 5 P1: `libra fetch` must redact URL userinfo, query, and
+/// fragment credentials on discovery errors, transfer (`fetch_objects`) errors,
+/// and invalid-remote-spec errors.
+#[test]
+fn test_fetch_redacts_url_credentials_in_discovery_and_transfer_errors() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let client = tmp.path().join("client");
+    fs::create_dir_all(&client).expect("mkdir client");
+    assert_cli_success(&run_libra_command(&["init"], &client), "init client");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &client),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &client),
+        "config user.email",
+    );
+    fs::write(client.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &client), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &client),
+        "commit initial",
+    );
+
+    let no_proxy_env = [
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+        ("HTTP_PROXY", ""),
+        ("http_proxy", ""),
+        ("HTTPS_PROXY", ""),
+        ("https_proxy", ""),
+        ("ALL_PROXY", ""),
+        ("all_proxy", ""),
+    ];
+    let forbidden = [
+        "alice",
+        "pw-err-secret-1",
+        "q-err-secret-2",
+        "f-err-secret-3",
+    ];
+
+    // Mock server:
+    // - `/fail-discovery/info/refs...` -> HTTP 500 (triggers FetchError::Discovery)
+    // - `/fail-transfer/info/refs...`  -> HTTP 200 advertising an unknown OID so
+    //   discovery succeeds and triggers POST `/fail-transfer/git-upload-pack`
+    // - `/fail-transfer/git-upload-pack` -> HTTP 500 (triggers FetchError::FetchObjects)
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let pkt = |payload: &str| -> String { format!("{:04x}{payload}", payload.len() + 4) };
+        let missing_oid = "1111111111111111111111111111111111111111";
+        let adv_body = format!(
+            "{}0000{}{}0000",
+            pkt("# service=git-upload-pack\n"),
+            pkt(&format!(
+                "{missing_oid} HEAD\0symref=HEAD:refs/heads/main multi_ack_detailed side-band-64k ofs-delta agent=git/2.56.0\n"
+            )),
+            pkt(&format!("{missing_oid} refs/heads/main\n"))
+        );
+        while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let req_head = String::from_utf8_lossy(&req);
+                    let first_line = req_head.lines().next().unwrap_or("");
+                    let resp = if first_line.starts_with("GET /fail-transfer/info/refs") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            adv_body.len(),
+                            adv_body
+                        )
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Discovery failure (HTTP 500 on /info/refs).
+    let discovery_url = format!(
+        "http://alice:pw-err-secret-1@127.0.0.1:{port}/fail-discovery?access_token=q-err-secret-2&ref=main#id_token=f-err-secret-3"
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "disc", &discovery_url], &client),
+        "add disc remote",
+    );
+    let disc_out = run_libra_command_with_env(&["fetch", "disc", "main"], &client, &no_proxy_env);
+    assert!(
+        !disc_out.status.success(),
+        "discovery HTTP 500 fetch must fail"
+    );
+    let disc_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&disc_out.stdout),
+        String::from_utf8_lossy(&disc_out.stderr)
+    );
+    for secret in forbidden {
+        assert!(
+            !disc_combined.contains(secret),
+            "discovery error leaked `{secret}`:\n{disc_combined}"
+        );
+    }
+    assert!(
+        disc_combined.contains("access_token=<REDACTED>")
+            && disc_combined.contains("id_token=<REDACTED>"),
+        "expected redacted discovery error URL:\n{disc_combined}"
+    );
+
+    // 2. Transfer (`fetch_objects`) failure (HTTP 500 on POST /git-upload-pack).
+    let transfer_url = format!(
+        "http://alice:pw-err-secret-1@127.0.0.1:{port}/fail-transfer?access_token=q-err-secret-2&ref=main#id_token=f-err-secret-3"
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "xfer", &transfer_url], &client),
+        "add xfer remote",
+    );
+    let xfer_out = run_libra_command_with_env(&["fetch", "xfer", "main"], &client, &no_proxy_env);
+    assert!(
+        !xfer_out.status.success(),
+        "transfer HTTP 500 fetch must fail"
+    );
+    let xfer_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&xfer_out.stdout),
+        String::from_utf8_lossy(&xfer_out.stderr)
+    );
+    for secret in forbidden {
+        assert!(
+            !xfer_combined.contains(secret),
+            "transfer error leaked `{secret}`:\n{xfer_combined}"
+        );
+    }
+    assert!(
+        xfer_combined.contains("access_token=<REDACTED>")
+            && xfer_combined.contains("id_token=<REDACTED>"),
+        "expected redacted transfer error URL:\n{xfer_combined}"
+    );
+
+    // 3. Invalid remote spec error (unsupported scheme carrying credentials).
+    let bad_scheme_url = "ftp://alice:pw-err-secret-1@example.com/repo.git?access_token=q-err-secret-2#id_token=f-err-secret-3";
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "badscheme", bad_scheme_url], &client),
+        "add badscheme remote",
+    );
+    let bad_out = run_libra_command_with_env(&["fetch", "badscheme"], &client, &no_proxy_env);
+    assert!(
+        !bad_out.status.success(),
+        "unsupported scheme fetch must fail"
+    );
+    let bad_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    for secret in forbidden {
+        assert!(
+            !bad_combined.contains(secret),
+            "invalid remote spec error leaked `{secret}`:\n{bad_combined}"
+        );
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
 }

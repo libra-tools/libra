@@ -116,7 +116,8 @@ pub fn canonical_repository_url(spec: &str) -> String {
 /// it is not persisted anywhere. Falls back to the whole spec when there is no
 /// path separator, and to the spec itself when the last component is empty.
 pub fn anonymous_remote_name(spec: &str) -> String {
-    let trimmed = spec.trim_end_matches(['/', '\\']);
+    let redacted = crate::utils::redact::redact_url_credentials(spec);
+    let trimmed = redacted.trim_end_matches(['/', '\\']);
     // Prefer the last path separator; for SSH `host:path` specs, fall back to ':'.
     let sep_index = trimmed.rfind(['/', '\\']).or_else(|| trimmed.rfind(':'));
     let candidate = match sep_index {

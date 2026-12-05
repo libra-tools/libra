@@ -2583,6 +2583,16 @@ fn diff_files_shortstat_dirstat_and_no_patch() {
             "libra diff-files --no-patch {flag} must match {flag}"
         );
 
+        let g_flag_then_no_patch = run_git(git_repo.path(), &["diff-files", flag, "--no-patch"]);
+        assert!(
+            g_flag_then_no_patch.status.success(),
+            "git diff-files {flag} --no-patch failed"
+        );
+        assert!(
+            g_flag_then_no_patch.stdout.is_empty(),
+            "git control: diff-files {flag} --no-patch must be empty"
+        );
+
         let l_flag_then_no_patch =
             run_libra_command(&["diff-files", flag, "--no-patch"], libra_repo.path());
         assert_cli_success(
@@ -2590,10 +2600,10 @@ fn diff_files_shortstat_dirstat_and_no_patch() {
             &format!("libra diff-files {flag} --no-patch"),
         );
         assert!(l_flag_then_no_patch.stderr.is_empty());
-        assert_eq!(
-            out_str(&l_flag_then_no_patch),
-            plain_out,
-            "libra diff-files {flag} --no-patch must match {flag}"
+        assert!(
+            l_flag_then_no_patch.stdout.is_empty(),
+            "libra diff-files {flag} --no-patch must clear prior format and output empty stdout, got:\n{}",
+            out_str(&l_flag_then_no_patch)
         );
     }
 }
@@ -4773,4 +4783,200 @@ fn test_plumbing_stdout_has_no_progress_when_not_tty() {
             "{args:?} non-TTY stderr must not contain Scanning progress:\n{stderr:?}"
         );
     }
+}
+
+/// DFP-05 (#806; TC-1062 & TC-1063; `t4000-diff-format.sh`): `-s` / `--no-patch`
+/// clears EVERY prior format flag across all 11 formats so `--$format -s -p`
+/// emits patch-only output identical to `diff-files -p`, `--$format -s` emits
+/// empty stdout, and `--no-patch --$format` remains identical to `--$format`.
+#[test]
+fn diff_files_no_patch_clears_all_prior_formats_before_patch() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    }
+
+    fn seed_committed(root: &std::path::Path) {
+        fs::create_dir_all(root.join("d/e")).expect("create d/e");
+        fs::write(root.join("a.txt"), "1\n2\n").expect("write a.txt");
+        fs::write(root.join("d/b.txt"), "x\n").expect("write d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "c\n").expect("write d/e/c.txt");
+        fs::write(root.join("x.sh"), "echo x\n").expect("write x.sh");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 x.sh");
+    }
+
+    fn apply_worktree_edits(root: &std::path::Path) {
+        fs::write(root.join("a.txt"), "1\n3\n").expect("modify a.txt");
+        fs::remove_file(root.join("d/b.txt")).expect("delete d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "C\n").expect("modify d/e/c.txt");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o755))
+            .expect("chmod 755 x.sh");
+    }
+
+    let libra_repo = TempDir::new().expect("libra repo");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    seed_committed(libra_repo.path());
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"],
+            libra_repo.path(),
+        ),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit init",
+    );
+    apply_worktree_edits(libra_repo.path());
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    seed_committed(git_repo.path());
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    apply_worktree_edits(git_repo.path());
+
+    let l_patch = run_libra_command(&["diff-files", "-p"], libra_repo.path());
+    let g_patch = run_git(git_repo.path(), &["diff-files", "-p"]);
+    assert_cli_success(&l_patch, "libra diff-files -p");
+    assert!(g_patch.status.success(), "git diff-files -p");
+    let expected_patch = out_str(&l_patch);
+    assert_eq!(
+        expected_patch,
+        out_str(&g_patch),
+        "baseline diff-files -p must match git verbatim"
+    );
+
+    let all_formats = [
+        "--stat",
+        "--raw",
+        "--numstat",
+        "--shortstat",
+        "--summary",
+        "--dirstat",
+        "--cumulative",
+        "--dirstat-by-file",
+        "--patch-with-raw",
+        "--patch-with-stat",
+        "--compact-summary",
+    ];
+
+    for fmt in all_formats {
+        // AC1 (TC-1062): `--no-patch --$format` is byte-identical to `--$format`.
+        let l_plain = run_libra_command(&["diff-files", fmt], libra_repo.path());
+        let l_np_fmt = run_libra_command(&["diff-files", "--no-patch", fmt], libra_repo.path());
+        assert_cli_success(&l_plain, &format!("diff-files {fmt}"));
+        assert_cli_success(&l_np_fmt, &format!("diff-files --no-patch {fmt}"));
+        assert!(l_np_fmt.stderr.is_empty());
+        assert_eq!(
+            out_str(&l_np_fmt),
+            out_str(&l_plain),
+            "DFP-05 AC1: diff-files --no-patch {fmt} must equal diff-files {fmt}"
+        );
+
+        // AC2 (TC-1063): `--$format -s -p` clears prior format and matches `-p` and Git verbatim.
+        let g_sp = run_git(git_repo.path(), &["diff-files", fmt, "-s", "-p"]);
+        assert!(g_sp.status.success(), "git diff-files {fmt} -s -p");
+        let l_sp = run_libra_command(&["diff-files", fmt, "-s", "-p"], libra_repo.path());
+        assert_cli_success(&l_sp, &format!("diff-files {fmt} -s -p"));
+        assert!(
+            l_sp.stderr.is_empty(),
+            "unexpected stderr for diff-files {fmt} -s -p: {}",
+            String::from_utf8_lossy(&l_sp.stderr)
+        );
+        assert_eq!(
+            out_str(&l_sp),
+            expected_patch,
+            "DFP-05 AC2: diff-files {fmt} -s -p must match diff-files -p"
+        );
+        assert_eq!(
+            out_str(&l_sp),
+            out_str(&g_sp),
+            "DFP-05 AC2: diff-files {fmt} -s -p must match git verbatim"
+        );
+
+        // AC3: `--$format -s` suppresses all output (empty stdout, exit 0).
+        let g_s = run_git(git_repo.path(), &["diff-files", fmt, "-s"]);
+        assert!(g_s.status.success(), "git diff-files {fmt} -s");
+        assert!(g_s.stdout.is_empty(), "git control {fmt} -s must be empty");
+        let l_s = run_libra_command(&["diff-files", fmt, "-s"], libra_repo.path());
+        assert_cli_success(&l_s, &format!("diff-files {fmt} -s"));
+        assert!(
+            l_s.stdout.is_empty(),
+            "DFP-05 AC3: diff-files {fmt} -s must be empty, got:\n{}",
+            out_str(&l_s)
+        );
+        assert!(l_s.stderr.is_empty());
+
+        // Consistency on porcelain `libra diff`: `--$format -s` is also empty and
+        // `--no-patch --$format` matches `--$format`.
+        let d_plain = run_libra_command(&["diff", "--no-renames", fmt], libra_repo.path());
+        let d_np_fmt = run_libra_command(
+            &["diff", "--no-renames", "--no-patch", fmt],
+            libra_repo.path(),
+        );
+        let d_s = run_libra_command(&["diff", "--no-renames", fmt, "-s"], libra_repo.path());
+        assert_cli_success(&d_plain, &format!("diff {fmt}"));
+        assert_cli_success(&d_np_fmt, &format!("diff --no-patch {fmt}"));
+        assert_cli_success(&d_s, &format!("diff {fmt} -s"));
+        assert_eq!(out_str(&d_np_fmt), out_str(&d_plain));
+        assert!(
+            d_s.stdout.is_empty(),
+            "porcelain diff {fmt} -s must be empty, got:\n{}",
+            out_str(&d_s)
+        );
+    }
+
+    // AC3 repeated `--raw` control: `--raw --raw`, `--raw --raw -s`, `--raw --raw -s -p`.
+    let l_raw = run_libra_command(&["diff-files", "--raw"], libra_repo.path());
+    let l_raw_raw = run_libra_command(&["diff-files", "--raw", "--raw"], libra_repo.path());
+    let l_raw_raw_s = run_libra_command(&["diff-files", "--raw", "--raw", "-s"], libra_repo.path());
+    let l_raw_raw_sp = run_libra_command(
+        &["diff-files", "--raw", "--raw", "-s", "-p"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_raw, "diff-files --raw");
+    assert_cli_success(&l_raw_raw, "diff-files --raw --raw");
+    assert_cli_success(&l_raw_raw_s, "diff-files --raw --raw -s");
+    assert_cli_success(&l_raw_raw_sp, "diff-files --raw --raw -s -p");
+    assert_eq!(out_str(&l_raw_raw), out_str(&l_raw));
+    assert!(l_raw_raw_s.stdout.is_empty());
+    assert_eq!(out_str(&l_raw_raw_sp), expected_patch);
 }

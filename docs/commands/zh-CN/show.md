@@ -22,7 +22,7 @@ libra show --no-textconv HEAD
 
 ### `--color-moved[=<mode>]` / `--color-moved-ws=<modes>`
 
-`show` 与 `libra diff --color-moved` 一致地为移动行着色（删除侧粗体洋红、新增侧粗体青）；`--no-color-moved` 取消先前标志（后写者胜出），`--color-moved-ws` 选择匹配移动行的空白规则。着色是后处理步骤，可与 `--word-diff`/`--color-words` 组合，且 diff 段与同选项的 `libra diff` 逐字节一致。
+`show` 与 `libra diff --color-moved` 一致地为移动行着色（删除侧粗体洋红、新增侧粗体青）；`--no-color-moved` 取消先前标志（后写者胜出），`--color-moved-ws` 选择匹配移动行的空白规则。`--color-moved` 与 `--color-moved-ws` 均在渲染前前置校验，非法取值以 `LBR-CLI-002` 拒绝。当同时启用 `--word-diff`、`--color-words` 或 `--word-diff-regex` 时，`--color-moved` 在普通提交、根提交和带 pathspec 过滤的调用上均不生效（`show --color-moved --word-diff` 与 `show --word-diff` 逐字节一致，对齐 Git）。
 
 ```bash
 libra show --color=always --color-moved HEAD
@@ -31,7 +31,7 @@ libra show --color=always --color-moved --word-diff HEAD
 
 ### `--word-diff[=<mode>]` / `--word-diff-regex` / `--color-words`
 
-`show` 的补丁正文可用与 `libra log -p` 相同的词级 diff 选项：默认 `plain`，另有 `porcelain`/`color`/`none`；`--word-diff-regex=<re>` 指定分词正则，`--color-words[=<re>]` 是彩色简写（优先于 `--word-diff=plain`）。均复用共享 diff 渲染器，字节与 `libra diff` 一致；非法模式以 `LBR-CLI-002` 拒绝。
+`show` 的补丁正文可用与 `libra log -p` 相同的词级 diff 选项：默认 `plain`，另有 `porcelain`/`color`/`none`；`--word-diff-regex=<re>` 指定分词正则，`--color-words[=<re>]` 是彩色简写（优先于 `--word-diff=plain`）。均在普通提交、根提交和带 pathspec 过滤的调用上复用共享 diff 渲染器，字节与 `libra diff` 一致；非法模式以 `LBR-CLI-002` 拒绝。
 
 ```bash
 libra show --word-diff HEAD
@@ -40,11 +40,11 @@ libra show --color=always --color-words HEAD
 
 ### `--patience` / `--anchored=<text>`
 
-`--patience` 用 patience 算法渲染补丁；`--anchored=<text>` 以包含 TEXT 的行为锚点。两者转发到共享 `libra diff` 引擎，补丁主体与同一提交的 `libra diff --patience`/`--anchored=<text>` 一致。
+`--patience` 用 patience 算法渲染补丁；可重复的 `--anchored=<text>` 以包含 TEXT 的行为锚点。两者在普通提交、根提交和带 pathspec 过滤的调用（`libra show --patience --anchored=<text> <rev> -- <path>`）上统一转发到共享 `libra diff` 引擎，补丁主体与同一提交的 `libra diff --patience`/`--anchored=<text>` 一致。
 
 ```bash
 libra show --patience HEAD
-libra show --anchored=keep HEAD
+libra show --patience --anchored=keep HEAD -- src/
 ```
 
 ## 概要

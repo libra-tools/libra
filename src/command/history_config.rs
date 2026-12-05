@@ -87,6 +87,10 @@ pub(crate) async fn merge_verify_signatures() -> Result<Option<bool>, HistoryCon
     read_bool("merge.verifySignatures").await
 }
 
+pub(crate) async fn advice_diverging() -> Result<bool, HistoryConfigError> {
+    Ok(read_bool("advice.diverging").await?.unwrap_or(true))
+}
+
 /// Trust level reported by OpenPGP / SSH signature verification, ordered from
 /// least trusted to most trusted to match Git's `enum signature_trust_level`
 /// (`gpg-interface.h`).

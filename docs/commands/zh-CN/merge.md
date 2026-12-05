@@ -212,7 +212,7 @@ Libra 仍未实现外部 merge strategy、`subtree`、显式 `-s octopus` 或上
 * **rename/delete**——一侧改名、另一侧删除。新路径保留改名侧的内容，base 记在其旁，合并报告 `CONFLICT (rename/delete): <old> renamed to <new> in HEAD, but deleted in <branch>.` 即使改名没有改动任何内容，这仍然是冲突。当该改名目标同时遭遇存活目录的 D/F 碰撞（例如目录 `destdir/` 挡住改名后的 `destdir`）时，文件会移位到 `<path>~HEAD`（如 `destdir~HEAD`）并在索引同时记录 stage 1（base）与 stage 2（ours），且不再额外输出冗余的 `CONFLICT (modify/delete): destdir~HEAD ...` 行；常规 modify/delete 冲突继续按 Git 输出 `CONFLICT (modify/delete)` 诊断。
 * **rename/add**，以及改名目标被另一次改名占用——先跑改名自身的三路合并，其结果再与对侧放在该路径上的内容相撞，于是目标路径以**无共同祖先的 add/add** 冲突呈现。当改名自身的合并不干净时，还会额外报告 `CONFLICT (rename involved in collision): rename of <old> -> <new> has content conflicts AND collides with another path; this may result in nested conflict markers.`
 
-改名相关合并写出的冲突标记比普通内容冲突**长一个字符**，且每一侧的标签为 `<分支>:<路径>` 而非仅分支名——只有真正做了改名的那一侧用目标路径，另一侧仍用源路径。两者均与 Git 一致。`merge.conflictStyle=diff3` 下共同祖先的标记同样带源路径限定；Libra 写作 `base:<路径>`，沿用其 diff3 输出一贯的 `base` 标签，而 Git 在该位置写的是祖先提交的缩写，这是有意保留的输出差异。
+改名相关合并写出的冲突标记比普通内容冲突**长一个字符**，且每一侧的标签为 `<分支>:<路径>` 而非仅分支名——只有真正做了改名的那一侧用目标路径，另一侧仍用源路径。在 `merge.conflictStyle=diff3` 与 `zdiff3` 下，扩展 `:<路径>` 标签统一应用于三段标记（`||||||| <ancestor>:<old>` 覆盖普通改名冲突、`rename/rename(1to1)`、移位的 D/F 改名冲突以及 `AUTO_MERGE` 树；嵌套内部改名子合并继续使用 `base:<old>`，同路径冲突保持无后缀标签）。
 
 最外层合并会推断目录级改名：旧目录下所有已跟踪路径都已移走，且某个目标目录获得唯一最高的文件改名票数时，对侧在旧目录下的**新增**路径会跟随目录改名落到新目录；对 merge base 已有路径的修改，本来就由普通逐文件改名带到新路径。最高票平局属于目录改名分裂：新增路径以已解决的 stage 0 留在旧名，但合并停下让用户确认布局；可直接 `merge --continue` 提交该布局，也可 `merge --abort` 恢复旧 HEAD。
 
@@ -462,7 +462,7 @@ Merge aborted.
 
 initial pull into an unborn branch records initial pull.
 
-merge and pull ff-only print git's diverging advice.
+merge and pull ff-only print git's diverging advice，配置 `advice.diverging=false`（仓库/全局/系统配置或 `-c advice.diverging=false`）时抑制分叉提示块并保留 `fatal: Not possible to fast-forward, aborting.`（退出码 128）。
 
 merge --no-commit still fast-forwards.
 
@@ -476,7 +476,7 @@ merge --continue applies and clears a held MERGE_AUTOSTASH.
 
 内容冲突进度（`Auto-merging <path>`、`CONFLICT (content): Merge conflict in <path>`、`Automatic merge failed; fix conflicts and then commit the result.`）与 autostash 提示（`Created autostash: <oid>`、`When finished, apply stashed changes with `libra stash pop``）写到 stdout；`--json`/`-q` 抑制。
 
-`--no-commit` 允许无关的未暂存修改并原样保留；只有与本次合并实际重写路径重叠的修改才会被拒绝并列出路径。合并写入会跳过结果已与 HEAD 相同的路径，保留其 mtime 与无关工作树内容。
+仅重叠脏工作树检查已覆盖全部合并路径——普通提交型与 `--no-commit` 三方合并（`ort`/`recursive`/`resolve`）、`-s ours`、octopus、快进以及冲突合并 + `--abort`：与本次合并无关的未暂存修改原样保留（未变动路径保留字节与 mtime，`merge --abort` 同样保留），而与合并路径重叠的未暂存修改及已暂存索引改动在修改 HEAD/索引/工作树之前即以 Git 精确诊断拒绝（`error: Your local changes to the following files would be overwritten by merge:`、`Merge with strategy <strategy> failed.`，stdout 为空，且不附加 `--continue`/`--abort` 提示）。
 
 `-s resolve` 先输出 `Trying really trivial in-index merge...`；若每个路径至多一侧修改，则输出 `Wonderful.` 并以 `In-index merge` 完成，否则输出 `Nope.` 后继续普通三方合并。`-q` 与 `--json` 抑制这些诊断。
 
@@ -506,7 +506,11 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 重复 `-s` 链中某策略因本地工作树/未跟踪状态无法处理时，Libra 在下一个策略前输出 `Rewinding the tree to pristine...`；全部未处理时输出 `No merge strategy handled the merge.` 并以 **2** 退出，仓库不变。
 
-重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`）；同路径冲突保持无后缀标签。
+重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`），在 `merge.conflictStyle=diff3`/`zdiff3` 下亦统一为基准标记附加 `:<old>`（`||||||| <ancestor>:<old>`，覆盖改名冲突、`rename/rename(1to1)`、移位 D/F 改名冲突与 `AUTO_MERGE` 树）；同路径冲突保持无后缀标签。
+
+当重命名目标被对侧存活目录阻塞（`DestinationBlocked`，如 `sub/file` 改名为 `dir` 而对侧存在 `dir/file-in-the-way`）时，合并会消费 `sub/file`（不残留伪 `sub/file` 阶段或工作树文件），把三方合并结果写入移位路径 `dir~HEAD` 并输出 `Auto-merging dir~HEAD`，`status --short` 报告 `D  dir`、`DU dir/file-in-the-way`、`AU dir~HEAD` 且不再误报 `?? dir/`。
+
+链式 `DivergentRenames` 目标碰撞在增量与拍平遍历中均采用两阶段合并，避免覆盖丢失 stage-2（ours）内容行。
 
 `--squash` 写入 Git 风格 `SQUASH_MSG`：`Squashed commit of the following:` 后接目标侧各提交的 medium `show -s` 块（新到旧，使用作者身份/日期）；冲突 squash 在末尾追加 `# Conflicts:` 段，供随后普通 `commit` 使用。
 

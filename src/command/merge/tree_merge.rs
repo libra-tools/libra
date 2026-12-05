@@ -79,17 +79,19 @@ pub(crate) fn automatic_merge_tree(
     merged_items: &HashMap<PathBuf, MergeTreeEntry>,
     placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
     labels: &GitConflictLabels,
+    rename_labels: &HashMap<PathBuf, GitConflictLabels>,
     conflict_style: ConflictStyle,
 ) -> Result<ObjectHash, PullMergeError> {
     let mut items = merged_items.clone();
     for (path, kind, original) in placements {
+        let path_labels = rename_labels.get(path).unwrap_or(labels);
         let entry = if original.is_some() {
             match moved_file_content(kind) {
                 Some(entry) => entry,
-                None => automatic_conflict_entry(kind, labels, conflict_style)?,
+                None => automatic_conflict_entry(kind, path_labels, conflict_style)?,
             }
         } else {
-            automatic_conflict_entry(kind, labels, conflict_style)?
+            automatic_conflict_entry(kind, path_labels, conflict_style)?
         };
         items.insert(path.clone(), entry);
     }

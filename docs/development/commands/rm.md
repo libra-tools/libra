@@ -70,3 +70,5 @@ rm reads pathspecs from stdin and validates source flags.
 rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
 
 未合并路径：`rm` 移除全部 stage 0–3，跳过本地修改检查，工作树缺失时成功。
+
+- 2026-12-05（GAW-14 / #1038，Wave AA）：对齐 `--pathspec-from-file` / `--pathspec-file-nul` 的 Git 退出码 128 诊断（`'--pathspec-from-file' and pathspec arguments cannot be used together` 与 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`，消除重复 `fatal:`）、文件与 stdin 统一 16 MiB（`16777216` 字节）有界读取（超限返回 `LBR-IO-001` / 128 且零写入）、空 stdin/空文件零写入拒绝以及按行 C 引号记录解码（覆盖 `WC-12` / `TC-2678`）。

@@ -834,7 +834,7 @@ pub async fn collect_status_json_envelope_bounded(
         &mut scan_budget,
     )
     .await?;
-    reconcile_df_replaced_blocked_paths(&mut data);
+    reconcile_df_replaced_blocked_paths_with_budget(&mut data, &mut scan_budget);
 
     #[cfg(debug_assertions)]
     LAST_BOUNDED_STATUS_RETAINED_PATHS
@@ -1122,9 +1122,683 @@ fn collapse_io_blocked_by_path(events: &mut Vec<crate::command::status_probe::Io
     *events = collapsed;
 }
 
+fn reconcile_io_blocked_event(
+    path: &Path,
+    reason: crate::command::status_probe::IoBlockedReason,
+) -> crate::command::status_probe::IoBlockedEvent {
+    crate::command::status_probe::IoBlockedEvent {
+        path: path.to_path_buf(),
+        reason,
+        // Over-reporting conservatively by keeping the `?? dir/` marker:
+        // text formats still fail closed on any `io_blocked` entry (§B.6.0.1),
+        // while JSON keeps the partial result + `io_blocked[]`.
+        absorbed: true,
+    }
+}
+
+fn reconcile_io_blocked_reason(error: &io::Error) -> crate::command::status_probe::IoBlockedReason {
+    use crate::command::status_probe::IoBlockedReason;
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => IoBlockedReason::PermissionDenied,
+        io::ErrorKind::TimedOut => IoBlockedReason::IoTimeout,
+        _ => IoBlockedReason::IoError,
+    }
+}
+
+enum ReconcileDirVisibility {
+    HasVisibleFile,
+    Empty,
+    Blocked {
+        path: PathBuf,
+        reason: crate::command::status_probe::IoBlockedReason,
+    },
+    BudgetExhausted,
+}
+
+enum ReconcileDirOutcome {
+    Complete(Vec<PathBuf>),
+    RetainMarker,
+    Incomplete {
+        blocked: crate::command::status_probe::IoBlockedEvent,
+        budget_exhausted: bool,
+    },
+}
+
+fn display_dir_marker(rel: &Path) -> PathBuf {
+    let display = util::workdir_to_current(rel);
+    if display.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        display
+    } else {
+        let mut marker = display.into_os_string();
+        marker.push("/");
+        PathBuf::from(marker)
+    }
+}
+
+/// Bounded visibility probe for an unindexed subdirectory discovered while
+/// expanding a collapsed unmerged-ancestor directory marker. Uses the same
+/// bounded status I/O worker (`deadline_read_dir` / `deadline_dirent_kind` /
+/// `deadline_marker_probe`), bounded ignore context, and `ScanPathBudget` as
+/// `status_untracked`.
+fn unindexed_dir_visibility_bounded(
+    workdir: &Path,
+    rel_dir: &Path,
+    index_paths: &HashSet<PathBuf>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> ReconcileDirVisibility {
+    use crate::command::status_probe::IoBlockedReason;
+
+    let mut pending = vec![rel_dir.to_path_buf()];
+    let mut hit_any_cap = false;
+
+    while let Some(current_rel) = pending.pop() {
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            return ReconcileDirVisibility::BudgetExhausted;
+        }
+        let current_abs = workdir.join(&current_rel);
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut listing = match crate::command::status_io_worker::deadline_read_dir(
+            &current_abs,
+            dir_limit,
+            &progress,
+        ) {
+            Err(()) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: IoBlockedReason::IoTimeout,
+                };
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(Err(error)) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: reconcile_io_blocked_reason(&error),
+                };
+            }
+            Ok(Ok(listing)) => listing,
+        };
+        if listing.hit_cap {
+            hit_any_cap = true;
+        }
+        if listing.timed_out {
+            return ReconcileDirVisibility::Blocked {
+                path: current_rel,
+                reason: IoBlockedReason::IoTimeout,
+            };
+        }
+        if let Some((kind, raw_os)) = listing.error_kinds.first().copied() {
+            let source = crate::command::status_io_worker::io_from_wire(kind, raw_os);
+            return ReconcileDirVisibility::Blocked {
+                path: current_rel,
+                reason: reconcile_io_blocked_reason(&source),
+            };
+        }
+        let ignore = match util::directory_ignore_context_bounded(workdir, &current_abs) {
+            Ok(context) => context,
+            Err(error) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: reconcile_io_blocked_reason(&error),
+                };
+            }
+        };
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for dirent in listing.entries {
+            let name = crate::command::status_io_worker::dirent_os(&dirent.name);
+            if name == std::ffi::OsStr::new(util::ROOT_DIR)
+                || name == std::ffi::OsStr::new(util::GIT_DIR)
+            {
+                continue;
+            }
+            if !budget.try_visit() {
+                return ReconcileDirVisibility::BudgetExhausted;
+            }
+            let entry_rel = current_rel.join(&name);
+            let entry_abs = workdir.join(&entry_rel);
+            let file_type =
+                match crate::command::status_io_worker::deadline_dirent_kind(&entry_abs, &dirent) {
+                    Err(()) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: IoBlockedReason::IoTimeout,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: reconcile_io_blocked_reason(&error),
+                        };
+                    }
+                    Ok(Ok(kind)) => kind,
+                };
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if ignore.is_ignored(&entry_abs, true) {
+                    continue;
+                }
+                match crate::command::status_io_worker::deadline_marker_probe(&entry_abs) {
+                    Err(()) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: IoBlockedReason::IoTimeout,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: reconcile_io_blocked_reason(&error),
+                        };
+                    }
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => {}
+                }
+                if budget.is_bounded() && pending.len() >= budget.remaining_traversal() {
+                    budget.mark_exhausted();
+                    return ReconcileDirVisibility::BudgetExhausted;
+                }
+                pending.push(entry_rel);
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && !index_paths.contains(&entry_rel)
+                && !ignore.is_ignored(&entry_abs, false)
+            {
+                return ReconcileDirVisibility::HasVisibleFile;
+            }
+        }
+    }
+
+    if hit_any_cap {
+        budget.mark_exhausted();
+        return ReconcileDirVisibility::BudgetExhausted;
+    }
+    ReconcileDirVisibility::Empty
+}
+
+/// Iteratively expand an indexed directory marker (`root_rel`) via the bounded
+/// status I/O worker and `ScanPathBudget`. Any I/O error, deadline timeout, or
+/// traversal/retention budget exhaustion stops traversal and returns
+/// [`ReconcileDirOutcome::Incomplete`] so the caller retains `?? dir/` and
+/// records `io_blocked` instead of hiding untracked content.
+fn collect_untracked_under_indexed_dir_bounded(
+    workdir: &Path,
+    root_rel: &Path,
+    index_paths: &HashSet<PathBuf>,
+    index_ancestors: &HashSet<PathBuf>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> ReconcileDirOutcome {
+    use crate::command::status_probe::IoBlockedReason;
+
+    if budget.is_exhausted() || (budget.is_bounded() && budget.remaining_traversal() == 0) {
+        budget.mark_exhausted();
+        return ReconcileDirOutcome::Incomplete {
+            blocked: reconcile_io_blocked_event(root_rel, IoBlockedReason::IoError),
+            budget_exhausted: true,
+        };
+    }
+
+    let root_abs = workdir.join(root_rel);
+    match crate::command::status_io_worker::deadline_marker_probe(&root_abs) {
+        Err(()) => {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(root_rel, IoBlockedReason::IoTimeout),
+                budget_exhausted: false,
+            };
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return ReconcileDirOutcome::Complete(Vec::new());
+        }
+        Ok(Err(error)) => {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(root_rel, reconcile_io_blocked_reason(&error)),
+                budget_exhausted: false,
+            };
+        }
+        Ok(Ok(true)) => return ReconcileDirOutcome::RetainMarker,
+        Ok(Ok(false)) => {}
+    }
+
+    let mut out = Vec::new();
+    let mut pending = vec![root_rel.to_path_buf()];
+
+    while let Some(rel_dir) = pending.pop() {
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                budget_exhausted: true,
+            };
+        }
+        let abs_dir = workdir.join(&rel_dir);
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut listing = match crate::command::status_io_worker::deadline_read_dir(
+            &abs_dir, dir_limit, &progress,
+        ) {
+            Err(()) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoTimeout),
+                    budget_exhausted: false,
+                };
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(Err(error)) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(
+                        &rel_dir,
+                        reconcile_io_blocked_reason(&error),
+                    ),
+                    budget_exhausted: false,
+                };
+            }
+            Ok(Ok(listing)) => listing,
+        };
+        if listing.timed_out {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoTimeout),
+                budget_exhausted: false,
+            };
+        }
+        if let Some((kind, raw_os)) = listing.error_kinds.first().copied() {
+            let source = crate::command::status_io_worker::io_from_wire(kind, raw_os);
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, reconcile_io_blocked_reason(&source)),
+                budget_exhausted: false,
+            };
+        }
+        if listing.hit_cap {
+            budget.mark_exhausted();
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                budget_exhausted: true,
+            };
+        }
+
+        let ignore = match util::directory_ignore_context_bounded(workdir, &abs_dir) {
+            Ok(context) => context,
+            Err(error) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(
+                        &rel_dir,
+                        reconcile_io_blocked_reason(&error),
+                    ),
+                    budget_exhausted: false,
+                };
+            }
+        };
+
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for dirent in listing.entries {
+            let name = crate::command::status_io_worker::dirent_os(&dirent.name);
+            if name == std::ffi::OsStr::new(util::ROOT_DIR)
+                || name == std::ffi::OsStr::new(util::GIT_DIR)
+            {
+                continue;
+            }
+            if !budget.try_visit() {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                    budget_exhausted: true,
+                };
+            }
+            let rel = rel_dir.join(&name);
+            let abs = workdir.join(&rel);
+            let file_type =
+                match crate::command::status_io_worker::deadline_dirent_kind(&abs, &dirent) {
+                    Err(()) => {
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoTimeout),
+                            budget_exhausted: false,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(
+                                &rel,
+                                reconcile_io_blocked_reason(&error),
+                            ),
+                            budget_exhausted: false,
+                        };
+                    }
+                    Ok(Ok(kind)) => kind,
+                };
+
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if index_ancestors.contains(&rel) {
+                    match crate::command::status_io_worker::deadline_marker_probe(&abs) {
+                        Err(()) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    IoBlockedReason::IoTimeout,
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Ok(Err(error)) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    reconcile_io_blocked_reason(&error),
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Ok(true)) => {
+                            if !index_paths.contains(&rel) && !ignore.is_ignored(&abs, true) {
+                                if !budget.try_take() {
+                                    return ReconcileDirOutcome::Incomplete {
+                                        blocked: reconcile_io_blocked_event(
+                                            &rel,
+                                            IoBlockedReason::IoError,
+                                        ),
+                                        budget_exhausted: true,
+                                    };
+                                }
+                                out.push(display_dir_marker(&rel));
+                            }
+                            continue;
+                        }
+                        Ok(Ok(false)) => {}
+                    }
+                    if budget.is_bounded() && pending.len() >= budget.remaining_traversal() {
+                        budget.mark_exhausted();
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                            budget_exhausted: true,
+                        };
+                    }
+                    pending.push(rel);
+                } else {
+                    if index_paths.contains(&rel) || ignore.is_ignored(&abs, true) {
+                        continue;
+                    }
+                    match crate::command::status_io_worker::deadline_marker_probe(&abs) {
+                        Err(()) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    IoBlockedReason::IoTimeout,
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Ok(Err(error)) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    reconcile_io_blocked_reason(&error),
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Ok(true)) => {
+                            if !budget.try_take() {
+                                return ReconcileDirOutcome::Incomplete {
+                                    blocked: reconcile_io_blocked_event(
+                                        &rel,
+                                        IoBlockedReason::IoError,
+                                    ),
+                                    budget_exhausted: true,
+                                };
+                            }
+                            out.push(display_dir_marker(&rel));
+                            continue;
+                        }
+                        Ok(Ok(false)) => {}
+                    }
+                    match unindexed_dir_visibility_bounded(workdir, &rel, index_paths, budget) {
+                        ReconcileDirVisibility::HasVisibleFile => {
+                            if !budget.try_take() {
+                                return ReconcileDirOutcome::Incomplete {
+                                    blocked: reconcile_io_blocked_event(
+                                        &rel,
+                                        IoBlockedReason::IoError,
+                                    ),
+                                    budget_exhausted: true,
+                                };
+                            }
+                            out.push(display_dir_marker(&rel));
+                        }
+                        ReconcileDirVisibility::Empty => {}
+                        ReconcileDirVisibility::Blocked { path, reason } => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(&path, reason),
+                                budget_exhausted: false,
+                            };
+                        }
+                        ReconcileDirVisibility::BudgetExhausted => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                                budget_exhausted: true,
+                            };
+                        }
+                    }
+                }
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && !index_paths.contains(&rel)
+                && !ignore.is_ignored(&abs, false)
+            {
+                if !budget.try_take() {
+                    return ReconcileDirOutcome::Incomplete {
+                        blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                        budget_exhausted: true,
+                    };
+                }
+                out.push(util::workdir_to_current(&rel));
+            }
+        }
+    }
+
+    ReconcileDirOutcome::Complete(out)
+}
+
+/// Reconcile untracked directory markers (`dir/`) that contain only unmerged
+/// index entries (stages 1-3) and no genuinely untracked files (MP2-13 / #1007).
+///
+/// `TrackedPaths` builds its descendant table from stage-0 index entries only,
+/// so a directory whose sole index occupants are conflicted unmerged paths
+/// (such as `dir/file-in-the-way` during a D/F merge conflict) gets collapsed
+/// into an untracked `?? dir/` marker. Expand any such marker via the bounded
+/// status I/O worker against the full index (stages 0-3) and ignore rules so
+/// only genuinely untracked files or subdirectories inside it survive. When
+/// traversal cannot complete (I/O error, deadline timeout, or budget
+/// exhaustion), retain the original `?? dir/` marker and record `io_blocked`
+/// so untracked content is never silently hidden.
+fn reconcile_unmerged_untracked_dirs_with_budget(
+    data: &mut StatusData,
+    budget: &mut status_untracked::ScanPathBudget,
+) {
+    if data.unmerged.is_empty() || data.unstaged.new.is_empty() {
+        return;
+    }
+    let Ok(workdir) = util::try_working_dir() else {
+        return;
+    };
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
+        return;
+    };
+
+    let mut unmerged_ancestors: HashSet<PathBuf> = HashSet::new();
+    for entry in &data.unmerged {
+        let workdir_entry = current_to_workdir(&entry.path);
+        let mut cursor = workdir_entry.parent();
+        while let Some(parent) = cursor {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if !unmerged_ancestors.insert(parent.to_path_buf()) {
+                break;
+            }
+            cursor = parent.parent();
+        }
+    }
+    if unmerged_ancestors.is_empty() {
+        return;
+    }
+
+    let strip_dir_marker = |path: &Path| -> Option<PathBuf> {
+        let raw = path.as_os_str().as_encoded_bytes();
+        let trimmed = raw.strip_suffix(b"/")?;
+        if trimmed.is_empty() {
+            return None;
+        }
+        // SAFETY: `trimmed` is a prefix of `raw` split on the ASCII byte `'/'`.
+        let os = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(trimmed) };
+        Some(PathBuf::from(os))
+    };
+
+    let workdir_rel_from_marker = |path: &Path| -> Option<PathBuf> {
+        let dir_display = strip_dir_marker(path)?;
+        let workdir_rel = current_to_workdir(&dir_display);
+        if workdir_rel.as_os_str().is_empty()
+            || workdir_rel.is_absolute()
+            || workdir_rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(workdir_rel)
+    };
+
+    let needs_reconcile = data.unstaged.new.iter().any(|path| {
+        workdir_rel_from_marker(path).is_some_and(|dir| unmerged_ancestors.contains(&dir))
+    });
+    if !needs_reconcile {
+        return;
+    }
+
+    let _status_io_root = match crate::command::status_io_worker::begin_status_io_root_session() {
+        Ok(guard) => guard,
+        Err(error) => {
+            let reason = reconcile_io_blocked_reason(&error);
+            let mut new_io_blocked = Vec::new();
+            for path in &data.unstaged.new {
+                if let Some(workdir_rel) = workdir_rel_from_marker(path)
+                    && unmerged_ancestors.contains(&workdir_rel)
+                {
+                    new_io_blocked.push(reconcile_io_blocked_event(&workdir_rel, reason));
+                }
+            }
+            record_reconcile_io_blocked(data, new_io_blocked, budget);
+            return;
+        }
+    };
+    let _ignore_walk = util::begin_secure_ignore_walk();
+
+    // Build full index occupancy (stages 0-3) in workdir-relative paths.
+    let mut index_paths: HashSet<PathBuf> = HashSet::new();
+    let mut index_ancestors: HashSet<PathBuf> = HashSet::new();
+    for stage in 0..=3 {
+        for entry in index.tracked_entries(stage) {
+            let rel = crate::utils::index_path::native_path(Path::new(&entry.name));
+            let mut cursor = rel.parent();
+            while let Some(parent) = cursor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if !index_ancestors.insert(parent.to_path_buf()) {
+                    break;
+                }
+                cursor = parent.parent();
+            }
+            index_paths.insert(rel);
+        }
+    }
+
+    let mut replaced = Vec::with_capacity(data.unstaged.new.len());
+    let mut new_io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = Vec::new();
+    for path in data.unstaged.new.drain(..) {
+        if let Some(workdir_rel) = workdir_rel_from_marker(&path)
+            && unmerged_ancestors.contains(&workdir_rel)
+        {
+            // If the base scan already recorded an I/O block on this directory
+            // (or an ancestor/descendant), keep the original `?? dir/` marker
+            // without repeating a potentially slow/hanging probe.
+            let already_blocked = data.io_blocked.iter().any(|event| {
+                event.path == workdir_rel
+                    || event.path.starts_with(&workdir_rel)
+                    || workdir_rel.starts_with(&event.path)
+            });
+            if already_blocked {
+                replaced.push(path);
+                continue;
+            }
+            match collect_untracked_under_indexed_dir_bounded(
+                &workdir,
+                &workdir_rel,
+                &index_paths,
+                &index_ancestors,
+                budget,
+            ) {
+                ReconcileDirOutcome::Complete(entries) => {
+                    replaced.extend(entries);
+                }
+                ReconcileDirOutcome::RetainMarker => {
+                    replaced.push(path);
+                }
+                ReconcileDirOutcome::Incomplete {
+                    blocked,
+                    budget_exhausted,
+                } => {
+                    if budget_exhausted {
+                        budget.mark_exhausted();
+                    }
+                    replaced.push(path);
+                    new_io_blocked.push(blocked);
+                }
+            }
+            continue;
+        }
+        replaced.push(path);
+    }
+    replaced.sort_by_key(|path| raw_path_sort_key(path));
+    replaced.dedup();
+    data.unstaged.new = replaced;
+    record_reconcile_io_blocked(data, new_io_blocked, budget);
+}
+
+fn record_reconcile_io_blocked(
+    data: &mut StatusData,
+    new_io_blocked: Vec<crate::command::status_probe::IoBlockedEvent>,
+    budget: &status_untracked::ScanPathBudget,
+) {
+    if !new_io_blocked.is_empty() {
+        data.base_scan_blocked = true;
+        data.io_blocked.extend(new_io_blocked);
+        data.io_blocked
+            .sort_by_key(|event| raw_path_sort_key(&event.path));
+        collapse_io_blocked_by_path(&mut data.io_blocked);
+        for event in &data.io_blocked {
+            let (reason, code) = io_blocked_reason_and_code(event.reason);
+            data.warnings.push(StatusWarning {
+                code,
+                message: format!(
+                    "cannot inspect '{}': {reason}",
+                    quote_pathname(&event.path, data.quote_path)
+                ),
+                source: code.source(),
+            });
+        }
+        let mut seen: HashSet<(StatusWarningCode, StatusWarningSource, String)> = HashSet::new();
+        data.warnings
+            .retain(|warning| seen.insert((warning.code, warning.source, warning.message.clone())));
+    } else if budget.is_exhausted() {
+        data.base_scan_blocked = true;
+    }
+}
+
 /// Reconcile `ENOTDIR` (`NotADirectory`) `io_blocked` events caused by a
 /// tracked directory being replaced by a regular file in the working tree
-/// (`CSR-13`, #714).
+/// (`CSR-13`, #714), then reconcile collapsed unmerged directory markers.
 ///
 /// When `dir/file` is tracked in the index and the user replaces directory
 /// `dir/` with a regular file `dir`, `lstat("dir/file")` fails with `ENOTDIR`.
@@ -1133,13 +1807,32 @@ fn collapse_io_blocked_by_path(events: &mut Vec<crate::command::status_probe::Io
 /// (`?? dir`). Reconciling here keeps `status` aligned with Git without
 /// relaxing fail-closed handling for genuine permission/timeout/I/O failures.
 fn reconcile_df_replaced_blocked_paths(data: &mut StatusData) {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    reconcile_df_replaced_blocked_paths_with_budget(data, &mut budget);
+}
+
+fn reconcile_df_replaced_blocked_paths_with_budget(
+    data: &mut StatusData,
+    budget: &mut status_untracked::ScanPathBudget,
+) {
+    reconcile_enotdir_replaced_blocked_paths(data, budget);
+    reconcile_unmerged_untracked_dirs_with_budget(data, budget);
+}
+
+fn reconcile_enotdir_replaced_blocked_paths(
+    data: &mut StatusData,
+    budget: &status_untracked::ScanPathBudget,
+) {
     if data.io_blocked.is_empty() {
         return;
     }
     let Ok(workdir) = util::try_working_dir() else {
         return;
     };
-    let Ok(index) = Index::load(path::index()) else {
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
         return;
     };
 
@@ -1186,7 +1879,7 @@ fn reconcile_df_replaced_blocked_paths(data: &mut StatusData) {
             .warnings
             .iter()
             .any(|warning| warning.code == StatusWarningCode::WorktreeBudgetExceeded);
-        if !has_budget_warning {
+        if !has_budget_warning && !budget.is_exhausted() {
             data.base_scan_blocked = false;
         }
         data.rename_scan_blocked = data.warnings.iter().any(|warning| {
@@ -3767,5 +4460,262 @@ mod tests {
             Some(1_000),
             "2000 total renames capped at 1000 must report omitted_count.renames = 1000"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_unmerged_untracked_dirs_test {
+    use git_internal::internal::index::IndexEntry;
+    use serial_test::serial;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::{
+        command::{
+            status_probe::IoBlockedReason,
+            unmerged::{UnmergedEntry, UnmergedStage},
+        },
+        utils::test::ChangeDirGuard,
+    };
+
+    fn make_unmerged_dir_fixture() -> (tempfile::TempDir, StatusData) {
+        let repo = tempdir().expect("temp repo");
+        std::fs::create_dir_all(repo.path().join(".libra/objects")).expect("objects dir");
+        std::fs::write(repo.path().join(".libra/libra.db"), b"").expect("db marker");
+        std::fs::create_dir_all(repo.path().join("dir")).expect("create dir");
+        std::fs::write(repo.path().join("dir/file-in-the-way"), b"conflict\n")
+            .expect("write file-in-the-way");
+
+        let hash = crate::command::calc_file_blob_hash(repo.path().join("dir/file-in-the-way"))
+            .expect("hash file-in-the-way");
+        let mut index = Index::new();
+        for stage in [1u8, 3u8] {
+            let mut entry = IndexEntry::new_from_blob("dir/file-in-the-way".to_string(), hash, 0);
+            entry.flags.stage = stage;
+            index.add(entry);
+        }
+        index
+            .save(repo.path().join(".libra/index"))
+            .expect("save index");
+
+        let stage = UnmergedStage {
+            mode: 0o100644,
+            hash,
+        };
+        let data = StatusData {
+            head: Head::Branch("main".to_string()),
+            head_oid: None,
+            has_commits: true,
+            staged: Changes::default(),
+            unstaged: Changes {
+                new: vec![PathBuf::from("dir/")],
+                modified: Vec::new(),
+                deleted: Vec::new(),
+                renamed: Vec::new(),
+            },
+            intent_to_add: Vec::new(),
+            unmerged: vec![UnmergedEntry::new(
+                PathBuf::from("dir/file-in-the-way"),
+                [Some(stage), None, Some(stage)],
+            )],
+            ignored_files: Vec::new(),
+            stash_count: None,
+            upstream: None,
+            merge_state: None,
+            sequence_notice: None,
+            sparse_view_active: false,
+            porcelain_v2: None,
+            staged_rename_details: HashMap::new(),
+            unstaged_rename_details: HashMap::new(),
+            warnings: Vec::new(),
+            quote_path: true,
+            io_blocked: Vec::new(),
+            sort_base: PathBuf::new(),
+            mode_fix_candidates: Vec::new(),
+            rename_scan_blocked: false,
+            base_scan_blocked: false,
+        };
+        (repo, data)
+    }
+
+    #[test]
+    #[serial(cwd, env)]
+    fn clean_unmerged_only_dir_drops_marker_and_expands_real_untracked_files() {
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+        assert!(
+            data.unstaged.new.is_empty(),
+            "clean unmerged-only dir/ must drop bogus marker: {:?}",
+            data.unstaged.new
+        );
+        assert!(data.io_blocked.is_empty(), "{:?}", data.io_blocked);
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert!(!data.base_scan_blocked);
+
+        // Adding concrete untracked and ignored files replaces `dir/` with only
+        // the unignored untracked paths.
+        std::fs::write(repo.path().join(".gitignore"), "*.log\n").expect("write .gitignore");
+        std::fs::write(repo.path().join("dir/extra.txt"), b"untracked\n").expect("extra");
+        std::fs::write(repo.path().join("dir/ignored.log"), b"ignored\n").expect("ignored");
+        std::fs::create_dir_all(repo.path().join("dir/sub")).expect("mkdir sub");
+        std::fs::write(repo.path().join("dir/sub/nested.txt"), b"nested\n").expect("nested");
+
+        data.unstaged.new = vec![PathBuf::from("dir/")];
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/extra.txt"), PathBuf::from("dir/sub/")],
+            "reconciliation must emit concrete untracked paths without bogus dir/"
+        );
+        assert!(data.io_blocked.is_empty(), "{:?}", data.io_blocked);
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert!(!data.base_scan_blocked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(cwd, env)]
+    fn unreadable_subdir_retains_marker_and_records_io_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodRestore(PathBuf);
+        impl Drop for ChmodRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        let locked = repo.path().join("dir/locked");
+        std::fs::create_dir_all(&locked).expect("create locked subdir");
+        std::fs::write(locked.join("hidden.txt"), b"must not vanish\n").expect("write hidden");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let _restore = ChmodRestore(locked);
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "incomplete reconciliation must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked.iter().any(|event| {
+                event.path == Path::new("dir/locked")
+                    && event.reason == IoBlockedReason::PermissionDenied
+            }),
+            "expected permission_denied io_blocked for dir/locked, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreePermissionDenied
+                    && warning.message.contains("dir/locked")
+            }),
+            "expected matching permission_denied warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
+    }
+
+    #[test]
+    #[serial(cwd, env)]
+    fn bounded_budget_exhaustion_retains_marker_and_records_io_blocked() {
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        for i in 0..10 {
+            std::fs::write(
+                repo.path().join(format!("dir/extra_{i:02}.txt")),
+                format!("payload {i}\n"),
+            )
+            .expect("write extra");
+        }
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::bounded(3);
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert!(budget.is_exhausted(), "budget must be marked exhausted");
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "budget exhaustion must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked
+                .iter()
+                .any(|event| event.path == Path::new("dir")
+                    && event.reason == IoBlockedReason::IoError),
+            "expected io_blocked for dir on budget exhaustion, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreeReadFailed
+                    && warning.message.contains("dir")
+            }),
+            "expected matching worktree_read_failed warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[serial(cwd, env)]
+    fn worker_readdir_timeout_retains_marker_and_records_io_blocked() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized test (`#[serial(cwd, env)]`).
+                unsafe {
+                    std::env::remove_var(crate::utils::pager::LIBRA_TEST_ENV);
+                    std::env::remove_var("LIBRA_TEST_READDIR_ITER_ERROR_DIR");
+                    std::env::remove_var("LIBRA_TEST_READDIR_ITER_ERROR_KIND");
+                }
+            }
+        }
+
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        std::fs::write(repo.path().join("dir/extra.txt"), b"untracked\n").expect("write extra");
+        let _guard = ChangeDirGuard::new(repo.path());
+        // SAFETY: serialized test (`#[serial(cwd, env)]`).
+        unsafe {
+            std::env::set_var(crate::utils::pager::LIBRA_TEST_ENV, "1");
+            std::env::set_var("LIBRA_TEST_READDIR_ITER_ERROR_DIR", "dir");
+            std::env::set_var("LIBRA_TEST_READDIR_ITER_ERROR_KIND", "timedout");
+        }
+        let _env = EnvGuard;
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "worker read_dir timeout must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked.iter().any(|event| {
+                event.path == Path::new("dir") && event.reason == IoBlockedReason::IoTimeout
+            }),
+            "expected io_timeout io_blocked for dir, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreeIoTimeout
+                    && warning.message.contains("cannot inspect 'dir': io_timeout")
+            }),
+            "expected matching io_timeout warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
     }
 }

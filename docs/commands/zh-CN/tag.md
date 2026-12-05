@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [--create-reflog | --no-create-reflog] [-s | -u <key-id>]
+libra tag [<name> [<object>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [--create-reflog | --no-create-reflog] [-s | -u <key-id>]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -15,7 +15,7 @@ libra tag -d [<name>...]
 
 `libra tag` 管理轻量标签和附注标签。轻量标签只是指向对象（通常是提交）的具名指针，而附注标签会存储带有消息、打标签者身份和时间戳的完整标签对象。
 
-不带参数（或带 `-l`）时，命令列出所有标签。给出名称时，它会在 HEAD 处创建新标签；同时给出 `<commit>` 时则在该对象上创建（`libra tag v1.0 HEAD~1`）。`<commit>` 接受任意 commit-ish——分支、提交 id、`HEAD~2` 之类的表达式或另一个标签——并与 Git 一样**不 peel** 地记录：给出附注标签名时，新标签指向该标签对象——附注或签名标签由此成为嵌套标签（标签的标签），轻量标签则只是该标签对象的另一个名字。若要标记附注标签所指的提交，用 `<tag>^{}`（`libra tag v1.0-commit 'v1.0^{}'`）。解析到 tree 或 blob 的目标会被拒绝（Libra 目前无法传输 tree / blob 的标签）。给出 `<commit>` 时不读取 HEAD，因此在未诞生的分支上也能打标签。目标在读取 `-F` 文件、打开编辑器以及写入任何标签引用或标签对象之前解析，无效目标不会留下新的标签引用或标签对象。添加 `-a`/`--annotate`、`-m <message>` 或 `-F <file>`（从文件或 `-` 表示 stdin 读取消息）会创建附注标签，而不是轻量标签；单独使用 `-a` 会打开编辑器，`-e`/`--edit` 在编辑器中撰写消息（有 `-m`/`-F` 时预填）。与 `-d`/`-l`/`-v` 组合时，`-a` 为用法错误。`-f` 标志允许覆盖同名已有标签。
+不带参数（或带 `-l`）时，命令列出所有标签。给出名称时，它会在 HEAD 处创建新标签；同时给出 `<object>` 时则在该对象上创建（`libra tag v1.0 HEAD~1`、`libra tag tree-tag HEAD^{tree}`、`libra tag blob-tag HEAD:README.md`）。`<object>` 接受任意 commit、tree、blob 或另一个标签（含指向 tree/blob 的标签），并与 Git 一样**不 peel** 地记录：给出附注标签名时，新标签指向该标签对象（附注或签名标签由此成为嵌套标签，轻量标签则只是该标签对象的另一个名字）；对非提交对象创建的附注/签名标签会记录 `type blob` 或 `type tree` 头（启用标签 reflog 时记录 Git 风格 `tagging <7-hex> (blob/tree object)`）。若要标记附注标签所指的目标对象，用 `<tag>^{}`（`libra tag v1.0-commit 'v1.0^{}'`）。给出 `<object>` 时不读取 HEAD，因此在未诞生的分支上也能打标签。目标在读取 `-F` 文件、打开编辑器以及写入任何标签引用或标签对象之前解析并校验标签链完整无环，无效或损坏目标不会留下新的标签引用或标签对象。添加 `-a`/`--annotate`、`-m <message>` 或 `-F <file>`（从文件或 `-` 表示 stdin 读取消息）会创建附注标签，而不是轻量标签；单独使用 `-a` 会打开编辑器，`-e`/`--edit` 在编辑器中撰写消息（有 `-m`/`-F` 时预填）。与 `-d`/`-l`/`-v` 组合时，`-a` 为用法错误。`-f` 标志允许覆盖同名已有标签。
 
 标签引用与分支引用一起存储在 SQLite 数据库中，提供相同的事务保证。当启用标签 reflog（`--create-reflog`、`core.logAllRefUpdates=always`，或更新已有 reflog 的标签）时，`refs/tags/<name>` 的 reflog 行与标签引用在同一数据库事务内原子写入（不存在平面文件 `.git/logs/refs/tags/<name>`；可用 `libra reflog show refs/tags/<name>` 查看）。与 Git 的有意差异：使用 `libra reflog expire --expire=all refs/tags/<name>` 清空标签 reflog 后，SQLite 中不保留空的日志文件标记行，因此后续不带 `--create-reflog` 且未配置 `core.logAllRefUpdates=always` 的 `libra tag -f` 不会自动再写入 reflog。若需降级到不支持在 `reflog show` 中读取附注标签 OID 的旧版 Libra，请先执行 `libra reflog expire --expire=all refs/tags/<name>`（注意：这会删除标签 reflog 历史）。
 
@@ -26,7 +26,7 @@ libra tag -d [<name>...]
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
 | | `<name>` / `<pattern>...` | 位置参数（可选） | 创建、删除或验证时的标签名；列表模式下为一个或多个 glob 模式（给出多个模式时取并集，命中任一模式即列出）。创建时按 Git `check-ref-format` 规则校验标签名（非空、不得以 `-` 开头、不得为 `HEAD`，且 `refs/tags/<name>` 合法），该校验先于目标解析、读文件、启动编辑器或写入任何对象 |
-| | `<commit>` | 位置参数（可选） | 新标签指向的对象（默认 HEAD）：任意 commit-ish，不 peel 地记录——给出附注标签名时新标签指向该标签对象（要其提交用 `<tag>^{}`）；解析到 tree / blob 的目标被拒绝。只在创建标签时有效；创建模式超过两个位置参数时报错 `too many arguments` |
+| | `<object>` | 位置参数（可选） | 新标签指向的对象（默认 HEAD）：任意 commit、tree、blob 或 tag（含指向 tree/blob 的标签），不 peel 地记录——给出附注标签名时新标签指向该标签对象（要其解引目标用 `<tag>^{}`）。只在创建标签时有效；创建模式超过两个位置参数时报错 `too many arguments` |
 | `-l` | `--list` | | 列出匹配可选 `<pattern>...` 的标签（可重复给出；多个模式取并集） |
 | `-d` | `--delete` | | 删除零个或多个具名标签（在单次原子批处理中删除全部已找到的标签；零个名字时成功且无输出；缺失名字逐个报 `error: tag '<name>' not found.` 并退出 1，不阻止其余已找到标签的删除；重复的已有标签名会以退出 1 拒绝整批且一个都不删） |
 | `-a` | `--annotate` | | 创建附注标签。单独使用时打开编辑器（清理后为空则中止且不写 ref）。与 `-m`/`-F`/`-e` 组合时创建附注标签；与 `-d`/`-l`/`-v` 组合为用法错误。 |
@@ -221,7 +221,7 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 功能 | Git | Libra | jj |
 |---------|-----|-------|----|
 | 创建轻量标签 | `git tag <name>` | `libra tag <name>` | `jj tag create <name>` |
-| 在指定提交上打标签 | `git tag <name> <commit>` | `libra tag <name> <commit>`（不 peel；tree / blob 目标被拒绝） | `jj tag set <name> -r <rev>` |
+| 在指定对象上打标签 | `git tag <name> <object>` | `libra tag <name> <object>`（不 peel；支持 commit、tree、blob 与嵌套标签） | `jj tag set <name> -r <rev>` |
 | 创建附注标签 | `git tag -a -m "msg" <name>` | `libra tag -a -m "msg" <name>`（或 `-m` / `-F` / `-e`） | 不支持（仅轻量） |
 | 从文件读取附注消息 | `git tag -F <file> <name>` | `libra tag -F <file> <name>`（`-` 表示 stdin） | N/A |
 | 编辑器编辑消息 | `git tag -e <name>`（配合 `-a`/`-m`/`-F`） | `libra tag -a <name>` 或 `libra tag -e <name>`（撰写附注消息；`-m`/`-F` 预填） | N/A |
@@ -240,8 +240,7 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 |----------|-----------|------|
 | 标签已存在 | `LBR-CONFLICT-002` | "delete it first with 'libra tag -d <name>'." |
 | HEAD 没有可打标签的提交 | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
-| `<commit>` 无法解析（名字不存在、短 id 有歧义，或完整 id 对应的对象不存在）："Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits."（退出码 129；Git 退出 128——名字不存在时文案相同，短 id 歧义时先列出候选再给同一行，完整 id 对应的对象不存在时则在之后以 `cannot update ref … nonexistent object` 或 `bad object type.` 失败） |
-| `<commit>` 解析到 tree 或 blob："cannot tag '<commit>': it resolves to a tree object, not a commit"（或 `blob`） | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged"（退出码 129） |
+| `<object>` 无法解析（名字不存在、短 id 有歧义，或完整 id 对应的对象不存在）："Failed to resolve '<object>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits."（退出码 129；Git 退出 128——名字不存在时文案相同，短 id 歧义时先列出候选再给同一行，完整 id 对应的对象不存在时则在之后以 `cannot update ref … nonexistent object` 或 `bad object type.` 失败） |
 | 验证失败（`error: tag '<name>' not found.`、`error: tag '<name>' is not an annotated tag`、`error: tag '<name>' is not signed` 或 `error: tag '<name>' has a bad signature`） | `LBR-CLI-003`（缺失/非附注/未签名）或 `LBR-CONFLICT-002`（坏签名） | --（退出码 1；按顺序继续验证其余名字并在 `details.verified` / `details.failed` 中汇总） |
 | 创建模式超过两个位置参数（`libra tag a b c`）："too many arguments" | `LBR-CLI-002` | --（`fatal: too many arguments`，退出码 129；Git 退出码 128） |
 | `<commit>` 经由未诞生的 HEAD（`HEAD`、`@`、`HEAD~1`）："Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD."（退出码 128，与 Git 相同） |

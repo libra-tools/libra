@@ -759,6 +759,105 @@ fn try_get_paths_full(path: Option<PathBuf>) -> Result<(PathBuf, PathBuf, PathBu
     try_get_paths_full_with_storage_lookup(path, false)
 }
 
+/// Ceiling directories parsed from `GIT_CEILING_DIRECTORIES` (matching Git's
+/// `setup.c:setup_git_directory_gently`). Upward repository discovery stops
+/// before inspecting the longest strict-ancestor ceiling directory of the
+/// starting path.
+#[derive(Debug, Default)]
+pub struct DiscoveryCeiling {
+    canonical_stop: Option<PathBuf>,
+    lexical_stop: Option<PathBuf>,
+}
+
+impl DiscoveryCeiling {
+    /// Build a ceiling matcher for upward discovery starting at `orig`, reading
+    /// `GIT_CEILING_DIRECTORIES` from the environment.
+    pub fn for_start(orig: &Path) -> Self {
+        let physical = canonicalize_deepest_existing(orig).unwrap_or_else(|_| orig.to_path_buf());
+        Self::from_env_for_paths(orig, &physical)
+    }
+
+    fn from_env_for_paths(orig: &Path, physical: &Path) -> Self {
+        let Some(raw) = env::var_os("GIT_CEILING_DIRECTORIES") else {
+            return Self::default();
+        };
+        Self::from_raw_value(&raw, orig, physical)
+    }
+
+    fn from_raw_value(raw: &OsStr, orig: &Path, physical: &Path) -> Self {
+        if raw.is_empty() {
+            return Self::default();
+        }
+        let orig_norm = normalize_lexical_path(orig);
+        let physical_norm = normalize_lexical_path(physical);
+        let mut canonical_stop: Option<PathBuf> = None;
+        let mut lexical_stop: Option<PathBuf> = None;
+        let mut resolve_symlinks = true;
+
+        let update_longest = |slot: &mut Option<PathBuf>, candidate: PathBuf, target: &Path| {
+            if candidate != target && target.starts_with(&candidate) {
+                let candidate_depth = candidate.components().count();
+                let replace = slot
+                    .as_ref()
+                    .is_none_or(|prev| candidate_depth > prev.components().count());
+                if replace {
+                    *slot = Some(candidate);
+                }
+            }
+        };
+
+        for entry in env::split_paths(raw) {
+            if entry.as_os_str().is_empty() {
+                // Git's `GIT_CEILING_DIRECTORIES` empty-entry cutoff: entries
+                // after an empty element are not symlink-resolved.
+                resolve_symlinks = false;
+                continue;
+            }
+            if !entry.is_absolute() {
+                continue;
+            }
+            let normalized = normalize_lexical_path(&entry);
+            if resolve_symlinks {
+                if let Ok(resolved) = canonicalize_deepest_existing(&normalized) {
+                    let resolved = normalize_lexical_path(&resolved);
+                    update_longest(&mut canonical_stop, resolved, &physical_norm);
+                }
+                update_longest(&mut lexical_stop, normalized, &orig_norm);
+            } else {
+                update_longest(&mut lexical_stop, normalized, &orig_norm);
+            }
+        }
+
+        Self {
+            canonical_stop,
+            lexical_stop,
+        }
+    }
+
+    /// Returns `true` when upward traversal has stepped into (or above) a
+    /// strict-ancestor ceiling directory and must stop before inspecting it.
+    pub fn is_reached(&self, candidate: &Path) -> bool {
+        if self.canonical_stop.is_none() && self.lexical_stop.is_none() {
+            return false;
+        }
+        if let Some(stop) = &self.lexical_stop {
+            let norm = normalize_lexical_path(candidate);
+            if norm == *stop || stop.starts_with(&norm) {
+                return true;
+            }
+        }
+        if let Some(stop) = &self.canonical_stop
+            && let Ok(resolved) = canonicalize_deepest_existing(candidate)
+        {
+            let norm = normalize_lexical_path(&resolved);
+            if norm == *stop || stop.starts_with(&norm) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Only the storage-only API permits an explicitly supplied metadata root.
 /// Discovery for commands must not climb out of an internal workspace into
 /// common storage and accidentally bind to the main worktree.
@@ -787,9 +886,10 @@ fn try_get_paths_full_with_storage_lookup(
         (ancestor.file_name() == Some(OsStr::new(ROOT_DIR)) && !is_global_libra_home(ancestor))
             || managed_common_ancestor(ancestor).is_some()
     }) {
-        path = physical;
+        path = physical.clone();
     }
     let orig = path.clone();
+    let ceiling = DiscoveryCeiling::from_env_for_paths(&orig, &physical);
     let mut skipped_home = None;
 
     loop {
@@ -895,7 +995,7 @@ fn try_get_paths_full_with_storage_lookup(
             return Ok((path.clone(), path.clone(), path.clone()));
         }
 
-        if !path.pop() {
+        if !path.pop() || ceiling.is_reached(&path) {
             return Err(match skipped_home {
                 Some(home) => io::Error::new(
                     io::ErrorKind::NotFound,
@@ -9304,6 +9404,106 @@ mod test {
         })
         .await;
         assert_eq!(final_clean, Some(workdir.join("clean-persisted.ignore")));
+    }
+
+    #[test]
+    #[serial_test::serial(cwd, env)]
+    fn git_ceiling_directories_stops_upward_discovery() {
+        struct CeilingGuard(Option<std::ffi::OsString>);
+        impl CeilingGuard {
+            fn set(value: &std::ffi::OsStr) -> Self {
+                let prev = env::var_os("GIT_CEILING_DIRECTORIES");
+                // SAFETY: test holds #[serial_test::serial(cwd, env)].
+                unsafe { env::set_var("GIT_CEILING_DIRECTORIES", value) };
+                Self(prev)
+            }
+        }
+        impl Drop for CeilingGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    // SAFETY: test holds #[serial_test::serial(cwd, env)].
+                    Some(prev) => unsafe { env::set_var("GIT_CEILING_DIRECTORIES", prev) },
+                    None => unsafe { env::remove_var("GIT_CEILING_DIRECTORIES") },
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        let dot_libra = repo.join(ROOT_DIR);
+        fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        fs::write(dot_libra.join(DATABASE), b"").expect("seed db marker");
+
+        let ceiling_dir = repo.join("test-outside");
+        let nested = ceiling_dir.join("non/git");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+
+        // Without ceiling, nested directory discovers the parent repo.
+        assert!(
+            try_get_storage_path(Some(nested.clone())).is_ok(),
+            "nested dir should discover parent repo without ceiling"
+        );
+
+        // Strict-ancestor ceiling stops upward discovery before reaching parent `.libra`.
+        {
+            let _guard = CeilingGuard::set(ceiling_dir.as_os_str());
+            let err = try_get_storage_path(Some(nested.clone()))
+                .expect_err("strict-ancestor ceiling must block parent repo discovery");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+            // Starting AT the ceiling directory itself does NOT stop discovery (Git parity).
+            assert!(
+                try_get_storage_path(Some(ceiling_dir.clone())).is_ok(),
+                "starting at the ceiling directory itself must still discover parent repo"
+            );
+        }
+
+        // Multiple entries with trailing slash and nonexistent prefix still match.
+        {
+            let mut joined = std::ffi::OsString::from("/nonexistent-ceiling-path");
+            #[cfg(unix)]
+            joined.push(":");
+            #[cfg(windows)]
+            joined.push(";");
+            joined.push(ceiling_dir.as_os_str());
+            joined.push(std::path::MAIN_SEPARATOR_STR);
+            let _guard = CeilingGuard::set(&joined);
+            let err = try_get_storage_path(Some(nested.clone()))
+                .expect_err("multi-entry ceiling with trailing slash must block discovery");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+
+        // Relative ceiling entries are ignored (matching Git).
+        {
+            let _guard = CeilingGuard::set(OsStr::new("relative/ceiling"));
+            assert!(
+                try_get_storage_path(Some(nested.clone())).is_ok(),
+                "relative ceiling entry must be ignored"
+            );
+        }
+
+        // Symlink ceiling before empty entry is resolved; after empty entry is not.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link-outside");
+            std::os::unix::fs::symlink(&ceiling_dir, &link).expect("symlink ceiling");
+
+            {
+                let _guard = CeilingGuard::set(link.as_os_str());
+                let err = try_get_storage_path(Some(nested.clone()))
+                    .expect_err("symlink ceiling before empty entry must resolve and block");
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+            {
+                let mut raw = std::ffi::OsString::from(":");
+                raw.push(link.as_os_str());
+                let _guard = CeilingGuard::set(&raw);
+                assert!(
+                    try_get_storage_path(Some(nested.clone())).is_ok(),
+                    "symlink ceiling after empty entry must not resolve symlinks"
+                );
+            }
+        }
     }
 }
 

@@ -308,6 +308,8 @@ async fn test_show_non_quiet_uses_forced_pager() {
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempfile::tempdir().expect("failed to create missing-bin dir");
     let _path = ScopedEnvVar::set("PATH", missing_bin_dir.path());
+    let _git_pager = ScopedEnvVar::unset("GIT_PAGER");
+    let _env_pager = ScopedEnvVar::unset("PAGER");
     let _pager = ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
     let args = ShowArgs {
@@ -321,7 +323,7 @@ async fn test_show_non_quiet_uses_forced_pager() {
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
         no_show_signature: false,
         no_expand_tabs: false,
@@ -398,7 +400,7 @@ async fn test_show_quiet_still_validates_patch_generation() {
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
         no_show_signature: false,
         no_expand_tabs: false,
@@ -476,7 +478,7 @@ async fn test_show_quiet_stat_succeeds_with_missing_blob_like_human_path() {
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
         no_show_signature: false,
         no_expand_tabs: false,
@@ -967,7 +969,7 @@ async fn test_show_execute_safe_bad_ref_returns_cli_error() {
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
         no_show_signature: false,
         no_expand_tabs: false,
@@ -1035,7 +1037,7 @@ async fn test_show_execute_safe_bad_rev_path_returns_cli_error() {
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
         no_show_signature: false,
         no_expand_tabs: false,
@@ -2552,4 +2554,331 @@ fn pretty_format_has_no_trailing_newline() {
     let out = run_libra_command(&["show", "-s", "--pretty=format:%s", "HEAD"], repo.path());
     assert_cli_success(&out, "show -s --pretty=format:%s HEAD");
     assert_eq!(out.stdout, b"only subject");
+}
+
+// ============================================================================
+// LSD-04 (#857 / TC-1302 / t4065#7): `show --patience --anchored=<text>`
+// ============================================================================
+
+#[test]
+fn show_patience_anchored_matches_git_tc1302() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    super::init_repo_via_cli(p);
+    super::configure_identity_via_cli(p);
+
+    // Commit 1 (root): create `f` with a/b/c and `other` with x/y/z.
+    fs::write(p.join("f"), "a\nb\nc\n").expect("write f v1");
+    fs::write(p.join("other"), "x\ny\nz\n").expect("write other v1");
+    assert_cli_success(&run_libra_command(&["add", "f", "other"], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], p),
+        "commit v1",
+    );
+
+    // Commit 2: move `c` before `a/b` (reproducing t/t4065-diff-anchored.sh#7).
+    fs::write(p.join("f"), "c\na\nb\n").expect("write f v2");
+    fs::write(p.join("other"), "z\nx\ny\n").expect("write other v2");
+    assert_cli_success(&run_libra_command(&["add", "f", "other"], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "move c", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // Plain `show` does NOT anchor on `c`, so `+c` / `-c` is emitted (no `+a`).
+    let plain = run_libra_command(&["show", "--format=", "HEAD", "--", "f"], p);
+    assert_cli_success(&plain, "plain show");
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_text.contains("\n+c\n") && !plain_text.contains("\n+a\n"),
+        "expected plain diff to move c, got:\n{plain_text}"
+    );
+
+    // AC1: `show --patience --anchored=c` anchors on `c`, emitting `-a/-b/ c/+a/+b`.
+    let anchored = run_libra_command(
+        &["show", "--format=", "--patience", "--anchored=c", "HEAD"],
+        p,
+    );
+    assert_cli_success(&anchored, "show --patience --anchored=c");
+    let anchored_text = String::from_utf8_lossy(&anchored.stdout);
+    assert!(
+        anchored_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "TC-1302 expected anchored patience diff containing +a, got:\n{anchored_text}"
+    );
+
+    // AC2: repeatable `--anchored` anchors both `f` (on `c`) and `other` (on `z`).
+    let multi = run_libra_command(
+        &[
+            "show",
+            "--format=",
+            "--patience",
+            "--anchored=c",
+            "--anchored=z",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&multi, "show repeated --anchored");
+    let multi_text = String::from_utf8_lossy(&multi.stdout);
+    assert!(
+        multi_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "repeated --anchored should anchor f on c:\n{multi_text}"
+    );
+    assert!(
+        multi_text.contains("\n-x\n-y\n z\n+x\n+y\n"),
+        "repeated --anchored should anchor other on z:\n{multi_text}"
+    );
+
+    // AC3: pathspec-filtered `show --patience --anchored=c HEAD -- f` filters to `f`
+    // while preserving anchored patience hunks.
+    let pathspec = run_libra_command(
+        &[
+            "show",
+            "--format=",
+            "--patience",
+            "--anchored=c",
+            "HEAD",
+            "--",
+            "f",
+        ],
+        p,
+    );
+    assert_cli_success(&pathspec, "show --patience --anchored=c HEAD -- f");
+    let pathspec_text = String::from_utf8_lossy(&pathspec.stdout);
+    assert!(
+        pathspec_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "pathspec-filtered anchored diff:\n{pathspec_text}"
+    );
+    assert!(
+        !pathspec_text.contains("diff --git a/other b/other"),
+        "pathspec filter must exclude other:\n{pathspec_text}"
+    );
+
+    // AC3: root commit also succeeds with `--patience --anchored=...`.
+    let root = run_libra_command(
+        &["show", "--format=", "--patience", "--anchored=c", "HEAD~1"],
+        p,
+    );
+    assert_cli_success(&root, "root commit show --patience --anchored=c");
+    let root_text = String::from_utf8_lossy(&root.stdout);
+    assert!(
+        root_text.contains("\n+a\n+b\n+c\n"),
+        "root commit patch:\n{root_text}"
+    );
+}
+
+// ============================================================================
+// LSD-05 (#858 / LS-24 / TC-1304 / t4015#119): `--color-moved` validation &
+// inertness under `--word-diff`
+// ============================================================================
+
+#[test]
+fn color_moved_with_word_diff() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    super::init_repo_via_cli(p);
+    super::configure_identity_via_cli(p);
+
+    // Root commit with two files.
+    fs::write(p.join("moved.txt"), "keepA\nkeepB\nmid\n").expect("write moved v1");
+    fs::write(p.join("other.txt"), "one\ntwo\n").expect("write other v1");
+    assert_cli_success(
+        &run_libra_command(&["add", "moved.txt", "other.txt"], p),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], p),
+        "commit v1",
+    );
+
+    // Second commit moves `keepA` / `keepB` below `mid` so `--color-moved`
+    // visibly recolors lines when `--word-diff` is NOT active.
+    fs::write(p.join("moved.txt"), "mid\nkeepA\nkeepB\n").expect("write moved v2");
+    fs::write(p.join("other.txt"), "two\none\n").expect("write other v2");
+    assert_cli_success(
+        &run_libra_command(&["add", "moved.txt", "other.txt"], p),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "move lines", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // AC1: `show --color-moved --word-diff` == `show --word-diff` byte-for-byte
+    // across normal, root, pathspec-filtered commits, with and without `--color=always`.
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["show", "--color-moved", "--word-diff", "HEAD"],
+            &["show", "--word-diff", "HEAD"],
+            "normal without color",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff",
+                "HEAD",
+            ],
+            &["--color=always", "show", "--word-diff", "HEAD"],
+            "normal with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved=zebra",
+                "--word-diff",
+                "HEAD~1",
+            ],
+            &["--color=always", "show", "--word-diff", "HEAD~1"],
+            "root commit with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            &[
+                "--color=always",
+                "show",
+                "--word-diff",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            "pathspec-filtered with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--color-words",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            &[
+                "--color=always",
+                "show",
+                "--color-words",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            "--color-words with pathspec",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff-regex=\\w+",
+                "HEAD",
+            ],
+            &["--color=always", "show", "--word-diff-regex=\\w+", "HEAD"],
+            "--word-diff-regex",
+        ),
+    ];
+    for (with_moved, without_moved, label) in cases {
+        let out_with = run_libra_command(with_moved, p);
+        let out_without = run_libra_command(without_moved, p);
+        assert_cli_success(&out_with, label);
+        assert_cli_success(&out_without, label);
+        assert_eq!(
+            out_with.stdout,
+            out_without.stdout,
+            "AC1 mismatch for {label}:\nwith:\n{}\nwithout:\n{}",
+            String::from_utf8_lossy(&out_with.stdout),
+            String::from_utf8_lossy(&out_without.stdout)
+        );
+    }
+
+    // AC2: invalid `--color-moved` and `--color-moved-ws` fail upfront with LBR-CLI-002.
+    for bad_argv in [
+        &["show", "--color-moved=bogus", "HEAD"][..],
+        &["show", "--color-moved-ws=bogus", "HEAD"][..],
+        &["show", "--color-moved=bogus", "--no-patch", "HEAD"][..],
+    ] {
+        let out = run_libra_command(bad_argv, p);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{bad_argv:?} should exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{bad_argv:?} must not emit stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{bad_argv:?} must emit LBR-CLI-002: {stderr}"
+        );
+    }
+
+    // AC3: without `--word-diff`, valid `--color-moved` modes color moved lines,
+    // and `--color-moved=no` / `--no-color-moved` (last-one-wins) disable it.
+    let plain_colored = run_libra_command(&["--color=always", "show", "--format=", "HEAD"], p);
+    assert_cli_success(&plain_colored, "plain colored show");
+
+    for mode in ["default", "plain", "blocks", "zebra", "dimmed-zebra"] {
+        let flag = format!("--color-moved={mode}");
+        let out = run_libra_command(&["--color=always", "show", "--format=", &flag, "HEAD"], p);
+        assert_cli_success(&out, &flag);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("1;36") || text.contains("1;35"),
+            "{flag} should color moved lines: {text:?}"
+        );
+    }
+
+    let disabled_by_flag = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--color-moved",
+            "--no-color-moved",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&disabled_by_flag, "--color-moved --no-color-moved");
+    assert_eq!(disabled_by_flag.stdout, plain_colored.stdout);
+
+    let disabled_by_no = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--color-moved=no",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&disabled_by_no, "--color-moved=no");
+    assert_eq!(disabled_by_no.stdout, plain_colored.stdout);
+
+    let reenabled = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--no-color-moved",
+            "--color-moved",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&reenabled, "--no-color-moved --color-moved");
+    let reenabled_text = String::from_utf8_lossy(&reenabled.stdout);
+    assert!(
+        reenabled_text.contains("1;36") || reenabled_text.contains("1;35"),
+        "last-one-wins --no-color-moved --color-moved should color moved lines: {reenabled_text:?}"
+    );
 }

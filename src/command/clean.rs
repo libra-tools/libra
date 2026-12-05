@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::utils::{
     error::{CliError, CliResult, StableErrorCode},
-    ignore::{self, IgnorePolicy},
+    ignore::IgnorePolicy,
     output::{OutputConfig, emit_json_data},
     path,
     pathspec::PathspecSet,
@@ -240,76 +240,91 @@ async fn run_clean(
         IgnorePolicy::Respect
     };
 
-    // Collect workdir files and apply ignore policy. The default path can prune ignored
-    // directories; -x/-X must still inspect ignored files because those modes target them.
+    let workdir_root = util::working_dir();
+    let exclude_matcher = util::build_exclude_matcher(&workdir_root, &args.exclude)
+        .map_err(CleanError::InvalidArgs)?;
+
+    // Collect workdir files and apply ignore policy + `-e` (`EXC_CMDL`) rules.
+    // The default path without `-e` can prune ignored directories; `-x`/`-X`
+    // and any `-e` (which may negate `.gitignore` rules via `-e '!pat'`) must
+    // inspect all files so command-line rules take precedence like Git.
     let workdir_files = match policy {
-        IgnorePolicy::Respect => util::list_workdir_files(),
-        IgnorePolicy::IncludeIgnored | IgnorePolicy::OnlyIgnored => {
-            util::list_workdir_files_unfiltered()
-        }
+        IgnorePolicy::Respect if exclude_matcher.is_none() => util::list_workdir_files(),
+        _ => util::list_workdir_files_unfiltered(),
     }
     .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
     // ONE snapshot for this clean (§C.4.1.1), applied below to files AND to the
     // directory scan. lore.md 2.4: a materialized layer overlay is protected
-    // from `clean` under EVERY policy — including `-x`, where the ignore
-    // engine's `IncludeIgnored` deliberately stops consulting layers (that
-    // policy exists for force-ADD, where the staging guard is the backstop).
-    // Here the stake is deletion, and only a re-apply could restore the file.
+    // from `clean` under EVERY policy — including `-x` and `-X -e`, where the
+    // stake is deletion and only a re-apply could restore the file.
     let layers = crate::internal::layer::ExclusionSnapshot::for_request();
-    let filtered_files = ignore::filter_workdir_paths(workdir_files, policy, &index)
-        .into_iter()
-        .filter(|path| {
-            layers.is_empty()
-                || !crate::internal::layer::normalize_key(path)
-                    .is_some_and(|key| layers.is_owned(&key))
-        })
-        .collect::<Vec<_>>();
 
-    // Find untracked files
+    // Find untracked candidate files under the combined ignore policy and `-e` rules.
     let mut untracked: Vec<PathBuf> = Vec::new();
-    for path in filtered_files {
+    for path in workdir_files {
+        if is_layer_owned(&path, &layers) {
+            continue;
+        }
         let path_str = path.to_str().ok_or_else(|| {
             CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", path))
         })?;
-        if !worktree::index_has_any_stage(&index, path_str) {
+        if worktree::index_has_any_stage(&index, path_str) {
+            continue;
+        }
+        if is_selected_for_clean(
+            &workdir_root,
+            &path,
+            false,
+            policy,
+            exclude_matcher.as_ref(),
+            &layers,
+        ) {
             untracked.push(path);
         }
     }
 
-    // If -d, also find untracked directories
+    // If -d, also find untracked directories. When an explicit pathspec is
+    // present, consolidate a directory only if the directory itself matches
+    // the pathspec AND no candidate file or child directory beneath it is
+    // excluded by the pathspec; otherwise leave individual matching files and
+    // subdirectories so e.g. `clean -fd dir/file.txt` removes only `dir/file.txt`.
     if args.directories {
-        let untracked_dirs = find_untracked_dirs(&index, policy, &layers)?;
-        for dir in untracked_dirs {
+        let untracked_dirs =
+            find_untracked_dirs(&index, policy, exclude_matcher.as_ref(), &layers)?;
+        let untracked_files_snapshot = pathspecs.is_some().then(|| untracked.clone());
+        for dir in &untracked_dirs {
             // Skip the root directory (empty path)
             if dir.as_os_str().is_empty() {
                 continue;
             }
+            if let Some(ps) = &pathspecs {
+                let dir_selected = ps.matches_path(dir)
+                    && !untracked_files_snapshot
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|f| f.starts_with(dir) && !ps.matches_path(f))
+                    && !untracked_dirs
+                        .iter()
+                        .any(|sub| sub != dir && sub.starts_with(dir) && !ps.matches_path(sub));
+                if !dir_selected {
+                    continue;
+                }
+            }
             // Remove any files that are inside this directory from the untracked list
             // since the directory itself will be removed
-            untracked.retain(|p| !p.starts_with(&dir));
+            untracked.retain(|p| !p.starts_with(dir));
             // Add the directory if it's not already covered by a parent directory
             if !untracked.iter().any(|p| dir.starts_with(p)) {
-                untracked.push(dir);
+                untracked.push(dir.clone());
             }
         }
-    }
-
-    // Apply --exclude patterns
-    if !args.exclude.is_empty() {
-        untracked.retain(|path| {
-            let path_str = path.display().to_string();
-            !args
-                .exclude
-                .iter()
-                .any(|pattern| matches_exclude_pattern(&path_str, pattern))
-        });
     }
 
     // WC-04 / REMOVE_DIR_KEEP_NESTED_GIT: a nested repository (a subdirectory
     // containing `.git` or `.libra`) is protected under a single force, both in
     // preview and deletion. Neither its contents nor an ancestor directory that
     // contains it may be removed.
-    let workdir_root = util::working_dir();
     let nested_roots = nested_repository_roots(&workdir_root);
     if args.force < 2 && !nested_roots.is_empty() {
         untracked.retain(|candidate| {
@@ -322,7 +337,8 @@ async fn run_clean(
     // Without `-d` and without an explicit pathspec, Git does not descend
     // into untracked directories. An explicit pathspec lifts that restriction.
     if !args.directories && pathspecs.is_none() {
-        let untracked_dirs = find_untracked_dirs(&index, policy, &layers)?;
+        let untracked_dirs =
+            find_untracked_dirs(&index, policy, exclude_matcher.as_ref(), &layers)?;
         untracked.retain(|path| {
             !untracked_dirs
                 .iter()
@@ -430,64 +446,174 @@ fn nested_repository_roots(workdir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Find untracked directories based on the ignore policy.
-/// A directory is considered untracked if it does not contain any tracked files.
+fn is_layer_owned(relative: &Path, layers: &crate::internal::layer::ExclusionSnapshot) -> bool {
+    !layers.is_empty()
+        && crate::internal::layer::normalize_key(relative).is_some_and(|key| layers.is_owned(&key))
+}
+
+/// Evaluate Git's ignore decision for a single entry without walking ancestors:
+/// command-line `-e` (`EXC_CMDL`) rules have highest precedence (including `!`
+/// negation), overriding standard ignore sources (`.gitignore`, `.libraignore`,
+/// `.libra/info/exclude`, `core.excludesFile`). Under `IncludeIgnored` (`-x`),
+/// standard ignore sources are disabled and only `-e` applies.
+fn is_entry_ignored_at_level(
+    workdir: &Path,
+    abs_path: &Path,
+    is_dir: bool,
+    policy: IgnorePolicy,
+    exclude_matcher: Option<&ignore::gitignore::Gitignore>,
+    layers: &crate::internal::layer::ExclusionSnapshot,
+) -> bool {
+    if let Some(matcher) = exclude_matcher {
+        match matcher.matched(abs_path, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => {}
+        }
+    }
+    match policy {
+        IgnorePolicy::IncludeIgnored => false,
+        IgnorePolicy::Respect | IgnorePolicy::OnlyIgnored => {
+            util::check_gitignore_with_layers_as_dir(workdir, abs_path, layers, is_dir)
+        }
+    }
+}
+
+/// Evaluate whether `relative` is effectively ignored under `policy` and `-e`
+/// (`EXC_CMDL`), honoring Git's top-down parent-directory dominance: once an
+/// ancestor directory is ignored, every path beneath it is ignored.
+fn is_effectively_ignored(
+    workdir: &Path,
+    relative: &Path,
+    is_dir: bool,
+    policy: IgnorePolicy,
+    exclude_matcher: Option<&ignore::gitignore::Gitignore>,
+    layers: &crate::internal::layer::ExclusionSnapshot,
+) -> bool {
+    let comps: Vec<_> = relative.components().collect();
+    let mut cur = workdir.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        if is_entry_ignored_at_level(workdir, &cur, true, policy, exclude_matcher, layers) {
+            return true;
+        }
+    }
+    if let Some(last) = comps.last() {
+        cur.push(last.as_os_str());
+    }
+    is_entry_ignored_at_level(workdir, &cur, is_dir, policy, exclude_matcher, layers)
+}
+
+/// Whether an untracked, non-layer-owned path is selected for removal under
+/// `policy` and `-e` (`EXC_CMDL`):
+/// - `Respect` (default) and `IncludeIgnored` (`-x`): remove iff NOT ignored.
+/// - `OnlyIgnored` (`-X`): remove iff ignored (standard ignore rules OR `-e`).
+fn is_selected_for_clean(
+    workdir: &Path,
+    relative: &Path,
+    is_dir: bool,
+    policy: IgnorePolicy,
+    exclude_matcher: Option<&ignore::gitignore::Gitignore>,
+    layers: &crate::internal::layer::ExclusionSnapshot,
+) -> bool {
+    let ignored =
+        is_effectively_ignored(workdir, relative, is_dir, policy, exclude_matcher, layers);
+    match policy {
+        IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored => !ignored,
+        IgnorePolicy::OnlyIgnored => ignored,
+    }
+}
+
+/// Find untracked directories eligible for whole-directory removal (or, without
+/// `-d`, directory-descent suppression) under `policy` and `-e` (`EXC_CMDL`).
+/// A directory is eligible iff nothing inside it must survive (no tracked file,
+/// no materialized layer overlay, and no non-selected untracked entry).
 fn find_untracked_dirs(
     index: &Index,
     policy: IgnorePolicy,
+    exclude_matcher: Option<&ignore::gitignore::Gitignore>,
     layers: &crate::internal::layer::ExclusionSnapshot,
 ) -> Result<Vec<PathBuf>, CleanError> {
     let workdir = util::working_dir();
     let mut untracked_dirs = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_dir(
         dir: &Path,
         workdir: &Path,
         index: &Index,
         policy: IgnorePolicy,
+        exclude_matcher: Option<&ignore::gitignore::Gitignore>,
         layers: &crate::internal::layer::ExclusionSnapshot,
         untracked_dirs: &mut Vec<PathBuf>,
-        // Returns whether this subtree holds content that must SURVIVE (a
-        // tracked file or a materialized layer overlay), so the caller can
-        // refuse to queue the tree that contains it.
-    ) -> Result<bool, CleanError> {
+        // Returns `(can_remove_whole, has_removable)`:
+        // - `can_remove_whole`: true iff the entire subtree may be removed as a
+        //   single directory (nothing inside must survive AND the directory
+        //   itself is eligible under `policy`).
+        // - `has_removable`: true iff at least one removable item exists inside.
+    ) -> Result<(bool, bool), CleanError> {
         let entries = fs::read_dir(dir).map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
-        let mut has_tracked = false;
+        let mut has_protected = false;
+        let mut has_removable = false;
         let mut subdirs = Vec::new();
 
         for entry in entries {
             let entry = entry.map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
+            let name = entry.file_name();
+            if name == OsStr::new(".git") || name == OsStr::new(util::ROOT_DIR) {
+                continue;
+            }
             let path = entry.path();
             let relative = path
                 .strip_prefix(workdir)
                 .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
+            let is_dir = entry
+                .file_type()
+                .map_err(|e| CleanError::ScanUntracked(e.to_string()))?
+                .is_dir();
 
-            if path.is_dir() {
-                let name = path.file_name().unwrap_or_default();
-                if name == ".git" || name == util::ROOT_DIR {
-                    continue;
-                }
-                if policy == IgnorePolicy::Respect
-                    && ignore::should_ignore(relative, IgnorePolicy::Respect, index)
+            if is_dir {
+                // Under Respect or IncludeIgnored, a directory that is itself
+                // ignored/excluded must survive, so its parent cannot be
+                // removed as a whole either. Under OnlyIgnored, we still must
+                // descend into ignored directories because they may hold
+                // tracked files (e.g. `src/part1.c` under `-d -X -e src`) or
+                // layer overlays.
+                if matches!(policy, IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored)
+                    && is_effectively_ignored(
+                        workdir,
+                        relative,
+                        true,
+                        policy,
+                        exclude_matcher,
+                        layers,
+                    )
                 {
+                    has_protected = true;
                     continue;
                 }
-                subdirs.push(path.clone());
+                subdirs.push(path);
             } else if let Some(path_str) = relative.to_str() {
-                // Check if this file is tracked
-                if index.tracked(path_str, 0) {
-                    has_tracked = true;
-                }
-                // A materialized layer overlay counts as content that must
-                // SURVIVE, exactly like a tracked file: the file itself is
-                // protected, so removing the directory holding it would
-                // destroy it anyway (`clean -d` removes the tree).
-                if !layers.is_empty()
-                    && crate::internal::layer::normalize_key(relative)
-                        .is_some_and(|key| layers.is_owned(&key))
+                // Tracked files and materialized layer overlays must always survive.
+                if worktree::index_has_any_stage(index, path_str)
+                    || is_layer_owned(relative, layers)
                 {
-                    has_tracked = true;
+                    has_protected = true;
+                } else if is_selected_for_clean(
+                    workdir,
+                    relative,
+                    false,
+                    policy,
+                    exclude_matcher,
+                    layers,
+                ) {
+                    has_removable = true;
+                } else {
+                    has_protected = true;
                 }
+            } else {
+                // Non-UTF-8 paths cannot be checked in the index; protect conservatively.
+                has_protected = true;
             }
         }
 
@@ -497,35 +623,44 @@ fn find_untracked_dirs(
         // `dst` for removal while `dst/nested/overlay.txt` was still
         // undiscovered, and the tree took the protected file with it.
         for subdir in subdirs {
-            if scan_dir(&subdir, workdir, index, policy, layers, untracked_dirs)? {
-                has_tracked = true;
+            let (child_removable_whole, child_has_removable) = scan_dir(
+                &subdir,
+                workdir,
+                index,
+                policy,
+                exclude_matcher,
+                layers,
+                untracked_dirs,
+            )?;
+            if !child_removable_whole {
+                has_protected = true;
+            }
+            if child_has_removable {
+                has_removable = true;
             }
         }
 
-        if !has_tracked {
-            // Check if this directory should be ignored
-            let relative = dir
-                .strip_prefix(workdir)
-                .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
+        let relative = dir
+            .strip_prefix(workdir)
+            .map_err(|e| CleanError::ScanUntracked(e.to_string()))?;
+        if relative.as_os_str().is_empty() {
+            return Ok((false, has_removable));
+        }
+
+        if !has_protected {
+            let dir_ignored =
+                is_effectively_ignored(workdir, relative, true, policy, exclude_matcher, layers);
             let should_include = match policy {
-                IgnorePolicy::Respect => {
-                    // Only include if not ignored
-                    !ignore::should_ignore(relative, policy, index)
-                }
-                IgnorePolicy::IncludeIgnored => true,
-                IgnorePolicy::OnlyIgnored => {
-                    // Only include if ignored
-                    ignore::should_ignore(relative, IgnorePolicy::Respect, index)
-                }
+                IgnorePolicy::Respect | IgnorePolicy::IncludeIgnored => !dir_ignored,
+                IgnorePolicy::OnlyIgnored => dir_ignored || has_removable,
             };
             if should_include {
                 untracked_dirs.push(relative.to_path_buf());
+                return Ok((true, true));
             }
         }
 
-        // Report upward whether anything here must survive, so a parent cannot
-        // queue a tree that contains it.
-        Ok(has_tracked)
+        Ok((false, has_removable))
     }
 
     scan_dir(
@@ -533,43 +668,11 @@ fn find_untracked_dirs(
         &workdir,
         index,
         policy,
+        exclude_matcher,
         layers,
         &mut untracked_dirs,
     )?;
     Ok(untracked_dirs)
-}
-
-/// Check if a path matches an exclude pattern using glob-style matching.
-/// Supports * (match any characters) and ? (match single character).
-fn matches_exclude_pattern(path: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim_end_matches('/');
-    if pattern.is_empty() {
-        return false;
-    }
-    let mut regex_pattern = String::new();
-    if !pattern.contains('/') {
-        regex_pattern.push_str("(?:^|/)");
-    } else {
-        regex_pattern.push('^');
-    }
-    for c in pattern.chars() {
-        match c {
-            '*' => regex_pattern.push_str(".*"),
-            '?' => regex_pattern.push('.'),
-            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' => {
-                regex_pattern.push('\\');
-                regex_pattern.push(c);
-            }
-            _ => regex_pattern.push(c),
-        }
-    }
-    regex_pattern.push_str("(?:$|/)");
-
-    if let Ok(re) = regex::Regex::new(&regex_pattern) {
-        re.is_match(path)
-    } else {
-        path == pattern || path.starts_with(&format!("{pattern}/"))
-    }
 }
 
 fn clean_cli_error(error: CleanError) -> CliError {

@@ -750,12 +750,17 @@ where
 
     populate_diff_metadata(
         &mut files,
-        &first_map,
-        &second_map,
-        &first_modes,
-        &second_modes,
-        first_is_worktree,
-        second_is_worktree,
+        DiffMetadataSide {
+            blobs: &first_map,
+            modes: &first_modes,
+            is_worktree: first_is_worktree,
+        },
+        DiffMetadataSide {
+            blobs: &second_map,
+            modes: &second_modes,
+            is_worktree: second_is_worktree,
+        },
+        (!args.plumbing_stat_only).then_some(&index),
     );
     for file in &mut files {
         apply_mode_metadata_to_patch(file);
@@ -1220,14 +1225,40 @@ pub(crate) fn filter_diff_files_by_pathspec(
     });
 }
 
+pub(crate) struct DiffMetadataSide<'a> {
+    pub(crate) blobs: &'a HashMap<PathBuf, ObjectHash>,
+    pub(crate) modes: &'a HashMap<PathBuf, u32>,
+    pub(crate) is_worktree: bool,
+}
+
+/// Reuse the staged index OID when a live worktree entry matches its stage-0
+/// index entry in both mode and content (matching Git's `diff_index_show_file`
+/// `oid_valid = 1` rule for `diff HEAD --stat` after `test_chmod`, DFP-13 / #830).
+fn worktree_index_matching_oid(
+    path: &Path,
+    blobs: &HashMap<PathBuf, ObjectHash>,
+    modes: &HashMap<PathBuf, u32>,
+    worktree_index: Option<&Index>,
+) -> Option<ObjectHash> {
+    let index = worktree_index?;
+    let key = crate::utils::index_path::key_from_path(path)?;
+    let entry = index.get(&key, 0)?;
+    if entry.flags.intent_to_add {
+        return None;
+    }
+    let worktree_oid = blobs.get(path).copied()?;
+    let worktree_mode = modes.get(path).copied()?;
+    (entry.mode == worktree_mode
+        && entry.hash == worktree_oid
+        && worktree_oid.to_string().bytes().any(|b| b != b'0'))
+    .then_some(entry.hash)
+}
+
 pub(crate) fn populate_diff_metadata(
     files: &mut [DiffFileStat],
-    old_blobs: &HashMap<PathBuf, ObjectHash>,
-    new_blobs: &HashMap<PathBuf, ObjectHash>,
-    old_modes: &HashMap<PathBuf, u32>,
-    new_modes: &HashMap<PathBuf, u32>,
-    old_is_worktree: bool,
-    new_is_worktree: bool,
+    old_side: DiffMetadataSide<'_>,
+    new_side: DiffMetadataSide<'_>,
+    worktree_index: Option<&Index>,
 ) {
     for file in files {
         if file.is_unmerged() {
@@ -1235,14 +1266,18 @@ pub(crate) fn populate_diff_metadata(
         }
         let old_path = PathBuf::from(file.rename_from.as_deref().unwrap_or(&file.path));
         let new_path = PathBuf::from(&file.path);
-        file.old_id = (!old_is_worktree)
-            .then(|| old_blobs.get(&old_path).copied())
-            .flatten();
-        file.new_id = (!new_is_worktree)
-            .then(|| new_blobs.get(&new_path).copied())
-            .flatten();
-        file.old_mode = old_modes.get(&old_path).copied();
-        file.new_mode = new_modes.get(&new_path).copied();
+        file.old_id = if old_side.is_worktree {
+            worktree_index_matching_oid(&old_path, old_side.blobs, old_side.modes, worktree_index)
+        } else {
+            old_side.blobs.get(&old_path).copied()
+        };
+        file.new_id = if new_side.is_worktree {
+            worktree_index_matching_oid(&new_path, new_side.blobs, new_side.modes, worktree_index)
+        } else {
+            new_side.blobs.get(&new_path).copied()
+        };
+        file.old_mode = old_side.modes.get(&old_path).copied();
+        file.new_mode = new_side.modes.get(&new_path).copied();
     }
 }
 

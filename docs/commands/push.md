@@ -93,8 +93,9 @@ matching lease allows non-fast-forward updates and deletions.
 
 `--force` and `--force-with-lease` may be combined: `--force` overrides a stale
 lease (or a non-fast-forward rejection) and performs the update, marking it as a
-forced update in the human output (`(forced update)`). Without `--force`, a lease
-mismatch still refuses the update.
+forced update in the human output (`(forced update)`) even when the underlying
+ref update is a fast-forward. Without `--force`, a lease mismatch still refuses
+the update (`LBR-CONFLICT-002` with `stale info`).
 
 Pushing into a local Libra repository that has the target branch checked out
 consults the target's `receive.denyCurrentBranch`: `warn` updates the branch and
@@ -137,7 +138,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
-| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). Conflicts with `--force`. | `libra push --force-with-lease origin main` |
+| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). May be combined with `--force`, which overrides stale-lease rejections and reports `(forced update)` even on fast-forward overrides. | `libra push --force-with-lease origin main` |
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |

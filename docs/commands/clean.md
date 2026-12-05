@@ -115,11 +115,18 @@ hand-edited files alone."
 
 **`-e` / `--exclude <pattern>`**
 
-Add an additional exclusion pattern (in Git ignore syntax) for this
-invocation only. Can be passed multiple times to layer patterns:
+Add an additional ignore rule (Git `EXC_CMDL` semantics, in Git ignore syntax)
+for this invocation only. Can be passed multiple times to layer rules, with
+later `!` negation patterns following Git's last-matching precedence:
+
+- Under default mode or `-x`, paths matching `-e` are excluded from removal.
+- Under `-X` (remove only ignored files), `-e` *adds* matching untracked files
+  and directories to the ignored removal set (while still preserving tracked
+  files, nested repositories under a single `-f`, and `libra layer` overlays).
 
 ```bash
 libra clean -f --exclude '*.log' --exclude 'tmp/**'
+libra clean -f -d -X -e src
 ```
 
 **Combining `-n` and `-f`**: When both flags are passed, the dry-run

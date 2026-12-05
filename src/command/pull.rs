@@ -1815,12 +1815,18 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
             .with_hint(
                 "or drop the gitlink entry from the branches being merged so no submodule decision is needed",
             ),
-        merge::PullMergeError::NonFastForward { .. } => CliError::fatal(
+        merge::PullMergeError::NonFastForward {
+            show_advice: true, ..
+        } => CliError::fatal(
             "Not possible to fast-forward, aborting.\n\nDiverging branches can't be fast-forwarded, you need to either:\n\n  git merge --no-ff\n  git rebase\n",
         )
         .with_stable_code(StableErrorCode::ConflictOperationBlocked)
         .with_hint("run 'libra pull' without --ff-only to allow a merge commit")
         .with_hint("or run 'libra pull --rebase' to replay local commits"),
+        merge::PullMergeError::NonFastForward {
+            show_advice: false, ..
+        } => CliError::fatal("Not possible to fast-forward, aborting.")
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
         merge::PullMergeError::Conflicts { squash: true, .. } => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
             .with_exit_code(1)
@@ -1835,9 +1841,8 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
             .with_exit_code(1),
         merge::PullMergeError::ContinueDirty => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked),
-        merge::PullMergeError::DirtyWorktree
-        | merge::PullMergeError::DirtyOverlap(..)
-        | merge::PullMergeError::DirtyStaged(..)
+        merge::PullMergeError::DirtyOverlap { .. }
+        | merge::PullMergeError::DirtyStaged { .. }
         | merge::PullMergeError::OctopusMergeFailed
         | merge::PullMergeError::UntrackedOverwrite { .. }
         | merge::PullMergeError::MergeInProgress

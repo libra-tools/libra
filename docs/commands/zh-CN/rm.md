@@ -76,7 +76,7 @@ rm 'tests/old_test.rs'
 
 **`--pathspec-from-file`**
 
-从文件而不是命令行参数读取共享匹配器 pathspec。与 `--pathspec-file-nul` 结合时，支持包含换行或其他特殊字符的文件名：
+从文件（或 `-` 表示标准输入）而不是命令行参数读取共享匹配器 pathspec。文件与标准输入均限制上限为 16 MiB（`16777216` 字节），超过上限会在读取或修改索引及工作树之前以 `LBR-IO-001`（退出码 `128`）fail-closed 报错。按行读取时会解码 Git C 引号转义（`"..."`）；配合 `--pathspec-file-nul` 时按原始 NUL 字节分隔，安全处理包含换行或其他特殊字符的文件名。将 `--pathspec-from-file` 与位置 pathspec 同时传入会以退出码 `128`（`LBR-CLI-002`）输出 `'--pathspec-from-file' and pathspec arguments cannot be used together`；未配合 `--pathspec-from-file` 传入 `--pathspec-file-nul` 会以退出码 `128`（`LBR-CLI-002`）输出 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`；空文件或空标准输入会在零写入下拒绝：
 
 ```bash
 $ libra rm --pathspec-from-file files-to-remove.txt

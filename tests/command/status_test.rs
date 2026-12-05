@@ -6150,3 +6150,222 @@ fn cfg32_status_scan_mode() {
         );
     }
 }
+
+/// Set up the MP2-13 / #1007 D/F merge conflict fixture where `dir/` contains
+/// only an unmerged entry (`dir/file-in-the-way`, stages 1 & 3) and `dir~HEAD`
+/// is staged at stage 2.
+fn setup_unmerged_df_dir_conflict_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base_lines: String = (1..=10).map(|n| format!("{n}\n")).collect();
+    fs::create_dir_all(p.join("sub")).unwrap();
+    fs::write(p.join("sub/file"), &base_lines).unwrap();
+    fs::create_dir_all(p.join("dir")).unwrap();
+    fs::write(p.join("dir/file-in-the-way"), "base dir file\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "dir-in-way"], p),
+        "branch dir-in-way",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "dir-in-way"], p),
+        "checkout dir-in-way",
+    );
+    fs::write(p.join("dir/file-in-the-way"), "modified dir file\n").unwrap();
+    fs::write(p.join("sub/file"), format!("{base_lines}11\n")).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "-A", "."], p),
+        "stage dir-in-way",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "dir-in-way", "--no-verify"], p),
+        "commit dir-in-way",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "dir/file-in-the-way"], p),
+        "rm dir/file-in-the-way",
+    );
+    let head_lines = base_lines.replace("\n5\n", "\n5555\n");
+    fs::remove_file(p.join("sub/file")).unwrap();
+    let _ = fs::remove_dir(p.join("sub"));
+    let _ = fs::remove_dir(p.join("dir"));
+    fs::write(p.join("dir"), &head_lines).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "stage rename");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "head rename", "--no-verify"], p),
+        "commit head rename",
+    );
+
+    let merge_out = run_libra_command(&["merge", "-s", "recursive", "dir-in-way"], p);
+    assert_eq!(
+        merge_out.status.code(),
+        Some(1),
+        "expected D/F merge conflict: {merge_out:?}"
+    );
+    repo
+}
+
+#[test]
+fn reconcile_unmerged_dir_drops_clean_marker_and_expands_untracked_files() {
+    let repo = setup_unmerged_df_dir_conflict_repo();
+    let p = repo.path();
+
+    // Clean unmerged-only `dir/` must drop the bogus `?? dir/` marker cleanly.
+    let clean_short = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&clean_short, "status --short on clean unmerged dir");
+    let clean_stdout = String::from_utf8_lossy(&clean_short.stdout);
+    let clean_lines: Vec<&str> = clean_stdout.lines().collect();
+    assert_eq!(
+        clean_lines,
+        vec!["D  dir", "DU dir/file-in-the-way", "AU dir~HEAD"],
+        "clean unmerged-only dir must not emit bogus ?? dir/"
+    );
+
+    let clean_json = run_libra_command(&["--json", "status"], p);
+    assert_cli_success(&clean_json, "--json status on clean unmerged dir");
+    let doc = parse_json_stdout(&clean_json);
+    assert_eq!(doc["data"]["untracked"], serde_json::json!([]));
+    assert_eq!(doc["data"]["io_blocked"], serde_json::json!([]));
+    assert_eq!(doc["data"]["base_scan_complete"], serde_json::json!(true));
+
+    // Adding a real untracked file alongside the unmerged path replaces `?? dir/`
+    // with the concrete untracked path.
+    fs::write(p.join("dir/extra.txt"), "real untracked\n").unwrap();
+    let expanded_short = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&expanded_short, "status --short with concrete untracked");
+    let expanded_stdout = String::from_utf8_lossy(&expanded_short.stdout);
+    let expanded_lines: Vec<&str> = expanded_stdout.lines().collect();
+    assert_eq!(
+        expanded_lines,
+        vec![
+            "D  dir",
+            "DU dir/file-in-the-way",
+            "AU dir~HEAD",
+            "?? dir/extra.txt",
+        ],
+        "expected concrete untracked path without bogus ?? dir/"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_unmerged_dir_unreadable_subdir_retains_marker_and_records_io_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ChmodRestoreGuard(PathBuf);
+    impl Drop for ChmodRestoreGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let repo = setup_unmerged_df_dir_conflict_repo();
+    let p = repo.path();
+    let locked = p.join("dir/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("secret.txt"), "hidden untracked\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = ChmodRestoreGuard(locked);
+
+    // JSON mode must retain `dir/`, record `io_blocked` with `permission_denied`,
+    // emit a matching warning, and mark `base_scan_complete = false`.
+    let json_out = run_libra_command(&["--json", "status"], p);
+    assert_cli_success(
+        &json_out,
+        "--json status with unreadable subdir under unmerged dir",
+    );
+    let doc = parse_json_stdout(&json_out);
+    let untracked = doc["data"]["untracked"]
+        .as_array()
+        .expect("untracked array");
+    assert!(
+        untracked.iter().any(|v| v.as_str() == Some("dir/")),
+        "unreadable subdir must retain ?? dir/ marker instead of hiding content: {doc}"
+    );
+    let blocked = doc["data"]["io_blocked"]
+        .as_array()
+        .expect("io_blocked array");
+    assert!(
+        blocked.iter().any(|event| {
+            event["reason"] == "permission_denied"
+                && matches!(
+                    event["path"]["display"].as_str(),
+                    Some("dir") | Some("dir/locked")
+                )
+        }),
+        "expected permission_denied io_blocked for dir or dir/locked: {doc}"
+    );
+    assert_eq!(doc["data"]["base_scan_complete"], serde_json::json!(false));
+    assert_eq!(doc["data"]["complete"], serde_json::json!(false));
+    assert_eq!(doc["data"]["is_clean"], serde_json::json!(false));
+
+    // Text mode must fail closed rather than silently hiding untracked content.
+    let text_out = run_libra_command(&["status", "--short"], p);
+    assert!(
+        !text_out.status.success(),
+        "text status must fail closed on unreadable subdir under unmerged dir; stdout={}",
+        String::from_utf8_lossy(&text_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        stderr.contains("cannot inspect"),
+        "expected fail-closed cannot inspect diagnostic on stderr, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn reconcile_unmerged_dir_bounded_budget_retains_marker_and_records_io_blocked() {
+    let repo = setup_unmerged_df_dir_conflict_repo();
+    let p = repo.path();
+    for i in 0..20 {
+        fs::write(p.join(format!("dir/extra_{i:02}.txt")), format!("v{i}\n")).unwrap();
+    }
+
+    let _cwd = ChangeDirGuard::new(p);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "10"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        p,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status with unmerged dir succeeds");
+    let data = &envelope["data"];
+    assert!(
+        data["untracked"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("dir/"))),
+        "bounded traversal exhaustion must retain original dir/ marker: {data}"
+    );
+    assert!(
+        data["io_blocked"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["path"]["display"] == "dir")),
+        "bounded traversal exhaustion must record io_blocked for dir: {data}"
+    );
+    assert_eq!(data["base_scan_complete"], serde_json::json!(false));
+    assert_eq!(data["complete"], serde_json::json!(false));
+    assert_eq!(data["is_clean"], serde_json::json!(false));
+    #[cfg(debug_assertions)]
+    {
+        let retained = libra::command::status::last_bounded_status_retained_paths();
+        assert!(
+            retained <= 10,
+            "retained paths must stay within max_paths=10, got {retained}"
+        );
+    }
+}

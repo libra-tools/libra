@@ -79,3 +79,5 @@ clean -ff removes nested repositories with -d.
 clean honors clean.requireForce.
 
 clean -e matches directory and basename prefixes.
+
+- 2026-12-05（GAW-07 / #736，Wave AA）：`-e`/`--exclude` 改为 Git `EXC_CMDL` 额外忽略规则语义——在 `-X`（`IgnorePolicy::OnlyIgnored`）下将命中的未跟踪文件/目录加入待清理集合而非事后扣除，在默认与 `-x` 下继续排除匹配项，遵守 `!` 否定模式的最后匹配优先级，并保持 `libra layer` overlay 与单 `-f` 嵌套仓库保护（覆盖 `t7300#22` / `TC-0557`）。

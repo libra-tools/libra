@@ -107,7 +107,9 @@ pub struct WorktreeArgs {
 pub enum WorktreeSubcommand {
     /// Create a named linked worktree under the common .libra/worktree directory.
     Add {
-        /// Unique lowercase worktree name, independent of the checked-out branch.
+        /// Unique lowercase worktree name (managed under `.libra/worktree/linked/<NAME>`),
+        /// or a path-shaped destination such as `../other-wt` or `./wt` whose final
+        /// component becomes the derived worktree name.
         name: String,
         /// Exact destination path, relative to the current directory when not absolute.
         #[arg(long, value_name = "PATH")]
@@ -131,10 +133,10 @@ pub enum WorktreeSubcommand {
         /// Without it a non-empty destination is refused.
         #[arg(short = 'f', long = "force")]
         force: bool,
-        /// Accept a filesystem PATH as the first positional argument (Git-style
-        /// `worktree add --git-compat PATH [TARGET]`), deriving the worktree
-        /// NAME from the normalized final path component. Cannot be combined
-        /// with `--path`.
+        /// Treat the first positional argument as a filesystem PATH even for a
+        /// bare single-component name (`worktree add --git-compat mywt [TARGET]`
+        /// creates `./mywt`). Path-shaped arguments like `../other-wt` are also
+        /// accepted without this flag. Cannot be combined with `--path`.
         #[arg(long = "git-compat")]
         git_compat: bool,
     },
@@ -650,8 +652,14 @@ fn derive_name_from_path(raw_path: &str) -> Option<&str> {
     }
 }
 
+/// Whether the first positional `worktree add` argument is path-shaped rather
+/// than a bare single-component Libra worktree name (GAW-15 / #1049).
+fn is_path_like_worktree_arg(raw: &str) -> bool {
+    raw == "." || raw == ".." || raw.contains('/') || (cfg!(windows) && raw.contains('\\'))
+}
+
 /// Format the replacement invocation suggested when a path-shaped positional
-/// argument is passed without `--git-compat`.
+/// argument's basename is not a valid portable worktree name.
 fn format_path_add_replacement(raw_name: &str, target: Option<&str>) -> String {
     let suggested_name = derive_name_from_path(raw_name)
         .filter(|candidate| crate::utils::worktree_layout::validate_name(candidate).is_ok())
@@ -664,7 +672,7 @@ fn format_path_add_replacement(raw_name: &str, target: Option<&str>) -> String {
 
 /// Validate and normalize `worktree add` arguments before opening any
 /// repository database, running migrations, or creating `worktrees.lock`
-/// (ADR-I1049-01 / I1049-02).
+/// (ADR-I1049-01 / I1049-02 / GAW-15).
 pub(crate) fn resolve_add_before_open(
     raw_name: &str,
     path: Option<&str>,
@@ -673,24 +681,33 @@ pub(crate) fn resolve_add_before_open(
 ) -> CliResult<ResolvedAddArgs> {
     use crate::utils::worktree_layout;
 
-    if git_compat {
+    if git_compat || is_path_like_worktree_arg(raw_name) {
         if path.is_some() {
-            return Err(
-                CliError::command_usage("`--git-compat` cannot be combined with `--path`")
-                    .with_stable_code(StableErrorCode::CliInvalidArguments)
-                    .with_exit_code(129),
-            );
+            let message = if git_compat {
+                "`--git-compat` cannot be combined with `--path`"
+            } else {
+                "path-like worktree destination cannot be combined with `--path`"
+            };
+            return Err(CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(129));
         }
         let derived = derive_name_from_path(raw_name).ok_or_else(|| {
+            let context = if git_compat {
+                format!("invalid worktree path '{raw_name}' for `--git-compat`")
+            } else {
+                format!("invalid worktree path '{raw_name}'")
+            };
             CliError::command_usage(format!(
-                "invalid worktree path '{raw_name}' for `--git-compat`: cannot derive a valid worktree name from the final path component"
+                "{context}: cannot derive a valid worktree name from the final path component"
             ))
             .with_stable_code(StableErrorCode::CliInvalidTarget)
             .with_exit_code(129)
         })?;
         worktree_layout::validate_name(derived).map_err(|error| {
+            let replacement = format_path_add_replacement(raw_name, target);
             CliError::command_usage(format!(
-                "invalid derived worktree name '{derived}' from path '{raw_name}': {error}"
+                "invalid derived worktree name '{derived}' from path '{raw_name}': {error}; use `{replacement}` with a valid name to specify this destination"
             ))
             .with_stable_code(StableErrorCode::CliInvalidTarget)
             .with_exit_code(129)
@@ -703,12 +720,9 @@ pub(crate) fn resolve_add_before_open(
     }
 
     worktree_layout::validate_name(raw_name).map_err(|error| {
-        let replacement = format_path_add_replacement(raw_name, target);
-        CliError::command_usage(format!(
-            "invalid worktree name '{raw_name}': {error}; use `{replacement}` with a valid name to specify a filesystem destination"
-        ))
-        .with_stable_code(StableErrorCode::CliInvalidTarget)
-        .with_exit_code(129)
+        CliError::command_usage(format!("invalid worktree name '{raw_name}': {error}"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
     })?;
 
     Ok(ResolvedAddArgs {
@@ -2378,5 +2392,72 @@ mod named_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_add_accepts_unflagged_path_shaped_and_rejects_invalid() {
+        use super::{ResolvedAddArgs, resolve_add_before_open};
+        use crate::utils::error::StableErrorCode;
+
+        // Unflagged path-shaped targets derive name and set path automatically.
+        for (raw, expected_name) in [
+            ("../other-wt", "other-wt"),
+            ("../other-wt/", "other-wt"),
+            ("./wt", "wt"),
+            ("/abs/path/wt", "wt"),
+            ("sub/wt", "wt"),
+        ] {
+            let resolved = resolve_add_before_open(raw, None, Some("other"), false)
+                .expect("unflagged path-shaped worktree target must succeed");
+            assert_eq!(
+                resolved,
+                ResolvedAddArgs {
+                    name: expected_name.to_string(),
+                    path: Some(raw.to_string()),
+                    target: Some("other".to_string()),
+                }
+            );
+        }
+
+        // Bare Libra name keeps managed layout (`path: None`) unless `--path` or `--git-compat`.
+        assert_eq!(
+            resolve_add_before_open("feature-x", None, Some("main"), false).unwrap(),
+            ResolvedAddArgs {
+                name: "feature-x".to_string(),
+                path: None,
+                target: Some("main".to_string()),
+            }
+        );
+        assert_eq!(
+            resolve_add_before_open("mywt", None, Some("other"), true).unwrap(),
+            ResolvedAddArgs {
+                name: "mywt".to_string(),
+                path: Some("mywt".to_string()),
+                target: Some("other".to_string()),
+            }
+        );
+
+        // Path-shaped + `--path` conflicts with LBR-CLI-002 / exit 129.
+        let conflict = resolve_add_before_open("../other-wt", Some("../elsewhere"), None, false)
+            .expect_err("path-shaped + --path must fail");
+        assert_eq!(conflict.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert_eq!(conflict.exit_code(), 129);
+        assert!(
+            conflict
+                .message()
+                .contains("path-like worktree destination cannot be combined with `--path`")
+        );
+
+        // Un-derivable paths and invalid names fail closed with LBR-CLI-003 / exit 129.
+        for bad in ["../", "..", ".", "/", "../.invalid-wt", "bad name!"] {
+            let err = resolve_add_before_open(bad, None, None, false)
+                .expect_err("invalid/un-derivable arg must fail");
+            assert_eq!(
+                err.stable_code(),
+                StableErrorCode::CliInvalidTarget,
+                "unexpected code for {bad}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), 129, "unexpected exit for {bad}");
+        }
     }
 }

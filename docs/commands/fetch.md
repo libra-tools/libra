@@ -186,12 +186,15 @@ libra config remote.origin.prune false  # but never for origin
 
 `--no-write-fetch-head` updates objects and refs but leaves `FETCH_HEAD`
 untouched (not created, not rewritten) for every form — single remote, `--all` and
-`--multiple`. `--write-fetch-head` undoes it (the last flag wins), and `--dry-run`
-always suppresses the file even with an explicit `--write-fetch-head`.
+`--multiple` — and omits `-> FETCH_HEAD` plan lines in non-dry-run human output.
+`--write-fetch-head` undoes it (the last flag wins), and `--dry-run` always
+suppresses writing the file while still reporting planned `-> FETCH_HEAD` lines
+on stderr (even when combined with `--no-write-fetch-head`).
 
 With several remotes (`--all`, `--multiple` or `fetch.all`), one failing remote no
-longer aborts the run: the others are still fetched (their refs, objects and
-`FETCH_HEAD` records are kept) and each failure prints
+longer aborts the run: the others are still fetched (their refs, objects,
+`FETCH_HEAD` records, pack `.keep` pin release, and human/porcelain output are
+preserved) and each failure prints
 `error: could not fetch '<remote>' (exit code: <n>)`; the command then fails as a
 whole with the first failure's stable code. Configuration errors still fail closed
 before any transfer.
@@ -220,7 +223,8 @@ Several refspecs may be given in one invocation (`libra fetch origin left right`
 Every refspec is parsed before anything is fetched, each is fetched in order, and
 `FETCH_HEAD` records them in command-line order. Refs selected by a command-line
 refspec are merge candidates and carry no `not-for-merge` marker; refs brought in
-by the configured refspec or an automatic tag follow keep it. `--json` reports the
+by the configured refspec or explicit `--tags` keep `not-for-merge`, while
+auto-followed tags update `refs/tags/*` without writing `FETCH_HEAD` entries. `--json` reports the
 refspec field as the space-joined list, and `--set-upstream` with more than one
 refspec warns `multiple branches detected, incompatible with --set-upstream` and
 writes no upstream.
@@ -268,7 +272,7 @@ auto-follow never overwrites an existing local tag and never fails for it.
 | `--update-head-ok` | Allow an explicit refspec to update the currently checked-out branch (with `+` as needed for non-fast-forward). Without it, fetching into the checked-out branch is refused. | `libra fetch --update-head-ok origin master:master` |
 | `--refmap=<spec>` | Replace the configured `remote.<name>.fetch` mapping used to derive the tracking destination for a command-line refspec. An empty value (`--refmap=`) updates no tracking ref (FETCH_HEAD only). Requires a command-line refspec. | `libra fetch --refmap= origin main` |
 | `-v`, `--verbose` | Announce the remote being contacted on stderr; the stdout result contract is unchanged. | `libra fetch origin -v` |
-| `--porcelain` | Print a machine-readable `<flag> <old-oid> <new-oid> <local-ref>` line per ref update. Mutually exclusive with `--json`. | `libra fetch origin --porcelain` |
+| `--porcelain` | Print a machine-readable `<flag> <old-oid> <new-oid> <local-ref>` line on stdout per ref update (`*`, `+`, ` `, `-`) and `! <old-oid> <new-oid> <local-ref>` per rejected ref (non-fast-forward, checked-out branch, or conflicting tag). `--no-porcelain` restores human stderr output (last flag wins). Mutually exclusive with `--json`. | `libra fetch origin --porcelain` |
 | `--json` | Emit structured JSON envelope to stdout (global flag). | `libra --json fetch origin` |
 | `--machine` | Compact single-line JSON; suppresses progress (global flag). | `libra --machine fetch origin` |
 | `--progress none` | Suppress NDJSON progress events on stderr in JSON mode. | `libra --json fetch origin --progress none` |
@@ -372,30 +376,42 @@ ref from pointing at a commit whose parents are missing without a shallow marker
 
 ## FETCH_HEAD
 
-Every successful fetch records the fetched refs in `.libra/FETCH_HEAD`, one
-`<oid>\tnot-for-merge\tbranch '<name>' of <url>` line per branch and one
-`<oid>\tnot-for-merge\ttag '<name>' of <url>` line per fetched tag. Libra never
-designates a merge target (merge with `libra pull`), so every line is marked
-`not-for-merge`. `--append` accumulates into the file instead of overwriting it;
-`--dry-run` writes nothing. Selected refs are recorded even when their local destination
-was already up to date. Plain fetch does not create or modify `ORIG_HEAD`.
+Every successful fetch (unless `--dry-run` or `--no-write-fetch-head`) records
+the fetched refs in `.libra/FETCH_HEAD`. Refs selected by an explicit
+command-line refspec are written as merge candidates (`<oid>\t\t<desc>`), while
+`--all`, configured `remote.<name>.fetch` expansions, and explicit `--tags` are
+marked `not-for-merge` (`<oid>\tnot-for-merge\t<desc>`). Auto-followed tags
+update `refs/tags/*` without writing `FETCH_HEAD` entries. For anonymous local
+fetches (`libra fetch . left`, `libra fetch ../repo2 main`), the description
+preserves the CLI remote spelling (e.g. `branch 'left' of .` or `of ../repo2`)
+rather than expanding to the internal `.libra` directory path. `--append`
+accumulates into the file instead of overwriting it; `--dry-run` writes
+nothing. Selected refs are recorded even when their local destination was
+already up to date. Plain fetch does not create or modify `ORIG_HEAD`.
 
 ## Human Output
 
-Successful human mode prints a compact summary:
+Human fetch reports write to `stderr` (leaving `stdout` empty), matching Git's
+`From <display-remote>` header and aligned ref update / `FETCH_HEAD` plan lines:
 
 ```text
 From /path/to/remote.git
- * [new ref]         origin/main
- 32 objects fetched
+ * [new branch]      main       -> origin/main
 ```
 
-When nothing changed:
+For explicit refspecs or `--dry-run` (including `libra fetch --dry-run .` and
+`libra fetch --dry-run --no-write-fetch-head origin main`), `FETCH_HEAD` plan
+lines are also printed on `stderr` (while non-dry-run `--no-write-fetch-head`
+omits both the file write and the `-> FETCH_HEAD` plan lines):
 
 ```text
-From /path/to/remote.git
-Already up to date with 'origin'
+From .
+ * branch            HEAD       -> FETCH_HEAD
 ```
+
+When a configured fetch has no ref updates, prunes, or displayable `FETCH_HEAD`
+plan lines, `stderr` stays silent (no legacy `Already up to date` or
+`N objects fetched` lines).
 
 ## Structured Output (JSON examples)
 
@@ -851,7 +867,7 @@ refuses a local upstream (`branch.<name>.remote=.`)
 
 A command-line refspec becomes a mergeable FETCH_HEAD line, while --all and configured refspecs stay not-for-merge.
 
-Specifically, each ref selected by an explicit command-line refspec (`libra fetch . left`, `libra fetch origin main`) is written to `.libra/FETCH_HEAD` with an empty second tab-separated field (`<oid>\t\tbranch '<name>' of <url>`), enabling `libra merge FETCH_HEAD` and `fmt-merge-msg`. Records produced by `--all`, configured `remote.<name>.fetch` expansions, or auto-followed tags retain `not-for-merge` in the second field (`<oid>\tnot-for-merge\t<desc>`). `--append` preserves prior lines and appends newly fetched records with their own candidate flag; `--dry-run` writes nothing. When no mergeable line exists in `FETCH_HEAD`, the `FETCH_HEAD` pseudo-ref falls back to the first advertised head.
+Specifically, each ref selected by an explicit command-line refspec (`libra fetch . left`, `libra fetch origin main`) is written to `.libra/FETCH_HEAD` with an empty second tab-separated field (`<oid>\t\tbranch '<name>' of <display-remote>`, preserving anonymous CLI remote spelling such as `.` or `../repo2`), enabling `libra merge FETCH_HEAD` and `fmt-merge-msg`. Records produced by `--all`, configured `remote.<name>.fetch` expansions, or explicit `--tags` retain `not-for-merge` in the second field (`<oid>\tnot-for-merge\t<desc>`), while auto-followed tags update `refs/tags/*` without writing `FETCH_HEAD` entries. `--append` preserves prior lines and appends newly fetched records with their own candidate flag; `--dry-run` writes nothing. When no mergeable line exists in `FETCH_HEAD`, the `FETCH_HEAD` pseudo-ref falls back to the first advertised head.
 
 ## `ext::` Transport Policy
 

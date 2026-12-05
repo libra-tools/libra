@@ -2191,7 +2191,7 @@ fn test_merge_dirty_worktree_refuses_before_state() {
         &run_libra_command(&["checkout", "feature"], temp_path),
         "checkout feature",
     );
-    commit_file(temp_path, "feature.txt", "feature\n", "feature change");
+    commit_file(temp_path, "tracked.txt", "feature\n", "feature change");
     assert_cli_success(
         &run_libra_command(&["checkout", "main"], temp_path),
         "checkout main",
@@ -2202,8 +2202,20 @@ fn test_merge_dirty_worktree_refuses_before_state() {
     let output = run_libra_command(&["merge", "feature"], temp_path);
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
     assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stdout.is_empty(),
+        "dirty refusal must not dump status to stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
-    assert!(report.message.contains("uncommitted changes"));
+    assert!(
+        report
+            .message
+            .contains("Your local changes to the following files would be overwritten by merge:")
+            && report.message.contains("tracked.txt"),
+        "unexpected refusal message: {}",
+        report.message
+    );
     assert!(
         !temp_path.join(".libra").join("merge-state.json").exists(),
         "dirty refusal should not create merge state"
@@ -4345,6 +4357,15 @@ fn test_merge_autostash_config_and_validation() {
     let temp_repo = create_diverged_repo_clean();
     let p = temp_repo.path();
     assert_cli_success(
+        &run_libra_command(&["checkout", "feature"], p),
+        "checkout feature",
+    );
+    commit_file(p, "base.txt", "feature base\n", "feature touches base");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
         &run_libra_command(&["config", "merge.autostash", "sometimes"], p),
         "set bad config",
     );
@@ -4356,8 +4377,8 @@ fn test_merge_autostash_config_and_validation() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // --no-autostash overrides the (invalid) config: merge refuses the dirty
-    // tree via the normal guard instead (dirty worktree blocks a three-way).
+    // --no-autostash overrides the (invalid) config: merge refuses the
+    // overlapping dirty file via the normal overlap guard instead.
     let out = run_libra_command(&["merge", "feature", "--no-autostash"], p);
     assert!(!out.status.success());
     assert!(
@@ -5457,8 +5478,9 @@ fn merge_gitlink_cleanliness_gate_ignores_a_submodule_but_not_a_plain_file() {
         "a plain file where a submodule belongs is a dirty worktree, not a no-op"
     );
     assert!(
-        stderr.contains("uncommitted changes"),
-        "the gate must name the dirty worktree, got: {stderr}"
+        stderr.contains("Your local changes to the following files would be overwritten by merge:")
+            && stderr.contains("vendor"),
+        "the gate must name the dirty worktree path, got: {stderr}"
     );
     assert_eq!(
         std::fs::read_to_string(p.join("vendor")).expect("read the file"),
@@ -9294,7 +9316,9 @@ fn merge_preserves_symlinks_and_executable_bits_when_it_writes() {
             "walk {env:?}: merge must refuse on a mode-only change"
         );
         assert!(
-            String::from_utf8_lossy(&refused.stderr).contains("uncommitted changes, cannot merge"),
+            String::from_utf8_lossy(&refused.stderr).contains(
+                "Your local changes to the following files would be overwritten by merge:"
+            ) && String::from_utf8_lossy(&refused.stderr).contains("tool.sh"),
             "walk {env:?}: refusal diagnostic: {}",
             String::from_utf8_lossy(&refused.stderr)
         );
@@ -14612,12 +14636,23 @@ fn eol_merge_fast_forward_accepts_clean_representation_and_rejects_edits(auto: b
         status_test::i1062_fast_forward_scripts,
     };
     for dirty in [false, true] {
-        let (temp, tip) = if auto {
+        let (temp, _tip) = if auto {
             super::status_test::i861_fast_forward_scripts()
         } else {
             i1062_fast_forward_scripts()
         };
         let repo = temp.path().join("repo");
+        // Have `upstream` also modify `probe.ps1` so clean CRLF representation
+        // permits fast-forward while a real local edit overlaps and blocks it.
+        i1062_ok(&repo, &["switch", "upstream"]);
+        std::fs::write(repo.join("probe.ps1"), b"one\ntwo\nthree\n").unwrap();
+        i1062_ok(&repo, &["add", "probe.ps1"]);
+        i1062_ok(&repo, &["commit", "--no-verify", "-m", "upstream probe"]);
+        let tip = i1062_ok(&repo, &["rev-parse", "HEAD"]);
+        i1062_ok(&repo, &["switch", "main"]);
+        for name in ["probe.ps1", "probe.bat", "probe.cmd"] {
+            std::fs::write(repo.join(name), b"one\r\ntwo\r\n").unwrap();
+        }
         if dirty {
             std::fs::write(repo.join("probe.ps1"), b"real change\r\n").unwrap();
         }
@@ -18343,4 +18378,1009 @@ fn pl12_ff_merge_still_restores_worktree() {
     );
     let content = fs::read_to_string(repo.join("c1.c")).expect("read c1.c after ff merge");
     assert_eq!(content, "c1\n");
+}
+
+// ============================================================================
+// Wave AA-2: MP2-07 (#993), MP2-10 (#1002), MP2-13 (#1007), MP2-14 (#1011),
+// MP2-16 (#1019)
+// ============================================================================
+
+/// MP2-07 (#993): normal committing 3-way (ort/recursive/resolve), fast-forward,
+/// `-s ours`, and octopus merges preserve unrelated unstaged worktree edits and
+/// refuse only overlapping unstaged edits or staged index changes with empty
+/// stdout and Git's `Merge with strategy <name> failed.` diagnostic.
+#[test]
+fn dirty_worktree_overlap_only_across_merge_paths() {
+    // 1. Three-way committing merges (ort, recursive, resolve) on incremental & flat walks.
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        for strategy in ["ort", "recursive", "resolve"] {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            commit_file(p, "keep.txt", "keep\n", "base keep");
+            commit_file(p, "sub/keep.txt", "sub-keep\n", "base sub keep");
+            commit_file(p, "touched.txt", "base\n", "base touched");
+            assert_cli_success(&run_libra_command(&["branch", "topic"], p), "branch topic");
+            assert_cli_success(&run_libra_command(&["checkout", "topic"], p), "co topic");
+            commit_file(p, "touched.txt", "topic\n", "topic edit");
+            assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+            commit_file(p, "main_only.txt", "main\n", "main edit");
+
+            // Unrelated dirty files (root + subdirectory) survive a normal committing merge.
+            fs::write(p.join("keep.txt"), "local keep\n").unwrap();
+            fs::write(p.join("sub/keep.txt"), "local sub-keep\n").unwrap();
+            let stamp =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_010);
+            fs::File::options()
+                .write(true)
+                .open(p.join("keep.txt"))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+            let out = run_libra_command_with_stdin_and_env(
+                &["merge", "-s", strategy, "topic", "-m", "merge topic"],
+                p,
+                "",
+                env,
+            );
+            assert_cli_success(&out, &format!("unrelated dirty {strategy} {env:?}"));
+            assert_eq!(
+                fs::read_to_string(p.join("keep.txt")).unwrap(),
+                "local keep\n"
+            );
+            assert_eq!(
+                fs::read_to_string(p.join("sub/keep.txt")).unwrap(),
+                "local sub-keep\n"
+            );
+            assert_eq!(
+                fs::read_to_string(p.join("touched.txt")).unwrap(),
+                "topic\n"
+            );
+            assert_eq!(
+                fs::metadata(p.join("keep.txt"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                stamp
+            );
+
+            // Overlapping dirty file refuses with exit 2, empty stdout, and strategy line.
+            let repo2 = create_committed_repo_via_cli();
+            let p2 = repo2.path();
+            commit_file(p2, "sub/touched.txt", "base\n", "base");
+            assert_cli_success(&run_libra_command(&["branch", "topic"], p2), "topic");
+            assert_cli_success(&run_libra_command(&["checkout", "topic"], p2), "co topic");
+            commit_file(p2, "sub/touched.txt", "topic\n", "topic edit");
+            assert_cli_success(&run_libra_command(&["checkout", "main"], p2), "co main");
+            commit_file(p2, "main_only.txt", "main\n", "main edit");
+            let head_before = head_commit(p2);
+            fs::write(p2.join("sub/touched.txt"), "local dirty\n").unwrap();
+
+            let refused = run_libra_command_with_stdin_and_env(
+                &["merge", "-s", strategy, "topic", "-m", "merge topic"],
+                p2,
+                "",
+                env,
+            );
+            assert_eq!(
+                refused.status.code(),
+                Some(2),
+                "{strategy} {env:?}: {refused:?}"
+            );
+            let refused_stdout = String::from_utf8_lossy(&refused.stdout);
+            if strategy == "resolve" {
+                assert!(
+                    !refused_stdout.contains("Changes not staged")
+                        && !refused_stdout.contains("modified:"),
+                    "refused resolve merge must not dump status to stdout: {refused_stdout}"
+                );
+            } else {
+                assert!(
+                    refused.stdout.is_empty(),
+                    "refused {strategy} merge must keep stdout empty: {refused_stdout}"
+                );
+            }
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                stderr.contains(
+                    "Your local changes to the following files would be overwritten by merge:\n  sub/touched.txt"
+                ),
+                "{strategy} {env:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("Merge with strategy {strategy} failed.")),
+                "{strategy} {env:?}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("--continue") && !stderr.contains("--abort"),
+                "{strategy} {env:?}: must omit conflict hints: {stderr}"
+            );
+            assert_eq!(head_commit(p2), head_before);
+            assert_eq!(
+                fs::read_to_string(p2.join("sub/touched.txt")).unwrap(),
+                "local dirty\n"
+            );
+        }
+    }
+
+    // 2. Fast-forward merge: unrelated dirty survives, overlapping dirty refuses with exit 1.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        commit_file(p, "keep.txt", "keep\n", "base keep");
+        commit_file(p, "ff.txt", "base\n", "base ff");
+        assert_cli_success(&run_libra_command(&["branch", "ff"], p), "branch ff");
+        assert_cli_success(&run_libra_command(&["checkout", "ff"], p), "co ff");
+        commit_file(p, "ff.txt", "advanced\n", "ff advance");
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+
+        fs::write(p.join("keep.txt"), "local keep\n").unwrap();
+        let out = run_libra_command(&["merge", "ff"], p);
+        assert_cli_success(&out, "ff with unrelated dirty");
+        assert_eq!(
+            fs::read_to_string(p.join("keep.txt")).unwrap(),
+            "local keep\n"
+        );
+        assert_eq!(fs::read_to_string(p.join("ff.txt")).unwrap(), "advanced\n");
+
+        // Overlapping dirty on fast-forward refuses with exit 1 and empty stdout.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "HEAD~1"], p),
+            "reset",
+        );
+        let head_before = head_commit(p);
+        fs::write(p.join("ff.txt"), "local ff\n").unwrap();
+        let refused = run_libra_command(&["merge", "ff"], p);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains(
+                "Your local changes to the following files would be overwritten by merge:\n  ff.txt"
+            ),
+            "{stderr}"
+        );
+        assert_eq!(head_commit(p), head_before);
+        assert_eq!(fs::read_to_string(p.join("ff.txt")).unwrap(), "local ff\n");
+    }
+
+    // 3. `-s ours`: unrelated unstaged edit survives, staged change refuses with exit 2.
+    {
+        let repo = create_diverged_repo_clean();
+        let p = repo.path();
+        fs::write(p.join("base.txt"), "ours dirty\n").unwrap();
+        let out = run_libra_command(&["merge", "-s", "ours", "feature", "-m", "ours"], p);
+        assert_cli_success(&out, "ours with unstaged dirty");
+        assert_eq!(
+            fs::read_to_string(p.join("base.txt")).unwrap(),
+            "ours dirty\n"
+        );
+        assert_eq!(commit_parents(p).len(), 2);
+
+        let repo2 = create_diverged_repo_clean();
+        let p2 = repo2.path();
+        fs::write(p2.join("base.txt"), "staged\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "base.txt"], p2), "stage");
+        let refused = run_libra_command(&["merge", "-s", "ours", "feature", "-m", "ours"], p2);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("Merge with strategy ours failed."),
+            "{stderr}"
+        );
+    }
+
+    // 4. Octopus multi-head merge: unrelated dirty survives, overlapping dirty refuses exit 2.
+    {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        commit_file(p, "keep.txt", "keep\n", "base keep");
+        commit_file(p, "overlap.txt", "base\n", "base overlap");
+        create_branch_commit(p, "alpha", "alpha.txt", "alpha\n");
+        create_branch_commit(p, "beta", "overlap.txt", "beta\n");
+
+        fs::write(p.join("keep.txt"), "local keep\n").unwrap();
+        let out = run_libra_command(&["merge", "alpha", "beta", "--no-verify"], p);
+        assert_cli_success(&out, "octopus with unrelated dirty");
+        assert_eq!(
+            fs::read_to_string(p.join("keep.txt")).unwrap(),
+            "local keep\n"
+        );
+        assert_eq!(fs::read_to_string(p.join("overlap.txt")).unwrap(), "beta\n");
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "HEAD~1"], p),
+            "reset",
+        );
+        fs::write(p.join("overlap.txt"), "local overlap\n").unwrap();
+        let refused = run_libra_command(&["merge", "alpha", "beta", "--no-verify"], p);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("overlap.txt")
+                && stderr.contains("Merge with strategy octopus failed."),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("overlap.txt")).unwrap(),
+            "local overlap\n"
+        );
+    }
+}
+
+/// MP2-07 (#993 / t7611#13): conflicting merge with an unrelated dirty file
+/// preserves the file's content and mtime, refuses when the dirty file overlaps
+/// a conflicted path, and `merge --abort` restores HEAD/index while keeping the
+/// unrelated dirty diff intact.
+#[test]
+fn merge_abort_conflicting_dirty_worktree_preserves_unrelated_diff() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        commit_file(p, "foo", "foo\n", "base foo");
+        commit_file(p, "baz", "baz\n", "base baz");
+        assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
+        assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
+        commit_file(p, "baz", "baz-side\n", "side baz");
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+        commit_file(p, "baz", "baz-main\n", "main baz");
+
+        // Dirtying the conflicted path itself must refuse BEFORE writing merge state.
+        let head_before = head_commit(p);
+        fs::write(p.join("baz"), "local-dirty-baz\n").unwrap();
+        let refused = run_libra_command_with_stdin_and_env(&["merge", "side"], p, "", env);
+        assert_eq!(refused.status.code(), Some(2), "walk {env:?}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "walk {env:?}: {refused:?}");
+        assert!(!p.join(".libra/merge-state.json").exists());
+        assert_eq!(head_commit(p), head_before);
+        assert_eq!(
+            fs::read_to_string(p.join("baz")).unwrap(),
+            "local-dirty-baz\n"
+        );
+
+        // Restore `baz`, dirty unrelated `foo` with pinned mtime, then run conflicting merge.
+        fs::write(p.join("baz"), "baz-main\n").unwrap();
+        fs::write(p.join("foo"), "foo\nxyzzy\n").unwrap();
+        let stamp =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_020);
+        fs::File::options()
+            .write(true)
+            .open(p.join("foo"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+
+        let conflicted = run_libra_command_with_stdin_and_env(&["merge", "side"], p, "", env);
+        assert_eq!(
+            conflicted.status.code(),
+            Some(1),
+            "walk {env:?}: {conflicted:?}"
+        );
+        assert!(p.join(".libra/merge-state.json").exists());
+        assert_eq!(fs::read_to_string(p.join("foo")).unwrap(), "foo\nxyzzy\n");
+        assert_eq!(
+            fs::metadata(p.join("foo")).unwrap().modified().unwrap(),
+            stamp,
+            "walk {env:?}: unrelated dirty file mtime must stay untouched"
+        );
+        assert!(
+            fs::read_to_string(p.join("baz"))
+                .unwrap()
+                .contains("<<<<<<< HEAD")
+        );
+
+        let aborted = run_libra_command(&["merge", "--abort"], p);
+        assert_cli_success(&aborted, "merge --abort");
+        assert!(!p.join(".libra/merge-state.json").exists());
+        assert_eq!(head_commit(p), head_before);
+        assert_eq!(fs::read_to_string(p.join("baz")).unwrap(), "baz-main\n");
+        assert_eq!(fs::read_to_string(p.join("foo")).unwrap(), "foo\nxyzzy\n");
+        let status = run_libra_command(&["status", "--porcelain"], p);
+        assert_cli_success(&status, "status --porcelain");
+        assert_eq!(String::from_utf8_lossy(&status.stdout), " M foo\n");
+    }
+}
+
+/// MP2-07 (#993 / t6424#11 TC-1969 & t6424#12 TC-1970): non-`--no-commit`
+/// `merge -s recursive E^0` with staged `subdir/a` (both different from and
+/// identical to the merge result) refuses with exit 2, empty stdout, exact Git
+/// stderr lines, no `--continue`/`--abort` hints, and unchanged `:subdir/a`.
+#[test]
+fn unrelated_index_changes_staged_refusal_t6424_11_and_12() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        for staged_body in ["staged unrelated\n", "e-version\n"] {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            commit_file(p, "subdir/a", "base-a\n", "base a");
+            commit_file(p, "b", "base-b\n", "base b");
+            assert_cli_success(&run_libra_command(&["branch", "E"], p), "branch E");
+            assert_cli_success(&run_libra_command(&["checkout", "E"], p), "co E");
+            commit_file(p, "subdir/a", "e-version\n", "E a");
+            commit_file(p, "c", "e-c\n", "E c");
+            assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+            commit_file(p, "b", "main-b\n", "M b");
+
+            let head_before = head_commit(p);
+            fs::write(p.join("subdir/a"), staged_body).unwrap();
+            assert_cli_success(
+                &run_libra_command(&["add", "subdir/a"], p),
+                "stage subdir/a",
+            );
+
+            let out = run_libra_command_with_stdin_and_env(
+                &["merge", "-s", "recursive", "E^0"],
+                p,
+                "",
+                env,
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "walk {env:?} body {staged_body:?}: {out:?}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "walk {env:?}: stdout must be empty, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(
+                    "Your local changes to the following files would be overwritten by merge:\n  subdir/a\nMerge with strategy recursive failed."
+                ),
+                "walk {env:?}: unexpected stderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("--continue") && !stderr.contains("--abort"),
+                "walk {env:?}: must not emit conflict hints:\n{stderr}"
+            );
+            assert_eq!(head_commit(p), head_before);
+            assert!(!p.join(".libra/merge-state.json").exists());
+            let staged = run_libra_command(&["show", ":subdir/a"], p);
+            assert_cli_success(&staged, "show :subdir/a");
+            assert_eq!(String::from_utf8_lossy(&staged.stdout), staged_body);
+        }
+    }
+}
+
+/// MP2-10 (#1002): `advice.diverging=false` suppresses the diverging-branches
+/// guidance block on `merge --ff-only` and `merge.ff=only` refusals while
+/// keeping `fatal: Not possible to fast-forward, aborting.` and exit code 128.
+#[test]
+fn merge_ff_only_advice_diverging_suppression() {
+    let repo = create_diverged_repo_clean();
+    let p = repo.path();
+    let head_before = head_commit(p);
+
+    // Default (unset) and `advice.diverging=true`: emit fatal line + diverging advice block.
+    for args in [
+        &["merge", "--ff-only", "feature"][..],
+        &["-c", "merge.ff=only", "merge", "feature"][..],
+        &[
+            "-c",
+            "advice.diverging=true",
+            "merge",
+            "--ff-only",
+            "feature",
+        ][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("Diverging branches can't be fast-forwarded"),
+            "args={args:?}: {stderr}"
+        );
+        assert_eq!(head_commit(p), head_before);
+    }
+
+    // `-c advice.diverging=false`: keep fatal line, suppress diverging advice block.
+    for args in [
+        &[
+            "-c",
+            "advice.diverging=false",
+            "merge",
+            "--ff-only",
+            "feature",
+        ][..],
+        &[
+            "-c",
+            "advice.diverging=false",
+            "-c",
+            "merge.ff=only",
+            "merge",
+            "feature",
+        ][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Diverging branches can't be fast-forwarded"),
+            "advice.diverging=false must omit diverging block for {args:?}: {stderr}"
+        );
+        assert_eq!(head_commit(p), head_before);
+    }
+
+    // Repo config `advice.diverging=false` + `merge.ff=only`.
+    assert_cli_success(
+        &run_libra_command(&["config", "advice.diverging", "false"], p),
+        "set advice.diverging=false",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.ff", "only"], p),
+        "set merge.ff=only",
+    );
+    for args in [
+        &["merge", "--ff-only", "feature"][..],
+        &["merge", "feature"][..],
+    ] {
+        let out = run_libra_command(args, p);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Diverging branches can't be fast-forwarded"),
+            "repo advice.diverging=false must omit diverging block for {args:?}: {stderr}"
+        );
+    }
+
+    // Multi-head `--ff-only` also respects `advice.diverging=false`.
+    assert_cli_success(&run_libra_command(&["branch", "other"], p), "branch other");
+    let multi = run_libra_command(&["merge", "--ff-only", "feature", "other"], p);
+    assert_eq!(multi.status.code(), Some(128), "{multi:?}");
+    let multi_stderr = String::from_utf8_lossy(&multi.stderr);
+    assert!(multi_stderr.contains("Not possible to fast-forward, aborting."));
+    assert!(!multi_stderr.contains("Diverging branches can't be fast-forwarded"));
+
+    // Invalid `advice.diverging` fails closed without panicking.
+    let invalid = run_libra_command(
+        &[
+            "-c",
+            "advice.diverging=notabool",
+            "merge",
+            "--ff-only",
+            "feature",
+        ],
+        p,
+    );
+    assert_eq!(invalid.status.code(), Some(129), "{invalid:?}");
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("advice.diverging"),
+        "{}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+}
+
+/// MP2-13 (#1007 / t6402#15 TC-1900): rename/directory `DestinationBlocked`
+/// consumes `sub/file`, three-way merges `dir~HEAD`, emits exact stdout lines
+/// including `Auto-merging dir~HEAD`, and produces clean `status --short`
+/// (`D  dir`, `DU dir/file-in-the-way`, `AU dir~HEAD`, no `?? dir`).
+#[test]
+fn recursive_df_conflict_and_modify_delete() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let base_lines: String = (1..=10).map(|n| format!("{n}\n")).collect();
+        commit_file(p, "sub/file", &base_lines, "base sub/file");
+        commit_file(p, "dir/file-in-the-way", "base dir file\n", "base dir file");
+
+        assert_cli_success(
+            &run_libra_command(&["branch", "dir-in-way"], p),
+            "branch dir-in-way",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "dir-in-way"], p),
+            "checkout dir-in-way",
+        );
+        commit_file(
+            p,
+            "dir/file-in-the-way",
+            "modified dir file\n",
+            "dir-in-way modifies file-in-the-way",
+        );
+        commit_file(
+            p,
+            "sub/file",
+            &format!("{base_lines}11\n"),
+            "dir-in-way appends 11",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], p),
+            "checkout main",
+        );
+        assert_cli_success(
+            &run_libra_command(&["rm", "dir/file-in-the-way"], p),
+            "rm dir/file-in-the-way",
+        );
+        let head_lines = base_lines.replace("\n5\n", "\n5555\n");
+        fs::remove_file(p.join("sub/file")).unwrap();
+        let _ = fs::remove_dir(p.join("sub"));
+        let _ = fs::remove_dir(p.join("dir"));
+        fs::write(p.join("dir"), &head_lines).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "stage rename");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "commit",
+                    "-m",
+                    "HEAD renames sub/file to dir",
+                    "--no-verify",
+                ],
+                p,
+            ),
+            "commit head rename",
+        );
+
+        let out = run_libra_command_with_stdin_and_env(
+            &["merge", "-s", "recursive", "dir-in-way"],
+            p,
+            "",
+            env,
+        );
+        assert_eq!(out.status.code(), Some(1), "walk {env:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_lines = [
+            "CONFLICT (modify/delete): dir/file-in-the-way deleted in HEAD and modified in dir-in-way.  Version dir-in-way of dir/file-in-the-way left in tree.",
+            "CONFLICT (file/directory): directory in the way of dir from HEAD; moving it to dir~HEAD instead.",
+            "Auto-merging dir~HEAD",
+            "Automatic merge failed; fix conflicts and then commit the result.",
+        ];
+        let actual_lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            actual_lines, expected_lines,
+            "walk {env:?}: unexpected stdout:\n{stdout}"
+        );
+
+        // AC1: exactly 3 unmerged entries, zero `sub/file` entries, no `sub/file` on disk.
+        let unmerged_out = run_libra_command(&["ls-files", "-u"], p);
+        assert_cli_success(&unmerged_out, "ls-files -u");
+        let unmerged_text = String::from_utf8_lossy(&unmerged_out.stdout);
+        let unmerged_lines: Vec<&str> = unmerged_text.lines().collect();
+        assert_eq!(
+            unmerged_lines.len(),
+            3,
+            "walk {env:?}: expected 3 unmerged entries:\n{unmerged_text}"
+        );
+        assert!(
+            unmerged_lines
+                .iter()
+                .any(|l| l.contains(" 1\tdir/file-in-the-way")),
+            "walk {env:?}: missing stage 1 dir/file-in-the-way:\n{unmerged_text}"
+        );
+        assert!(
+            unmerged_lines
+                .iter()
+                .any(|l| l.contains(" 3\tdir/file-in-the-way")),
+            "walk {env:?}: missing stage 3 dir/file-in-the-way:\n{unmerged_text}"
+        );
+        assert!(
+            unmerged_lines.iter().any(|l| l.contains(" 2\tdir~HEAD")),
+            "walk {env:?}: missing stage 2 dir~HEAD:\n{unmerged_text}"
+        );
+        assert!(
+            !unmerged_text.contains("sub/file"),
+            "walk {env:?}: spurious sub/file stage:\n{unmerged_text}"
+        );
+        assert!(
+            !p.join("sub/file").exists(),
+            "walk {env:?}: sub/file must not exist on disk"
+        );
+
+        // AC2: complete three-way merged `dir~HEAD` (1..4, 5555, 6..11) + modified `dir/file-in-the-way`.
+        let expected_merged = format!("{head_lines}11\n");
+        assert_eq!(
+            fs::read_to_string(p.join("dir~HEAD")).unwrap(),
+            expected_merged,
+            "walk {env:?}: dir~HEAD content truncated or wrong"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("dir/file-in-the-way")).unwrap(),
+            "modified dir file\n",
+            "walk {env:?}: dir/file-in-the-way content wrong"
+        );
+
+        // AC4: `status --short` reports `D  dir`, `DU dir/file-in-the-way`, `AU dir~HEAD`.
+        let status = run_libra_command(&["status", "--short"], p);
+        assert_cli_success(&status, "status --short");
+        let status_stdout = String::from_utf8_lossy(&status.stdout);
+        let status_lines: Vec<&str> = status_stdout.lines().collect();
+        assert_eq!(
+            status_lines,
+            vec!["D  dir", "DU dir/file-in-the-way", "AU dir~HEAD"],
+            "walk {env:?}: unexpected status --short:\n{status_stdout}"
+        );
+    }
+}
+
+/// MP2-14 (#1011 / DEFER-MP-05): extended path labels on `diff3` and `zdiff3`
+/// (including `||||||| <ancestor>:<old_path>`), `rename/rename(1to1)`
+/// (`SameDestination`), bare same-path markers, and byte-identical `AUTO_MERGE`
+/// tree entries on both incremental and flat walks.
+#[test]
+fn extended_marker_labels_diff3_zdiff3_and_auto_merge() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        // 1. Forward rename (TC-1908) & reverse rename (TC-1909) under merge, diff3, zdiff3.
+        for style in ["merge", "diff3", "zdiff3"] {
+            for reverse in [false, true] {
+                let repo = create_committed_repo_via_cli();
+                let p = repo.path();
+                let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
+                commit_file(p, "original_file", &base, "base");
+                let base_abbrev = merge_base_abbrev7(p, "HEAD", "HEAD");
+                assert_cli_success(&run_libra_command(&["branch", "rename"], p), "branch");
+                assert_cli_success(&run_libra_command(&["checkout", "rename"], p), "co rename");
+                fs::write(p.join("original_file"), format!("{base}9\n")).unwrap();
+                assert_cli_success(
+                    &run_libra_command(&["mv", "original_file", "renamed_file"], p),
+                    "mv",
+                );
+                assert_cli_success(
+                    &run_libra_command(&["commit", "-m", "rename", "--no-verify"], p),
+                    "commit rename",
+                );
+                assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+                commit_file(p, "original_file", &format!("{base}8.5\n"), "main");
+                if !reverse {
+                    assert_cli_success(
+                        &run_libra_command(&["checkout", "rename"], p),
+                        "back rename",
+                    );
+                }
+                assert_cli_success(
+                    &run_libra_command(&["config", "merge.conflictStyle", style], p),
+                    "set style",
+                );
+
+                let target = if reverse { "rename^0" } else { "main^0" };
+                let out = run_libra_command_with_stdin_and_env(
+                    &["merge", "-s", "recursive", target],
+                    p,
+                    "",
+                    env,
+                );
+                assert_eq!(out.status.code(), Some(1), "{style} rev={reverse} {env:?}");
+
+                let body = fs::read_to_string(p.join("renamed_file")).unwrap();
+                let expected_ours = if reverse {
+                    "<<<<<<< HEAD:original_file"
+                } else {
+                    "<<<<<<< HEAD:renamed_file"
+                };
+                let expected_theirs = if reverse {
+                    ">>>>>>> rename^0:renamed_file"
+                } else {
+                    ">>>>>>> main^0:original_file"
+                };
+                assert!(
+                    body.lines().any(|l| l == expected_ours),
+                    "{style} rev={reverse} {env:?}:\n{body}"
+                );
+                assert!(
+                    body.lines().any(|l| l == expected_theirs),
+                    "{style} rev={reverse} {env:?}:\n{body}"
+                );
+                if style != "merge" {
+                    let expected_base = format!("||||||| {base_abbrev}:original_file");
+                    assert!(
+                        body.lines().any(|l| l == expected_base),
+                        "{style} rev={reverse} {env:?} expected {expected_base}:\n{body}"
+                    );
+                }
+                let auto_merge =
+                    run_libra_command(&["cat-file", "-p", "AUTO_MERGE:renamed_file"], p);
+                assert_cli_success(&auto_merge, "AUTO_MERGE:renamed_file");
+                assert_eq!(
+                    String::from_utf8_lossy(&auto_merge.stdout),
+                    body,
+                    "{style} rev={reverse} {env:?}: AUTO_MERGE must match worktree byte-for-byte"
+                );
+            }
+        }
+
+        // 2. rename/rename(1to1) (`SameDestination`) under diff3 & zdiff3.
+        for style in ["diff3", "zdiff3"] {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
+            commit_file(p, "old", &base, "base");
+            let base_abbrev = merge_base_abbrev7(p, "HEAD", "HEAD");
+            assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
+            assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
+            fs::write(p.join("old"), format!("{base}side\n")).unwrap();
+            assert_cli_success(&run_libra_command(&["mv", "old", "new"], p), "mv side");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", "side 1to1", "--no-verify"], p),
+                "commit side",
+            );
+            assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+            fs::write(p.join("old"), format!("{base}main\n")).unwrap();
+            assert_cli_success(&run_libra_command(&["mv", "old", "new"], p), "mv main");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", "main 1to1", "--no-verify"], p),
+                "commit main",
+            );
+            assert_cli_success(
+                &run_libra_command(&["config", "merge.conflictStyle", style], p),
+                "set style",
+            );
+
+            let out = run_libra_command_with_stdin_and_env(&["merge", "side"], p, "", env);
+            assert_eq!(out.status.code(), Some(1), "1to1 {style} {env:?}");
+            let body = fs::read_to_string(p.join("new")).unwrap();
+            assert!(body.lines().any(|l| l == "<<<<<<< HEAD:new"), "{body}");
+            assert!(
+                body.lines()
+                    .any(|l| l == format!("||||||| {base_abbrev}:old")),
+                "{body}"
+            );
+            assert!(body.lines().any(|l| l == ">>>>>>> side:new"), "{body}");
+            let auto_merge = run_libra_command(&["cat-file", "-p", "AUTO_MERGE:new"], p);
+            assert_cli_success(&auto_merge, "AUTO_MERGE:new");
+            assert_eq!(String::from_utf8_lossy(&auto_merge.stdout), body);
+        }
+
+        // 3. Same-path conflicts remain bare under merge, diff3, zdiff3.
+        for style in ["merge", "diff3", "zdiff3"] {
+            let repo = create_committed_repo_via_cli();
+            let p = repo.path();
+            commit_file(p, "same", "1\n2\n3\n", "base");
+            let base_abbrev = merge_base_abbrev7(p, "HEAD", "HEAD");
+            assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
+            commit_file(p, "same", "1\nmain\n3\n", "main");
+            assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
+            commit_file(p, "same", "1\nside\n3\n", "side");
+            assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+            assert_cli_success(
+                &run_libra_command(&["config", "merge.conflictStyle", style], p),
+                "set style",
+            );
+            let out = run_libra_command_with_stdin_and_env(&["merge", "side"], p, "", env);
+            assert_eq!(out.status.code(), Some(1));
+            let body = fs::read_to_string(p.join("same")).unwrap();
+            assert!(body.lines().any(|l| l == "<<<<<<< HEAD"), "{body}");
+            assert!(body.lines().any(|l| l == ">>>>>>> side"), "{body}");
+            if style != "merge" {
+                assert!(
+                    body.lines().any(|l| l == format!("||||||| {base_abbrev}")),
+                    "{body}"
+                );
+            }
+            let auto_merge = run_libra_command(&["cat-file", "-p", "AUTO_MERGE:same"], p);
+            assert_cli_success(&auto_merge, "AUTO_MERGE:same");
+            assert_eq!(String::from_utf8_lossy(&auto_merge.stdout), body);
+        }
+    }
+}
+
+/// MP2-16 (#1019 / t6422#19 TC-1955 `mod6`): chained `DivergentRenames`
+/// (`one->{two,six}`, `three->{four,two}`, `five->{six,four}`) preserves every
+/// ours-region line (specifically `20` in `two`), emits 7-char outer and 8-char
+/// nested markers, and matches `:2:`/`:3:` stage blobs on both incremental and
+/// flat walks.
+#[test]
+fn nested_multiway_conflict_preserves_ours_and_markers() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let seq_lines = |start: usize, end: usize| -> String {
+            (start..=end).map(|n| format!("{n}\n")).collect()
+        };
+        commit_file(p, "one", &seq_lines(11, 19), "O one");
+        commit_file(p, "three", &seq_lines(31, 39), "O three");
+        commit_file(p, "five", &seq_lines(51, 59), "O five");
+
+        assert_cli_success(&run_libra_command(&["branch", "A"], p), "branch A");
+        assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+
+        // Branch A: one->two (+10), three->four (+40), five->six (+50).
+        assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A");
+        fs::remove_file(p.join("one")).unwrap();
+        fs::remove_file(p.join("three")).unwrap();
+        fs::remove_file(p.join("five")).unwrap();
+        fs::write(p.join("two"), format!("10\n{}", seq_lines(11, 19))).unwrap();
+        fs::write(p.join("four"), format!("{}40\n", seq_lines(31, 39))).unwrap();
+        fs::write(p.join("six"), format!("50\n{}", seq_lines(51, 59))).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "add A");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "A", "--no-verify"], p),
+            "commit A",
+        );
+
+        // Branch B: one->six (+20), three->two (+40.5), five->four (+60).
+        assert_cli_success(&run_libra_command(&["checkout", "B"], p), "co B");
+        fs::remove_file(p.join("one")).unwrap();
+        fs::remove_file(p.join("three")).unwrap();
+        fs::remove_file(p.join("five")).unwrap();
+        fs::write(p.join("six"), format!("{}20\n", seq_lines(11, 19))).unwrap();
+        fs::write(p.join("two"), format!("{}40.5\n", seq_lines(31, 39))).unwrap();
+        fs::write(p.join("four"), format!("{}60\n", seq_lines(51, 59))).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "add B");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "B", "--no-verify"], p),
+            "commit B",
+        );
+
+        assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A");
+        let out =
+            run_libra_command_with_stdin_and_env(&["merge", "-s", "recursive", "B^0"], p, "", env);
+        assert_eq!(out.status.code(), Some(1), "walk {env:?}: {out:?}");
+
+        let merged_one = format!("10\n{}20\n", seq_lines(11, 19));
+        let merged_three = format!(
+            "{}<<<<<<<< HEAD:four\n40\n========\n40.5\n>>>>>>>> B^0:two\n",
+            seq_lines(31, 39)
+        );
+        let merged_five = format!("50\n{}60\n", seq_lines(51, 59));
+
+        let show_stage = |spec: &str| -> String {
+            let out = run_libra_command(&["show", spec], p);
+            assert_cli_success(&out, &format!("show {spec}"));
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        assert_eq!(show_stage(":2:two"), merged_one, "walk {env:?}: :2:two");
+        assert_eq!(show_stage(":3:two"), merged_three, "walk {env:?}: :3:two");
+        assert_eq!(show_stage(":2:four"), merged_three, "walk {env:?}: :2:four");
+        assert_eq!(show_stage(":3:four"), merged_five, "walk {env:?}: :3:four");
+        assert_eq!(show_stage(":2:six"), merged_five, "walk {env:?}: :2:six");
+        assert_eq!(show_stage(":3:six"), merged_one, "walk {env:?}: :3:six");
+
+        let expected_two =
+            format!("<<<<<<< HEAD\n{merged_one}=======\n{merged_three}>>>>>>> B^0\n");
+        let expected_four =
+            format!("<<<<<<< HEAD\n{merged_three}=======\n{merged_five}>>>>>>> B^0\n");
+        let expected_six = format!("<<<<<<< HEAD\n{merged_five}=======\n{merged_one}>>>>>>> B^0\n");
+
+        assert_eq!(
+            fs::read_to_string(p.join("two")).unwrap(),
+            expected_two,
+            "walk {env:?}: worktree `two` must preserve line 20 and 7/8-char markers"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("four")).unwrap(),
+            expected_four,
+            "walk {env:?}: worktree `four`"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("six")).unwrap(),
+            expected_six,
+            "walk {env:?}: worktree `six`"
+        );
+    }
+}
+
+/// MP2-16 (#1019 / t6422#24 TC-1957): nested rename/rename(2to1) conflict on
+/// `three` (`L^0` / `R^0`, Spanish/German edits) produces 7-char outer markers,
+/// 8-char nested markers, shared lines `2..9` outside markers, and byte-exact
+/// `:2:three` / `:3:three` stage blobs on both incremental and flat walks.
+#[test]
+fn nested_rename_2to1_conflict_outer_marker_width() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        commit_file(p, "one", base, "O one");
+        commit_file(p, "two", base, "O two");
+
+        assert_cli_success(&run_libra_command(&["branch", "L"], p), "branch L");
+        assert_cli_success(&run_libra_command(&["branch", "R"], p), "branch R");
+
+        assert_cli_success(&run_libra_command(&["checkout", "L"], p), "co L");
+        assert_cli_success(&run_libra_command(&["mv", "one", "three"], p), "mv L");
+        fs::write(p.join("three"), "uno\n2\n3\n4\n5\n6\n7\n8\n9\n10\n").unwrap();
+        fs::write(p.join("two"), "1\n2\n3\n4\n5\n6\n7\n8\n9\ndiez\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "add L");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "L", "--no-verify"], p),
+            "commit L",
+        );
+
+        assert_cli_success(&run_libra_command(&["checkout", "R"], p), "co R");
+        assert_cli_success(&run_libra_command(&["mv", "two", "three"], p), "mv R");
+        fs::write(p.join("three"), "1\n2\n3\n4\n5\n6\n7\n8\n9\nzehn\n").unwrap();
+        fs::write(p.join("one"), "eins\n2\n3\n4\n5\n6\n7\n8\n9\n10\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "add R");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "R", "--no-verify"], p),
+            "commit R",
+        );
+
+        assert_cli_success(&run_libra_command(&["checkout", "L"], p), "co L");
+        let out =
+            run_libra_command_with_stdin_and_env(&["merge", "-s", "recursive", "R^0"], p, "", env);
+        assert_eq!(out.status.code(), Some(1), "walk {env:?}: {out:?}");
+
+        let expected_s2 = concat!(
+            "<<<<<<<< HEAD:three\n",
+            "uno\n",
+            "========\n",
+            "eins\n",
+            ">>>>>>>> R^0:one\n",
+            "2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        );
+        let expected_s3 = concat!(
+            "1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+            "<<<<<<<< HEAD:two\n",
+            "diez\n",
+            "========\n",
+            "zehn\n",
+            ">>>>>>>> R^0:three\n",
+        );
+        let expected_three = concat!(
+            "<<<<<<< HEAD\n",
+            "<<<<<<<< HEAD:three\n",
+            "uno\n",
+            "========\n",
+            "eins\n",
+            ">>>>>>>> R^0:one\n",
+            "=======\n",
+            "1\n",
+            ">>>>>>> R^0\n",
+            "2\n3\n4\n5\n6\n7\n8\n9\n",
+            "<<<<<<< HEAD\n",
+            "10\n",
+            "=======\n",
+            "<<<<<<<< HEAD:two\n",
+            "diez\n",
+            "========\n",
+            "zehn\n",
+            ">>>>>>>> R^0:three\n",
+            ">>>>>>> R^0\n",
+        );
+
+        let s2 = run_libra_command(&["show", ":2:three"], p);
+        assert_cli_success(&s2, "show :2:three");
+        assert_eq!(
+            String::from_utf8(s2.stdout).unwrap(),
+            expected_s2,
+            "walk {env:?}: :2:three"
+        );
+        let s3 = run_libra_command(&["show", ":3:three"], p);
+        assert_cli_success(&s3, "show :3:three");
+        assert_eq!(
+            String::from_utf8(s3.stdout).unwrap(),
+            expected_s3,
+            "walk {env:?}: :3:three"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("three")).unwrap(),
+            expected_three,
+            "walk {env:?}: worktree `three`"
+        );
+    }
 }

@@ -15067,3 +15067,46 @@ fn expiry_date_dst_inputs_unchanged() {
         );
     }
 }
+
+/// GIC-10 (#817 Body & Comments #1–#7): all dash-prefixed config values from
+/// TC-1106, TC-1108, TC-1110, TC-1116, TC-1201, TC-1375/1377, TC-1795, TC-2885,
+/// and TC-2891..2899 persist and round-trip without `--` across SQLite and Redb.
+#[test]
+fn issue_817_config_dash_values_roundtrip_all_comments() {
+    let cases = [
+        ("core.whitespace", "-trailing-space"),
+        ("core.whitespace", "-space-before-tab"),
+        ("core.whitespace", "-indent-with-non-tab"),
+        ("core.whitespace", "-tab-in-indent"),
+        ("core.whitespace", "-blank-at-eol"),
+        ("remote.remote_one.tagopt", "--no-tags"),
+        ("branch.main.mergeoptions", "-n"),
+        ("tag.sort", "-refname"),
+        ("versionsort.prereleaseSuffix", "-rc"),
+    ];
+
+    let repo = tempdir().expect("create tempdir");
+    init_repo_via_cli(repo.path());
+
+    for (key, value) in cases {
+        let set = run_libra_command(&["config", key, value], repo.path());
+        assert_cli_success(&set, &format!("config {key} {value}"));
+        assert!(set.stderr.is_empty());
+
+        let get_flag = run_libra_command(&["config", "--get", key], repo.path());
+        assert_cli_success(&get_flag, &format!("config --get {key}"));
+        assert_eq!(
+            String::from_utf8_lossy(&get_flag.stdout).trim_end_matches('\n'),
+            value,
+            "config --get {key} round-trip mismatch"
+        );
+
+        let get_implicit = run_libra_command(&["config", key], repo.path());
+        assert_cli_success(&get_implicit, &format!("config {key}"));
+        assert_eq!(
+            String::from_utf8_lossy(&get_implicit.stdout).trim_end_matches('\n'),
+            value,
+            "implicit config {key} round-trip mismatch"
+        );
+    }
+}

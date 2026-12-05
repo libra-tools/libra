@@ -297,11 +297,12 @@ The remaining shapes are Git's path-level rename conflicts:
 Conflict markers a rename-involved merge writes are one character longer than
 an ordinary content conflict's, and each side is labelled `<branch>:<path>`
 rather than by branch alone — only the side that actually renamed carries the
-destination path, the other keeps the source. Both match Git. Under
-`merge.conflictStyle=diff3` the common-ancestor marker is qualified with the
-source path too; Libra writes it as `base:<path>`, keeping the `base` label its
-diff3 output has always used, where Git uses the abbreviated ancestor commit
-id instead (an intentional output difference).
+destination path, the other keeps the source. Under `merge.conflictStyle=diff3`
+and `zdiff3`, extended `:<path>` labels apply consistently to all three markers
+(`||||||| <ancestor>:<old>` for rename conflicts, `rename/rename(1to1)`,
+relocated D/F rename conflicts, and recorded `AUTO_MERGE` trees, while nested
+inner rename sub-merges retain `base:<old>` and same-path conflicts keep bare
+labels).
 
 Directory renames are inferred at the outer merge. When every tracked path has
 left an old directory and one destination directory has the unique highest
@@ -615,7 +616,7 @@ Success output keeps the historical `files_changed` numeric field and adds merge
 
 initial pull into an unborn branch records initial pull.
 
-merge and pull ff-only print git's diverging advice.
+merge and pull ff-only print git's diverging advice unless `advice.diverging=false` is configured (via repo/global/system config or `-c advice.diverging=false`), which suppresses the diverging advice block while preserving `fatal: Not possible to fast-forward, aborting.` (exit 128).
 
 merge --no-commit still fast-forwards.
 
@@ -629,7 +630,7 @@ If the editor exits non-zero or cannot be started, Libra applies the merge to th
 
 Content-conflict progress (`Auto-merging <path>`, `CONFLICT (content): Merge conflict in <path>`, `Automatic merge failed; fix conflicts and then commit the result.`) and autostash notices (`Created autostash: <oid>`, `When finished, apply stashed changes with `libra stash pop``) go to stdout; `--json`/`-q` suppress them.
 
-`--no-commit` allows unrelated unstaged edits and preserves them; only edits that overlap paths the merge actually rewrites are refused with the offending paths listed. Merge writes skip paths whose result already matches HEAD, preserving their mtime and any unrelated working-tree content.
+Overlap-only dirty-worktree checks apply across all merge paths — normal committing and `--no-commit` three-way (`ort`/`recursive`/`resolve`), `-s ours`, octopus, fast-forward, and conflicted merges + `--abort`: unrelated unstaged modifications are preserved untouched (byte-identical and mtime-preserved on unchanged paths, and kept intact by `merge --abort`), while overlapping unstaged changes and staged index changes refuse before mutating HEAD/index/worktree with Git-exact diagnostics (`error: Your local changes to the following files would be overwritten by merge:`, `Merge with strategy <strategy> failed.`, empty stdout, and no `--continue`/`--abort` hints).
 
 `-s resolve` prints `Trying really trivial in-index merge...` followed by `Wonderful.` and completes an in-index merge as `In-index merge` when each path is changed on at most one side; otherwise it prints `Nope.` and continues with the normal three-way engine. `-q` and `--json` suppress these diagnostics.
 
@@ -657,7 +658,11 @@ A real merge conflict exits **1**. A fast-forward refusal caused by dirty or col
 
 When a strategy in a repeated `-s` chain cannot handle the merge because of local worktree/untracked state, Libra prints `Rewinding the tree to pristine...` before the next `Trying merge strategy ...`; if no strategy handles it, it prints `No merge strategy handled the merge.` and exits **2** without changing the repository.
 
-A content conflict created by a rename labels each side with its own path (`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`); same-path conflicts keep bare labels.
+A content conflict created by a rename labels each side with its own path (`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`), and under `merge.conflictStyle=diff3`/`zdiff3` also qualifies the base marker (`||||||| <ancestor>:<old>`) consistently across rename conflicts, `rename/rename(1to1)`, relocated D/F rename conflicts, and `AUTO_MERGE` trees; same-path conflicts keep bare labels.
+
+When a rename destination is blocked by a surviving directory (`DestinationBlocked`, e.g., `sub/file` renamed to `dir` while the other side has `dir/file-in-the-way`), the merge consumes `sub/file` (leaving no spurious `sub/file` stages or worktree file), performs the three-way merge into the relocated `dir~HEAD` path (printing `Auto-merging dir~HEAD`), and `status --short` reports `D  dir`, `DU dir/file-in-the-way`, and `AU dir~HEAD` without a bogus `?? dir/` entry.
+
+Chained `DivergentRenames` destination collisions resolve in two phases across both incremental and flat tree walks so stage-2 (`ours`) lines are preserved without loss.
 
 `--squash` writes Git's `SQUASH_MSG`: `Squashed commit of the following:` followed by each target-side commit's medium `show -s` block (newest first, author identity/date); a conflicted squash appends the `# Conflicts:` section before the following plain `commit`.
 

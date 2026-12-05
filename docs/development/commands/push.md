@@ -385,6 +385,7 @@ See the user-facing command page for capability-first discovery, `object-format=
 - 2026-11-25（issues/480 HP-25）：本地路径目标的 `-u` 直接写 `branch.<name>.remote`（路径）与 `branch.<name>.merge`，匿名目标没有 `refs/remotes/<path>` 可供 upstream 校验；非快进默认拒绝且零写入，`--force` 前滚。回归 `push_test::test_push_local_libra_non_ff_force_upstream_and_other_branch`。
 
 - 2026-11-25（issues/480 HP-26）：本地 Git 目标拒绝更新非裸仓库当前检出分支；`<ref>.lock` 已存在时 `create_new` 失败且不写 ref；非快进默认拒绝、`--force` 前滚；推送结果可由 `ls-remote`/`fetch` 回读。回归 `push_test::test_push_local_git_reject_and_reread`。
+- 2026-12-05（CFP-26 / #1036，Wave AA）：在 `--force` 同时启用 `--force-with-lease` 时仍逐 ref 评估租约状态，对被 `--force` 覆盖的过期租约（即使本身为快进推送，匹配 `t5533#3` / `TC-2215`）置 `plan.update.forced = true` 并输出 `(forced update)`；补齐 FP-06（`TC-2215..2217`）、FP-21（`TC-2223`/`TC-2225`/删除租约）与 FP-25（`TC-2231` 空期望 `branch:`）双后端回归。
 
 ## Issue #1048 `ext::` 传输拒绝合同（I1048-02 / I1048-04）
 

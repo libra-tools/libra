@@ -467,7 +467,12 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 
 - 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。
 
-- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值（`--all`、配置 refspec 展开与自动跟随 tag 保持 `false`）；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`），不再在渲染层从 `result.refspec` 二次推断；原 `format_fetch_head_marks_every_ref_not_for_merge` 改写为 `format_fetch_head_marks_config_refs_not_for_merge` 并补齐 AC1–AC16 单元/集成测试，`pseudo_ref::fetch_head` 保持优先可合并行、无候选时回退首个 advertised head 的双路径。
+- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`）。
+- 2026-12-05（Wave AA：`CFP-18` #865、`CFP-21` #878、`CFP-22` #879、`CFP-23` #976）：
+  - `CFP-18`（#865）：`run_fetch`（`--all`）与 `execute_safe` 改为在返回首个失败错误前，先为所有成功的远端执行 `write_fetch_head`、释放 pack `.keep` 锁并输出人读/porcelain 报告，补齐 FP-11 AC5–AC8 回归。
+  - `CFP-21`（#878）：在 `dry_run` 与空更新早返回路径均构造 `fetch_head_records`，重写 `render_fetch_output` 统一在 stderr 输出 `From <display-remote>` 与 ` * branch/tag <name> -> FETCH_HEAD` 计划行（`show_fetch_head = write_fetch_head || dry_run`，覆盖 `--dry-run .`、`--dry-run <remote>` 与 `--dry-run --no-write-fetch-head`；非 dry-run `--no-write-fetch-head` 省略写入与计划行），移除旧版 `Already up to date with '...'` 与 `N objects fetched`，无变更配置抓取静默。
+  - `CFP-22`（#879）：`FetchRepositoryResult` 新增结构化 `rejected: Vec<FetchRefRejection>`，SQLite/Redb 更新路径捕获非快进、检出分支与标签冲突拒绝，`format_fetch_porcelain` 在返回错误前于 stdout 输出 `! <old> <new> <local-ref>` 拒绝行。
+  - `CFP-23`（#976）：`TagFetchMode::AutoFollow` 下不再把自动跟随标签传入 `build_fetch_head_records`（仍写入 `refs/tags/*`），并在 `FetchRepositoryResult.display_remote` 保留匿名 CLI 远端拼写（`.`、`../repo2`）供 `format_fetch_head` 使用（覆盖 `TC-1865` / `TC-2025`）。
 
 ## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
 

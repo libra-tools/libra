@@ -49,7 +49,7 @@ libra worktree doctor [<workspace-id>] [--limit <n>] [--cursor <cursor>]
 
 | 参数 / 标志 | 说明 |
 |-------------|------|
-| `<NAME>` | 稳定的 worktree 名称。默认在共享存储下创建 `.libra/worktree/linked/<NAME>`。 |
+| `<NAME>` | 稳定的 worktree 名称（或路径形态的目标如 `../other-wt`、`./wt`、`sub/wt`、`/abs/path/wt`）。裸单段名称默认在共享存储下创建 `.libra/worktree/linked/<NAME>`；路径形态参数自动从末段推导注册名称并在该路径创建 worktree（不得与 `--path` 同时指定）。 |
 | `[TARGET]` | 可选 branch 或 commit-ish。已有分支附着检出；任一 worktree 已检出该分支时拒绝。其他 commit-ish 创建分离 HEAD。未知目标在创建前拒绝；不支持远程分支猜测和 `--track`/`--no-track`。 |
 | `--path <PATH>` | 完整外部目标路径，可绝对或相对调用者当前目录。标准构建中除非使用 `--force`，否则必须不存在或为空目录；不能是符号链接，共享存储内只允许该名称自身的托管默认路径。它不是需要再拼接名称的父目录。 |
 | `-d, --detach` | 即使 `TARGET` 是分支，也使用分离 HEAD。 |
@@ -699,16 +699,8 @@ Git 的 `git worktree lock` 也支持 `--reason`，Libra 保留了这一点。�
 
 支持统一 worktree 目录的版本首次打开仓库时，会写入 `2026101902` worktree 布局能力标记。此后 Libra 0.30.66 及更早版本会拒绝该仓库中的所有命令，包括与 worktree 无关的命令。已发布二进制在 Linux 上始于 v0.30.67、macOS/Windows 上始于 v0.30.68 支持此标记，但标记本身不能保证中间版本可安全管理命名 worktree。v0.30.85 对 registry 的任何写入都会使用 schema 4，即使没有命名条目。此后请使用 v0.30.85 或包含其 registry 与身份安全修复的后续发行版执行 worktree 命令；较早的 v0.31.0 不含这些修复。现有 worktree 目录不会移动。
 
-## 条件兼容路径优先写法（`--git-compat`）
+## Git 路径优先兼容（默认路径形态 `add` 与 `--git-compat`）
 
-without --git-compat, path-shaped worktree add is rejected and hints libra worktree add other-wt other --path ../other-wt
+不带 `--git-compat` 的路径形态调用 `libra worktree add ../other-wt [target]`（首位置参数含 `/` 或 `\`，或为 `.`/`..`）现已默认接受：Libra 自动从路径末段推导注册名，在该目标目录创建 linked worktree 并检出 `[target]`。裸单段名称（如 `libra worktree add my-wt [target]`）继续使用托管默认路径 `.libra/worktree/linked/<NAME>`。
 
-worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
-
-git-compat rejects a derived name before the database opens
-
-git-compat with an explicit path flag exits 129 before the database opens
-
-git-compat with fuse exits 129 before a FUSE mount
-
-非法的 `worktree add` 名称与 `--git-compat` 冲突在打开仓库数据库、应用迁移或创建 `worktrees.lock` 之前即以退出码 `129` 拒绝。
+`--git-compat` 继续保留以向后兼容（例如将裸单段路径 `libra worktree add --git-compat other-wt other` 路由到 `./other-wt`）。路径形态参数或 `--git-compat` 与 `--path` 冲突（`LBR-CLI-002`）、不可推导或非法路径（`../`、`..`、`.`、`/`）及非法推导名（`LBR-CLI-003`）、以及 `--git-compat` 与 `--fuse` 组合，均在打开仓库数据库、应用迁移、创建 `worktrees.lock` 或挂载 FUSE 之前以退出码 `129` fail-closed 拒绝。

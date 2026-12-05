@@ -1540,6 +1540,8 @@ async fn test_log_quiet_does_not_initialize_pager() {
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempdir().unwrap();
     let _path = test::ScopedEnvVar::set("PATH", missing_bin_dir.path());
+    let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+    let _env_pager = test::ScopedEnvVar::unset("PAGER");
     let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
     let args = LogArgs::try_parse_from(["libra", "--oneline"]).unwrap();
@@ -2223,6 +2225,8 @@ async fn test_log_patch_no_pathspec() {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin_dir.display(), old_path);
         let _path = test::ScopedEnvVar::set("PATH", &new_path);
+        let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+        let _env_pager = test::ScopedEnvVar::unset("PAGER");
         let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
         let args = LogArgs::try_parse_from(["libra", "--number", "2", "-p"]).unwrap();
@@ -2323,6 +2327,8 @@ async fn test_log_patch_with_pathspec() {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin_dir.display(), old_path);
         let _path = test::ScopedEnvVar::set("PATH", &new_path);
+        let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+        let _env_pager = test::ScopedEnvVar::unset("PAGER");
         let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
         let args = LogArgs::try_parse_from(["libra", "-p", "A.txt"]).unwrap();

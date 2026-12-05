@@ -501,7 +501,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 initial pull into an unborn branch records initial pull.
 
-merge and pull ff-only print git's diverging advice.
+merge and pull ff-only print git's diverging advice，配置 `advice.diverging=false`（仓库/全局/系统配置或 `-c advice.diverging=false`）时抑制分叉提示块并保留 `fatal: Not possible to fast-forward, aborting.`（退出码 128）；合并阶段同样继承仅重叠脏工作树检查与 Git 精确暂存/重叠拒绝诊断（`Merge with strategy <strategy> failed.`，stdout 为空，无 `--continue`/`--abort` 提示）。
 
 优先级：`--ff-only` 胜过 `--rebase`；`--rebase` 胜过 `--ff`/`--no-ff`；配置 `pull.ff=only` 胜过 `pull.rebase`；配置 `pull.rebase=true` 胜过命令行 `--ff`/`--no-ff`；`pull.rebase=false` 时由 ff 标志决定。
 

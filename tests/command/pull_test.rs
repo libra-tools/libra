@@ -2343,12 +2343,21 @@ fn eol_pull_fast_forward_accepts_clean_representation_and_preserves_edits(auto: 
         status_test::i1062_fast_forward_scripts,
     };
     for dirty in [false, true] {
-        let (temp, tip) = if auto {
+        let (temp, _tip) = if auto {
             super::status_test::i861_fast_forward_scripts()
         } else {
             i1062_fast_forward_scripts()
         };
         let source = temp.path().join("repo");
+        // Have `upstream` modify `probe.ps1` so clean CRLF representation must
+        // allow the fast-forward overwrite while a real worktree edit overlaps
+        // and blocks the fast-forward.
+        i1062_ok(&source, &["switch", "upstream"]);
+        fs::write(source.join("probe.ps1"), b"one\ntwo\nthree\n").unwrap();
+        i1062_ok(&source, &["add", "probe.ps1"]);
+        i1062_ok(&source, &["commit", "--no-verify", "-m", "upstream probe"]);
+        let tip = i1062_ok(&source, &["rev-parse", "HEAD"]);
+        i1062_ok(&source, &["switch", "main"]);
         let bare = temp.path().join("remote.git");
         let local = temp.path().join("local");
         let git = Command::new("git")
@@ -7081,4 +7090,96 @@ fn pl13_noisy_fail_editor__machine_json() {
     let parsed: serde_json::Value =
         serde_json::from_str(line).expect("parse --machine stderr line");
     assert!(parsed.is_object(), "expected JSON object, got: {parsed}");
+}
+
+/// MP2-10 (#1002): `advice.diverging=false` suppresses the diverging-branches
+/// guidance block on `pull --ff-only` and `pull.ff=only` refusals while keeping
+/// `fatal: Not possible to fast-forward, aborting.` and exit code 128.
+#[test]
+fn pull_ff_only_advice_diverging_suppression() {
+    let f1 = PlFixtureF1::new();
+    let head_before = f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]);
+
+    // Default (unset): both fatal line and diverging advice block appear.
+    for args in [
+        &["pull", "--ff-only", ".", "side"][..],
+        &["-c", "pull.ff=only", "pull", ".", "side"][..],
+        &[
+            "-c",
+            "advice.diverging=true",
+            "pull",
+            "--ff-only",
+            ".",
+            "side",
+        ][..],
+    ] {
+        let out = f1.env.run(&f1.repo, args);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("Diverging branches can't be fast-forwarded"),
+            "args={args:?}: {stderr}"
+        );
+        assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), head_before);
+    }
+
+    // `-c advice.diverging=false`: keeps fatal line, omits diverging advice block.
+    for args in [
+        &[
+            "-c",
+            "advice.diverging=false",
+            "pull",
+            "--ff-only",
+            ".",
+            "side",
+        ][..],
+        &[
+            "-c",
+            "advice.diverging=false",
+            "-c",
+            "pull.ff=only",
+            "pull",
+            ".",
+            "side",
+        ][..],
+    ] {
+        let out = f1.env.run(&f1.repo, args);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Diverging branches can't be fast-forwarded"),
+            "advice.diverging=false must omit diverging block for {args:?}: {stderr}"
+        );
+        assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), head_before);
+    }
+
+    // Persistent repo config `advice.diverging=false` + `pull.ff=only`.
+    f1.env
+        .ok(&f1.repo, &["config", "advice.diverging", "false"]);
+    f1.env.ok(&f1.repo, &["config", "pull.ff", "only"]);
+    for args in [
+        &["pull", "--ff-only", ".", "side"][..],
+        &["pull", ".", "side"][..],
+    ] {
+        let out = f1.env.run(&f1.repo, args);
+        assert_eq!(out.status.code(), Some(128), "args={args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Not possible to fast-forward, aborting."),
+            "args={args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Diverging branches can't be fast-forwarded"),
+            "repo advice.diverging=false must omit diverging block for {args:?}: {stderr}"
+        );
+        assert_eq!(f1.env.ok(&f1.repo, &["rev-parse", "HEAD"]), head_before);
+    }
 }

@@ -252,6 +252,8 @@ async fn test_diff_empty_output_does_not_initialize_pager() {
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempdir().unwrap();
     let _path = test::ScopedEnvVar::set("PATH", missing_bin_dir.path());
+    let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+    let _env_pager = test::ScopedEnvVar::unset("PAGER");
     let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
     let args = DiffArgs::try_parse_from(["libra"]).unwrap();
@@ -12973,6 +12975,438 @@ fn color_moved_zebra_large_repeated_lines_cli_completes_quickly() {
         assert!(
             stdout.contains("\x1b[1;35m-") && stdout.contains("\x1b[1;36m+"),
             "{label} output should contain zebra moved colors"
+        );
+    }
+}
+
+/// DFP-13 (#830; TC-1162; `t/t4006-diff-mode.sh#6`): when worktree bytes and
+/// mode match the staged index entry (as after Git's `test_chmod` = `chmod` +
+/// `update-index --chmod`), `libra diff HEAD --stat` preserves the index OID so
+/// a binary mode-only change prints bare `Bin` (without `7 -> 7 bytes`), while
+/// bare unstaged `chmod` and genuine binary content edits still print sizes.
+#[cfg(unix)]
+#[test]
+fn stat_marks_binary_files_as_bin_mode_only_staged_t4006() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // Commit 1: executable text file `rezrov`.
+    for root in [lp, gp] {
+        fs::write(root.join("rezrov"), "frotz\n").expect("write rezrov");
+        diff_p6_chmod(&root.join("rezrov"), 0o755);
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "rezrov"], lp),
+        "libra add rezrov",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], lp),
+        "libra commit one",
+    );
+    assert!(diff_p6_git(gp, &["add", "rezrov"]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "one"])
+            .status
+            .success()
+    );
+
+    // Commit 2: non-executable 7-byte binary file `binbin`.
+    let bin_data: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
+    for root in [lp, gp] {
+        fs::write(root.join("binbin"), bin_data).expect("write binbin");
+        diff_p6_chmod(&root.join("binbin"), 0o644);
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "binbin"], lp),
+        "libra add binbin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], lp),
+        "libra commit two",
+    );
+    assert!(diff_p6_git(gp, &["add", "binbin"]).status.success());
+    assert!(
+        diff_p6_git(gp, &["commit", "-q", "-m", "two"])
+            .status
+            .success()
+    );
+
+    // Control (AC2): bare unstaged chmod (index NOT updated) still shows byte sizes.
+    for root in [lp, gp] {
+        diff_p6_chmod(&root.join("rezrov"), 0o644);
+        diff_p6_chmod(&root.join("binbin"), 0o755);
+    }
+    let l_unstaged = diff_p5_run_clean_env(&["diff", "HEAD", "--stat"], lp);
+    let g_unstaged = diff_p6_git(gp, &["diff", "HEAD", "--stat"]);
+    assert_cli_success(&l_unstaged, "unstaged chmod diff HEAD --stat");
+    assert!(g_unstaged.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_unstaged.stdout),
+        String::from_utf8_lossy(&g_unstaged.stdout),
+        "bare unstaged chmod must match Git (Bin 7 -> 7 bytes)"
+    );
+    assert!(
+        String::from_utf8_lossy(&l_unstaged.stdout).contains("Bin 7 -> 7 bytes"),
+        "bare unstaged chmod must include byte sizes: {}",
+        String::from_utf8_lossy(&l_unstaged.stdout)
+    );
+
+    // AC1 (t4006#6): stage mode flip via `update-index --chmod` (Git's `test_chmod`).
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--chmod=-x", "rezrov"], lp),
+        "libra update-index --chmod=-x rezrov",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--chmod=+x", "binbin"], lp),
+        "libra update-index --chmod=+x binbin",
+    );
+    assert!(
+        diff_p6_git(gp, &["update-index", "--chmod=-x", "rezrov"])
+            .status
+            .success()
+    );
+    assert!(
+        diff_p6_git(gp, &["update-index", "--chmod=+x", "binbin"])
+            .status
+            .success()
+    );
+
+    let snap = diff_p5_readonly_snapshot(lp);
+    let expected =
+        " binbin | Bin\n rezrov |   0\n 2 files changed, 0 insertions(+), 0 deletions(-)\n";
+    for (label, args) in [
+        ("AC1 diff HEAD --stat", &["diff", "HEAD", "--stat"][..]),
+        (
+            "AC1 reverse diff -R HEAD --stat",
+            &["diff", "-R", "HEAD", "--stat"][..],
+        ),
+    ] {
+        let l_out = diff_p5_run_clean_env(args, lp);
+        let g_out = diff_p6_git(gp, args);
+        assert_cli_success(&l_out, label);
+        assert!(g_out.status.success());
+        assert!(l_out.stderr.is_empty());
+        let l_stdout = String::from_utf8_lossy(&l_out.stdout);
+        let g_stdout = String::from_utf8_lossy(&g_out.stdout);
+        assert_eq!(l_stdout, expected, "{label} exact bare Bin output");
+        assert_eq!(l_stdout, g_stdout, "{label} must match Git byte-for-byte");
+    }
+    assert_eq!(diff_p5_readonly_snapshot(lp), snap);
+
+    // AC2 control: genuine unstaged binary content modification still shows `Bin 7 -> 8 bytes`.
+    let bin_modified: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+    for root in [lp, gp] {
+        fs::write(root.join("binbin"), bin_modified).expect("modify binbin");
+    }
+    let l_mod = diff_p5_run_clean_env(&["diff", "HEAD", "--stat"], lp);
+    let g_mod = diff_p6_git(gp, &["diff", "HEAD", "--stat"]);
+    assert_cli_success(&l_mod, "modified binary diff HEAD --stat");
+    assert!(g_mod.status.success());
+    assert!(l_mod.stderr.is_empty());
+    let l_mod_stdout = String::from_utf8_lossy(&l_mod.stdout);
+    let g_mod_stdout = String::from_utf8_lossy(&g_mod.stdout);
+    assert!(
+        l_mod_stdout.contains("Bin 7 -> 8 bytes"),
+        "modified binary must report byte sizes: {l_mod_stdout:?}"
+    );
+    assert_eq!(
+        l_mod_stdout, g_mod_stdout,
+        "modified binary diff HEAD --stat must match Git byte-for-byte"
+    );
+}
+
+/// DFP-18 (#849; TC-1257 & TC-1327; `t4035#17/#19`) & DFP-19 (#850; TC-1241;
+/// `t4035#21`): `GIT_CEILING_DIRECTORIES` stops upward repository discovery,
+/// outside-repo two-path `libra diff` auto-routes to `--no-index` (honoring
+/// `--quiet`, `--ignore-space-at-eol`, `--ignore-all-space`), and 0/1-arg
+/// outside-repo `libra diff` still exits 128 (`DiffError::NotInRepo`).
+#[test]
+fn outside_repo_implicit_no_index_and_ceiling_t4035() {
+    let (libra_parent, git_parent) = diff_p6_init_pair();
+    let l_ceiling = libra_parent.path().join("test-outside");
+    let g_ceiling = git_parent.path().join("test-outside");
+    let l_outside = l_ceiling.join("non/git");
+    let g_outside = g_ceiling.join("non/git");
+    fs::create_dir_all(&l_outside).expect("mkdir l_outside");
+    fs::create_dir_all(&g_outside).expect("mkdir g_outside");
+
+    for dir in [&l_outside, &g_outside] {
+        fs::write(dir.join("a"), "1 2\n").expect("write a");
+        fs::write(dir.join("matching-file"), "1 2\n").expect("write matching-file");
+        fs::write(dir.join("trailing-space"), "1 2 \n").expect("write trailing-space");
+        fs::write(dir.join("extra-space"), " 1  2 \n").expect("write extra-space");
+        fs::write(dir.join("never-match"), "1 3\n").expect("write never-match");
+    }
+
+    let l_ceiling_str = l_ceiling.to_string_lossy().into_owned();
+    let g_ceiling_str = g_ceiling.to_string_lossy().into_owned();
+    let l_env = [("GIT_CEILING_DIRECTORIES", l_ceiling_str.as_str())];
+    let g_env = [("GIT_CEILING_DIRECTORIES", g_ceiling_str.as_str())];
+
+    // DFP-18 AC1: GIT_CEILING_DIRECTORIES blocks parent repo discovery from below
+    // ceiling, while starting AT the ceiling directory still finds the parent repo.
+    let l_rev_below = diff_p7_run_libra(&["rev-parse", "--show-toplevel"], &l_outside, &l_env);
+    assert!(
+        !l_rev_below.status.success(),
+        "ceiling must make test-outside/non/git outside any repo"
+    );
+    let l_rev_at = diff_p7_run_libra(&["rev-parse", "--show-toplevel"], &l_ceiling, &l_env);
+    assert_cli_success(&l_rev_at, "cwd == ceiling still discovers parent repo");
+
+    // DFP-18 AC3: 0-arg, 1-arg, and `--staged` outside-repo diff still exit 128.
+    for (label, args) in [
+        ("0-arg outside diff", vec!["diff"]),
+        ("1-arg outside diff", vec!["diff", "a"]),
+        (
+            "staged 2-arg outside diff",
+            vec!["diff", "--staged", "a", "extra-space"],
+        ),
+    ] {
+        let out = diff_p7_run_libra(&args, &l_outside, &l_env);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "DFP-18 AC3 {label} must exit 128, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not a libra repository"),
+            "DFP-18 AC3 {label} expected NotInRepo stderr, got:\n{stderr}"
+        );
+    }
+
+    // DFP-18 AC2/AC4 (`t4035#17`, `t4035#19`) & DFP-19 AC1 (`t4035#21`):
+    // implicit two-path `--no-index` with `--quiet` and whitespace flags.
+    let quiet_cases: &[(&str, &[&str], i32)] = &[
+        // TC-1327 (`t4035#17`, #849 Comment #4)
+        (
+            "t4035#17 equal",
+            &["diff", "--quiet", "a", "matching-file"],
+            0,
+        ),
+        (
+            "t4035#17 differ",
+            &["diff", "--quiet", "a", "extra-space"],
+            1,
+        ),
+        (
+            "t4035#17 dashdash differ",
+            &["diff", "--quiet", "--", "a", "extra-space"],
+            1,
+        ),
+        // TC-1257 (`t4035#19`, #849 Comment #2)
+        (
+            "t4035#19 ignore-space-at-eol trailing-space",
+            &[
+                "diff",
+                "--quiet",
+                "--ignore-space-at-eol",
+                "a",
+                "trailing-space",
+            ],
+            0,
+        ),
+        (
+            "t4035#19 ignore-space-at-eol extra-space",
+            &[
+                "diff",
+                "--quiet",
+                "--ignore-space-at-eol",
+                "a",
+                "extra-space",
+            ],
+            1,
+        ),
+        // TC-1241 (`t4035#21`, #850 Body)
+        (
+            "t4035#21 ignore-all-space trailing-space",
+            &[
+                "diff",
+                "--quiet",
+                "--ignore-all-space",
+                "a",
+                "trailing-space",
+            ],
+            0,
+        ),
+        (
+            "t4035#21 ignore-all-space extra-space",
+            &["diff", "--quiet", "--ignore-all-space", "a", "extra-space"],
+            0,
+        ),
+        (
+            "t4035#21 ignore-all-space never-match",
+            &["diff", "--quiet", "--ignore-all-space", "a", "never-match"],
+            1,
+        ),
+    ];
+
+    for &(label, args, expected_code) in quiet_cases {
+        let l_out = diff_p7_run_libra(args, &l_outside, &l_env);
+        let g_out = diff_p7_git(&g_outside, args, &g_env);
+        assert_eq!(
+            l_out.status.code(),
+            Some(expected_code),
+            "{label}: libra exit mismatch; stderr={}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        assert_eq!(
+            g_out.status.code(),
+            Some(expected_code),
+            "{label}: git exit mismatch; stderr={}",
+            String::from_utf8_lossy(&g_out.stderr)
+        );
+        assert!(
+            l_out.stdout.is_empty(),
+            "{label}: libra stdout must be empty, got: {}",
+            String::from_utf8_lossy(&l_out.stdout)
+        );
+        assert!(
+            l_out.stderr.is_empty(),
+            "{label}: libra stderr must be empty, got: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+    }
+
+    // Non-quiet implicit two-path diff outside repo emits unified patch and exits 1.
+    let l_patch = diff_p7_run_libra(&["diff", "a", "never-match"], &l_outside, &l_env);
+    assert_eq!(l_patch.status.code(), Some(1));
+    assert!(l_patch.stderr.is_empty());
+    let patch_text = String::from_utf8_lossy(&l_patch.stdout);
+    assert!(
+        patch_text.contains("-1 2\n+1 3\n"),
+        "expected unified diff body, got:\n{patch_text}"
+    );
+
+    // Also verify from a standalone non-repo tempdir without GIT_CEILING_DIRECTORIES.
+    let standalone = tempdir().expect("standalone non-repo dir");
+    fs::write(standalone.path().join("left"), "alpha\n").expect("write left");
+    fs::write(standalone.path().join("right"), "alpha \n").expect("write right");
+    let l_plain = diff_p7_run_libra(
+        &["diff", "--quiet", "left", "right"],
+        standalone.path(),
+        &[],
+    );
+    let l_ws = diff_p7_run_libra(
+        &["diff", "--quiet", "--ignore-all-space", "left", "right"],
+        standalone.path(),
+        &[],
+    );
+    let l_zero = diff_p7_run_libra(&["diff"], standalone.path(), &[]);
+    assert_eq!(l_plain.status.code(), Some(1));
+    assert!(l_plain.stdout.is_empty() && l_plain.stderr.is_empty());
+    assert_eq!(l_ws.status.code(), Some(0));
+    assert!(l_ws.stdout.is_empty() && l_ws.stderr.is_empty());
+    assert_eq!(l_zero.status.code(), Some(128));
+}
+
+/// GIC-10 (#817; TC-1106, TC-1108, TC-1110, TC-1116; `t/t4015-diff-whitespace.sh`
+/// #75, #77, #79, #85): `libra config core.whitespace <negated-rule>` without `--`
+/// persists negated whitespace rules and `libra diff --check` suppresses each
+/// corresponding error while positive controls still exit 2 matching Git.
+#[test]
+fn issue_817_config_negated_core_whitespace_diff_check() {
+    let (libra_repo, git_repo) = diff_p6_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    for root in [lp, gp] {
+        fs::write(root.join("x"), "").expect("seed empty x");
+    }
+    diff_p7_commit_pair(lp, gp, "init");
+
+    // (label, content, positive_config, negated_config)
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        (
+            "TC-1106 t4015#75 -trailing-space",
+            "foo ();   \n",
+            None,
+            "-trailing-space",
+        ),
+        (
+            "TC-1108 t4015#77 -space-before-tab",
+            " \tfoo();\n",
+            None,
+            "-space-before-tab",
+        ),
+        (
+            "TC-1110 t4015#79 -indent-with-non-tab",
+            "        foo ();\n",
+            Some("indent-with-non-tab"),
+            "-indent-with-non-tab",
+        ),
+        (
+            "TC-1116 t4015#85 -tab-in-indent",
+            "\tfoo ();\n",
+            Some("tab-in-indent"),
+            "-tab-in-indent",
+        ),
+    ];
+
+    for &(label, content, positive_cfg, negated_cfg) in cases {
+        for root in [lp, gp] {
+            fs::write(root.join("x"), content).expect("write x");
+        }
+
+        // Positive control: rule active -> `diff --check` exits 2 matching Git.
+        if let Some(pos) = positive_cfg {
+            assert_cli_success(
+                &run_libra_command(&["config", "core.whitespace", pos], lp),
+                &format!("{label} set positive {pos}"),
+            );
+            assert!(
+                diff_p6_git(gp, &["config", "core.whitespace", pos])
+                    .status
+                    .success()
+            );
+        } else {
+            let _ = run_libra_command(&["config", "--unset", "core.whitespace"], lp);
+            let _ = diff_p6_git(gp, &["config", "--unset", "core.whitespace"]);
+        }
+
+        let l_pos = diff_p5_run_clean_env(&["diff", "--check"], lp);
+        let g_pos = diff_p6_git(gp, &["diff", "--check"]);
+        assert_eq!(
+            l_pos.status.code(),
+            Some(2),
+            "{label} positive control libra must exit 2, stdout={}, stderr={}",
+            String::from_utf8_lossy(&l_pos.stdout),
+            String::from_utf8_lossy(&l_pos.stderr)
+        );
+        assert_eq!(g_pos.status.code(), Some(2), "{label} positive control git");
+        assert_eq!(
+            String::from_utf8_lossy(&l_pos.stdout),
+            String::from_utf8_lossy(&g_pos.stdout),
+            "{label} positive control stdout must match Git"
+        );
+
+        // Negated rule via bare `config core.whitespace <negated>` (NO `--` escape).
+        let l_set = run_libra_command(&["config", "core.whitespace", negated_cfg], lp);
+        assert_cli_success(&l_set, &format!("{label} libra config {negated_cfg}"));
+        let g_set = diff_p6_git(gp, &["config", "core.whitespace", negated_cfg]);
+        assert!(g_set.status.success(), "{label} git config {negated_cfg}");
+
+        let l_neg = diff_p5_run_clean_env(&["diff", "--check"], lp);
+        let g_neg = diff_p6_git(gp, &["diff", "--check"]);
+        assert_eq!(
+            l_neg.status.code(),
+            Some(0),
+            "{label} negated rule must exit 0; stdout={}, stderr={}",
+            String::from_utf8_lossy(&l_neg.stdout),
+            String::from_utf8_lossy(&l_neg.stderr)
+        );
+        assert_eq!(g_neg.status.code(), Some(0), "{label} git negated exit");
+        assert!(
+            l_neg.stdout.is_empty(),
+            "{label} negated rule must emit empty stdout, got: {}",
+            String::from_utf8_lossy(&l_neg.stdout)
+        );
+        assert!(
+            l_neg.stderr.is_empty(),
+            "{label} negated rule must emit empty stderr, got: {}",
+            String::from_utf8_lossy(&l_neg.stderr)
         );
     }
 }

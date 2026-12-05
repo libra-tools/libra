@@ -2478,6 +2478,80 @@ pub async fn read_cascaded_config_value_strict(
     Ok(None)
 }
 
+/// Read a single configuration value across `cli (-c) -> worktree -> local ->
+/// global -> system`, failing closed on read, corruption, or decryption errors
+/// in every enabled scope (including system).
+///
+/// Honors `GIT_CONFIG_GLOBAL=""` (disabling global scope),
+/// `GIT_CONFIG_SYSTEM=""`, and truthy `GIT_CONFIG_NOSYSTEM` (disabling system
+/// scope), as well as global future-schema skipping.
+pub async fn read_cascaded_config_value_fail_closed(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    if let Some(entry) = current_cli_config_override_last(key) {
+        return Ok(Some(entry.value));
+    }
+
+    if matches!(local_target, LocalIdentityTarget::CurrentRepo)
+        && let Some(worktree_path) =
+            crate::internal::scoped_config::ConfigScope::Worktree.get_config_path()
+        && let Some(entry) = read_config_entry_from_db_path_case_insensitive(
+            &worktree_path,
+            key,
+            crate::internal::scoped_config::ConfigScope::Worktree.database_role(),
+        )
+        .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?,
+        ));
+    }
+
+    if let Some(entry) = local_config_entry_for_target_case_insensitive(local_target, key).await? {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?,
+        ));
+    }
+
+    let global_disabled = std::env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|v| v.is_empty());
+    if !global_disabled && let Some(path) = global_config_path_without_creation()? {
+        match read_config_entry_from_db_path_case_insensitive(
+            &path,
+            key,
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        {
+            Ok(Some(entry)) => {
+                return Ok(Some(
+                    decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?,
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => skip_global_scope_if_schema_future(&path, error).await?,
+        }
+    }
+
+    let system_disabled = std::env::var_os("GIT_CONFIG_SYSTEM").is_some_and(|v| v.is_empty())
+        || std::env::var("GIT_CONFIG_NOSYSTEM")
+            .ok()
+            .and_then(|raw| parse_git_config_bool(&raw))
+            .unwrap_or(false);
+    if !system_disabled
+        && let Some(path) = system_config_path()
+        && let Some(entry) =
+            read_config_entry_from_db_path_case_insensitive(&path, key, DatabaseRole::SystemConfig)
+                .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::System).await?,
+        ));
+    }
+
+    Ok(None)
+}
+
 /// Explicit config database paths for fail-closed protocol policy evaluation
 /// (ADR-I1048-01).
 #[derive(Debug, Clone, Copy)]
@@ -3759,7 +3833,10 @@ async fn global_config_value_at(db_path: &Path, key: &str) -> Result<Option<Stri
 /// need global storage config, and every other command continues with the
 /// global scope ignored after the deduplicated schema warning. Any other read
 /// failure stays fail-closed with the original error.
-async fn skip_global_scope_if_schema_future(db_path: &Path, error: anyhow::Error) -> Result<()> {
+pub(crate) async fn skip_global_scope_if_schema_future(
+    db_path: &Path,
+    error: anyhow::Error,
+) -> Result<()> {
     match crate::utils::client_storage::inspect_global_config_schema_future_at_path(db_path).await {
         Some(future) => {
             crate::utils::client_storage::emit_global_config_schema_future_warning(
@@ -4173,7 +4250,7 @@ pub async fn read_local_config_value_from_db_path(
     Ok(entry.map(|e| e.value))
 }
 
-async fn read_config_entry_from_db_path_case_insensitive(
+pub(crate) async fn read_config_entry_from_db_path_case_insensitive(
     db_path: &Path,
     key: &str,
     role: DatabaseRole,

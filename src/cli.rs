@@ -3760,6 +3760,7 @@ fn repair_invocation_refused_without_confirmation(
 /// pointer file instead of a storage directory.
 fn pointer_layout_storage() -> Option<std::path::PathBuf> {
     let mut dir = std::env::current_dir().ok()?;
+    let ceiling = crate::utils::util::DiscoveryCeiling::for_start(&dir);
     loop {
         if let Some(target) = crate::utils::util::resolve_dot_libra_pointer(&dir) {
             return Some(target);
@@ -3768,7 +3769,7 @@ fn pointer_layout_storage() -> Option<std::path::PathBuf> {
         if dir.join(crate::utils::util::ROOT_DIR).exists() {
             return None;
         }
-        if !dir.pop() {
+        if !dir.pop() || ceiling.is_reached(&dir) {
             return None;
         }
     }
@@ -3975,6 +3976,23 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // `grep --no-index` searches the filesystem directly and works outside a
         // repository, so it needs no storage/hash-kind preflight.
         Commands::Grep(args) if args.no_index => Ok(CommandPreflight::none()),
+        // `diff --no-index` (explicit or implicit two-path comparison outside any
+        // repository, DFP-18 / #849) still uses repo preflight when inside a repo
+        // (for hash kind and config), and falls back to SHA-1 without a repo when
+        // no repository is discovered.
+        Commands::Diff(args) if args.no_index => match utils::util::try_get_storage_path(None) {
+            Ok(storage) => Ok(CommandPreflight::repo(storage)),
+            Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+        },
+        Commands::Diff(args) if args.is_implicit_outside_repo_no_index() => {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo(storage)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(CommandPreflight::sha1_without_repo())
+                }
+                Err(error) => Err(repo_resolution_error(error, None)),
+            }
+        }
         Commands::Archive(args) if args.list => Ok(CommandPreflight::none()),
         #[cfg(unix)]
         Commands::Worktree(command::worktree::WorktreeArgs {

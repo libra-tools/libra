@@ -63,15 +63,7 @@ flowchart TD
 
 ## 维护要求
 
-without --git-compat, path-shaped worktree add is rejected and hints libra worktree add other-wt other --path ../other-wt
-
-worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
-
-git-compat rejects a derived name before the database opens
-
-git-compat with an explicit path flag exits 129 before the database opens
-
-git-compat with fuse exits 129 before a FUSE mount
+- 2026-12-05（GAW-15 / #1049，Wave AA，清除 `DEFER-I1049-DEFAULT-PATH`）：`resolve_add_before_open` 默认接受不带 `--git-compat` 的路径形态首参（含 `/`、`\` 或 `.`/`..`，如 `libra worktree add ../other-wt other`），自动从路径末段推导注册名并设置目标路径，同时保持裸单段名走 `.libra/worktree/linked/<name>`；`--git-compat` 保留向后兼容（含裸单段路径路由到 `./<name>`）；路径形态参数或 `--git-compat` 与 `--path` 冲突（`LBR-CLI-002`）、不可推导/非法路径名（`LBR-CLI-003`）及 `--git-compat` 与 `--fuse` 组合均在打开数据库或挂载 FUSE 之前以退出码 `129` fail-closed 拒绝。
 
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。

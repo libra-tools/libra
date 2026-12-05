@@ -1,0 +1,30 @@
+# Open Issues 遗留项全量收口计划总览（2026-12-05）
+
+> 计划日期：2026-12-05；基线：`main@bf950be`（`v0.30.806`）。
+> 来源：在历史 793/793 路线图任务卡 100% 闭环并发布 `v0.30.806`、关闭全部 212 个经两轮严格核验已解决的 Open Issues 之后，将剩余全部 **203 个未关闭 Open Issues**（含正文缺口、评论新问题、历史延后/未勾选偏差项与架构评估项）零遗漏归入本日期计划。
+
+## 子计划清单（12 份领域计划，合计 203 张任务卡）
+
+| 计划文件 | 前缀 | 卡片数 | 编码实现 | 核验补测 | 领域范围 |
+| --- | --- | ---: | ---: | ---: | --- |
+| [plan-20261205-global-init-config-infra.md](plan-20261205-global-init-config-infra.md) | `GIC` | **18** | 14 | 3 | Global CLI, Init, Config, Status, Tracing, Aliases, Extensions & Cloud Infra |
+| [plan-20261205-refs-branch-tag.md](plan-20261205-refs-branch-tag.md) | `RBT` | **13** | 13 | 0 | Refs, Branch, Tag, For-Each-Ref, Update-Ref & Symbolic-Ref |
+| [plan-20261205-checkout-switch-restore.md](plan-20261205-checkout-switch-restore.md) | `CSR2` | **15** | 14 | 1 | Checkout, Switch, Restore & Sparse-Checkout |
+| [plan-20261205-clone-fetch-push.md](plan-20261205-clone-fetch-push.md) | `CFP` | **26** | 26 | 0 | Clone, Partial-Clone, Fetch, Push & Remote |
+| [plan-20261205-merge-pull.md](plan-20261205-merge-pull.md) | `MP2` | **21** | 21 | 0 | Merge, Pull, fmt-merge-msg, Conflicts & Strategies |
+| [plan-20261205-diff-format-patch.md](plan-20261205-diff-format-patch.md) | `DFP` | **28** | 25 | 3 | Diff, Diff-Files, Diff-Tree & Format-Patch |
+| [plan-20261205-log-show-describe-blame.md](plan-20261205-log-show-describe-blame.md) | `LSD` | **27** | 27 | 0 | Log, Show, Describe & Blame |
+| [plan-20261205-commit-signing-notes.md](plan-20261205-commit-signing-notes.md) | `CSN` | **14** | 14 | 0 | Commit, Hooks, GPG/SSH Signing, Notes & Replace |
+| [plan-20261205-sequencer-am-apply.md](plan-20261205-sequencer-am-apply.md) | `SAA` | **10** | 9 | 1 | Cherry-Pick, Revert, Rebase, Am & Apply |
+| [plan-20261205-grep-archive-worktree-reset-clean.md](plan-20261205-grep-archive-worktree-reset-clean.md) | `GAW` | **15** | 14 | 1 | Grep, Archive, Worktree, Reset, Clean, Rm, Mv & Submodule |
+| [plan-20261205-plumbing-misc.md](plan-20261205-plumbing-misc.md) | `PLM` | **13** | 12 | 1 | Plumbing (cat-file, rev-list, rev-parse, update-index, ls-files, read-tree, repack, check-ignore, fsck, var) |
+| [plan-20261205-bench-arch-tracking.md](plan-20261205-bench-arch-tracking.md) | `BAT` | **3** | 0 | 0 | Memory Benchmark Harness, FUSE Worktree Analysis & Meta Tracking Closeout |
+| **合计** | | **203** | **189** | **10** | 其余：`benchmark_or_analysis`=3, `tracking_closeout`=1 |
+
+## 执行与关单门禁
+
+1. **零重叠波次并行**：每波并行推进互不重叠源码域的任务卡；优先清零 `verify_and_test`（快速验证+补齐回归测试并关单）与 P0/P1 编码卡。
+2. **全量本地门禁**：`cargo +nightly fmt --all --check`、默认与 `--all-features` `cargo clippy --workspace --all-targets -- -D warnings`、`rustdoc -D`、纯 Redb 编译、全量 `compat_*`（`-E 'binary(/^compat_/)'`）、双后端目标测试与架构守卫。
+3. **Codex 只读终审**：每波必须获得 Codex `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）后方可提交推送。
+4. **文档与网站同步**：保持 `COMPATIBILITY.md` 精确 `2337` 行，同步 `docs/commands/`、`docs/development/plan/plan-status.md`、`plan-long.md` 及 `/mnt/data/libra-backend`（`cf`）网站文档。
+5. **严格关单**：仅当某 Issue 对应卡片达到 `done`、代码已推送合入且对应 CI 全绿后，调用 `gh issue close <num> --reason completed` 附证据关单。

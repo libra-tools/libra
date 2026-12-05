@@ -52,9 +52,9 @@ libra config set --add remote.origin.fetch \
 
 ## 选项
 
-`--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致）；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件（即使显式给出 `--write-fetch-head`）。
+`--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致），并在非 dry-run 人读输出中省略 `-> FETCH_HEAD` 计划行；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件但仍在 stderr 打印计划中的 `-> FETCH_HEAD` 行（即使与 `--no-write-fetch-head` 组合亦然）。
 
-多远程 fetch（`--all`、`--multiple`、`fetch.all`）中单个 remote 失败不再中止：其余 remote 照常抓取（已成功者的引用、对象与 `FETCH_HEAD` 记录保留），每个失败 remote 输出 `error: could not fetch '<remote>' (exit code: <n>)`，全部尝试后以第一个失败 remote 的稳定码整体失败。配置错误仍在任何传输前 fail-closed。
+多远程 fetch（`--all`、`--multiple`、`fetch.all`）中单个 remote 失败不再中止：其余 remote 照常抓取（已成功者的引用、对象、`FETCH_HEAD` 记录、pack `.keep` 锁清理以及人读/porcelain 输出均保留），每个失败 remote 输出 `error: could not fetch '<remote>' (exit code: <n>)`，全部尝试后以第一个失败 remote 的稳定码整体失败。配置错误仍在任何传输前 fail-closed。
 
 `fetch.all=true` 时无参 `libra fetch` 等同 `--all`；显式 `<repository>` 始终覆盖该配置。`--no-all` 撤销 `--all`（最后出现的标志生效），回到当前分支的默认 remote。
 
@@ -62,7 +62,7 @@ libra config set --add remote.origin.fetch \
 
 refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:refs/rd/*`），不再限于 `refs/heads/` 与 `refs/remotes/<remote>/`；这类引用可被 `show-ref` 列出、也可用 `rev-parse` 解析。若 `refs/remotes/<name>/...` 的 `<name>` 不是已配置 remote，则按全名存储（保持可见），不再挂到未配置的 remote 名下。`refs/tags/*` 目标现已支持（tag source 写 tag object，branch 目标写 peeled commit），保留名 `refs/heads/HEAD` / `refs/remotes/<remote>/HEAD` 仍拒绝。
 
-一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，随后按命令行顺序逐个抓取，`FETCH_HEAD` 也按该顺序记录。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或自动跟随带回的引用仍带该标记。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
+一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，随后按命令行顺序逐个抓取，`FETCH_HEAD` 也按该顺序记录。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或显式 `--tags` 带回的引用仍带该标记，而自动跟随的标签仅更新 `refs/tags/*`、不写入 `FETCH_HEAD`。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
 
 非 `--dry-run` 的成功 fetch 会在命令级维护锁释放后运行与 `libra gc --auto` 相同的判定：触发时（stderr 输出 `Auto packing the repository for optimum performance.`）重整本次取回的 pack，不触发时不输出任何额外内容。`--no-auto-gc` 关闭该步骤；`--dry-run` 不触发。`pull`/`clone` 不触发自动维护（有意差异）。
 
@@ -94,7 +94,7 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 | `--update-head-ok` | 允许显式 refspec 更新当前检出的分支（非快进时需 `+`）。不带它时，fetch 到检出分支会被拒绝。 | `libra fetch --update-head-ok origin master:master` |
 | `--refmap=<spec>` | 用给定映射替换用于推导命令行 refspec 跟踪目标的 `remote.<name>.fetch`。空值（`--refmap=`）不更新任何跟踪 ref（只写 FETCH_HEAD）。要求有命令行 refspec。 | `libra fetch --refmap= origin main` |
 | `-v`, `--verbose` | 在 stderr 上宣告正在联系的远程；stdout 的结果契约不变。 | `libra fetch origin -v` |
-| `--porcelain` | 对每个引用更新打印一行机器可读的 `<flag> <old-oid> <new-oid> <local-ref>`。与 `--json` 互斥。 | `libra fetch origin --porcelain` |
+| `--porcelain` | 在 stdout 为每个引用更新打印一行机器可读的 `<flag> <old-oid> <new-oid> <local-ref>`（`*`、`+`、` `、`-`），并为每个被拒绝的引用（非快进、当前检出分支或冲突标签）打印 `! <old-oid> <new-oid> <local-ref>`。`--no-porcelain` 恢复人类 stderr 输出（后写者胜出）。与 `--json` 互斥。 | `libra fetch origin --porcelain` |
 | `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra --json fetch origin` |
 | `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra --machine fetch origin` |
 | `--progress none` | 在 JSON 模式下抑制 stderr 上的 NDJSON 进度事件。 | `libra --json fetch origin --progress none` |
@@ -162,24 +162,18 @@ LIBRA_FETCH_IDLE_TIMEOUT_MS=120000 libra fetch origin
 
 ## FETCH_HEAD
 
-每次成功的 fetch 都会把获取到的引用记录在 `.libra/FETCH_HEAD` 中，每个分支一行 `<oid>\tnot-for-merge\tbranch '<name>' of <url>`，每个获取到的标签一行 `<oid>\tnot-for-merge\ttag '<name>' of <url>`。Libra 从不指定合并目标（要合并请使用 `libra pull`），因此每一行都标记为 `not-for-merge`。`--append` 向该文件累积而不是覆盖它；`--dry-run` 不写任何内容。即使本地目标已经最新，所选源引用仍会记录；普通 fetch 不创建或修改 `ORIG_HEAD`。
+每次成功的 fetch（未传 `--dry-run` 或 `--no-write-fetch-head`）都会把获取到的引用记录在 `.libra/FETCH_HEAD` 中：命令行显式 refspec 写为可合并行（`<oid>\t\t<desc>`），而 `--all`、配置 refspec 展开与显式 `--tags` 标记为 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`）；自动跟随的标签仅更新 `refs/tags/*` 而不写入 `FETCH_HEAD`。匿名本地抓取（如 `libra fetch . left`、`libra fetch ../repo2 main`）在描述中保留命令行远端拼写（如 `branch 'left' of .` 或 `of ../repo2`），而不展开为内部 `.libra` 路径。`--append` 向该文件累积而不是覆盖它；`--dry-run` 不写任何内容。即使本地目标已经最新，所选源引用仍会记录；普通 fetch 不创建或修改 `ORIG_HEAD`。
 
 ## 人类可读输出
 
-成功的人类模式打印紧凑摘要：
+人类可读 fetch 报告统一写入 `stderr`（`stdout` 保持为空），按 Git 格式输出 `From <display-remote>` 头及对齐的引用更新 / `FETCH_HEAD` 计划行：
 
 ```text
 From /path/to/remote.git
- * [new ref]         origin/main
- 32 objects fetched
+ * [new branch]      main       -> origin/main
 ```
 
-没有变化时：
-
-```text
-From /path/to/remote.git
-Already up to date with 'origin'
-```
+显式 refspec 或 `--dry-run`（含 `libra fetch --dry-run .` 与 `libra fetch --dry-run --no-write-fetch-head origin main`）在 `stderr` 打印 ` * branch/tag <name> -> FETCH_HEAD` 计划行；非 dry-run 的 `--no-write-fetch-head` 同时省略 `FETCH_HEAD` 写入与计划行。当已配置抓取无任何引用更新、修剪或可显示的 `FETCH_HEAD` 计划行时，`stderr` 保持静默（不再输出旧版 `Already up to date` 或 `N objects fetched`）。
 
 ## 结构化输出（JSON 示例）
 
@@ -538,7 +532,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 ## `FETCH_HEAD` 可合并候选行
 
-命令行显式给出的 refspec（如 `libra fetch . left`、`libra fetch origin main`）在 `.libra/FETCH_HEAD` 中写为可合并候选行（第二列为空：`<oid>\t\tbranch '<name>' of <url>`），以便 `libra merge FETCH_HEAD` 与 `fmt-merge-msg` 使用；`--all`、配置的 `remote.<name>.fetch` 展开以及自动跟随的标签继续保持 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`）。`--append` 保留既有行并按各自来源追加候选标记；`--dry-run` 不写 `FETCH_HEAD`。当文件不含可合并行时，`FETCH_HEAD` 伪引用保持回退到首个通告 head 的既有语义。
+命令行显式给出的 refspec（如 `libra fetch . left`、`libra fetch origin main`）在 `.libra/FETCH_HEAD` 中写为可合并候选行（第二列为空：`<oid>\t\tbranch '<name>' of <display-remote>`，保留 `.`、`../repo2` 等匿名命令行拼写），以便 `libra merge FETCH_HEAD` 与 `fmt-merge-msg` 使用；`--all`、配置的 `remote.<name>.fetch` 展开以及显式 `--tags` 继续保持 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`），而自动跟随的标签仅更新 `refs/tags/*` 不写入 `FETCH_HEAD`。`--append` 保留既有行并按各自来源追加候选标记；`--dry-run` 不写 `FETCH_HEAD`。当文件不含可合并行时，`FETCH_HEAD` 伪引用保持回退到首个通告 head 的既有语义。
 
 ## `ext::` 传输策略
 

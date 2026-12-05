@@ -11,10 +11,10 @@ use tokio::fs;
 use crate::{
     command::status::{changes_to_be_committed_safe, changes_to_be_staged},
     utils::{
-        error::{CliError, CliResult},
+        error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
         path,
-        pathspec::PathspecSet,
+        pathspec::{PathspecFileError, PathspecSet, parse_pathspec_file},
         util::{self, path_to_string},
     },
 };
@@ -145,7 +145,98 @@ pub async fn execute_safe(args: RemoveArgs, output: &OutputConfig) -> CliResult<
     render_remove_output(&result, output)
 }
 
+/// Maximum bytes accepted from `--pathspec-from-file` (file or stdin), matching
+/// `add --pathspec-from-file` (16 MiB).
+const PATHSPEC_FROM_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_pathspec_input<R: std::io::Read>(
+    reader: R,
+    source_label: &str,
+    max_bytes: u64,
+) -> CliResult<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut buffer = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buffer)
+        .map_err(|e| {
+            CliError::fatal(format!("cannot read pathspec {source_label}: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_exit_code(128)
+        })?;
+    if buffer.len() as u64 > max_bytes {
+        return Err(CliError::fatal(format!(
+            "pathspec input {source_label} exceeds {max_bytes} bytes"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+        .with_exit_code(128));
+    }
+    Ok(buffer)
+}
+
 async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
+    if args.pathspec_from_file.is_some() && !args.pathspec.is_empty() {
+        return Err(CliError::command_usage(
+            "'--pathspec-from-file' and pathspec arguments cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128));
+    }
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128));
+    }
+
+    // Build effective pathspec list before loading or mutating the index.
+    let pathspecs: Vec<String> = if let Some(file) = &args.pathspec_from_file {
+        if file.is_empty() {
+            Vec::new()
+        } else {
+            let data = if file == "-" {
+                read_bounded_pathspec_input(
+                    std::io::stdin().lock(),
+                    "from stdin",
+                    PATHSPEC_FROM_FILE_MAX_BYTES,
+                )?
+            } else {
+                let handle = std::fs::File::open(file).map_err(|e| {
+                    CliError::fatal(format!("cannot read pathspec file '{file}': {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                        .with_exit_code(128)
+                })?;
+                read_bounded_pathspec_input(
+                    handle,
+                    &format!("file '{file}'"),
+                    PATHSPEC_FROM_FILE_MAX_BYTES,
+                )?
+            };
+
+            parse_pathspec_file(&data, args.pathspec_file_nul).map_err(|err| match err {
+                PathspecFileError::InvalidUtf8 => CliError::fatal(err.to_string())
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                    .with_exit_code(128),
+                PathspecFileError::BadlyQuoted { line, detail } => CliError::fatal(format!(
+                    "line is badly quoted in --pathspec-from-file: {detail}: {line}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_exit_code(128),
+            })?
+        }
+    } else {
+        args.pathspec.clone()
+    };
+
+    if pathspecs.is_empty() {
+        return Err(
+            CliError::fatal("No pathspec was given. Which files should I remove?")
+                .with_exit_code(128),
+        );
+    }
+
     let idx_file = path::index();
     let mut index = match Index::load(&idx_file) {
         Ok(index) => index,
@@ -153,71 +244,6 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             return Err(CliError::fatal(err.to_string()));
         }
     };
-
-    if args.pathspec_from_file.is_some() && !args.pathspec.is_empty() {
-        return Err(CliError::command_usage(
-            "fatal: --pathspec-from-file and <pathspec> are mutually exclusive",
-        ));
-    }
-    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
-        return Err(CliError::command_usage(
-            "fatal: --pathspec-file-nul requires --pathspec-from-file",
-        ));
-    }
-
-    // Build effective pathspec list
-    let pathspecs: Vec<String> = if let Some(file) = &args.pathspec_from_file {
-        let data = if file == "-" {
-            let mut buffer = Vec::new();
-            use std::io::Read as _;
-            std::io::stdin()
-                .read_to_end(&mut buffer)
-                .map_err(|e| CliError::fatal(format!("cannot read pathspec from stdin: {e}")))?;
-            buffer
-        } else {
-            match std::fs::read(file) {
-                Ok(d) => d,
-                Err(e) => {
-                    return Err(CliError::fatal(format!(
-                        "cannot read pathspec file '{}': {}",
-                        file, e
-                    )));
-                }
-            }
-        };
-
-        if args.pathspec_file_nul {
-            data.split(|b| *b == b'\0')
-                .filter_map(|s| {
-                    let s = std::str::from_utf8(s).ok()?.trim();
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                })
-                .collect()
-        } else {
-            data.split(|b| *b == b'\n')
-                .filter_map(|s| {
-                    let s = std::str::from_utf8(s).ok()?.trim();
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                })
-                .collect()
-        }
-    } else {
-        args.pathspec.clone()
-    };
-
-    if pathspecs.is_empty() {
-        return Err(CliError::fatal(
-            "No pathspec was given. Which files should I remove?",
-        ));
-    }
 
     let current_dir = std::env::current_dir()
         .map_err(|error| CliError::fatal(format!("failed to read current directory: {error}")))?;
@@ -579,7 +605,8 @@ fn directory_prefixes_for_removal(
 
 #[cfg(test)]
 mod tests {
-    use super::broken_pipe_exit_code;
+    use super::{broken_pipe_exit_code, read_bounded_pathspec_input};
+    use crate::utils::error::StableErrorCode;
 
     #[test]
     fn broken_pipe_policy_by_platform() {
@@ -587,5 +614,18 @@ mod tests {
         assert_eq!(broken_pipe_exit_code(), 141);
         #[cfg(not(unix))]
         assert_eq!(broken_pipe_exit_code(), 1);
+    }
+
+    #[test]
+    fn bounded_pathspec_input_enforces_limit() {
+        let exact = read_bounded_pathspec_input(&b"abcd"[..], "test", 4)
+            .expect("input at exact limit must succeed");
+        assert_eq!(exact, b"abcd");
+
+        let err = read_bounded_pathspec_input(&b"abcde"[..], "test", 4)
+            .expect_err("input exceeding limit must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert_eq!(err.exit_code(), 128);
+        assert!(err.to_string().contains("exceeds 4 bytes"));
     }
 }
