@@ -54,6 +54,7 @@ jobs:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
       CARGO_HTTP_TIMEOUT: "120"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
 
     steps:
       - name: Checkout repository
